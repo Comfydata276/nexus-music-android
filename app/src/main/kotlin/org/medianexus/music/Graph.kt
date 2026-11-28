@@ -202,6 +202,8 @@ class Graph(
         wanted = ::wantsToKnow,
     )
 
+    internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground() else null
+
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
     @Volatile private var playingWithoutLive = false
 
@@ -347,6 +349,7 @@ class Graph(
     private val startedOnce = java.util.concurrent.atomic.AtomicBoolean()
 
     private fun makeNexus() {
+        val liveVisibility = liveForeground?.visible
         val made = org.medianexus.music.nexus.Nexus(
             kept = nexusKept,
             side = object : org.medianexus.music.nexus.Nexus.Side {
@@ -369,20 +372,20 @@ class Graph(
             deviceName = deviceName(app),
             offlineNow = { settings.value.offline },
             recording = recording,
-            liveUse = if (BuildConfig.NEXUS_LIVE) {
+            liveUse = liveVisibility?.let { visible ->
                 {
                     org.medianexus.music.nexus.LiveUse(
-                        front.value, playing, settings.value.linkDevices,
+                        visible.value, playing, settings.value.linkDevices,
                         network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
                     )
                 }
-            } else null,
+            },
         )
         nexus = made
         made.start()
-        playingForLive?.let { playing ->
+        if (liveVisibility != null && playingForLive != null) {
             scope.launch {
-                combine(front, playing, settings.state.map { it.linkDevices }.distinctUntilChanged()) { front, playing, link ->
+                combine(liveVisibility, playingForLive, settings.state.map { it.linkDevices }.distinctUntilChanged()) { front, playing, link ->
                     (front || playing) to link
                 }.distinctUntilChanged().collect { made.liveUseChanged() }
             }
