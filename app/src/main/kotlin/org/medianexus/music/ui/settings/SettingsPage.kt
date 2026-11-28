@@ -269,12 +269,18 @@ private fun Account(graph: Graph) {
     val mode by (account?.sharingMode ?: androidx.compose.runtime.remember {
         kotlinx.coroutines.flow.MutableStateFlow(SharingMode.LEGACY)
     }).collectAsStateWithLifecycle()
+    val refusal by (account?.sharingProfile?.seedRefusal ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    }).collectAsStateWithLifecycle()
     val words = when (mode) {
         SharingMode.OFFLINE -> stringResource(R.string.sharing_offline)
         SharingMode.BUILD -> stringResource(R.string.sharing_build)
         SharingMode.HELLO -> stringResource(R.string.sharing_hello)
         SharingMode.UNAVAILABLE -> stringResource(R.string.sharing_unavailable)
-        SharingMode.LEGACY -> if (clockWrong && settings.sync) stringResource(R.string.keep_in_step_clock) else ""
+        SharingMode.LEGACY -> if (settings.sync) {
+            if (BuildConfig.NEXUS_LIVE && refusal != null) refusal.orEmpty()
+            else if (clockWrong) stringResource(R.string.keep_in_step_clock) else ""
+        } else ""
         SharingMode.NEXUS -> ""
     }
     val detail = if (mode == SharingMode.LEGACY) R.string.keep_in_step_detail else R.string.keep_in_step_nexus_detail

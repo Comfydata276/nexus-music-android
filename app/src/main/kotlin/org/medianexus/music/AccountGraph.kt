@@ -539,7 +539,7 @@ class AccountGraph(
                 sharingQueue?.scopeChanged(scopeNow.takeUnless { turn?.app?.verified == true && !turn.capable })
                 val wasActive = last == turn && lastOffs == offs
                 if (BuildConfig.NEXUS_LIVE && on && turn != null && sharingQueue != null) {
-                    if (!wasActive || !profile.cutOver) record.working {
+                    if (!wasActive || !profile.cutOver && profile.seedRefusal.value == null) record.working {
                         record.start(turn) { step?.drain(); queueStep?.drain() }
                     }
                     if (inFront && !wasFront && record.active(turn.scope)) side.nexus.refreshSharing(turn.scope)

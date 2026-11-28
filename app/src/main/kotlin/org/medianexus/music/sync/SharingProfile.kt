@@ -6,15 +6,21 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.medianexus.music.store.syncDirOrFail
+import org.medianexus.music.store.writeAtomically
 
 /** One admission fence for the legacy playlist and both music-server queue workers.
  * The first durable record snapshot is also the profile's cutover mark. */
 internal class SharingProfile(private val file: File) {
     val record = PhoneRecord(file)
+    private val refusalFile = File(file.parentFile, "nexus-seed-refusal.txt")
+    private val refused = MutableStateFlow<String?>(null)
+    val seedRefusal = refused.asStateFlow()
     private val transition = Mutex()
     private enum class Phase { UNOPENED, LEGACY, DRAINING, CUT_OVER, UNREADABLE }
     @Volatile private var phase = Phase.UNOPENED
@@ -30,7 +36,10 @@ internal class SharingProfile(private val file: File) {
         if (phase != Phase.UNOPENED) return
         withContext(Dispatchers.IO) {
             transition.withLock {
-                if (phase == Phase.UNOPENED) phase = readPhase()
+                if (phase == Phase.UNOPENED) {
+                    phase = readPhase()
+                    if (phase == Phase.LEGACY) refused.value = readRefusal()
+                }
             }
         }
     }
@@ -50,6 +59,7 @@ internal class SharingProfile(private val file: File) {
                     drain()
                     if (!seed()) return@withLock false
                     phase = Phase.CUT_OVER
+                    refused.value = null
                     true
                 } finally {
                     // A failed directory sync may have left the new file visible. Treat it
@@ -58,6 +68,20 @@ internal class SharingProfile(private val file: File) {
                 }
             }
         }
+
+    /** Kept beside the checkpoint so a refusal can never fence the released path. */
+    fun rememberRefusal(words: String) {
+        if (refused.value != words) {
+            writeAtomically(refusalFile, words.toByteArray(), durable = true)
+            refused.value = words
+        }
+    }
+
+    private fun readRefusal(): String? = try {
+        refusalFile.readText().takeIf { it.isNotBlank() }
+    } catch (_: IOException) {
+        null
+    }
 
     private fun readPhase(): Phase = try {
         Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)

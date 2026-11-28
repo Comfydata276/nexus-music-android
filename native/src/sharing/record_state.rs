@@ -41,7 +41,9 @@ struct Kept {
     held: Vec<Held>,
     seed: Seed,
     #[serde(default)]
-    seed_receipts: Vec<Box<RawValue>>,
+    seed_receipts: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    seed_checked: usize,
     #[serde(default)]
     dates_through: u64,
     revision: Option<u64>,
@@ -95,7 +97,7 @@ struct State {
     outbox: record::Outbox,
     held: Vec<Held>,
     seed: Seed,
-    seed_receipts: Vec<Box<RawValue>>,
+    seed_checked: usize,
     dates_through: u64,
     replica: record::Replica,
     queue: SavedQueueWrite,
@@ -149,7 +151,7 @@ impl Kept {
             _ => return Err(BadMessage::Form),
         }
         Ok(State {
-            stream, outbox, held: self.held, seed: self.seed, seed_receipts: self.seed_receipts, dates_through: self.dates_through, replica, queue,
+            stream, outbox, held: self.held, seed: self.seed, seed_checked: self.seed_checked.max(self.seed_receipts.len()), dates_through: self.dates_through, replica, queue,
         })
     }
 }
@@ -161,7 +163,7 @@ impl State {
             outbox: record::Outbox::new(scope),
             held: Vec::new(),
             seed: Seed::WaitingForLocal,
-            seed_receipts: Vec::new(),
+            seed_checked: 0,
             dates_through: 0,
             replica: record::Replica::new(scope),
             queue: SavedQueueWrite::default(),
@@ -174,7 +176,7 @@ impl State {
             "pending": self.outbox.pending(),
             "held": self.held,
             "seed": self.seed,
-            "seed_receipts": self.seed_receipts,
+            "seed_checked": self.seed_checked,
             "dates_through": self.dates_through,
             "revision": self.replica.revision,
             "observed": self.replica.observed,
@@ -183,7 +185,7 @@ impl State {
         })
     }
 
-    fn seed(&mut self, local: Local, enabled: bool) -> Result<(), BadMessage> {
+    fn seed(&mut self, local: Local, enabled: bool) -> Result<(), record::SeedError> {
         if !matches!(self.seed, Seed::WaitingForLocal) {
             return Ok(());
         }
@@ -196,11 +198,7 @@ impl State {
             legacy_account: local.waiting_tag.as_deref().map(|tag| record::AdoptedLogin { owner, tag }),
             now: local.now,
         };
-        let seeded = self.outbox.bootstrap(None, enabled, Some(start)).map_err(|error| match error {
-            record::SeedError::TooMany => BadMessage::TooLarge,
-            record::SeedError::Invalid(why) => why,
-            _ => BadMessage::Form,
-        })?.is_some();
+        let seeded = self.outbox.bootstrap(None, enabled, Some(start))?.is_some();
         if seeded {
             let remaining = self.outbox.pending().len();
             self.seed = if remaining == 0 { Seed::Complete } else { Seed::Pending { remaining, held: false } };
@@ -378,14 +376,18 @@ impl State {
             }
         };
         if terminal && let Seed::Pending { remaining, held } = &mut self.seed && *remaining != 0 {
-            // Keep the verified envelope alongside its disposition, including the
-            // last one. A crash before the replace replays that same number.
-            self.seed_receipts.push(RawValue::from_string(body.to_owned()).map_err(|_| BadMessage::Form)?);
+            // The validated receipt advances durable seed progress with the
+            // disposition, replica and outbox. A crash before that replace
+            // replays the same reservation. No envelope is needed afterward.
+            self.seed_checked = self.seed_checked.checked_add(1).ok_or(BadMessage::Form)?;
             *remaining -= 1;
             *held |= refused;
             if *remaining == 0 && !*held {
                 self.seed = Seed::Complete;
             }
+        }
+        if word == "confirmed" && matches!(self.seed, Seed::Pending { remaining, .. } if remaining > 0) {
+            return Ok("confirmed_seed");
         }
         Ok(word)
     }
@@ -470,10 +472,17 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
             state.local_choice(at, change.into())?;
             Value::Null
         }
-        Work::Seed { local, enabled } => {
-            state.seed(local, enabled)?;
-            Value::Null
-        }
+        Work::Seed { local, enabled } => match state.seed(local, enabled) {
+            Ok(()) => Value::Null,
+            // Keep these words with the planning result. The phone's pin predates
+            // the shared SeedError::words used by Windows.
+            Err(error) => return Ok(json!({ "result": { "refused": match error {
+                record::SeedError::TooMany => "This phone has more choices than the shared record can keep.",
+                record::SeedError::Invalid(BadMessage::TooLarge) => "One choice on this phone is too large for the shared record.",
+                record::SeedError::DuplicateKey => "This phone has a duplicate choice the shared record can't keep.",
+                record::SeedError::WrongScope | record::SeedError::Invalid(_) => "This phone has choices the shared record can't use.",
+            }}})),
+        },
         Work::Edit { edit } => {
             let edit = serde_json::to_vec(&edit).map_err(|_| BadMessage::Form)?;
             state.outbox.push(account::read::<record::Edit>(&edit)?);
@@ -628,6 +637,15 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_plan_returns_words_without_a_checkpoint() {
+        let mut local = seed(true, Some("adopted"), true);
+        local["local"]["added"]["list"]["song"]["times"] = json!(vec![NOW; 200]);
+        let refused = work(Value::Null, 2, local).unwrap();
+        assert_eq!(refused["result"]["refused"], "One choice on this phone is too large for the shared record.");
+        assert!(refused.get("state").is_none());
+    }
+
+    #[test]
     fn a_kill_before_ack_retains_the_reservation_and_never_seeds_twice() {
         let started = work(Value::Null, 2, seed(true, Some("adopted"), true)).unwrap();
         let (durable, sent) = reserve(started["state"].clone(), 2, NOW);
@@ -638,16 +656,17 @@ mod tests {
 
         let ack = confirmed(replay, 5);
         let settled = work(durable, 2, ack.clone()).unwrap();
-        assert_eq!(settled["result"], "confirmed");
+        assert_eq!(settled["result"], "confirmed_seed");
         assert_eq!(settled["state"]["seed"]["pending"]["remaining"], 1);
-        let first_receipt: Value = serde_json::from_str(ack["body"].as_str().unwrap()).unwrap();
-        assert_eq!(settled["state"]["seed_receipts"], json!([first_receipt]));
+        assert_eq!(settled["state"]["seed_checked"], 1);
+        assert!(settled["state"].get("seed_receipts").is_none());
         assert!(work(settled["state"].clone(), 2, ack).is_err());
 
         let (durable, last) = reserve(settled["state"].clone(), 2, NOW + 6);
         let settled = work(durable, 2, confirmed(last, 6)).unwrap();
+        assert_eq!(settled["result"], "confirmed");
         assert_eq!(settled["state"]["seed"], "complete");
-        assert_eq!(settled["state"]["seed_receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(settled["state"]["seed_checked"], 2);
         assert_eq!(settled["state"]["items"].as_array().unwrap().len(), 2);
     }
 

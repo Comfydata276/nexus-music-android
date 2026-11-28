@@ -6,7 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonNull
@@ -41,6 +43,7 @@ internal class NexusRecord(
 ) {
     private val phone get() = profile.record
     private val local = Mutex()
+    private val sharingPosts = Semaphore(2)
     private val send = Channel<Unit>(Channel.CONFLATED)
     private var shown: Shown? = null
 
@@ -70,7 +73,14 @@ internal class NexusRecord(
         val still = networkGuard(session.scope)
         if (!still()) return@withLock false
         if (!profile.cutOver && !profile.cutOver(drain) {
-                phone.seed(session.owner, settings.value, account.key, added, seconds(), still)
+                when (val plan = phone.seed(session.owner, settings.value, account.key, added, seconds(), still)) {
+                    PhoneRecord.SeedPlan.Ready -> true
+                    PhoneRecord.SeedPlan.Waiting -> false
+                    is PhoneRecord.SeedPlan.Refused -> {
+                        profile.rememberRefusal(plan.words)
+                        false
+                    }
+                }
             }) return@withLock false
         phone.shown(session.owner, still)?.let { publish(it, still) }
         changed()
@@ -128,26 +138,39 @@ internal class NexusRecord(
         val still = networkGuard(turn.scope)
         // A checked response supplies the only clock sample. The core/server judge
         // whether the edit time can be used and retain a retryable edit.
-        while (still()) {
+        var changed = false
+        var reconcile = false
+        try {
             local.withLock {
                 val pending = added.pendingDates()
                 if (pending.isNotEmpty()) phone.dates(turn.owner, pending, still)?.let { through ->
                     if (still()) added.datesHandedOver(through)
                 }
             }
-            val post = phone.reserve(turn.owner, seconds(), still) ?: return
-            val reply = nexus.postFeature(turn.scope, post, still) as? FeatureResult.Checked ?: return
-            if (reply.status != 200) return
-            org.medianexus.music.downloads.CrashPoints.reached("nexus-record-before-ack")
-            val result = local.withLock {
-                val disposition = phone.finish(turn.owner, turn.scope, reply, still) as? JsonPrimitive ?: return@withLock null
-                phone.shown(turn.owner, still)?.let { publish(it, still) }
-                disposition.contentOrNull
+            while (still()) {
+                val post = phone.reserve(turn.owner, seconds(), still) ?: return
+                val reply = checkedPost(turn.scope, post, still) ?: return
+                if (reply.status != 200) return
+                org.medianexus.music.downloads.CrashPoints.reached("nexus-record-before-ack")
+                val disposition = local.withLock {
+                    (phone.finish(turn.owner, turn.scope, reply, still) as? JsonPrimitive)?.contentOrNull
+                }
+                when (disposition) {
+                    "confirmed" -> {
+                        changed = true
+                        reconcile = true
+                    }
+                    "held" -> changed = true
+                    "confirmed_seed", "reserve_again" -> Unit
+                    else -> return
+                }
             }
-            when (result) {
-                "confirmed" -> nexus.refreshSharing(turn.scope)
-                "held", "reserve_again" -> continue
-                else -> return
+        } finally {
+            if (changed && still()) {
+                local.withLock {
+                    phone.shown(turn.owner, still)?.let { publish(it, still) }
+                }
+                if (reconcile && still()) nexus.refreshSharing(turn.scope)
             }
         }
     }
@@ -185,8 +208,13 @@ internal class NexusRecord(
             fields()
         }) as? JsonObject ?: return null
         val post = FeaturePost.read(wire) ?: return null
-        return nexus.postFeature(scope, post, allowed) as? FeatureResult.Checked
+        return checkedPost(scope, post, allowed)
     }
+
+    internal suspend fun checkedPost(scope: AppScope, request: FeaturePost, allowed: () -> Boolean): FeatureResult.Checked? =
+        sharingPosts.withPermit {
+            if (allowed()) nexus.postFeature(scope, request, allowed) as? FeatureResult.Checked else null
+        }
 
     internal fun answer(route: String, scope: AppScope, result: FeatureResult.Checked): JsonObject? {
         if (result.status != 200) return null

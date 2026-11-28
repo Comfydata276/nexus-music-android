@@ -4,15 +4,19 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -32,15 +36,23 @@ import org.medianexus.music.store.writeAtomically
  */
 internal class PhoneRecord(private val file: File) {
     private val turn = Mutex()
+    private val writerFile = File(file.parentFile, "${file.nameWithoutExtension}-writer.json")
     private var loaded = false
     private var kept: JsonObject? = null
+    private var checkpointGeneration = ORIGINAL_GENERATION
 
-    suspend fun seed(owner: JsonObject, settings: Settings, account: String, added: Added, now: Long, allowed: () -> Boolean): Boolean =
+    sealed interface SeedPlan {
+        data object Ready : SeedPlan
+        data object Waiting : SeedPlan
+        data class Refused(val words: String) : SeedPlan
+    }
+
+    suspend fun seed(owner: JsonObject, settings: Settings, account: String, added: Added, now: Long, allowed: () -> Boolean): SeedPlan =
         withContext(Dispatchers.IO) {
-            if (!settings.sync || !allowed()) return@withContext false
-            val (choices, tag) = Belongs.seedChoices(settings, account) ?: return@withContext false
-            val dates = added.seedNotes() ?: return@withContext false
-            work(owner, "seed", allowed) {
+            if (!settings.sync || !allowed()) return@withContext SeedPlan.Waiting
+            val (choices, tag) = Belongs.seedChoices(settings, account) ?: return@withContext SeedPlan.Waiting
+            val dates = added.seedNotes() ?: return@withContext SeedPlan.Waiting
+            val result = work(owner, "seed", allowed) {
                 put("enabled", true)
                 put("local", buildJsonObject {
                     put("choices", choices)
@@ -50,7 +62,9 @@ internal class PhoneRecord(private val file: File) {
                     put("waiting_tag", tag)
                     put("now", now)
                 })
-            } != null
+            } ?: return@withContext SeedPlan.Waiting
+            val refused = ((result as? JsonObject)?.get("refused") as? JsonPrimitive)?.contentOrNull
+            if (refused != null) SeedPlan.Refused(refused) else SeedPlan.Ready
         }
 
     /** Offline edits stay with the scope that was last made durable. */
@@ -135,29 +149,75 @@ internal class PhoneRecord(private val file: File) {
                 kept = read()
                 loaded = true
             }
+            val before = kept
+            val queueOnly = kind.startsWith("queue_")
+            val beforeScope = (before?.get("stream") as? JsonObject)?.get("scope")
+            // Record work alone carries the replica and outbox to a newer restore.
+            if (queueOnly && beforeScope != owner) return@withLock null
+            val input = if (queueOnly && before != null) queueState(before) else before
             val result = Core.nexusSharing(buildJsonObject {
                 put("step", "record_state")
                 put("turn", buildJsonObject {
                     put("owner", owner)
-                    put("state", kept ?: JsonNull)
+                    put("state", input ?: JsonNull)
                     put("work", buildJsonObject { put("kind", kind); fields() })
                 })
             }) as? JsonObject ?: throw IOException("The record state couldn't be read.")
-            val after = result["state"] as? JsonObject ?: throw IOException("The record state couldn't be read.")
             if (!allowed()) return@withLock null
-            if (after != kept) {
+            val outcome = result["result"] ?: JsonNull
+            if (kind == "seed" && (outcome as? JsonObject)?.containsKey("refused") == true) return@withLock outcome
+            val after = result["state"] as? JsonObject ?: throw IOException("The record state couldn't be read.")
+            val next = if (queueOnly && before != null) JsonObject(before + writerFields(after)) else after
+            if (next != before) {
+                val onlyWriter = before != null && beforeScope == owner &&
+                    (queueOnly || before - WRITER_FIELDS == next - WRITER_FIELDS)
                 loaded = false
-                writeAtomically(file, after.toString().toByteArray(), durable = true)
-                kept = after
+                if (onlyWriter) {
+                    keep(writerFile, writerFields(next), checkpointGeneration)
+                } else {
+                    val generation = UUID.randomUUID().toString()
+                    keep(file, next, generation)
+                    checkpointGeneration = generation
+                }
+                kept = next
                 loaded = true
             }
-            result["result"] ?: JsonNull
+            outcome
         }
     }
 
-    private fun read(): JsonObject? = try {
-        val bytes = Files.readAllBytes(file.toPath())
-        org.medianexus.music.store.syncDirOrFail(file.parentFile!!)
+    private fun writerFields(state: JsonObject): Map<String, JsonElement> = state.filterKeys { it in WRITER_FIELDS }
+
+    // The queue uses the exact shared stream without decoding the record replica.
+    private fun queueState(state: JsonObject): JsonObject = buildJsonObject {
+        writerFields(state).forEach { (key, value) -> put(key, value) }
+        put("pending", JsonArray(emptyList()))
+        put("held", JsonArray(emptyList()))
+        put("seed", "waiting_for_local")
+        put("revision", JsonNull)
+        put("observed", 0)
+        put("items", JsonArray(emptyList()))
+    }
+
+    private fun keep(path: File, state: Map<String, JsonElement>, generation: String) {
+        writeAtomically(path, JsonObject(state + (GENERATION to JsonPrimitive(generation))).toString().toByteArray(), durable = true)
+    }
+
+    private fun read(): JsonObject? {
+        val base = read(file) ?: return null
+        checkpointGeneration = base[GENERATION]?.let {
+            (it as? JsonPrimitive)?.takeIf { field -> field.isString }?.content
+                ?: throw IOException("The shared checkpoint generation couldn't be read.")
+        } ?: ORIGINAL_GENERATION
+        val writer = read(writerFile)
+        val fresh = writer?.takeIf { (it[GENERATION] as? JsonPrimitive)?.contentOrNull == checkpointGeneration }
+        if (fresh != null && writerFields(fresh).keys != WRITER_FIELDS) throw IOException("The shared writer state couldn't be read.")
+        return JsonObject(base - GENERATION + fresh?.let(::writerFields).orEmpty())
+    }
+
+    private fun read(path: File): JsonObject? = try {
+        val bytes = Files.readAllBytes(path.toPath())
+        org.medianexus.music.store.syncDirOrFail(path.parentFile!!)
         Json.parseToJsonElement(bytes.decodeToString()) as? JsonObject
             ?: throw IOException("The record state couldn't be read.")
     } catch (_: NoSuchFileException) {
@@ -167,6 +227,9 @@ internal class PhoneRecord(private val file: File) {
     }
 
     private companion object {
+        val WRITER_FIELDS = setOf("stream", "queue")
+        const val GENERATION = "_writer_generation"
+        const val ORIGINAL_GENERATION = "before-split"
         val json = Json { classDiscriminator = "kind"; encodeDefaults = true }
     }
 }

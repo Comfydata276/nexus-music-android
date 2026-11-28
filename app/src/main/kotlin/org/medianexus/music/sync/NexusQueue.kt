@@ -24,7 +24,6 @@ import org.medianexus.music.core.Core
 import org.medianexus.music.net.PlayQueue
 import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.AppScope
-import org.medianexus.music.nexus.FeatureResult
 import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.SharingFetch
 import org.medianexus.music.playback.Choices
@@ -302,7 +301,7 @@ internal class NexusQueue(
         } ?: return
         val post = phone.reserveQueue(turn.owner, claim.choice.number(), capture, now(), clock, permit) ?: return
         val sent = elapsed()
-        val reply = nexus.postFeature(scope, post, permit) as? FeatureResult.Checked ?: return
+        val reply = record.checkedPost(scope, post, permit) ?: return
         if (reply.status != 200) return
         val finished = phone.finishQueue(turn.owner, scope, reply) { allowed() && localChoice === choiceOfQueue } ?: return
         record.changed()

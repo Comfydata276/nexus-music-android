@@ -3,6 +3,7 @@ package org.medianexus.music.sync
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -38,11 +39,20 @@ class SharingProfileTest {
     }
 
     @Test
-    fun noSeedLeavesTheReleasedPathAvailable() = runBlocking {
+    fun aRefusedSeedKeepsReleasedAdmissionAndItsReasonAcrossRestart() = runBlocking {
         val path = folder.root.resolve("record.json")
         val profile = SharingProfile(path)
-        assertFalse(profile.cutOver(drain = {}, seed = { false }))
+        val words = "One choice on this phone is too large for the shared record."
+        assertFalse(profile.cutOver(drain = {}, seed = {
+            profile.rememberRefusal(words)
+            false
+        }))
         assertTrue(profile.admitLegacy())
         assertFalse(path.exists())
+
+        val restarted = SharingProfile(path)
+        assertTrue(restarted.admitLegacy())
+        assertEquals(words, restarted.seedRefusal.value)
+        assertFalse(restarted.cutOver)
     }
 }
