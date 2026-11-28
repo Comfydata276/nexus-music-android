@@ -22,6 +22,7 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttp
 import okhttp3.OkHttpClient
 import okhttp3.internal.concurrent.TaskRunner
 import okhttp3.internal.ws.WebSocketWriter
@@ -84,6 +85,11 @@ class LiveLineTest {
     private fun grant() = LiveOpening(url, authorization, "1,1", "0")
     private fun open() = line.open(http, workers, url, authorize = ::grant)
     private fun event() = events.poll(5, SECONDS)
+
+    @Test
+    fun theThreeGuardsAreProvedOnTheResolvedOkHttpVersion() {
+        assertEquals("When OkHttp changes, re-prove the three guards.", "5.5.1", OkHttp.VERSION)
+    }
 
     @Test
     fun aDeniedOpeningSendsNoRequestAfterTls() {
