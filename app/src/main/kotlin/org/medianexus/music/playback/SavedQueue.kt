@@ -11,6 +11,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import org.medianexus.music.library.idAt
@@ -46,6 +47,9 @@ data class SavedQueue(
      *  core's `Here::taken`). Such a queue is that device's still, and is not this phone's
      *  to save on the server; after a restart too. */
     val taken: String? = null,
+    /** The core's pending claim, stored together with the queue that the choice was for. */
+    @SerialName("sharing_claim") val sharingClaim: SavedSharingClaim? = null,
+    @SerialName("sharing_epoch") val sharingEpoch: ULong? = null,
 ) {
     /**
      * Whether it holds together: a queue that doesn't (a file cut short, edited by hand) is
@@ -69,6 +73,13 @@ data class SavedQueue(
     fun shape(): ULong = queueShape(List(songs.size) { songs.idAt(it) }, order, context, source, origins, sourceList)
 }
 
+/**
+ * An unsent or unanswered local choice. The account and restore scope are checked by
+ * the sharing worker after playback has opened its own queue. Readers need no JNI.
+ */
+@Serializable
+data class SavedSharingClaim(val owner: JsonObject, val choice: ULong, val pending: JsonObject)
+
 /** Where playback has got to in the saved queue (`QueuePlace` on Windows). */
 @Serializable
 data class QueuePlace(
@@ -78,6 +89,8 @@ data class QueuePlace(
     val stamp: Long = 0,
     /** As [SavedQueue.taken], as it stood when the place was written. */
     val taken: String? = null,
+    @SerialName("sharing_claim") val sharingClaim: SavedSharingClaim? = null,
+    @SerialName("sharing_epoch") val sharingEpoch: ULong? = null,
 )
 
 /**
@@ -112,6 +125,8 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
     /** The find text the queue on disk was written with: not part of its shape (Windows
      *  doesn't know it), but a queue played again with another is written again. */
     private var savedFilter = ""
+    private var savedSharingClaim: SavedSharingClaim? = null
+    private var savedSharingEpoch: ULong? = null
 
     /** Which hand-over the queue on disk came from (see [KeptQueue]); 0 when it was read
      *  from disk, cleared, or isn't known. A place is only ever written beside the queue it
@@ -123,16 +138,22 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
 
     fun load(): SavedQueue? {
         savedToken = 0
+        savedSharingClaim = null
+        savedSharingEpoch = null
         val saved = read(queueFile, SavedQueue.serializer())?.takeIf { it.valid } ?: return null
         val shape = saved.shape()
         savedShape = shape
         savedFilter = saved.listFilter
+        savedSharingEpoch = saved.sharingEpoch
         val place = read(placeFile, QueuePlace.serializer())
-        return if (place != null && place.shape == shape && place.cursor in saved.order.indices) {
-            saved.copy(cursor = place.cursor, position = place.position, stamp = maxOf(saved.stamp, place.stamp), taken = place.taken)
+        return if (place != null && place.shape == shape && place.sharingEpoch == savedSharingEpoch && place.cursor in saved.order.indices) {
+            saved.copy(
+                cursor = place.cursor, position = place.position, stamp = maxOf(saved.stamp, place.stamp),
+                taken = place.taken, sharingClaim = place.sharingClaim,
+            )
         } else {
             saved
-        }
+        }.also { savedSharingClaim = it.sharingClaim }
     }
 
     /**
@@ -147,6 +168,7 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
             return !queueFile.exists()
         }
         val shape = queue.shape()
+        val claimChanged = savedSharingClaim != queue.sharingClaim
         var wrote = false
         try {
             if (shape != savedShape || queue.listFilter != savedFilter) {
@@ -154,9 +176,16 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
                 // one on the strength of this hand-over.
                 savedToken = 0
                 // Straight into the file: a long queue is too big to build as text first.
-                writeAtomically(queueFile) { out -> json.encodeToStream(SavedQueue.serializer(), queue, out) }
+                // A stale place can have the same shape through a find-text change. Tie
+                // its pending choice to the same whole-file write as well as that shape.
+                val epoch = queue.sharingClaim?.choice
+                val whole = if (queue.sharingEpoch == epoch) queue else queue.copy(sharingEpoch = epoch)
+                writeAtomically(queueFile, durable = claimChanged || whole.sharingClaim != null) { out ->
+                    json.encodeToStream(SavedQueue.serializer(), whole, out)
+                }
                 savedShape = shape
                 savedFilter = queue.listFilter
+                savedSharingEpoch = epoch
                 wrote = true
             }
             savedToken = token
@@ -168,9 +197,12 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
         }
         // The queue is there. Its place, if this can't be written, is the one saved in the
         // queue itself (an older place file names another queue, and is ignored for that).
-        val placed = writePlace(QueuePlace(shape, queue.cursor, queue.position, queue.stamp, queue.taken))
-        if ((placed || wrote) && ask != 0L) written = ask
-        return true
+        val placed = writePlace(QueuePlace(shape, queue.cursor, queue.position, queue.stamp, queue.taken, queue.sharingClaim, savedSharingEpoch), claimChanged)
+        if (placed || wrote) {
+            savedSharingClaim = queue.sharingClaim
+            if (ask != 0L) written = ask
+        }
+        return !claimChanged || placed || wrote
     }
 
     /**
@@ -179,10 +211,18 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
      * says so, unless the queue on disk is that very one: a place written beside any other
      * queue would put that queue back at a song it was never at.
      */
-    fun savePlace(token: Long, cursor: Int, position: Double, stamp: Long, taken: String? = null, ask: Long = 0): Boolean {
+    fun savePlace(
+        token: Long, cursor: Int, position: Double, stamp: Long, taken: String? = null, ask: Long = 0,
+        sharingClaim: SavedSharingClaim? = savedSharingClaim,
+    ): Boolean {
         val shape = savedShape ?: return false
         if (token == 0L || token != savedToken) return false
-        return writePlace(QueuePlace(shape, cursor, position, stamp, taken)).also { if (it && ask != 0L) written = ask }
+        return writePlace(QueuePlace(shape, cursor, position, stamp, taken, sharingClaim, savedSharingEpoch), sharingClaim != savedSharingClaim).also { kept ->
+            if (kept) {
+                savedSharingClaim = sharingClaim
+                if (ask != 0L) written = ask
+            }
+        }
     }
 
     /**
@@ -197,8 +237,8 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
     var written = 0L
         private set
 
-    private fun writePlace(place: QueuePlace): Boolean = try {
-        writeAtomically(placeFile, json.encodeToString(QueuePlace.serializer(), place).toByteArray())
+    private fun writePlace(place: QueuePlace, durable: Boolean): Boolean = try {
+        writeAtomically(placeFile, json.encodeToString(QueuePlace.serializer(), place).toByteArray(), durable = durable)
         true
     } catch (_: IOException) {
         // Tried again at the next save.
@@ -208,6 +248,8 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
     fun clear() {
         savedShape = null
         savedToken = 0
+        savedSharingClaim = null
+        savedSharingEpoch = null
         queueFile.delete()
         placeFile.delete()
     }
@@ -260,6 +302,7 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
         val files: QueueFiles, val queue: SavedQueue?, val token: Long, val cursor: Int, val position: Double, val stamp: Long, val taken: String?, val done: ((Boolean) -> Unit)?,
         /** The number of this ask ([asks]). */
         val ask: Long,
+        val sharingClaim: SavedSharingClaim?,
     )
 
     /** A number for each thing asked to be written, never used twice while the app runs. */
@@ -278,7 +321,7 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
      * whether it was written (not told if a newer snapshot took its place before its turn).
      */
     fun save(files: QueueFiles, queue: SavedQueue, token: Long = 0, done: ((Boolean) -> Unit)? = null): Long =
-        asks.incrementAndGet().also { ask -> line(Waiting(files, queue, token, queue.cursor, queue.position, queue.stamp, queue.taken, done, ask)) }
+        asks.incrementAndGet().also { ask -> line(Waiting(files, queue, token, queue.cursor, queue.position, queue.stamp, queue.taken, done, ask, queue.sharingClaim)) }
 
     /**
      * Asks for only the place to be written: the queue is as it was handed over under
@@ -286,8 +329,12 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
      * written with this place. If the queue on disk turns out not to be that one (its write
      * failed), nothing is written.
      */
-    fun savePlace(files: QueueFiles, token: Long, cursor: Int, position: Double, stamp: Long, taken: String? = null): Long =
-        asks.incrementAndGet().also { ask -> line(Waiting(files, null, token, cursor, position, stamp, taken, null, ask)) }
+    fun savePlace(
+        files: QueueFiles, token: Long, cursor: Int, position: Double, stamp: Long, taken: String? = null,
+        sharingClaim: SavedSharingClaim? = null,
+    ): Long = asks.incrementAndGet().also { ask ->
+        line(Waiting(files, null, token, cursor, position, stamp, taken, null, ask, sharingClaim))
+    }
 
     private fun line(next: Waiting) {
         val alreadyInLine = synchronized(waiting) {
@@ -296,7 +343,7 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
                 // A place alone never takes the place of a queue still waiting to be written:
                 // it goes with it, if it is that queue's.
                 next.queue == null && before?.queue != null ->
-                    if (before.token == next.token) Waiting(before.files, before.queue, before.token, next.cursor, next.position, next.stamp, next.taken, before.done, next.ask) else before
+                    if (before.token == next.token) Waiting(before.files, before.queue, before.token, next.cursor, next.position, next.stamp, next.taken, before.done, next.ask, next.sharingClaim) else before
                 else -> {
                     // A snapshot that never got its turn was not written.
                     if (before?.queue != null) before.done?.invoke(false)
@@ -311,14 +358,17 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
             val newest = synchronized(waiting) { waiting.remove(next.files.key) } ?: return@trySend
             if (newest.queue != null) {
                 val written = try {
-                    newest.files.save(newest.queue.copy(cursor = newest.cursor, position = newest.position, stamp = newest.stamp, taken = newest.taken), newest.token, newest.ask)
+                    newest.files.save(newest.queue.copy(
+                        cursor = newest.cursor, position = newest.position, stamp = newest.stamp, taken = newest.taken,
+                        sharingClaim = newest.sharingClaim,
+                    ), newest.token, newest.ask)
                 } catch (e: Throwable) {
                     newest.done?.invoke(false)
                     throw e
                 }
                 newest.done?.invoke(written)
             } else {
-                newest.files.savePlace(newest.token, newest.cursor, newest.position, newest.stamp, newest.taken, newest.ask)
+                newest.files.savePlace(newest.token, newest.cursor, newest.position, newest.stamp, newest.taken, newest.ask, newest.sharingClaim)
             }
         }
     }
@@ -405,15 +455,20 @@ class KeptQueue(private val files: QueueFiles, private val saver: QueueSaver) {
      * is handed over, which copies nothing, however long the queue; and the writer puts it
      * beside that queue or not at all ([QueueFiles.savePlace]).
      */
-    fun save(revision: Long, cursor: Int, position: Double, stamp: Long, taken: String? = null, snapshot: () -> SavedQueue): Boolean {
+    fun save(
+        revision: Long, cursor: Int, position: Double, stamp: Long, taken: String? = null,
+        sharingClaim: SavedSharingClaim? = null, snapshot: () -> SavedQueue,
+    ): Boolean {
         if (!settled) return false
         if (revision != handedRevision || failedToken == token) {
             val mine = tokens.incrementAndGet()
             token = mine
             handedRevision = revision
-            asked = saver.save(files, snapshot(), mine) { written -> if (!written) failedToken = mine }
+            val queue = snapshot()
+            val counted = if (queue.sharingClaim == sharingClaim) queue else queue.copy(sharingClaim = sharingClaim)
+            asked = saver.save(files, counted, mine) { written -> if (!written) failedToken = mine }
         } else {
-            asked = saver.savePlace(files, token, cursor, position, stamp, taken)
+            asked = saver.savePlace(files, token, cursor, position, stamp, taken, sharingClaim)
         }
         return true
     }

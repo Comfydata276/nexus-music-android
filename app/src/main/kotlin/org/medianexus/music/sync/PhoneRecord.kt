@@ -85,6 +85,30 @@ internal class PhoneRecord(private val file: File) {
         }))
     } as? JsonObject
 
+    suspend fun acknowledgedQueueChoice(owner: JsonObject, allowed: () -> Boolean): JsonElement? =
+        work(owner, "queue_acknowledged", allowed)
+
+    suspend fun abandonQueueWrite(owner: JsonObject, allowed: () -> Boolean) {
+        work(owner, "queue_abandon", allowed)
+    }
+
+    suspend fun reserveQueue(
+        owner: JsonObject, choice: JsonElement, capture: JsonObject, now: Long, clock: JsonObject?, allowed: () -> Boolean,
+    ): FeaturePost? = (work(owner, "queue_reserve", allowed) {
+        put("choice", choice)
+        put("capture", capture)
+        put("sent_at", now)
+        put("clock", clock ?: JsonNull)
+    } as? JsonObject)?.let(FeaturePost::read)
+
+    suspend fun finishQueue(
+        owner: JsonObject, scope: AppScope, reply: FeatureResult.Checked, allowed: () -> Boolean,
+    ): JsonObject? = work(owner, "queue_finish", allowed) {
+        put("scope", scope.wire)
+        put("status", reply.status)
+        put("body", reply.body)
+    } as? JsonObject
+
     private suspend fun work(
         owner: JsonObject, kind: String, allowed: () -> Boolean, fields: JsonObjectBuilder.() -> Unit = {},
     ): JsonElement? = withContext(Dispatchers.IO) {

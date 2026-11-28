@@ -14,11 +14,13 @@ use crate::call_private;
 use crate::client::FeatureScope;
 
 mod record_state;
+mod saved_queue;
 
 #[derive(Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 enum Input {
     RecordState { turn: record_state::Turn },
+    SavedQueue { work: saved_queue::Work },
     RecordRead { scope: FeatureScope, cursor: record::Cursor },
     QueueRead { scope: FeatureScope, clock: Option<ClockReport> },
     RecentRead { scope: FeatureScope, cursor: Option<u64> },
@@ -85,6 +87,7 @@ fn answer<T: Serialize>(scope: &FeatureScope, reply: Reply<T>) -> Result<Value, 
 fn run(input: Input) -> Result<Value, BadMessage> {
     match input {
         Input::RecordState { turn } => record_state::step(turn),
+        Input::SavedQueue { work } => saved_queue::step(work),
         Input::RecordRead { scope, cursor } => {
             let body = account::encode(&record::ReadRequest { head: scope.head(), cursor })?;
             post(SharingPost::Read(Kind::Record), body.bytes())

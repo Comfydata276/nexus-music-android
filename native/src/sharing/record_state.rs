@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 
 use nexus_core::nexus::account::{AccountId, DeviceId};
 use nexus_core::nexus::proto::BackendId;
-use nexus_core::nexus::write::{Scope, Stream};
+use nexus_core::nexus::write::{Operation, Scope, Stream};
 use nexus_core::notes::{Note, Notes};
 use nexus_core::step::{Change, Choices};
 use nexus_core::sync::ListPrefs;
@@ -43,6 +43,8 @@ struct Kept {
     revision: Option<u64>,
     observed: u64,
     items: Vec<KeptVersion>,
+    #[serde(default)]
+    queue: SavedQueueWrite,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +52,20 @@ struct Kept {
 struct Held {
     edit: Box<RawValue>,
     reason: record::Refused,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedQueueWrite {
+    flight: Option<QueueFlight>,
+    acknowledged_choice: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueFlight {
+    choice: u64,
+    capture: Box<RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +92,7 @@ struct State {
     held: Vec<Held>,
     seed: Seed,
     replica: record::Replica,
+    queue: SavedQueueWrite,
 }
 
 impl Kept {
@@ -113,7 +130,19 @@ impl Kept {
         } else {
             Stream::new(scope)
         };
-        Ok(State { stream, outbox, held: self.held, seed: self.seed, replica })
+        let queue = if old == scope { self.queue } else { SavedQueueWrite::default() };
+        match (stream.unresolved().filter(|id| id.operation == Operation::Queue), &queue.flight) {
+            (Some(identity), Some(flight)) => {
+                let payload = account::read::<queue::Capture>(flight.capture.get().as_bytes())?;
+                let write = nexus_core::nexus::write::Numbered { scope, number: identity.number, payload };
+                if write.identity()? != identity {
+                    return Err(BadMessage::Form);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(BadMessage::Form),
+        }
+        Ok(State { stream, outbox, held: self.held, seed: self.seed, replica, queue })
     }
 }
 
@@ -125,6 +154,7 @@ impl State {
             held: Vec::new(),
             seed: Seed::WaitingForLocal,
             replica: record::Replica::new(scope),
+            queue: SavedQueueWrite::default(),
         }
     }
 
@@ -136,7 +166,8 @@ impl State {
             "seed": self.seed,
             "revision": self.replica.revision,
             "observed": self.replica.observed,
-            "items": self.replica.items.values().collect::<Vec<_>>()
+            "items": self.replica.items.values().collect::<Vec<_>>(),
+            "queue": self.queue,
         })
     }
 
@@ -272,6 +303,54 @@ impl State {
         json!({ "pins": ordered, "theme": theme, "lists": lists, "dates": dates })
     }
 
+    fn abandon_queue(&mut self) {
+        if let Some(identity) = self.stream.unresolved().filter(|id| id.operation == Operation::Queue) {
+            self.stream.retire(identity);
+            self.queue.flight = None;
+        }
+    }
+
+    fn queue_reserve(
+        &mut self, choice: u64, capture: Box<RawValue>, sent_at: i64, clock: Option<ClockReport>,
+    ) -> Result<Value, BadMessage> {
+        if choice == 0 {
+            return Err(BadMessage::Form);
+        }
+        let payload = account::read::<queue::Capture>(capture.get().as_bytes())?;
+        if self.stream.unresolved().is_some_and(|id| id.operation == Operation::Record) {
+            return Ok(Value::Null);
+        }
+        if self.queue.flight.as_ref().is_some_and(|flight| {
+            flight.choice != choice
+                || account::read::<queue::Capture>(flight.capture.get().as_bytes()).ok().as_ref() != Some(&payload)
+        }) {
+            self.abandon_queue();
+        }
+        let write = self.stream.reserve(payload).map_err(|_| BadMessage::Form)?;
+        self.queue.flight = Some(QueueFlight { choice, capture });
+        let head = account::RequestHead { speaks: nexus_core::nexus::proto::SPEAKS, restore: self.stream.scope().restore };
+        let clock = clock.map(ClockReport::checked).transpose()?;
+        let body = account::encode(&queue::SaveRequest { head, write, sent_at, clock })?;
+        post(SharingPost::QueueSave, body.bytes())
+    }
+
+    fn queue_finish(&mut self, scope: &FeatureScope, status: u16, body: &str) -> Result<Value, BadMessage> {
+        let answer = checked(scope, account::read_reply::<queue::SaveAnswer>(status, body.as_bytes())?)?;
+        let Some(disposition) = answer.finish_reservation(&mut self.stream) else {
+            return Ok(Value::Null);
+        };
+        let flight = self.queue.flight.take().ok_or(BadMessage::Form)?;
+        let after = match disposition {
+            queue::AfterSave::Stored => "stored",
+            queue::AfterSave::ReadQueue => "read_queue",
+            queue::AfterSave::Refused => "refused",
+        };
+        if disposition != queue::AfterSave::Refused {
+            self.queue.acknowledged_choice = Some(flight.choice);
+        }
+        Ok(json!({ "after": after, "choice": flight.choice, "revision": answer.revision }))
+    }
+
     fn record_receipt(&mut self, scope: &FeatureScope, status: u16, body: &str) -> Result<&'static str, BadMessage> {
         let reply = account::read_reply::<record::WriteAnswer>(status, body.as_bytes())?;
         let answer = checked(scope, reply)?;
@@ -327,6 +406,10 @@ enum Work {
     Edit { edit: Box<RawValue> },
     Reserve { sent_at: i64 },
     Finish { scope: FeatureScope, status: u16, body: String },
+    QueueAcknowledged,
+    QueueAbandon,
+    QueueReserve { choice: u64, capture: Box<RawValue>, sent_at: i64, clock: Option<ClockReport> },
+    QueueFinish { scope: FeatureScope, status: u16, body: String },
 }
 
 #[derive(Deserialize)]
@@ -372,6 +455,7 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
             state.outbox.push(account::read::<record::Edit>(edit.get().as_bytes())?);
             Value::Null
         }
+        Work::Reserve { .. } if state.queue.flight.is_some() => Value::Null,
         Work::Reserve { sent_at } => {
             let write = state.outbox.prepare(&mut state.stream).map_err(|_| BadMessage::Form)?;
             match write {
@@ -382,6 +466,18 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
                     post(SharingPost::RecordWrite, body.bytes())?
                 }
             }
+        }
+        Work::QueueAcknowledged => json!(state.queue.acknowledged_choice),
+        Work::QueueAbandon => {
+            state.abandon_queue();
+            Value::Null
+        }
+        Work::QueueReserve { choice, capture, sent_at, clock } => state.queue_reserve(choice, capture, sent_at, clock)?,
+        Work::QueueFinish { scope: feature, status, body } => {
+            if !feature.owns_write_scope(scope) {
+                return Err(BadMessage::Form);
+            }
+            state.queue_finish(&feature, status, &body)?
         }
         Work::Finish { scope: feature, status, body } => {
             if !feature.owns_write_scope(scope) {
@@ -521,4 +617,51 @@ mod tests {
         assert_eq!(restored["seed"]["pending"]["remaining"], 1);
         assert!(work(durable, 1, json!({ "kind": "open" })).is_err());
     }
+
+    #[test]
+    fn a_losing_queue_receipt_advances_the_shared_stream_and_requests_one_read() {
+        let capture = json!({
+            "queue": { "ids": ["song"], "current": "song", "index": 0, "position_ms": 333, "queued": 0, "context": "" },
+            "observed_revision": 4, "claimed_at": NOW, "captured_at": NOW + 3,
+            "sounding": false, "place": null
+        });
+        let queue = json!({ "kind": "queue_reserve", "choice": 18, "capture": capture, "sent_at": NOW + 3, "clock": null });
+        let started = work(Value::Null, 2, seed(true, Some("adopted"), true)).unwrap();
+        let (durable, first) = reserve(started["state"].clone(), 2, NOW);
+        let occupied = work(durable.clone(), 2, queue.clone()).unwrap();
+        assert!(occupied["result"].is_null());
+        let receipt = work(durable, 2, confirmed(first, 5)).unwrap();
+        let queued = work(receipt["state"].clone(), 2, queue).unwrap();
+        let body = queued["result"]["body"].as_str().unwrap();
+        let save = account::read::<queue::SaveRequest>(body.as_bytes()).unwrap();
+        assert_eq!(save.write.number.get(), 2);
+        let before_ack = queued["state"].clone();
+        let reply = json!({
+            "kind": "queue_finish",
+            "scope": { "backend": BACKEND, "account": 7, "restore": 2, "life": 1 },
+            "status": 200,
+            "body": json!({
+                "done": {
+                    "result": {
+                        "identity": save.write.identity().unwrap(), "floor": 2, "revision": 6,
+                        "outcome": { "other": {
+                            "device": 4, "claimed_at": { "earliest": NOW + 1, "latest": NOW + 2 }, "saved_at": NOW + 3
+                        }}
+                    },
+                    "receipt": {
+                        "stamp": { "backend": BACKEND, "restore": 2, "account": 7, "life": 1, "change": 6, "tag": "22".repeat(32) },
+                        "music_login_count": 0
+                    }
+                }
+            }).to_string()
+        });
+        let settled = work(before_ack, 2, reply.clone()).unwrap();
+        assert_eq!(settled["result"], json!({ "after": "read_queue", "choice": 18, "revision": 6 }));
+        assert_eq!(settled["state"]["queue"]["acknowledged_choice"], 18);
+        let duplicate = work(settled["state"].clone(), 2, reply).unwrap();
+        assert!(duplicate["result"].is_null());
+        let (_, next) = reserve(duplicate["state"].clone(), 2, NOW + 4);
+        assert_eq!(next.write.number.get(), 3);
+    }
+
 }
