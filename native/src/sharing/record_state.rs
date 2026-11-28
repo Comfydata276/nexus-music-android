@@ -40,6 +40,8 @@ struct Kept {
     pending: Vec<Box<RawValue>>,
     held: Vec<Held>,
     seed: Seed,
+    #[serde(default)]
+    seed_receipts: Vec<Box<RawValue>>,
     revision: Option<u64>,
     observed: u64,
     items: Vec<KeptVersion>,
@@ -91,6 +93,7 @@ struct State {
     outbox: record::Outbox,
     held: Vec<Held>,
     seed: Seed,
+    seed_receipts: Vec<Box<RawValue>>,
     replica: record::Replica,
     queue: SavedQueueWrite,
 }
@@ -142,7 +145,9 @@ impl Kept {
             (None, None) => {}
             _ => return Err(BadMessage::Form),
         }
-        Ok(State { stream, outbox, held: self.held, seed: self.seed, replica, queue })
+        Ok(State {
+            stream, outbox, held: self.held, seed: self.seed, seed_receipts: self.seed_receipts, replica, queue,
+        })
     }
 }
 
@@ -153,6 +158,7 @@ impl State {
             outbox: record::Outbox::new(scope),
             held: Vec::new(),
             seed: Seed::WaitingForLocal,
+            seed_receipts: Vec::new(),
             replica: record::Replica::new(scope),
             queue: SavedQueueWrite::default(),
         }
@@ -164,6 +170,7 @@ impl State {
             "pending": self.outbox.pending(),
             "held": self.held,
             "seed": self.seed,
+            "seed_receipts": self.seed_receipts,
             "revision": self.replica.revision,
             "observed": self.replica.observed,
             "items": self.replica.items.values().collect::<Vec<_>>(),
@@ -366,6 +373,9 @@ impl State {
             }
         };
         if terminal && let Seed::Pending { remaining, held } = &mut self.seed && *remaining != 0 {
+            // Keep the verified envelope alongside its disposition, including the
+            // last one. A crash before the replace replays that same number.
+            self.seed_receipts.push(RawValue::from_string(body.to_owned()).map_err(|_| BadMessage::Form)?);
             *remaining -= 1;
             *held |= refused;
             if *remaining == 0 && !*held {
@@ -594,11 +604,14 @@ mod tests {
         let settled = work(durable, 2, ack.clone()).unwrap();
         assert_eq!(settled["result"], "confirmed");
         assert_eq!(settled["state"]["seed"]["pending"]["remaining"], 1);
+        let first_receipt: Value = serde_json::from_str(ack["body"].as_str().unwrap()).unwrap();
+        assert_eq!(settled["state"]["seed_receipts"], json!([first_receipt]));
         assert!(work(settled["state"].clone(), 2, ack).is_err());
 
         let (durable, last) = reserve(settled["state"].clone(), 2, NOW + 6);
         let settled = work(durable, 2, confirmed(last, 6)).unwrap();
         assert_eq!(settled["state"]["seed"], "complete");
+        assert_eq!(settled["state"]["seed_receipts"].as_array().unwrap().len(), 2);
         assert_eq!(settled["state"]["items"].as_array().unwrap().len(), 2);
     }
 

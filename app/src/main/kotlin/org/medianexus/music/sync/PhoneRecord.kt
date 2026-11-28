@@ -137,7 +137,7 @@ internal class PhoneRecord(private val file: File) {
     }
 
     private fun read(): JsonObject? = try {
-        Json.parseToJsonElement(Files.readString(file.toPath())) as? JsonObject
+        Json.parseToJsonElement(Files.readAllBytes(file.toPath()).decodeToString()) as? JsonObject
             ?: throw IOException("The record state couldn't be read.")
     } catch (_: NoSuchFileException) {
         null
