@@ -140,20 +140,29 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
         savedToken = 0
         savedSharingClaim = null
         savedSharingEpoch = null
+        return readSaved { saved, shape ->
+            savedShape = shape
+            savedFilter = saved.listFilter
+            savedSharingEpoch = saved.sharingEpoch
+        }?.also { savedSharingClaim = it.sharingClaim }
+    }
+
+    /** Observe the kept queue without retiring the current player's writer token. */
+    internal fun snapshot(): SavedQueue? = readSaved { _, _ -> }
+
+    private inline fun readSaved(readQueue: (SavedQueue, ULong) -> Unit): SavedQueue? {
         val saved = read(queueFile, SavedQueue.serializer())?.takeIf { it.valid } ?: return null
         val shape = saved.shape()
-        savedShape = shape
-        savedFilter = saved.listFilter
-        savedSharingEpoch = saved.sharingEpoch
+        readQueue(saved, shape)
         val place = read(placeFile, QueuePlace.serializer())
-        return if (place != null && place.shape == shape && place.sharingEpoch == savedSharingEpoch && place.cursor in saved.order.indices) {
+        return if (place != null && place.shape == shape && place.sharingEpoch == saved.sharingEpoch && place.cursor in saved.order.indices) {
             saved.copy(
                 cursor = place.cursor, position = place.position, stamp = maxOf(saved.stamp, place.stamp),
                 taken = place.taken, sharingClaim = place.sharingClaim,
             )
         } else {
             saved
-        }.also { savedSharingClaim = it.sharingClaim }
+        }
     }
 
     /**
@@ -375,6 +384,8 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
 
     /** Reads a saved queue, after everything asked to be written so far has been. */
     suspend fun load(files: QueueFiles): SavedQueue? = inLine { files.load() }
+
+    internal suspend fun snapshot(files: QueueFiles): SavedQueue? = inLine { files.snapshot() }
 
     /** Waits until everything asked for so far has been written. */
     suspend fun flush() = inLine { }

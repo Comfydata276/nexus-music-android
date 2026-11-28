@@ -592,7 +592,8 @@ class Graph(
             }
             for (tapped in chosen) {
                 tapped.did?.let { did ->
-                    val account = accounts.state.value?.takeIf { it.account.key == tapped.account }
+                    val active = accounts.state.value ?: if (tapped.account.isNotEmpty()) accounts.restored() else null
+                    val account = active?.takeIf { it.account.key == tapped.account }
                     if (account?.chooseShared(did) != true) settings.commit {
                         org.medianexus.music.sync.Chosen.made(it, did, tapped.account, System.currentTimeMillis() / 1000) { said -> diagnostics.note(said) }
                     }

@@ -179,7 +179,7 @@ internal class NexusQueue(
             val choiceThen = Choices.latest
             val pressThen = press
             val here = step.observeSharing()
-            val saved = saver.load(files)
+            val saved = saver.snapshot(files)
             val local = localWire(saved, here?.state)
             val looked = work("look") {
                 put("scope", scope.wire)
@@ -224,7 +224,7 @@ internal class NexusQueue(
         val owner = phone.keptOwner(localAllowed) ?: return
         val latest = press
         val state = step.observeSharing()
-        val saved = saver.load(files)
+        val saved = saver.snapshot(files)
         val turn = nexus.sharingSession.value?.let { record.turn(it.scope) }
         if (saved == null) {
             if (turn != null && latest == null) {
@@ -238,8 +238,11 @@ internal class NexusQueue(
             val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
             val id = newId()
             val next = SavedSharingClaim(owner, id, pending)
-            if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && press === latest }) return
-            if (saver.load(files)?.sharingClaim != next || press !== latest) return
+            if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && press === latest }) {
+                if (press === latest && step.here === state.here) later(100)
+                return
+            }
+            if (saver.snapshot(files)?.sharingClaim != next || press !== latest) return
             savedPress = latest
             choice = id
             lastSend = Long.MIN_VALUE
@@ -274,7 +277,7 @@ internal class NexusQueue(
             return
         }
         val clock = nexus.sharingClockReport(scope) ?: return
-        val snapshot = saver.load(files)?.takeIf { it.sharingClaim == claim } ?: return
+        val snapshot = saver.snapshot(files)?.takeIf { it.sharingClaim == claim } ?: return
         val local = localWire(snapshot, current?.state) ?: return
         val permit = {
             allowed() && press === latest && step.here === current?.here &&

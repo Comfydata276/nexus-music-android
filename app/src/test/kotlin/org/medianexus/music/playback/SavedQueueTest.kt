@@ -55,6 +55,19 @@ class SavedQueueTest {
     }
 
     @Test
+    fun aSharingSnapshotLeavesTheCurrentPlayersWriterTokenInPlace() {
+        val files = QueueFiles.of(folder.root)
+        val original = SavedQueue(songs, listOf(0, 1))
+        val claim = SavedSharingClaim(kotlinx.serialization.json.JsonObject(emptyMap()), 4uL, kotlinx.serialization.json.JsonObject(emptyMap()))
+        assertTrue(files.save(original, token = 91))
+        assertEquals(original, files.snapshot())
+        assertTrue(files.savePlace(91, 1, 3.5, 9, sharingClaim = claim))
+        assertEquals(claim, files.snapshot()?.sharingClaim)
+        assertTrue(files.savePlace(91, 1, 5.0, 10))
+        assertEquals(5.0, files.snapshot()?.position)
+    }
+
+    @Test
     fun aQueuePlayedAgainWithAnotherFindTextSavesIt() {
         val queueFile = File(folder.root, "queue.json")
         val saved = SavedQueue(songs, listOf(0, 1), 0, 0.0, "Mix", "playlist:p", listOf(0, 1), sourceList = listOf("a", "b"), listFilter = "a")
