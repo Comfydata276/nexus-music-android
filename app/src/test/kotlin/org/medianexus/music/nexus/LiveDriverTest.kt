@@ -2,6 +2,7 @@ package org.medianexus.music.nexus
 
 import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
@@ -15,6 +16,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -101,6 +104,55 @@ class LiveDriverTest {
         begin(enabled = false)
         assertNull(wire.poll(300, TimeUnit.MILLISECONDS))
         assertEquals(0, backend.asked.count { it == "GET /nexus/api/live" })
+    }
+
+    @Test
+    fun oneReadWaitsForJournalAndAnExactCancellationMakesItStale() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val deferred = LinkedBlockingQueue<() -> Unit>()
+        val delivered = LinkedBlockingQueue<JsonObject>()
+        val origin = backend.address.toHttpUrl()
+        val id = Json.parseToJsonElement("""{"account_generation":1,"line_generation":1}""").jsonObject
+        val permit = buildJsonObject { put("line", id); put("serial", 1) }
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { 0 },
+            whenReadable = { deferred.add(it) }, event = { delivered.add(it) },
+            grant = {
+                Json.parseToJsonElement(
+                    """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]]}}""",
+                ).jsonObject
+            },
+        )
+        try {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true), origin)
+                live.apply(buildJsonObject {
+                    put("effects", buildJsonArray {
+                        add(buildJsonObject { put("open", buildJsonObject { put("permit", permit) }) })
+                    })
+                })
+            }.get(5, TimeUnit.SECONDS)
+            assertEquals("opened", next())
+            assertEquals(setOf("configure"), delivered.poll(5, TimeUnit.SECONDS)?.keys)
+            val upgraded = deferred.poll(5, TimeUnit.SECONDS)!!
+            assertNull(delivered.poll(100, TimeUnit.MILLISECONDS))
+            worker.submit(upgraded).get(5, TimeUnit.SECONDS)
+            assertEquals(setOf("upgraded"), delivered.poll(5, TimeUnit.SECONDS)?.keys)
+            val ready = deferred.poll(5, TimeUnit.SECONDS)!!
+            worker.submit {
+                live.cancelEffects(buildJsonObject {
+                    put("effects", buildJsonArray {
+                        add(buildJsonObject { put("cancel", buildJsonObject { put("line", id) }) })
+                    })
+                })
+                ready()
+            }.get(5, TimeUnit.SECONDS)
+            assertEquals("closed", next())
+            assertNull(delivered.poll(100, TimeUnit.MILLISECONDS))
+        } finally {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
+            worker.shutdownNow()
+        }
     }
 
     private fun state(value: String) = runBlocking {

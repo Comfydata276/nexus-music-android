@@ -2,6 +2,8 @@ package org.medianexus.music.nexus
 
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -42,7 +44,7 @@ internal class LiveDriver(
     private val online: () -> Boolean,
     private val http: () -> OkHttpClient,
     private val now: () -> Long,
-    private val canRead: () -> Boolean,
+    private val whenReadable: (() -> Unit) -> Unit,
     private val event: (JsonObject) -> Unit,
     private val grant: (JsonObject) -> JsonObject?,
 ) {
@@ -196,6 +198,7 @@ internal class LiveDriver(
 
     private inner class Attempt(val id: JsonObject, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
         val line = LiveLine(this)
+        @Volatile private var receiving: CompletableFuture<Boolean>? = null
 
         override fun opened() = read("upgraded")
 
@@ -210,18 +213,32 @@ internal class LiveDriver(
 
         override fun closed() = terminal("closed")
 
-        /** The reader hands over one completed message at a time. A busy worker backpressures it. */
+        /** Backpressure includes a temporarily parked journal turn. At most one received
+         * message is waiting, and its wait ends on cancellation or the handoff deadline. */
         private fun read(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
-            if (turn {
-                    if (!allowed(this) || !canRead()) return@turn false
-                    event(scoped(kind, fields))
-                    true
-                } != true
-            ) line.cancel()
+            val received = CompletableFuture<Boolean>()
+            receiving = received
+            try {
+                worker.execute {
+                    whenReadable {
+                        if (!received.isDone) {
+                            val accepted = allowed(this)
+                            if (accepted) event(scoped(kind, fields))
+                            received.complete(accepted)
+                        }
+                    }
+                }
+                if (received.untilDeadline() != true) line.cancel()
+            } catch (_: RejectedExecutionException) {
+                line.cancel()
+            } finally {
+                receiving = null
+            }
         }
 
         /** Cancellation can come from the worker itself. Its terminal callback must never wait. */
         private fun terminal(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
+            receiving?.complete(false)
             try {
                 worker.execute {
                     if (active === this) {
@@ -246,16 +263,18 @@ internal class LiveDriver(
         } catch (_: RejectedExecutionException) {
             return null
         }
-        return try {
-            task.get(5, SECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            task.cancel(false)
-            null
-        } catch (_: Exception) {
-            task.cancel(false)
-            null
-        }
+        return task.untilDeadline()
+    }
+
+    private fun <T> Future<T>.untilDeadline(): T? = try {
+        get(5, SECONDS)
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        cancel(false)
+        null
+    } catch (_: Exception) {
+        cancel(false)
+        null
     }
 
     private fun retire() {

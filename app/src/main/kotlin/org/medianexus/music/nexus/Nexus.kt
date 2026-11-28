@@ -158,7 +158,7 @@ class Nexus internal constructor(
     private val live = liveUse?.let { use ->
         LiveDriver(
             worker, use, online = { !stopped.get() && !offlineNow() },
-            http = ::backendHttp, now = elapsed, canRead = { awaiting == null },
+            http = ::backendHttp, now = elapsed, whenReadable = ::acceptLineInput,
             event = ::tellLine, grant = ::lineGrant,
         )
     }
@@ -201,6 +201,8 @@ class Nexus internal constructor(
      *  again), in its order, waiting for the journal's writer to have made it: never waited for
      *  on this thread, but done when the writer says so ([resume]). Only touched on [worker]. */
     private var awaiting: Awaiting? = null
+    /** At most one live reader can be waiting for the journal's turn. */
+    private var pendingLineInput: (() -> Unit)? = null
 
     private data class Effects(
         val items: List<JsonObject>, val atStart: Boolean, val signOut: Boolean, val line: JsonObject?,
@@ -479,6 +481,7 @@ class Nexus internal constructor(
             quiet {
                 worker.submit {
                     live?.stop()
+                    pendingLineInput = null
                     liveSupported = false
                     featureSession.value = null
                     features.values.forEach { it.continuation.resume(FeatureResult.Stopped) }
@@ -565,7 +568,16 @@ class Nexus internal constructor(
         if (awaiting == null) {
             publishFeatures()
             configureLive()
+            if (awaiting == null) {
+                val input = pendingLineInput
+                pendingLineInput = null
+                input?.invoke()
+            }
         }
+    }
+
+    private fun acceptLineInput(step: () -> Unit) {
+        if (awaiting == null) step() else pendingLineInput = step
     }
 
     /** The journal's writer has made a change, or could not: what waited behind it is done now,
