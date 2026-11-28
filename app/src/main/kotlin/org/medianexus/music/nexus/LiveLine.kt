@@ -1,0 +1,216 @@
+@file:OptIn(okhttp3.internal.OkHttpInternalApi::class)
+@file:Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+
+package org.medianexus.music.nexus
+
+import java.io.IOException
+import java.net.ProtocolException
+import java.net.Proxy
+import java.nio.charset.CharacterCodingException
+import java.security.SecureRandom
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.Authenticator
+import okhttp3.CookieJar
+import okhttp3.Dispatcher
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.internal.connection.ConnectInterceptor
+import okhttp3.internal.connection.RealCall
+import okhttp3.internal.http.BridgeInterceptor
+import okhttp3.internal.http.CallServerInterceptor
+import okhttp3.internal.http.RealInterceptorChain
+import okhttp3.internal.ws.WebSocketWriter
+import okio.Buffer
+import okio.ByteString.Companion.encodeUtf8
+import okio.Sink
+import okio.Socket
+import okio.Timeout
+import okio.buffer
+
+private const val LIVE_PATH = "/nexus/api/live"
+private const val REFUSAL_BYTES = 4096L
+
+/** The opening grant. Kept in memory only, for this call. */
+internal class LiveOpening(val url: HttpUrl, val authorization: String, val speaks: String, val restore: String)
+
+/**
+ * One possible live connection. OkHttp makes and checks the opening and reads the frames.
+ * Its writer encodes each granted text message directly on the writer's thread.
+ */
+internal class LiveLine(private val listener: Listener) {
+    interface Listener {
+        fun opened()
+        fun text(text: String)
+        fun rejected(status: Int, body: String)
+        fun malformed()
+        fun closed()
+    }
+
+    private val done = AtomicBoolean()
+    @Volatile private var webSocket: WebSocket? = null
+    @Volatile private var wire: LineSocket? = null
+
+    fun open(http: OkHttpClient, reader: ExecutorService, url: HttpUrl, authorize: () -> LiveOpening?) {
+        require(url.isHttps && url.encodedPath == LIVE_PATH && url.query == null &&
+            url.fragment == null && url.username.isEmpty() && url.password.isEmpty())
+        val liveHttp = http.newBuilder()
+            .dispatcher(Dispatcher(reader))
+            .proxy(Proxy.NO_PROXY)
+            .authenticator(Authenticator.NONE)
+            .proxyAuthenticator(Authenticator.NONE)
+            .cookieJar(CookieJar.NO_COOKIES)
+            .cache(null)
+            .pingInterval(java.time.Duration.ZERO)
+            .addInterceptor { chain ->
+                val opening = chain.request().newBuilder()
+                    .removeHeader("Sec-WebSocket-Extensions")
+                    .header("Accept-Encoding", "identity")
+                    .build()
+                val response = oneUpgrade(chain, opening, authorize)
+                val socket = response.socket
+                if (response.code != 101 || socket == null) return@addInterceptor response
+                if (response.headers("Sec-WebSocket-Extensions").isNotEmpty() ||
+                    response.headers("Sec-WebSocket-Protocol").isNotEmpty()
+                ) {
+                    socket.cancel()
+                    runCatching { socket.source.close() }
+                    runCatching { socket.sink.close() }
+                    throw ProtocolException("Unexpected live line negotiation.")
+                }
+                val wrapped = LineSocket(socket)
+                wire = wrapped
+                response.newBuilder().socket(wrapped).build()
+            }.build()
+        webSocket = liveHttp.newWebSocket(Request.Builder().url(url).build(), receiver)
+        if (done.get()) webSocket?.cancel()
+    }
+
+    /** Called only by the line's writer. The grant and text are never queued inside OkHttp. */
+    fun send(authorize: () -> String?) {
+        val socket = wire ?: return cancel()
+        if (done.get()) return
+        try {
+            val text = authorize() ?: return cancel()
+            if (!done.get()) socket.write(text)
+        } catch (_: IOException) {
+            cancel()
+        }
+    }
+
+    fun cancel() {
+        finish { listener.closed() }
+    }
+
+    private inline fun finish(report: () -> Unit) {
+        if (done.compareAndSet(false, true)) {
+            webSocket?.cancel()
+            wire?.cancel()
+            report()
+        }
+    }
+
+    private val receiver = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (!done.get()) listener.opened()
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) = finish { listener.malformed() }
+
+        override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+            if (done.get()) return
+            val text = try {
+                Charsets.UTF_8.newDecoder().decode(bytes.asByteBuffer()).toString()
+            } catch (_: CharacterCodingException) {
+                return finish { listener.malformed() }
+            }
+            listener.text(text)
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = cancel()
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (response != null && response.code != 101) {
+                val body = readRefusal(response)
+                finish { listener.rejected(response.code, body) }
+            } else if (t is ProtocolException) {
+                finish { listener.malformed() }
+            } else {
+                cancel()
+            }
+        }
+    }
+}
+
+/**
+ * The application interceptor replaces OkHttp 5.5.1's retry/follow-up stage for this GET.
+ * The inner interceptor runs after ConnectInterceptor immediately before CallServerInterceptor.
+ * RealWebSocket skips client network interceptors and installs its own EventListener.NONE.
+ */
+private fun oneUpgrade(outer: Interceptor.Chain, request: Request, authorize: () -> LiveOpening?): Response {
+    val call = outer.call() as RealCall
+    val gate = Interceptor { next ->
+        val permitted = authorize()
+        if (permitted == null || permitted.url != next.request().url) throw NotWaited()
+        val withGrant = next.request().newBuilder()
+            .header("Authorization", permitted.authorization)
+            .header("X-Nexus-Speaks", permitted.speaks)
+            .header("X-Nexus-Restore", permitted.restore)
+            .build()
+        next.proceed(withGrant)
+    }
+    val chain = RealInterceptorChain(
+        call, listOf(BridgeInterceptor(), ConnectInterceptor, gate, CallServerInterceptor), 0, null, request,
+    )
+    call.enterNetworkInterceptorExchange(request, true, chain)
+    var failed = true
+    try {
+        if (call.isCanceled()) throw NotWaited()
+        val response = chain.proceed(request)
+        failed = false
+        return response
+    } finally {
+        call.exitNetworkInterceptorExchange(failed)
+    }
+}
+
+private fun readRefusal(response: Response): String = try {
+    val body = Buffer()
+    val source = response.body.source()
+    while (body.size <= REFUSAL_BYTES && source.read(body, REFUSAL_BYTES + 1 - body.size) != -1L) {
+        // Limit the complete refusal before it can reach the machine.
+    }
+    if (body.size > REFUSAL_BYTES) "" else body.readUtf8()
+} catch (_: IOException) {
+    ""
+}
+
+/** RealWebSocket never sends automatically on this line. Its reader still owns the socket lifetime. */
+private class LineSocket(private val delegate: Socket) : Socket {
+    override val source = LiveMessageLimit(delegate.source)
+    override val sink = object : Sink {
+        override fun write(source: Buffer, byteCount: Long) {
+            throw ProtocolException("Unpermitted live frame.")
+        }
+        override fun close() = delegate.sink.close()
+        override fun flush() {}
+        override fun timeout(): Timeout = delegate.sink.timeout()
+    }
+
+    private val writer = WebSocketWriter(
+        true, delegate.sink.buffer(), SecureRandom(), false, false, Long.MAX_VALUE,
+    )
+
+    fun write(text: String) {
+        val bytes = text.encodeUtf8()
+        if (bytes.size > LIVE_MESSAGE_BYTES) throw ProtocolException("Invalid live frame.")
+        writer.writeMessageFrame(1, bytes)
+    }
+
+    override fun cancel() = delegate.cancel()
+}
