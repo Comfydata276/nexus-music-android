@@ -10,6 +10,7 @@ import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -25,6 +26,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -35,6 +37,7 @@ class LiveLineTest {
     private lateinit var http: OkHttpClient
     private val workers = Executors.newCachedThreadPool()
     private val backend = TaskRunner.RealBackend { Thread(it).apply { isDaemon = true } }
+    private val tasks = TaskRunner(backend)
     private val events = LinkedBlockingQueue<String>()
     private val line = LiveLine(object : LiveLine.Listener {
         override fun opened() { events.add("opened") }
@@ -55,7 +58,7 @@ class LiveLineTest {
         val tls = SSLContext.getInstance("TLS").apply { init(keys.keyManagers, trust.trustManagers, null) }
         server = tls.serverSocketFactory.createServerSocket(0, 1, InetAddress.getLoopbackAddress()) as SSLServerSocket
         server.soTimeout = 5000
-        http = nexusHttp(workers, TaskRunner(backend), AtomicInteger(), null).newBuilder()
+        http = nexusHttp(workers, tasks, AtomicInteger(), null).newBuilder()
             .sslSocketFactory(tls.socketFactory, trust.trustManagers[0] as X509TrustManager)
             .build()
     }
@@ -66,13 +69,15 @@ class LiveLineTest {
         server.close()
         workers.shutdown()
         assertTrue(workers.awaitTermination(5, SECONDS))
+        http.connectionPool.evictAll()
+        for (queue in tasks.activeQueues()) assertTrue(queue.idleLatch().await(5, SECONDS))
         backend.shutdown()
     }
 
     private val url: HttpUrl get() = "https://localhost:${server.localPort}/nexus/api/live".toHttpUrl()
     private val authorization = "Bearer " + "ab".repeat(32)
     private fun grant() = LiveOpening(url, authorization, "1,1", "0")
-    private fun open() = line.open(http, workers, url, ::grant)
+    private fun open() = line.open(http, workers, url, authorize = ::grant)
     private fun event() = events.poll(5, SECONDS)
 
     @Test
@@ -101,8 +106,34 @@ class LiveLineTest {
             line.send { """{"heartbeat":{}}""" }
             assertEquals("""{"heartbeat":{}}""", it.clientText())
             line.send { null }
+            it.socket.soTimeout = 300
+            assertThrows(SocketTimeoutException::class.java) { it.input.read() }
+        }
+    }
+
+    @Test
+    fun eligibilityLostAfterAFrameGrantClosesBeforeTheBytesLeave() {
+        val eligible = AtomicBoolean(true)
+        line.open(http, workers, url, eligible::get, ::grant)
+        peer().use {
+            it.upgrade()
+            assertEquals("opened", event())
+            line.send {
+                eligible.set(false)
+                """{"heartbeat":{}}"""
+            }
             assertEquals(-1, it.input.read())
             assertEquals("closed", event())
+        }
+    }
+
+    @Test
+    fun anUnsolicitedExtensionClosesBeforeOpeningTheLine() {
+        open()
+        peer().use {
+            it.upgrade("Sec-WebSocket-Extensions: permessage-deflate\r\n")
+            assertEquals("malformed", event())
+            assertEquals(-1, it.input.read())
         }
     }
 
@@ -124,8 +155,8 @@ class LiveLineTest {
             it.head()
             it.write("HTTP/1.1 $status Test\r\n${header}Connection: close\r\nContent-Length: 2\r\n\r\n{}")
         }
-        assertEquals("rejected $status {}", event())
         assertNoSecondConnection()
+        assertEquals("rejected $status {}", event())
     }
 
     @Test
@@ -229,13 +260,13 @@ class LiveLineTest {
             }
         }
 
-        fun upgrade(): List<String> {
+        fun upgrade(headers: String = ""): List<String> {
             val opening = head()
             val key = opening.single { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }.substringAfter(": ")
             val accept = MessageDigest.getInstance("SHA-1")
                 .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
             write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
-                "Sec-WebSocket-Accept: ${Base64.getEncoder().encodeToString(accept)}\r\n\r\n")
+                "Sec-WebSocket-Accept: ${Base64.getEncoder().encodeToString(accept)}\r\n$headers\r\n")
             return opening
         }
 

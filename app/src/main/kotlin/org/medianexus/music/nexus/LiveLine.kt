@@ -28,6 +28,7 @@ import okhttp3.internal.http.RealInterceptorChain
 import okhttp3.internal.ws.WebSocketWriter
 import okio.Buffer
 import okio.ByteString.Companion.encodeUtf8
+import okio.ForwardingSink
 import okio.Sink
 import okio.Socket
 import okio.Timeout
@@ -56,7 +57,10 @@ internal class LiveLine(private val listener: Listener) {
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var wire: LineSocket? = null
 
-    fun open(http: OkHttpClient, reader: ExecutorService, url: HttpUrl, authorize: () -> LiveOpening?) {
+    fun open(
+        http: OkHttpClient, reader: ExecutorService, url: HttpUrl,
+        stillWanted: () -> Boolean = { true }, authorize: () -> LiveOpening?,
+    ) {
         require(url.isHttps && url.encodedPath == LIVE_PATH && url.query == null &&
             url.fragment == null && url.username.isEmpty() && url.password.isEmpty())
         val liveHttp = http.newBuilder()
@@ -72,7 +76,8 @@ internal class LiveLine(private val listener: Listener) {
                     .removeHeader("Sec-WebSocket-Extensions")
                     .header("Accept-Encoding", "identity")
                     .build()
-                val response = oneUpgrade(chain, opening, authorize)
+                val allowed = { !done.get() && stillWanted() }
+                val response = oneUpgrade(chain, opening, allowed, authorize)
                 val socket = response.socket
                 if (response.code != 101 || socket == null) return@addInterceptor response
                 if (response.headers("Sec-WebSocket-Extensions").isNotEmpty() ||
@@ -83,7 +88,7 @@ internal class LiveLine(private val listener: Listener) {
                     runCatching { socket.sink.close() }
                     throw ProtocolException("Unexpected live line negotiation.")
                 }
-                val wrapped = LineSocket(socket)
+                val wrapped = LineSocket(socket, allowed)
                 wire = wrapped
                 response.newBuilder().socket(wrapped).build()
             }.build()
@@ -96,9 +101,11 @@ internal class LiveLine(private val listener: Listener) {
         val socket = wire ?: return cancel()
         if (done.get()) return
         try {
-            val text = authorize() ?: return cancel()
+            val text = authorize() ?: return
             if (!done.get()) socket.write(text)
-        } catch (_: IOException) {
+        } catch (_: Exception) {
+            cancel()
+        } catch (_: LinkageError) {
             cancel()
         }
     }
@@ -132,7 +139,12 @@ internal class LiveLine(private val listener: Listener) {
             listener.text(text)
         }
 
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = cancel()
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            cancel()
+            // We cancel instead of replying with an ungranted Close. Release OkHttp's
+            // writer allocation even though its graceful-close path won't run.
+            wire?.let { runCatching { it.sink.close() } }
+        }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (response != null && response.code != 101) {
@@ -143,6 +155,12 @@ internal class LiveLine(private val listener: Listener) {
             } else {
                 cancel()
             }
+            // A cancellation can reach the call between receiving 101 and installing
+            // the WebSocket reader. On this network thread it is safe to release both.
+            wire?.let {
+                runCatching { it.source.close() }
+                runCatching { it.sink.close() }
+            }
         }
     }
 }
@@ -152,7 +170,9 @@ internal class LiveLine(private val listener: Listener) {
  * The inner interceptor runs after ConnectInterceptor immediately before CallServerInterceptor.
  * RealWebSocket skips client network interceptors and installs its own EventListener.NONE.
  */
-private fun oneUpgrade(outer: Interceptor.Chain, request: Request, authorize: () -> LiveOpening?): Response {
+private fun oneUpgrade(
+    outer: Interceptor.Chain, request: Request, stillWanted: () -> Boolean, authorize: () -> LiveOpening?,
+): Response {
     val call = outer.call() as RealCall
     val gate = Interceptor { next ->
         val permitted = authorize()
@@ -162,6 +182,7 @@ private fun oneUpgrade(outer: Interceptor.Chain, request: Request, authorize: ()
             .header("X-Nexus-Speaks", permitted.speaks)
             .header("X-Nexus-Restore", permitted.restore)
             .build()
+        if (!stillWanted()) throw NotWaited()
         next.proceed(withGrant)
     }
     val chain = RealInterceptorChain(
@@ -185,32 +206,42 @@ private fun readRefusal(response: Response): String = try {
     while (body.size <= REFUSAL_BYTES && source.read(body, REFUSAL_BYTES + 1 - body.size) != -1L) {
         // Limit the complete refusal before it can reach the machine.
     }
-    if (body.size > REFUSAL_BYTES) "" else body.readUtf8()
+    if (body.size > REFUSAL_BYTES) "" else Charsets.UTF_8.newDecoder().decode(body.readByteString().asByteBuffer()).toString()
 } catch (_: IOException) {
     ""
 }
 
 /** RealWebSocket never sends automatically on this line. Its reader still owns the socket lifetime. */
-private class LineSocket(private val delegate: Socket) : Socket {
+private class LineSocket(private val delegate: Socket, stillWanted: () -> Boolean) : Socket {
     override val source = LiveMessageLimit(delegate.source)
     override val sink = object : Sink {
         override fun write(source: Buffer, byteCount: Long) {
             throw ProtocolException("Unpermitted live frame.")
         }
-        override fun close() = delegate.sink.close()
+        override fun close() = closeWriter()
         override fun flush() {}
         override fun timeout(): Timeout = delegate.sink.timeout()
     }
 
+    private val output = object : ForwardingSink(delegate.sink) {
+        override fun write(source: Buffer, byteCount: Long) {
+            if (!stillWanted()) throw NotWaited()
+            super.write(source, byteCount)
+        }
+    }
     private val writer = WebSocketWriter(
-        true, delegate.sink.buffer(), SecureRandom(), false, false, Long.MAX_VALUE,
+        true, output.buffer(), SecureRandom(), false, false, Long.MAX_VALUE,
     )
 
+    @Synchronized
     fun write(text: String) {
         val bytes = text.encodeUtf8()
         if (bytes.size > LIVE_MESSAGE_BYTES) throw ProtocolException("Invalid live frame.")
         writer.writeMessageFrame(1, bytes)
     }
+
+    @Synchronized
+    private fun closeWriter() = delegate.sink.close()
 
     override fun cancel() = delegate.cancel()
 }

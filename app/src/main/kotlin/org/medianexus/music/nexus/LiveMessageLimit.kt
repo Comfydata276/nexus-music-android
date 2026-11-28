@@ -49,7 +49,7 @@ internal class LiveMessageLimit(input: Source) : Source {
             else -> sizeByte.toLong()
         }
         when (opcode) {
-            8, 10 -> if (!final || length !in 0L..125L) malformed()
+            8 -> if (!final || length !in 0L..125L) malformed()
             0, 1 -> {
                 if (fragmented != (opcode == 0) || length < 0 || length > LIVE_MESSAGE_BYTES - messageBytes) malformed()
                 messageBytes = if (final) 0 else messageBytes + length
