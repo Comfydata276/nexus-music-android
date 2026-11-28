@@ -299,7 +299,7 @@ const val LARGE_TYPE = 1.3f
 fun RecentlyPlayedPage() {
     val ui = LocalUi.current
     val account = ui.account
-    val played by (account?.recentlyPlayed?.state ?: remember { MutableStateFlow(emptyList()) }).collectAsStateWithLifecycle()
+    val played by (account?.recent ?: remember { MutableStateFlow(emptyList()) }).collectAsStateWithLifecycle()
     val playing by ui.player.song.collectAsStateWithLifecycle()
     val marks = rememberDownloadMarks()
     val likedSet = likedSongs()

@@ -184,7 +184,7 @@ private fun QueueList() {
         // where it had got to (Windows' queue panel has the same card, in the same words).
         (sharedElsewhere ?: elsewhere)?.let { there ->
             item(key = "elsewhere", contentType = "elsewhere") {
-                ElsewhereCard(there) {
+                ElsewhereCard(there, shared = sharedElsewhere != null) {
                     if (sharedElsewhere != null) ui.account?.sharingQueue?.continueHere(there) else ui.account?.queueStep?.continueHere()
                 }
             }
@@ -269,7 +269,7 @@ private fun isRowKey(key: Any): Boolean = key is String && (key == "gap" || (key
 /** What another device has been playing, and "Continue here" (Windows' card in its queue
  *  panel: `Player.elsewhere`). */
 @Composable
-private fun ElsewhereCard(there: org.medianexus.music.sync.Elsewhere, onContinue: () -> Unit) {
+private fun ElsewhereCard(there: org.medianexus.music.sync.Elsewhere, shared: Boolean, onContinue: () -> Unit) {
     val colors = Theme.colors
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
@@ -278,7 +278,7 @@ private fun ElsewhereCard(there: org.medianexus.music.sync.Elsewhere, onContinue
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-            BasicText(stringResource(R.string.playing_elsewhere), style = Theme.type.caption.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BasicText(stringResource(if (shared) R.string.continue_from_another else R.string.playing_elsewhere), style = Theme.type.caption.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
             BasicText(
                 if (there.artist.isEmpty()) there.title else stringResource(R.string.elsewhere_song, there.title, there.artist),
                 style = Theme.type.rowDetail.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis,

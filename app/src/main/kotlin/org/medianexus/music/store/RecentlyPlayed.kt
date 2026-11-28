@@ -42,21 +42,7 @@ data class Played(val song: Song, val at: Long)
  */
 class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, private val io: CoroutineDispatcher, private val note: (String) -> Unit = {}, private val now: () -> Long = { System.currentTimeMillis() / 1000 }) {
     private val songs = MutableStateFlow<List<Played>>(emptyList())
-    private val display = MutableStateFlow<List<Played>>(emptyList())
-    private val displayLock = Any()
-    private var shared: List<Played>? = null
-    val state: StateFlow<List<Played>> = display.asStateFlow()
-
-    internal fun showShared(list: List<Played>?) = synchronized(displayLock) {
-        shared = list
-        display.value = list ?: songs.value
-    }
-
-    private fun showLocal() = synchronized(displayLock) {
-        if (shared == null) display.value = songs.value
-    }
-
-    internal fun local(): List<Played> = songs.value
+    val state: StateFlow<List<Played>> = songs.asStateFlow()
     private val writing = Mutex()
     @Volatile private var opened = false
     /** Counts the changes to the list; [written] is the one the file has. */
@@ -97,7 +83,6 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
                 joined.take(HISTORY_LENGTH)
             }
             opened = true
-            showLocal()
             early
         }
         if (early) save()
@@ -122,7 +107,6 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
             }
         }
         if (changed) {
-            showLocal()
             save()
             changedHere()
         }
@@ -174,10 +158,7 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
             changed = list != now
             if (changed) list else now
         }
-        if (changed) {
-            version++
-            showLocal()
-        }
+        if (changed) version++
         sure()
         return changed
     }

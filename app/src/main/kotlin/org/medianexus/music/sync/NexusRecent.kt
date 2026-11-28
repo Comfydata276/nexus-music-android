@@ -24,32 +24,38 @@ internal class NexusRecent(
     private val history: RecentlyPlayed,
     private val songs: suspend (List<String>, Boolean) -> Map<String, Song>,
     private val person: String,
+    private val checkedAllowed: () -> Boolean,
+    private val publish: (List<Played>) -> Unit,
 ) {
     private val publishing = Mutex()
-    private var checkedLife: JournalScope? = null
+    private var visibleLife: JournalScope? = null
     private var watermark: JsonPrimitive? = null
 
     suspend fun refreshLocal() {
-        val scope = recording.scope()?.takeIf { it.person == person }
+        val scope = localLife()
         publishing.withLock {
-            if (scope != checkedLife) {
-                checkedLife = null
+            if (localLife() != scope) return
+            if (scope != visibleLife) {
+                visibleLife = scope
                 watermark = null
-                history.showShared(emptyList())
-            } else if (watermark != null) return
+                publish(emptyList())
+            } else if (watermark != null && checkedAllowed()) return
+            watermark = null
         }
         val rows = scope?.let { recording.recent(it) } ?: return
         val projection = resolve(rows, online = false)
         publishing.withLock {
-            if (recording.scope() == scope && watermark == null) history.showShared(projection)
+            if (localLife() == scope && visibleLife == scope && watermark == null) publish(projection)
         }
     }
+
+    private fun localLife() = recording.scope()?.takeIf { it.person == person }
 
     suspend fun fetch(fetch: SharingFetch): JsonPrimitive? = record.working {
         val scope = fetch.scope
         val life = scope.journalScope() ?: return@working null
         val still = record.networkGuard(scope)
-        val previous = publishing.withLock { watermark.takeIf { checkedLife == life } }
+        val previous = publishing.withLock { watermark.takeIf { visibleLife == life } }
         val reply = record.request("recent_read", scope, still) { put("cursor", previous ?: JsonNull) } ?: return@working null
         val page = record.answer("recent_read", scope, reply) ?: return@working null
         val revision = page["revision"] as? JsonPrimitive ?: return@working null
@@ -58,9 +64,9 @@ internal class NexusRecent(
         val projection = resolve(rows, online = true)
         publishing.withLock {
             if (!still() || recording.scope() != life) return@withLock null
-            checkedLife = life
+            visibleLife = life
             watermark = revision
-            history.showShared(projection)
+            publish(projection)
             revision
         }
     }
@@ -72,7 +78,7 @@ internal class NexusRecent(
             val at = (start["at_ms"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
             song to at
         }
-        val found = history.local().associate { it.song.id to it.song }.toMutableMap()
+        val found = history.state.value.associate { it.song.id to it.song }.toMutableMap()
         found.putAll(songs(starts.map { it.first }.distinct().filterNot(found::containsKey), online))
         return starts.mapNotNull { (song, at) -> found[song]?.let { Played(it, at / 1000) } }
     }

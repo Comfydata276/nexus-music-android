@@ -50,7 +50,8 @@ internal class NexusQueue(
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     internal class Press(val at: Long, val elapsed: Long, val seen: JsonPrimitive)
-    @Volatile private var press: Press? = null
+    private class LocalChoice(val press: Press?)
+    @Volatile private var localChoice = LocalChoice(null)
     private val read = Mutex()
     private val sending = Mutex()
     private val random = SecureRandom()
@@ -58,8 +59,11 @@ internal class NexusQueue(
     private val offerLock = Any()
     private val offered = MutableStateFlow<Elsewhere?>(null)
     val elsewhere = offered.asStateFlow()
-    private data class Offer(val scope: AppScope, val revision: JsonPrimitive, val queue: JsonObject, val slots: List<Song?>)
-    private var offer: Offer? = null
+    private data class Offer(
+        val scope: AppScope, val revision: JsonPrimitive, val queue: JsonObject,
+        val slots: List<Song?>, val beforeChoice: LocalChoice,
+    )
+    @Volatile private var offer: Offer? = null
     @Volatile private var readStarted: Long? = null
     private data class LosingSave(val scope: AppScope, val revision: ULong, val after: Long)
     private val losing = java.util.concurrent.atomic.AtomicReference<LosingSave?>()
@@ -87,10 +91,7 @@ internal class NexusQueue(
     }
 
     fun claimed(choice: Press?) {
-        synchronized(offerLock) {
-            dismiss()
-            press = choice
-        }
+        localChoice = LocalChoice(choice)
         changed()
     }
 
@@ -118,20 +119,25 @@ internal class NexusQueue(
         clearOffer()
     }
 
+    private fun dismissOvertakenOffer() = synchronized(offerLock) {
+        if (offer?.let { it.beforeChoice !== localChoice } == true) dismiss()
+    }
+
     private fun offerAllowed(scope: AppScope): Boolean =
         enabled() && nexus.appSession.value?.scope == scope &&
             nexus.sharingSession.value?.let { it.scope == scope && (!it.app.verified || it.capable) } == true
 
     fun continueHere(expected: Elsewhere) {
-        val held = synchronized(offerLock) {
-            if (offered.value !== expected) return
-            val current = offer?.takeIf { offerAllowed(it.scope) } ?: return
-            dismiss()
-            current
-        }
+        if (offered.value !== expected || offer?.beforeChoice !== localChoice) return
         val asked = Choices.take()
         val pickedAt = atPress()
         scope.launch(Dispatchers.Default) {
+            val held = synchronized(offerLock) {
+                if (offered.value !== expected || !Choices.stands(asked)) return@launch
+                val current = offer?.takeIf { it.beforeChoice === localChoice && offerAllowed(it.scope) } ?: return@launch
+                dismiss()
+                current
+            }
             record.working {
                 val allowed = { offerAllowed(held.scope) && Choices.stands(asked) }
                 if (!allowed()) return@working null
@@ -177,7 +183,8 @@ internal class NexusQueue(
             seen = Read(scope, revision, began)
             changed()
             val choiceThen = Choices.latest
-            val pressThen = press
+            val choiceOfQueue = localChoice
+            dismissOvertakenOffer()
             val here = step.observeSharing()
             val saved = saver.snapshot(files)
             val local = localWire(saved, here?.state)
@@ -199,7 +206,7 @@ internal class NexusQueue(
                 val ids = ids(queue) ?: return@let null
                 val found = songs(ids.distinct(), true)
                 val rows = ids.map { found[it]?.takeIf { song -> song.radioUrl.isEmpty() } }
-                Offer(scope, revision, queue, rows)
+                Offer(scope, revision, queue, rows, choiceOfQueue)
             }
             val preview = next?.let {
                 val picked = pickup(it.queue, it.slots.map { song -> song?.takeIf(playable) })
@@ -207,7 +214,7 @@ internal class NexusQueue(
                 it.slots.firstOrNull { song -> song?.id == id }
             }
             synchronized(offerLock) {
-                if (!allowed() || press !== pressThen || !Choices.stands(choiceThen)) return@synchronized
+                if (!allowed() || localChoice !== choiceOfQueue || !Choices.stands(choiceThen)) return@synchronized
                 if (next == null || preview == null || (revision.content.toULongOrNull() ?: 0uL) <= dismissed) {
                     clearOffer()
                 } else {
@@ -219,10 +226,12 @@ internal class NexusQueue(
         }
 
     private suspend fun save() {
+        dismissOvertakenOffer()
         if (!profile.cutOver || !enabled()) return
         val localAllowed = { profile.cutOver && enabled() }
         val owner = phone.keptOwner(localAllowed) ?: return
-        val latest = press
+        val choiceOfQueue = localChoice
+        val latest = choiceOfQueue.press
         val state = step.observeSharing()
         val saved = saver.snapshot(files)
         val turn = nexus.sharingSession.value?.let { record.turn(it.scope) }
@@ -234,15 +243,15 @@ internal class NexusQueue(
             return
         }
         val claim = if (latest != null && savedPress !== latest) {
-            if (state == null || press !== latest) return
+            if (state == null || localChoice !== choiceOfQueue) return
             val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
             val id = newId()
             val next = SavedSharingClaim(owner, id, pending)
-            if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && press === latest }) {
-                if (press === latest && step.here === state.here) later(100)
+            if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && localChoice === choiceOfQueue }) {
+                if (localChoice === choiceOfQueue && step.here === state.here) later(100)
                 return
             }
-            if (saver.snapshot(files)?.sharingClaim != next || press !== latest) return
+            if (saver.snapshot(files)?.sharingClaim != next || localChoice !== choiceOfQueue) return
             savedPress = latest
             choice = id
             lastSend = Long.MIN_VALUE
@@ -280,7 +289,7 @@ internal class NexusQueue(
         val snapshot = saver.snapshot(files)?.takeIf { it.sharingClaim == claim } ?: return
         val local = localWire(snapshot, current?.state) ?: return
         val permit = {
-            allowed() && press === latest && step.here === current?.here &&
+            allowed() && localChoice === choiceOfQueue && step.here === current?.here &&
                 (current == null || current.here.sharingStill(current.state.revision, current.state.cursor))
         }
         val capture = work("capture") {
@@ -295,7 +304,7 @@ internal class NexusQueue(
         val sent = elapsed()
         val reply = nexus.postFeature(scope, post, permit) as? FeatureResult.Checked ?: return
         if (reply.status != 200) return
-        val finished = phone.finishQueue(turn.owner, scope, reply) { allowed() && press === latest } ?: return
+        val finished = phone.finishQueue(turn.owner, scope, reply) { allowed() && localChoice === choiceOfQueue } ?: return
         record.changed()
         when (finished.number("after")?.contentOrNull) {
             "stored" -> {

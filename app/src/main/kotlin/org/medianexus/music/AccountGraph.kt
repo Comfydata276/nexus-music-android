@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.medianexus.music.downloads.Catalogue
@@ -235,6 +237,13 @@ class AccountGraph(
 
     /** The last hundred songs played (Windows' `history.json`). */
     val recentlyPlayed = org.medianexus.music.store.RecentlyPlayed(File(account.dirs.data, "history.json"), scope, io, note = wiring?.note ?: {})
+    // The local history keeps its existing player-facing writer. The shared view is combined off the player.
+    private val recentProjection = if (wiring?.sharing != null && sharingProfile != null)
+        MutableStateFlow<List<org.medianexus.music.store.Played>?>(null) else null
+    val recent = recentProjection?.let { projection ->
+        kotlinx.coroutines.flow.combine(recentlyPlayed.state, projection) { local, checked -> checked ?: local }
+            .stateIn(CoroutineScope(scope.coroutineContext + Dispatchers.Default), SharingStarted.Eagerly, recentlyPlayed.state.value)
+    } ?: recentlyPlayed.state
 
     /** Every play that counted, and when, for "Your stats" and the mixes (Windows'
      *  `plays.log`; see [org.medianexus.music.store.PlayLog]). */
@@ -427,7 +436,7 @@ class AccountGraph(
 
     /** The "Made for you" mixes, kept up to date off the main thread (see [org.medianexus.music.library.MixBook]). */
     val mixes = org.medianexus.music.library.MixBook(
-        scope, copy.state, likes.liked, likes.known, recentlyPlayed.state, ruleMixes.state,
+        scope, copy.state, likes.liked, likes.known, recent, ruleMixes.state,
         took = { mixes, songs, millis -> if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusMixes", "$mixes mixes from $songs songs in ${"%.1f".format(millis)} ms") },
     )
 
@@ -467,7 +476,13 @@ class AccountGraph(
             current = { !closed && side.current() }, note = wiring?.note ?: {})
     }
     private val recentSync = sharing?.let { side ->
-        recordSync?.let { org.medianexus.music.sync.NexusRecent(it, side.recording, recentlyPlayed, { ids, online -> sharingSongs(ids, online) }, account.nexusPerson) }
+        val record = recordSync ?: return@let null
+        val projection = recentProjection ?: return@let null
+        org.medianexus.music.sync.NexusRecent(
+            record, side.recording, recentlyPlayed, { ids, online -> sharingSongs(ids, online) }, account.nexusPerson,
+            checkedAllowed = { side.nexus.sharingSession.value?.scope?.let(record::active) == true },
+            publish = { projection.value = it },
+        )
     }
     internal val sharingQueue = sharing?.let { side ->
         if (!BuildConfig.NEXUS_LIVE || recordSync == null || sharingProfile == null || queueStep == null) return@let null
@@ -478,8 +493,8 @@ class AccountGraph(
         )
     }
 
-    internal enum class SharingPause { OFFLINE, BUILD, HELLO, UNAVAILABLE }
-    internal val sharingPaused = MutableStateFlow<SharingPause?>(null)
+    internal enum class SharingMode { LEGACY, NEXUS, OFFLINE, BUILD, HELLO, UNAVAILABLE }
+    internal val sharingMode = MutableStateFlow(SharingMode.LEGACY)
 
     internal fun sharingEnabled(scope: org.medianexus.music.nexus.AppScope): Boolean = recordSync?.active(scope) == true
 
@@ -516,10 +531,10 @@ class AccountGraph(
             var wasFront = false
             kotlinx.coroutines.flow.combine(
                 side.nexus.sharingSession,
-                settings.map { it.sync to it.syncOffs }.distinctUntilChanged(),
+                settings.map { Triple(it.sync, it.syncOffs, it.offline) }.distinctUntilChanged(),
                 front,
             ) { turn, setting, inFront -> Triple(turn, setting, inFront) }.collect { (turn, setting, inFront) ->
-                val (on, offs) = setting
+                val (on, offs, offline) = setting
                 val scopeNow = turn?.scope
                 sharingQueue?.scopeChanged(scopeNow.takeUnless { turn?.app?.verified == true && !turn.capable })
                 val wasActive = last == turn && lastOffs == offs
@@ -529,13 +544,14 @@ class AccountGraph(
                     }
                     if (inFront && !wasFront && record.active(turn.scope)) side.nexus.refreshSharing(turn.scope)
                 }
-                sharingPaused.value = when {
-                    !profile.cutOver || !on -> null
-                    !BuildConfig.NEXUS_LIVE -> SharingPause.BUILD
-                    settings.value.offline -> SharingPause.OFFLINE
-                    turn?.app?.verified != true -> SharingPause.HELLO
-                    !turn.capable -> SharingPause.UNAVAILABLE
-                    else -> null
+                sharingMode.value = when {
+                    !profile.cutOver -> SharingMode.LEGACY
+                    !on -> SharingMode.NEXUS
+                    !BuildConfig.NEXUS_LIVE -> SharingMode.BUILD
+                    offline -> SharingMode.OFFLINE
+                    turn?.app?.verified != true -> SharingMode.HELLO
+                    !turn.capable -> SharingMode.UNAVAILABLE
+                    else -> SharingMode.NEXUS
                 }
                 if (profile.cutOver) {
                     recentSync?.refreshLocal()

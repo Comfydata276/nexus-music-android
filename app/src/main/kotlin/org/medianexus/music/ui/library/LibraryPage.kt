@@ -174,7 +174,7 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
             }
             // The last hundred songs played, under Liked songs (Windows has it beside the queue).
             item(key = "recent", contentType = "row") {
-                val played = ui.account?.recentlyPlayed?.state?.collectAsStateWithLifecycle()?.value.orEmpty()
+                val played = ui.account?.recent?.collectAsStateWithLifecycle()?.value.orEmpty()
                 ListRow(stringResource(R.string.recently_played), songCount(res, played.size), onClick = { ui.open(Route.RecentlyPlayed) }) {
                     Box(
                         Modifier.size(56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.rowCoverRadius)).background(Theme.colors.raised),

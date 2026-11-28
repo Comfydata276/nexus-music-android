@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.medianexus.music.AccountGraph.SharingMode
 import org.medianexus.music.BuildConfig
 import org.medianexus.music.Graph
 import kotlinx.coroutines.launch
@@ -265,15 +266,19 @@ private fun Account(graph: Graph) {
     // is kept, and shared once the clock is right.
     val account by graph.accounts.state.collectAsStateWithLifecycle()
     val clockWrong by (account?.step?.clockWrong ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
-    val pause by (account?.sharingPaused ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsStateWithLifecycle()
-    val words = when (pause) {
-        org.medianexus.music.AccountGraph.SharingPause.OFFLINE -> stringResource(R.string.sharing_offline)
-        org.medianexus.music.AccountGraph.SharingPause.BUILD -> stringResource(R.string.sharing_build)
-        org.medianexus.music.AccountGraph.SharingPause.HELLO -> stringResource(R.string.sharing_hello)
-        org.medianexus.music.AccountGraph.SharingPause.UNAVAILABLE -> stringResource(R.string.sharing_unavailable)
-        null -> if (clockWrong && settings.sync) stringResource(R.string.keep_in_step_clock) else ""
+    val mode by (account?.sharingMode ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow(SharingMode.LEGACY)
+    }).collectAsStateWithLifecycle()
+    val words = when (mode) {
+        SharingMode.OFFLINE -> stringResource(R.string.sharing_offline)
+        SharingMode.BUILD -> stringResource(R.string.sharing_build)
+        SharingMode.HELLO -> stringResource(R.string.sharing_hello)
+        SharingMode.UNAVAILABLE -> stringResource(R.string.sharing_unavailable)
+        SharingMode.LEGACY -> if (clockWrong && settings.sync) stringResource(R.string.keep_in_step_clock) else ""
+        SharingMode.NEXUS -> ""
     }
-    SettingRow(inStep, listOf(stringResource(R.string.keep_in_step_detail), words).filter { it.isNotBlank() }.joinToString(" ")) {
+    val detail = if (mode == SharingMode.LEGACY) R.string.keep_in_step_detail else R.string.keep_in_step_nexus_detail
+    SettingRow(inStep, listOf(stringResource(detail), words).filter { it.isNotBlank() }.joinToString(" ")) {
         Toggle(settings.sync, { on -> graph.settings.update { it.copy(sync = on) } }, inStep)
     }
 }
