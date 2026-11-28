@@ -110,6 +110,10 @@ object Belongs {
     /** The shared choices in these settings are this account's. */
     fun ready(settings: Settings, account: String): Boolean = settings.sharedFor == account && settings.stepMark >= MARK
 
+    /** The adopted choices and this account's exact waiting-change tag. */
+    internal fun seedChoices(settings: Settings, account: String): Pair<JsonElement, String>? =
+        if (ready(settings, account)) Chosen.choices(settings) to account else null
+
     /**
      * Makes the shared choices in the settings this account's (`account`: its storage key;
      * `dataOf` gives an account's own data folder). Off the main thread: it reads and writes

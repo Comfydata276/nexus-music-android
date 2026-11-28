@@ -128,6 +128,12 @@ impl FeatureScope {
         RequestHead { speaks: SPEAKS, restore: self.restore }
     }
 
+    pub(crate) fn owns_write_scope(&self, scope: nexus_core::nexus::write::Scope) -> bool {
+        scope.account.get() == self.account
+            && BackendId::from_hex(&self.backend) == Some(scope.backend)
+            && scope.restore == self.restore
+    }
+
     pub(crate) fn owns(&self, stamp: &Stamp) -> bool {
         stamp.account.get() == self.account
             && BackendId::from_hex(&self.backend) == Some(stamp.backend)

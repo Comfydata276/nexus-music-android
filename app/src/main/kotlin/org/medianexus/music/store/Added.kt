@@ -236,6 +236,13 @@ class Added(
         return Core.notesShared(HashMap(lists), playlists)
     }
 
+    /** The adopted account's local notes, with a failed read distinct from an empty file. */
+    @Synchronized
+    internal fun seedNotes(): AddedNotes? {
+        load()
+        return if (unreadable || damaged) null else HashMap(lists)
+    }
+
     /**
      * Takes in notes from other devices (the core's `notes::take`), **and has them on the
      * disk before it returns**: an exchange is done only when what it took in is kept.

@@ -13,9 +13,12 @@ use nexus_core::nexus::{queue, record};
 use crate::call_private;
 use crate::client::FeatureScope;
 
+mod record_state;
+
 #[derive(Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 enum Input {
+    RecordState { turn: record_state::Turn },
     RecordRead { scope: FeatureScope, cursor: record::Cursor },
     QueueRead { scope: FeatureScope, clock: Option<ClockReport> },
     RecentRead { scope: FeatureScope, cursor: Option<u64> },
@@ -41,9 +44,13 @@ struct ClockReport {
 }
 
 impl ClockReport {
-    fn checked(self) -> Result<queue::ClockReport, BadMessage> {
+    fn reading(self) -> Result<queue::ClockReading, BadMessage> {
         let sample = queue::ClockSample::new(self.min_offset, self.max_offset).ok_or(BadMessage::Form)?;
-        Ok(queue::ClockReading { sample, age_seconds: self.age_seconds }.into())
+        Ok(queue::ClockReading { sample, age_seconds: self.age_seconds })
+    }
+
+    fn checked(self) -> Result<queue::ClockReport, BadMessage> {
+        Ok(self.reading()?.into())
     }
 }
 
@@ -77,6 +84,7 @@ fn answer<T: Serialize>(scope: &FeatureScope, reply: Reply<T>) -> Result<Value, 
 
 fn run(input: Input) -> Result<Value, BadMessage> {
     match input {
+        Input::RecordState { turn } => record_state::step(turn),
         Input::RecordRead { scope, cursor } => {
             let body = account::encode(&record::ReadRequest { head: scope.head(), cursor })?;
             post(SharingPost::Read(Kind::Record), body.bytes())
@@ -93,7 +101,14 @@ fn run(input: Input) -> Result<Value, BadMessage> {
         Input::Answer { scope, route, status, body } => {
             let body = body.as_bytes();
             match route {
-                Route::RecordRead => answer(&scope, account::read_reply::<record::Page>(status, body)?),
+                Route::RecordRead => {
+                    let page = checked(&scope, account::read_reply::<record::Page>(status, body)?)?;
+                    let next = page.more.then(|| {
+                        let after = page.rows.last().map_or(page.window.after, |row| row.revision.get());
+                        record::Cursor::Continue(record::Window { after, ..page.window })
+                    });
+                    Ok(json!({ "page": page, "next_cursor": next }))
+                }
                 Route::RecordWrite => answer(&scope, account::read_reply::<record::WriteAnswer>(status, body)?),
                 Route::QueueRead => answer(&scope, account::read_reply::<queue::ReadAnswer>(status, body)?),
                 Route::QueueSave => answer(&scope, account::read_reply::<queue::SaveAnswer>(status, body)?),

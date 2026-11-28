@@ -1,0 +1,524 @@
+//! The record portion of the phone's durable sharing state. Each transition
+//! returns a replacement that the caller keeps atomically before using its result.
+use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU64;
+
+use nexus_core::nexus::account::{AccountId, DeviceId};
+use nexus_core::nexus::proto::BackendId;
+use nexus_core::nexus::write::{Scope, Stream};
+use nexus_core::notes::{Note, Notes};
+use nexus_core::step::{Change, Choices};
+use nexus_core::sync::ListPrefs;
+use serde_json::value::RawValue;
+
+use super::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Owner {
+    backend: String,
+    account: u64,
+    device: u64,
+    restore: u64,
+}
+
+impl Owner {
+    fn scope(&self) -> Result<Scope, BadMessage> {
+        Ok(Scope {
+            backend: BackendId::from_hex(&self.backend).ok_or(BadMessage::Form)?,
+            account: AccountId::new(self.account).ok_or(BadMessage::Form)?,
+            device: DeviceId::new(self.device).ok_or(BadMessage::Form)?,
+            restore: self.restore,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    stream: Box<RawValue>,
+    pending: Vec<Box<RawValue>>,
+    held: Vec<Held>,
+    seed: Seed,
+    revision: Option<u64>,
+    observed: u64,
+    items: Vec<KeptVersion>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Held {
+    edit: Box<RawValue>,
+    reason: record::Refused,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptVersion {
+    edit: Box<RawValue>,
+    device: u64,
+    restore: u64,
+    number: NonZeroU64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Seed {
+    #[default]
+    WaitingForLocal,
+    Pending { remaining: usize, held: bool },
+    Complete,
+}
+
+struct State {
+    stream: Stream,
+    outbox: record::Outbox,
+    held: Vec<Held>,
+    seed: Seed,
+    replica: record::Replica,
+}
+
+impl Kept {
+    fn open(self, scope: Scope) -> Result<State, BadMessage> {
+        let stream = account::read::<Stream>(self.stream.get().as_bytes())?;
+        let pending = self.pending.into_iter()
+            .map(|raw| account::read::<record::Edit>(raw.get().as_bytes()))
+            .collect::<Result<VecDeque<_>, _>>()?;
+        let old = stream.scope();
+        let mut outbox = record::Outbox::restore(old, pending);
+        // Core validates identity and restore direction before carrying pending edits.
+        outbox.carry(scope)?;
+        if self.items.len() > record::MAX_ITEMS
+            || matches!(self.seed, Seed::Pending { remaining, .. } if remaining > outbox.pending().len())
+        {
+            return Err(BadMessage::Form);
+        }
+        let mut replica = record::Replica::new(scope);
+        let stream = if old == scope {
+            replica.revision = self.revision;
+            replica.observed = self.observed;
+            for version in self.items {
+                let edit = account::read::<record::Edit>(version.edit.get().as_bytes())?;
+                let version = record::Version {
+                    edit: record::Edit::new(edit.changed_at(), edit.item().clone())?,
+                    device: DeviceId::new(version.device).ok_or(BadMessage::Form)?,
+                    restore: version.restore,
+                    number: version.number,
+                };
+                if replica.items.insert(version.edit.item().key(), version).is_some() {
+                    return Err(BadMessage::Form);
+                }
+            }
+            stream
+        } else {
+            Stream::new(scope)
+        };
+        Ok(State { stream, outbox, held: self.held, seed: self.seed, replica })
+    }
+}
+
+impl State {
+    fn new(scope: Scope) -> Self {
+        Self {
+            stream: Stream::new(scope),
+            outbox: record::Outbox::new(scope),
+            held: Vec::new(),
+            seed: Seed::WaitingForLocal,
+            replica: record::Replica::new(scope),
+        }
+    }
+
+    fn kept(&self) -> Value {
+        json!({
+            "stream": self.stream,
+            "pending": self.outbox.pending(),
+            "held": self.held,
+            "seed": self.seed,
+            "revision": self.replica.revision,
+            "observed": self.replica.observed,
+            "items": self.replica.items.values().collect::<Vec<_>>()
+        })
+    }
+
+    fn seed(&mut self, local: Local, enabled: bool) -> Result<(), BadMessage> {
+        if !matches!(self.seed, Seed::WaitingForLocal) {
+            return Ok(());
+        }
+        let owner = record::SeedMark::from(self.outbox.scope());
+        let start = record::LocalSeed {
+            agreed_owner: local.choices_owned.then_some(owner),
+            added_owner: local.added_owned.then_some(owner),
+            choices: &local.choices,
+            added: &local.added,
+            legacy_account: local.waiting_tag.as_deref().map(|tag| record::AdoptedLogin { owner, tag }),
+            now: local.now,
+        };
+        let seeded = self.outbox.bootstrap(None, enabled, Some(start)).map_err(|error| match error {
+            record::SeedError::TooMany => BadMessage::TooLarge,
+            record::SeedError::Invalid(why) => why,
+            _ => BadMessage::Form,
+        })?.is_some();
+        if seeded {
+            let remaining = self.outbox.pending().len();
+            self.seed = if remaining == 0 { Seed::Complete } else { Seed::Pending { remaining, held: false } };
+        }
+        Ok(())
+    }
+
+    fn apply_read(&mut self, scope: &FeatureScope, base: ReadBase, replies: Vec<ReadAnswer>) -> Result<(), BadMessage> {
+        let mut start = record::Replica::new(self.outbox.scope());
+        start.revision = base.revision;
+        start.observed = base.observed;
+        let mut catch_up = record::CatchUp::new(&start);
+        let count = replies.len();
+        if count == 0 {
+            return Err(BadMessage::Form);
+        }
+        for (index, answer) in replies.into_iter().enumerate() {
+            let page = checked(scope, account::read_reply::<record::Page>(answer.status, answer.body.as_bytes())?)?;
+            if catch_up.take(page, &mut self.replica)? != (index + 1 == count) {
+                return Err(BadMessage::Form);
+            }
+        }
+        Ok(())
+    }
+
+    fn local_choice(&mut self, at: i64, change: Change) -> Result<(), BadMessage> {
+        fn list(item: Option<&record::Item>) -> ListPrefs {
+            match item {
+                Some(record::Item::List { shuffle, sort, descending, sort_chosen, .. }) => ListPrefs {
+                    shuffle: *shuffle,
+                    sort: *sort as usize,
+                    descending: *descending,
+                    sort_chosen: *sort_chosen,
+                    at: 0,
+                },
+                _ => ListPrefs::default(),
+            }
+        }
+        let key = match &change {
+            Change::Pin(id) | Change::Unpin(id) => record::Key::Pin(id.clone()),
+            Change::Theme(_) => record::Key::Theme,
+            Change::Shuffle { key, .. } | Change::Sort { key, .. } | Change::Usual { key } => record::Key::List(key.clone()),
+        };
+        let before = self.outbox.visible(&key, self.replica.items.get(&key));
+        let item = match change {
+            Change::Pin(key) => {
+                if matches!(before, Some(record::Item::Pin { rank: Some(_), .. })) {
+                    return Ok(());
+                }
+                let max = self.replica.items.values().map(|v| v.edit.item())
+                    .chain(self.outbox.pending().iter().map(record::Edit::item))
+                    .filter_map(|item| match item {
+                        record::Item::Pin { rank, .. } => *rank,
+                        _ => None,
+                    }).max();
+                let rank = max.map_or(Some(0), |rank| rank.checked_add(1)).ok_or(BadMessage::Form)?;
+                record::Item::Pin { key, rank: Some(rank) }
+            }
+            Change::Unpin(key) => record::Item::Pin { key, rank: None },
+            Change::Theme(name) => record::Item::Theme { name },
+            Change::Shuffle { key, on } => {
+                let prefs = list(before);
+                record::Item::List { key, shuffle: on, sort: prefs.sort as u32, descending: prefs.descending, sort_chosen: prefs.sort_chosen }
+            }
+            Change::Sort { key, sort, descending } => {
+                record::Item::List {
+                    key, shuffle: list(before).shuffle, sort: u32::try_from(sort).map_err(|_| BadMessage::Form)?,
+                    descending, sort_chosen: true,
+                }
+            }
+            Change::Usual { key } => record::Item::List { key, shuffle: false, sort: 0, descending: false, sort_chosen: false },
+        };
+        self.outbox.push(record::Edit::new(at, item)?);
+        Ok(())
+    }
+
+    fn shown(&self) -> Value {
+        // Partition the FIFO without changing order. Overlay each key with the
+        // core's conflict rule without rescanning every pending edit for each row.
+        let mut pending: BTreeMap<_, VecDeque<_>> = BTreeMap::new();
+        for edit in self.outbox.pending() {
+            pending.entry(edit.item().key()).or_default().push_back(edit.clone());
+        }
+        for key in self.replica.items.keys() {
+            pending.entry(key.clone()).or_default();
+        }
+        let mut pins = Vec::new();
+        let mut theme = None;
+        let mut lists = BTreeMap::new();
+        let mut dates = Notes::new();
+        for (key, group) in pending {
+            let outbox = record::Outbox::restore(self.outbox.scope(), group);
+            let before = self.replica.items.get(&key);
+            let Some(item) = outbox.visible(&key, before) else { continue };
+            let at = before.filter(|v| std::ptr::eq(item, v.edit.item())).map(|v| v.edit.changed_at())
+                .or_else(|| outbox.pending().iter().find(|e| std::ptr::eq(item, e.item())).map(record::Edit::changed_at))
+                .unwrap_or_default();
+            match item {
+                record::Item::Pin { .. } => pins.push(item.clone()),
+                record::Item::Theme { name } => theme = Some(name.clone()),
+                record::Item::List { key, shuffle, sort, descending, sort_chosen } => {
+                    lists.insert(key.clone(), ListPrefs {
+                        shuffle: *shuffle, sort: *sort as usize, descending: *descending, sort_chosen: *sort_chosen, at,
+                    });
+                }
+                record::Item::Dates { playlist, song, dates: times } => {
+                    dates.entry(playlist.clone()).or_default().insert(song.clone(), Note { times: times.clone(), at });
+                }
+            }
+        }
+        let ordered = (!pins.is_empty()).then(|| record::pin_order(&pins));
+        json!({ "pins": ordered, "theme": theme, "lists": lists, "dates": dates })
+    }
+
+    fn record_receipt(&mut self, scope: &FeatureScope, status: u16, body: &str) -> Result<&'static str, BadMessage> {
+        let reply = account::read_reply::<record::WriteAnswer>(status, body.as_bytes())?;
+        let answer = checked(scope, reply)?;
+        let disposition = self.outbox.finish(&mut self.stream, &mut self.replica, answer)?;
+        let (word, terminal, refused) = match disposition {
+            record::Disposition::Confirmed => ("confirmed", true, false),
+            record::Disposition::WaitForClock => ("wait_for_clock", false, false),
+            record::Disposition::ReserveAgain => ("reserve_again", false, false),
+            record::Disposition::Hold { edit, reason } => {
+                let edit = serde_json::value::to_raw_value(&edit).map_err(|_| BadMessage::Form)?;
+                self.held.push(Held { edit, reason });
+                ("held", true, true)
+            }
+        };
+        if terminal && let Seed::Pending { remaining, held } = &mut self.seed && *remaining != 0 {
+            *remaining -= 1;
+            *held |= refused;
+            if *remaining == 0 && !*held {
+                self.seed = Seed::Complete;
+            }
+        }
+        Ok(word)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Local {
+    choices: Choices,
+    choices_owned: bool,
+    added: Notes,
+    added_owned: bool,
+    waiting_tag: Option<String>,
+    now: i64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Turn {
+    owner: Owner,
+    state: Option<Kept>,
+    work: Work,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Work {
+    Open,
+    Shown,
+    OpenRead,
+    ApplyRead { scope: FeatureScope, base: ReadBase, replies: Vec<ReadAnswer> },
+    Choice { at: i64, change: crate::ChangeIn },
+    Seed { local: Local, enabled: bool },
+    Edit { edit: Box<RawValue> },
+    Reserve { sent_at: i64 },
+    Finish { scope: FeatureScope, status: u16, body: String },
+}
+
+#[derive(Deserialize)]
+struct ReadBase {
+    revision: Option<u64>,
+    observed: u64,
+}
+
+#[derive(Deserialize)]
+struct ReadAnswer {
+    status: u16,
+    body: String,
+}
+
+pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessage> {
+    let scope = owner.scope()?;
+    let mut state = match state {
+        None => State::new(scope),
+        Some(kept) => kept.open(scope)?,
+    };
+    let result = match work {
+        Work::Open => Value::Null,
+        Work::Shown => state.shown(),
+        Work::OpenRead => json!({
+            "revision": state.replica.revision, "observed": state.replica.observed
+        }),
+        Work::ApplyRead { scope: feature, base, replies } => {
+            if !feature.owns_write_scope(scope) {
+                return Err(BadMessage::Form);
+            }
+            state.apply_read(&feature, base, replies)?;
+            state.shown()
+        }
+        Work::Choice { at, change } => {
+            state.local_choice(at, change.into())?;
+            Value::Null
+        }
+        Work::Seed { local, enabled } => {
+            state.seed(local, enabled)?;
+            Value::Null
+        }
+        Work::Edit { edit } => {
+            state.outbox.push(account::read::<record::Edit>(edit.get().as_bytes())?);
+            Value::Null
+        }
+        Work::Reserve { sent_at } => {
+            let write = state.outbox.prepare(&mut state.stream).map_err(|_| BadMessage::Form)?;
+            match write {
+                None => Value::Null,
+                Some(write) => {
+                    let head = account::RequestHead { speaks: nexus_core::nexus::proto::SPEAKS, restore: scope.restore };
+                    let body = account::encode(&record::WriteRequest { head, write, sent_at })?;
+                    post(SharingPost::RecordWrite, body.bytes())?
+                }
+            }
+        }
+        Work::Finish { scope: feature, status, body } => {
+            if !feature.owns_write_scope(scope) {
+                return Err(BadMessage::Form);
+            }
+            json!(state.record_receipt(&feature, status, &body)?)
+        }
+    };
+    Ok(json!({ "state": state.kept(), "result": result }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BACKEND: &str = "11111111111111111111111111111111";
+    const NOW: i64 = 1_800_000_000;
+
+    fn owner(restore: u64) -> Value {
+        json!({ "backend": BACKEND, "account": 7, "device": 3, "restore": restore })
+    }
+
+    fn work(state: Value, restore: u64, work: Value) -> Result<Value, BadMessage> {
+        let turn = serde_json::from_value(json!({
+            "owner": owner(restore), "state": state, "work": work
+        })).unwrap();
+        step(turn)
+    }
+
+    fn seed(owned: bool, waiting_tag: Option<&str>, enabled: bool) -> Value {
+        json!({
+            "kind": "seed",
+            "enabled": enabled,
+            "local": {
+                "now": NOW,
+                "choices_owned": owned,
+                "added_owned": owned,
+                "waiting_tag": waiting_tag,
+                "choices": {
+                    "agreed": { "pins": ["old"], "pins_at": NOW - 50, "theme": "Violet" },
+                    "waiting": [
+                        { "id": 1, "account": "adopted", "change": { "Unpin": "old" } },
+                        { "id": 2, "account": "another", "change": { "Pin": "foreign" } }
+                    ],
+                    "next": 3
+                },
+                "added": { "list": { "song": { "at": NOW - 10, "times": [0, NOW - 35, NOW - 20] } } }
+            }
+        })
+    }
+
+    fn reserve(state: Value, restore: u64, sent_at: i64) -> (Value, record::WriteRequest) {
+        let turn = work(state, restore, json!({ "kind": "reserve", "sent_at": sent_at })).unwrap();
+        assert_eq!(turn["result"]["path"], SharingPost::RecordWrite.path());
+        let body = turn["result"]["body"].as_str().unwrap();
+        (turn["state"].clone(), account::read(body.as_bytes()).unwrap())
+    }
+
+    fn confirmed(write: record::WriteRequest, revision: u64) -> Value {
+        let number = write.write.number;
+        let identity = write.write.identity().unwrap();
+        let restore = write.head.restore;
+        let body = json!({
+            "done": {
+                "result": {
+                    "identity": identity,
+                    "floor": number,
+                    "revision": revision,
+                    "outcome": { "winner": {
+                        "edit": write.write.payload, "device": 3, "restore": restore, "number": number
+                    }}
+                },
+                "receipt": {
+                    "stamp": {
+                        "backend": BACKEND, "restore": restore, "account": 7,
+                        "life": 1, "change": revision, "tag": "22".repeat(32)
+                    },
+                    "music_login_count": 0
+                }
+            }
+        });
+        json!({
+            "kind": "finish",
+            "scope": { "backend": BACKEND, "account": 7, "restore": restore, "life": 1 },
+            "status": 200,
+            "body": body.to_string()
+        })
+    }
+
+    #[test]
+    fn only_owned_dated_choices_and_waiting_intents_seed() {
+        for turn in [seed(false, None, true), seed(true, Some("adopted"), false)] {
+            let opened = work(Value::Null, 2, turn).unwrap();
+            assert_eq!(opened["state"]["seed"], "waiting_for_local");
+            assert_eq!(opened["state"]["pending"], json!([]));
+        }
+        let started = work(Value::Null, 2, seed(true, Some("adopted"), true)).unwrap();
+        assert_eq!(started["state"]["seed"]["pending"]["remaining"], 2);
+        let pending = started["state"]["pending"].as_array().unwrap();
+        assert_eq!(pending[0]["item"], json!({ "kind": "pin", "key": "old", "rank": null }));
+        assert_eq!(pending[1]["item"]["dates"], json!([0, NOW - 35, NOW - 20]));
+    }
+
+    #[test]
+    fn a_kill_before_ack_retains_the_reservation_and_never_seeds_twice() {
+        let started = work(Value::Null, 2, seed(true, Some("adopted"), true)).unwrap();
+        let (durable, sent) = reserve(started["state"].clone(), 2, NOW);
+        let resumed = work(durable, 2, seed(true, Some("adopted"), true)).unwrap();
+        let (durable, replay) = reserve(resumed["state"].clone(), 2, NOW + 4);
+        assert_eq!(sent.write.identity().unwrap(), replay.write.identity().unwrap());
+        assert_ne!(sent.sent_at, replay.sent_at);
+
+        let ack = confirmed(replay, 5);
+        let settled = work(durable, 2, ack.clone()).unwrap();
+        assert_eq!(settled["result"], "confirmed");
+        assert_eq!(settled["state"]["seed"]["pending"]["remaining"], 1);
+        assert!(work(settled["state"].clone(), 2, ack).is_err());
+
+        let (durable, last) = reserve(settled["state"].clone(), 2, NOW + 6);
+        let settled = work(durable, 2, confirmed(last, 6)).unwrap();
+        assert_eq!(settled["state"]["seed"], "complete");
+        assert_eq!(settled["state"]["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn restore_drops_confirmed_rows_and_carries_the_pending_head() {
+        let started = work(Value::Null, 2, seed(true, Some("adopted"), true)).unwrap();
+        let (durable, first) = reserve(started["state"].clone(), 2, NOW);
+        let settled = work(durable, 2, confirmed(first, 5)).unwrap();
+        let (durable, pending) = reserve(settled["state"].clone(), 2, NOW + 1);
+        let (restored, sent) = reserve(durable.clone(), 3, NOW + 5);
+        assert_eq!(sent.write.payload, pending.write.payload);
+        assert_eq!(sent.write.number.get(), 1);
+        assert_eq!(sent.write.scope.restore, 3);
+        assert_eq!(restored["items"], json!([]));
+        assert_eq!(restored["observed"], 0);
+        assert_eq!(restored["seed"]["pending"]["remaining"], 1);
+        assert!(work(durable, 1, json!({ "kind": "open" })).is_err());
+    }
+}
