@@ -283,8 +283,18 @@ private fun Account(graph: Graph) {
         } else ""
         SharingMode.NEXUS -> ""
     }
+    val recordNotice by (account?.sharingRecordNotice ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    }).collectAsStateWithLifecycle()
+    val waiting = when (recordNotice) {
+        "clock" -> stringResource(R.string.keep_in_step_clock)
+        "future_edit" -> stringResource(R.string.sharing_held_future)
+        "account_full" -> stringResource(R.string.sharing_held_full)
+        "before_horizon" -> stringResource(R.string.sharing_held_older)
+        else -> ""
+    }
     val detail = if (mode == SharingMode.LEGACY) R.string.keep_in_step_detail else R.string.keep_in_step_nexus_detail
-    SettingRow(inStep, listOf(stringResource(detail), words).filter { it.isNotBlank() }.joinToString(" ")) {
+    SettingRow(inStep, listOf(stringResource(detail), words, waiting).filter { it.isNotBlank() }.joinToString(" ")) {
         Toggle(settings.sync, { on -> graph.settings.update { it.copy(sync = on) } }, inStep)
     }
 }

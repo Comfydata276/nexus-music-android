@@ -495,6 +495,7 @@ class AccountGraph(
 
     internal enum class SharingMode { LEGACY, NEXUS, OFFLINE, BUILD, HELLO, UNAVAILABLE }
     internal val sharingMode = MutableStateFlow(SharingMode.LEGACY)
+    internal val sharingRecordNotice get() = recordSync?.notice
 
     internal fun sharingEnabled(scope: org.medianexus.music.nexus.AppScope): Boolean = recordSync?.active(scope) == true
 
@@ -554,6 +555,7 @@ class AccountGraph(
                     else -> SharingMode.NEXUS
                 }
                 if (profile.cutOver) {
+                    record.refreshNotice()
                     recentSync?.refreshLocal()
                     sharingQueue?.changed()
                     side.nexus.liveUseChanged()

@@ -47,6 +47,8 @@ struct Kept {
     seed_checked: usize,
     #[serde(default)]
     dates_through: u64,
+    #[serde(default)]
+    clock_waiting: bool,
     revision: Option<u64>,
     observed: u64,
     items: Vec<KeptVersion>,
@@ -96,10 +98,11 @@ enum Seed {
 struct State {
     stream: Stream,
     outbox: record::Outbox,
-    held: Vec<Held>,
+    held: BTreeMap<record::Key, Held>,
     seed: Seed,
     seed_checked: usize,
     dates_through: u64,
+    clock_waiting: bool,
     replica: record::Replica,
     queue: SavedQueueWrite,
 }
@@ -151,8 +154,14 @@ impl Kept {
             (None, None) => {}
             _ => return Err(BadMessage::Form),
         }
+        let held = self.held.into_iter().map(|held| {
+            let edit = account::read::<record::Edit>(held.edit.get().as_bytes())?;
+            Ok((edit.item().key(), held))
+        }).collect::<Result<_, BadMessage>>()?;
         Ok(State {
-            stream, outbox, held: self.held, seed: self.seed, seed_checked: self.seed_checked.max(self.seed_receipts.len()), dates_through: self.dates_through, replica, queue,
+            stream, outbox, held, seed: self.seed,
+            seed_checked: self.seed_checked.max(self.seed_receipts.len()),
+            dates_through: self.dates_through, clock_waiting: self.clock_waiting, replica, queue,
         })
     }
 }
@@ -177,10 +186,11 @@ impl State {
         Self {
             stream: Stream::new(scope),
             outbox: record::Outbox::new(scope),
-            held: Vec::new(),
+            held: BTreeMap::new(),
             seed: Seed::WaitingForLocal,
             seed_checked: 0,
             dates_through: 0,
+            clock_waiting: false,
             replica: record::Replica::new(scope),
             queue: SavedQueueWrite::default(),
         }
@@ -190,10 +200,11 @@ impl State {
         json!({
             "stream": self.stream,
             "pending": self.outbox.pending(),
-            "held": self.held,
+            "held": self.held.values().collect::<Vec<_>>(),
             "seed": self.seed,
             "seed_checked": self.seed_checked,
             "dates_through": self.dates_through,
+            "clock_waiting": self.clock_waiting,
             "revision": self.replica.revision,
             "observed": self.replica.observed,
             "items": self.replica.items.values().collect::<Vec<_>>(),
@@ -258,10 +269,15 @@ impl State {
             Change::Theme(_) => record::Key::Theme,
             Change::Shuffle { key, .. } | Change::Sort { key, .. } | Change::Usual { key } => record::Key::List(key.clone()),
         };
-        let before = self.outbox.visible(&key, self.replica.items.get(&key));
+        let held = self.held.get(&key).and_then(|held| account::read::<record::Edit>(held.edit.get().as_bytes()).ok());
+        let before = if self.outbox.pending().iter().any(|e| e.item().key() == key) {
+            self.outbox.visible(&key, self.replica.items.get(&key))
+        } else {
+            held.as_ref().map(record::Edit::item).or_else(|| self.outbox.visible(&key, self.replica.items.get(&key)))
+        };
         let item = match change {
             Change::Pin(key) => {
-                if matches!(before, Some(record::Item::Pin { rank: Some(_), .. })) {
+                if held.is_none() && matches!(before, Some(record::Item::Pin { rank: Some(_), .. })) {
                     return Ok(());
                 }
                 let max = self.replica.items.values().map(|v| v.edit.item())
@@ -287,8 +303,20 @@ impl State {
             }
             Change::Usual { key } => record::Item::List { key, shuffle: false, sort: 0, descending: false, sort_chosen: false },
         };
-        self.outbox.push(record::Edit::new(at, item)?);
+        let edit = record::Edit::new(at, item)?;
+        self.held.remove(&key);
+        self.outbox.push(edit);
         Ok(())
+    }
+
+    fn notice(&self) -> Value {
+        if self.clock_waiting {
+            return json!("clock");
+        }
+        match self.held.values().next() {
+            Some(held) => json!(held.reason),
+            None => Value::Null,
+        }
     }
 
     fn shown(&self) -> Value {
@@ -298,7 +326,7 @@ impl State {
         for edit in self.outbox.pending() {
             pending.entry(edit.item().key()).or_default().push_back(edit.clone());
         }
-        for key in self.replica.items.keys() {
+        for key in self.replica.items.keys().chain(self.held.keys()) {
             pending.entry(key.clone()).or_default();
         }
         let mut pins = Vec::new();
@@ -306,10 +334,13 @@ impl State {
         let mut lists = BTreeMap::new();
         let mut dates = Notes::new();
         for (key, group) in pending {
+            let kept_here = group.is_empty().then(|| self.held.get(&key)).flatten()
+                .and_then(|held| account::read::<record::Edit>(held.edit.get().as_bytes()).ok());
             let outbox = record::Outbox::restore(self.outbox.scope(), group);
             let before = self.replica.items.get(&key);
-            let Some(item) = outbox.visible(&key, before) else { continue };
-            let at = before.filter(|v| std::ptr::eq(item, v.edit.item())).map(|v| v.edit.changed_at())
+            let Some(item) = kept_here.as_ref().map(record::Edit::item).or_else(|| outbox.visible(&key, before)) else { continue };
+            let at = kept_here.as_ref().map(record::Edit::changed_at)
+                .or_else(|| before.filter(|v| std::ptr::eq(item, v.edit.item())).map(|v| v.edit.changed_at()))
                 .or_else(|| outbox.pending().iter().find(|e| std::ptr::eq(item, e.item())).map(record::Edit::changed_at))
                 .unwrap_or_default();
             match item {
@@ -380,14 +411,19 @@ impl State {
     fn record_receipt(&mut self, scope: &FeatureScope, status: u16, body: &str) -> Result<&'static str, BadMessage> {
         let reply = account::read_reply::<record::WriteAnswer>(status, body.as_bytes())?;
         let answer = checked(scope, reply)?;
+        let key = self.outbox.pending().front().map(|edit| edit.item().key()).ok_or(BadMessage::Form)?;
         let disposition = self.outbox.finish(&mut self.stream, &mut self.replica, answer)?;
+        self.clock_waiting = disposition == record::Disposition::WaitForClock;
         let (word, terminal, refused) = match disposition {
-            record::Disposition::Confirmed => ("confirmed", true, false),
+            record::Disposition::Confirmed => {
+                self.held.remove(&key);
+                ("confirmed", true, false)
+            }
             record::Disposition::WaitForClock => ("wait_for_clock", false, false),
             record::Disposition::ReserveAgain => ("reserve_again", false, false),
             record::Disposition::Hold { edit, reason } => {
                 let edit = serde_json::value::to_raw_value(&edit).map_err(|_| BadMessage::Form)?;
-                self.held.push(Held { edit, reason });
+                self.held.insert(key, Held { edit, reason });
                 ("held", true, true)
             }
         };
@@ -433,6 +469,7 @@ enum Work {
     Open,
     Shown,
     OpenRead,
+    Notice,
     ApplyRead { scope: FeatureScope, base: ReadBase, replies: Vec<ReadAnswer> },
     Choice { at: i64, change: crate::ChangeIn },
     Seed { local: Local, enabled: bool },
@@ -488,6 +525,7 @@ fn execute(state: &mut State, scope: Scope, work: Work, project: bool) -> Result
     let result = match work {
         Work::Open => Value::Null,
         Work::Shown => if project { state.shown() } else { Value::Null },
+        Work::Notice => state.notice(),
         Work::OpenRead => json!({
             "revision": state.replica.revision, "observed": state.replica.observed
         }),
@@ -537,6 +575,7 @@ fn execute(state: &mut State, scope: Scope, work: Work, project: bool) -> Result
                     // A date staged while the legacy workers drained may already be
                     // in the seed. Keep the pending number and take the local receipt.
                     if !state.outbox.pending().contains(&edit) {
+                        state.held.remove(&edit.item().key());
                         state.outbox.push(edit);
                     }
                 }
@@ -777,6 +816,27 @@ mod tests {
         assert_eq!(settled["state"]["seed"], "complete");
         assert_eq!(settled["state"]["seed_checked"], 2);
         assert_eq!(settled["state"]["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn clock_and_held_choices_survive_reopening_with_their_reason() {
+        let started = work(Value::Null, 2, json!({ "kind": "choice", "at": NOW, "change": {
+            "kind": "theme", "name": "Ocean"
+        }})).unwrap();
+        let (durable, sent) = reserve(started["state"].clone(), 2, NOW);
+        let refusal = |sent, reason| {
+            let mut result = confirmed(sent, 1);
+            let mut body: Value = serde_json::from_str(result["body"].as_str().unwrap()).unwrap();
+            body["done"]["result"]["outcome"] = json!({ "refused": reason });
+            result["body"] = json!(body.to_string());
+            result
+        };
+        let clock = work(durable, 2, refusal(sent, "clock")).unwrap();
+        assert_eq!(work(clock["state"].clone(), 2, json!({"kind":"notice"})).unwrap()["result"], "clock");
+        let (durable, sent) = reserve(clock["state"].clone(), 2, NOW);
+        let held = work(durable, 2, refusal(sent, "account_full")).unwrap();
+        assert_eq!(work(held["state"].clone(), 2, json!({"kind":"notice"})).unwrap()["result"], "account_full");
+        assert_eq!(work(held["state"].clone(), 2, json!({"kind":"shown"})).unwrap()["result"]["theme"], "Ocean");
     }
 
     #[test]

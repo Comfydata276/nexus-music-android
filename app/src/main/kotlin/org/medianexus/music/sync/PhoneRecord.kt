@@ -104,6 +104,9 @@ internal class PhoneRecord(private val file: File) {
             put("body", reply.body)
         }
 
+    suspend fun notice(owner: JsonObject, allowed: () -> Boolean): String? =
+        (work(owner, "notice", allowed) as? JsonPrimitive)?.contentOrNull
+
     suspend fun shown(owner: JsonObject, allowed: () -> Boolean): JsonObject? =
         work(owner, "shown", allowed) as? JsonObject
 

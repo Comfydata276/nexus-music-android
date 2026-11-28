@@ -882,6 +882,9 @@
     <string name="diagnostics_what_sent">What is sent</string>
     <string name="diagnostics_export">Export</string>
     <string name="diagnostics_loading_report">Preparing the diagnostics report…</string>
+    <string name="sharing_held_future">This phone kept your choice. Its date is ahead of your Nexus server’s clock.</string>
+    <string name="sharing_held_full">This phone kept your choice. Your Nexus account’s shared record is full.</string>
+    <string name="sharing_held_older">This phone kept your choice. It is older than the changes your Nexus server can still check.</string>
     <string name="keep_in_step_nexus_detail">Your queue, Recently played, pinned playlists, each list\'s shuffle and sort, the dates songs were added to playlists and the theme follow you to Nexus Music on other devices. Kept in your Nexus account.</string>
     <string name="sharing_offline">Device linking is paused while Offline is on.</string>
     <string name="sharing_build">Sharing with your other devices is paused in this build.</string>

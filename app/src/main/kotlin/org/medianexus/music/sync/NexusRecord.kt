@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -50,6 +52,14 @@ internal class NexusRecord(
     private val sharingPosts = Semaphore(2)
     private val send = Channel<Unit>(Channel.CONFLATED)
     private var shown: Shown? = null
+    private val waiting = MutableStateFlow<String?>(null)
+    val notice = waiting.asStateFlow()
+
+    suspend fun refreshNotice() = working {
+        val owner = phone.keptOwner(::currentSettings) ?: return@working null
+        waiting.value = phone.notice(owner, ::currentSettings)
+        Unit
+    }
 
     init {
         worker.launch(Dispatchers.IO) {
@@ -106,6 +116,7 @@ internal class NexusRecord(
                 if (currentSettings() && Belongs.ready(before, account.key)) Chosen.here(before, did, at) else before
             }
             phone.shown(owner, ::currentSettings)?.let { publish(it, ::currentSettings) }
+            refreshNotice()
             changed()
         }
         true
@@ -181,6 +192,7 @@ internal class NexusRecord(
                 }
                 if (reconcile && still()) nexus.refreshSharing(turn.scope)
             }
+            refreshNotice()
         }
     }
 
