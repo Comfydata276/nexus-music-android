@@ -659,6 +659,9 @@ class Nexus internal constructor(
         publish()
         ready.addFirst(waited.rest)
         drain()
+        if (live != null && made && "taken" in waited.change) {
+            featureSession.value?.scope?.let(::refreshSharing)
+        }
     }
 
     /** **Whether the machine still waits for the answer to this ask**: asked on its own thread
