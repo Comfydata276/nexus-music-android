@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -158,7 +159,7 @@ class Graph(
     val queueSaver = QueueSaver(scope, Dispatchers.IO)
 
     /** The phone's network, as Android reports it and as it changes (see [NetworkWatch]). */
-    val network = org.medianexus.music.net.NetworkWatch(app)
+    val network = org.medianexus.music.net.NetworkWatch(app, followDefaultRoute = BuildConfig.NEXUS_LIVE)
 
     /** What songs are streamed as: the one place the streaming limit is read (see
      *  [org.medianexus.music.playback.StreamQuality]). */
@@ -201,8 +202,16 @@ class Graph(
         wanted = ::wantsToKnow,
     )
 
-    /** Set by the playback service: something is playing, or meant to be (Play is down). */
-    @Volatile var playing = false
+    private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
+    @Volatile private var playingWithoutLive = false
+
+    /** The playback service's existing state write. Connection work observes it off the player. */
+    var playing: Boolean
+        get() = playingForLive?.value ?: playingWithoutLive
+        set(value) {
+            val observed = playingForLive
+            if (observed == null) playingWithoutLive = value else observed.value = value
+        }
 
     /**
      * Whether anything wants to know, now, that the server is back: the app's screens in
@@ -360,9 +369,25 @@ class Graph(
             deviceName = deviceName(app),
             offlineNow = { settings.value.offline },
             recording = recording,
+            liveUse = if (BuildConfig.NEXUS_LIVE) {
+                {
+                    org.medianexus.music.nexus.LiveUse(
+                        front.value, playing, settings.value.linkDevices,
+                        network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
+                    )
+                }
+            } else null,
         )
         nexus = made
         made.start()
+        playingForLive?.let { playing ->
+            scope.launch {
+                combine(front, playing, settings.state.map { it.linkDevices }.distinctUntilChanged()) { front, playing, link ->
+                    (front || playing) to link
+                }.distinctUntilChanged().collect { made.liveUseChanged() }
+            }
+            scope.launch { network.defaultRoute.drop(1).collect { made.liveRouteChanged() } }
+        }
         if (org.medianexus.music.requests.RequestsBuild.on) {
             org.medianexus.music.core.CoreHttp.directRequests = requestsRouter::directEndpoint
             scope.launch { requestsRouter.follow(made) }
@@ -638,7 +663,15 @@ class Graph(
             }
         }
         // Allowed to reach the home network: what failed tries again.
-        scope.launch { localAccess.allowed.collect { if (it > 0) { reconnected(); watch.networkBack() } } }
+        scope.launch {
+            localAccess.allowed.collect {
+                if (it > 0) {
+                    reconnected()
+                    watch.networkBack()
+                    if (BuildConfig.NEXUS_LIVE) nexus?.livePermissionGranted()
+                }
+            }
+        }
         // A network again (after none, or another one): the same.
         network.onBack = {
             reconnected()

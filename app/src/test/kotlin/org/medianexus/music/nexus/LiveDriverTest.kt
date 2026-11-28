@@ -1,0 +1,149 @@
+package org.medianexus.music.nexus
+
+import java.io.File
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.put
+import mockwebserver3.MockResponse
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Before
+import org.junit.Test
+import org.medianexus.music.core.Core
+import org.medianexus.music.store.SecretBox
+
+class LiveDriverTest {
+    private val backend = BackendStandIn(BackendStandIn.Broken.ABSENT)
+    private val root = java.nio.file.Files.createTempDirectory("nexus-live-driver").toFile()
+    private val uses = AtomicReference(LiveUse(foreground = true, playing = false, steering = true))
+    private val wire = LinkedBlockingQueue<String>()
+    private lateinit var driver: Nexus
+
+    @Before
+    fun start() {
+        BackendStandIn.trust()
+        backend.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val hello = Core.nexusStandIn(buildJsonObject {
+                        put("kind", "hello")
+                        put("backend", BackendStandIn.BACKEND_ID)
+                    })
+                    val json = Json.parseToJsonElement(hello.bytes.decodeToString()).jsonObject
+                    val capable = JsonObject(json + ("has" to buildJsonArray {
+                        add(JsonPrimitive("accounts"))
+                        add(JsonPrimitive("live"))
+                    }))
+                    MockResponse.Builder().code(hello.status).body(capable.toString()).build()
+                }
+                "/nexus/api/live" -> MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        wire.add("opened")
+                        webSocket.send(READY)
+                    }
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        wire.add("closed")
+                    }
+                }).build()
+                else -> backend.there(request)
+            }
+        }
+        backend.start()
+    }
+
+    @After
+    fun stop() {
+        if (::driver.isInitialized) driver.stop()
+        backend.stop()
+        BackendStandIn.untrust()
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun coreOpensOnlyWhileVisibleOrPlayingAndLinkIsOn() {
+        begin(enabled = true)
+        state("ready")
+        assertEquals("opened", next())
+
+        uses.set(LiveUse(foreground = false, playing = false, steering = true))
+        driver.liveUseChanged()
+        state("away")
+        assertEquals("closed", next())
+
+        uses.set(LiveUse(foreground = false, playing = true, steering = true))
+        driver.liveUseChanged()
+        state("ready")
+        assertEquals("opened", next())
+
+        uses.set(LiveUse(foreground = false, playing = true, steering = false))
+        driver.liveUseChanged()
+        state("disabled")
+        assertEquals("closed", next())
+        assertEquals(2, backend.asked.count { it == "GET /nexus/api/live" })
+    }
+
+    @Test
+    fun aCapableServerDoesNotOpenWhenTheDevelopmentSwitchIsOff() {
+        begin(enabled = false)
+        assertNull(wire.poll(300, TimeUnit.MILLISECONDS))
+        assertEquals(0, backend.asked.count { it == "GET /nexus/api/live" })
+    }
+
+    private fun state(value: String) = runBlocking {
+        withTimeout(8_000) { driver.liveStatus!!.first { it?.state == value } }
+    }
+
+    private fun next() = wire.poll(5, TimeUnit.SECONDS)
+
+    private fun begin(enabled: Boolean) {
+        val box = object : SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray) = sealed
+        }
+        val started = System.nanoTime()
+        driver = Nexus(
+            kept = NexusKept(File(root, "signin"), File(root, "device"), box),
+            side = object : Nexus.Side {
+                override fun handLogin(music: KeptMusic, account: KeptAccount?, generation: String) {}
+                override fun notKept() = error("The fake sign-in could not be kept")
+                override fun refused(count: String, generation: String) {}
+                override fun musicForgotten() {}
+                override fun inside(host: String): Boolean? = null
+                override val permission: Boolean? = null
+            },
+            userAgent = "nexus-live-test",
+            appVersion = "0.8.0",
+            deviceName = "Test phone",
+            offlineNow = { false },
+            liveUse = if (enabled) uses::get else null,
+            elapsed = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) },
+        )
+        driver.start()
+        driver.press(buildJsonObject {
+            put("sign_in", buildJsonObject {
+                put("address", backend.address)
+                put("email", "tester@example.org")
+                put("password", "a made-up test password")
+            })
+        })
+        runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
+    }
+
+    private companion object {
+        const val READY = """{"ready":{"place":"01010101010101010101010101010101","places":[{"place":"01010101010101010101010101010101","device":1,"name":"Test phone","kind":"phone","speaks":[1,1]}],"revisions":{"record":0,"queue":0,"recent":0}}}"""
+    }
+}

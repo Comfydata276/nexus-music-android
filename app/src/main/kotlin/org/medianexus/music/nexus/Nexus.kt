@@ -73,6 +73,9 @@ class Nexus internal constructor(
      *  is kept, on this thread, and doing the machine's `Do::Journal`. None in a test of the
      *  sign-in alone (every read is then answered with nothing waiting). */
     private val recording: NexusRecording? = null,
+    /** Null in ordinary builds. The app supplies its existing visibility and player state. */
+    private val liveUse: (() -> LiveUse)? = null,
+    private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -113,12 +116,12 @@ class Nexus internal constructor(
         val permission: Boolean?
     }
 
-    private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(named("nexus-worker"))
-    private val calls: ExecutorService = Executors.newFixedThreadPool(CALLS, named("nexus-calls"))
+    private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(namedNexusThread("nexus-worker"))
+    private val calls: ExecutorService = Executors.newFixedThreadPool(CALLS, namedNexusThread("nexus-calls"))
 
     /** The backend of OkHttp's scheduler for this alone: shut down with it. */
     @OptIn(okhttp3.internal.OkHttpInternalApi::class)
-    private val backend = TaskRunner.RealBackend(named("nexus-okhttp"))
+    private val backend = TaskRunner.RealBackend(namedNexusThread("nexus-okhttp"))
 
     /** OkHttp's scheduler for this alone (see the class). */
     @OptIn(okhttp3.internal.OkHttpInternalApi::class)
@@ -151,6 +154,18 @@ class Nexus internal constructor(
     private val featureResults = mutableMapOf<Long, String>()
     private val featureNumbers = java.util.concurrent.atomic.AtomicLong()
     private val requestsTurn = Mutex()
+
+    private val live = liveUse?.let { use ->
+        LiveDriver(
+            worker, use, online = { !stopped.get() && !offlineNow() },
+            http = ::backendHttp, now = elapsed, canRead = { awaiting == null },
+            event = ::tellLine, grant = ::lineGrant,
+        )
+    }
+
+    internal val liveStatus: StateFlow<LiveDriver.Status?>? get() = live?.status
+    @Volatile internal var liveSupported: Boolean = false
+        private set
 
     private val showing = MutableStateFlow<NexusShown?>(null)
 
@@ -187,7 +202,9 @@ class Nexus internal constructor(
      *  on this thread, but done when the writer says so ([resume]). Only touched on [worker]. */
     private var awaiting: Awaiting? = null
 
-    private data class Effects(val items: List<JsonObject>, val atStart: Boolean, val signOut: Boolean)
+    private data class Effects(
+        val items: List<JsonObject>, val atStart: Boolean, val signOut: Boolean, val line: JsonObject?,
+    )
     private class Awaiting(val rest: Effects, val change: JsonObject)
     private val ready = ArrayDeque<Effects>()
 
@@ -305,7 +322,7 @@ class Nexus internal constructor(
     private fun tellOffline(on: Boolean) {
         toldOffline = on
         if (!on) tellDiagnostics(false)
-        call(buildJsonObject { put("happened", buildJsonObject { put("event", buildJsonObject { put("offline", on) }); put("given", given()) }) })
+        tell(buildJsonObject { put("offline", on) })
         if (on) tellDiagnostics(true)
     }
 
@@ -330,7 +347,45 @@ class Nexus internal constructor(
     }
 
     private fun tell(event: JsonElement) {
-        call(buildJsonObject { put("happened", buildJsonObject { put("event", event); put("given", given()) }) })
+        call(buildJsonObject {
+            put("happened", buildJsonObject {
+                put("event", event)
+                put("given", given())
+                if (live != null) put("at_ms", elapsed())
+            })
+        })
+    }
+
+    internal fun liveUseChanged() = onWorker { configureLive() }
+
+    internal fun livePermissionGranted() = onWorker { live?.reconnect() }
+
+    internal fun liveRouteChanged() = onWorker { live?.routeChanged() }
+
+    private fun configureLive() {
+        val line = live ?: return
+        val origin = (parts.saved?.get("nexus") as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
+        line.configure(featureSession.value, origin)
+    }
+
+    private fun tellLine(event: JsonObject) {
+        if (machine == 0L || stopped.get() || criticalKeepFailed) return
+        applyOut(Core.nexusLineEvent(machine, event, elapsed(), given()), false, false)
+    }
+
+    /** Called on the worker while the transport is waiting at its write. The returned grant
+     * is consumed by that write alone. */
+    private fun lineGrant(permit: JsonObject): JsonObject? {
+        if (machine == 0L || stopped.get() || criticalKeepFailed || offlineNow()) return null
+        val app = liveApp?.takeIf { it.verified && !it.offline && it.scope.matchesKept(parts.saved) } ?: return null
+        val line = permit["line"] as? JsonObject ?: return null
+        if (line["account_generation"] != app.scope.wire["generation"]) return null
+        val out = Core.nexusLinePermit(machine, permit, elapsed())
+        (out["line"] as? JsonObject)?.let {
+            live?.cancelEffects(it)
+            live?.apply(it)
+        }
+        return out["line_send"] as? JsonObject
     }
 
     internal fun featureOnline(scope: AppScope): Boolean =
@@ -420,8 +475,11 @@ class Nexus internal constructor(
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
         val closer = {
+            live?.cancelSocket()
             quiet {
                 worker.submit {
+                    live?.stop()
+                    liveSupported = false
                     featureSession.value = null
                     features.values.forEach { it.continuation.resume(FeatureResult.Stopped) }
                     features.clear()
@@ -444,7 +502,7 @@ class Nexus internal constructor(
             quiet { backend.executor.shutdownNow() }
         }
         try {
-            named("nexus-closer").newThread(closer).start()
+            namedNexusThread("nexus-closer").newThread(closer).start()
         } catch (e: Exception) {
             closer()
         } catch (e: Error) {
@@ -480,14 +538,22 @@ class Nexus internal constructor(
         val signOut = press?.containsKey("sign_out") == true
         if (criticalKeepFailed && !signOut) return
         val out = Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope) })
+        applyOut(out, atStart, signOut)
+    }
+
+    private fun applyOut(out: JsonObject, atStart: Boolean, signOut: Boolean) {
+        val line = out["line"] as? JsonObject
+        if (live != null) {
+            if (line != null) live.cancelEffects(line)
+            liveSupported = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
+        }
         val does = (out["do"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: run {
-            // (Refused as input: what it said, which names nothing of what it was given.)
-            lastFailure = IllegalStateException("the machine said ${out.toString().take(120)} to ${envelope.keys}")
+            lastFailure = IllegalStateException("The shared machine refused an event.")
             return
         }
         liveApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
-        ready.addLast(Effects(does, atStart, signOut))
+        ready.addLast(Effects(does, atStart, signOut, line))
         drain()
     }
 
@@ -496,7 +562,10 @@ class Nexus internal constructor(
             val batch = ready.removeFirst()
             if (!criticalKeepFailed || batch.signOut) doAll(batch)
         }
-        if (awaiting == null) publishFeatures()
+        if (awaiting == null) {
+            publishFeatures()
+            configureLive()
+        }
     }
 
     /** The journal's writer has made a change, or could not: what waited behind it is done now,
@@ -666,7 +735,7 @@ class Nexus internal constructor(
                 }
             }
         }
-        flush()
+        if (flush()) batch.line?.let { live?.apply(it) }
     }
 
     /** Hands the player what the machine said (`Do::Hand`), in its place among the rest. */
@@ -772,6 +841,11 @@ class Nexus internal constructor(
         tell(event)
     }
 
+    private fun backendHttp(): OkHttpClient = http ?: synchronized(this) {
+        http ?: nexusHttp(calls, runner, sent, socketsForTests, org.medianexus.music.net.LocalDns(held = { side.permission != false }))
+            .also { http = it }
+    }
+
     private fun outcome(id: JsonPrimitive, ask: JsonObject, request: Long?): JsonElement? {
         val url = (ask["url"] as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
         // (The machine only ever asks over HTTPS, at the address the person typed: anything else
@@ -782,9 +856,7 @@ class Nexus internal constructor(
         val body = (ask["body"] as? JsonPrimitive)?.contentOrNull.orEmpty().toByteArray(Charsets.UTF_8)
         val within = withinForTests ?: (ask["within_ms"] as? JsonPrimitive)?.longOrNull ?: 15_000L
         val most = (ask["max_body"] as? JsonPrimitive)?.longOrNull ?: 4096L
-        val client = http ?: synchronized(this) {
-            http ?: nexusHttp(calls, runner, sent, socketsForTests, org.medianexus.music.net.LocalDns(held = { side.permission != false })).also { http = it }
-        }
+        val client = backendHttp()
         calling.incrementAndGet()
         val key = id.content
         val sent = try {
@@ -979,7 +1051,7 @@ private inline fun quiet(step: () -> Unit) {
 
 private val threadNumbers = AtomicInteger()
 
-private fun named(name: String) = java.util.concurrent.ThreadFactory { work ->
+internal fun namedNexusThread(name: String) = java.util.concurrent.ThreadFactory { work ->
     Thread(work, "$name-${threadNumbers.incrementAndGet()}").apply {
         isDaemon = true
         // (Should anything slip past every catch on one of its threads, it ends that thread,

@@ -1,0 +1,294 @@
+package org.medianexus.music.nexus
+
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Callable
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import org.medianexus.music.net.LocalNetwork
+
+/** Read the same observations again at the write, even if their notification is still in flight. */
+internal data class LiveUse(
+    val foreground: Boolean,
+    val playing: Boolean,
+    val steering: Boolean,
+    val route: Long? = null,
+    val connected: Boolean = true,
+    val localPermission: Boolean? = null,
+) {
+    val eligible get() = foreground || playing
+}
+
+/** Translates the core's live effects into work on the private reader and writer. */
+internal class LiveDriver(
+    private val worker: ScheduledExecutorService,
+    private val use: () -> LiveUse,
+    private val online: () -> Boolean,
+    private val http: () -> OkHttpClient,
+    private val now: () -> Long,
+    private val canRead: () -> Boolean,
+    private val event: (JsonObject) -> Unit,
+    private val grant: (JsonObject) -> JsonObject?,
+) {
+    private val reader = executor("nexus-live-reader", 1)
+    private val writer = executor("nexus-live-writer", 16)
+    private data class Policy(val scope: AppScope, val steering: Boolean, val eligible: Boolean)
+    private var configured: Policy? = null
+    private var origin: HttpUrl? = null
+    private var timer: ScheduledFuture<*>? = null
+    private var retiredThrough = 0uL
+    @Volatile private var active: Attempt? = null
+
+    data class Status(val state: String, val words: String)
+    val status = MutableStateFlow<Status?>(null)
+
+    fun configure(session: AppSession?, address: HttpUrl?) {
+        origin = address
+        val current = use()
+        val policy = session?.let { Policy(it.scope, current.steering, current.eligible) }
+        if (configured == policy) return
+        configured = policy
+        if (policy == null) {
+            retire()
+            return
+        }
+        event(lineEvent("configure") {
+            put("scope", policy.scope.wire)
+            put("steering", policy.steering)
+            // Sharing has no typed reads at this pin. P12 owns enabling their driver.
+            put("sharing", false)
+            put("eligible_until_ms", if (policy.eligible) Nexus.number("18446744073709551615") else JsonNull)
+        })
+    }
+
+    /** Readiness and retries are the machine's. These just name the new opportunity. */
+    fun reconnect() {
+        val scope = configured?.scope ?: return
+        event(lineEvent("reconnect") { put("scope", scope.wire) })
+    }
+
+    fun routeChanged() {
+        val attempt = active
+        val current = use()
+        if (attempt != null) {
+            if (attempt.route != current.route) attempt.line.cancel()
+        } else if (current.connected) {
+            reconnect()
+        }
+    }
+
+    /** Process these first, even if ordinary account effects are waiting on a durable write. */
+    fun cancelEffects(line: JsonObject) {
+        for (effect in effects(line)) {
+            val id = effect.obj("cancel")?.obj("line") ?: continue
+            id.text("line_generation")?.toULongOrNull()?.let { retiredThrough = maxOf(retiredThrough, it) }
+            if (id == active?.id) retire()
+        }
+    }
+
+    fun apply(line: JsonObject) {
+        for (effect in effects(line)) {
+            val (kind, value) = effect.entries.singleOrNull() ?: continue
+            val body = value as? JsonObject ?: continue
+            when (kind) {
+                "open" -> open(body)
+                "send" -> send(body)
+                "show" -> {
+                    val state = body.text("status") ?: continue
+                    val words = body.text("words") ?: continue
+                    status.value = Status(state, words)
+                }
+                // Ready, Places, Dispatch, Delivery and Cancel belong to P13's adapter.
+                // A Fetch gets its typed HTTP adapter in P12, which enables sharing.
+            }
+        }
+        timer?.cancel(false)
+        val deadline = (line["next_ms"] as? JsonPrimitive)?.longOrNull
+        val scope = configured?.scope
+        timer = if (deadline == null || scope == null) null else worker.schedule({
+            event(lineEvent("tick") { put("scope", scope.wire) })
+        }, (deadline - now()).coerceAtLeast(0), MILLISECONDS)
+    }
+
+    private fun open(effect: JsonObject) {
+        val permit = effect.obj("permit") ?: return
+        val id = permit.obj("line") ?: return
+        val generation = id.text("line_generation")?.toULongOrNull() ?: return
+        if (generation <= retiredThrough) return
+        val url = origin?.newBuilder()?.encodedPath("/nexus/api/live")?.build() ?: return
+        retire()
+        val current = use()
+        val attempt = Attempt(id, current.route, current.localPermission)
+        active = attempt
+        // OkHttp bypasses its DNS hook for IP literals. Apply the same LOCAL decision
+        // there before it can reach a socket, including when system routing would allow it.
+        val localBlocked = current.localPermission == false &&
+            LocalNetwork.judgeHost(url.host) == LocalNetwork.Nearness.LOCAL
+        if (!allowed(attempt) || localBlocked) {
+            attempt.line.cancel()
+            return
+        }
+        try {
+            attempt.line.open(http(), reader, url, stillWanted = { allowed(attempt) }) authorize@ {
+                val upgrade = checked(attempt, permit)?.obj("upgrade") ?: return@authorize null
+                val wss = upgrade.text("url")?.takeIf { it.startsWith("wss://") } ?: return@authorize null
+                if (upgrade.text("method") != "GET" || ("https://" + wss.substring(6)).toHttpUrlOrNull() != url) {
+                    return@authorize null
+                }
+                val authorization = upgrade.text("authorization") ?: return@authorize null
+                val headers = (upgrade["headers"] as? JsonArray)?.filterIsInstance<JsonArray>() ?: return@authorize null
+                val speaks = headers.singleOrNull { (it.getOrNull(0) as? JsonPrimitive)?.content == "X-Nexus-Speaks" }
+                    ?.getOrNull(1) as? JsonPrimitive ?: return@authorize null
+                val restore = headers.singleOrNull { (it.getOrNull(0) as? JsonPrimitive)?.content == "X-Nexus-Restore" }
+                    ?.getOrNull(1) as? JsonPrimitive ?: return@authorize null
+                LiveOpening(url, authorization, speaks.content, restore.content)
+            }
+        } catch (_: Exception) {
+            attempt.line.cancel()
+        } catch (_: LinkageError) {
+            attempt.line.cancel()
+        }
+    }
+
+    private fun send(effect: JsonObject) {
+        val permit = effect.obj("permit") ?: return
+        val attempt = active?.takeIf { it.id == permit.obj("line") } ?: return
+        try {
+            writer.execute { attempt.line.send { checked(attempt, permit)?.text("text") } }
+        } catch (_: RejectedExecutionException) {
+            attempt.line.cancel()
+        }
+    }
+
+    private fun allowed(attempt: Attempt): Boolean {
+        val current = use()
+        return active === attempt && online() && current.connected && current.eligible && current.steering &&
+            current.route == attempt.route && current.localPermission == attempt.localPermission
+    }
+
+    private fun checked(attempt: Attempt, permit: JsonObject): JsonObject? {
+        if (!allowed(attempt)) return null
+        val result = turn { CheckedPermit(if (allowed(attempt)) grant(permit) else null) }
+        if (result == null || (result.grant != null && !allowed(attempt))) {
+            attempt.line.cancel()
+            return null
+        }
+        return result.grant
+    }
+
+    private class CheckedPermit(val grant: JsonObject?)
+
+    private inner class Attempt(val id: JsonObject, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
+        val line = LiveLine(this)
+
+        override fun opened() = read("upgraded")
+
+        override fun text(text: String) = read("text") { put("body", text) }
+
+        override fun rejected(status: Int, body: String) = terminal("rejected") {
+            put("status", status)
+            put("body", body)
+        }
+
+        override fun malformed() = terminal("malformed")
+
+        override fun closed() = terminal("closed")
+
+        /** The reader hands over one completed message at a time. A busy worker backpressures it. */
+        private fun read(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
+            if (turn {
+                    if (!allowed(this) || !canRead()) return@turn false
+                    event(scoped(kind, fields))
+                    true
+                } != true
+            ) line.cancel()
+        }
+
+        /** Cancellation can come from the worker itself. Its terminal callback must never wait. */
+        private fun terminal(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
+            try {
+                worker.execute {
+                    if (active === this) {
+                        active = null
+                        event(scoped(kind, fields))
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+            }
+        }
+
+        private fun scoped(kind: String, fields: (JsonObjectBuilder.() -> Unit)?) =
+            lineEvent(kind) {
+                put("line", id)
+                fields?.invoke(this)
+            }
+    }
+
+    private fun <T> turn(block: () -> T): T? {
+        val task = try {
+            worker.submit(Callable(block))
+        } catch (_: RejectedExecutionException) {
+            return null
+        }
+        return try {
+            task.get(5, SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            task.cancel(false)
+            null
+        } catch (_: Exception) {
+            task.cancel(false)
+            null
+        }
+    }
+
+    private fun retire() {
+        val attempt = active
+        active = null
+        writer.queue.clear()
+        attempt?.line?.cancel()
+    }
+
+    /** Called from the closer even if the worker is still finishing an ordinary account write. */
+    fun cancelSocket() {
+        active?.line?.cancel()
+    }
+
+    fun stop() {
+        retire()
+        timer?.cancel(false)
+        status.value = null
+        reader.shutdownNow()
+        writer.shutdownNow()
+    }
+
+    private fun effects(line: JsonObject) = (line["effects"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+
+    private companion object {
+        fun executor(name: String, slots: Int) = ThreadPoolExecutor(
+            1, 1, 0L, SECONDS, ArrayBlockingQueue(slots), namedNexusThread(name),
+        )
+    }
+}
+
+private fun lineEvent(kind: String, fields: JsonObjectBuilder.() -> Unit): JsonObject =
+    buildJsonObject { put(kind, buildJsonObject(fields)) }
+
+private fun JsonObject.obj(key: String) = this[key] as? JsonObject
+private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull

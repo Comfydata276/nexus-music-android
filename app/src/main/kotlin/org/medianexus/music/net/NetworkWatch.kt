@@ -25,21 +25,25 @@ data class NetworkNow(val connected: Boolean = true, val unmetered: Boolean = tr
  * it, and a network Android hasn't finished probing is still a network. Whether the app's
  * own server answers is asked of the server (`ServerWatch`).
  */
-class NetworkWatch(context: Context) {
+class NetworkWatch(context: Context, private val followDefaultRoute: Boolean = false) {
     private val connectivity: ConnectivityManager? = context.getSystemService(ConnectivityManager::class.java)
     private val now = MutableStateFlow(read())
 
     val state: StateFlow<NetworkNow> = now.asStateFlow()
+    private val route = MutableStateFlow<Long?>(null)
+    internal val defaultRoute: StateFlow<Long?> = route.asStateFlow()
 
     /** Called when a network arrives after there was none (or another one takes over). */
     @Volatile var onBack: () -> Unit = {}
 
     init {
         runCatching {
+            if (followDefaultRoute) route.value = connectivity?.activeNetwork?.networkHandle
             connectivity?.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val was = now.value
                     now.value = connectivity.getNetworkCapabilities(network)?.let(::of) ?: was.copy(connected = true)
+                    if (followDefaultRoute) route.value = network.networkHandle
                     if (!was.connected) onBack()
                 }
 
@@ -50,6 +54,10 @@ class NetworkWatch(context: Context) {
                 }
 
                 override fun onLost(network: Network) {
+                    if (followDefaultRoute) {
+                        if (route.value != network.networkHandle) return
+                        route.value = null
+                    }
                     now.value = NetworkNow(connected = false, unmetered = false)
                 }
             })

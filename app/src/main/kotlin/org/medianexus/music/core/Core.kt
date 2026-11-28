@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -396,6 +397,29 @@ object Core {
     /** One of the machine's calls, `{"machine": n, "call": <the core's envelope>}` (see
      *  `client/json.rs` in the core): gives what the core wrote, `{"generation", "do"}`. */
     fun nexusCall(input: JsonObject): JsonObject = acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusCall)
+
+    internal fun nexusLineEvent(machine: Long, event: JsonObject, elapsedMillis: Long, given: JsonObject): JsonObject =
+        nexusCall(buildJsonObject {
+            put("machine", machine)
+            put("call", buildJsonObject {
+                put("line", buildJsonObject {
+                    put("event", event)
+                    put("at_ms", elapsedMillis)
+                    put("given", given)
+                })
+            })
+        })
+
+    internal fun nexusLinePermit(machine: Long, permit: JsonObject, elapsedMillis: Long): JsonObject =
+        nexusCall(buildJsonObject {
+            put("machine", machine)
+            put("call", buildJsonObject {
+                put("waits_for", buildJsonObject {
+                    put("permit", permit)
+                    put("at_ms", elapsedMillis)
+                })
+            })
+        })
 
     /** Typed stats and the shared one-action history deletion. */
     internal fun nexusListening(input: JsonObject): JsonObject =

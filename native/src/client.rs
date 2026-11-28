@@ -6,7 +6,9 @@
 //!
 //! **This file only holds the machines.** Each call is the core's own JSON entry point,
 //! `Client::call_json`, given the envelope exactly as Kotlin wrote it and giving back exactly
-//! what the core wrote. The one thing added here is the number of the machine a call is for:
+//! what the core wrote. Live events and one-use write permits go to the same Client as
+//! account events. This preserves cancellation by Offline, sign-out and session replacement.
+//! The one thing added here is the number of the machine a call is for:
 //! a phone has one, but the unit tests make several apps in one process.
 //!
 //! Everything here can hold a secret (a password typed, a session, a music login): every call
