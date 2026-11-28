@@ -212,11 +212,11 @@ private fun readRefusal(response: Response): String = try {
 }
 
 /** RealWebSocket never sends automatically on this line. Its reader still owns the socket lifetime. */
-private class LineSocket(private val delegate: Socket, stillWanted: () -> Boolean) : Socket {
+internal class LineSocket(private val delegate: Socket, stillWanted: () -> Boolean) : Socket {
     override val source = LiveMessageLimit(delegate.source)
     override val sink = object : Sink {
         override fun write(source: Buffer, byteCount: Long) {
-            throw ProtocolException("Unpermitted live frame.")
+            throw IOException("Unpermitted live frame.")
         }
         override fun close() = closeWriter()
         override fun flush() {}

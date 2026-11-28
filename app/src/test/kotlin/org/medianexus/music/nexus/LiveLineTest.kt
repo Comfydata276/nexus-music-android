@@ -2,11 +2,13 @@ package org.medianexus.music.nexus
 
 import java.io.BufferedInputStream
 import java.io.EOFException
+import java.io.IOException
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.Random
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
@@ -22,7 +24,10 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.internal.concurrent.TaskRunner
+import okhttp3.internal.ws.WebSocketWriter
 import okio.Buffer
+import okio.Socket
+import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -135,6 +140,46 @@ class LiveLineTest {
             assertEquals("malformed", event())
             assertEquals(-1, it.input.read())
         }
+    }
+
+    @Test
+    fun aPeerPingIsRejectedBeforeOkHttpCanAnswerIt() {
+        open()
+        peer().use {
+            it.upgrade()
+            assertEquals("opened", event())
+            it.frame(0x89, byteArrayOf())
+            assertEquals(-1, it.input.read())
+            assertEquals("malformed", event())
+        }
+    }
+
+    @Test
+    fun aPeerCloseGetsEofWithoutAReply() {
+        open()
+        peer().use {
+            it.upgrade()
+            assertEquals("opened", event())
+            it.frame(0x88, byteArrayOf(0x03, 0xe8.toByte()))
+            assertEquals(-1, it.input.read())
+            assertEquals("closed", event())
+        }
+    }
+
+    @Test
+    fun evenAnOkHttpCloseWriterCannotReachTheSocket() {
+        val written = Buffer()
+        val socket = object : Socket {
+            override val source = Buffer()
+            override val sink = written
+            override fun cancel() {}
+        }
+        // OkHttp only writes its Close reply if a listener asks it to. Exercise the
+        // same writer and the sink it gets, even though LiveLine cancels in onClosing.
+        val lineSocket = LineSocket(socket, stillWanted = { true })
+        val stockWriter = WebSocketWriter(true, lineSocket.sink.buffer(), Random(1), false, false, Long.MAX_VALUE)
+        assertThrows(IOException::class.java) { stockWriter.writeClose(1000, null) }
+        assertEquals(0L, written.size)
     }
 
     @Test
