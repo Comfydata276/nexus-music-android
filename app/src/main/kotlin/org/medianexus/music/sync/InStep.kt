@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import org.medianexus.music.core.Answers
@@ -141,6 +142,7 @@ class InStep(
     private val pause: suspend (Long) -> Unit = { delay(it) },
     /** Something for the Diagnostics page (no names, no addresses, nothing of the record). */
     private val note: (String) -> Unit = {},
+    private val admit: (suspend () -> Boolean)? = null,
 ) {
     /** How an exchange ended. */
     enum class Outcome {
@@ -229,8 +231,10 @@ class InStep(
     /**
      * Reads what's on the server, has the core decide, and carries out what it decided.
      */
+    internal suspend fun drain() = turnOf(account).withLock { }
+
     suspend fun exchange(): Outcome {
-        if (!may()) return Outcome.NOT_NOW
+        if (admit?.invoke() == false || !may()) return Outcome.NOT_NOW
         val turn = turnOf(account)
         if (!turn.tryLock()) {
             // One exchange at a time; go again when this one is back.

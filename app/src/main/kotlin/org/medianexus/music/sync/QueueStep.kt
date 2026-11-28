@@ -150,6 +150,7 @@ class QueueStep(
      *  for when first needed: there is no main thread to name where there is no Android.) */
     onMain: CoroutineDispatcher? = null,
     private val note: (String) -> Unit = {},
+    private val admit: (suspend () -> Boolean)? = null,
 ) {
     private val main: CoroutineDispatcher by lazy { onMain ?: Dispatchers.Main.immediate }
 
@@ -213,7 +214,11 @@ class QueueStep(
      * A save of the queue as it stands, **made only if it is still the newest thing that
      * happened** (the core's steps for a save). One at a time, in the order asked.
      */
-    private suspend fun upload() = saving.withLock {
+    private suspend fun upload() {
+        if (admit?.invoke() != false) uploadLegacy()
+    }
+
+    private suspend fun uploadLegacy() = saving.withLock {
         if (!may()) return@withLock
         try {
             // (With no player there is nothing to save, and no main thread need be asked.)
@@ -258,7 +263,17 @@ class QueueStep(
      * it (its queue is empty, or is one taken up and left alone); otherwise it is offered as
      * "Continue here"; and this phone's own save, if it is owed, is made.
      */
-    suspend fun check() = looking.withLock {
+    internal suspend fun drain() {
+        looking.withLock { }
+        saving.withLock { }
+        forget()
+    }
+
+    suspend fun check() {
+        if (admit?.invoke() != false) checkLegacy()
+    }
+
+    private suspend fun checkLegacy() = looking.withLock {
         if (!may()) return@withLock
         // (The "on" this look has: not one that comes after a switching off.)
         val began = standing()

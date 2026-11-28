@@ -228,7 +228,7 @@ class AccountGraph(
     private val historyRead = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /** Sharing between devices is switched on, and the server may be asked now. */
-    private fun mayShare(): Boolean = settings.value.sync && account.ownsSharedRecord && !reach.value.offline && !closed
+    private fun mayShare(): Boolean = (sharingProfile?.mayScheduleLegacy != false) && settings.value.sync && account.ownsSharedRecord && !reach.value.offline && !closed
 
     /** The account has gone ([close]): nothing more is exchanged for it. */
     @Volatile private var closed = false
@@ -260,6 +260,13 @@ class AccountGraph(
             }
         }
         return found
+    }
+
+    internal val sharingProfile = wiring?.settingsStore?.takeIf { org.medianexus.music.sync.InStepBuild.on }?.let {
+        val file = File(account.dirs.data, "nexus-shared-record.json")
+        synchronized(sharingProfiles) {
+            sharingProfiles.getOrPut(file) { org.medianexus.music.sync.SharingProfile(file) }
+        }
     }
 
     /** This phone's side of what is shared between devices (see [step]). None in a build
@@ -309,6 +316,7 @@ class AccountGraph(
             // read: what is in memory then is not its history, and an exchange would publish
             // the little there is and call itself done.
             phone, account.username, account.key, { scope.isActive && mayShare() && !recentlyPlayed.unreadable }, scope, pause = pause, note = wiring?.note ?: {},
+            admit = sharingProfile?.let { profile -> profile::admitLegacy },
         )
     }
 
@@ -327,7 +335,8 @@ class AccountGraph(
             account = account.key,
             // (Not while this phone's clock is wrong: a queue saved then would be told to
             // other devices as changed at a time that never was.)
-            may = { scope.isActive && mayShare() && step?.clockIs?.value != org.medianexus.music.sync.InStep.ClockIs.WRONG }, on = { settings.value.sync }, standing = { settings.value.syncOffs }, scope = scope, pause = pause, note = wiring?.note ?: {},
+            may = { scope.isActive && mayShare() && step?.clockIs?.value != org.medianexus.music.sync.InStep.ClockIs.WRONG }, on = { settings.value.sync && sharingProfile?.mayScheduleLegacy != false }, standing = { settings.value.syncOffs }, scope = scope, pause = pause, note = wiring?.note ?: {},
+            admit = sharingProfile?.let { profile -> profile::admitLegacy },
         )
     }
 
@@ -709,6 +718,7 @@ class AccountGraph(
     }
 
     private companion object {
+        val sharingProfiles = HashMap<File, org.medianexus.music.sync.SharingProfile>()
         const val MOST_COVER_BYTES = 16L * 1024 * 1024
 
         /** How often the copy of the library is checked against the server while the app is
