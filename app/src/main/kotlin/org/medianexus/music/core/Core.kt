@@ -421,6 +421,10 @@ object Core {
             })
         })
 
+    /** Typed sharing requests, checked answers and the server-clock interval. */
+    internal fun nexusSharing(input: JsonObject): JsonElement =
+        acrossPrivately(input, JsonObject.serializer(), JsonElement.serializer(), ::nexusSharing)
+
     /** Typed stats and the shared one-action history deletion. */
     internal fun nexusListening(input: JsonObject): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusListening)
@@ -1139,6 +1143,7 @@ object Core {
     @JvmStatic private external fun nexusMachine(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCall(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusSharing(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusListening(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusJournal(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusDiagnostics(input: ByteArray): ByteArray?

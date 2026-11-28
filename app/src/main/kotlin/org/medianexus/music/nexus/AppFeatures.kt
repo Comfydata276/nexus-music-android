@@ -50,7 +50,7 @@ internal class FeaturePost(val path: String, val body: String) {
 }
 
 internal sealed interface FeatureResult {
-    class Checked(val status: Int, val body: String) : FeatureResult
+    class Checked(val status: Int, val body: String, val clock: SharingClock.Sample? = null) : FeatureResult
     data object Stopped : FeatureResult
     data object Invalid : FeatureResult
     data object Unreachable : FeatureResult

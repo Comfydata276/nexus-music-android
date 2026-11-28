@@ -47,6 +47,8 @@ internal class LiveDriver(
     private val whenReadable: (() -> Unit) -> Unit,
     private val event: (JsonObject) -> Unit,
     private val grant: (JsonObject) -> JsonObject?,
+    private val clock: SharingClock? = null,
+    private val heardClock: (AppScope, SharingClock.Sample) -> Unit = { _, _ -> },
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -136,10 +138,11 @@ internal class LiveDriver(
         val id = permit.obj("line") ?: return
         val generation = id.text("line_generation")?.toULongOrNull() ?: return
         if (generation <= retiredThrough) return
+        val scope = configured?.scope ?: return
         val url = origin?.newBuilder()?.encodedPath("/nexus/api/live")?.build() ?: return
         retire()
         val current = use()
-        val attempt = Attempt(id, current.route, current.localPermission)
+        val attempt = Attempt(id, scope, current.route, current.localPermission)
         active = attempt
         // OkHttp bypasses its DNS hook for IP literals. Apply the same LOCAL decision
         // there before it can reach a socket, including when system routing would allow it.
@@ -199,11 +202,13 @@ internal class LiveDriver(
 
     private class CheckedPermit(val grant: JsonObject?)
 
-    private inner class Attempt(val id: JsonObject, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
-        val line = LiveLine(this)
+    private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
+        val line = LiveLine(this, clock)
         @Volatile private var receiving: CompletableFuture<Boolean>? = null
 
         override fun opened() = read("upgraded")
+
+        override fun opened(sample: SharingClock.Sample?) = read("upgraded", sample)
 
         override fun text(text: String) = read("text") { put("body", text) }
 
@@ -218,7 +223,7 @@ internal class LiveDriver(
 
         /** Backpressure includes a temporarily parked journal turn. At most one received
          * message is waiting, and its wait ends on cancellation or the handoff deadline. */
-        private fun read(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
+        private fun read(kind: String, sample: SharingClock.Sample? = null, fields: (JsonObjectBuilder.() -> Unit)? = null) {
             val received = CompletableFuture<Boolean>()
             receiving = received
             try {
@@ -226,7 +231,10 @@ internal class LiveDriver(
                     whenReadable {
                         if (!received.isDone) {
                             val accepted = allowed(this)
-                            if (accepted) event(scoped(kind, fields))
+                            if (accepted) {
+                                event(scoped(kind, fields))
+                                if (sample != null && active === this) heardClock(scope, sample)
+                            }
                             received.complete(accepted)
                         }
                     }

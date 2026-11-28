@@ -57,7 +57,9 @@ internal fun nexusHttp(calls: ExecutorService, runner: TaskRunner, sent: AtomicI
             if (flight.attempts.incrementAndGet() > 1) throw FollowedUp()
             if (!flight.stillWanted()) throw NotWaited()
             sent.incrementAndGet()
+            val started = flight.clock?.take()
             val response = chain.proceed(chain.request())
+            val sample = started?.let { flight.clock?.sample(it, response) }
             val source = response.body.source()
             val got = Buffer()
             flight.reading?.incrementAndGet()
@@ -69,7 +71,7 @@ internal fun nexusHttp(calls: ExecutorService, runner: TaskRunner, sent: AtomicI
                 flight.reading?.decrementAndGet()
             }
             response.close()
-            flight.first = if (got.size > flight.most) Sent.Failed("cut") else Sent.Answer(response.code, got.readByteArray())
+            flight.first = if (got.size > flight.most) Sent.Failed("cut") else Sent.Answer(response.code, got.readByteArray()).also { it.clock = sample }
             response.newBuilder().body(ByteArray(0).toResponseBody(null)).build()
         }
     sockets?.let { builder.socketFactory(it) }
@@ -94,7 +96,7 @@ private fun pool(runner: TaskRunner): ConnectionPool {
 
 /** One ask's request, as the line's interceptor sees it: how many attempts OkHttp made of it,
  *  whether the machine still waits for it (asked at the send), and the first answer, read. */
-internal class Flight(val most: Long, val reading: AtomicInteger?, val stillWanted: () -> Boolean) {
+internal class Flight(val most: Long, val reading: AtomicInteger?, val clock: SharingClock? = null, val stillWanted: () -> Boolean) {
     val attempts = AtomicInteger()
     @Volatile var first: Sent? = null
 }
@@ -108,7 +110,9 @@ internal class NotWaited : IOException("Not waited for.")
 /** What came back from one ask of the backend. */
 sealed interface Sent {
     /** An answer: its status and its body, read whole (what it means is the core's). */
-    class Answer(val status: Int, val body: ByteArray) : Sent
+    class Answer(val status: Int, val body: ByteArray) : Sent {
+        internal var clock: SharingClock.Sample? = null
+    }
 
     /** No answer, and how far it got, in the machine's own words (`client::How`): "name" (the
      *  name was not found), "connect" (no connection was ever opened: refused, timed out, or
@@ -128,9 +132,9 @@ sealed interface Sent {
  * whole, to `most` bytes (an answer longer is "cut": never cut to fit and read). `onCall` is
  * handed the call before it is sent, so that it can be cancelled from elsewhere.
  */
-internal fun exchange(http: OkHttpClient, url: HttpUrl, post: Boolean, authorization: String, body: ByteArray, userAgent: String, withinMs: Long, most: Long, reading: AtomicInteger? = null, stillWanted: () -> Boolean = { true }, diagnosticsOff: () -> Boolean = { false }, onCall: (Call) -> Unit = {}): Sent {
+internal fun exchange(http: OkHttpClient, url: HttpUrl, post: Boolean, authorization: String, body: ByteArray, userAgent: String, withinMs: Long, most: Long, reading: AtomicInteger? = null, stillWanted: () -> Boolean = { true }, diagnosticsOff: () -> Boolean = { false }, clock: SharingClock? = null, onCall: (Call) -> Unit = {}): Sent {
     val diagnostics = url.encodedPath == "/nexus/api/diag/send"
-    val flight = Flight(most, reading) {
+    val flight = Flight(most, reading, clock.takeIf { authorization.isNotEmpty() }) {
         // Check Off after the machine answers. The switch event may have queued behind
         // waits_for, or the person may have switched Off while it was answering.
         stillWanted() && (!diagnostics || !diagnosticsOff())

@@ -44,9 +44,10 @@ internal class LiveOpening(val url: HttpUrl, val authorization: String, val spea
  * One possible live connection. OkHttp makes and checks the opening and reads the frames.
  * Its writer encodes each granted text message directly on the writer's thread.
  */
-internal class LiveLine(private val listener: Listener) {
+internal class LiveLine(private val listener: Listener, private val clock: SharingClock? = null) {
     interface Listener {
         fun opened()
+        fun opened(sample: SharingClock.Sample?) = opened()
         fun text(text: String)
         fun rejected(status: Int, body: String)
         fun malformed()
@@ -56,6 +57,7 @@ internal class LiveLine(private val listener: Listener) {
     private val done = AtomicBoolean()
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var wire: LineSocket? = null
+    private var openingSample: SharingClock.Sample? = null
 
     fun open(
         http: OkHttpClient, reader: ExecutorService, url: HttpUrl,
@@ -77,7 +79,7 @@ internal class LiveLine(private val listener: Listener) {
                     .header("Accept-Encoding", "identity")
                     .build()
                 val allowed = { !done.get() && stillWanted() }
-                val response = oneUpgrade(chain, opening, allowed, authorize)
+                val response = oneUpgrade(chain, opening, allowed, authorize, clock) { openingSample = it }
                 val socket = response.socket
                 if (response.code != 101 || socket == null) return@addInterceptor response
                 if (response.headers("Sec-WebSocket-Extensions").isNotEmpty() ||
@@ -124,7 +126,7 @@ internal class LiveLine(private val listener: Listener) {
 
     private val receiver = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            if (!done.get()) listener.opened()
+            if (!done.get()) listener.opened(openingSample)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) = finish { listener.malformed() }
@@ -172,6 +174,7 @@ internal class LiveLine(private val listener: Listener) {
  */
 private fun oneUpgrade(
     outer: Interceptor.Chain, request: Request, stillWanted: () -> Boolean, authorize: () -> LiveOpening?,
+    clock: SharingClock?, observed: (SharingClock.Sample?) -> Unit,
 ): Response {
     val call = outer.call() as RealCall
     val gate = Interceptor { next ->
@@ -183,7 +186,10 @@ private fun oneUpgrade(
             .header("X-Nexus-Restore", permitted.restore)
             .build()
         if (!stillWanted()) throw NotWaited()
-        next.proceed(withGrant)
+        val started = clock?.take()
+        next.proceed(withGrant).also { reply ->
+            if (reply.code == 101 && clock != null && started != null) observed(clock.sample(started, reply))
+        }
     }
     val chain = RealInterceptorChain(
         call, listOf(BridgeInterceptor(), ConnectInterceptor, gate, CallServerInterceptor), 0, null, request,

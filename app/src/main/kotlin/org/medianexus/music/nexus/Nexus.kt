@@ -154,12 +154,29 @@ class Nexus internal constructor(
     private val featureResults = mutableMapOf<Long, String>()
     private val featureNumbers = java.util.concurrent.atomic.AtomicLong()
     private val requestsTurn = Mutex()
+    private val clock = liveUse?.let { SharingClock(elapsed) }
+    private data class ScopedClock(val scope: AppScope, val sample: SharingClock.Sample)
+    @Volatile private var sharingClock: ScopedClock? = null
+    private var clockNotBefore = 0L
+
+    /** Recheck the session and the device clock wherever a queue turn uses the sample. */
+    internal fun sharingClockReport(scope: AppScope): JsonObject? =
+        sharingClock?.takeIf { it.scope == scope && featureOnline(scope) }
+            ?.let { sample -> clock?.let { sample.sample.report(it.take()) } }
+
+    private fun heardSharingClock(scope: AppScope, sample: SharingClock.Sample) {
+        if (!featureOnline(scope) || sample.started.elapsed < clockNotBefore) return
+        val before = sharingClock
+        if (before == null || before.scope != scope || sample.finished.elapsed >= before.sample.finished.elapsed) {
+            sharingClock = ScopedClock(scope, sample)
+        }
+    }
 
     private val live = liveUse?.let { use ->
         LiveDriver(
             worker, use, online = { !stopped.get() && !offlineNow() },
             http = ::backendHttp, now = elapsed, whenReadable = ::acceptLineInput,
-            event = ::tellLine, grant = ::lineGrant,
+            event = ::tellLine, grant = ::lineGrant, clock = clock, heardClock = ::heardSharingClock,
         )
     }
 
@@ -367,6 +384,8 @@ class Nexus internal constructor(
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
 
     internal fun liveRouteChanged() = onWorker {
+        clockNotBefore = elapsed()
+        sharingClock = null
         live?.routeChanged()
         // A route replacement can arrive with no disconnected edge. Tell core what is
         // available now and let it keep the current opening schedule.
@@ -457,6 +476,7 @@ class Nexus internal constructor(
     private fun publishFeatures() {
         val app = liveApp?.takeIf { !criticalKeepFailed && it.scope.matchesKept(parts.saved) && it.scope != failedLifeMove }
         featureSession.value = app
+        if (app?.scope != sharingClock?.scope || app?.offline == true || app?.verified == false) sharingClock = null
         listening.sessionChanged(app?.scope)
         val results = featureResults.toMap()
         featureResults.clear()
@@ -470,6 +490,9 @@ class Nexus internal constructor(
                 result == "unreachable" -> FeatureResult.Unreachable
                 result == "invalid" -> FeatureResult.Invalid
                 else -> FeatureResult.Stopped
+            }
+            if (answer is FeatureResult.Checked && answer.status == 200) {
+                answer.clock?.let { heardSharingClock(flight.scope, it) }
             }
             flight.continuation.resume(answer)
         }
@@ -829,10 +852,11 @@ class Nexus internal constructor(
         }
         try {
             calls.execute {
+                var sample: SharingClock.Sample? = null
                 val result: JsonElement? = try {
                     beforeAsk?.invoke(this)
                     // (Asked here too, before a connection is made for one not waited for.)
-                    if (waitsFor(id, request)) outcome(id, ask, request) else null
+                    if (waitsFor(id, request)) outcome(id, ask, request) { sample = it } else null
                 } catch (e: Exception) {
                     failed(id, "connect", null)
                 } catch (e: LinkageError) {
@@ -841,14 +865,14 @@ class Nexus internal constructor(
                 if (request == null) {
                     if (result != null) happened(result)
                 } else {
-                    onWorker { featureAnswered(request, result) }
+                    onWorker { featureAnswered(request, result, sample) }
                 }
             }
         } catch (e: java.util.concurrent.RejectedExecutionException) {
         }
     }
 
-    private fun featureAnswered(request: Long, event: JsonElement?) {
+    private fun featureAnswered(request: Long, event: JsonElement?, sample: SharingClock.Sample?) {
         val flight = features[request] ?: return
         if (event == null || !flight.continuation.isActive || !flight.allowed() || !canUseFeature(flight.scope)) {
             cancelFeature(request)
@@ -857,7 +881,7 @@ class Nexus internal constructor(
         val answered = (event as? JsonObject)?.get("answered") as? JsonObject
         val status = (answered?.get("status") as? JsonPrimitive)?.intOrNull
         val body = (answered?.get("body") as? JsonPrimitive)?.contentOrNull
-        if (status != null && body != null) flight.answer = FeatureResult.Checked(status, body)
+        if (status != null && body != null) flight.answer = FeatureResult.Checked(status, body, sample)
         tell(event)
     }
 
@@ -866,7 +890,7 @@ class Nexus internal constructor(
             .also { http = it }
     }
 
-    private fun outcome(id: JsonPrimitive, ask: JsonObject, request: Long?): JsonElement? {
+    private fun outcome(id: JsonPrimitive, ask: JsonObject, request: Long?, observed: (SharingClock.Sample?) -> Unit): JsonElement? {
         val url = (ask["url"] as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
         // (The machine only ever asks over HTTPS, at the address the person typed: anything else
         // is not sent.)
@@ -884,6 +908,7 @@ class Nexus internal constructor(
                 client, url, post, authorization, body, userAgent, within, most, reading,
                 stillWanted = { waitsFor(id, request) },
                 diagnosticsOff = { recording?.diagnostics?.explicitlyOff == true },
+                clock = clock.takeIf { request != null },
             ) { call ->
                 inFlight[key] = call
                 if (stopped.get()) call.cancel()
@@ -893,7 +918,10 @@ class Nexus internal constructor(
             calling.decrementAndGet()
             body.fill(0)
         }
-        if (sent is Sent.Answer && sent.status == 200 && url.encodedPath == HELLO_PATH) heardHello(url, sent.body)
+        if (sent is Sent.Answer) {
+            observed(sent.clock)
+            if (sent.status == 200 && url.encodedPath == HELLO_PATH) heardHello(url, sent.body)
+        }
         return when (sent) {
             is Sent.Answer -> buildJsonObject {
                 put("answered", buildJsonObject {

@@ -22,6 +22,7 @@
 //! of what it said goes anywhere.
 
 mod client;
+mod sharing;
 mod listening;
 mod nexus_requests;
 mod standin;
