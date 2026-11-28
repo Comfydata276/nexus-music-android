@@ -1,0 +1,16 @@
+package org.medianexus.music.nexus
+
+import org.junit.Assert.assertSame
+import org.junit.Test
+
+class FeatureResultTest {
+    @Test
+    fun verificationPendingAndCapabilityAbsentStayDistinct() {
+        val staged = FeatureResult.Checked(200, "{}")
+        assertSame(FeatureResult.HelloPending, FeatureResult.fromCore("hello_pending", staged))
+        assertSame(FeatureResult.NotAvailable, FeatureResult.fromCore("not_available", staged))
+        assertSame(FeatureResult.Stopped, FeatureResult.fromCore("stopped", staged))
+        assertSame(FeatureResult.Unreachable, FeatureResult.fromCore("unreachable", staged))
+        assertSame(staged, FeatureResult.fromCore("checked", staged))
+    }
+}

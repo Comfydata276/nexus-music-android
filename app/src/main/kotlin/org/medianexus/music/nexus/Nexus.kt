@@ -516,13 +516,9 @@ class Nexus internal constructor(
             val flight = features.remove(request) ?: continue
             val same = app != null && app.scope.sameSession(flight.scope) &&
                 (app.scope == flight.scope || flight.deletesHistory)
-            val answer = when {
-                !same || app?.offline != false || offlineNow() || !flight.allowed() -> FeatureResult.Stopped
-                result == "checked" -> flight.answer ?: FeatureResult.Invalid
-                result == "unreachable" -> FeatureResult.Unreachable
-                result == "invalid" -> FeatureResult.Invalid
-                else -> FeatureResult.Stopped
-            }
+            val answer = if (!same || app?.offline != false || offlineNow() || !flight.allowed()) {
+                FeatureResult.Stopped
+            } else FeatureResult.fromCore(result, flight.answer)
             if (answer is FeatureResult.Checked && answer.status == 200) {
                 answer.clock?.let { heardSharingClock(flight.scope, it) }
             }

@@ -922,8 +922,8 @@ internal object CoreHttp {
                     if (!endpoint.active() || doing.isStopped) return stopped
                     byteArrayOf(FINE, (result.status shr 8).toByte(), result.status.toByte()) + result.body.encodeToByteArray()
                 }
-                FeatureResult.Stopped -> stopped
-                FeatureResult.Invalid, FeatureResult.Unreachable -> failed(NOT_MADE)
+                FeatureResult.Stopped, FeatureResult.HelloPending -> stopped
+                FeatureResult.Invalid, FeatureResult.Unreachable, FeatureResult.NotAvailable -> failed(NOT_MADE)
             }
         } catch (_: CancellationException) {
             stopped

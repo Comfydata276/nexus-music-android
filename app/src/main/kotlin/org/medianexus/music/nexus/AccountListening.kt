@@ -104,8 +104,8 @@ internal class AccountListening(private val nexus: Nexus) {
         val post = FeaturePost.read(command) ?: throw ListeningFailure(INVALID)
         return when (val answer = nexus.postFeature(scope, post)) {
             is FeatureResult.Checked -> buildJsonObject { put("status", answer.status); put("body", answer.body) }
-            FeatureResult.Invalid -> throw ListeningFailure(INVALID)
-            FeatureResult.Stopped -> throw ListeningFailure(STOPPED)
+            FeatureResult.Invalid, FeatureResult.NotAvailable -> throw ListeningFailure(INVALID)
+            FeatureResult.Stopped, FeatureResult.HelloPending -> throw ListeningFailure(STOPPED)
             FeatureResult.Unreachable -> throw ListeningFailure("Couldn't reach your Nexus server.")
         }
     }

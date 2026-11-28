@@ -70,6 +70,19 @@ internal sealed interface FeatureResult {
     data object Stopped : FeatureResult
     data object Invalid : FeatureResult
     data object Unreachable : FeatureResult
+    data object HelloPending : FeatureResult
+    data object NotAvailable : FeatureResult
+
+    companion object {
+        fun fromCore(result: String, staged: Checked?): FeatureResult = when (result) {
+            "checked" -> staged ?: Invalid
+            "unreachable" -> Unreachable
+            "invalid" -> Invalid
+            "hello_pending" -> HelloPending
+            "not_available" -> NotAvailable
+            else -> Stopped
+        }
+    }
 }
 
 /** Staging belongs to the driver thread. The send grant also checks the caller's cancellation. */
