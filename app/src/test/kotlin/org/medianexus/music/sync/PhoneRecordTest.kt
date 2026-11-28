@@ -19,6 +19,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.medianexus.music.core.Change
 import org.medianexus.music.core.Core
+import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.store.writeAtomically
 
 class PhoneRecordTest {
@@ -52,6 +53,19 @@ class PhoneRecordTest {
         val next = checkNotNull(PhoneRecord(path).reserve(owner, 1_800_000_005, allowed))
         val write = Json.parseToJsonElement(next.body).jsonObject["write"]?.jsonObject
         assertEquals(JsonPrimitive(2), write?.get("number"))
+    }
+
+    @Test
+    fun failedQueueSendLetsAPendingRecordUseTheNextNumberAfterRestart() = runBlocking {
+        val path = folder.root.resolve("record.json")
+        writeAtomically(path, opened(1).toString().toByteArray(), durable = true)
+        val phone = PhoneRecord(path)
+        assertNotNull(phone.reserveQueue(owner, JsonPrimitive(8), capture, 1_800_000_003, null, allowed))
+        val scope = AppScope(JsonObject(owner.filterKeys { it != "device" } + ("life" to JsonPrimitive(1))))
+        assertNull(phone.settleQueueWrite(owner, scope, allowed) { null })
+        val next = checkNotNull(PhoneRecord(path).reserve(owner, 1_800_000_004, allowed))
+        val write = Json.parseToJsonElement(next.body).jsonObject.getValue("write").jsonObject
+        assertEquals(JsonPrimitive(2), write["number"])
     }
 
     @Test

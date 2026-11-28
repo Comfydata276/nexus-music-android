@@ -301,10 +301,13 @@ internal class NexusQueue(
         } ?: return
         val post = phone.reserveQueue(turn.owner, claim.choice.number(), capture, now(), clock, permit) ?: return
         val sent = elapsed()
-        val reply = record.checkedPost(scope, post, permit) ?: return
-        if (reply.status != 200) return
-        val finished = phone.finishQueue(turn.owner, scope, reply) { allowed() && localChoice === choiceOfQueue } ?: return
-        record.changed()
+        val finished = try {
+            phone.settleQueueWrite(turn.owner, scope, { allowed() && localChoice === choiceOfQueue }) {
+                record.checkedPost(scope, post, permit)
+            }
+        } finally {
+            record.changed()
+        } ?: return
         when (finished.number("after")?.contentOrNull) {
             "stored" -> {
                 lastSend = sent

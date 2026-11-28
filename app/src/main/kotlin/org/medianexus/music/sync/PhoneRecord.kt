@@ -7,6 +7,7 @@ import java.nio.file.NoSuchFileException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -142,6 +143,27 @@ internal class PhoneRecord(private val file: File) {
         put("status", reply.status)
         put("body", reply.body)
     } as? JsonObject
+
+    /** A transport failure must release the shared number stream even if playback paused. */
+    suspend fun settleQueueWrite(
+        owner: JsonObject,
+        scope: AppScope,
+        allowed: () -> Boolean,
+        send: suspend () -> FeatureResult.Checked?,
+    ): JsonObject? {
+        var finished: JsonObject? = null
+        try {
+            val reply = send()?.takeIf { it.status == 200 } ?: return null
+            finished = finishQueue(owner, scope, reply, allowed)
+            return finished
+        } finally {
+            if (finished == null) withContext(NonCancellable) {
+                // The queue writer is serialized. A move to a new owner is still
+                // rejected by the storage turn itself.
+                abandonQueueWrite(owner) { true }
+            }
+        }
+    }
 
     private suspend fun work(
         owner: JsonObject, kind: String, allowed: () -> Boolean, fields: JsonObjectBuilder.() -> Unit = {},
