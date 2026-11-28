@@ -1,14 +1,21 @@
 package org.medianexus.music.sync
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.medianexus.music.nexus.AppScope
+import org.medianexus.music.nexus.AppSession
+import org.medianexus.music.nexus.SharingSession
+import org.medianexus.music.store.Added
 import org.medianexus.music.store.writeAtomically
 
 class SharingProfileTest {
@@ -55,4 +62,41 @@ class SharingProfileTest {
         assertEquals(words, restarted.seedRefusal.value)
         assertFalse(restarted.cutOver)
     }
+    @Test
+    fun enablingSharingOrReturningOnlineStartsAgainWithTheSameSession() {
+        val owner = buildJsonObject { put("backend", "fixture"); put("account", "ada") }
+        val session = SharingSession(AppSession(AppScope(owner), offline = false, verified = true), true, owner)
+        val attempts = SharingAttempts()
+
+        assertFalse(attempts.changed(session, enabled = false, offs = 4, offline = false))
+        assertTrue(attempts.changed(session, enabled = true, offs = 4, offline = false))
+        assertFalse(attempts.changed(session, enabled = true, offs = 4, offline = false))
+        assertFalse(attempts.changed(session, enabled = true, offs = 4, offline = true))
+        assertTrue(attempts.changed(session, enabled = true, offs = 4, offline = false))
+    }
+
+    @Test
+    fun abandonedDrainDropsItsDateIntentsAndKeepsTheLocalNotes() = runBlocking {
+        val profile = SharingProfile(folder.root.resolve("record.json"))
+        val file = folder.root.resolve("playlist-added.json")
+        val added = Added(file, null, Dispatchers.IO, sharing = { profile.capturesDates })
+        var reopened = false
+        assertFalse(profile.cutOver(
+            drain = {
+                added.create("list", listOf("song"), 1_800_000_000)
+                assertEquals(1, added.pendingDates().size)
+            },
+            before = added::discardSharingDates,
+            abandoned = {
+                added.discardSharingDates()
+                reopened = profile.mayScheduleLegacy
+            },
+            seed = { false },
+        ))
+        val restarted = Added(file, null, Dispatchers.IO)
+        assertTrue(reopened)
+        assertTrue(restarted.pendingDates().isEmpty())
+        assertEquals(listOf(1_800_000_000L), restarted.seedNotes()?.get("list")?.get("song")?.times)
+    }
+
 }

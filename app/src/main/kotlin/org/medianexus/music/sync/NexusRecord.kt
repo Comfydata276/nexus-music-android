@@ -83,10 +83,15 @@ internal class NexusRecord(
     private fun belongs(session: SharingSession): Boolean =
         session.person == account.nexusPerson
 
-    suspend fun start(session: SharingSession, drain: suspend () -> Unit): Boolean = local.withLock {
+    suspend fun start(session: SharingSession, resumedLegacy: () -> Unit, drain: suspend () -> Unit): Boolean = local.withLock {
         val still = networkGuard(session.scope)
         if (!still()) return@withLock false
-        if (!profile.cutOver && !profile.cutOver(drain) {
+        if (!profile.cutOver && !profile.cutOver(
+                drain, before = added::discardSharingDates, abandoned = {
+                    added.discardSharingDates()
+                    resumedLegacy()
+                },
+            ) {
                 when (val plan = phone.seed(session.owner, settings.value, account.key, added, seconds(), still)) {
                     PhoneRecord.SeedPlan.Ready -> true
                     PhoneRecord.SeedPlan.Waiting -> false

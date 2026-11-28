@@ -58,7 +58,9 @@ internal class PhoneRecord(private val file: File) {
         withContext(Dispatchers.IO) {
             if (!settings.sync || !allowed()) return@withContext SeedPlan.Waiting
             val (choices, tag) = Belongs.seedChoices(settings, account) ?: return@withContext SeedPlan.Waiting
-            val dates = added.seedNotes() ?: return@withContext SeedPlan.Waiting
+            val dates = added.seedNotes() ?: return@withContext SeedPlan.Refused(
+                "This phone's playlist dates couldn't be read. Sharing will try again at the next start.",
+            )
             val result = work(owner, "seed", allowed) {
                 put("enabled", true)
                 put("local", buildJsonObject {

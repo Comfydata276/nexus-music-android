@@ -527,8 +527,7 @@ class AccountGraph(
         val record = recordSync ?: return
         scope.launch(Dispatchers.IO) {
             profile.open()
-            var last: org.medianexus.music.nexus.SharingSession? = null
-            var lastOffs: Long? = null
+            val attempts = org.medianexus.music.sync.SharingAttempts()
             var wasFront = false
             kotlinx.coroutines.flow.combine(
                 side.nexus.sharingSession,
@@ -538,12 +537,13 @@ class AccountGraph(
                 val (on, offs, offline) = setting
                 val scopeNow = turn?.scope
                 sharingQueue?.scopeChanged(scopeNow.takeUnless { turn?.app?.verified == true && !turn.capable })
-                val wasActive = last == turn && lastOffs == offs
                 if (BuildConfig.NEXUS_LIVE && on && turn != null && sharingQueue != null) {
-                    if (!wasActive || !profile.cutOver && profile.seedRefusal.value == null) record.working {
-                        record.start(turn) { step?.drain(); queueStep?.drain() }
+                    if (attempts.changed(turn, on, offs, offline)) record.working {
+                        record.start(turn, resumedLegacy = { step?.shareSoon() }) { step?.drain(); queueStep?.drain() }
                     }
                     if (inFront && !wasFront && record.active(turn.scope)) side.nexus.refreshSharing(turn.scope)
+                } else {
+                    attempts.changed(null, on, offs, offline)
                 }
                 sharingMode.value = when {
                     !profile.cutOver -> SharingMode.LEGACY
@@ -560,8 +560,6 @@ class AccountGraph(
                     sharingQueue?.changed()
                     side.nexus.liveUseChanged()
                 }
-                last = turn
-                lastOffs = offs
                 wasFront = inFront
             }
         }

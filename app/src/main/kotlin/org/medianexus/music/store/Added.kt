@@ -260,6 +260,18 @@ class Added(
         save()
     }
 
+    /** A cutover attempt that left no checkpoint has no claim on these intents.
+     * Keep the notes themselves so the released path and a future seed see them. */
+    @Synchronized
+    internal fun discardSharingDates() {
+        load()
+        if (pendingDates.isEmpty()) return
+        val changed = ++dirty
+        write(stored().copy(pendingDates = emptyList()), durable = true)
+        written = changed
+        pendingDates = emptyList()
+    }
+
     /** A playlist has gone: nothing is kept about it. */
     @Synchronized
     fun forget(playlist: String) {

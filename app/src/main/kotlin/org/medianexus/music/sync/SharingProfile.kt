@@ -6,13 +6,28 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.medianexus.music.nexus.SharingSession
 import org.medianexus.music.store.syncDirOrFail
 import org.medianexus.music.store.writeAtomically
+
+/** Foreground changes refresh reads but do not repeat a refused seed. */
+internal class SharingAttempts {
+    private var previous: Pair<SharingSession, Long>? = null
+
+    fun changed(session: SharingSession?, enabled: Boolean, offs: Long, offline: Boolean): Boolean {
+        val next = session?.takeIf { enabled && !offline && !it.app.offline && it.app.verified && it.capable }
+            ?.let { it to offs }
+        val start = next != null && next != previous
+        previous = next
+        return start
+    }
+}
 
 /** One admission fence for the legacy playlist and both music-server queue workers.
  * The first durable record snapshot is also the profile's cutover mark. */
@@ -49,11 +64,19 @@ internal class SharingProfile(private val file: File) {
         return phase == Phase.LEGACY
     }
 
-    suspend fun cutOver(drain: suspend () -> Unit, seed: suspend () -> Boolean): Boolean =
+    suspend fun cutOver(
+        drain: suspend () -> Unit,
+        before: () -> Unit = {},
+        abandoned: () -> Unit = {},
+        seed: suspend () -> Boolean,
+    ): Boolean =
         withContext(Dispatchers.IO) {
             transition.withLock {
                 if (phase == Phase.UNOPENED || phase == Phase.UNREADABLE) phase = readPhase()
                 if (phase != Phase.LEGACY) return@withLock cutOver
+                // Anything left by an interrupted attempt is still represented
+                // by the local dates. The next seed reads them fresh.
+                before()
                 phase = Phase.DRAINING
                 try {
                     drain()
@@ -64,7 +87,10 @@ internal class SharingProfile(private val file: File) {
                 } finally {
                     // A failed directory sync may have left the new file visible. Treat it
                     // as a fence, even if storage still prevents using it.
-                    if (phase == Phase.DRAINING) phase = readPhase()
+                    if (phase == Phase.DRAINING) {
+                        phase = readPhase()
+                        if (phase == Phase.LEGACY) withContext(NonCancellable) { abandoned() }
+                    }
                 }
             }
         }
