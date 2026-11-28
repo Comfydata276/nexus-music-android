@@ -105,6 +105,17 @@ class GraphHandoffTest {
     }
 
     @Test
+    fun anUncutAccountStillKeepsATapWhenItsSettingsMigrationIsPending() {
+        val graph = graph()
+        assertTrue(signIn(graph, "ada"))
+        graph.settings.update { it.copy(stepMark = 1) }
+        graph.choose(Chosen.Did.Pin("local", true))
+        runBlocking {
+            withTimeout(5_000) { graph.settings.state.first { "local" in it.pinnedPlaylists } }
+        }
+    }
+
+    @Test
     fun putAwayChoicesThatReadAndAreNoChoicesAreKeptAsideAndTheAccountSignsIn() {
         val graph = graph()
         assertTrue(signIn(graph, "ada"))

@@ -102,12 +102,9 @@ internal class NexusRecord(
     }
 
     suspend fun choose(did: Chosen.Did): Boolean = local.withLock {
-        if (!currentSettings()) return@withLock true
         profile.open()
-        if (!profile.cutOver) {
-            settings.commit { Chosen.made(it, did, account.key, seconds(), note) }
-            return@withLock true
-        }
+        if (!profile.cutOver) return@withLock false
+        if (!currentSettings()) return@withLock true
         working {
             val owner = phone.keptOwner(::currentSettings) ?: return@working null
             val at = seconds()
