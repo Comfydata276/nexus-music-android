@@ -319,7 +319,12 @@ class PlaybackService : MediaLibraryService() {
         setMediaNotificationProvider(
             OwnButtons(
                 DefaultMediaNotificationProvider.Builder(this).build().apply { setSmallIcon(R.drawable.ic_bars) },
-                mark, press = { press(it) }, note = { graph.diagnostics.note(it) },
+                mark, press = { action ->
+                    if (action == SHUFFLE.customAction && era?.account?.sharingProfile?.cutOver == true) {
+                        claimQueue(PlaybackPress(PlaybackPress.Kind.QueueEdit(action), PlaybackPress.Origin.NOTIFICATION))
+                    }
+                    press(action)
+                }, note = { graph.diagnostics.note(it) },
             ),
         )
         // Media3's hook for a foreground start Android refuses (Android 12 and later): it
@@ -732,10 +737,12 @@ class PlaybackService : MediaLibraryService() {
 
     /** The button a media button intent carries: one of the keys a player answers to, by
      *  name, or "another key". */
-    private fun keyOf(intent: Intent): String? = runCatching {
-        @Suppress("DEPRECATION")
-        (intent.getParcelableExtra<android.view.KeyEvent>(Intent.EXTRA_KEY_EVENT))?.keyCode?.let { MEDIA_KEYS[it] ?: "another key" }
-    }.getOrNull()
+    private fun keyOf(intent: Intent): String? =
+        mediaKey(intent)?.keyCode?.let { MEDIA_KEYS[it] ?: "another key" }
+
+    @Suppress("DEPRECATION")
+    private fun mediaKey(intent: Intent): android.view.KeyEvent? =
+        runCatching { intent.getParcelableExtra<android.view.KeyEvent>(Intent.EXTRA_KEY_EVENT) }.getOrNull()
 
     /**
      * Ends a start that has nothing to play (nobody signed in after all, no saved queue that
@@ -1368,16 +1375,16 @@ class PlaybackService : MediaLibraryService() {
     private var queueSharingClaim: SavedSharingClaim? = null
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
 
-    private fun queueStartAsked(ticket: Long) {
+    private fun queueStartAsked(ticket: Long, action: PlaybackPress) {
         val shared = era?.account?.sharingQueue ?: return
-        pendingQueueStart = shared.atPress()?.let { ticket to it }
+        pendingQueueStart = shared.atPress(action)?.let { ticket to it }
     }
 
-    private fun queueStartChosen(ticket: Long) {
-        if (queueQuiet) return
+    private fun queueStartChosen(ticket: Long, action: PlaybackPress) {
+        if (queueQuiet || !action.origin.local) return
         queueSharingClaim = null
         val shared = era?.account?.sharingQueue ?: return
-        val press = pendingQueueStart?.takeIf { it.first == ticket }?.second ?: shared.atPress()
+        val press = pendingQueueStart?.takeIf { it.first == ticket }?.second ?: shared.atPress(action)
         pendingQueueStart = null
         sharingClaimed(shared, press)
     }
@@ -1402,7 +1409,8 @@ class PlaybackService : MediaLibraryService() {
      * sleep timer, the sound taken away, similar songs arriving, another device's queue put
      * in the player, the last run's queue put back.
      */
-    private fun claimQueue() {
+    private fun claimQueue(action: PlaybackPress) {
+        if (!action.origin.local) return
         queueTaken = null
         if (player.queue.isEmpty) return
         queueStamp = System.currentTimeMillis() / 1000
@@ -1411,7 +1419,7 @@ class PlaybackService : MediaLibraryService() {
         queueRevision++
         val account = era?.account ?: return
         queueSharingClaim = null
-        account.sharingQueue?.let { sharingClaimed(it, it.atPress()) }
+        account.sharingQueue?.let { sharingClaimed(it, it.atPress(action)) }
         val step = account.queueStep ?: return
         // What another device was playing was offered as the newer of the two, which it has
         // just stopped being: the person has acted past that offer.
@@ -1469,7 +1477,7 @@ class PlaybackService : MediaLibraryService() {
             if (graph.watch.offline && !era.account.availability.plays(songs[index])) return false
             holdForeground(why = "to carry on from another device")
             var done = false
-            quietly { done = player.playFor(choice, next, position) }
+            quietly { done = player.playFor(choice, next, position, press = PlaybackPress.ContinueHere) }
             if (done) {
                 queueTaken = null
                 queueStamp = System.currentTimeMillis() / 1000
@@ -1531,7 +1539,11 @@ class PlaybackService : MediaLibraryService() {
             val before = queueStamp
             queueStamp = stamp
             var done = false
-            quietly { done = player.playFor(place, next, positionMs, playNow = choice != null) }
+            quietly {
+                val press = if (choice != null) PlaybackPress.ContinueHere
+                else PlaybackPress(PlaybackPress.Kind.Pickup, PlaybackPress.Origin.HANDOFF)
+                done = player.playFor(place, next, positionMs, playNow = choice != null, press = press)
+            }
             if (!done) queueStamp = before
             // It is that device's queue, and not this phone's to save, until something is
             // done to it here.
@@ -1539,7 +1551,7 @@ class PlaybackService : MediaLibraryService() {
             if (done) save()
             // "Continue here", once taken, is the person's own choice: this phone's own
             // queue from this moment, by its own clock.
-            if (done && choice != null) claimQueue()
+            if (done && choice != null) claimQueue(PlaybackPress.ContinueHere)
             return done
         }
     }
@@ -2292,6 +2304,24 @@ class PlaybackService : MediaLibraryService() {
          * are told from a forgery by the mark they carry, and are carried out without ever
          * becoming that controller's commands (see OwnButtons).
          */
+        private var buttonController: MediaSession.ControllerInfo? = null
+
+        override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent): Boolean {
+            val key = mediaKey(intent)
+            // Media3 also uses a synthetic key in notification intents. An input
+            // device or Android's system flag identifies an actual media key there.
+            if (key != null && (!session.isMediaNotificationController(controllerInfo) ||
+                    key.deviceId >= 0 || key.flags and android.view.KeyEvent.FLAG_FROM_SYSTEM != 0)
+            ) {
+                buttonController = controllerInfo
+                main.post { if (buttonController == controllerInfo) buttonController = null }
+            }
+            return false
+        }
+
+        private fun pressOrigin(controller: MediaSession.ControllerInfo, caller: Caller): PlaybackPress.Origin =
+            PlaybackPress.origin(caller, carController(controller), buttonController == controller)
+
         @Deprecated("Media3 offers nothing else that is asked per command and per controller")
         override fun onPlayerCommandRequest(session: MediaSession, controller: MediaSession.ControllerInfo, playerCommand: Int): Int {
             val caller = callerOf(session, controller)
@@ -2305,7 +2335,7 @@ class PlaybackService : MediaLibraryService() {
                 if (carController(controller) && playerCommand == Player.COMMAND_PLAY_PAUSE) {
                     journalCarEntry = entryOf(exo.currentMediaItem)
                 }
-                claimQueue()
+                claimQueue(PlaybackPress(PlaybackPress.Kind.Transport(playerCommand), pressOrigin(controller, caller)))
                 // (After the command itself, which is carried out as this returns.)
                 main.removeCallbacks(keepAfterPress)
                 main.post(keepAfterPress)
@@ -2482,7 +2512,8 @@ class PlaybackService : MediaLibraryService() {
             // A start: it takes its ticket now, before anything is looked up (see
             // QueuePlayer.beginStart), and is dropped if a newer one has begun by the time it
             // is ready.
-            val request = requests.begin(controller, player.beginStart())
+            val origin = pressOrigin(controller, callerOf(mediaSession, controller))
+            val request = requests.begin(controller, player.beginStart(PlaybackPress(PlaybackPress.Kind.Start, origin)))
             // And the service is in the foreground now, at the request's arrival, whoever
             // sent it. Android gives a command from a car a short allowance to enter the
             // foreground, and the sound goes only to a service that is in it: what follows
@@ -2600,7 +2631,10 @@ class PlaybackService : MediaLibraryService() {
                 return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             }
             // (The app's own commands for the queue, and shuffle, are the person's doing.)
-            if (customCommand.customAction in Access.APP_ONLY || customCommand.customAction == SHUFFLE.customAction) claimQueue()
+            if (customCommand.customAction in Access.APP_ONLY || customCommand.customAction == SHUFFLE.customAction) {
+                val kind = PlaybackPress.Kind.QueueEdit(customCommand.customAction)
+                claimQueue(PlaybackPress(kind, pressOrigin(controller, caller)))
+            }
             val done = when (customCommand.customAction) {
                 in Access.BUTTONS -> press(customCommand.customAction)
                 AppActions.PLAY -> {
@@ -2613,7 +2647,7 @@ class PlaybackService : MediaLibraryService() {
                     // Its place in the order of choices is the tap's, carried with it: if
                     // anything has taken a later place since (the sound taken away, a choice
                     // in the car, offline mode switched on), it is dropped (order of choices).
-                    val place = AppCommands.placeOf(args, player::beginStart)
+                    val place = AppCommands.placeOf(args) { player.beginStart() }
                     if (AppCommands.byPage(args)) {
                         playPage(place, args, drawn)
                     } else {

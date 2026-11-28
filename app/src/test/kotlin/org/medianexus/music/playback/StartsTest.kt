@@ -41,6 +41,8 @@ class StartsTest {
     /** What the service keeps for the sender whose commands are being carried out: that its
      *  request came to nothing, until Media3 says it has carried out all it sent. */
     private var cameToNothing = false
+    private val asked = ArrayList<PlaybackPress>()
+    private val adopted = ArrayList<PlaybackPress>()
 
     @Before
     fun start() {
@@ -48,6 +50,7 @@ class StartsTest {
         player = QueuePlayer(
             exo, Queue(), { MediaMetadata.EMPTY }, changed = {},
             mayPlay = { !cameToNothing }, overtaken = { cameToNothing = true }, mayPrepare = { !cameToNothing },
+            choosing = { _, press -> asked.add(press) }, chosen = { _, press -> adopted.add(press) },
         )
     }
 
@@ -95,6 +98,20 @@ class StartsTest {
     private fun onThePhone(songs: List<Song>) {
         player.play(songs, 0, "Chosen on the phone", playNow = false)
         settle()
+    }
+
+    @Test
+    fun theCarOriginSurvivesStagingAndRemoteOriginsAreSeparate() {
+        val press = PlaybackPress(PlaybackPress.Kind.Start, PlaybackPress.Origin.CAR)
+        val ticket = player.beginStart(press)
+        val next = player.prepare(list("car"), 0, "Car", shuffle = false)
+        deliver(checkNotNull(player.stage(next, ticket)))
+        assertEquals(listOf(press), asked)
+        assertEquals(listOf(press), adopted)
+        assertEquals(PlaybackPress.Origin.NOTIFICATION, PlaybackPress.origin(Caller.NOTIFICATION, false, false))
+        assertEquals(PlaybackPress.Origin.MEDIA_KEY, PlaybackPress.origin(Caller.NOTIFICATION, false, true))
+        assertFalse(PlaybackPress.Origin.STEERED.local)
+        assertFalse(PlaybackPress.Origin.HANDOFF.local)
     }
 
     @Test

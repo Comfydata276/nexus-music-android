@@ -27,6 +27,7 @@ import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.SharingFetch
 import org.medianexus.music.playback.Choices
+import org.medianexus.music.playback.PlaybackPress
 import org.medianexus.music.playback.QueueFiles
 import org.medianexus.music.playback.QueueSaver
 import org.medianexus.music.playback.SavedQueue
@@ -48,7 +49,7 @@ internal class NexusQueue(
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
-    internal class Press(val at: Long, val elapsed: Long, val seen: JsonPrimitive)
+    internal class Press(val action: PlaybackPress, val at: Long, val elapsed: Long, val seen: JsonPrimitive)
     private class LocalChoice(val press: Press?)
     @Volatile private var localChoice = LocalChoice(null)
     private val read = Mutex()
@@ -82,11 +83,11 @@ internal class NexusQueue(
     }
 
     /** At the press. Numeric scope and claim bytes are attached on the worker. */
-    fun atPress(): Press? {
-        if (!profile.cutOver || !enabled()) return null
+    fun atPress(action: PlaybackPress): Press? {
+        if (!action.origin.local || !profile.cutOver || !enabled()) return null
         val session = nexus.sharingSession.value?.scope
         val revision = seen?.takeIf { it.scope == session }?.revision ?: ZERO
-        return Press(now(), elapsed(), revision)
+        return Press(action, now(), elapsed(), revision)
     }
 
     fun claimed(choice: Press?) {
@@ -129,7 +130,7 @@ internal class NexusQueue(
     fun continueHere(expected: Elsewhere) {
         if (offered.value !== expected || offer?.beforeChoice !== localChoice) return
         val asked = Choices.take()
-        val pickedAt = atPress()
+        val pickedAt = atPress(PlaybackPress.ContinueHere)
         scope.launch(Dispatchers.Default) {
             val held = synchronized(offerLock) {
                 if (offered.value !== expected || !Choices.stands(asked)) return@launch

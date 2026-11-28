@@ -75,8 +75,8 @@ class QueuePlayer(
     private val overtaken: () -> Unit = {},
     /** Asked before the player is made ready at someone's request (see [overtaken]). */
     private val mayPrepare: () -> Boolean = { true },
-    private val choosing: (Long) -> Unit = {},
-    private val chosen: (Long) -> Unit = {},
+    private val choosing: (Long, PlaybackPress) -> Unit = { _, _ -> },
+    private val chosen: (Long, PlaybackPress) -> Unit = { _, _ -> },
 ) : ForwardingSimpleBasePlayer(exo) {
     /** The media items of the entries the player holds, by entry number. */
     private val items = HashMap<Long, MediaItem>()
@@ -107,7 +107,15 @@ class QueuePlayer(
 
     /** Something has been asked to start playing: its place. Every start before it has been
      *  overtaken. */
-    fun beginStart(): Long = Choices.take().also(choosing)
+    fun beginStart(press: PlaybackPress = PlaybackPress.AppStart): Long = Choices.take().also {
+        pendingStart = it to press
+        choosing(it, press)
+    }
+
+    private var pendingStart: Pair<Long, PlaybackPress>? = null
+
+    private fun pressFor(ticket: Long): PlaybackPress =
+        pendingStart?.takeIf { it.first == ticket }?.second ?: PlaybackPress.AppStart
 
     // ---- What the person last did -------------------------------------------------------------
     //
@@ -377,7 +385,7 @@ class QueuePlayer(
                 // moment stands.
                 if (!stands(ready.ticket)) return dropped()
                 queue.adopt(ready.queue)
-                chosen(ready.ticket)
+                chosen(ready.ticket, pressFor(ready.ticket))
             }
         } else if (given.isNotEmpty() && given.all { it != null }) {
             // Items this player made ready, but for nothing that is still on its way: a start
@@ -389,7 +397,7 @@ class QueuePlayer(
             staged.clear()
             val songs = mediaItems.map { songOf(it) }
             queue.replace(songs, if (startIndex == C.INDEX_UNSET) 0 else startIndex, context = "", shuffle = false)
-            if (!queue.isEmpty) chosen(ticket)
+            if (!queue.isEmpty) chosen(ticket, pressFor(ticket))
         }
         if (another) observeTransport(COMMAND_SET_MEDIA_ITEM)
         load(if (startIndex == C.INDEX_UNSET || startPositionMs == C.TIME_UNSET) 0L else startPositionMs, another)
@@ -633,12 +641,18 @@ class QueuePlayer(
      * still stands; if something newer has been chosen since it began, nothing. Returns
      * whether it was played.
      */
-    fun playFor(ticket: Long, next: Queue, startPositionMs: Long = 0, playNow: Boolean = true): Boolean {
+    fun playFor(
+        ticket: Long,
+        next: Queue,
+        startPositionMs: Long = 0,
+        playNow: Boolean = true,
+        press: PlaybackPress = pressFor(ticket),
+    ): Boolean {
         if (next.isEmpty || !stands(ticket)) return false
         // Whatever was handed to the session earlier and has not come back has been overtaken.
         staged.clear()
         queue.adopt(next)
-        chosen(ticket)
+        chosen(ticket, press)
         observeTransport(COMMAND_SET_MEDIA_ITEM)
         load(startPositionMs)
         if (playNow) startPlaying()
@@ -692,7 +706,8 @@ class QueuePlayer(
     /** Nothing to play any more (signed out). Whatever was being started for the account
      *  that has gone is overtaken. */
     fun clear() {
-        beginStart()
+        Choices.take()
+        pendingStart = null
         queue.clear()
         items.clear()
         held.clear()
