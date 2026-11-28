@@ -413,12 +413,12 @@ enum Work {
     ApplyRead { scope: FeatureScope, base: ReadBase, replies: Vec<ReadAnswer> },
     Choice { at: i64, change: crate::ChangeIn },
     Seed { local: Local, enabled: bool },
-    Edit { edit: Box<RawValue> },
+    Edit { edit: Value },
     Reserve { sent_at: i64 },
     Finish { scope: FeatureScope, status: u16, body: String },
     QueueAcknowledged,
     QueueAbandon,
-    QueueReserve { choice: u64, capture: Box<RawValue>, sent_at: i64, clock: Option<ClockReport> },
+    QueueReserve { choice: u64, capture: Value, sent_at: i64, clock: Option<ClockReport> },
     QueueFinish { scope: FeatureScope, status: u16, body: String },
 }
 
@@ -462,7 +462,8 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
             Value::Null
         }
         Work::Edit { edit } => {
-            state.outbox.push(account::read::<record::Edit>(edit.get().as_bytes())?);
+            let edit = serde_json::to_vec(&edit).map_err(|_| BadMessage::Form)?;
+            state.outbox.push(account::read::<record::Edit>(&edit)?);
             Value::Null
         }
         Work::Reserve { .. } if state.queue.flight.is_some() => Value::Null,
@@ -482,7 +483,10 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
             state.abandon_queue();
             Value::Null
         }
-        Work::QueueReserve { choice, capture, sent_at, clock } => state.queue_reserve(choice, capture, sent_at, clock)?,
+        Work::QueueReserve { choice, capture, sent_at, clock } => {
+            let capture = serde_json::value::to_raw_value(&capture).map_err(|_| BadMessage::Form)?;
+            state.queue_reserve(choice, capture, sent_at, clock)?
+        }
         Work::QueueFinish { scope: feature, status, body } => {
             if !feature.owns_write_scope(scope) {
                 return Err(BadMessage::Form);
@@ -511,10 +515,11 @@ mod tests {
     }
 
     fn work(state: Value, restore: u64, work: Value) -> Result<Value, BadMessage> {
-        let turn = serde_json::from_value(json!({
-            "owner": owner(restore), "state": state, "work": work
-        })).unwrap();
-        step(turn)
+        let input = json!({
+            "step": "record_state",
+            "turn": { "owner": owner(restore), "state": state, "work": work }
+        });
+        run(serde_json::from_str(&input.to_string()).unwrap())
     }
 
     fn seed(owned: bool, waiting_tag: Option<&str>, enabled: bool) -> Value {

@@ -4,7 +4,6 @@ use nexus_core::model::Song;
 use nexus_core::nexus::account::DeviceId;
 use nexus_core::nexus::line::PlaceId;
 use nexus_core::ways::Owed;
-use serde_json::value::RawValue;
 
 use super::*;
 
@@ -14,7 +13,7 @@ pub(super) enum Work {
     Cadence,
     Chose { at: i64, revision: u64 },
     Capture {
-        pending: Box<RawValue>,
+        pending: Value,
         this_run: bool,
         local: LocalQueue,
         captured_at: i64,
@@ -34,7 +33,7 @@ pub(super) enum Work {
         now: i64,
         clock: Option<ClockReport>,
     },
-    Pickup { queue: Box<RawValue>, songs: Vec<Option<crate::QueueSong>> },
+    Pickup { queue: Value, songs: Vec<Option<crate::QueueSong>> },
 }
 
 #[derive(Deserialize)]
@@ -60,8 +59,9 @@ fn chose(at: i64, revision: u64) -> queue::QueueClaim {
     claim
 }
 
-fn checked_claim(raw: &RawValue, this_run: bool) -> Result<queue::QueueClaim, BadMessage> {
-    let pending = account::read::<queue::PendingClaim>(raw.get().as_bytes())?;
+fn checked_claim(raw: Value, this_run: bool) -> Result<queue::QueueClaim, BadMessage> {
+    let bytes = serde_json::to_vec(&raw).map_err(|_| BadMessage::Form)?;
+    let pending = account::read::<queue::PendingClaim>(&bytes)?;
     if !this_run {
         return Ok(queue::QueueClaim::resume(pending));
     }
@@ -70,7 +70,7 @@ fn checked_claim(raw: &RawValue, this_run: bool) -> Result<queue::QueueClaim, Ba
         claimed_at: i64,
         observed_revision: u64,
     }
-    let saved: Fields = serde_json::from_str(raw.get()).map_err(|_| BadMessage::Form)?;
+    let saved: Fields = serde_json::from_value(raw).map_err(|_| BadMessage::Form)?;
     Ok(chose(saved.claimed_at, saved.observed_revision))
 }
 
@@ -82,7 +82,7 @@ pub(super) fn step(work: Work) -> Result<Value, BadMessage> {
         })),
         Work::Chose { at, revision } => Ok(json!(chose(at, revision).pending())),
         Work::Capture { pending, this_run, local, captured_at, sounding, place } => {
-            let claim = checked_claim(&pending, this_run)?;
+            let claim = checked_claim(pending, this_run)?;
             let Some(window) = local.window()? else { return Ok(Value::Null) };
             let place = place.as_deref().map(|text| PlaceId::from_hex(text).ok_or(BadMessage::Form)).transpose()?;
             Ok(json!(claim.capture(window, captured_at, sounding, place)?))
@@ -108,7 +108,8 @@ pub(super) fn step(work: Work) -> Result<Value, BadMessage> {
             Ok(json!({ "revision": view.revision, "offer": offer }))
         }
         Work::Pickup { queue, songs } => {
-            let queue = account::read::<queue::Queue>(queue.get().as_bytes())?;
+            let bytes = serde_json::to_vec(&queue).map_err(|_| BadMessage::Form)?;
+            let queue = account::read::<queue::Queue>(&bytes)?;
             let songs: Vec<Option<Song>> = songs.iter().map(|slot| slot.as_ref().map(crate::QueueSong::song)).collect();
             let refs: Vec<_> = songs.iter().map(Option::as_ref).collect();
             Ok(json!(queue::pickup(&queue, &refs).map(|place| json!({
@@ -127,7 +128,8 @@ mod tests {
     use super::*;
 
     fn turn(input: Value) -> Value {
-        step(serde_json::from_value(input).unwrap()).unwrap()
+        let input = json!({ "step": "saved_queue", "work": input });
+        run(serde_json::from_str(&input.to_string()).unwrap()).unwrap()
     }
 
     #[test]
