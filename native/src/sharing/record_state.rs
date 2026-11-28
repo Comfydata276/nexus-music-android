@@ -2,6 +2,7 @@
 //! returns a replacement that the caller keeps atomically before using its result.
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
+use std::sync::Mutex;
 
 use nexus_core::nexus::account::{AccountId, DeviceId};
 use nexus_core::nexus::proto::BackendId;
@@ -157,6 +158,21 @@ impl Kept {
 }
 
 impl State {
+    fn carry(&mut self, scope: Scope) -> Result<bool, BadMessage> {
+        if self.stream.scope() == scope {
+            return Ok(false);
+        }
+        self.outbox.carry(scope)?;
+        self.stream = Stream::new(scope);
+        self.replica = record::Replica::new(scope);
+        self.queue = SavedQueueWrite::default();
+        Ok(true)
+    }
+
+    fn reading(&self) -> (Option<u64>, u64) {
+        (self.replica.revision, self.replica.observed)
+    }
+
     fn new(scope: Scope) -> Self {
         Self {
             stream: Stream::new(scope),
@@ -455,9 +471,23 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
         None => State::new(scope),
         Some(kept) => kept.open(scope)?,
     };
+    let read = matches!(work, Work::ApplyRead { .. });
+    let (_, mut result) = execute(&mut state, scope, work, true)?;
+    if read && result.is_null() {
+        result = state.shown();
+    }
+    if result.get("refused").is_some() {
+        return Ok(json!({ "result": result }));
+    }
+    Ok(json!({ "state": state.kept(), "result": result }))
+}
+
+fn execute(state: &mut State, scope: Scope, work: Work, project: bool) -> Result<(bool, Value), BadMessage> {
+    let mut changed = false;
+    let before_stream = state.stream.unresolved();
     let result = match work {
         Work::Open => Value::Null,
-        Work::Shown => state.shown(),
+        Work::Shown => if project { state.shown() } else { Value::Null },
         Work::OpenRead => json!({
             "revision": state.replica.revision, "observed": state.replica.observed
         }),
@@ -465,27 +495,35 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
             if !feature.owns_write_scope(scope) {
                 return Err(BadMessage::Form);
             }
+            let before = state.reading();
             state.apply_read(&feature, base, replies)?;
-            state.shown()
+            changed = state.reading() != before;
+            if project && changed { state.shown() } else { Value::Null }
         }
         Work::Choice { at, change } => {
+            let count = state.outbox.pending().len();
             state.local_choice(at, change.into())?;
+            changed = count != state.outbox.pending().len();
             Value::Null
         }
         Work::Seed { local, enabled } => match state.seed(local, enabled) {
-            Ok(()) => Value::Null,
+            Ok(()) => {
+                changed = true;
+                Value::Null
+            }
             // Keep these words with the planning result. The phone's pin predates
             // the shared SeedError::words used by Windows.
-            Err(error) => return Ok(json!({ "result": { "refused": match error {
+            Err(error) => return Ok((false, json!({ "refused": match error {
                 record::SeedError::TooMany => "This phone has more choices than the shared record can keep.",
                 record::SeedError::Invalid(BadMessage::TooLarge) => "One choice on this phone is too large for the shared record.",
                 record::SeedError::DuplicateKey => "This phone has a duplicate choice the shared record can't keep.",
                 record::SeedError::WrongScope | record::SeedError::Invalid(_) => "This phone has choices the shared record can't use.",
-            }}})),
+            }}))),
         },
         Work::Edit { edit } => {
             let edit = serde_json::to_vec(&edit).map_err(|_| BadMessage::Form)?;
             state.outbox.push(account::read::<record::Edit>(&edit)?);
+            changed = true;
             Value::Null
         }
         Work::Dates { batches } => {
@@ -503,6 +541,7 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
                     }
                 }
                 state.dates_through = batch.serial;
+                changed = true;
             }
             json!(state.dates_through)
         }
@@ -537,10 +576,80 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
             if !feature.owns_write_scope(scope) {
                 return Err(BadMessage::Form);
             }
-            json!(state.record_receipt(&feature, status, &body)?)
+            let receipt = state.record_receipt(&feature, status, &body)?;
+            changed = true;
+            json!(receipt)
         }
     };
-    Ok(json!({ "state": state.kept(), "result": result }))
+    Ok((changed || before_stream != state.stream.unresolved(), result))
+}
+
+/// One parsed checkpoint per open Android profile. Kotlin owns durability and drops a
+/// handle after a failed or superseded turn, before the result can be used.
+static OPEN: Mutex<BTreeMap<u64, State>> = Mutex::new(BTreeMap::new());
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Resident {
+    Open { id: u64, owner: Owner, base: Option<Value> },
+    Replay { id: u64, entries: Vec<Entry> },
+    Turn { id: u64, entry: Entry },
+    Snapshot { id: u64 },
+    Close { id: u64 },
+}
+
+#[derive(Deserialize)]
+pub(super) struct Entry {
+    owner: Owner,
+    work: Work,
+}
+
+fn apply(state: &mut State, entry: Entry, project: bool) -> Result<(bool, Value), BadMessage> {
+    let scope = entry.owner.scope()?;
+    let carried = state.carry(scope)?;
+    let (changed, result) = execute(state, scope, entry.work, project)?;
+    Ok((changed || carried, result))
+}
+
+pub(super) fn resident(input: Resident) -> Result<Value, BadMessage> {
+    // A JNI panic is caught by the bridge. An uncommitted state is discarded by
+    // Android on that path, so the other profiles can still use their own state.
+    let mut open = OPEN.lock().unwrap_or_else(|error| error.into_inner());
+    match input {
+        Resident::Open { id, owner, base } => {
+            let scope = owner.scope()?;
+            let state = match base {
+                Some(value) => serde_json::from_value::<Kept>(value)
+                    .map_err(|_| BadMessage::Form)?.open(scope)?,
+                None => State::new(scope),
+            };
+            open.insert(id, state);
+            Ok(Value::Null)
+        }
+        Resident::Replay { id, entries } => {
+            let state = open.get_mut(&id).ok_or(BadMessage::Form)?;
+            for entry in entries {
+                apply(state, entry, false)?;
+            }
+            Ok(json!({ "owner": state.stream.scope() }))
+        }
+        Resident::Turn { id, entry } => {
+            let state = open.get_mut(&id).ok_or(BadMessage::Form)?;
+            let seeding = matches!(state.seed, Seed::Pending { remaining, .. } if remaining != 0);
+            let (changed, result) = apply(state, entry, true)?;
+            let seed_active = matches!(state.seed, Seed::Pending { remaining, .. } if remaining != 0);
+            Ok(json!({
+                "changed": changed, "result": result,
+                "seed_finished": seeding && !seed_active,
+                "seed_active": seed_active,
+            }))
+        }
+        Resident::Snapshot { id } => Ok(open.get(&id).ok_or(BadMessage::Form)?.kept()),
+        Resident::Close { id } => {
+            open.remove(&id);
+            Ok(Value::Null)
+        }
+    }
 }
 
 #[cfg(test)]

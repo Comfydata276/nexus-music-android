@@ -54,6 +54,9 @@ object DebugStep {
                 else -> account.step?.let { step -> runBlocking { withTimeout(8_000) { step.exchange() } }.name }
                     ?: "keeping in step doesn't exist in this run of the app"
             }
+            "record-writes" -> account?.sharingProfile?.record?.let {
+                runBlocking { withTimeout(8_000) { it.writeCounts() } }.toString()
+            } ?: "no account record"
             "pin", "unpin" -> {
                 graph.choose(Chosen.Did.Pin(id ?: return "which playlist? (--es id <id>)", on = what == "pin"))
                 "asked"

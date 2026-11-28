@@ -43,6 +43,10 @@ internal class NexusRecord(
 ) {
     private val phone get() = profile.record
     private val local = Mutex()
+    // A confirmed write advances the replica's observed revision. Keep it from
+    // overtaking the checked pages of a read, which would force storage to reopen
+    // and replay the journal. The HTTP write itself can still proceed.
+    private val replicaRead = Mutex()
     private val sharingPosts = Semaphore(2)
     private val send = Channel<Unit>(Channel.CONFLATED)
     private var shown: Shown? = null
@@ -107,29 +111,32 @@ internal class NexusRecord(
         true
     }
 
-    suspend fun fetch(fetch: SharingFetch): JsonPrimitive? = working {
-        val turn = turn(fetch.scope)?.takeIf { profile.cutOver } ?: return@working null
+    suspend fun fetch(fetch: SharingFetch): JsonPrimitive? =
+        working { replicaRead.withLock { readRecord(fetch) } }
+
+    private suspend fun readRecord(fetch: SharingFetch): JsonPrimitive? {
+        val turn = turn(fetch.scope)?.takeIf { profile.cutOver } ?: return null
         val still = networkGuard(turn.scope)
-        val base = phone.openRead(turn.owner, still) ?: return@working null
+        val base = phone.openRead(turn.owner, still) ?: return null
         var cursor: JsonObject = buildJsonObject { put("start", base["revision"] ?: JsonNull) }
         val replies = ArrayList<FeatureResult.Checked>()
         repeat(MAX_RECORD_PAGES) {
-            val reply = request("record_read", turn.scope, still) { put("cursor", cursor) } ?: return@working null
-            val page = answer("record_read", turn.scope, reply) ?: return@working null
+            val reply = request("record_read", turn.scope, still) { put("cursor", cursor) } ?: return null
+            val page = answer("record_read", turn.scope, reply) ?: return null
             replies.add(reply)
             val next = page["next_cursor"] as? JsonObject
             if (next != null) {
                 cursor = next
             } else {
-                return@working local.withLock {
+                return local.withLock {
                     val projection = phone.applyRead(turn.owner, turn.scope, base, replies, still) ?: return@withLock null
-                    if (!publish(projection, still)) return@withLock null
+                    if (projection is JsonObject && !publish(projection, still)) return@withLock null
                     changed()
                     ((page["page"] as? JsonObject)?.get("window") as? JsonObject)?.get("through") as? JsonPrimitive
                 }
             }
         }
-        null
+        return null
     }
 
     private suspend fun flush() {
@@ -152,8 +159,10 @@ internal class NexusRecord(
                 val reply = checkedPost(turn.scope, post, still) ?: return
                 if (reply.status != 200) return
                 org.medianexus.music.downloads.CrashPoints.reached("nexus-record-before-ack")
-                val disposition = local.withLock {
-                    (phone.finish(turn.owner, turn.scope, reply, still) as? JsonPrimitive)?.contentOrNull
+                val disposition = replicaRead.withLock {
+                    local.withLock {
+                        (phone.finish(turn.owner, turn.scope, reply, still) as? JsonPrimitive)?.contentOrNull
+                    }
                 }
                 when (disposition) {
                     "confirmed" -> {

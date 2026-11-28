@@ -45,8 +45,7 @@ class PhoneRecordTest {
         val restarted = PhoneRecord(path)
         assertEquals(first.body, restarted.reserveQueue(owner, JsonPrimitive(8), capture, 1_800_000_003, null, allowed)?.body)
         assertEquals(true, restarted.choice(owner, Change.Theme("Ocean"), 1_800_000_004, allowed))
-        val replaced = Json.parseToJsonElement(path.readText()).jsonObject
-        assertNotNull(replaced["_writer_generation"])
+        assertEquals(opened, Json.parseToJsonElement(path.readText()))
         val newer = PhoneRecord(path)
         assertNull(newer.reserve(owner, 1_800_000_005, allowed))
         newer.abandonQueueWrite(owner, allowed)
@@ -56,10 +55,10 @@ class PhoneRecordTest {
     }
 
     @Test
-    fun queueSavesKeepOnlyTheWriterFileAtLargeProfileSizes() = runBlocking {
+    fun queueSavesKeepOnlyTheJournalAtLargeProfileSizes() = runBlocking {
         for (rows in listOf(5_000, 20_000)) {
             val path = folder.root.resolve("record-$rows.json")
-            val writer = folder.root.resolve("record-$rows-writer.json")
+            val writer = folder.root.resolve("record-$rows.json.journal.before-split.tail")
             val opened = opened(rows)
             val keptNanos = measureNanoTime {
                 writeAtomically(path, opened.toString().toByteArray(), durable = true)

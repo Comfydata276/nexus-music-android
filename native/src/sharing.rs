@@ -20,6 +20,7 @@ mod saved_queue;
 #[serde(tag = "step", rename_all = "snake_case")]
 enum Input {
     RecordState { turn: Value },
+    RecordResident { action: Value },
     SavedQueue { work: saved_queue::Work },
     RecordRead { scope: FeatureScope, cursor: record::Cursor },
     QueueRead { scope: FeatureScope, clock: Option<ClockReport> },
@@ -90,6 +91,8 @@ fn run(input: Input) -> Result<Value, BadMessage> {
             let turn = serde_json::from_value(turn).map_err(|_| BadMessage::Form)?;
             record_state::step(turn)
         }
+        Input::RecordResident { action } =>
+            record_state::resident(serde_json::from_value(action).map_err(|_| BadMessage::Form)?),
         Input::SavedQueue { work } => saved_queue::step(work),
         Input::RecordRead { scope, cursor } => {
             let body = account::encode(&record::ReadRequest { head: scope.head(), cursor })?;

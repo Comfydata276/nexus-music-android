@@ -5,18 +5,20 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -36,10 +38,14 @@ import org.medianexus.music.store.writeAtomically
  */
 internal class PhoneRecord(private val file: File) {
     private val turn = Mutex()
+    private val id = ids.incrementAndGet()
     private val writerFile = File(file.parentFile, "${file.nameWithoutExtension}-writer.json")
-    private var loaded = false
-    private var kept: JsonObject? = null
-    private var checkpointGeneration = ORIGINAL_GENERATION
+    private var opened = false
+    private var durableOwner: JsonObject? = null
+    private var journal: RecordJournal? = null
+    private val writes = RecordWrites()
+
+    internal suspend fun writeCounts(): JsonObject = turn.withLock { writes.read() }
 
     sealed interface SeedPlan {
         data object Ready : SeedPlan
@@ -71,11 +77,8 @@ internal class PhoneRecord(private val file: File) {
     suspend fun keptOwner(allowed: () -> Boolean): JsonObject? = withContext(Dispatchers.IO) {
         turn.withLock {
             if (!allowed()) return@withLock null
-            if (!loaded) {
-                kept = read()
-                loaded = true
-            }
-            (kept?.get("stream") as? JsonObject)?.get("scope") as? JsonObject
+            open()
+            durableOwner
         }
     }
 
@@ -108,13 +111,13 @@ internal class PhoneRecord(private val file: File) {
 
     suspend fun applyRead(
         owner: JsonObject, scope: AppScope, base: JsonObject, replies: List<FeatureResult.Checked>, allowed: () -> Boolean,
-    ): JsonObject? = work(owner, "apply_read", allowed) {
+    ): JsonElement? = work(owner, "apply_read", allowed) {
         put("scope", scope.wire)
         put("base", base)
         put("replies", kotlinx.serialization.json.JsonArray(replies.map { reply ->
             buildJsonObject { put("status", reply.status); put("body", reply.body) }
         }))
-    } as? JsonObject
+    }
 
     suspend fun acknowledgedQueueChoice(owner: JsonObject, allowed: () -> Boolean): JsonElement? =
         work(owner, "queue_acknowledged", allowed)
@@ -145,74 +148,110 @@ internal class PhoneRecord(private val file: File) {
     ): JsonElement? = withContext(Dispatchers.IO) {
         turn.withLock {
             if (!allowed()) return@withLock null
-            if (!loaded) {
-                kept = read()
-                loaded = true
-            }
-            val before = kept
+            open()
             val queueOnly = kind.startsWith("queue_")
-            val beforeScope = (before?.get("stream") as? JsonObject)?.get("scope")
-            // Record work alone carries the replica and outbox to a newer restore.
-            if (queueOnly && beforeScope != owner) return@withLock null
-            val input = if (queueOnly && before != null) queueState(before) else before
-            val result = Core.nexusSharing(buildJsonObject {
-                put("step", "record_state")
-                put("turn", buildJsonObject {
-                    put("owner", owner)
-                    put("state", input ?: JsonNull)
-                    put("work", buildJsonObject { put("kind", kind); fields() })
-                })
-            }) as? JsonObject ?: throw IOException("The record state couldn't be read.")
-            if (!allowed()) return@withLock null
-            val outcome = result["result"] ?: JsonNull
-            if (kind == "seed" && (outcome as? JsonObject)?.containsKey("refused") == true) return@withLock outcome
-            val after = result["state"] as? JsonObject ?: throw IOException("The record state couldn't be read.")
-            val next = if (queueOnly && before != null) JsonObject(before + writerFields(after)) else after
-            if (next != before) {
-                val onlyWriter = before != null && beforeScope == owner &&
-                    (queueOnly || before - WRITER_FIELDS == next - WRITER_FIELDS)
-                loaded = false
-                if (onlyWriter) {
-                    keep(writerFile, writerFields(next), checkpointGeneration)
-                } else {
-                    val generation = UUID.randomUUID().toString()
-                    keep(file, next, generation)
-                    checkpointGeneration = generation
+            if (queueOnly && durableOwner != owner) return@withLock null
+            try {
+                if (!opened) {
+                    resident("open") { put("owner", owner); put("base", JsonNull) }
+                    opened = true
                 }
-                kept = next
-                loaded = true
+                val entry = buildJsonObject {
+                    put("owner", owner)
+                    put("work", buildJsonObject { put("kind", kind); fields() })
+                }
+                val outcome = resident("turn") { put("entry", entry) } as? JsonObject
+                    ?: throw IOException("The shared record couldn't be read.")
+                if (!allowed()) {
+                    close()
+                    return@withLock null
+                }
+                val result = outcome["result"] ?: JsonNull
+                if ((outcome["changed"] as? JsonPrimitive)?.booleanOrNull == true) {
+                    val log = journal
+                    if (log == null) {
+                        checkpoint()
+                    } else {
+                        log.append(entry)
+                        val finished = (outcome["seed_finished"] as? JsonPrimitive)?.booleanOrNull == true
+                        // Ordinary queue traffic seals small parts without rewriting the base.
+                        // Keep long-lived logs bounded when actual record work is done.
+                        val seeding = (outcome["seed_active"] as? JsonPrimitive)?.booleanOrNull == true
+                        if (finished || !seeding && !queueOnly && kind != "reserve" && log.count >= COMPACT_AT) checkpoint()
+                    }
+                    durableOwner = owner
+                } else if (durableOwner == null) {
+                    close()
+                }
+                result
+            } catch (error: Exception) {
+                close()
+                throw error
             }
-            outcome
         }
     }
 
-    private fun writerFields(state: JsonObject): Map<String, JsonElement> = state.filterKeys { it in WRITER_FIELDS }
+    private fun resident(kind: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonElement =
+        Core.nexusSharing(buildJsonObject {
+            put("step", "record_resident")
+            put("action", buildJsonObject {
+                put("id", id)
+                put("kind", kind)
+                fields()
+            })
+        })
 
-    // The queue uses the exact shared stream without decoding the record replica.
-    private fun queueState(state: JsonObject): JsonObject = buildJsonObject {
-        writerFields(state).forEach { (key, value) -> put(key, value) }
-        put("pending", JsonArray(emptyList()))
-        put("held", JsonArray(emptyList()))
-        put("seed", "waiting_for_local")
-        put("revision", JsonNull)
-        put("observed", 0)
-        put("items", JsonArray(emptyList()))
-    }
-
-    private fun keep(path: File, state: Map<String, JsonElement>, generation: String) {
-        writeAtomically(path, JsonObject(state + (GENERATION to JsonPrimitive(generation))).toString().toByteArray(), durable = true)
-    }
-
-    private fun read(): JsonObject? {
-        val base = read(file) ?: return null
-        checkpointGeneration = base[GENERATION]?.let {
+    private fun open() {
+        if (opened) return
+        val base = read(file) ?: return
+        val generation = base[GENERATION]?.let {
             (it as? JsonPrimitive)?.takeIf { field -> field.isString }?.content
+                ?.takeIf { field -> field.matches(GENERATION_SHAPE) }
                 ?: throw IOException("The shared checkpoint generation couldn't be read.")
         } ?: ORIGINAL_GENERATION
         val writer = read(writerFile)
-        val fresh = writer?.takeIf { (it[GENERATION] as? JsonPrimitive)?.contentOrNull == checkpointGeneration }
-        if (fresh != null && writerFields(fresh).keys != WRITER_FIELDS) throw IOException("The shared writer state couldn't be read.")
-        return JsonObject(base - GENERATION + fresh?.let(::writerFields).orEmpty())
+        val fresh = writer?.takeIf { (it[GENERATION] as? JsonPrimitive)?.contentOrNull == generation }
+        val olderFields = fresh?.filterKeys { it in WRITER_FIELDS }.orEmpty()
+        if (fresh != null && olderFields.keys != WRITER_FIELDS) throw IOException("The shared writer state couldn't be read.")
+        val state = JsonObject(base - GENERATION + olderFields)
+        val owner = (state["stream"] as? JsonObject)?.get("scope") as? JsonObject
+            ?: throw IOException("The owner of the shared record couldn't be read.")
+        val log = RecordJournal(file, generation, writes)
+        try {
+            resident("open") { put("owner", owner); put("base", state) }
+            opened = true
+            durableOwner = owner
+            log.replay { entries ->
+                val result = resident("replay") { put("entries", JsonArray(entries)) } as? JsonObject
+                durableOwner = result?.get("owner") as? JsonObject
+                    ?: throw IOException("The owner of the record journal couldn't be read.")
+            }
+            journal = log
+        } catch (error: Exception) {
+            close()
+            throw error
+        }
+    }
+
+    private fun checkpoint() {
+        val state = resident("snapshot") as? JsonObject ?: throw IOException("The shared record couldn't be read.")
+        val generation = UUID.randomUUID().toString()
+        val bytes = JsonObject(state + (GENERATION to JsonPrimitive(generation))).toString().toByteArray()
+        writeAtomically(file, bytes, durable = true)
+        writes.baseCount++
+        writes.bytes += bytes.size
+        writes.fileFlushes++
+        writes.directoryFlushes++
+        journal?.discard()
+        writerFile.delete()
+        journal = RecordJournal(file, generation, writes)
+    }
+
+    private fun close() {
+        if (opened) runCatching { resident("close") }
+        opened = false
+        durableOwner = null
+        journal = null
     }
 
     private fun read(path: File): JsonObject? = try {
@@ -227,6 +266,9 @@ internal class PhoneRecord(private val file: File) {
     }
 
     private companion object {
+        val ids = AtomicLong()
+        val GENERATION_SHAPE = Regex("[A-Za-z0-9-]{1,64}")
+        const val COMPACT_AT = 4096
         val WRITER_FIELDS = setOf("stream", "queue")
         const val GENERATION = "_writer_generation"
         const val ORIGINAL_GENERATION = "before-split"
