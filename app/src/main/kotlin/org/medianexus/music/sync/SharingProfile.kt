@@ -32,7 +32,9 @@ internal class SharingAttempts {
 /** One admission fence for the legacy playlist and both music-server queue workers.
  * The first durable record snapshot is also the profile's cutover mark. */
 internal class SharingProfile(private val file: File) {
-    val record = PhoneRecord(file)
+    private val unreadable = MutableStateFlow(false)
+    val blocked = unreadable.asStateFlow()
+    val record = PhoneRecord(file) { unreadable.value = true }
     private val refusalFile = File(file.parentFile, "nexus-seed-refusal.txt")
     private val refused = MutableStateFlow<String?>(null)
     val seedRefusal = refused.asStateFlow()
@@ -72,7 +74,8 @@ internal class SharingProfile(private val file: File) {
     ): Boolean =
         withContext(Dispatchers.IO) {
             transition.withLock {
-                if (phase == Phase.UNOPENED || phase == Phase.UNREADABLE) phase = readPhase()
+                if (phase == Phase.UNOPENED) phase = readPhase()
+                if (blocked.value) return@withLock false
                 if (phase != Phase.LEGACY) return@withLock cutOver
                 // Anything left by an interrupted attempt is still represented
                 // by the local dates. The next seed reads them fresh.
@@ -110,12 +113,15 @@ internal class SharingProfile(private val file: File) {
     }
 
     private fun readPhase(): Phase = try {
-        Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+        if (!Files.readAttributes(file.toPath(), BasicFileAttributes::class.java).isRegularFile) {
+            throw IOException("The sharing checkpoint is not a file.")
+        }
         syncDirOrFail(file.parentFile!!)
         Phase.CUT_OVER
     } catch (_: NoSuchFileException) {
         Phase.LEGACY
     } catch (_: IOException) {
+        unreadable.value = true
         Phase.UNREADABLE
     }
 }

@@ -489,11 +489,11 @@ class AccountGraph(
         org.medianexus.music.sync.NexusQueue(
             recordSync, sharingProfile, queueStep, side.nexus, scope, queueFiles, side.saver, { ids, online -> sharingSongs(ids, online) },
             playable = { song -> !reach.value.offline || availability.plays(song) },
-            enabled = { !closed && side.current() && settings.value.sync },
+            enabled = { !closed && side.current() && settings.value.sync && !sharingProfile.blocked.value },
         )
     }
 
-    internal enum class SharingMode { LEGACY, NEXUS, OFFLINE, BUILD, HELLO, UNAVAILABLE }
+    internal enum class SharingMode { LEGACY, NEXUS, OFFLINE, BUILD, HELLO, UNAVAILABLE, BLOCKED }
     internal val sharingMode = MutableStateFlow(SharingMode.LEGACY)
     internal val sharingRecordNotice get() = recordSync?.notice
 

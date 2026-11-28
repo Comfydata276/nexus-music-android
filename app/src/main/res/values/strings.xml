@@ -882,6 +882,7 @@
     <string name="diagnostics_what_sent">What is sent</string>
     <string name="diagnostics_export">Export</string>
     <string name="diagnostics_loading_report">Preparing the diagnostics report…</string>
+    <string name="sharing_blocked">This phone couldn’t read its shared record. Sharing with your other devices is paused.</string>
     <string name="sharing_held_future">This phone kept your choice. Its date is ahead of your Nexus server’s clock.</string>
     <string name="sharing_held_full">This phone kept your choice. Your Nexus account’s shared record is full.</string>
     <string name="sharing_held_older">This phone kept your choice. It is older than the changes your Nexus server can still check.</string>

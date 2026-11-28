@@ -56,6 +56,7 @@ internal class NexusRecord(
     val notice = waiting.asStateFlow()
 
     suspend fun refreshNotice() = working {
+        if (profile.blocked.value) return@working null
         val owner = phone.keptOwner(::currentSettings) ?: return@working null
         waiting.value = phone.notice(owner, ::currentSettings)
         Unit
@@ -74,7 +75,7 @@ internal class NexusRecord(
     private fun currentSettings() = current() && Belongs.ready(settings.value, account.key)
 
     fun turn(scope: AppScope): SharingSession? = nexus.sharingSession.value?.takeIf {
-        it.scope == scope && it.capable && it.app.verified && belongs(it) && nexus.featureOnline(scope) &&
+        !profile.blocked.value && it.scope == scope && it.capable && it.app.verified && belongs(it) && nexus.featureOnline(scope) &&
             currentSettings() && settings.value.sync
     }
 
@@ -108,6 +109,7 @@ internal class NexusRecord(
 
     suspend fun choose(did: Chosen.Did): Boolean = local.withLock {
         profile.open()
+        if (profile.blocked.value) return@withLock true
         if (!profile.cutOver) return@withLock false
         if (!currentSettings()) return@withLock true
         working {

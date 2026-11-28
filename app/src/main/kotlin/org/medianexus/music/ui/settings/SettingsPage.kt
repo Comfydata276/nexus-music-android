@@ -266,13 +266,18 @@ private fun Account(graph: Graph) {
     // is kept, and shared once the clock is right.
     val account by graph.accounts.state.collectAsStateWithLifecycle()
     val clockWrong by (account?.step?.clockWrong ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
-    val mode by (account?.sharingMode ?: androidx.compose.runtime.remember {
+    val route by (account?.sharingMode ?: androidx.compose.runtime.remember {
         kotlinx.coroutines.flow.MutableStateFlow(SharingMode.LEGACY)
     }).collectAsStateWithLifecycle()
     val refusal by (account?.sharingProfile?.seedRefusal ?: androidx.compose.runtime.remember {
         kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     }).collectAsStateWithLifecycle()
+    val blocked by (account?.sharingProfile?.blocked ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow(false)
+    }).collectAsStateWithLifecycle()
+    val mode = if (blocked) SharingMode.BLOCKED else route
     val words = when (mode) {
+        SharingMode.BLOCKED -> stringResource(R.string.sharing_blocked)
         SharingMode.OFFLINE -> stringResource(R.string.sharing_offline)
         SharingMode.BUILD -> stringResource(R.string.sharing_build)
         SharingMode.HELLO -> stringResource(R.string.sharing_hello)

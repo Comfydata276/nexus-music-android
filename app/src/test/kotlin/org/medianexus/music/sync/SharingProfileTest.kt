@@ -1,5 +1,6 @@
 package org.medianexus.music.sync
 
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -97,6 +98,19 @@ class SharingProfileTest {
         assertTrue(reopened)
         assertTrue(restarted.pendingDates().isEmpty())
         assertEquals(listOf(1_800_000_000L), restarted.seedNotes()?.get("list")?.get("song")?.times)
+    }
+
+    @Test
+    fun anUnreadableCheckpointBlocksSharingAndFencesTheReleasedRoute() = runBlocking {
+        val path = folder.root.resolve("record.json")
+        val bytes = "{broken"
+        path.writeText(bytes)
+        val profile = SharingProfile(path)
+        profile.open()
+        assertTrue(runCatching { profile.record.keptOwner { true } }.exceptionOrNull() is IOException)
+        assertTrue(profile.blocked.value)
+        assertFalse(profile.admitLegacy())
+        assertEquals(bytes, path.readText())
     }
 
 }

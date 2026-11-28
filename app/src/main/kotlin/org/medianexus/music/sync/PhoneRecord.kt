@@ -25,6 +25,7 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import org.medianexus.music.core.Change
 import org.medianexus.music.core.Core
+import org.medianexus.music.core.CoreException
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.FeaturePost
 import org.medianexus.music.nexus.FeatureResult
@@ -37,7 +38,7 @@ import org.medianexus.music.store.writeAtomically
  * usable only after the corresponding replacement state is on disk. No HTTP call
  * holds this lock and each returned value belongs to the supplied owner.
  */
-internal class PhoneRecord(private val file: File) {
+internal class PhoneRecord(private val file: File, private val unreadable: () -> Unit = {}) {
     private val turn = Mutex()
     private val id = ids.incrementAndGet()
     private val writerFile = File(file.parentFile, "${file.nameWithoutExtension}-writer.json")
@@ -176,6 +177,10 @@ internal class PhoneRecord(private val file: File) {
         turn.withLock {
             if (!allowed()) return@withLock null
             open()
+            if (journal == null && kind != "seed") {
+                unreadable()
+                throw IOException("The sharing checkpoint is missing.")
+            }
             val queueOnly = kind.startsWith("queue_")
             if (queueOnly && durableOwner != owner) return@withLock null
             try {
@@ -230,6 +235,16 @@ internal class PhoneRecord(private val file: File) {
 
     private fun open() {
         if (opened) return
+        try {
+            openCheckpoint()
+        } catch (error: Exception) {
+            close()
+            if (error is IOException || error is CoreException || error is IllegalArgumentException) unreadable()
+            throw error
+        }
+    }
+
+    private fun openCheckpoint() {
         val base = read(file) ?: return
         val generation = base[GENERATION]?.let {
             (it as? JsonPrimitive)?.takeIf { field -> field.isString }?.content
@@ -244,20 +259,15 @@ internal class PhoneRecord(private val file: File) {
         val owner = (state["stream"] as? JsonObject)?.get("scope") as? JsonObject
             ?: throw IOException("The owner of the shared record couldn't be read.")
         val log = RecordJournal(file, generation, writes)
-        try {
-            resident("open") { put("owner", owner); put("base", state) }
-            opened = true
-            durableOwner = owner
-            log.replay { entries ->
-                val result = resident("replay") { put("entries", JsonArray(entries)) } as? JsonObject
-                durableOwner = result?.get("owner") as? JsonObject
-                    ?: throw IOException("The owner of the record journal couldn't be read.")
-            }
-            journal = log
-        } catch (error: Exception) {
-            close()
-            throw error
+        resident("open") { put("owner", owner); put("base", state) }
+        opened = true
+        durableOwner = owner
+        log.replay { entries ->
+            val result = resident("replay") { put("entries", JsonArray(entries)) } as? JsonObject
+            durableOwner = result?.get("owner") as? JsonObject
+                ?: throw IOException("The owner of the record journal couldn't be read.")
         }
+        journal = log
     }
 
     private fun checkpoint() {
