@@ -205,7 +205,7 @@ class Nexus internal constructor(
     private var pendingLineInput: (() -> Unit)? = null
 
     private data class Effects(
-        val items: List<JsonObject>, val atStart: Boolean, val signOut: Boolean, val line: JsonObject?,
+        val items: List<JsonObject>, val atStart: Boolean, val signOut: Boolean, val line: LiveDriver.Update?,
     )
     private class Awaiting(val rest: Effects, val change: JsonObject)
     private val ready = ArrayDeque<Effects>()
@@ -393,9 +393,8 @@ class Nexus internal constructor(
         val line = permit["line"] as? JsonObject ?: return null
         if (line["account_generation"] != app.scope.wire["generation"]) return null
         val out = Core.nexusLinePermit(machine, permit, elapsed())
-        (out["line"] as? JsonObject)?.let {
-            live?.cancelEffects(it)
-            live?.apply(it)
+        (out["line"] as? JsonObject)?.let { line ->
+            live?.let { it.apply(it.receive(line)) }
         }
         return out["line_send"] as? JsonObject
     }
@@ -555,9 +554,8 @@ class Nexus internal constructor(
     }
 
     private fun applyOut(out: JsonObject, atStart: Boolean, signOut: Boolean) {
-        val line = out["line"] as? JsonObject
+        val line = (out["line"] as? JsonObject)?.let { live?.receive(it) }
         if (live != null) {
-            if (line != null) live.cancelEffects(line)
             liveSupported = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }
         val does = (out["do"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: run {

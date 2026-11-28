@@ -3,6 +3,7 @@ package org.medianexus.music.nexus
 import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
@@ -10,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -23,6 +25,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
@@ -145,11 +149,11 @@ class LiveDriverTest {
         try {
             worker.submit {
                 live.configure(AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true), origin)
-                live.apply(buildJsonObject {
+                live.apply(live.receive(buildJsonObject {
                     put("effects", buildJsonArray {
                         add(buildJsonObject { put("open", buildJsonObject { put("permit", permit) }) })
                     })
-                })
+                }))
             }.get(5, TimeUnit.SECONDS)
             assertEquals("opened", next())
             assertEquals(setOf("configure"), delivered.poll(5, TimeUnit.SECONDS)?.keys)
@@ -159,7 +163,7 @@ class LiveDriverTest {
             assertEquals(setOf("upgraded"), delivered.poll(5, TimeUnit.SECONDS)?.keys)
             val ready = deferred.poll(5, TimeUnit.SECONDS)!!
             worker.submit {
-                live.cancelEffects(buildJsonObject {
+                live.receive(buildJsonObject {
                     put("effects", buildJsonArray {
                         add(buildJsonObject { put("cancel", buildJsonObject { put("line", id) }) })
                     })
@@ -168,6 +172,34 @@ class LiveDriverTest {
             }.get(5, TimeUnit.SECONDS)
             assertEquals("closed", next())
             assertNull(delivered.poll(100, TimeUnit.MILLISECONDS))
+        } finally {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun aDelayedOlderBlockCannotClearTheCurrentWake() {
+        val worker = ScheduledThreadPoolExecutor(1)
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") }, now = { 0 },
+            whenReadable = { it() }, event = {}, grant = { null },
+        )
+        try {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true), null)
+                val clear = buildJsonObject { put("next_ms", JsonNull) }
+                val deferred = live.receive(clear)
+                val current = live.receive(buildJsonObject { put("next_ms", 60_000) })
+                live.apply(current)
+                val wake = worker.queue.single() as java.util.concurrent.Future<*>
+
+                live.apply(deferred)
+                assertFalse(wake.isCancelled)
+
+                live.apply(live.receive(clear))
+                assertTrue(wake.isCancelled)
+            }.get(5, TimeUnit.SECONDS)
         } finally {
             worker.submit(live::stop).get(5, TimeUnit.SECONDS)
             worker.shutdownNow()

@@ -54,6 +54,8 @@ internal class LiveDriver(
     private var configured: Policy? = null
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
+    private var updateSequence = 0L
+    private var timerSequence = 0L
     private var retiredThrough = 0uL
     @Volatile private var active: Attempt? = null
 
@@ -90,16 +92,20 @@ internal class LiveDriver(
         if (attempt.route != use().route) attempt.line.cancel()
     }
 
-    /** Process these first, even if ordinary account effects are waiting on a durable write. */
-    fun cancelEffects(line: JsonObject) {
+    data class Update(val sequence: Long, val wire: JsonObject)
+
+    /** Number a block when core returns it and cancel immediately, before any durable wait. */
+    fun receive(line: JsonObject): Update {
         for (effect in effects(line)) {
             val id = effect.obj("cancel")?.obj("line") ?: continue
             id.text("line_generation")?.toULongOrNull()?.let { retiredThrough = maxOf(retiredThrough, it) }
             if (id == active?.id) retire()
         }
+        return Update(++updateSequence, line)
     }
 
-    fun apply(line: JsonObject) {
+    fun apply(update: Update) {
+        val line = update.wire
         for (effect in effects(line)) {
             val (kind, value) = effect.entries.singleOrNull() ?: continue
             val body = value as? JsonObject ?: continue
@@ -115,6 +121,8 @@ internal class LiveDriver(
                 // A Fetch gets its typed HTTP adapter in P12, which enables sharing.
             }
         }
+        if (update.sequence <= timerSequence) return
+        timerSequence = update.sequence
         timer?.cancel(false)
         val deadline = (line["next_ms"] as? JsonPrimitive)?.longOrNull
         val scope = configured?.scope
