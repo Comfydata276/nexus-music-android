@@ -735,11 +735,13 @@ mod tests {
         let mut previous_position = measure(&position_file);
         let mut state_bytes = 0;
         let mut position_bytes = 0;
-        for tick in 1..=720 {
+        let mut position_replacements = 0;
+        for tick in 1..=360 {
             writer.append_batch(vec![Capture {
-                scope: scope.clone(), id: START.to_owned(), at: NOW + tick * 5_000,
-                data: Observation::Position { start: START.to_owned(), position_ms: (tick * 5_000) as u32 },
-            }], 0, NOW + tick * 5_000);
+                scope: scope.clone(), id: START.to_owned(), at: NOW + tick * 10_000,
+                data: Observation::Position { start: START.to_owned(), position_ms: (tick * 10_000) as u32 },
+            }], 0, NOW + tick * 10_000);
+            if measure(&position_file) != previous_position { position_replacements += 1; }
             for (path, previous, total) in [
                 (&state_file, &mut previous_state, &mut state_bytes),
                 (&position_file, &mut previous_position, &mut position_bytes),
@@ -751,10 +753,11 @@ mod tests {
                 }
             }
         }
-        println!("720 position checkpoints: before at least {old_writer_bytes} state bytes; now {state_bytes} state bytes, {position_bytes} checkpoint bytes");
+        println!("360 position checkpoints: before at least {old_writer_bytes} state bytes; now {state_bytes} state bytes, {position_bytes} checkpoint bytes");
         assert!(old_writer_bytes > 200_000_000);
         assert_eq!(state_bytes, 0);
-        assert!(position_bytes > 0 && position_bytes <= 720 * 48);
+        assert_eq!(position_replacements, 360);
+        assert!(position_bytes > 0 && position_bytes <= 360 * 48);
         assert_eq!(serde_json::from_slice::<(String, u32)>(&fs::read(position_file).unwrap()).unwrap(), (START.to_owned(), 3_600_000));
     }
 

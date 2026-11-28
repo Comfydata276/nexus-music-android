@@ -50,7 +50,8 @@ internal class ListeningPlayback(
         if (existing != null) stop(existing.entry, existing.lastPosition, StopReason.UNKNOWN)
         val id = record(Listening.Start(song, from, began, sound, position), scope) ?: return
         play = Play(id, scope, entry, duration, 0, clock(), position)
-        checkedAt = 0
+        // Keep the first tick eligible so even a short play has a recovery position.
+        checkedAt = -CHECKPOINT_MILLIS
     }
 
     fun running(on: Boolean) {
@@ -110,6 +111,6 @@ internal class ListeningPlayback(
     }
 
     companion object {
-        private const val CHECKPOINT_MILLIS = 5_000L
+        private const val CHECKPOINT_MILLIS = 10_000L
     }
 }

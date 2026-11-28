@@ -56,6 +56,16 @@ class ListeningPlaybackTest {
         assertEquals(PlayBegan.NEXT, result.filterIsInstance<Listening.Start>().last().began)
     }
 
+    @Test fun oneHourOfSteadyPlaybackOffersSixCheckpointsPerMinute() {
+        playback.sounding(one, 10, song, PlayOrigin.from(""), PlayBegan.HERE, PlaySound.STREAM, 0, null)
+        for (tick in 1..3_600) {
+            time += 1_000
+            playback.checkpoint(10, tick * 1_000L)
+        }
+        val positions = events.mapNotNull { (it.second as? Listening.Position)?.position }
+        assertEquals((1_000L..3_600_000L step 10_000L).toList(), positions)
+    }
+
     @Test fun signOutFinishesOldPlayUnderItsOwnAccountAndNewCarPlayIsSeparate() {
         playback.sounding(one, 10, song, PlayOrigin.from("liked"), PlayBegan.HERE, PlaySound.STREAM, 0, 10_000)
         time += 1_000
