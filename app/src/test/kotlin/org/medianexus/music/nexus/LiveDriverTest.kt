@@ -35,6 +35,7 @@ class LiveDriverTest {
     private val uses = AtomicReference(LiveUse(foreground = true, playing = false, steering = true))
     private val wire = LinkedBlockingQueue<String>()
     private lateinit var driver: Nexus
+    @Volatile private var refuseOpening = false
 
     @Before
     fun start() {
@@ -53,7 +54,10 @@ class LiveDriverTest {
                     }))
                     MockResponse.Builder().code(hello.status).body(capable.toString()).build()
                 }
-                "/nexus/api/live" -> MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                "/nexus/api/live" -> if (refuseOpening) {
+                    wire.add("refused")
+                    MockResponse.Builder().code(503).body("{}").build()
+                } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         wire.add("opened")
                         webSocket.send(READY)
@@ -104,6 +108,21 @@ class LiveDriverTest {
         begin(enabled = false)
         assertNull(wire.poll(300, TimeUnit.MILLISECONDS))
         assertEquals(0, backend.asked.count { it == "GET /nexus/api/live" })
+    }
+
+    @Test
+    fun replacingAnAvailableRouteAfterARefusalDoesNotRequestAnotherTicket() {
+        refuseOpening = true
+        uses.updateAndGet { it.copy(route = 1) }
+        begin(enabled = true)
+        assertEquals("refused", next())
+        state("unavailable")
+
+        uses.updateAndGet { it.copy(route = 2) }
+        driver.liveRouteChanged()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertNull(wire.poll(500, TimeUnit.MILLISECONDS))
+        assertEquals(1, backend.asked.count { it == "GET /nexus/api/live" })
     }
 
     @Test

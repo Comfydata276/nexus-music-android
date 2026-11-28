@@ -79,20 +79,15 @@ internal class LiveDriver(
         })
     }
 
-    /** Readiness and retries are the machine's. These just name the new opportunity. */
-    fun reconnect() {
+    /** An explicit opportunity from the person's permission grant. */
+    fun permissionGranted() {
         val scope = configured?.scope ?: return
         event(lineEvent("reconnect") { put("scope", scope.wire) })
     }
 
     fun routeChanged() {
-        val attempt = active
-        val current = use()
-        if (attempt != null) {
-            if (attempt.route != current.route) attempt.line.cancel()
-        } else if (current.connected) {
-            reconnect()
-        }
+        val attempt = active ?: return
+        if (attempt.route != use().route) attempt.line.cancel()
     }
 
     /** Process these first, even if ordinary account effects are waiting on a durable write. */

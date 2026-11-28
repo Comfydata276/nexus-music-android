@@ -310,7 +310,11 @@ class Nexus internal constructor(
     fun press(press: JsonElement) = happened(buildJsonObject { put("pressed", press) })
 
     /** The phone's network went away or came back. */
-    fun network(up: Boolean) = happened(buildJsonObject { put("network", buildJsonObject { put("up", up) }) })
+    fun network(up: Boolean) = happened(networkEvent(up))
+
+    private fun networkEvent(up: Boolean) = buildJsonObject {
+        put("network", buildJsonObject { put("up", up) })
+    }
 
     /** Offline mode was switched on or off. (Told once: the send of an ask may have told it
      *  first, see [waitsFor].) */
@@ -360,9 +364,15 @@ class Nexus internal constructor(
 
     internal fun liveUseChanged() = onWorker { configureLive() }
 
-    internal fun livePermissionGranted() = onWorker { live?.reconnect() }
+    internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
 
-    internal fun liveRouteChanged() = onWorker { live?.routeChanged() }
+    internal fun liveRouteChanged() = onWorker {
+        live?.routeChanged()
+        // A route replacement can arrive with no disconnected edge. Tell core what is
+        // available now and let it keep the current opening schedule.
+        val current = liveUse?.invoke()
+        if (machine != 0L && current?.route != null && current.connected) tell(networkEvent(true))
+    }
 
     private fun configureLive() {
         val line = live ?: return
