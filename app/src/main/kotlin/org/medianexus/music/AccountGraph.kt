@@ -32,6 +32,13 @@ import org.medianexus.music.store.PageCache
 import org.medianexus.music.store.Pending
 import org.medianexus.music.store.Settings
 
+internal data class SharingWiring(
+    val nexus: org.medianexus.music.nexus.Nexus,
+    val recording: org.medianexus.music.nexus.NexusRecording,
+    val saver: org.medianexus.music.playback.QueueSaver,
+    val current: () -> Boolean,
+)
+
 /**
  * What the app around an account gives it: the settings, where the app stands with the
  * server, and what downloads need of Android. Null in tests that need none of it.
@@ -65,7 +72,9 @@ class AccountWiring(
     /** What songs are streamed as (the app's one place for it). Null: by these settings
      *  alone (tests). */
     val quality: org.medianexus.music.playback.StreamQuality? = null,
-)
+) {
+    internal var sharing: SharingWiring? = null
+}
 
 /**
  * What belongs to the account that's signed in: its client for the server, its kept pages
@@ -188,7 +197,14 @@ class AccountGraph(
     /** When songs were added to playlists, as far as this phone has seen (Windows'
      *  `playlist-added.json`, the name it has there; kept as `added.json` before): "Date
      *  added" sorts by it. */
-    val added = org.medianexus.music.store.Added(File(account.dirs.data, "playlist-added.json"), scope, io, formerly = File(account.dirs.data, "added.json"), note = wiring?.note ?: {})
+    internal val sharingProfile = wiring?.settingsStore?.takeIf { org.medianexus.music.sync.InStepBuild.on }?.let {
+        val file = File(account.dirs.data, "nexus-shared-record.json")
+        synchronized(sharingProfiles) {
+            sharingProfiles.getOrPut(file) { org.medianexus.music.sync.SharingProfile(file) }
+        }
+    }
+
+    val added = org.medianexus.music.store.Added(File(account.dirs.data, "playlist-added.json"), scope, io, formerly = File(account.dirs.data, "added.json"), note = wiring?.note ?: {}, sharing = { sharingProfile?.capturesDates == true })
 
     /** Changes to the account's playlists, and how a playlist is shown while they are on
      *  their way (see [org.medianexus.music.library.Playlists]). */
@@ -208,6 +224,7 @@ class AccountGraph(
         pages, listSpec = { library.playlists() }, playlistSpec = { library.playlist(it) },
         reachable = { reach.value.let { !it.offline && it.sure } }, username = account.username, scope = scope,
         added = added,
+        prepareDates = sharingProfile?.let { profile -> profile::open },
     )
 
     /** The newest the app has seen of each song's plays and rating (a song's details). */
@@ -243,12 +260,16 @@ class AccountGraph(
     /** The songs with these ids, for Recently played as other devices have it: from the
      *  phone's copy of the library where it has them, else asked of the server one by one,
      *  as Windows asks. */
-    private suspend fun songsById(ids: List<String>): Map<String, org.medianexus.music.net.Song> {
+    private suspend fun songsById(ids: List<String>): Map<String, org.medianexus.music.net.Song> = sharingSongs(ids, true, includeDownloads = false)
+
+    private suspend fun sharingSongs(ids: List<String>, online: Boolean, includeDownloads: Boolean = true): Map<String, org.medianexus.music.net.Song> {
         val found = HashMap<String, org.medianexus.music.net.Song>()
+        if (includeDownloads) for (id in ids) catalogue.entry(id)?.song?.let { found[id] = it }
         val wanted = ids.toHashSet()
         copy.state.value?.songs?.let { table ->
             for (i in 0 until table.size) if (table.id(i) in wanted && table.id(i) !in found) found[table.id(i)] = table.song(i)
         }
+        if (!online) return found
         for (id in ids) {
             if (id in found || id in songsGone) continue
             try {
@@ -260,13 +281,6 @@ class AccountGraph(
             }
         }
         return found
-    }
-
-    internal val sharingProfile = wiring?.settingsStore?.takeIf { org.medianexus.music.sync.InStepBuild.on }?.let {
-        val file = File(account.dirs.data, "nexus-shared-record.json")
-        synchronized(sharingProfiles) {
-            sharingProfiles.getOrPut(file) { org.medianexus.music.sync.SharingProfile(file) }
-        }
     }
 
     /** This phone's side of what is shared between devices (see [step]). None in a build
@@ -445,6 +459,96 @@ class AccountGraph(
      *  nothing here remembers whether a saved queue has been put back. */
     val queueFiles = QueueFiles.of(account.dirs.data)
 
+    private val sharing = wiring?.sharing
+    private val recordSync = sharing?.let { side ->
+        val profile = sharingProfile ?: return@let null
+        val store = wiring?.settingsStore ?: return@let null
+        org.medianexus.music.sync.NexusRecord(account, profile, store, added, side.nexus, scope,
+            current = { !closed && side.current() }, note = wiring?.note ?: {})
+    }
+    private val recentSync = sharing?.let { side ->
+        recordSync?.let { org.medianexus.music.sync.NexusRecent(it, side.recording, recentlyPlayed, { ids, online -> sharingSongs(ids, online) }, account.nexusPerson) }
+    }
+    internal val sharingQueue = sharing?.let { side ->
+        if (!BuildConfig.NEXUS_LIVE || recordSync == null || sharingProfile == null || queueStep == null) return@let null
+        org.medianexus.music.sync.NexusQueue(
+            recordSync, sharingProfile, queueStep, side.nexus, scope, queueFiles, side.saver, { ids, online -> sharingSongs(ids, online) },
+            playable = { song -> !reach.value.offline || availability.plays(song) },
+            enabled = { !closed && side.current() && settings.value.sync },
+        )
+    }
+
+    internal enum class SharingPause { OFFLINE, BUILD, HELLO, UNAVAILABLE }
+    internal val sharingPaused = MutableStateFlow<SharingPause?>(null)
+
+    internal fun sharingEnabled(scope: org.medianexus.music.nexus.AppScope): Boolean = recordSync?.active(scope) == true
+
+    internal suspend fun chooseShared(did: org.medianexus.music.sync.Chosen.Did): Boolean = recordSync?.choose(did) == true
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal fun fetchSharing(fetch: org.medianexus.music.nexus.SharingFetch): Boolean {
+        val side = sharing ?: return false
+        if (!sharingEnabled(fetch.scope)) return false
+        scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
+            var cursor: kotlinx.serialization.json.JsonPrimitive? = null
+            try {
+                cursor = when (fetch.kind) {
+                    "record" -> recordSync?.fetch(fetch)
+                    "queue" -> sharingQueue?.fetch(fetch)
+                    "recent" -> recentSync?.fetch(fetch)
+                    else -> null
+                }
+            } finally {
+                side.nexus.sharingFetched(fetch, cursor)
+            }
+        }
+        return true
+    }
+
+    private fun watchSharing() {
+        val side = sharing ?: return
+        val profile = sharingProfile ?: return
+        val record = recordSync ?: return
+        scope.launch(Dispatchers.IO) {
+            profile.open()
+            var last: org.medianexus.music.nexus.SharingSession? = null
+            var lastOffs: Long? = null
+            var wasFront = false
+            kotlinx.coroutines.flow.combine(
+                side.nexus.sharingSession,
+                settings.map { it.sync to it.syncOffs }.distinctUntilChanged(),
+                front,
+            ) { turn, setting, inFront -> Triple(turn, setting, inFront) }.collect { (turn, setting, inFront) ->
+                val (on, offs) = setting
+                val scopeNow = turn?.scope
+                sharingQueue?.scopeChanged(scopeNow.takeUnless { turn?.app?.verified == true && !turn.capable })
+                val wasActive = last == turn && lastOffs == offs
+                if (BuildConfig.NEXUS_LIVE && on && turn != null && sharingQueue != null) {
+                    if (!wasActive || !profile.cutOver) record.working {
+                        record.start(turn) { step?.drain(); queueStep?.drain() }
+                    }
+                    if (inFront && !wasFront && record.active(turn.scope)) side.nexus.refreshSharing(turn.scope)
+                }
+                sharingPaused.value = when {
+                    !profile.cutOver || !on -> null
+                    !BuildConfig.NEXUS_LIVE -> SharingPause.BUILD
+                    settings.value.offline -> SharingPause.OFFLINE
+                    turn?.app?.verified != true -> SharingPause.HELLO
+                    !turn.capable -> SharingPause.UNAVAILABLE
+                    else -> null
+                }
+                if (profile.cutOver) {
+                    recentSync?.refreshLocal()
+                    sharingQueue?.changed()
+                    side.nexus.liveUseChanged()
+                }
+                last = turn
+                lastOffs = offs
+                wasFront = inFront
+            }
+        }
+    }
+
     /** Where kept songs go. Opened by the playback service, which owns them. */
     val keptSongsDir = File(account.dirs.cache, "songs")
 
@@ -474,6 +578,7 @@ class AccountGraph(
         library.likedShown = likes::songsOf
         library.playlistShown = playlists::fetched
         likes.load()
+        watchSharing()
         scope.launch {
             recentlyPlayed.open()
             // With no log yet it starts empty: Recently played is not taken for plays that
@@ -518,8 +623,15 @@ class AccountGraph(
         if (step != null) {
             // Something shared changed here: passed on once things have settled. (What an
             // exchange itself brought in is not a change made here.)
-            added.changedHere = { step.shareSoon() }
-            recentlyPlayed.changedHere = { step.shareSoon() }
+            added.changedHere = {
+                if (sharingProfile?.capturesDates == true) recordSync?.changed() else step.shareSoon()
+            }
+            recentlyPlayed.changedHere = {
+                if (sharingProfile?.cutOver == true && recentSync != null) scope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(350)
+                    recentSync.refreshLocal()
+                } else step.shareSoon()
+            }
             scope.launch {
                 // (The shared core's choices as the settings hold them: when they are not as
                 // the last exchange left them, the person has changed something here.)

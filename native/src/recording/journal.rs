@@ -49,6 +49,7 @@ enum Action {
     Activate { scope: Scope, now: u64 },
     Append { records: Vec<Capture>, lost: u64, active: Option<Scope>, now: u64 },
     Change { effect: Change, active: Option<Scope>, now: u64 },
+    Recent { scope: Scope, through: u64 },
     Read { account: Account, life: u64, from_sequence: u64, max_events: usize, max_bytes: usize, through: u64 },
 }
 
@@ -618,6 +619,31 @@ fn read_events(root: &Path, scope: &Scope, from: u64, limit: usize, bytes: usize
     to_value(batch)
 }
 
+fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
+    let state = load(root)?;
+    if state.accounts.get(&scope.account.key()?).map(|a| a.life) != Some(scope.life) {
+        return Ok(json!([]));
+    }
+    let mut records = Vec::new();
+    for first in segment_numbers(&scope.folder(root)?, "events")? {
+        if first > through
+            || state.repairs.iter().any(|repair| repair.remove && !repair.scratch && !repair.position && repair.scope == *scope && repair.first == first)
+        {
+            continue;
+        }
+        let (file, _) = match event_file(&scope.segment(root, first)?) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if file.life != scope.life { return Err(invalid(())); }
+        records.extend(file.events.into_iter().filter(|placed| {
+            placed.sequence() <= through && matches!(placed.record().kind(), Kind::Start { .. })
+        }));
+    }
+    to_value(nexus_core::nexus::record::recent_starts(records.iter().map(Placed::record)))
+}
+
 thread_local! { static WRITERS: RefCell<HashMap<PathBuf, Writer>> = RefCell::new(HashMap::new()); }
 
 pub(super) fn call(request: Request) -> io::Result<Value> {
@@ -628,6 +654,9 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
     }
     if let Action::Read { account, life, from_sequence, max_events, max_bytes, through } = action {
         return read_events(&root, &Scope { account, life }, from_sequence, max_events, max_bytes, through);
+    }
+    if let Action::Recent { scope, through } = &action {
+        return recent(&root, scope, *through);
     }
     WRITERS.with_borrow_mut(|writers| {
         let writer = match writers.entry(root.clone()) {
@@ -647,7 +676,7 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
                 writer.change(effect, now)?;
                 Ok(writer.summary(active, 0))
             }
-            Action::Read { .. } | Action::Inspect {} => unreachable!(),
+            Action::Read { .. } | Action::Inspect {} | Action::Recent { .. } => unreachable!(),
         }
     })
 }

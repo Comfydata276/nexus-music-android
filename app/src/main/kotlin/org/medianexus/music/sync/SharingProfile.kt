@@ -19,6 +19,8 @@ internal class SharingProfile(private val file: File) {
     private enum class Phase { UNOPENED, LEGACY, DRAINING, CUT_OVER, UNREADABLE }
     @Volatile private var phase = Phase.UNOPENED
 
+    val capturesDates get() = phase == Phase.DRAINING || phase == Phase.CUT_OVER
+
     val cutOver get() = phase == Phase.CUT_OVER
 
     /** May schedule work before the file has been opened. Every worker checks [admitLegacy]. */

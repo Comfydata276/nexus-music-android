@@ -1,0 +1,357 @@
+package org.medianexus.music.sync
+
+import java.security.SecureRandom
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.put
+import org.medianexus.music.core.Core
+import org.medianexus.music.net.PlayQueue
+import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.AppScope
+import org.medianexus.music.nexus.FeatureResult
+import org.medianexus.music.nexus.Nexus
+import org.medianexus.music.nexus.SharingFetch
+import org.medianexus.music.playback.Choices
+import org.medianexus.music.playback.QueueFiles
+import org.medianexus.music.playback.QueueSaver
+import org.medianexus.music.playback.SavedQueue
+import org.medianexus.music.playback.SavedSharingClaim
+
+/** Shares snapshots from the existing queue writer. The player only hands over its
+ * press and small observations. The only entry point that installs an offer is pickup. */
+internal class NexusQueue(
+    private val record: NexusRecord,
+    private val profile: SharingProfile,
+    private val step: QueueStep,
+    private val nexus: Nexus,
+    private val scope: CoroutineScope,
+    private val files: QueueFiles,
+    private val saver: QueueSaver,
+    private val songs: suspend (List<String>, Boolean) -> Map<String, Song>,
+    private val playable: (Song) -> Boolean,
+    private val enabled: () -> Boolean,
+    private val now: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
+) {
+    internal class Press(val at: Long, val elapsed: Long, val seen: JsonPrimitive)
+    @Volatile private var press: Press? = null
+    private val read = Mutex()
+    private val sending = Mutex()
+    private val random = SecureRandom()
+    private val pulse = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private val offerLock = Any()
+    private val offered = MutableStateFlow<Elsewhere?>(null)
+    val elsewhere = offered.asStateFlow()
+    private data class Offer(val scope: AppScope, val revision: JsonPrimitive, val queue: JsonObject, val slots: List<Song?>)
+    private var offer: Offer? = null
+    @Volatile private var readStarted: Long? = null
+    private data class LosingSave(val scope: AppScope, val revision: ULong, val after: Long)
+    private val losing = java.util.concurrent.atomic.AtomicReference<LosingSave?>()
+    @Volatile private var dismissed = 0uL
+    private data class Read(val scope: AppScope, val revision: JsonPrimitive, val began: Long)
+    @Volatile private var seen: Read? = null
+    private var savedPress: Press? = null
+    private var choice: ULong? = null
+    private var lastSend = Long.MIN_VALUE
+    private var wake: Job? = null
+    private val phone get() = profile.record
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            for (ignored in pulse) record.working { sending.withLock { save() } }
+        }
+    }
+
+    /** At the press. Numeric scope and claim bytes are attached on the worker. */
+    fun atPress(): Press? {
+        if (!profile.cutOver || !enabled()) return null
+        val session = nexus.sharingSession.value?.scope
+        val revision = seen?.takeIf { it.scope == session }?.revision ?: ZERO
+        return Press(now(), elapsed(), revision)
+    }
+
+    fun claimed(choice: Press?) {
+        synchronized(offerLock) {
+            dismiss()
+            press = choice
+        }
+        changed()
+    }
+
+    fun changed() {
+        pulse.trySend(Unit)
+    }
+
+    fun scopeChanged(session: AppScope?) = synchronized(offerLock) {
+        if (seen?.scope != session) {
+            seen = null
+            dismissed = 0uL
+        }
+        if (!enabled() || offer?.scope != session) {
+            clearOffer()
+        }
+    }
+
+    private fun clearOffer() {
+        offer = null
+        offered.value = null
+    }
+
+    private fun dismiss() {
+        offer?.revision?.content?.toULongOrNull()?.let { dismissed = maxOf(dismissed, it) }
+        clearOffer()
+    }
+
+    private fun offerAllowed(scope: AppScope): Boolean =
+        enabled() && nexus.appSession.value?.scope == scope &&
+            nexus.sharingSession.value?.let { it.scope == scope && (!it.app.verified || it.capable) } == true
+
+    fun continueHere(expected: Elsewhere) {
+        val held = synchronized(offerLock) {
+            if (offered.value !== expected) return
+            val current = offer?.takeIf { offerAllowed(it.scope) } ?: return
+            dismiss()
+            current
+        }
+        val asked = Choices.take()
+        val pickedAt = atPress()
+        scope.launch(Dispatchers.Default) {
+            record.working {
+                val allowed = { offerAllowed(held.scope) && Choices.stands(asked) }
+                if (!allowed()) return@working null
+                val slots = held.slots.map { it?.takeIf(playable) }
+                val picked = pickup(held.queue, slots) ?: return@working null
+                val found = slots.filterNotNull().associateBy { it.id }
+                val ids = ids(picked) ?: return@working null
+                val songs = ids.map { found[it] ?: return@working null }
+                val index = picked.int("index") ?: return@working null
+                val position = ((picked.number("position")?.doubleOrNull ?: return@working null) * 1000).toLong()
+                val context = picked.number("context")?.contentOrNull.orEmpty()
+                val queued = picked.int("queued") ?: return@working null
+                step.pickUpSharing(songs, index, position, context, queued, asked, allowed) { claimed(pickedAt) }
+            }
+        }
+    }
+
+    suspend fun fetch(fetch: SharingFetch): JsonPrimitive? = record.working { readQueue(fetch.scope) }
+
+    private suspend fun readQueue(scope: AppScope): JsonPrimitive? =
+        read.withLock {
+            val turn = record.turn(scope)?.takeIf { profile.cutOver } ?: return@withLock null
+            val allowed = record.networkGuard(scope)
+            val checked = seen
+            val losingSave = losing.get()?.takeIf { it.scope == scope }
+            if (losingSave != null && checked?.scope == scope && checked.began >= losingSave.after &&
+                (checked.revision.content.toULongOrNull() ?: 0uL) >= losingSave.revision) {
+                losing.compareAndSet(losingSave, null)
+                return@withLock checked.revision
+            }
+            val began = elapsed()
+            readStarted = began
+            val result = try {
+                record.request("queue_read", scope, allowed) { put("clock", nexus.sharingClockReport(scope) ?: JsonNull) }
+            } finally {
+                readStarted = null
+            } ?: return@withLock null
+            val answer = record.answer("queue_read", scope, result) ?: return@withLock null
+            val revision = (answer["current"] as? JsonObject)?.number("revision") ?: return@withLock null
+            val pendingRead = losing.get()?.takeIf { it.scope == scope }
+            if (!allowed() || pendingRead != null && (revision.content.toULongOrNull() ?: 0uL) < pendingRead.revision) return@withLock null
+            if (losingSave != null) losing.compareAndSet(losingSave, null)
+            seen = Read(scope, revision, began)
+            changed()
+            val choiceThen = Choices.latest
+            val pressThen = press
+            val here = step.observeSharing()
+            val saved = saver.load(files)
+            val local = localWire(saved, here?.state)
+            val looked = work("look") {
+                put("scope", scope.wire)
+                put("status", result.status)
+                put("body", result.body)
+                put("local", local ?: JsonNull)
+                put("device", turn.owner.getValue("device"))
+                put("stamp", saved?.stamp ?: 0)
+                put("taken", saved?.taken?.let(::JsonPrimitive) ?: JsonNull)
+                put("sounding", here?.state?.sounding == true)
+                put("dismissed", dismissed.number())
+                put("now", now())
+                put("clock", nexus.sharingClockReport(scope) ?: JsonNull)
+            } ?: return@withLock null
+            val offeredQueue = (looked["offer"] as? JsonObject)?.get("queue") as? JsonObject
+            val next = offeredQueue?.let { queue ->
+                val ids = ids(queue) ?: return@let null
+                val found = songs(ids.distinct(), true)
+                val rows = ids.map { found[it]?.takeIf { song -> song.radioUrl.isEmpty() } }
+                Offer(scope, revision, queue, rows)
+            }
+            val preview = next?.let {
+                val picked = pickup(it.queue, it.slots.map { song -> song?.takeIf(playable) })
+                val id = picked?.let { view -> ids(view)?.getOrNull(view.int("index") ?: -1) }
+                it.slots.firstOrNull { song -> song?.id == id }
+            }
+            synchronized(offerLock) {
+                if (!allowed() || press !== pressThen || !Choices.stands(choiceThen)) return@synchronized
+                if (next == null || preview == null || (revision.content.toULongOrNull() ?: 0uL) <= dismissed) {
+                    clearOffer()
+                } else {
+                    offer = next
+                    offered.value = Elsewhere(PlayQueue(current = preview.id, changed = revision.content), preview.title, preview.artistLabel)
+                }
+            }
+            revision
+        }
+
+    private suspend fun save() {
+        if (!profile.cutOver || !enabled()) return
+        val localAllowed = { profile.cutOver && enabled() }
+        val owner = phone.keptOwner(localAllowed) ?: return
+        val latest = press
+        val state = step.observeSharing()
+        val saved = saver.load(files)
+        val turn = nexus.sharingSession.value?.let { record.turn(it.scope) }
+        if (saved == null) {
+            if (turn != null && latest == null) {
+                phone.abandonQueueWrite(turn.owner, record.networkGuard(turn.scope))
+                record.changed()
+            }
+            return
+        }
+        val claim = if (latest != null && savedPress !== latest) {
+            if (state == null || press !== latest) return
+            val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
+            val id = newId()
+            val next = SavedSharingClaim(owner, id, pending)
+            if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && press === latest }) return
+            if (saver.load(files)?.sharingClaim != next || press !== latest) return
+            savedPress = latest
+            choice = id
+            lastSend = Long.MIN_VALUE
+            next
+        } else saved.sharingClaim
+
+        if (turn == null) return
+        val scope = turn.scope
+        val allowed = record.networkGuard(scope)
+        if (claim == null || claim.owner != turn.owner) {
+            phone.abandonQueueWrite(turn.owner, allowed)
+            record.changed()
+            return
+        }
+        val thisRun = choice == claim.choice
+        if (!thisRun && phone.acknowledgedQueueChoice(turn.owner, allowed) == claim.choice.number()) return
+        val current = step.observeSharing()
+        val sounding = thisRun && current?.state?.sounding == true
+        val cadence = work("cadence") ?: return
+        val time = elapsed()
+        val settle = (cadence.int("settle_seconds") ?: return) * 1000L
+        val refresh = (cadence.int("sound_seconds") ?: return) * 1000L
+        val wait = when {
+            latest != null && time < latest.elapsed + settle -> latest.elapsed + settle - time
+            lastSend == Long.MIN_VALUE -> 0
+            sounding && time < lastSend + refresh -> lastSend + refresh - time
+            !sounding -> return
+            else -> 0
+        }
+        if (wait > 0) {
+            later(wait)
+            return
+        }
+        val clock = nexus.sharingClockReport(scope) ?: return
+        val snapshot = saver.load(files)?.takeIf { it.sharingClaim == claim } ?: return
+        val local = localWire(snapshot, current?.state) ?: return
+        val permit = {
+            allowed() && press === latest && step.here === current?.here &&
+                (current == null || current.here.sharingStill(current.state.revision, current.state.cursor))
+        }
+        val capture = work("capture") {
+            put("pending", claim.pending)
+            put("this_run", thisRun)
+            put("local", local)
+            put("captured_at", now())
+            put("sounding", sounding)
+            put("place", nexus.sharingPlace(scope)?.let(::JsonPrimitive) ?: JsonNull)
+        } ?: return
+        val post = phone.reserveQueue(turn.owner, claim.choice.number(), capture, now(), clock, permit) ?: return
+        val sent = elapsed()
+        val reply = nexus.postFeature(scope, post, permit) as? FeatureResult.Checked ?: return
+        if (reply.status != 200) return
+        val finished = phone.finishQueue(turn.owner, scope, reply) { allowed() && press === latest } ?: return
+        record.changed()
+        when (finished.number("after")?.contentOrNull) {
+            "stored" -> {
+                lastSend = sent
+                nexus.refreshSharing(scope)
+                if (sounding) later(refresh)
+            }
+            "read_queue" -> {
+                lastSend = sent
+                val revision = finished.number("revision")?.content?.toULongOrNull() ?: return
+                losing.set(LosingSave(scope, revision, minOf(sent, readStarted ?: sent)))
+                nexus.refreshSharing(scope)
+                if (sounding) later(refresh)
+            }
+        }
+    }
+
+    private fun pickup(queue: JsonObject, slots: List<Song?>): JsonObject? = work("pickup") {
+        put("queue", queue)
+        put("songs", JsonArray(slots.map { it?.let(::songWire) ?: JsonNull }))
+    }
+
+    private fun later(wait: Long) {
+        wake?.cancel()
+        wake = scope.launch { delay(wait); changed() }
+    }
+
+    private fun localWire(saved: SavedQueue?, current: SharingPlayerState?): JsonObject? {
+        if (saved == null || !saved.valid) return null
+        val cursor = current?.cursor?.takeIf { it in saved.order.indices } ?: saved.cursor
+        val songs = saved.order.map { saved.songs[it] }
+        return buildJsonObject {
+            put("songs", JsonArray(songs.map(::songWire)))
+            put("cursor", cursor)
+            put("position", current?.position ?: saved.position)
+            put("queued", songs.drop(cursor + 1).takeWhile { it.queued }.size)
+            put("context", saved.context)
+        }
+    }
+
+    private fun songWire(song: Song) = buildJsonObject {
+        put("id", song.id)
+        put("duration", song.duration.coerceAtLeast(0))
+        put("radio", song.radioUrl.isNotEmpty())
+    }
+
+    private fun ids(queue: JsonObject): List<String>? = (queue["ids"] as? JsonArray)?.map { (it as JsonPrimitive).content }
+    private fun JsonObject.number(key: String) = this[key] as? JsonPrimitive
+    private fun JsonObject.int(key: String) = number(key)?.intOrNull
+    private fun ULong.number(): JsonPrimitive = Nexus.number(toString())
+    private fun newId(): ULong = random.nextLong().toULong().let { if (it == 0uL) 1uL else it }
+
+    private fun work(kind: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject? =
+        Core.nexusSharing(buildJsonObject {
+            put("step", "saved_queue")
+            put("work", buildJsonObject { put("kind", kind); fields() })
+        }) as? JsonObject
+
+    private companion object {
+        val ZERO = JsonPrimitive(0)
+    }
+}

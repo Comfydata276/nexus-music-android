@@ -263,8 +263,17 @@ private fun Account(graph: Graph) {
     val inStep = stringResource(R.string.keep_in_step)
     // Said under it while this phone's clock disagrees with the server's: what changes here
     // is kept, and shared once the clock is right.
-    val clockWrong by (graph.accounts.state.collectAsStateWithLifecycle().value?.step?.clockWrong ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
-    SettingRow(inStep, stringResource(R.string.keep_in_step_detail) + if (clockWrong && settings.sync) " " + stringResource(R.string.keep_in_step_clock) else "") {
+    val account by graph.accounts.state.collectAsStateWithLifecycle()
+    val clockWrong by (account?.step?.clockWrong ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
+    val pause by (account?.sharingPaused ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsStateWithLifecycle()
+    val words = when (pause) {
+        org.medianexus.music.AccountGraph.SharingPause.OFFLINE -> stringResource(R.string.sharing_offline)
+        org.medianexus.music.AccountGraph.SharingPause.BUILD -> stringResource(R.string.sharing_build)
+        org.medianexus.music.AccountGraph.SharingPause.HELLO -> stringResource(R.string.sharing_hello)
+        org.medianexus.music.AccountGraph.SharingPause.UNAVAILABLE -> stringResource(R.string.sharing_unavailable)
+        null -> if (clockWrong && settings.sync) stringResource(R.string.keep_in_step_clock) else ""
+    }
+    SettingRow(inStep, listOf(stringResource(R.string.keep_in_step_detail), words).filter { it.isNotBlank() }.joinToString(" ")) {
         Toggle(settings.sync, { on -> graph.settings.update { it.copy(sync = on) } }, inStep)
     }
 }

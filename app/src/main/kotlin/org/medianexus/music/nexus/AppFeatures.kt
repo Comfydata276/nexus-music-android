@@ -26,6 +26,22 @@ internal class AppScope(val wire: JsonObject) {
     }
 }
 
+internal data class SharingSession(val app: AppSession, val capable: Boolean, val owner: JsonObject) {
+    val scope get() = app.scope
+    val person = Folders.personOf(KeptAccount("", (owner.getValue("backend") as JsonPrimitive).content, (owner.getValue("account") as JsonPrimitive).content))
+}
+
+internal data class SharingFetch(val scope: AppScope, val number: JsonPrimitive, val kind: String, val cursor: JsonPrimitive?) {
+    companion object {
+        fun read(value: JsonObject): SharingFetch? {
+            val scope = value["scope"] as? JsonObject ?: return null
+            val number = value["fetch"] as? JsonPrimitive ?: return null
+            val kind = (value["kind"] as? JsonPrimitive)?.contentOrNull ?: return null
+            return SharingFetch(AppScope(scope), number, kind, value["cursor"] as? JsonPrimitive)
+        }
+    }
+}
+
 internal data class AppSession(val scope: AppScope, val offline: Boolean, val verified: Boolean) {
     companion object {
         fun read(value: JsonObject): AppSession? {

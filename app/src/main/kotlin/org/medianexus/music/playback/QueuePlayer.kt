@@ -75,6 +75,8 @@ class QueuePlayer(
     private val overtaken: () -> Unit = {},
     /** Asked before the player is made ready at someone's request (see [overtaken]). */
     private val mayPrepare: () -> Boolean = { true },
+    private val choosing: (Long) -> Unit = {},
+    private val chosen: (Long) -> Unit = {},
 ) : ForwardingSimpleBasePlayer(exo) {
     /** The media items of the entries the player holds, by entry number. */
     private val items = HashMap<Long, MediaItem>()
@@ -105,7 +107,7 @@ class QueuePlayer(
 
     /** Something has been asked to start playing: its place. Every start before it has been
      *  overtaken. */
-    fun beginStart(): Long = Choices.take()
+    fun beginStart(): Long = Choices.take().also(choosing)
 
     // ---- What the person last did -------------------------------------------------------------
     //
@@ -375,6 +377,7 @@ class QueuePlayer(
                 // moment stands.
                 if (!stands(ready.ticket)) return dropped()
                 queue.adopt(ready.queue)
+                chosen(ready.ticket)
             }
         } else if (given.isNotEmpty() && given.all { it != null }) {
             // Items this player made ready, but for nothing that is still on its way: a start
@@ -382,10 +385,11 @@ class QueuePlayer(
             return dropped()
         } else {
             // Someone else's list of songs, which plays as it is: a start like any other.
-            beginStart()
+            val ticket = beginStart()
             staged.clear()
             val songs = mediaItems.map { songOf(it) }
             queue.replace(songs, if (startIndex == C.INDEX_UNSET) 0 else startIndex, context = "", shuffle = false)
+            if (!queue.isEmpty) chosen(ticket)
         }
         if (another) observeTransport(COMMAND_SET_MEDIA_ITEM)
         load(if (startIndex == C.INDEX_UNSET || startPositionMs == C.TIME_UNSET) 0L else startPositionMs, another)
@@ -634,6 +638,7 @@ class QueuePlayer(
         // Whatever was handed to the session earlier and has not come back has been overtaken.
         staged.clear()
         queue.adopt(next)
+        chosen(ticket)
         observeTransport(COMMAND_SET_MEDIA_ITEM)
         load(startPositionMs)
         if (playNow) startPlaying()

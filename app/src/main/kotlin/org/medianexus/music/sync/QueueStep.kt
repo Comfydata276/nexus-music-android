@@ -59,6 +59,16 @@ class QueueNow(val songs: List<QueueSong>, val cursor: Int, val positionSeconds:
  * call is made on the main thread.
  */
 interface QueueHere {
+    fun sharingState(): SharingPlayerState? = null
+
+    fun sharingStill(revision: Long, cursor: Int): Boolean = false
+
+    fun keepSharing(revision: Long, claim: org.medianexus.music.playback.SavedSharingClaim): Boolean = false
+
+    suspend fun pickUpSharing(
+        songs: List<Song>, index: Int, position: Long, context: String, queued: Int, choice: Long, still: () -> Boolean, accepted: () -> Unit,
+    ): Boolean = false
+
     /** The queue as it stands; null with nothing in it. */
     fun queue(): QueueNow?
 
@@ -109,6 +119,11 @@ interface QueueHere {
      */
     suspend fun replace(songs: List<Song>, cursor: Int, positionMs: Long, stamp: Long, taken: String, choice: Long?, asOf: Long, stampThen: Long, still: () -> Boolean): Boolean
 }
+
+data class SharingPlayerState(val revision: Long, val cursor: Int, val sounding: Boolean, val position: Double)
+
+/** What the worker needs from the player in one small turn. The list is read from its saver. */
+internal data class SharedPlayer(val here: QueueHere, val state: SharingPlayerState)
 
 /**
  * Sharing the play queue and the place in it through the server's own saved-queue feature:
@@ -365,6 +380,19 @@ class QueueStep(
             }
         }
     }
+
+    internal suspend fun observeSharing(): SharedPlayer? = withContext(main) {
+        val player = here ?: return@withContext null
+        val seen = player.sharingState() ?: return@withContext null
+        SharedPlayer(player, seen)
+    }
+
+    internal suspend fun keepSharing(player: QueueHere, revision: Long, claim: org.medianexus.music.playback.SavedSharingClaim, still: () -> Boolean): Boolean =
+        withContext(main) { here === player && still() && player.keepSharing(revision, claim) }
+
+    internal suspend fun pickUpSharing(
+        songs: List<Song>, index: Int, position: Long, context: String, queued: Int, choice: Long, still: () -> Boolean, accepted: () -> Unit,
+    ): Boolean = withContext(main) { here?.pickUpSharing(songs, index, position, context, queued, choice, still, accepted) == true }
 
     /** Whether something is playing here, or meant to be: asked of the player, on its own
      *  thread. False with no player. */

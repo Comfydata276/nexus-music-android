@@ -76,6 +76,8 @@ class Nexus internal constructor(
     /** Null in ordinary builds. The app supplies its existing visibility and player state. */
     private val liveUse: (() -> LiveUse)? = null,
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
+    private val sharingUse: (AppScope) -> Boolean = { false },
+    private val sharingFetch: (SharingFetch) -> Boolean = { false },
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -147,6 +149,8 @@ class Nexus internal constructor(
 
     private val featureSession = MutableStateFlow<AppSession?>(null)
     internal val appSession: StateFlow<AppSession?> = featureSession
+    private val sharingState = MutableStateFlow<SharingSession?>(null)
+    internal val sharingSession: StateFlow<SharingSession?> = sharingState
     internal val listening = AccountListening(this)
     @Volatile private var liveApp: AppSession? = null
     private var failedLifeMove: AppScope? = null
@@ -157,6 +161,7 @@ class Nexus internal constructor(
     private val clock = liveUse?.let { SharingClock(elapsed) }
     private data class ScopedClock(val scope: AppScope, val sample: SharingClock.Sample)
     @Volatile private var sharingClock: ScopedClock? = null
+    internal fun sharingPlace(scope: AppScope): String? = live?.sharingPlace(scope)
     private var clockNotBefore = 0L
 
     /** Recheck the session and the device clock wherever a queue turn uses the sample. */
@@ -177,6 +182,11 @@ class Nexus internal constructor(
             worker, use, online = { !stopped.get() && !offlineNow() },
             http = ::backendHttp, now = elapsed, whenReadable = ::acceptLineInput,
             event = ::tellLine, grant = ::lineGrant, clock = clock, heardClock = ::heardSharingClock,
+            fetch = { wire ->
+                SharingFetch.read(wire)?.let { fetch ->
+                    if (!sharingFetch(fetch)) sharingFetched(fetch, null)
+                }
+            },
         )
     }
 
@@ -396,7 +406,25 @@ class Nexus internal constructor(
     private fun configureLive() {
         val line = live ?: return
         val origin = (parts.saved?.get("nexus") as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
-        line.configure(featureSession.value, origin)
+        val app = featureSession.value
+        line.configure(app, origin, sharing = app?.let { sharingUse(it.scope) } == true)
+    }
+
+    internal fun refreshSharing(scope: AppScope) = onWorker {
+        if (sharingUse(scope)) {
+            configureLive()
+            tellLine(buildJsonObject { put("refresh", buildJsonObject { put("scope", scope.wire) }) })
+        }
+    }
+
+    internal fun sharingFetched(fetch: SharingFetch, cursor: JsonPrimitive?) = onWorker {
+        tellLine(buildJsonObject {
+            put("fetched", buildJsonObject {
+                put("scope", fetch.scope.wire)
+                put("fetch", fetch.number)
+                put("page", cursor?.let { buildJsonObject { put("cursor", it); put("more", false) } } ?: JsonNull)
+            })
+        })
     }
 
     private fun tellLine(event: JsonObject) {
@@ -476,6 +504,10 @@ class Nexus internal constructor(
     private fun publishFeatures() {
         val app = liveApp?.takeIf { !criticalKeepFailed && it.scope.matchesKept(parts.saved) && it.scope != failedLifeMove }
         featureSession.value = app
+        val device = parts.saved?.get("device") as? JsonPrimitive
+        sharingState.value = if (live == null || app == null || device == null) null else SharingSession(
+            app, liveSupported, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
+        )
         if (app?.scope != sharingClock?.scope || app?.offline == true || app?.verified == false) sharingClock = null
         listening.sessionChanged(app?.scope)
         val results = featureResults.toMap()
@@ -973,6 +1005,7 @@ class Nexus internal constructor(
     }
 
     internal companion object {
+        private val SHARING_OWNER_KEYS = setOf("backend", "account", "restore")
         /** A number the machine wrote, handed back to it as a number. */
         fun number(text: String): JsonPrimitive = JsonPrimitive(text.toBigDecimal())
 

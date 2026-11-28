@@ -69,6 +69,8 @@ internal class NexusRecording(
         }
     }
 
+    suspend fun recent(scope: JournalScope): JsonArray? = journal.recent(scope)
+
     fun scope(): JournalScope? = journal.current
     internal fun losses(): JournalLoss = journal.losses()
 
@@ -322,6 +324,19 @@ internal class ListeningJournal(
             }
         }
     }
+
+    suspend fun recent(scope: JournalScope): JsonArray? =
+        kotlinx.coroutines.suspendCancellableCoroutine { reply ->
+            reader.execute {
+                val found = if (current != scope) null else safe {
+                    call("recent", buildJsonObject {
+                        put("scope", scope.wire())
+                        put("through", visible.through)
+                    }) as? JsonArray
+                }
+                reply.resumeWith(Result.success(found.takeIf { current == scope }))
+            }
+        }
 
     fun losses(): JournalLoss {
         val snapshot = visible

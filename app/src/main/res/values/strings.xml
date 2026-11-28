@@ -882,4 +882,8 @@
     <string name="diagnostics_what_sent">What is sent</string>
     <string name="diagnostics_export">Export</string>
     <string name="diagnostics_loading_report">Preparing the diagnostics report…</string>
+    <string name="sharing_offline">Device linking is paused while Offline is on.</string>
+    <string name="sharing_build">Sharing with your other devices is paused in this build.</string>
+    <string name="sharing_hello">Sharing is paused until your Nexus server can be checked.</string>
+    <string name="sharing_unavailable">This Nexus server does not offer device linking.</string>
 </resources>

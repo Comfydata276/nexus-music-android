@@ -42,6 +42,8 @@ struct Kept {
     seed: Seed,
     #[serde(default)]
     seed_receipts: Vec<Box<RawValue>>,
+    #[serde(default)]
+    dates_through: u64,
     revision: Option<u64>,
     observed: u64,
     items: Vec<KeptVersion>,
@@ -94,6 +96,7 @@ struct State {
     held: Vec<Held>,
     seed: Seed,
     seed_receipts: Vec<Box<RawValue>>,
+    dates_through: u64,
     replica: record::Replica,
     queue: SavedQueueWrite,
 }
@@ -146,7 +149,7 @@ impl Kept {
             _ => return Err(BadMessage::Form),
         }
         Ok(State {
-            stream, outbox, held: self.held, seed: self.seed, seed_receipts: self.seed_receipts, replica, queue,
+            stream, outbox, held: self.held, seed: self.seed, seed_receipts: self.seed_receipts, dates_through: self.dates_through, replica, queue,
         })
     }
 }
@@ -159,6 +162,7 @@ impl State {
             held: Vec::new(),
             seed: Seed::WaitingForLocal,
             seed_receipts: Vec::new(),
+            dates_through: 0,
             replica: record::Replica::new(scope),
             queue: SavedQueueWrite::default(),
         }
@@ -171,6 +175,7 @@ impl State {
             "held": self.held,
             "seed": self.seed,
             "seed_receipts": self.seed_receipts,
+            "dates_through": self.dates_through,
             "revision": self.replica.revision,
             "observed": self.replica.observed,
             "items": self.replica.items.values().collect::<Vec<_>>(),
@@ -414,12 +419,20 @@ enum Work {
     Choice { at: i64, change: crate::ChangeIn },
     Seed { local: Local, enabled: bool },
     Edit { edit: Value },
+    Dates { batches: Vec<DateIntent> },
     Reserve { sent_at: i64 },
     Finish { scope: FeatureScope, status: u16, body: String },
     QueueAcknowledged,
     QueueAbandon,
     QueueReserve { choice: u64, capture: Value, sent_at: i64, clock: Option<ClockReport> },
     QueueFinish { scope: FeatureScope, status: u16, body: String },
+}
+
+#[derive(Deserialize)]
+struct DateIntent {
+    serial: u64,
+    playlist: String,
+    edits: BTreeMap<String, Note>,
 }
 
 #[derive(Deserialize)]
@@ -465,6 +478,24 @@ pub(super) fn step(Turn { owner, state, work }: Turn) -> Result<Value, BadMessag
             let edit = serde_json::to_vec(&edit).map_err(|_| BadMessage::Form)?;
             state.outbox.push(account::read::<record::Edit>(&edit)?);
             Value::Null
+        }
+        Work::Dates { batches } => {
+            for batch in batches {
+                if batch.serial <= state.dates_through {
+                    continue;
+                }
+                for (song, note) in batch.edits {
+                    let item = record::Item::Dates { playlist: batch.playlist.clone(), song, dates: note.times };
+                    let edit = record::Edit::new(note.at, item)?;
+                    // A date staged while the legacy workers drained may already be
+                    // in the seed. Keep the pending number and take the local receipt.
+                    if !state.outbox.pending().contains(&edit) {
+                        state.outbox.push(edit);
+                    }
+                }
+                state.dates_through = batch.serial;
+            }
+            json!(state.dates_through)
         }
         Work::Reserve { .. } if state.queue.flight.is_some() => Value::Null,
         Work::Reserve { sent_at } => {
@@ -680,6 +711,24 @@ mod tests {
         assert!(duplicate["result"].is_null());
         let (_, next) = reserve(duplicate["state"].clone(), 2, NOW + 4);
         assert_eq!(next.write.number.get(), 3);
+    }
+
+    #[test]
+    fn dated_intents_cross_the_files_once_and_keep_duplicate_song_dates() {
+        let state = work(Value::Null, 5, json!({ "kind": "open" })).unwrap()["state"].clone();
+        let dates = json!({
+            "kind": "dates",
+            "batches": [{ "serial": 1, "playlist": "road", "edits": {
+                "twice": { "times": [100, 200], "at": 200 }
+            }}]
+        });
+        let first = work(state, 5, dates.clone()).unwrap();
+        assert_eq!(first["result"], 1);
+        assert_eq!(first["state"]["pending"].as_array().unwrap().len(), 1);
+        let again = work(first["state"].clone(), 5, dates).unwrap();
+        assert_eq!(again["state"], first["state"]);
+        let shown = work(again["state"].clone(), 5, json!({ "kind": "shown" })).unwrap();
+        assert_eq!(shown["result"]["dates"]["road"]["twice"]["times"], json!([100, 200]));
     }
 
 }

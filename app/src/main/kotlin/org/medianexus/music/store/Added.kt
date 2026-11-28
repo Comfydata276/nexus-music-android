@@ -52,6 +52,7 @@ class Added(
     private val formerly: File? = null,
     /** Something for the Diagnostics page. */
     private val note: (String) -> Unit = {},
+    private val sharing: () -> Boolean = { false },
 ) {
     /** Told when a dated note changed here, by the person's own doing: worth passing on to
      *  other devices. */
@@ -69,6 +70,8 @@ class Added(
     private var lists = HashMap<String, Map<String, AddedNote>>()
     private var seen = HashSet<String>()
     private var loaded = false
+    private var dateSerial = 0L
+    private var pendingDates = emptyList<DateIntent>()
     /** The file is there and couldn't be read: it is not written to in this run. */
     private var unreadable = false
     /** The file holds something that isn't notes: kept aside before it is written over. */
@@ -88,7 +91,19 @@ class Added(
     /** `mark`: [MARK] in a file written under the present rule for what gets a time (see
      *  the class); 0 in one from a build before it. */
     @Serializable
-    private data class Stored(val lists: Map<String, Map<String, AddedNote>> = emptyMap(), val seen: Set<String> = emptySet(), val mark: Int = 0)
+    internal data class DateIntent(val serial: Long, val playlist: String, val edits: Map<String, AddedNote>)
+
+    @Serializable
+    private data class Stored(
+        val lists: AddedNotes = emptyMap(),
+        val seen: Set<String> = emptySet(),
+        val mark: Int = 0,
+        val dateSerial: Long = 0,
+        val pendingDates: List<DateIntent> = emptyList(),
+    )
+
+    private fun stored(value: AddedNotes = HashMap(lists), seen: Set<String> = HashSet(this.seen)) =
+        Stored(value, seen, MARK, dateSerial, pendingDates)
 
     @Synchronized
     private fun load() {
@@ -109,7 +124,7 @@ class Added(
             return
         }
         val text = bytes.decodeToString()
-        val stored = runCatching { json.decodeFromString(Stored.serializer(), text) }.getOrNull()?.takeIf { it.lists.isNotEmpty() || it.seen.isNotEmpty() }
+        val stored = runCatching { json.decodeFromString(Stored.serializer(), text) }.getOrNull()?.takeIf { it.lists.isNotEmpty() || it.seen.isNotEmpty() || it.dateSerial != 0L }
             // The file as written before notes were shared: just the times.
             ?: runCatching { json.decodeFromString(OLD, text) }.getOrNull()?.let { old ->
                 Stored(old.mapValues { (_, songs) -> songs.mapValues { (_, times) -> AddedNote(times, 0) } }, old.keys)
@@ -123,6 +138,8 @@ class Added(
         }
         lists = HashMap(stored.lists)
         seen = HashSet(stored.seen)
+        dateSerial = stored.dateSerial
+        pendingDates = stored.pendingDates
         if (stored.mark < MARK) {
             // Written by a build that dated whatever it noticed in a playlist with the moment
             // it looked, and would now share that as the day the song was added. Which of
@@ -152,6 +169,8 @@ class Added(
             act()
         } catch (e: CoreException) {
             note("dates: $what couldn't be noted (${e.message})")
+        } catch (_: java.io.IOException) {
+            note("dates: $what couldn't be kept on the phone")
         }
     }
 
@@ -180,7 +199,7 @@ class Added(
             load()
             asked("a change to a playlist") {
                 val out = Core.notesChanged(one(playlist), before, after, removed, now)
-                if (put(playlist, out)) save()
+                putLocal(playlist, out)
                 told = out.told
             }
         }
@@ -191,7 +210,7 @@ class Added(
     fun record(playlist: String, ids: List<String>, now: Long) {
         synchronized(this) {
             load()
-            asked("songs added to a playlist") { if (put(playlist, Core.notesAdded(one(playlist), ids, fresh = false, now))) save() }
+            asked("songs added to a playlist") { putLocal(playlist, Core.notesAdded(one(playlist), ids, fresh = false, now)) }
         }
         if (ids.isNotEmpty()) changedHere()
     }
@@ -200,9 +219,45 @@ class Added(
     fun create(playlist: String, ids: List<String>, now: Long) {
         synchronized(this) {
             load()
-            asked("a new playlist") { if (put(playlist, Core.notesAdded(OnePlaylist(), ids, fresh = true, now))) save() }
+            asked("a new playlist") { putLocal(playlist, Core.notesAdded(OnePlaylist(), ids, fresh = true, now)) }
         }
         if (ids.isNotEmpty()) changedHere()
+    }
+
+    /** Accepted playlist operations already run on the account worker. Keep the edit
+     * with the resulting local dates before publishing either. Observations don't enter it. */
+    private fun putLocal(playlist: String, next: OneTold) {
+        val before = one(playlist)
+        val edits = if (sharing() && !unreadable) next.notes.filter { (song, edit) ->
+            edit.at > 0 && edit != before.notes[song]
+        } else emptyMap()
+        if (edits.isEmpty()) {
+            if (put(playlist, next)) save()
+            return
+        }
+        val number = dateSerial + 1
+        val waiting = pendingDates + DateIntent(number, playlist, edits)
+        val after = HashMap(lists).apply { put(playlist, next.notes) }
+        val known = HashSet(seen).apply { if (next.seen) add(playlist) else remove(playlist) }
+        // Invalidate an older asynchronous write before taking the writer's lock.
+        val changed = ++dirty
+        write(Stored(after, known, MARK, number, waiting), durable = true)
+        written = changed
+        dateSerial = number
+        pendingDates = waiting
+        put(playlist, next)
+    }
+
+    @Synchronized
+    internal fun pendingDates(): List<DateIntent> {
+        load()
+        return pendingDates
+    }
+
+    @Synchronized
+    internal fun datesHandedOver(through: Long) {
+        pendingDates = pendingDates.dropWhile { it.serial <= through }
+        save()
     }
 
     /** A playlist has gone: nothing is kept about it. */
@@ -243,6 +298,29 @@ class Added(
         return if (unreadable || damaged) null else HashMap(lists)
     }
 
+    /** Apply only keys the record spoke for. A local date that has not crossed into
+     * the record outbox still has its handover receipt in this file. */
+    @Synchronized
+    internal fun projectRecord(theirs: AddedNotes, allowed: () -> Boolean) {
+        if (!allowed()) return
+        load()
+        if (unreadable || damaged) throw java.io.IOException("The notes of when songs were added can't be read")
+        val waiting = pendingDates.groupBy { it.playlist }.mapValues { (_, intents) ->
+            intents.flatMapTo(HashSet()) { it.edits.keys }
+        }
+        val after = HashMap(lists)
+        for ((playlist, notes) in theirs) {
+            val offered = notes.filterKeys { it !in waiting[playlist].orEmpty() }
+            if (offered.isNotEmpty()) after[playlist] = after[playlist].orEmpty() + offered
+        }
+        if (after == lists || !allowed()) return
+        val changed = ++dirty
+        write(stored(after), durable = true)
+        lists = after
+        written = changed
+        changes.value++
+    }
+
     /**
      * Takes in notes from other devices (the core's `notes::take`), **and has them on the
      * disk before it returns**: an exchange is done only when what it took in is kept.
@@ -251,7 +329,8 @@ class Added(
      */
     @Synchronized
     @Throws(java.io.IOException::class)
-    fun take(theirs: AddedNotes): Boolean {
+    fun take(theirs: AddedNotes, allowed: () -> Boolean = { true }): Boolean {
+        if (!allowed()) return false
         load()
         val out = if (theirs.isEmpty()) null else Core.notesTake(HashMap(lists), theirs)
         if (out == null || !out.changed) {
@@ -259,13 +338,13 @@ class Added(
             // and the exchange is not done while it is.
             if (!unreadable && written != dirty) {
                 val number = dirty
-                write(Stored(HashMap(lists), HashSet(seen), MARK), durable = true)
+                write(stored(), durable = true)
                 written = number
             }
             return false
         }
         if (unreadable) throw java.io.IOException("The notes of when songs were added can't be read on the phone, so nothing is written over them")
-        write(Stored(out.lists, HashSet(seen), MARK), durable = true)
+        write(stored(out.lists), durable = true)
         lists = HashMap(out.lists)
         changes.value++
         // (What is on the disk is newer than any write still waiting its turn.)
@@ -286,7 +365,7 @@ class Added(
     private fun save() {
         // (Never over a file that couldn't be read.)
         if (unreadable) return
-        val stored = Stored(HashMap(lists), HashSet(seen), MARK)
+        val stored = stored()
         val number = ++dirty
         val write = {
             synchronized(fileLock) {

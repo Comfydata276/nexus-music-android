@@ -160,6 +160,7 @@ private fun QueueList() {
     }
 
     val elsewhere by (ui.account?.queueStep?.elsewhere ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsStateWithLifecycle()
+    val sharedElsewhere by (ui.account?.sharingQueue?.elsewhere ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsStateWithLifecycle()
     val nextInQueue = stringResource(R.string.next_in_queue)
     val nextFrom = if (upNext.context.isEmpty()) stringResource(R.string.next_up) else stringResource(R.string.next_from, upNext.context)
     val moveUp = stringResource(R.string.move_up)
@@ -181,8 +182,12 @@ private fun QueueList() {
         }
         // Another device has been playing since this one did anything: offer to pick it up
         // where it had got to (Windows' queue panel has the same card, in the same words).
-        elsewhere?.let { there ->
-            item(key = "elsewhere", contentType = "elsewhere") { ElsewhereCard(there) { ui.account?.queueStep?.continueHere() } }
+        (sharedElsewhere ?: elsewhere)?.let { there ->
+            item(key = "elsewhere", contentType = "elsewhere") {
+                ElsewhereCard(there) {
+                    if (sharedElsewhere != null) ui.account?.sharingQueue?.continueHere(there) else ui.account?.queueStep?.continueHere()
+                }
+            }
         }
         val now = song
         if (now == null) {

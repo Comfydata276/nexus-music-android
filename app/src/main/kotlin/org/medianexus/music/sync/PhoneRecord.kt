@@ -53,11 +53,28 @@ internal class PhoneRecord(private val file: File) {
             } != null
         }
 
+    /** Offline edits stay with the scope that was last made durable. */
+    suspend fun keptOwner(allowed: () -> Boolean): JsonObject? = withContext(Dispatchers.IO) {
+        turn.withLock {
+            if (!allowed()) return@withLock null
+            if (!loaded) {
+                kept = read()
+                loaded = true
+            }
+            (kept?.get("stream") as? JsonObject)?.get("scope") as? JsonObject
+        }
+    }
+
     suspend fun choice(owner: JsonObject, change: Change, now: Long, allowed: () -> Boolean): Boolean =
         work(owner, "choice", allowed) {
             put("at", now)
             put("change", json.encodeToJsonElement(Change.serializer(), change))
         } != null
+
+    suspend fun dates(owner: JsonObject, batches: List<Added.DateIntent>, allowed: () -> Boolean): Long? =
+        (work(owner, "dates", allowed) {
+            put("batches", json.encodeToJsonElement(batches))
+        } as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
 
     suspend fun reserve(owner: JsonObject, now: Long, allowed: () -> Boolean): FeaturePost? =
         (work(owner, "reserve", allowed) { put("sent_at", now) } as? JsonObject)?.let(FeaturePost::read)
@@ -129,18 +146,24 @@ internal class PhoneRecord(private val file: File) {
             val after = result["state"] as? JsonObject ?: throw IOException("The record state couldn't be read.")
             if (!allowed()) return@withLock null
             if (after != kept) {
+                loaded = false
                 writeAtomically(file, after.toString().toByteArray(), durable = true)
                 kept = after
+                loaded = true
             }
             result["result"] ?: JsonNull
         }
     }
 
     private fun read(): JsonObject? = try {
-        Json.parseToJsonElement(Files.readAllBytes(file.toPath()).decodeToString()) as? JsonObject
+        val bytes = Files.readAllBytes(file.toPath())
+        org.medianexus.music.store.syncDirOrFail(file.parentFile!!)
+        Json.parseToJsonElement(bytes.decodeToString()) as? JsonObject
             ?: throw IOException("The record state couldn't be read.")
     } catch (_: NoSuchFileException) {
         null
+    } catch (e: kotlinx.serialization.SerializationException) {
+        throw IOException("The record state couldn't be read.", e)
     }
 
     private companion object {

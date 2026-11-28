@@ -2,6 +2,8 @@ package org.medianexus.music.sync
 
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.builtins.serializer
 import org.medianexus.music.core.Change
 import org.medianexus.music.core.Core
 import org.medianexus.music.core.CoreException
@@ -75,7 +77,7 @@ object Chosen {
     fun choices(settings: Settings): JsonElement = settings.choices ?: JsonObject(emptyMap())
 
     /** The change to hand to the core for what the person did, if it is something shared. */
-    private fun shared(did: Did): Change? = when (did) {
+    internal fun shared(did: Did): Change? = when (did) {
         is Did.Pin -> if (did.on) Change.Pin(did.id) else Change.Unpin(did.id)
         is Did.Shuffle -> if (windowsKey(did.key)) Change.Shuffle(did.key, did.on) else null
         is Did.Sort -> if (windowsKey(did.key) && did.sort in 0..WINDOWS_SORT_MOST) Change.Sort(did.key, did.sort, did.descending) else null
@@ -85,7 +87,7 @@ object Chosen {
     /** What the person did, as it shows in the phone's own settings: no rule in it, only
      *  the thing itself (the playlist among the pins or not, the list's shuffle, its order,
      *  the theme). */
-    private fun here(settings: Settings, did: Did, now: Long): Settings = when (did) {
+    internal fun here(settings: Settings, did: Did, now: Long): Settings = when (did) {
         is Did.Pin -> settings.copy(
             pinnedPlaylists = when {
                 did.on && did.id !in settings.pinnedPlaylists -> settings.pinnedPlaylists + did.id
@@ -155,6 +157,25 @@ object Chosen {
         // sort back; it is not a sort arriving, and the phone's own order does not give way.)
         val before = if (arrived) settings.choices?.let { Core.shown(it, account) } else null
         return show(settings.copy(choices = choices), Core.shown(choices, account), before)
+    }
+
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private val recordJson = kotlinx.serialization.json.Json {
+        namingStrategy = kotlinx.serialization.json.JsonNamingStrategy.SnakeCase
+    }
+
+    internal fun withRecord(settings: Settings, record: JsonObject, before: Shown?): Pair<Settings, Shown> {
+        val pins = record["pins"] as? kotlinx.serialization.json.JsonArray
+        val shown = Shown(
+            pins = pins.orEmpty().map { (it as kotlinx.serialization.json.JsonPrimitive).content },
+            pinsSaid = pins != null,
+            theme = (record["theme"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull.orEmpty(),
+            lists = recordJson.decodeFromJsonElement(
+                kotlinx.serialization.builtins.MapSerializer(String.serializer(), org.medianexus.music.core.ListChoices.serializer()),
+                record.getValue("lists"),
+            ),
+        )
+        return show(settings, shown, before) to shown
     }
 
     /** What the core shows, put on top of what the phone has of its own. `before` is what

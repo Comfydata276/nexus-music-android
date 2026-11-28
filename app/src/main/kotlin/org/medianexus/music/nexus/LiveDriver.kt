@@ -49,10 +49,11 @@ internal class LiveDriver(
     private val grant: (JsonObject) -> JsonObject?,
     private val clock: SharingClock? = null,
     private val heardClock: (AppScope, SharingClock.Sample) -> Unit = { _, _ -> },
+    private val fetch: (JsonObject) -> Unit = {},
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
-    private data class Policy(val scope: AppScope, val steering: Boolean, val eligible: Boolean)
+    private data class Policy(val scope: AppScope, val steering: Boolean, val eligible: Boolean, val sharing: Boolean)
     private var configured: Policy? = null
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
@@ -60,14 +61,23 @@ internal class LiveDriver(
     private var timerSequence = 0L
     private var retiredThrough = 0uL
     @Volatile private var active: Attempt? = null
+    @Volatile private var placed: Placed? = null
+    private data class Placed(val attempt: Attempt, val place: String)
+
+    internal fun sharingPlace(scope: AppScope): String? =
+        placed?.takeIf { it.attempt.scope == scope && allowed(it.attempt) }?.place
 
     data class Status(val state: String, val words: String)
     val status = MutableStateFlow<Status?>(null)
 
-    fun configure(session: AppSession?, address: HttpUrl?) {
+    fun configure(session: AppSession?, address: HttpUrl?, sharing: Boolean = false) {
         origin = address
         val current = use()
-        val policy = session?.let { Policy(it.scope, current.steering, current.eligible) }
+        val policy = session?.let {
+            // Core's HTTP schedule needs eligibility even with Link off. A sharing-only
+            // wake while idle must not keep a transport place open.
+            Policy(it.scope, current.steering && (!sharing || current.eligible), current.eligible || sharing, sharing)
+        }
         if (configured == policy) return
         configured = policy
         if (policy == null) {
@@ -77,8 +87,7 @@ internal class LiveDriver(
         event(lineEvent("configure") {
             put("scope", policy.scope.wire)
             put("steering", policy.steering)
-            // Sharing has no typed reads at this pin. P12 owns enabling their driver.
-            put("sharing", false)
+            put("sharing", policy.sharing)
             put("eligible_until_ms", if (policy.eligible) Nexus.number("18446744073709551615") else JsonNull)
         })
     }
@@ -119,8 +128,13 @@ internal class LiveDriver(
                     val words = body.text("words") ?: continue
                     status.value = Status(state, words)
                 }
-                // Ready, Places, Dispatch, Delivery and Cancel belong to P13's adapter.
-                // A Fetch gets its typed HTTP adapter in P12, which enables sharing.
+                "fetch" -> fetch(body)
+                "ready" -> {
+                    val attempt = active?.takeIf { it.id == body.obj("line") } ?: continue
+                    val place = body.obj("ready")?.text("place") ?: continue
+                    placed = Placed(attempt, place)
+                }
+                // Places, Dispatch, Delivery and Cancel belong to P13's adapter.
             }
         }
         if (update.sequence <= timerSequence) return
@@ -254,6 +268,7 @@ internal class LiveDriver(
                 worker.execute {
                     if (active === this) {
                         active = null
+                        placed = null
                         event(scoped(kind, fields))
                     }
                 }
@@ -291,6 +306,7 @@ internal class LiveDriver(
     private fun retire() {
         val attempt = active
         active = null
+        placed = null
         writer.queue.clear()
         attempt?.line?.cancel()
     }

@@ -289,6 +289,8 @@ class PlaybackService : MediaLibraryService() {
             // done (see PlayRequests).
             overtaken = { session.controllerForCurrentRequest?.let(requests::drop) },
             mayPrepare = { !requests.isDropped(session.controllerForCurrentRequest) },
+            choosing = ::queueStartAsked,
+            chosen = ::queueStartChosen,
         )
         player.observeTransport = ::observeTransport
         exo.addListener(watcher)
@@ -935,6 +937,8 @@ class PlaybackService : MediaLibraryService() {
         // The person's other devices: this is the player whose queue is shared with them.
         queueStamp = 0
         queueTaken = null
+        queueSharingClaim = null
+        pendingQueueStart = null
         queueMark = null
         now.queueStep?.here = queueHere(next)
         // The library copy arriving or changing: songs held that came without levelling
@@ -1005,6 +1009,7 @@ class PlaybackService : MediaLibraryService() {
             // Putting it back isn't a change to pass on: it keeps the time it last changed.
             if (player.queue.isEmpty) {
                 queueStamp = saved.stamp
+                queueSharingClaim = saved.sharingClaim
                 // (A queue marked as handed to another device by the device linking that
                 // earlier builds had is this phone's own: nothing hands a queue on now.)
                 queueTaken = saved.taken.takeUnless { it == HANDED_BY_LINKING }
@@ -1019,6 +1024,7 @@ class PlaybackService : MediaLibraryService() {
         publishExtras()
         // Something started while the saved queue was being read is the queue now.
         if (!player.queue.isEmpty) save()
+        era.account.sharingQueue?.changed()
     }
 
     /**
@@ -1291,6 +1297,7 @@ class PlaybackService : MediaLibraryService() {
         if (leaving) return
         val kept = era?.queue ?: return
         val queue = player.queue
+        queueSharingCursor = queue.cursor
         // Something the person started while the saved queue was still being put back is the
         // queue now (the saved one is not put over it: see QueuePlayer.restore).
         if (!kept.settled && !queue.isEmpty) kept.settle()
@@ -1329,7 +1336,7 @@ class PlaybackService : MediaLibraryService() {
         // The queue is copied for the writer only when it has changed; while it only plays,
         // where it has got to is all that's handed over.
         val taken = queueTaken
-        kept.save(queue.revision, queue.cursor, position, stamp, taken) { queue.saved(position, stamp, taken) }
+        kept.save(queue.revision, queue.cursor, position, stamp, taken, queueSharingClaim) { queue.saved(position, stamp, taken) }
         lastSaveAt = System.currentTimeMillis()
     }
 
@@ -1344,7 +1351,8 @@ class PlaybackService : MediaLibraryService() {
      * It does not move as a song simply plays on, or plays on into the next: the saves made
      * now and then while one plays are for the same queue. See `QueueHere.revision`.
      */
-    private var queueRevision = 0L
+    @Volatile private var queueRevision = 0L
+    @Volatile private var queueSharingCursor = 0
     /** When the queue was last changed here, or played on (seconds since 1970; see [save]). */
     private var queueStamp = 0L
     /** Set while the queue is one taken up from another device with nothing done to it or
@@ -1356,6 +1364,28 @@ class PlaybackService : MediaLibraryService() {
     private var queueMark: Triple<Long, Int, Long>? = null
     /** Set while a queue is put in place that is not a change made here. */
     private var queueQuiet = false
+
+    private var queueSharingClaim: SavedSharingClaim? = null
+    private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
+
+    private fun queueStartAsked(ticket: Long) {
+        val shared = era?.account?.sharingQueue ?: return
+        pendingQueueStart = shared.atPress()?.let { ticket to it }
+    }
+
+    private fun queueStartChosen(ticket: Long) {
+        if (queueQuiet) return
+        queueSharingClaim = null
+        val shared = era?.account?.sharingQueue ?: return
+        val press = pendingQueueStart?.takeIf { it.first == ticket }?.second ?: shared.atPress()
+        pendingQueueStart = null
+        sharingClaimed(shared, press)
+    }
+
+    private fun sharingClaimed(shared: org.medianexus.music.sync.NexusQueue, press: org.medianexus.music.sync.NexusQueue.Press?) {
+        queueSharingClaim = null
+        shared.claimed(press)
+    }
 
     /**
      * **The person has done something to the queue, or to playing it, on this phone**: from
@@ -1379,7 +1409,10 @@ class PlaybackService : MediaLibraryService() {
         // (Another queue, to a save that was being prepared: it is sent only for the queue
         // as it was at the number it was prepared at.)
         queueRevision++
-        val step = era?.account?.queueStep ?: return
+        val account = era?.account ?: return
+        queueSharingClaim = null
+        account.sharingQueue?.let { sharingClaimed(it, it.atPress()) }
+        val step = account.queueStep ?: return
         // What another device was playing was offered as the newer of the two, which it has
         // just stopped being: the person has acted past that offer.
         step.actedPast()
@@ -1409,6 +1442,45 @@ class PlaybackService : MediaLibraryService() {
     /** The player's side of sharing the queue with the person's other devices (see
      *  [org.medianexus.music.sync.QueueStep]), for one account's turn. */
     private fun queueHere(era: Era) = object : org.medianexus.music.sync.QueueHere {
+        override fun sharingState(): org.medianexus.music.sync.SharingPlayerState? {
+            if (this@PlaybackService.era !== era || !era.queue.settled || player.queue.isEmpty) return null
+            return org.medianexus.music.sync.SharingPlayerState(queueRevision, player.queue.cursor, exo.isPlaying, exo.currentPosition / 1000.0)
+        }
+
+        override fun sharingStill(revision: Long, cursor: Int): Boolean = revision == queueRevision && cursor == queueSharingCursor
+
+        override fun keepSharing(revision: Long, claim: SavedSharingClaim): Boolean {
+            if (sharingState()?.revision != revision) return false
+            queueSharingClaim = claim
+            save()
+            return true
+        }
+
+        override suspend fun pickUpSharing(
+            songs: List<Song>, index: Int, position: Long, context: String, queued: Int, choice: Long, still: () -> Boolean, accepted: () -> Unit,
+        ): Boolean {
+            era.restoring.await()
+            if (this@PlaybackService.era !== era || !still()) return false
+            val next = withContext(Dispatchers.Default) {
+                val marked = songs.mapIndexed { i, song -> song.copy(queued = i > index && i <= index + queued) }
+                player.prepare(marked, index, context, shuffle = false)
+            }
+            if (this@PlaybackService.era !== era || !Choices.stands(choice) || !still()) return false
+            if (graph.watch.offline && !era.account.availability.plays(songs[index])) return false
+            holdForeground(why = "to carry on from another device")
+            var done = false
+            quietly { done = player.playFor(choice, next, position) }
+            if (done) {
+                queueTaken = null
+                queueStamp = System.currentTimeMillis() / 1000
+                queueRevision++
+                queueSharingClaim = null
+                accepted()
+                save()
+            }
+            return done
+        }
+
         override fun queue(): org.medianexus.music.sync.QueueNow? {
             if (this@PlaybackService.era !== era) return null
             val queue = player.queue
@@ -1574,6 +1646,7 @@ class PlaybackService : MediaLibraryService() {
 
     private inner class Watcher : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            era?.account?.sharingQueue?.changed()
             listening.running(isPlaying)
             if (isPlaying) {
                 listening.resume(entryOf(exo.currentMediaItem), exo.currentPosition)

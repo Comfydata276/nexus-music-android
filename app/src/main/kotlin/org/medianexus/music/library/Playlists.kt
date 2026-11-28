@@ -120,6 +120,7 @@ class Playlists(
     /** When songs joined a playlist (Windows' `added`); null where none is kept. */
     private val added: org.medianexus.music.store.Added? = null,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val prepareDates: (suspend () -> Unit)? = null,
 ) {
     /** Why a change can't be made now. */
     enum class Unavailable {
@@ -326,6 +327,7 @@ class Playlists(
                 is Change.Create -> {
                     val songIds = change.songs.map { it.id }
                     val made = server.createPlaylist(change.name, songIds)
+                    prepareDates?.invoke()
                     if (made.id.isNotEmpty()) added?.create(made.id, songIds, clock() / 1000)
                 }
                 is Change.Rename -> server.renamePlaylist(id, change.name)
@@ -363,6 +365,7 @@ class Playlists(
                     // worked out, not what the playlist is read back as**. A song another
                     // device added between the two reads is in the copy read back, and is
                     // not this phone's to date. (The page shows the copy read back.)
+                    prepareDates?.invoke()
                     added?.changed(id, now!!.songs.map { it.id }, (now.songs + appended).map { it.id }, clock() / 1000)
                     if (after != null) keep(after)
                     change.result = Adding.Added(after?.songs?.mapTo(HashSet()) { it.id })
@@ -376,6 +379,7 @@ class Playlists(
                     // The person's own change: the songs it added or took out are dated now,
                     // for other devices too (before the page is told, which only notices).
                     // (For songs taken out, which copies: it is those copies' dates that go.)
+                    prepareDates?.invoke()
                     added?.changed(id, now.songs.map { it.id }, after.songs.map { it.id }, clock() / 1000, removed = (change as? Change.Remove)?.rows)
                     keep(after)
                     if (!flight.undo && change is Change.ByPosition) {

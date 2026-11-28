@@ -39,7 +39,9 @@ fun ContinueStrip(modifier: Modifier = Modifier) {
     val ui = LocalUi.current
     val step = ui.account?.queueStep
     val offered by (step?.elsewhere ?: remember { MutableStateFlow(null) }).collectAsStateWithLifecycle()
-    val there = offered ?: return
+    val shared = ui.account?.sharingQueue
+    val nexusOffer by (shared?.elsewhere ?: remember { MutableStateFlow(null) }).collectAsStateWithLifecycle()
+    val there = nexusOffer ?: offered ?: return
     val playing by ui.player.playing.collectAsStateWithLifecycle()
     // (Steering another device, the queue on show is that one's, and nothing is offered.)
     if (playing) return
@@ -66,6 +68,8 @@ fun ContinueStrip(modifier: Modifier = Modifier) {
                 style = Theme.type.rowDetail.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
-        LinkText(stringResource(R.string.continue_here), { step?.continueHere() }, color = colors.accentBright)
+        LinkText(stringResource(R.string.continue_here), {
+            if (nexusOffer != null) shared?.continueHere(there) else step?.continueHere()
+        }, color = colors.accentBright)
     }
 }

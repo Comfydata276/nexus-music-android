@@ -314,7 +314,13 @@ class Graph(
                 front = front,
                 requests = { requestsOwners },
                 quality = quality,
-            ),
+            ).also { wiring ->
+                nexus?.let { driver ->
+                    wiring.sharing = SharingWiring(driver, recording, queueSaver) {
+                        (session.state.value as? SessionState.SignedIn)?.api === signedIn.api
+                    }
+                }
+            },
         )
     }
 
@@ -372,6 +378,8 @@ class Graph(
             deviceName = deviceName(app),
             offlineNow = { settings.value.offline },
             recording = recording,
+            sharingUse = { scope -> accounts.state.value?.sharingEnabled(scope) == true },
+            sharingFetch = { fetch -> accounts.state.value?.fetchSharing(fetch) == true },
             liveUse = liveVisibility?.let { visible ->
                 {
                     org.medianexus.music.nexus.LiveUse(
@@ -583,7 +591,12 @@ class Graph(
                 diagnostics.note("the shared library couldn't be loaded: ${e.message}")
             }
             for (tapped in chosen) {
-                tapped.did?.let { did -> settings.commit { org.medianexus.music.sync.Chosen.made(it, did, tapped.account, System.currentTimeMillis() / 1000) { said -> diagnostics.note(said) } } }
+                tapped.did?.let { did ->
+                    val account = accounts.state.value?.takeIf { it.account.key == tapped.account }
+                    if (account?.chooseShared(did) != true) settings.commit {
+                        org.medianexus.music.sync.Chosen.made(it, did, tapped.account, System.currentTimeMillis() / 1000) { said -> diagnostics.note(said) }
+                    }
+                }
                 tapped.reached?.complete(Unit)
             }
         }

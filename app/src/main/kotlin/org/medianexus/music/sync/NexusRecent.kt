@@ -1,0 +1,87 @@
+package org.medianexus.music.sync
+
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.AppScope
+import org.medianexus.music.nexus.JournalScope
+import org.medianexus.music.nexus.NexusRecording
+import org.medianexus.music.nexus.SharingFetch
+import org.medianexus.music.store.Played
+import org.medianexus.music.store.RecentlyPlayed
+
+/** The server's whole current-life projection or, until one is checked, the local journal. */
+internal class NexusRecent(
+    private val record: NexusRecord,
+    private val recording: NexusRecording,
+    private val history: RecentlyPlayed,
+    private val songs: suspend (List<String>, Boolean) -> Map<String, Song>,
+    private val person: String,
+) {
+    private val publishing = Mutex()
+    private var checkedLife: JournalScope? = null
+    private var watermark: JsonPrimitive? = null
+
+    suspend fun refreshLocal() {
+        val scope = recording.scope()?.takeIf { it.person == person }
+        publishing.withLock {
+            if (scope != checkedLife) {
+                checkedLife = null
+                watermark = null
+                history.showShared(emptyList())
+            } else if (watermark != null) return
+        }
+        val rows = scope?.let { recording.recent(it) } ?: return
+        val projection = resolve(rows, online = false)
+        publishing.withLock {
+            if (recording.scope() == scope && watermark == null) history.showShared(projection)
+        }
+    }
+
+    suspend fun fetch(fetch: SharingFetch): JsonPrimitive? = record.working {
+        val scope = fetch.scope
+        val life = scope.journalScope() ?: return@working null
+        val still = record.networkGuard(scope)
+        val previous = publishing.withLock { watermark.takeIf { checkedLife == life } }
+        val reply = record.request("recent_read", scope, still) { put("cursor", previous ?: JsonNull) } ?: return@working null
+        val page = record.answer("recent_read", scope, reply) ?: return@working null
+        val revision = page["revision"] as? JsonPrimitive ?: return@working null
+        if (revision == previous) return@working revision.takeIf { still() && recording.scope() == life }
+        val rows = page["starts"] as? JsonArray ?: return@working null
+        val projection = resolve(rows, online = true)
+        publishing.withLock {
+            if (!still() || recording.scope() != life) return@withLock null
+            checkedLife = life
+            watermark = revision
+            history.showShared(projection)
+            revision
+        }
+    }
+
+    private suspend fun resolve(rows: JsonArray, online: Boolean): List<Played> {
+        val starts = rows.mapNotNull { row ->
+            val start = row as? JsonObject ?: return@mapNotNull null
+            val song = (start["song"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            val at = (start["at_ms"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
+            song to at
+        }
+        val found = history.local().associate { it.song.id to it.song }.toMutableMap()
+        found.putAll(songs(starts.map { it.first }.distinct().filterNot(found::containsKey), online))
+        return starts.mapNotNull { (song, at) -> found[song]?.let { Played(it, at / 1000) } }
+    }
+
+    private fun AppScope.journalScope(): JournalScope? {
+        return JournalScope(
+            wire["backend"] as? JsonPrimitive ?: return null,
+            wire["account"] as? JsonPrimitive ?: return null,
+            life as? JsonPrimitive ?: return null,
+        )
+    }
+}
