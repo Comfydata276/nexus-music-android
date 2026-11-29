@@ -65,7 +65,10 @@ pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_>
 #[derive(Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 enum In {
-    Status { scope: FeatureScope, operation: u64 },
+    Status { scope: FeatureScope, operation: u64, previous: Option<AppDecision> },
+    StatusUnavailable { previous: Option<AppDecision> },
+    Words,
+    Retired { asked: Option<String>, batch: Option<String> },
     BatchStep { kept: Option<AppBatchResolution> },
     BatchBegin { scope: FeatureScope, operation: u64, request: u64, singles: bool, lines: Vec<BatchLine> },
     BatchProgress { scope: FeatureScope, operation: u64, job: JobId },
@@ -74,12 +77,31 @@ enum In {
 
 }
 
-fn route(status: Result<requests::Availability, RequestError>) -> Value {
-    match requests::app_route(&status) {
-        AppRoute::Direct => json!({"route": "direct"}),
-        AppRoute::Server => json!({"route": "server"}),
-        AppRoute::Unavailable => json!({"route": "unavailable", "words": status.unwrap_err().to_string()}),
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AppDecision { Server, Disabled }
+
+impl From<AppDecision> for AppRoute {
+    fn from(decision: AppDecision) -> Self {
+        match decision {
+            AppDecision::Server => Self::Server,
+            AppDecision::Disabled => Self::Disabled,
+        }
     }
+}
+
+fn route(status: AppRoute, previous: Option<AppDecision>) -> Value {
+    let (state, words) = match status {
+        AppRoute::Server => ("server", ""),
+        AppRoute::Disabled => ("disabled", requests::APP_DISABLED),
+        AppRoute::Unavailable => ("unavailable", requests::APP_UNAVAILABLE),
+    };
+    let decision = match status.checked(previous.map(Into::into)) {
+        AppRoute::Server => Some("server"),
+        AppRoute::Disabled => Some("disabled"),
+        AppRoute::Unavailable => None,
+    };
+    json!({"state": state, "decision": decision, "words": words})
 }
 
 #[unsafe(no_mangle)]
@@ -90,15 +112,47 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusRequests<'l>(
         Ok(run(given).unwrap_or_else(|error| json!({
             "error": error.to_string(),
             "missing": error == RequestError::Refused(Refusal::JobNotFound),
+            "temporary": error.temporarily_unreachable(),
             "refused": matches!(error, RequestError::Refused(reason)
-                if !matches!(reason, Refusal::Busy | Refusal::NotDealtWith)),
+                if !error.temporarily_unreachable() && !matches!(reason, Refusal::Busy | Refusal::NotDealtWith)),
         })))
     })
 }
 
 fn run(given: In) -> Result<Value, RequestError> {
     Ok(match given {
-        In::Status { scope, operation } => route(backend(&scope, operation).status()),
+        In::Status { scope, operation, previous } =>
+            route(requests::app_route(&backend(&scope, operation).status()), previous),
+        In::StatusUnavailable { previous } => route(AppRoute::Unavailable, previous),
+        In::Words => json!({
+            "disabled": requests::APP_DISABLED, "checking": requests::APP_CHECKING,
+            "offline": requests::APP_OFFLINE, "sign_in": requests::APP_SIGN_IN,
+            "unavailable": requests::APP_UNAVAILABLE, "revoked": requests::APP_REVOKED,
+            "singles": requests::APP_SINGLES_TITLE, "singles_detail": requests::APP_SINGLES_DETAIL,
+            "empty": requests::APP_EMPTY, "batch_busy": requests::APP_BATCH_BUSY,
+            "upgrade_title": requests::APP_UPGRADE_TITLE.replace("this PC", "this phone"),
+            "cleanup_retry": requests::APP_REMOVAL_RETRY,
+            "changed": Refusal::NoLongerListed.app_sentence(),
+        }),
+        In::Retired { asked, batch } => {
+            let mut sections = Vec::new();
+            if let Some(batch) = batch {
+                match requests::app_dropped_batch(batch.as_bytes()) {
+                    Ok(Some(items)) => {
+                        let list = if items.is_empty() { requests::APP_DROPPED_BATCH_NO_ITEMS.to_owned() }
+                            else { items.join("\n") };
+                        sections.push(format!("{}\n\n{list}\n\n{}", requests::APP_DROPPED_BATCH_TITLE, requests::APP_DROPPED_BATCH_RETRY));
+                    }
+                    Ok(None) => {}
+                    Err(_) => sections.push(requests::APP_DROPPED_BATCH_UNREADABLE.to_owned()),
+                }
+            }
+            if let Some(asked) = asked {
+                let retired = requests::app_retired_requests(asked.as_bytes()).replace("This PC", "This phone");
+                if !retired.is_empty() { sections.push(retired); }
+            }
+            json!({"notice": sections.join("\n\n")})
+        }
         In::BatchStep { kept } => match requests::app_batch_step(kept.as_ref()) {
             AppBatchStep::Lookup => json!({"step": "lookup"}),
             AppBatchStep::Send { release, sends } => json!({"step": "send", "release": release, "sends": sends}),
@@ -117,7 +171,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             let notice = match progress {
                 Progress::Working => "Your Nexus server is working through this batch.".into(),
                 Progress::Done(result) => result.sentence().into(),
-                Progress::Failed(reason) => reason.sentence(None).into_owned(),
+                Progress::Failed(reason) => reason.app_sentence().into_owned(),
             };
             let rows: Vec<_> = rows.into_iter().map(|row| {
                 let detail = match &row.progress {
@@ -127,7 +181,7 @@ fn run(given: In) -> Result<Value, RequestError> {
                     BatchLineProgress::Asked { .. } => "Asked".into(),
                     BatchLineProgress::Done { .. } => "On the list".into(),
                     BatchLineProgress::NotFound => "Couldn't find a release".into(),
-                    BatchLineProgress::Failed { reason, .. } => reason.sentence(None).into_owned(),
+                    BatchLineProgress::Failed { reason, .. } => reason.app_sentence().into_owned(),
                 };
                 json!({"index": row.index, "detail": detail, "needs_resolution": row.progress == BatchLineProgress::NeedsResolution})
             }).collect();
@@ -155,18 +209,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_explicit_unconfigured_status_allows_direct() {
-        use requests::Availability::*;
-        for status in [
-            Ok(Ready), Ok(Unavailable),
-            Err(TransportError::Stopped.into()), Err(TransportError::Unreachable.into()),
-            Err(RequestError::UnexpectedAnswer), Err(RequestError::Refused(Refusal::SwitchedOff)),
-            Err(RequestError::Refused(Refusal::NotAllowed)), Err(RequestError::Refused(Refusal::NotSignedIn)),
-        ] {
-            assert_ne!(route(status)["route"], "direct");
-        }
-        assert_eq!(route(Ok(Unconfigured))["route"], "direct");
-        assert_eq!(route(Err(RequestError::Refused(Refusal::LidarrNotSetUp)))["route"], "direct");
+    fn checked_outage_keeps_only_a_known_account_decision() {
+        use requests::Availability;
+        let outage = requests::app_route(&Ok(Availability::Unavailable));
+        assert_eq!(route(outage, None)["decision"], Value::Null);
+        assert_eq!(route(outage, Some(AppDecision::Server))["decision"], "server");
+        assert_eq!(route(outage, Some(AppDecision::Disabled))["decision"], "disabled");
+        assert_eq!(route(outage, Some(AppDecision::Server))["state"], "unavailable");
+        let disabled = requests::app_route(&Ok(Availability::Unconfigured));
+        assert_eq!(route(disabled, Some(AppDecision::Server))["decision"], "disabled");
     }
 }
 
@@ -174,7 +225,7 @@ pub(crate) fn cancel(
     scope: &FeatureScope, operation: u64, id: i64, album: &str,
 ) -> Result<(), String> {
     let (Some(id), Some(album)) = (requests::LidarrNumber::new(id), requests::MusicBrainzId::new(album)) else {
-        return Err(Refusal::NoLongerListed.sentence(None).into_owned());
+        return Err(Refusal::NoLongerListed.app_sentence().into_owned());
     };
     backend(scope, operation).cancel_release(id, album).map_err(|error| error.to_string())
 }

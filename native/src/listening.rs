@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use nexus_core::nexus::account::{self, NotAllowed, Password, Refusal, Reply, RequestId, Stamp};
 use nexus_core::nexus::client::words as account_words;
-use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, Kind, StatsPage, StatsRequest};
+use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest};
+use nexus_core::nexus::events::stats;
+use chrono::DateTime;
 use crate::client::FeatureScope;
 
 use crate::call_private;
@@ -53,10 +55,53 @@ struct Input {
 #[serde(tag = "step", rename_all = "snake_case")]
 enum Step {
     Stats,
-    Read { answer: Answer },
+    Overview { span: OverviewSpan },
+    ReadOverview { answer: Answer },
     Grant { delete: Delete, password: String },
     Spend { delete: Delete, answer: Answer },
     Confirm { delete: Delete, answer: Answer },
+}
+
+#[derive(Deserialize)]
+struct OverviewSpan {
+    from_ms: u64,
+    before_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+enum StatsDisplay {
+    Words,
+    Span { period: usize, local_ms: i64 },
+    Filters { first_local_ms: Option<u64>, local_ms: i64 },
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
+    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
+) -> jbyteArray {
+    use StatsDisplay::*;
+    call_private(env, input, |given: StatsDisplay| Ok(match given {
+        Words => json!({
+            "title": stats::TITLE, "periods": stats::PERIODS, "all": stats::ALL,
+            "empty": (0..=stats::ALL + 1).map(stats::empty).collect::<Vec<_>>(),
+            "groups": [stats::TOP_SONGS_TITLE, stats::TOP_ARTISTS_TITLE, stats::TOP_ALBUMS_TITLE, stats::TOP_PLAYLISTS_TITLE],
+            "unnamed_playlist": stats::UNNAMED_PLAYLIST, "update_server": stats::UPDATE_SERVER,
+            "checking": stats::CHECKING, "unreachable": stats::UNREACHABLE, "offline": stats::OFFLINE,
+            "sign_in": stats::SIGN_IN, "unavailable": stats::UNAVAILABLE, "refresh": stats::REFRESH,
+            "delete_history": stats::DELETE_HISTORY, "deleted": stats::DELETED,
+            "about": stats::ABOUT, "recording_copies": stats::RECORDING_COPIES
+        }),
+        Span { period, local_ms } => {
+            let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
+            let span = stats::span(period, &now);
+            json!({"span": span, "unbounded": span.from_ms == 0 && span.before_ms == events::TIME_MAX_MS + 1})
+        }
+        Filters { first_local_ms, local_ms } => {
+            let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
+            json!(stats::filters(first_local_ms, &now).into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>())
+        }
+    }))
 }
 
 fn words(error: HistoryDeleteError) -> String {
@@ -97,19 +142,31 @@ fn step(Input { scope, step }: Input) -> Result<Value, HistoryDeleteError> {
             let body = account::encode(&StatsRequest { head: scope.head(), after: None })?;
             post(events::STATS_PATH, body.bytes())
         }
-        Step::Read { answer } => {
-            let (_, page) = answer.stats(&scope)?;
-            let recent: Vec<_> = page.recent.iter().filter_map(|play| {
-                let record = play.event.record();
-                let Kind::Start { title, artist, album, .. } = record.kind() else { return None };
-                Some(json!({
-                    "title": events::clean_display_text(title),
-                    "artist": events::clean_display_text(artist),
-                    "album": events::clean_display_text(album),
-                    "at_ms": record.at_ms(),
-                }))
-            }).collect();
-            Ok(json!({"starts": page.starts, "recent": recent, "can_delete": page.account_revision.is_some()}))
+        Step::Overview { span } => {
+            let span = stats::Span { from_ms: span.from_ms, before_ms: span.before_ms };
+            let body = account::encode(&stats::Request { head: scope.head(), span })?;
+            post(stats::PATH, body.bytes())
+        }
+        Step::ReadOverview { answer } => {
+            match stats::read_reply(answer.status, answer.body.as_bytes())? {
+                Reply::Done { result, receipt } if scope.owns(&receipt.stamp) => {
+                    let rank = |rows: &[stats::Rank]| rows.iter().map(|row| json!({
+                        "key": row.key, "name": row.name, "detail": row.detail, "album": row.album,
+                        "starts": stats::starts(row.starts),
+                    })).collect::<Vec<_>>();
+                    Ok(json!({
+                        "first_ms": result.first_ms, "starts": result.starts, "figures": result.figures().into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>(),
+                        "partial": result.partial.then(stats::partial),
+                        "songs": rank(&result.songs), "artists": rank(&result.artists),
+                        "albums": rank(&result.albums), "playlists": rank(&result.playlists),
+                    }))
+                }
+                Reply::Refused(Refusal::Busy { retry_after_seconds }) => Ok(json!({
+                    "error": stats::UNAVAILABLE,
+                    "wait_s": retry_after_seconds.map_or(0, |wait| wait.seconds()),
+                })),
+                _ => Ok(json!({"error": stats::UNAVAILABLE})),
+            }
         }
         Step::Grant { delete, password } => {
             let Some(password) = Password::presented(&password) else {

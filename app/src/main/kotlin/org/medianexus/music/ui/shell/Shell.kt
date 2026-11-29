@@ -62,6 +62,7 @@ import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.rememberDecoratedNavEntries
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
+import kotlinx.coroutines.launch
 import org.medianexus.music.Graph
 import org.medianexus.music.Notice
 import org.medianexus.music.R
@@ -118,9 +119,31 @@ fun Shell(graph: Graph) {
     val song by graph.player.song.collectAsStateWithLifecycle()
     val reported by graph.player.reported.collectAsStateWithLifecycle()
     LaunchedEffect(song == null, reported) { if (song == null && reported) ui.nowPlaying = false }
-    if (org.medianexus.music.requests.RequestsBuild.on) {
-        LaunchedEffect(graph, account) { if (account != null) graph.requestsRouter.refresh() }
-        RequestsNews(ui)
+    val access by graph.requestsRouter.access.collectAsStateWithLifecycle()
+    val activeRoute = navigator.visible.lastOrNull()?.route
+    val requestsOpen = activeRoute == Route.Requests && !ui.nowPlaying
+    androidx.compose.runtime.DisposableEffect(graph, requestsOpen) {
+        graph.requestsRouter.requestsPage.value = requestsOpen
+        onDispose { graph.requestsRouter.requestsPage.value = false }
+    }
+    LaunchedEffect(access, activeRoute, account) {
+        if (access.disabled && access.scope?.person == account?.account?.nexusPerson && navigator.removeRequests()) {
+            graph.toasts.show(org.medianexus.music.requests.RequestsWords["revoked"])
+        }
+    }
+
+    val upgrades by graph.requestsUpgrade.notices.collectAsStateWithLifecycle()
+    val owner = account?.account?.key
+    val upgrade = upgrades[owner]
+    if (owner != null && upgrade != null) {
+        val work = androidx.compose.runtime.rememberCoroutineScope()
+        val acknowledge = { work.launch { graph.requestsUpgrade.acknowledge(owner) }; Unit }
+        org.medianexus.music.ui.settings.ListeningDialogFrame(
+            org.medianexus.music.requests.RequestsWords["upgrade_title"], acknowledge,
+            actions = { TextButton(stringResource(R.string.nexus_listening_done), onClick = acknowledge, primary = true) },
+        ) {
+            BasicText(upgrade, style = Theme.type.body.copy(color = Theme.colors.text))
+        }
     }
 
     androidx.compose.runtime.CompositionLocalProvider(
@@ -256,42 +279,9 @@ private fun Page(graph: Graph, navigator: Navigator, route: Route) {
         is Route.Downloaded -> org.medianexus.music.ui.downloads.DownloadedListPage(route)
         Route.Licences -> org.medianexus.music.ui.settings.LicencesPage(onBack = navigator::back)
         // (The same for requests: requests/RequestsBuild.)
-        is Route.OutsideArtist -> if (org.medianexus.music.requests.RequestsBuild.on) org.medianexus.music.ui.requests.OutsideArtistPage(route)
-        is Route.OutsideAlbum -> if (org.medianexus.music.requests.RequestsBuild.on) org.medianexus.music.ui.requests.OutsideAlbumPage(route)
-        Route.Requests -> if (org.medianexus.music.requests.RequestsBuild.on) org.medianexus.music.ui.requests.RequestsPage()
-    }
-}
-
-/**
- * Requests, for as long as the app's screens are up: **the one place arrival news is said**,
- * where every passing note is, with "Requests" on the note as the way to see it. An arrival
- * counts as said only when its note is put on the screen with the app in front (the note
- * tells `RequestsPages.shown`); one that never was is offered again by the next collection,
- * at the latest the next start. It belongs to the account signed in, and goes with it. And
- * each time the app's screen is in front again, the connection is told, so that a sign-in
- * whose browser tab was closed is given up (`Requests.cameBack`).
- */
-@Composable
-private fun RequestsNews(ui: Ui) {
-    val account = ui.account
-    // (None while the person's toggle is off, or the account's requests are not yet ready.)
-    val now = account?.requestsNow?.collectAsStateWithLifecycle()?.value
-    val pages = (now as? org.medianexus.music.requests.RequestsNow.On)?.pages
-    val res = androidx.compose.ui.platform.LocalResources.current
-    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    if (pages != null) LaunchedEffect(pages, lifecycle) {
-        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            // Collecting marks nothing: an arrival is said when its note is on the screen
-            // (`shown`), and one that never gets there is offered again by the next collection.
-            pages.arrivals.collect { arrival ->
-                ui.graph.toasts.show(arrival.words, res.getString(R.string.requests), onAction = { LiveScreen.act { it.open(Route.Requests) } }, shown = { pages.shown(arrival) })
-                account?.let { org.medianexus.music.ui.requests.AskedChanges.of(it).changed() }
-            }
-        }
-    }
-    androidx.lifecycle.compose.LifecycleResumeEffect(account) {
-        account?.requests?.cameBack()
-        onPauseOrDispose {}
+        is Route.OutsideArtist -> org.medianexus.music.ui.requests.OutsideArtistPage(route)
+        is Route.OutsideAlbum -> org.medianexus.music.ui.requests.OutsideAlbumPage(route)
+        Route.Requests -> org.medianexus.music.ui.requests.RequestsPage()
     }
 }
 

@@ -63,7 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -126,7 +128,9 @@ fun Field(
         // (A code shown as typed: its semantics are the field's own text, still with no copy.)
         var revealed by remember(state) { mutableStateOf(false) }
         val view = LocalView.current
-        val activityWindow = LocalActivity.current?.window
+        val activity = LocalActivity.current
+        val lifecycleOwner = LocalLifecycleOwner.current
+        val activityWindow = activity?.window
         val dialogWindow = (view.parent as? DialogWindowProvider)?.window
         val secure = remember(view, activityWindow, dialogWindow) {
             SecureFieldWindow(view, listOfNotNull(activityWindow, dialogWindow).distinct())
@@ -139,10 +143,23 @@ fun Field(
         LaunchedEffect(focused, enabled, blank) {
             if (!focused || !enabled || blank) hide()
         }
-        LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { hide() }
-        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { hide() }
-        DisposableEffect(secure) {
-            onDispose { secure.hide() }
+        DisposableEffect(secure, view, activity, lifecycleOwner) {
+            val lifecycles = listOfNotNull(lifecycleOwner.lifecycle, (activity as? LifecycleOwner)?.lifecycle).distinct()
+            val lifecycleEvents = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) hide()
+            }
+            lifecycles.forEach { it.addObserver(lifecycleEvents) }
+            // Recents can take window focus before the activity or navigation lifecycle moves.
+            val tree = view.viewTreeObserver
+            val focusEvents = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focusedWindow ->
+                if (!focusedWindow) hide()
+            }
+            tree.addOnWindowFocusChangeListener(focusEvents)
+            onDispose {
+                if (tree.isAlive) tree.removeOnWindowFocusChangeListener(focusEvents)
+                lifecycles.forEach { it.removeObserver(lifecycleEvents) }
+                hide()
+            }
         }
         Row(modifier.then(frame), verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -189,7 +206,7 @@ fun Field(
                     if (revealed) R.drawable.ic_eye_off else R.drawable.ic_eye,
                     action,
                     onClick = {
-                        if (revealed || !focused) hide() else revealed = secure.show()
+                        if (revealed || !focused || !view.hasWindowFocus()) hide() else revealed = secure.show()
                     },
                     enabled = enabled && !blank,
                 )

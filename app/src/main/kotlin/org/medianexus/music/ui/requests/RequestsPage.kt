@@ -38,6 +38,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
+import org.medianexus.music.requests.RequestsWords
 import org.medianexus.music.core.Pending
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.Refreshable
@@ -51,69 +52,58 @@ import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.Sheet
 import org.medianexus.music.ui.theme.Theme
 
-/**
- * Requests (Windows' page of the same name): what this phone asked for that has arrived
- * lately, as the library's own albums; then "On their way (n)", each album Lidarr has still
- * to get with the library's line under it. One is taken off the list from its "…" or by
- * swiping it away, as the queue's songs are; the library's sentence says how that went.
- * Pulled down it asks again, and while it is on screen, every half minute, as Windows does.
- * Opening it is also when arrivals are looked for.
- */
 @Composable
 fun RequestsPage() {
     val ui = LocalUi.current
-    val res = LocalResources.current
-    LaunchedEffect(ui.graph) { ui.graph.requestsRouter.refresh() }
+    val router = ui.graph.requestsRouter
+    val access by router.access.collectAsStateWithLifecycle()
     val here = requestsHere()
     if (here == null) {
-        val route by ui.graph.requestsRouter.route.collectAsStateWithLifecycle()
-        val unavailable = route as? org.medianexus.music.requests.RequestsRoute.Unavailable
+        val words = when {
+            access.disabled -> RequestsWords["disabled"]
+            access.observation != null -> RequestsWords["unavailable"]
+            else -> RequestsWords["checking"]
+        }
         Column(Modifier.fillMaxSize()) {
             TitleBar(stringResource(R.string.requests), onBack = ui.navigator::back)
-            Said(unavailable?.words ?: stringResource(R.string.nexus_requests_setup), onRetry = ui.graph.requestsRouter::refresh)
+            Said(words, onRetry = router::refresh)
         }
         return
     }
+
     val pages = here.pages
     val batch by pages.serverBatch.state.collectAsStateWithLifecycle()
-    val work = rememberCoroutineScope()
     var batchEntry by remember(here.key) { mutableStateOf(false) }
-    var batchSubmit by remember(here.key) { mutableStateOf(false) }
+    var batchInput by remember(here.key) { mutableStateOf<String?>(null) }
     var batchWords by remember(here.key) { mutableStateOf<String?>(null) }
-    LaunchedEffect(here.key) {
-        if (here.server) batchWords = pages.batch()
+    val visible = ui.navigator.visible.lastOrNull()?.route == Route.Requests && !ui.nowPlaying
+    LaunchedEffect(here.key, here.connected, visible, batchInput) {
+        if (visible && here.connected) {
+            val input = batchInput
+            try {
+                batchWords = pages.batch(input)
+            } finally {
+                if (input != null && batchInput == input) batchInput = null
+            }
+        }
     }
-    if (here.server && batchEntry) {
+    if (batchEntry) {
         BatchEntry(close = { batchEntry = false }, submit = { songs ->
             batchEntry = false
-            if (!batchSubmit) {
-                batchSubmit = true
-                batchWords = null
-                work.launch {
-                    try {
-                        batchWords = pages.batch(songs)
-                    } finally {
-                        batchSubmit = false
-                    }
-                }
-            }
+            batchWords = null
+            batchInput = songs
         })
     }
     val model = remember(here.key) { PageLoad { pages.onTheirWay() } }
     Running(here, model, model::run, model::again)
-    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(model, lifecycle, here.server) {
-        if (here.server) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            while (true) {
-                delay(REFRESH_MILLIS)
-                model.again()
-            }
+    LaunchedEffect(model, here.connected, visible) {
+        if (!here.connected || !visible) return@LaunchedEffect
+        while (true) {
+            delay(30_000)
+            model.again()
         }
     }
     val state by model.state.collectAsStateWithLifecycle()
-    val unreadable by pages.askedUnreadable.collectAsStateWithLifecycle()
-    val wayBack by pages.wayBackTrouble.collectAsStateWithLifecycle()
     val waiting = state.value
     val asker = rememberAsker(here)
     // Being taken off the list (from this page or before it was left): not shown meanwhile.
@@ -129,22 +119,26 @@ fun RequestsPage() {
     fun takeOff(album: Pending, under: Long) = asker.takeOff(album, under = under) { done ->
         if (done) {
             taken += album.id
-            if (here.server) model.again()
+            model.again()
         }
     }
 
     Column(Modifier.fillMaxSize()) {
         TitleBar(stringResource(R.string.requests), onBack = ui.navigator::back)
-        Refreshable(state.asking && waiting != null, model::again) {
+        Refreshable(state.asking && waiting != null, { router.refresh(); if (here.connected) model.again() }) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-                if (here.server) {
+                if (!here.connected) {
+                    val words = RequestsWords[if (here.offline) "offline" else "unavailable"]
+                    item(key = "availability") { Said(words, onRetry = if (here.offline) null else router::refresh) }
+                }
+                run {
                     val current = batch.takeIf { pages.batchVisible(it.scope) }
                     item(key = "batch-action") {
                         TextButton(stringResource(R.string.nexus_batch_open), onClick = { batchEntry = true },
                             modifier = Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp),
-                            enabled = !here.offline && !batchSubmit && current?.working != true)
+                            enabled = here.connected && batchInput == null && current?.working != true)
                     }
-                    val notice = batchWords ?: current?.notice
+                    val notice = if (here.connected) batchWords ?: current?.notice else null
                     if (!notice.isNullOrEmpty()) item(key = "batch-notice") { Warning(notice) }
                     itemsIndexed(current?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line ->
                         Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp)) {
@@ -156,18 +150,12 @@ fun RequestsPage() {
                 // What heads the page: why there is no list (or asking again failed), and the
                 // warnings, which hold whether or not a list has been read (with no key, an
                 // artist's setting may still need putting back on Lidarr).
-                for (head in heads(hasList = waiting != null, why = state.why, askedUnreadable = unreadable && !here.server, wayBack = if (here.server) "" else wayBack)) when (head) {
+                if (here.connected) for (head in heads(hasList = waiting != null, why = state.why)) when (head) {
                     is Head.Why -> item(key = "why", contentType = "said") { Said(head.words, onRetry = model::again) }
                     is Head.Failed -> item(key = "again-failed", contentType = "failed") { org.medianexus.music.ui.parts.FailedStrip(head.words, model::again) }
-                    // What this phone asked for can't be read: the list is short of it, and says
-                    // so, in the library's sentence.
-                    Head.AskedUnreadable -> item(key = "asked-unreadable", contentType = "warning") { Warning(remember { org.medianexus.music.core.Words.askedUnreadable }) }
-                    // What was written down to put back on Lidarr couldn't be taken up: said here,
-                    // in the requests layer's own sentence, for as long as the app runs.
-                    is Head.WayBack -> item(key = "way-back-trouble", contentType = "warning") { Warning(head.words) }
                     Head.Loading -> item(key = "loading", contentType = "loading") { SkeletonRows() }
                 }
-                if (waiting != null) {
+                if (waiting != null && here.connected) {
                     if (waiting.arrived.isNotEmpty()) {
                         item(key = "arrived-title", contentType = "title") { SectionTitle(stringResource(R.string.arrived)) }
                         val keys = arrivedKeys(waiting.arrived.map { it.first })
@@ -210,22 +198,12 @@ internal sealed interface Head {
     data class Why(val words: String) : Head
     /** A list, and asking again failed. */
     data class Failed(val words: String) : Head
-    /** What this phone asked for can't be read. */
-    data object AskedUnreadable : Head
-    /** What was written down to put back on Lidarr couldn't be taken up. */
-    data class WayBack(val words: String) : Head
     /** No list yet, and nothing wrong. */
     data object Loading : Head
 }
 
-/**
- * What heads the page. The warnings hold whatever became of the list: with no key, or Lidarr
- * out of reach, an artist's setting may still need putting back, and that is said.
- */
-internal fun heads(hasList: Boolean, why: String?, askedUnreadable: Boolean, wayBack: String): List<Head> = buildList {
+internal fun heads(hasList: Boolean, why: String?): List<Head> = buildList {
     if (why != null) add(if (hasList) Head.Failed(why) else Head.Why(why))
-    if (askedUnreadable) add(Head.AskedUnreadable)
-    if (wayBack.isNotEmpty()) add(Head.WayBack(wayBack))
     if (!hasList && why == null) add(Head.Loading)
 }
 

@@ -69,9 +69,7 @@ class AccountWiring(
     /** Whether the app's screens are in front: only then is the server looked at each
      *  minute for what other devices have changed. */
     val front: StateFlow<Boolean> = MutableStateFlow(false),
-    /** What owns each account's requests for the life of the process (the app's own, not
-     *  an account's). Asked only in a build that has requests. */
-    val requests: (() -> org.medianexus.music.requests.RequestsOwners)? = null,
+    internal val requests: org.medianexus.music.requests.RequestsRouter? = null,
     /** What songs are streamed as (the app's one place for it). Null: by these settings
      *  alone (tests). */
     val quality: org.medianexus.music.playback.StreamQuality? = null,
@@ -376,58 +374,29 @@ class AccountGraph(
         )
     }
 
-    /**
-     * This sign-in's seat at the account's requests (asking Lidarr for music that isn't in
-     * the library). **None unless this build has them**
-     * ([org.medianexus.music.requests.RequestsBuild]). What owns an account's requests is
-     * not this object, which lasts one sign-in: it is made once for the account and kept
-     * ([org.medianexus.music.requests.RequestsOwners]), and nothing here waits for it.
-     * **With the person's toggle off, nothing of requests is made at all.**
-     */
-    private val seat: org.medianexus.music.requests.RequestsOwners.Seat? =
-        if (org.medianexus.music.requests.RequestsBuild.on) {
-            wiring?.requests?.invoke()?.signedIn(
-                account,
-                org.medianexus.music.requests.RequestsSources(
-                    // (Only a copy that is whole: one still arriving for the first time would
-                    // say that music the library has is not in it.)
-                    library = copy.state.filterNotNull().filter { it.complete }.map { snapshot ->
-                        org.medianexus.music.core.LibraryLists(
-                            albums = snapshot.albums.map { org.medianexus.music.core.LibraryAlbum(it.id, it.name, it.artistLabel, it.coverArt) },
-                            songs = List(snapshot.songs.size) { listOf(snapshot.songs.title(it), snapshot.songs.artistLabel(it)) },
-                            artists = snapshot.artists.map { it.name },
-                        )
-                    },
-                    played = {
-                        val songs = copy.state.value?.songs
-                        if (songs == null) emptyList() else List(songs.size) { org.medianexus.music.core.Core.Played(songs.artistId(it), songs.artistLabel(it), songs.playCount(it)) }
-                    },
-                    similar = { id -> api.similarOutside(id) },
-                ),
-            )
-        } else {
-            null
-        }
-
-    /**
-     * Where this account's requests stand: off (the toggle is off, and nothing of them
-     * exists), not yet (what owns them is finishing what the last sign-in left), or on,
-     * with the two objects the screens use.
-     */
-    val requestsNow: StateFlow<org.medianexus.music.requests.RequestsNow> = seat?.now ?: MutableStateFlow(org.medianexus.music.requests.RequestsNow.Off)
-
-    /** The account's connection to Lidarr, while its requests are on and ready; null
-     *  otherwise. (As it is now: [requestsNow] says when that changes.) */
-    val requests: org.medianexus.music.requests.Requests? get() = (requestsNow.value as? org.medianexus.music.requests.RequestsNow.On)?.requests
-
-    /** Everything the screens of requests ask for (see there). Null as [requests] is. */
-    val requestsPages: org.medianexus.music.requests.RequestsPages? get() = (requestsNow.value as? org.medianexus.music.requests.RequestsNow.On)?.pages
-
-    /** The person has turned requests on: they come into being for this account (or are
-     *  found again). Returns when they are there. */
-    suspend fun turnRequestsOn() {
-        seat?.turnOn()
+    private val requestsPagesDelegate = lazy {
+        val router = wiring?.requests ?: return@lazy null
+        org.medianexus.music.requests.RequestsPages(
+            router, account.nexusPerson, org.medianexus.music.core.CoreHttp.originOf(account.server), scope, account.dirs.data,
+            library = copy.state.filterNotNull().filter { it.complete }.map { snapshot ->
+                org.medianexus.music.core.LibraryLists(
+                    albums = snapshot.albums.map { org.medianexus.music.core.LibraryAlbum(it.id, it.name, it.artistLabel, it.coverArt) },
+                    songs = List(snapshot.songs.size) { listOf(snapshot.songs.title(it), snapshot.songs.artistLabel(it)) },
+                    artists = snapshot.artists.map { it.name },
+                )
+            },
+            played = {
+                val songs = copy.state.value?.songs
+                if (songs == null) emptyList() else List(songs.size) {
+                    org.medianexus.music.core.Core.Played(songs.artistId(it), songs.artistLabel(it), songs.playCount(it))
+                }
+            },
+            similar = api::similarOutside,
+            note = wiring.note,
+        )
     }
+
+    val requestsPages get() = requestsPagesDelegate.value
 
     private var lookedAt = 0L
 
@@ -884,11 +853,7 @@ class AccountGraph(
     fun close() {
         closed = true
         synchronized(going) { gone = true }
-        // The account's secrets for requests go with its password: the key forgotten, the
-        // sign-in's token handed back to its service. That is done by what owns the
-        // account's requests, in its own time, on the app's own work: this only says the
-        // sign-in is over.
-        seat?.leave()
+        if (requestsPagesDelegate.isInitialized()) requestsPages?.close()
         downloads?.release()
         // Everything it holds written, then the file let go for whoever opens it next.
         playLog.close()

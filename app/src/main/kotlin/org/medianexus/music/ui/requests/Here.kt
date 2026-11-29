@@ -16,69 +16,33 @@ import kotlinx.coroutines.launch
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.R
 import org.medianexus.music.core.Asking
-import org.medianexus.music.requests.Requests
-import org.medianexus.music.requests.RequestsBuild
 import org.medianexus.music.requests.RequestsPages
-import org.medianexus.music.requests.RequestsSettings
 import org.medianexus.music.requests.Said
-import org.medianexus.music.requests.RequestsState
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.Sheet
 
-/**
- * Requests as a screen finds them, for the account signed in: its connection to Lidarr and
- * everything the pages ask for ([Requests] and [RequestsPages], the only two things of
- * requests a screen calls), where the connection stands, and whether offline mode is on.
- *
- * [key] is which account and which connection this is. **What a screen holds belongs to
- * it**: a look, a page, a row to act on. When it changes (another account; another address,
- * sign-in or person signed in there; requests switched off and on) the screen drops what it
- * had and asks again, and never acts with a row it was holding. (A key changed at the same
- * address is caught below the screens: an action from an older connection is refused, with
- * its sentence.) Nothing of it is ever saved with a screen's state.
- */
 @Immutable
 class RequestsHere(
     val account: AccountGraph,
-    val requests: Requests,
     val pages: RequestsPages,
-    val state: RequestsState,
-    val settings: RequestsSettings,
-    /** Offline mode is on (switched on by hand): nothing of requests is asked. */
+    val connected: Boolean,
     val offline: Boolean,
-    val server: Boolean = false,
-) {
-    /** Which account and connection: see the class. */
-    val key: Any = Connection(account, settings.on, settings.address.trim(), settings.service, settings.signedIn, server, requests.routeNumber)
+    val key: Long,
+)
 
-    /** Connected, and allowed to ask: what search's part, Home's row and Library's row
-     *  wait for. */
-    val connected: Boolean get() = state is RequestsState.Connected && !offline
-
-    private data class Connection(val account: AccountGraph, val on: Boolean, val address: String, val service: String, val signedIn: String, val server: Boolean, val routeNumber: Long)
-}
-
-/**
- * Requests for the account signed in, as they stand now. Null in a build without them; for
- * a moment while nobody is signed in; **while the person's toggle is off** (nothing of
- * requests exists then); and while what owns the account's requests is still finishing
- * what the last sign-in left (`AccountGraph.requestsNow` tells the three apart).
- */
 @Composable
 fun requestsHere(): RequestsHere? {
-    if (!RequestsBuild.on) return null
     val ui = LocalUi.current
     val account = ui.account ?: return null
-    val now by account.requestsNow.collectAsStateWithLifecycle()
-    val on = now as? org.medianexus.music.requests.RequestsNow.On ?: return null
-    val requests = on.requests
-    val pages = on.pages
-    val state by requests.state.collectAsStateWithLifecycle()
-    val settings by requests.settings.collectAsStateWithLifecycle()
+    val access by ui.graph.requestsRouter.access.collectAsStateWithLifecycle()
+    val front by ui.graph.resumed.collectAsStateWithLifecycle()
     val reach by ui.graph.watch.state.collectAsStateWithLifecycle()
-    return remember(account, state, settings, reach.manual, on) {
-        RequestsHere(account, requests, pages, state, if (on.server) settings.copy(on = true) else settings, reach.manual, on.server)
+    val endpoint = access.endpoint ?: return null
+    if (access.scope?.person != account.account.nexusPerson || !access.showsRequests) return null
+    val pages = account.requestsPages ?: return null
+    return remember(account, access, reach.manual, front) {
+        RequestsHere(account, pages, front && !reach.manual && access.reachable, reach.manual, endpoint.identity)
     }
 }
 
@@ -138,7 +102,7 @@ interface AskOps {
 fun askOps(pages: RequestsPages): AskOps = object : AskOps {
     override suspend fun asking(album: String, title: String, by: String, song: String, kind: String, connection: Long) = pages.asking(album, title, by, song, kind, connection)
     override fun askingFor(title: String) = pages.askingFor(title)
-    override suspend fun request(album: String, title: String, song: String, connection: Long) = pages.request(album, title, song, connection)
+    override suspend fun request(album: String, title: String, song: String, connection: Long) = pages.request(album, title, connection)
     override suspend fun adding(name: String, open: Int) = pages.adding(name, open)
     override fun addingNow(name: String) = pages.addingNow(name)
     override suspend fun addArtist(id: String, name: String, connection: Long) = pages.addArtist(id, name, connection)

@@ -70,7 +70,7 @@ import org.medianexus.music.ui.theme.ThemeColors
 
 /** Settings' sections, as Windows' chips name them and in its order: Requests only in a build
  *  that has them. (Jams are off until the Nexus server hosts them: the backend design's step 6.) */
-private enum class Section(val title: Int) { APPEARANCE(R.string.appearance), PLAYBACK(R.string.playback), SOUND(R.string.sound), STORAGE(R.string.storage), REQUESTS(R.string.requests), ACCOUNT(R.string.account), ABOUT(R.string.about) }
+private enum class Section(val title: Int) { APPEARANCE(R.string.appearance), PLAYBACK(R.string.playback), SOUND(R.string.sound), STORAGE(R.string.storage), ACCOUNT(R.string.account), ABOUT(R.string.about) }
 
 /**
  * Settings, as Windows' `SettingsPage` (ui/pages.slint) has them, rebuilt for a phone: the
@@ -85,7 +85,7 @@ fun SettingsPage(graph: Graph, onBack: () -> Unit, onDiagnostics: () -> Unit = {
     Column(Modifier.fillMaxSize()) {
         TitleBar(stringResource(R.string.settings), onBack = onBack)
         // (Requests only in a build where they exist: see requests/RequestsBuild.)
-        val sections = Section.entries.filter { it != Section.REQUESTS || org.medianexus.music.requests.RequestsBuild.on }
+        val sections = Section.entries
         ChipRow(sections.map { stringResource(it.title) }, selected = section, onChoose = {
             section = it
         })
@@ -104,7 +104,6 @@ fun SettingsPage(graph: Graph, onBack: () -> Unit, onDiagnostics: () -> Unit = {
                 Section.PLAYBACK -> Playback(graph, onControlApps)
                 Section.SOUND -> Sound(graph)
                 Section.STORAGE -> Storage(graph)
-                Section.REQUESTS -> org.medianexus.music.ui.requests.RequestsSettings()
                 Section.ACCOUNT -> Account(graph)
                 Section.ABOUT -> About(graph, onDiagnostics, onLicences)
             }

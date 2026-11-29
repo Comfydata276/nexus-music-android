@@ -40,25 +40,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
-import org.medianexus.music.nexus.AppScope
-import org.medianexus.music.nexus.ListeningResult
-import org.medianexus.music.nexus.ListeningStats
-import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.ui.parts.retryCountdown
 import org.medianexus.music.ui.parts.retryButtonWords
 import org.medianexus.music.ui.parts.retryRemaining
 import org.medianexus.music.ui.parts.Field
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.theme.Theme
-
-@Composable
-internal fun ListeningSetting(nexus: Nexus) {
-    var open by remember { mutableStateOf(false) }
-    SettingRow(stringResource(R.string.your_stats), stringResource(R.string.nexus_stats_detail)) {
-        TextButton(stringResource(R.string.nexus_show_stats), onClick = { open = true })
-    }
-    if (open) ListeningDialog(nexus) { open = false }
-}
 
 @Composable
 internal fun RecordingSetting() {
@@ -73,125 +60,14 @@ internal fun RecordingSetting() {
         }) {
             ListeningText(stringResource(R.string.nexus_records_songs))
             ListeningText(stringResource(R.string.nexus_records_search))
-            ListeningText(stringResource(R.string.nexus_records_copies))
+            ListeningText(org.medianexus.music.nexus.StatsWords["recording_copies"])
             ListeningText(stringResource(R.string.nexus_records_diagnostics))
         }
     }
 }
 
-private data class Reading(val scope: AppScope, val word: String, val until: Long = 0)
-
 @Composable
-private fun ListeningDialog(nexus: Nexus, close: () -> Unit) {
-    val session by nexus.appSession.collectAsStateWithLifecycle()
-    val work = rememberCoroutineScope()
-    val resources = LocalResources.current
-    val scope = session?.scope
-    val page by nexus.listening.page.collectAsStateWithLifecycle()
-    val stats = page?.takeIf { it.scope == scope }?.stats
-    var reading by remember { mutableStateOf<Reading?>(null) }
-    var result by remember { mutableStateOf<Reading?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var deleteOpen by remember { mutableStateOf<AppScope?>(null) }
-    var deleting by remember { mutableStateOf(false) }
-    var refresh by remember { mutableIntStateOf(0) }
-
-    LaunchedEffect(session, refresh) {
-        if (!deleting && deleteOpen != scope) deleteOpen = null
-        if (scope == null || session?.offline != false || session?.verified != true || deleteOpen != null || deleting) {
-            busy = false
-            return@LaunchedEffect
-        }
-        busy = true
-        reading = Reading(scope, resources.getString(R.string.nexus_stats_getting))
-        val outcome = nexus.listening.read(scope)
-        if (nexus.appSession.value == session) {
-            reading = Reading(scope, when (outcome) {
-                is ListeningResult.Done -> if (outcome.value.recent.isEmpty()) resources.getString(R.string.nexus_stats_empty) else ""
-                is ListeningResult.Error -> outcome.words
-            })
-        }
-        busy = false
-    }
-
-    val refused = result?.takeIf { it.scope == scope }
-    val waitUntil = refused?.until ?: 0L
-    val waiting = retryCountdown(waitUntil)
-    val deletion = deleteOpen
-    if (deletion != null && (deleting || deletion == scope)) {
-        DeleteHistory(
-            working = deleting,
-            words = refused?.word.orEmpty(),
-            wait = waiting,
-            waitUntil = waitUntil,
-            close = { if (!deleting) { deleteOpen = null; if (waiting == 0L) result = null } },
-            delete = { password ->
-                if (!deleting && nexus.appSession.value?.scope == deletion) {
-                    deleting = true
-                    result = null
-                    work.launch {
-                        val outcome = nexus.listening.delete(deletion, password)
-                        val now = nexus.appSession.value?.scope
-                        when {
-                            outcome is ListeningResult.Done && now == outcome.value -> {
-                                result = Reading(outcome.value, resources.getString(R.string.nexus_history_deleted))
-                                deleteOpen = null
-                            }
-                            outcome is ListeningResult.Error && now != null && now == outcome.owner -> {
-                                result = Reading(now, outcome.words)
-                                deleteOpen = null
-                            }
-                            outcome is ListeningResult.Error && now == deletion -> {
-                                val until = outcome.waitS?.let { android.os.SystemClock.elapsedRealtime() + it * 1_000 } ?: 0L
-                                result = Reading(deletion, outcome.words, until)
-                            }
-                            else -> deleteOpen = null
-                        }
-                        deleting = false
-                    }
-                }
-            },
-        )
-        return
-    }
-
-    ListeningDialogFrame(stringResource(R.string.your_stats), close, actions = {
-        TextButton(
-            stringResource(R.string.nexus_history_delete_open),
-            onClick = { result = null; deleteOpen = scope },
-            enabled = session?.verified == true && session?.offline == false && !busy && waiting == 0L && stats?.canDelete == true,
-        )
-        TextButton(stringResource(R.string.refresh), onClick = { refresh++ }, enabled = !busy && session?.offline == false)
-        TextButton(stringResource(R.string.nexus_listening_done), onClick = close, primary = true)
-    }) {
-        result?.takeIf { it.scope == scope }?.let { ListeningText(it.word) }
-        if (stats != null) {
-            val count = stats.starts.coerceAtMost(Int.MAX_VALUE.toULong()).toInt()
-            BasicText(pluralStringResource(R.plurals.nexus_song_starts, count, stats.starts.toString()),
-                style = Theme.type.rowTitle.copy(color = Theme.colors.text))
-        }
-        val status = when {
-            session == null -> stringResource(R.string.nexus_stats_unavailable)
-            session?.offline == true -> stringResource(R.string.nexus_stats_offline)
-            session?.verified != true -> stringResource(R.string.nexus_stats_waiting)
-            else -> reading?.takeIf { it.scope == scope }?.word.orEmpty()
-        }
-        if (status.isNotEmpty()) ListeningText(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        if (stats != null && stats.recent.isNotEmpty()) {
-            BasicText(stringResource(R.string.nexus_recent_plays), style = Theme.type.rowTitle.copy(color = Theme.colors.text))
-            stats.recent.forEach { play ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    BasicText(play.title, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
-                    ListeningText(listOf(play.artist, play.album).filter(String::isNotEmpty).joinToString(" · "))
-                    ListeningText(play.whenPlayed)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeleteHistory(
+internal fun DeleteHistory(
     working: Boolean, words: String, wait: Long, waitUntil: Long, close: () -> Unit, delete: (String) -> Unit,
 ) {
     val password = remember { TextFieldState() }

@@ -1,83 +1,110 @@
 package org.medianexus.music.requests
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.medianexus.music.core.Core
+import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.FeatureEndpoint
-import org.medianexus.music.nexus.Folders
-import org.medianexus.music.nexus.KeptAccount
 import org.medianexus.music.nexus.Nexus
-import org.medianexus.music.store.Account
 
-internal sealed interface RequestsRoute {
-    data class Unavailable(val words: String, val sessionEnded: Boolean = false) : RequestsRoute
-
-    class Usable(
-        val person: String,
-        val status: FeatureEndpoint,
-        val direct: Boolean,
-    ) : RequestsRoute
+internal object RequestsWords {
+    private val words by lazy { Core.nexusRequestStep(buildJsonObject { put("step", "words") }) }
+    operator fun get(name: String): String = words.getValue(name).jsonPrimitive.content
 }
 
-/** A positive status applies to one app session. Closing or replacing it also closes direct Lidarr. */
-internal class RequestsRouter {
-    private val refresh = MutableStateFlow(0)
-    private val selected = MutableStateFlow<RequestsRoute>(RequestsRoute.Unavailable(CHECKING))
-    val route: StateFlow<RequestsRoute> = selected
+internal data class RequestsAccess(
+    val scope: AppScope? = null,
+    val decision: String? = null,
+    val observation: String? = null,
+    val endpoint: FeatureEndpoint? = null,
+) {
+    val showsRequests get() = decision == "server"
+    val disabled get() = decision == "disabled"
+    val reachable get() = observation == "server"
+}
+
+/** Each probe belongs to the foreground and the current Nexus session. The core interprets
+ * failures against the last checked decision for that session. */
+class RequestsRouter internal constructor(
+    private val front: StateFlow<Boolean>,
+    private val interactive: () -> Boolean,
+    private val requestsInterval: Long = 30_000,
+    private val otherInterval: Long = 300_000,
+) {
+    private val refresh = MutableStateFlow(0L)
+    val requestsPage = MutableStateFlow(false)
+    private val selected = MutableStateFlow(RequestsAccess())
+    internal val access: StateFlow<RequestsAccess> = selected
 
     fun refresh() = refresh.update { it + 1 }
 
-    fun forAccount(account: Account): RequestsRoute.Usable? =
-        usable()?.takeIf { it.person == account.nexusPerson }
+    internal fun forPerson(person: String): FeatureEndpoint? = selected.value.endpoint?.takeIf {
+        it.scope.person == person && it.active()
+    }
 
-    fun directEndpoint(): FeatureEndpoint? = usable()?.takeIf { it.direct }?.status
+    fun visibleTo(person: String): Boolean = access.value.let { it.scope?.person == person && it.showsRequests }
 
-    private fun usable(): RequestsRoute.Usable? =
-        (route.value as? RequestsRoute.Usable)?.takeIf { it.status.active() }
-
-    suspend fun follow(nexus: Nexus) {
-        combine(nexus.appSession, refresh) { session, looked -> session to looked }.collectLatest { (session, looked) ->
-            val words = when {
-                session == null -> "Sign in to Nexus Music to see Requests."
-                session.offline -> "Turn off Offline mode to see Requests."
-                else -> CHECKING
-            }
-            if (session == null || session.offline || !session.verified || looked == 0) {
-                selected.value = RequestsRoute.Unavailable(words, sessionEnded = session == null)
+    internal suspend fun follow(nexus: Nexus) {
+        combine(nexus.appSession, front, requestsPage, refresh) { session, visible, onPage, asked ->
+            Probe(session, visible, onPage, asked)
+        }.distinctUntilChanged().collectLatest { (session, visible, onPage) ->
+            val scope = session?.scope
+            if (scope == null) {
+                selected.value = RequestsAccess()
                 return@collectLatest
             }
-            val prior = usable()?.takeIf { it.status.scope == session.scope }
-            if (prior == null) selected.value = RequestsRoute.Unavailable(CHECKING)
-            val endpoint = FeatureEndpoint(nexus, session.scope)
-            val reply = try {
-                Core.nexusRequestsStatus(endpoint)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            if (!endpoint.active()) return@collectLatest
-            val route = (reply?.get("route") as? JsonPrimitive)?.contentOrNull
-            if (route == "direct" || route == "server") {
-                val direct = route == "direct"
-                val scope = session.scope.wire
-                val backend = (scope["backend"] as? JsonPrimitive)?.content ?: return@collectLatest
-                val account = (scope["account"] as? JsonPrimitive)?.content ?: return@collectLatest
-                val person = Folders.personOf(KeptAccount("", backend, account))
-                selected.value = prior?.takeIf { it.direct == direct } ?: RequestsRoute.Usable(person, endpoint, direct)
-            } else {
-                val detail = (reply?.get("words") as? JsonPrimitive)?.contentOrNull ?: "Couldn't reach the Nexus server."
-                selected.value = RequestsRoute.Unavailable(detail)
+
+            val prior = selected.value.takeIf { it.scope?.sameSession(scope) == true }
+            selected.value = RequestsAccess(scope, prior?.decision, prior?.observation, prior?.endpoint?.takeIf { it.scope == scope })
+            if (!visible || !interactive() || session.offline || !session.verified) return@collectLatest
+
+            val probe = FeatureEndpoint(nexus, scope) { front.value && interactive() }
+            while (probe.active()) {
+                val previous = selected.value.decision
+                val reply = try {
+                    Core.nexusRequestsStatus(probe, previous)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failed(previous)
+                }
+                if (!probe.active()) return@collectLatest
+                val decision = reply["decision"]?.jsonPrimitive?.contentOrNull
+                val endpoint = if (decision == "server") selected.value.endpoint ?: endpoint(nexus, scope) else null
+                selected.value = RequestsAccess(scope, decision, reply["state"]?.jsonPrimitive?.contentOrNull, endpoint)
+                delay(if (onPage) requestsInterval else otherInterval)
             }
         }
     }
 
-    private companion object {
-        const val CHECKING = "Checking whether Requests are set up on your Nexus server…"
+    private fun endpoint(nexus: Nexus, scope: AppScope): FeatureEndpoint {
+        lateinit var endpoint: FeatureEndpoint
+        endpoint = FeatureEndpoint(nexus, scope) {
+            front.value && interactive() && selected.value.let { it.endpoint === endpoint && it.reachable }
+        }
+        return endpoint
     }
+
+    private fun failed(previous: String?): JsonObject = Core.nexusRequestStep(buildJsonObject {
+        put("step", "status_unavailable")
+        previous?.let { put("previous", it) }
+    })
+
+    private data class Probe(
+        val session: org.medianexus.music.nexus.AppSession?,
+        val visible: Boolean,
+        val onPage: Boolean,
+        val refresh: Long,
+    )
 }

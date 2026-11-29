@@ -496,10 +496,6 @@ class Nexus internal constructor(
     internal fun featureOnline(scope: AppScope): Boolean =
         !stopped.get() && !offlineNow() && appSession.value?.let { it.scope == scope && it.verified && !it.offline } == true
 
-    /** Only the original direct selection's token can be revoked after its session ends. */
-    internal fun allowsDirectGoodbye(scope: AppScope): Boolean =
-        !stopped.get() && !offlineNow() && liveApp?.let { it.scope == scope && !it.offline } != false
-
     /** The backend admits one Requests call per account. The shared search can ask for
      *  artists and releases on parallel workers, so they take turns before submitting. */
     internal suspend fun postRequest(endpoint: FeatureEndpoint, body: String): FeatureResult =
@@ -676,7 +672,9 @@ class Nexus internal constructor(
             liveCapability.value = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }
         signingIn = (out["is_signing_in"] as? JsonPrimitive)?.booleanOrNull == true
-        val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)
+        val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)?.copy(
+            statsOverview = (out["stats_overview_supported"] as? JsonPrimitive)?.booleanOrNull == true,
+        )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) phoneLink?.retireAccount()
         liveApp = nextApp
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null

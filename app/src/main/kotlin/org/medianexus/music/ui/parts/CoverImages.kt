@@ -52,8 +52,7 @@ fun coverImageLoader(context: Context, accounts: Accounts, offline: () -> Boolea
             add(CoverKeyer(accounts), CoverArt::class)
             // Covers that are web addresses (albums and artists not in the library): a client
             // and a small disk cache of their own, and a rule for where they may come from.
-            // Only in a build that has requests (requests/RequestsBuild).
-            addWebCovers(java.io.File(context.cacheDir, "web-covers"), { accounts.state.value }, offline)
+            addWebCovers(java.io.File(context.cacheDir, "nexus-web-covers"), { accounts.state.value }, offline)
         }
         .diskCache(null)
         .memoryCache { MemoryCache.Builder().maxSizeBytes(minOf(MEMORY_CACHE_BYTES, (allowance * 0.15).toLong())).build() }

@@ -330,7 +330,6 @@ internal class WebCoverFetcher(private val cover: WebCover, private val covers: 
  * loaded. True if it was added.
  */
 internal fun coil3.ComponentRegistry.Builder.addWebCovers(dir: File, signedIn: () -> org.medianexus.music.AccountGraph?, offline: () -> Boolean): Boolean {
-    if (!org.medianexus.music.requests.RequestsBuild.on) return false
     add(WebCoverFetcher.Factory(WebCovers(dir), signedIn, offline), WebCover::class)
     add(WebCoverKeyer, WebCover::class)
     return true

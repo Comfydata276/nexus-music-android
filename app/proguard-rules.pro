@@ -22,8 +22,6 @@
     boolean pause(long, long);
     void keepGoing(long);
     void published(long, byte[]);
-    void kept(long, byte[]);
-    boolean wayBack(long, byte[], boolean);
 }
 
 # Linking the person's devices: the shared library calls up into the phone's player by

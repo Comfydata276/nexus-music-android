@@ -60,7 +60,9 @@ import org.medianexus.music.ui.theme.Theme
 @Composable
 internal fun Running(here: RequestsHere, model: Any, run: suspend () -> Unit, again: () -> Unit) {
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { run() } }
+    LaunchedEffect(model, lifecycle, here.connected) {
+        if (here.connected) lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) { run() }
+    }
     val asked = askedCount(here)
     val before = remember(model) { asked }
     LaunchedEffect(model, asked) { if (asked != before) again() }

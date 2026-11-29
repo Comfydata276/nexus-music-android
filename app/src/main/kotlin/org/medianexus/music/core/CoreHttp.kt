@@ -147,7 +147,6 @@ internal object CoreHttp {
      * of the library's own sentence, as in "Couldn't reach Lidarr. Offline mode is on.").
      * Set by whoever owns the signed-in account; asked before every request.
      */
-    @Volatile var directRequests: (() -> FeatureEndpoint?)? = null
 
     @Volatile var unsent: () -> String? = { null }
 
@@ -455,10 +454,7 @@ internal object CoreHttp {
      *  (MusicBrainz closes one that has been idle for fifteen seconds). */
     private class RequestFence(val permits: () -> Boolean)
 
-    internal class DirectGoodbye(val endpoint: FeatureEndpoint, val origin: String) {
-        val sent = java.util.concurrent.atomic.AtomicBoolean()
-        fun allowed(): Boolean = endpoint.nexus.allowsDirectGoodbye(endpoint.scope)
-    }
+
 
     private class Lines(dress: (OkHttpClient.Builder) -> Unit) {
         private val base: OkHttpClient = OkHttpClient.Builder()
@@ -530,8 +526,6 @@ internal object CoreHttp {
         private val wholeMillis: Long? = null,
     ) {
         private val began = System.nanoTime()
-        @Volatile var directAtStart = directRequests?.invoke()
-        @Volatile internal var goodbye: DirectGoodbye? = null
 
         /** The limit a request of this goes under now, not having been stopped; [SPENT] if
          *  the whole of its time has gone, and then no request is made at all. */
@@ -783,39 +777,6 @@ internal object CoreHttp {
 
     // ---- sign-ins that are open ----------------------------------------------------------------
 
-    private val keepers = ConcurrentHashMap<Long, (String) -> Unit>()
-
-    /** Says who puts away the token of the sign-in the library knows by this number, each
-     *  time it changes ("" when the service has stopped honouring it). */
-    fun keeping(session: Long, keep: (String) -> Unit) {
-        keepers[session] = keep
-    }
-
-    fun forget(session: Long) {
-        keepers.remove(session)
-    }
-
-    // ---- the way back from a change to Lidarr ---------------------------------------------------
-
-    private val desks = ConcurrentHashMap<Long, (ByteArray?, Boolean) -> Boolean>()
-
-    /**
-     * Says who writes down, for the place the library knows by this number, **what must be
-     * put back on Lidarr** (the library's own record of it, as bytes; none: remove what is
-     * written), and says whether it was written. `surely`: on the disk before it answers.
-     * Called on the library's thread, never the main one.
-     */
-    fun wayBackKeptBy(place: Long, keep: (batch: ByteArray?, surely: Boolean) -> Boolean) {
-        desks[place] = keep
-    }
-
-    fun wayBackForgotten(place: Long) {
-        desks.remove(place)
-    }
-
-    /** A thread of its own for each thing run on it, as [apart]. */
-    private val backing = Executor { work -> Thread(work, "requests-put-back").apply { isDaemon = true }.start() }
-
     /**
      * Putting back what an earlier run left changed on Lidarr. The library looks at Lidarr
      * every few seconds until it has finished with the artist, which can take minutes: so
@@ -884,19 +845,6 @@ internal object CoreHttp {
         } catch (_: Exception) {
         }
         held.doing?.leave(held.call)
-    }
-
-    internal fun allowDirectGoodbye(operation: Long, endpoint: FeatureEndpoint, origin: String) {
-        doings[operation]?.goodbye = DirectGoodbye(endpoint, origin)
-    }
-
-    internal fun pinDirectEpoch(operation: Long, epoch: Long) {
-        val doing = doings[operation] ?: return
-        doing.directAtStart = doing.directAtStart?.takeIf { it.identity == epoch }
-    }
-
-    internal fun pinDirect(operation: Long, endpoint: FeatureEndpoint) {
-        doings[operation]?.directAtStart = endpoint
     }
 
     internal fun useNexus(operation: Long, endpoint: FeatureEndpoint) {
@@ -970,22 +918,13 @@ internal object CoreHttp {
     private fun sending(asked: Asked): ByteArray {
         unsent()?.let { return failed(it) }
         val doing: Doing? = if (asked.operation == 0L) null else doings[asked.operation] ?: return stopped
-        val select = directRequests?.takeIf { asked.line == "lidarr" }
         val nexus = doing?.nexus?.first
-        val goodbye = doing?.goodbye
+        if (asked.line == "lidarr" && (!BuildConfig.DEBUG || nexus != null)) return stopped
         val url = asked.url.toHttpUrlOrNull() ?: return failed(BAD_ADDRESS)
-        val permit = if (goodbye != null) {
-            if (asked.line != "lidarr" || asked.method != "POST" || asked.bound != goodbye.origin ||
-                origin(url) != goodbye.origin || url.encodedPath != "/application/o/revoke/" || !goodbye.allowed()) return stopped
-            RequestFence { goodbye.allowed() && !doing.isStopped && unsent() == null && goodbye.sent.compareAndSet(false, true) }
-        } else if (nexus != null) {
-            if (!nexus.active() || doing?.isStopped == true || asked.line == "lidarr") return stopped
-            RequestFence { nexus.active() && doing?.isStopped != true && unsent() == null }
-        } else if (select != null) {
-            val started = if (doing == null) select() else doing.directAtStart
-            if (started == null || select() !== started || asked.direct_epoch?.let { it != started.identity } == true) return stopped
-            RequestFence { select() === started && doing?.isStopped != true && unsent() == null }
-        } else null
+        val permit = nexus?.let { endpoint ->
+            if (!endpoint.active() || doing.isStopped) return stopped
+            RequestFence { endpoint.active() && !doing.isStopped && unsent() == null }
+        }
         when (doing?.allowance()) {
             Doing.REFUSED -> return stopped
             Doing.SPENT -> {
@@ -1169,20 +1108,4 @@ internal object CoreHttp {
         }
     }
 
-    /** The library has something to write down before it changes Lidarr, or to cross off
-     *  after (see [wayBackKeptBy]). False if nobody keeps it for that place, or it couldn't
-     *  be written: then, to the library, it is not written, and Lidarr is not changed. */
-    fun wayBack(place: Long, batch: ByteArray?, surely: Boolean): Boolean = try {
-        desks[place]?.invoke(batch, surely) ?: false
-    } catch (_: Exception) {
-        false
-    }
-
-    /** A sign-in's token has changed: handed to whoever puts it away. */
-    fun kept(session: Long, token: ByteArray) {
-        try {
-            keepers[session]?.invoke(token.decodeToString())
-        } catch (_: Exception) {
-        }
-    }
 }

@@ -160,7 +160,7 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
         (if (phone != null) onPhone else listed)
             ?.sortedWith(compareBy<Playlist> { pinned.indexOf(it.id).let { at -> if (at < 0) Int.MAX_VALUE else at } }.thenBy { it.name.lowercase() })
     }
-    val requestsOn = org.medianexus.music.ui.requests.requestsHere()?.settings?.on == true
+    val requestsOn = org.medianexus.music.ui.requests.requestsHere() != null
     Refreshable(feed.refreshing, feed::refresh) {
         // Offline, a failure to reach the server is what offline is: the title bar's pill
         // says it once.
@@ -192,10 +192,9 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
                     ) { Icon(R.drawable.ic_radio, size = 24.dp, tint = Theme.colors.muted) }
                 }
             }
-            // What's been played most (Windows' "Your stats", in its sidebar under Radio): from
-            // what is on the phone, so offline too.
+            // The Nexus account’s listening, across its devices.
             item(key = "stats", contentType = "row") {
-                ListRow(stringResource(R.string.your_stats), stringResource(R.string.stats_detail), onClick = { ui.open(Route.Stats()) }) {
+                ListRow(org.medianexus.music.nexus.StatsWords["title"], "", onClick = { ui.open(Route.Stats()) }) {
                     Box(
                         Modifier.size(56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.rowCoverRadius)).background(Theme.colors.raised),
                         contentAlignment = Alignment.Center,

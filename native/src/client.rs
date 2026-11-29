@@ -104,6 +104,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let call = given.call.ok_or(REFUSED)?;
         let answer = machine.client.call_json(call.get().as_bytes());
         let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
+        parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
         let wake_link = parsed["line"]["effects"].as_array().is_some_and(|effects|
             effects.iter().any(|effect| ["ready", "places", "dispatch", "delivery", "cancel"].iter().any(|key| effect.get(key).is_some()))
         ) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));

@@ -144,8 +144,7 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- Keeps the app running while a sign-in for requests waits for the browser to come
-             back to it (requests/SignInService). -->
+        <!-- Keeps the process available briefly during Nexus sign-in. -->
         <service
             android:name=".requests.SignInService"
             android:exported="false"

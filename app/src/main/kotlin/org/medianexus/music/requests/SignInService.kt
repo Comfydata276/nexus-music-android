@@ -15,30 +15,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.medianexus.music.MainActivity
 import org.medianexus.music.R
 
-/**
- * **Keeps the app running while a sign-in waits for the browser to come back.** The browser
- * comes back to a door on the phone's loopback address ([BrowserReturn]), which only a
- * running app can answer. With the browser in front the app is out of sight, and after a
- * few seconds to a minute Android freezes an app that is out of sight and has nothing in
- * the foreground: the door is still open, the browser's knock is let in by the system and
- * nobody answers it, so the browser waits on a blank page until it gives up. That is what a
- * real sign-in, which takes longer than the stand-ins' did, ran into in 0.6.0.
- *
- * A foreground service of the data-sync kind gives the app its standing for the whole of
- * the wait (five minutes at the most), with a quiet notification that says so. (The short
- * kind would have needed no permission of its own, but Android gives it three minutes, and
- * a sign-in with a second factor can take longer; the data-sync permission is held for
- * downloads already. Downloads use this kind only before Android 14, so they never share
- * the six hours a day Android 15 and later allow it.) It holds nothing itself: the wait is
- * [Requests]'s, in the app's process. Started when a sign-in begins, which is a tap on the
- * app's own screen; stopped when the last sign-in under way has ended.
- */
+/** Holds the process while the Nexus server signs in, including when another app covers the form. */
 class SignInService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
-            ServiceCompat.startForeground(this, ID, notification(this, For.entries.getOrElse(intent?.getIntExtra(FOR, 0) ?: 0) { For.REQUESTS }), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            ServiceCompat.startForeground(this, ID, notification(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (_: RuntimeException) {
             // Android wouldn't have it: the sign-in goes on as it did before, and is
             // answered only while the app is in front.
@@ -72,16 +55,11 @@ class SignInService : Service() {
 
     private var latest = 0
 
-    /** Whose sign-in is held, and so the notification's words and channel: Lidarr's in the
-     *  browser for requests, or the Nexus server's in the app. */
-    enum class For(val channel: String, val channelName: Int, val words: Int) {
-        REQUESTS("sign-in", R.string.requests_sign_in_channel, R.string.requests_sign_in_waiting),
-        NEXUS("nexus-sign-in", R.string.nexus_sign_in_channel, R.string.nexus_sign_in_waiting),
-    }
+    class Hold(val release: () -> Unit)
 
     companion object {
         private const val ID = 0x7369676e
-        private const val FOR = "for"
+        private const val CHANNEL = "nexus-sign-in"
 
         private val lock = Any()
 
@@ -100,17 +78,17 @@ class SignInService : Service() {
          * to keep the promise, which 0.6.0 could not do; this way the worst is a sign-in
          * that goes on as it did in 0.6.0.
          */
-        fun hold(context: Context, holding: For = For.REQUESTS): Requests.Hold {
+        fun hold(context: Context): Hold {
             val app = context.applicationContext
             synchronized(lock) { held++ }
             try {
-                app.startService(Intent(app, SignInService::class.java).putExtra(FOR, holding.ordinal))
+                app.startService(Intent(app, SignInService::class.java))
             } catch (_: RuntimeException) {
                 // (Started from the background after all: Android's rule. The sign-in goes on
                 // without it.)
             }
             val once = AtomicBoolean(false)
-            return Requests.Hold(running = { synchronized(lock) { running != null } }) {
+            return Hold {
                 if (once.compareAndSet(false, true)) {
                     synchronized(lock) {
                         held--
@@ -120,11 +98,11 @@ class SignInService : Service() {
             }
         }
 
-        private fun notification(context: Context, holding: For): Notification {
+        private fun notification(context: Context): Notification {
             val manager = context.getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(holding.channel) == null) {
+            if (manager.getNotificationChannel(CHANNEL) == null) {
                 manager.createNotificationChannel(
-                    NotificationChannel(holding.channel, context.getString(holding.channelName), NotificationManager.IMPORTANCE_LOW).apply {
+                    NotificationChannel(CHANNEL, context.getString(R.string.nexus_sign_in_channel), NotificationManager.IMPORTANCE_LOW).apply {
                         setShowBadge(false)
                     },
                 )
@@ -136,9 +114,9 @@ class SignInService : Service() {
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            return NotificationCompat.Builder(context, holding.channel)
+            return NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_bars)
-                .setContentTitle(context.getString(holding.words))
+                .setContentTitle(context.getString(R.string.nexus_sign_in_waiting))
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)

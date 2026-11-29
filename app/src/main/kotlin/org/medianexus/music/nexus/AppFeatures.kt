@@ -49,7 +49,7 @@ internal data class SharingFetch(val scope: AppScope, val number: JsonPrimitive,
     }
 }
 
-internal data class AppSession(val scope: AppScope, val offline: Boolean, val verified: Boolean) {
+internal data class AppSession(val scope: AppScope, val offline: Boolean, val verified: Boolean, val statsOverview: Boolean = false) {
     companion object {
         fun read(value: JsonObject): AppSession? {
             val scope = value["scope"] as? JsonObject ?: return null

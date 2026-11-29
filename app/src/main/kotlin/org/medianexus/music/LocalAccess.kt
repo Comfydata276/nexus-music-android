@@ -22,7 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.medianexus.music.net.LocalNetwork
 import org.medianexus.music.net.LocalNetwork.Nearness
-import org.medianexus.music.requests.LocalGate
+import org.medianexus.music.net.NetworkNearness
 import org.medianexus.music.store.SettingsStore
 
 /**
@@ -167,27 +167,27 @@ class LocalAccess(
      * **For the Nexus server's address, and the music server's the backend hands back** (the
      * backend design's 6.4): whether it needs the permission asked for before it is connected
      * to. **A name is judged by what it leads to on this network now**, as Lidarr's is
-     * (`requests/LocalGate`): a public name that leads to an address inside the house, on
+     * (`NetworkNearness`): a public name that leads to an address inside the house, on
      * Wi-Fi or Ethernet, is certainly local. That is the owner's router, and the fault that cost
      * three releases.
      */
     suspend fun neededStrictlyFor(address: String): Boolean =
-        APPLIES && !held && LocalGate.nearnessOf(LocalNetwork.hostOf(address), homeNetwork()) == Nearness.LOCAL
+        APPLIES && !held && NetworkNearness.nearnessOf(LocalNetwork.hostOf(address), homeNetwork()) == Nearness.LOCAL
 
     /** As [neededStrictlyFor], after a failure in which no connection was opened: whether the
      *  permission may be why (the address is, or may be, inside). */
     suspend fun mayBeWhyStrictly(address: String): Boolean =
-        APPLIES && !held && LocalGate.nearnessOf(LocalNetwork.hostOf(address), homeNetwork()).let { it != null && it != Nearness.NOT }
+        APPLIES && !held && NetworkNearness.nearnessOf(LocalNetwork.hostOf(address), homeNetwork()).let { it != null && it != Nearness.NOT }
 
     /** Where the address leads on this network now (inside the house, or not; null if it
      *  couldn't be judged) and whether the permission is held (null before Android 17): the
      *  look the shared core's machine is told of (`client::Look`). */
     suspend fun lookAt(address: String): Pair<Boolean?, Boolean?> =
-        LocalGate.nearnessOf(LocalNetwork.hostOf(address), homeNetwork())?.let { it == Nearness.LOCAL } to permissionNow
+        NetworkNearness.nearnessOf(LocalNetwork.hostOf(address), homeNetwork())?.let { it == Nearness.LOCAL } to permissionNow
 
     /** Whether `host` leads inside the house on this network now; null if it couldn't be
      *  judged. Blocks for a look-up of a few seconds at most: never on the main thread. */
-    fun insideNow(host: String): Boolean? = kotlinx.coroutines.runBlocking { LocalGate.nearnessOf(host, homeNetwork()) }?.let { it == Nearness.LOCAL }
+    fun insideNow(host: String): Boolean? = kotlinx.coroutines.runBlocking { NetworkNearness.nearnessOf(host, homeNetwork()) }?.let { it == Nearness.LOCAL }
 
     /** Whether the active network can be reached under Android 17's permission rules. */
     val permissionNow: Boolean? get() = if (APPLIES) held else null
@@ -199,7 +199,7 @@ class LocalAccess(
     suspend fun mayBeWhy(address: String): Boolean = APPLIES && !held && nearnessOf(address) != Nearness.NOT
 
     /** Whether the app may reach the home network now (always, before Android 17). For
-     *  requests (`requests/LocalGate`), which ask about Lidarr's address, not the server's. */
+     *  requests (`NetworkNearness`), which ask about Lidarr's address, not the server's. */
     val held: Boolean get() = grantedIn(context)
 
     private fun isGranted(): Boolean =

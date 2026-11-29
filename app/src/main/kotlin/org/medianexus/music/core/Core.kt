@@ -441,8 +441,11 @@ object Core {
     internal fun nexusListening(input: JsonObject): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusListening)
 
-    internal suspend fun nexusRequestsStatus(endpoint: org.medianexus.music.nexus.FeatureEndpoint): JsonObject =
-        nexusRequest(endpoint, "status") {}
+    internal fun nexusStats(input: JsonObject): JsonElement =
+        acrossPrivately(input, JsonObject.serializer(), JsonElement.serializer(), ::nexusStats)
+
+    internal suspend fun nexusRequestsStatus(endpoint: org.medianexus.music.nexus.FeatureEndpoint, previous: String?): JsonObject =
+        nexusRequest(endpoint, "status") { previous?.let { put("previous", it) } }
 
     internal suspend fun nexusRequest(
         endpoint: org.medianexus.music.nexus.FeatureEndpoint,
@@ -508,8 +511,7 @@ object Core {
     private fun <In, T> over(given: In, takes: KSerializer<In>, gives: KSerializer<T>, native: (ByteArray) -> ByteArray?): Outcome<T> {
         wired
         if (given is LidarrCall) {
-            given.lidarr.feature?.let { CoreHttp.useNexus(given.operation, it) }
-            given.lidarr.direct?.let { CoreHttp.pinDirect(given.operation, it) }
+            CoreHttp.useNexus(given.operation, given.lidarr.feature)
         }
         val out = acrossPrivately(given, takes, Out.serializer(gives), native)
         return when (out.kind) {
@@ -535,170 +537,16 @@ object Core {
         }
     }
 
-    @Serializable
-    private class GateFindIn(val operation: Long, val address: String, val home: String?)
-
-    /**
-     * `gate::find`: what answers at Lidarr's address. Null if it is Lidarr itself; otherwise
-     * the sign-in in front of it.
-     */
-    suspend fun gateFind(address: String, home: String? = null): Outcome<SignInDoor?> = orBusy { CoreHttp.looking { operation ->
-        wired
-        val out = acrossPrivately(GateFindIn(operation, address, home), GateFindIn.serializer(), Out.serializer(SignInDoor.serializer().nullable), ::gateFind)
-        when (out.kind) {
-            "got" -> Outcome.Got(out.value)
-            "failed" -> Outcome.Failed(out.why)
-            "stopped" -> Outcome.Stopped
-            else -> throw CoreException("The shared library's answer couldn't be read.")
-        }
-    } }
-
-    /** Whatever waits on the network, asked for when there is no thread for it and no
-     *  place left in the queue: told so as its outcome, in words, like any other failure. */
     private inline fun <T> orBusy(ask: () -> Outcome<T>): Outcome<T> = try {
         ask()
     } catch (_: CoreHttp.Busy) {
         Outcome.Failed(CoreHttp.BUSY)
     }
 
-    @Serializable
-    private class GateLinkIn(val door: SignInDoor, val back: String, val state: String, val secret: String)
-
-    /** `gate::sign_in_link`: the page the browser is sent to. `back` is where the service
-     *  sends it back to with the code, `state` what it brings back with it, and `secret`
-     *  what only this app knows. */
-    fun gateLink(door: SignInDoor, back: String, state: String, secret: String): String =
-        acrossPrivately(GateLinkIn(door, back, state, secret), GateLinkIn.serializer(), String.serializer(), ::gateLink)
-
-    @Serializable
-    private class GateParamIn(val query: String, val name: String)
-
-    /** `gate::param`: one named value from the part of an address after the "?". */
-    fun gateParam(query: String, name: String): String? =
-        acrossPrivately(GateParamIn(query, name), GateParamIn.serializer(), String.serializer().nullable, ::gateParam)
-
-    /**
-     * **The place Lidarr's address is, as the client that will connect to it takes it**
-     * (scheme, host and port: [CoreHttp.originOf] of the address as the library uses it).
-     * Null for an address the client can't use. A key belongs to this, is kept with it, and
-     * is sent nowhere else.
-     */
-    fun lidarrPlace(address: String): String? = CoreHttp.originOf(lidarrTidy(address))
-
-    @Serializable
-    private class Judged(val scheme: String = "", val host: String = "", val port: Int = 0, val why: String = "")
-
-    /**
-     * Why an address is not one Lidarr can be typed at; null if it may be used.
-     *
-     * **The library's rule** (`lidarr::origin`, the Windows app's): only the scheme, the
-     * host and the port are judged, strictly: a name and password in the address, a
-     * backslash, a space, letters beyond plain ASCII, a port that isn't a number, a scheme
-     * that isn't http or https are each refused, in the library's own sentence. **And the
-     * app's client must take the address for that very place** ([CoreHttp.readsAs]): where
-     * the bytes go is what a key is kept for.
-     */
-    fun lidarrRefused(address: String): String? {
-        val judged = across(lidarrTidy(address), String.serializer(), Judged.serializer(), ::lidarrOrigin)
-        if (judged.why.isNotEmpty()) return judged.why
-        return if (CoreHttp.readsAs(lidarrTidy(address), judged.scheme, judged.host, judged.port)) null else Words.addressUnusable
-    }
-
-    @Serializable
-    private class RefusedIn(val door: SignInDoor, val lidarr: String)
-
-    /**
-     * `gate::Found::trusted`: why the sign-in at `door` is **not one to believe** for a
-     * Lidarr at `lidarr` (its address, as kept); null if it is believed. A sign-in is
-     * believed on https, or, with Lidarr on plain http, on Lidarr's own host: anywhere
-     * else, signing in would cross the network unprotected. Asks nobody.
-     */
-    fun gateRefused(door: SignInDoor, lidarr: String): String? =
-        across(RefusedIn(door, lidarr), RefusedIn.serializer(), String.serializer().nullable, ::gateRefused)
-
-    /** The same for a sign-in service: where its code, its check and its token may go. */
-    fun servicePlace(service: String): String? = CoreHttp.originOf(service)
-
-    /** Whether an address has a name or a password written into it. */
-    fun namesSomeone(address: String): Boolean = CoreHttp.namesSomeone(lidarrTidy(address))
-
-    @Serializable
-    private class GateFinishIn(val operation: Long, val door: SignInDoor, val code: String, val back: String, val secret: String, val bound: String?, val home: String?)
-
-    /**
-     * `gate::finish`: collects the token once the browser has come back with `code`.
-     * **The caller has checked the browser's `state` itself**: a code that came with any
-     * other is someone else's and is never handed to this. It never waits behind other
-     * changes, and each of its requests has a few seconds and no more
-     * ([CoreHttp.finishing]): the browser is waiting for its page.
-     */
-    suspend fun gateFinish(door: SignInDoor, code: String, back: String, secret: String, home: String? = null, directEpoch: Long? = null): Outcome<SignedIn> = orBusy { CoreHttp.finishing { operation ->
-        if (directEpoch != null) CoreHttp.pinDirectEpoch(operation, directEpoch)
-        over(GateFinishIn(operation, door, code, back, secret, servicePlace(door.service), home), GateFinishIn.serializer(), SignedIn.serializer(), ::gateFinish)
-    } }
-
-    @Serializable
-    private class GateOpenIn(val door: SignInDoor, val token: String, val bound: String?, val home: String?, val direct_epoch: Long?)
-
-    /**
-     * `gate::Session::new`: a sign-in that's been done, kept open in the library under the
-     * number handed back ([LidarrAt.session]). `keep` is called with the token each time
-     * the service replaces it, to put it away, and with "" when the service has stopped
-     * honouring it; it is called on one of the library's threads. `bound` is the place the
-     * token was given for (kept with it): the token, and the passes it buys, are sent to
-     * the service there and nowhere else.
-     */
-    suspend fun gateOpen(door: SignInDoor, token: String, bound: String? = servicePlace(door.service), home: String? = null, directEpoch: Long? = null, keep: (String) -> Unit): Long = CoreHttp.aside {
-        wired
-        acrossPrivately(GateOpenIn(door, token, bound, home, directEpoch), GateOpenIn.serializer(), Long.serializer(), ::gateOpen).also { CoreHttp.keeping(it, keep) }
-    }
-
-    /** `gate::Session::close`: ends the sign-in here and hands back its token, for handing
-     *  back to the service ([gateGiveUp]); "" if it had none left. Waits for a renewal that
-     *  is under way, so that the token handed back is the newest. */
-    suspend fun gateClose(session: Long): String = CoreHttp.aside {
-        wired
-        acrossPrivately(session, Long.serializer(), String.serializer(), ::gateClose).also { CoreHttp.forget(session) }
-    }
-
-    @Serializable
-    private class GateGiveUpIn(val operation: Long, val service: String, val token: String, val bound: String?, val home: String?)
-
-    /** `gate::give_up_token`: tells the service a token is no longer wanted. Best effort,
-     *  **and never long**: it never waits its turn behind other changes and has a few
-     *  seconds and no more ([CoreHttp.finishing]), because until a sign-out's goodbye is
-     *  done nobody is handed any account's requests (`RequestsOwners`). `bound` is the
-     *  place the token was given for: it is handed back there or not at all. */
-    internal suspend fun gateGiveUp(
-        door: SignInDoor, token: String, bound: String? = servicePlace(door.service), home: String? = null,
-        directEpoch: Long? = null, departure: org.medianexus.music.nexus.FeatureEndpoint? = null,
-    ) {
-        if (departure != null && (bound == null || bound != servicePlace(door.service))) return
-        try {
-            CoreHttp.finishing { operation ->
-                if (departure != null && bound != null) CoreHttp.allowDirectGoodbye(operation, departure, bound)
-                else if (directEpoch != null) CoreHttp.pinDirectEpoch(operation, directEpoch)
-                wired
-                acrossPrivately(GateGiveUpIn(operation, door.service, token, bound, home), GateGiveUpIn.serializer(), Boolean.serializer(), ::gateGiveUp)
-            }
-        } catch (_: CoreHttp.Busy) {
-            // (Best effort, as it always was: the token is forgotten here all the same.)
-        }
-    }
-
     private interface LidarrCall {
         val operation: Long
         val lidarr: LidarrAt
     }
-
-    @Serializable
-    private class Of(override val operation: Long, override val lidarr: LidarrAt) : LidarrCall
-
-    /** `Lidarr::version`: checks the address and the key (and the sign-in, if there is one)
-     *  by asking Lidarr which version it is. */
-    suspend fun lidarrVersion(lidarr: LidarrAt): Outcome<String> = orBusy { CoreHttp.looking { operation ->
-        over(Of(operation, lidarr), Of.serializer(), String.serializer(), ::lidarrVersion)
-    } }
 
     @Serializable
     private class SayIn(val what: String, val with: List<String>)
@@ -708,56 +556,9 @@ object Core {
     internal fun say(what: String, with: List<String> = emptyList()): String =
         across(SayIn(what, with), SayIn.serializer(), String.serializer(), ::say)
 
-    /**
-     * The check of the connection, as the Windows app makes it: [lidarrVersion], and if the
-     * answer is that a sign-in is needed, [gateFind] for which.
-     */
-    suspend fun lidarrCheck(lidarr: LidarrAt): Outcome<Checked> = orBusy { CoreHttp.looking { operation ->
-        over(Of(operation, lidarr), Of.serializer(), Checked.serializer(), ::lidarrCheck)
-    } }
-
-    /** `lidarr::tidy`: an address as it is used, whatever was typed around it. */
-    fun lidarrTidy(address: String): String = across(address, String.serializer(), String.serializer(), ::lidarrTidy)
-
-    /** `lidarr::host`: the host an address is on, which is what a key belongs to. */
-    fun lidarrHost(address: String): String = across(address, String.serializer(), String.serializer(), ::lidarrHost)
-
-    /** `lidarr::mask`: a key as it may be shown. */
-    fun lidarrMask(key: String): String = acrossPrivately(key, String.serializer(), String.serializer(), ::lidarrMask)
-
-    /** `gate::Found::host`: the sign-in service's name, for showing. */
-    fun gateHost(service: String): String = across(service, String.serializer(), String.serializer(), ::gateHost)
-
-    @Serializable
-    private class RequestIn(val operation: Long, val lidarr: LidarrAt, val place: Long, val wanted: Offer)
-
-    /**
-     * `Lidarr::request`, for an offer handed over whole: puts an album (or an EP, a single,
-     * a soundtrack) on Lidarr's list and has Lidarr start looking for it. Can take a minute
-     * and a half. Stopped, it still puts back what it changed on Lidarr to do it. **For the
-     * tests of the boundary; the app asks through [request].** The way back is written
-     * down by `place`'s keeper, as for every request.
-     */
-    internal suspend fun lidarrRequest(lidarr: LidarrAt, place: Long, wanted: Offer): Outcome<Boolean> = orBusy { CoreHttp.seenThrough { operation ->
-        over(RequestIn(operation, lidarr, place, wanted), RequestIn.serializer(), Boolean.serializer(), ::lidarrRequest)
-    } }
-
-    /** `Lidarr::pending`: what is on its way, those being fetched first. */
-    suspend fun lidarrPending(lidarr: LidarrAt): Outcome<List<Pending>> = orBusy { CoreHttp.looking { operation ->
-        over(Of(operation, lidarr), Of.serializer(), ListSerializer(Pending.serializer()), ::lidarrPending)
-    } }
-
     @Serializable
     private class CancelIn(override val operation: Long, override val lidarr: LidarrAt, val id: Long, val album: String = "") : LidarrCall
 
-    /** `Lidarr::cancel`: takes an album off Lidarr's list ([Pending.id]). */
-    suspend fun lidarrCancel(lidarr: LidarrAt, id: Long): Outcome<Boolean> = orBusy { CoreHttp.changing { operation ->
-        over(CancelIn(operation, lidarr, id), CancelIn.serializer(), Boolean.serializer(), ::lidarrCancel)
-    } }
-
-    /** [lidarrCancel], **begun and not waited for** (see [request]): whoever begins it must
-     *  then forget, here, what Lidarr has taken off its list, whoever has gone away
-     *  meanwhile. */
     internal fun cancelling(lidarr: LidarrAt, id: Long, album: String = ""): CoreHttp.Begun<Outcome<Boolean>> = CoreHttp.changingThrough { operation ->
         over(CancelIn(operation, lidarr, id, album), CancelIn.serializer(), Boolean.serializer(), ::lidarrCancel)
     }
@@ -779,45 +580,10 @@ object Core {
     // holds what has been offered while the connection lasts and the three things the
     // library reads at the moment it needs them, set here whenever they change.
 
-    /**
-     * A connection to Lidarr begins: its place, under the number handed back.
-     *
-     * `wayBack` is **who writes down what must be put back on Lidarr** for this place (see
-     * [CoreHttp.wayBackKeptBy]): the library writes it before it changes an artist's
-     * setting, and changes nothing if it is told it couldn't be written. With nobody to
-     * write it (the default), nothing that needs one is changed.
-     */
-    fun placeOpen(wayBack: (batch: ByteArray?, surely: Boolean) -> Boolean = { _, _ -> false }): Long =
-        across(true, Boolean.serializer(), Long.serializer(), ::placeOpen).also { CoreHttp.wayBackKeptBy(it, wayBack) }
+    fun placeOpen(): Long = across(true, Boolean.serializer(), Long.serializer(), ::placeOpen)
 
-    /** The connection is over: what was offered while it lasted is forgotten. */
     fun placeClose(place: Long) {
         across(place, Long.serializer(), Boolean.serializer(), ::placeClose)
-        CoreHttp.wayBackForgotten(place)
-    }
-
-    @Serializable
-    private class PlaceWaysIn(val place: Long, val written: String)
-
-    /** `bulk::Job::load`: what an earlier run wrote down of changes to Lidarr still to be
-     *  put back (`asking.json`, as it reads), taken up as the connection begins. False if
-     *  the library can make nothing of it. */
-    fun placeWays(place: Long, written: String): Boolean = across(PlaceWaysIn(place, written), PlaceWaysIn.serializer(), Boolean.serializer(), ::placeWays)
-
-    /** `bulk::Job::unfinished`: whether anything written down is still to be put back **on
-     *  this Lidarr**. What is written down for another Lidarr is not, and is left as it is. */
-    fun waysLeft(lidarr: LidarrAt, place: Long): Boolean = acrossPrivately(PageIn(0, lidarr, place, ""), PageIn.serializer(), Boolean.serializer(), ::waysLeft)
-
-    /**
-     * `bulk::Job::work_through`: **puts back what an earlier run left changed on this
-     * Lidarr**, and crosses it off. It waits for Lidarr to have finished with the artist,
-     * looking every few seconds, so it can take minutes. **Begun, not waited for**:
-     * stopped, what it had not put back is still written down, and `done` is how it ended
-     * once the library's worker has ended. The value is whether nothing is left for this
-     * Lidarr.
-     */
-    internal fun putBack(lidarr: LidarrAt, place: Long): CoreHttp.Begun<Outcome<Boolean>> = CoreHttp.puttingBack { operation ->
-        over(PageIn(operation, lidarr, place, ""), PageIn.serializer(), Boolean.serializer(), ::putBack)
     }
 
     @Serializable
@@ -827,14 +593,6 @@ object Core {
      *  main thread.) */
     fun placeLibrary(place: Long, library: LibraryLists) {
         across(PlaceLibraryIn(place, library), PlaceLibraryIn.serializer(), Boolean.serializer(), ::placeLibrary)
-    }
-
-    @Serializable
-    private class PlaceAskedIn(val place: Long, val asked: List<Asked>)
-
-    /** What has been asked for, as the phone kept it: handed over as the connection begins. */
-    fun placeAsked(place: Long, asked: List<Asked>) {
-        across(PlaceAskedIn(place, asked), PlaceAskedIn.serializer(), Boolean.serializer(), ::placeAsked)
     }
 
     @Serializable
@@ -937,18 +695,6 @@ object Core {
     }
 
     @Serializable
-    private class NotedIn(val place: Long, val album: String, val title: String, val artist: String, val song: String, val now: Long)
-
-    /**
-     * Once Lidarr has an album on its list: the note of it, put with the rest
-     * (`requests::asked_for`, `asked::put`). The answer is everything asked for, **to be
-     * kept; only once it is kept is the offer marked** ([marked]): the order the library
-     * asks of every app.
-     */
-    fun noted(place: Long, album: String, title: String, artist: String, song: String, now: Long): List<Asked> =
-        across(NotedIn(place, album, title, artist, song, now), NotedIn.serializer(), ListSerializer(Asked.serializer()), ::noted)
-
-    @Serializable
     private class MarkedIn(val place: Long, val album: String, val requested: Boolean, val connection: Long)
 
     /** `Offers::mark`: an album has been asked for (or no longer is), so it is shown that
@@ -963,31 +709,6 @@ object Core {
     /** `requests::adding`: the question before Lidarr is set to keep track of an artist, its
      *  heading and its text; `open` is how many of their albums could be asked for. */
     fun adding(name: String, open: Int): Pair<String, String> = across(AddingIn(name, open), AddingIn.serializer(), TwoNames, ::adding)
-
-    @Serializable
-    private class ForgetIn(val place: Long, val album: String, val title: String, val artist: String)
-
-    /** `asked::forget`: stops watching for an album that has been taken off Lidarr's list,
-     *  **by what it is**: Lidarr's own name for it (`album`) where both have one, and
-     *  otherwise its title and who it is by. */
-    fun askedForget(place: Long, title: String, artist: String, album: String = ""): AskedChange =
-        across(ForgetIn(place, album, title, artist), ForgetIn.serializer(), AskedChange.serializer(), ::askedForget)
-
-    @Serializable
-    private class NowIn(val place: Long, val now: Long)
-
-    /** `asked::tidy`: drops what has been listed long enough, and what has been waited for
-     *  too long. */
-    fun askedTidy(place: Long, now: Long): AskedChange = across(NowIn(place, now), NowIn.serializer(), AskedChange.serializer(), ::askedTidy)
-
-    /** Looks through the phone's copy of the library (as last handed over) for what was
-     *  asked for and is still awaited, marks what is there now, and says which are news.
-     *  Asks nobody. */
-    fun askedArrivals(place: Long, now: Long): Arrivals = across(NowIn(place, now), NowIn.serializer(), Arrivals.serializer(), ::askedArrivals)
-
-    /** `requests::arrived_news`: what to say of albums that were asked for and have arrived
-     *  (their notes as they were when that was found); empty for none. Asks nobody. */
-    fun arrivedNews(told: List<Asked>): String = across(told, ListSerializer(Asked.serializer()), String.serializer(), ::arrivedNews)
 
     /** A song of the library's, as far as choosing favourites needs it. */
     @Serializable
@@ -1079,34 +800,13 @@ object Core {
     internal fun wireProbeSeenThrough(probe: Probe): CoreHttp.Begun<Outcome<Probed>> = CoreHttp.seeingThrough(probing(probe))
 
     @JvmStatic private external fun wire(wire: Any)
-    @JvmStatic private external fun gateFind(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateLink(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateParam(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateFinish(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateOpen(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateClose(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateGiveUp(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrVersion(input: ByteArray): ByteArray?
     @JvmStatic private external fun say(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrCheck(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrTidy(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrHost(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrMask(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateHost(input: ByteArray): ByteArray?
-    @JvmStatic private external fun gateRefused(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrOrigin(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrRequest(input: ByteArray): ByteArray?
     @JvmStatic private external fun addArtist(input: ByteArray): ByteArray?
-    @JvmStatic private external fun placeWays(input: ByteArray): ByteArray?
-    @JvmStatic private external fun waysLeft(input: ByteArray): ByteArray?
-    @JvmStatic private external fun putBack(input: ByteArray): ByteArray?
-    @JvmStatic private external fun lidarrPending(input: ByteArray): ByteArray?
     @JvmStatic private external fun lidarrCancel(input: ByteArray): ByteArray?
     @JvmStatic private external fun albumTracks(input: ByteArray): ByteArray?
     @JvmStatic private external fun placeOpen(input: ByteArray): ByteArray?
     @JvmStatic private external fun placeClose(input: ByteArray): ByteArray?
     @JvmStatic private external fun placeLibrary(input: ByteArray): ByteArray?
-    @JvmStatic private external fun placeAsked(input: ByteArray): ByteArray?
     @JvmStatic private external fun placeSingles(input: ByteArray): ByteArray?
     @JvmStatic private external fun pageSearch(input: ByteArray): ByteArray?
     @JvmStatic private external fun pageArtist(input: ByteArray): ByteArray?
@@ -1115,16 +815,11 @@ object Core {
     @JvmStatic private external fun pageOnTheirWay(input: ByteArray): ByteArray?
     @JvmStatic private external fun asking(input: ByteArray): ByteArray?
     @JvmStatic private external fun request(input: ByteArray): ByteArray?
-    @JvmStatic private external fun noted(input: ByteArray): ByteArray?
     @JvmStatic private external fun marked(input: ByteArray): ByteArray?
     @JvmStatic private external fun adding(input: ByteArray): ByteArray?
-    @JvmStatic private external fun askedForget(input: ByteArray): ByteArray?
-    @JvmStatic private external fun askedTidy(input: ByteArray): ByteArray?
-    @JvmStatic private external fun askedArrivals(input: ByteArray): ByteArray?
     @JvmStatic private external fun discoverFavourites(input: ByteArray): ByteArray?
     @JvmStatic private external fun discoverLook(input: ByteArray): ByteArray?
     @JvmStatic private external fun discoverKept(input: ByteArray): ByteArray?
-    @JvmStatic private external fun arrivedNews(input: ByteArray): ByteArray?
     @JvmStatic private external fun wireProbe(input: ByteArray): ByteArray?
     @JvmStatic private external fun find(input: ByteArray): ByteArray?
     @JvmStatic private external fun settle(input: ByteArray): ByteArray?
@@ -1159,6 +854,7 @@ object Core {
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusSharing(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusListening(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusStats(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusJournal(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusDiagnostics(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusStandIn(input: ByteArray): ByteArray?

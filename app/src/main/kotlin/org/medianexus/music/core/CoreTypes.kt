@@ -240,55 +240,21 @@ sealed interface Outcome<out T> {
     data object Stopped : Outcome<Nothing>
 }
 
-/**
- * What a call to Lidarr is made with: where it is, its key, and the sign-in in front of it
- * if there is one (the number [Core.gateOpen] gave). Never printed: its key is a secret.
- *
- * `origin` is **the place the key was given for** ([Core.lidarrPlace]): a request with the
- * key in it is sent there and nowhere else, whatever is made of `address`. Whoever keeps a
- * key keeps this with it and hands over what was kept; left out, it is the place `address`
- * itself is.
- */
+/** One checked session and the endpoint identity attached to its offers. */
 @Serializable
-class LidarrAt(
-    val address: String, val key: String, val session: Long? = null, val origin: String? = Core.lidarrPlace(address),
-    /** Which connection this is, by the app's own count of them (it moves whenever the
-     *  address, the key or the sign-in changes). Whatever is done with this takes what the
-     *  connection has been offered **by this number**, on the Rust side, so that an
-     *  operation's Lidarr and its offers are always one connection's. */
-    val connection: Long = 0,
-    /** The place of the music server of the account this is for ([CoreHttp.originOf] of its
-     *  address): nothing of requests is sent there, but Lidarr's own API if this very
-     *  address is on it. Null where there is none to speak of (a test). */
-    val home: String? = null,
-    private val nexus: kotlinx.serialization.json.JsonObject? = null,
+class LidarrAt private constructor(
+    val connection: Long,
+    private val home: String?,
+    private val nexus: kotlinx.serialization.json.JsonObject,
 ) {
     @kotlinx.serialization.Transient
-    internal var feature: org.medianexus.music.nexus.FeatureEndpoint? = null
-
-    @kotlinx.serialization.Transient
-    internal var direct: org.medianexus.music.nexus.FeatureEndpoint? = null
-
-    override fun toString(): String = "LidarrAt"
+    private var endpoint: org.medianexus.music.nexus.FeatureEndpoint? = null
+    internal val feature get() = checkNotNull(endpoint)
 
     internal companion object {
         fun server(endpoint: org.medianexus.music.nexus.FeatureEndpoint, connection: Long, home: String?) =
-            LidarrAt("", "", origin = null, connection = connection, home = home, nexus = endpoint.scope.wire).also {
-                it.feature = endpoint
-            }
+            LidarrAt(connection, home, endpoint.scope.wire).also { it.endpoint = endpoint }
     }
-}
-
-/** Where the sign-in service in front of Lidarr is, and the name it knows that sign-in by
- *  (the core's `gate::Found`). Neither is a secret. */
-@Serializable
-data class SignInDoor(val service: String, val client: String)
-
-/** What a finished sign-in leaves behind (`gate::SignedIn`): the token to keep, and who
- *  signed in, for showing (may be empty). Never printed: the token is a secret. */
-@Serializable
-class SignedIn(val token: String, val name: String) {
-    override fun toString(): String = "SignedIn"
 }
 
 /** An album that could be asked for, as Lidarr and MusicBrainz both describe one (`Offer`):
@@ -311,10 +277,3 @@ data class Pending(val id: Long, val title: String, val artist: String, val prog
 /** A song on an album, by name only (`musicbrainz::TrackName`). */
 @Serializable
 data class TrackName(val title: String, val seconds: Int, val disc: Int, val number: Int)
-
-/** What asking Lidarr whether it is there came to ([Core.lidarrCheck]): its `version` if it
- *  answered as itself; otherwise `why`, the library's sentence, with the sign-in that
- *  answered in its place if that is why and one was found (`door`), or why what is in front
- *  of Lidarr couldn't be made out (`doorWhy`). */
-@Serializable
-data class Checked(val version: String? = null, val why: String = "", val door: SignInDoor? = null, val doorWhy: String? = null)

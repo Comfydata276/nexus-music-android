@@ -115,7 +115,7 @@ class Navigator private constructor(saved: Saved?) {
         mutableStateListOf<Place>().apply {
             // (A history saved by a build with pages this one doesn't have, requests' or jams',
             // comes back without them: never a blank page in their place.)
-            addAll(saved?.stacks?.get(tab)?.filter { exists(it.route) }?.takeIf { it.isNotEmpty() } ?: listOf(Place(tab.root, next++)))
+            addAll(saved?.stacks?.get(tab)?.takeIf { it.isNotEmpty() } ?: listOf(Place(tab.root, next++)))
         }
     }
 
@@ -130,7 +130,6 @@ class Navigator private constructor(saved: Saved?) {
 
     fun open(route: Route) {
         // No way to requests in a build where they don't exist.
-        if (!exists(route)) return
         motion = Motion.PUSH
         stacks.getValue(tab) += Place(route, next++)
     }
@@ -158,15 +157,19 @@ class Navigator private constructor(saved: Saved?) {
         }
     }
 
+    /** Clear revoked Requests routes from every tab. Returns whether the current page moved. */
+    fun removeRequests(): Boolean {
+        val moved = visible.lastOrNull()?.route?.let(::isRequests) == true
+        if (moved) motion = Motion.POP
+        stacks.values.forEach { stack -> stack.removeAll { isRequests(it.route) } }
+        return moved
+    }
+
+    private fun isRequests(route: Route): Boolean =
+        route == Route.Requests || route is Route.OutsideAlbum || route is Route.OutsideArtist
+
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
-
-        /** Whether this build has the page: requests' only with requests
-         *  (requests/RequestsBuild). */
-        fun exists(route: Route): Boolean = when (route) {
-            is Route.OutsideArtist, is Route.OutsideAlbum, Route.Requests -> org.medianexus.music.requests.RequestsBuild.on
-            else -> true
-        }
 
         /** Kept through the activity being rebuilt and the process being stopped. A saved
          *  history that no longer reads is dropped for a fresh one. */

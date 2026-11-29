@@ -83,7 +83,11 @@ internal fun NexusAccount(graph: Graph) {
         TextButton(stringResource(R.string.allow), onClick = { ask(null) })
     }
 
-    ListeningSetting(nexus)
+    val requests by graph.requestsRouter.access.collectAsStateWithLifecycle()
+    if (requests.disabled && requests.scope?.person == graph.accounts.state.value?.account?.nexusPerson) {
+        BasicText(org.medianexus.music.requests.RequestsWords["disabled"], Modifier.padding(vertical = 6.dp),
+            style = Theme.type.rowDetail.copy(color = colors.muted))
+    }
 
     val liveSupported by nexus.liveSupported.collectAsStateWithLifecycle()
     if (graph.phoneLink != null && liveSupported) {

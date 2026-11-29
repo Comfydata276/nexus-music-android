@@ -242,67 +242,16 @@ class Graph(
      *  the person's other devices have changed) runs while this is true and not otherwise. */
     val front = kotlinx.coroutines.flow.MutableStateFlow(false)
 
-    /**
-     * Whether the app's own screen is **the one in front**: resumed, not merely started (an
-     * activity that is visible and paused, under a dialog of another app's or beside it in
-     * a split screen, is not). A sign-in's code is traded for its token only then (see
-     * `requests/Requests.kt`): the activity says, as it is resumed and paused.
-     */
+    /** Paused activities and a locked display cannot admit a Requests or stats read. */
     val resumed = kotlinx.coroutines.flow.MutableStateFlow(false)
 
-    /**
-     * What owns each account's requests, **for the life of the process** (see
-     * `requests/RequestsOwners`): made the first time an account with its requests switched
-     * on is signed in to, or the toggle is turned on, in a build that has requests; never
-     * otherwise. Its work is the app's own, not an account's.
-     */
-    internal val requestsRouter = org.medianexus.music.requests.RequestsRouter()
+    internal fun interactive(): Boolean = app.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
 
-    private val requestsOwners: org.medianexus.music.requests.RequestsOwners by lazy {
-        // With offline mode switched on by hand nothing is asked of Lidarr or the services
-        // beside it either, and each call says so in the library's sentence ("Couldn't
-        // reach Lidarr. Offline mode is on.").
-        org.medianexus.music.core.CoreHttp.unsent = { if (watch.state.value.manual) context.getString(R.string.requests_offline) else null }
-        val afterwards: (suspend () -> Unit) -> Unit = { work -> scope.launch { work() } }
-        // (Beside the saved password, out of backups; a folder for each account.)
-        val secretsOf: (org.medianexus.music.store.Account) -> org.medianexus.music.requests.RequestsSecrets = { account ->
-            org.medianexus.music.requests.RequestsSecrets(java.io.File(context.noBackupFilesDir, "requests/${account.key}"), passwordBox, account.server, account.username)
-        }
-        org.medianexus.music.requests.RequestsOwners(
-            scope,
-            router = requestsRouter,
-            make = { account, sources, here, switched ->
-                // (An account's own work, for as long as the process: a failure in it is
-                // that account's requests', and nobody else's.)
-                val work = kotlinx.coroutines.CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob(scope.coroutineContext[kotlinx.coroutines.Job]))
-                val requests = org.medianexus.music.requests.Requests(
-                    account, work, secretsOf(account),
-                    afterwards = afterwards,
-                    comeBack = { org.medianexus.music.requests.BrowserTab.comeBack(context.applicationContext) },
-                    awake = { org.medianexus.music.requests.SignInService.hold(context) },
-                    // (The last attempt, and the last that failed, each with the network it was
-                    // made on: a success afterwards does not wipe the failure.)
-                    trace = { line, failed ->
-                        // (Before the long last part, so that the cut at 300 characters can't take it.)
-                        val network = "; network: ${transportNow(context)}"
-                        val long = line.indexOf("; last request:")
-                        val on = if (long < 0) line + network else line.substring(0, long) + network + line.substring(long)
-                        diagnostics.replacing(org.medianexus.music.requests.Trace.PREFIX, on)
-                        if (failed) diagnostics.replacing(org.medianexus.music.requests.Trace.FAILED_PREFIX, on.replaceFirst(org.medianexus.music.requests.Trace.PREFIX, org.medianexus.music.requests.Trace.FAILED_PREFIX))
-                    },
-                    local = org.medianexus.music.requests.AppLocalGate(localAccess) { transportNow(context).let { it == "Wi-Fi" || it == "Ethernet" } },
-                    note = { diagnostics.note(it) },
-                    // (A sign-in is finished only with the app's own screen in front: resumed.)
-                    front = resumed,
-                    switched = switched,
-                    nexusRoute = { requestsRouter.forAccount(account) },
-                )
-                requests to org.medianexus.music.requests.RequestsPages.of(requests, work, account.dirs.data, sources, here, note = { diagnostics.note(it) }, afterwards = afterwards)
-            },
-            note = { diagnostics.note(it) },
-            holds = { account -> secretsOf(account).exist() },
-        )
-    }
+    internal val requestsRouter = org.medianexus.music.requests.RequestsRouter(resumed, ::interactive)
+
+    internal val requestsUpgrade = org.medianexus.music.requests.RequestsUpgrade(
+        context.filesDir, context.cacheDir, context.noBackupFilesDir,
+    )
 
     /** What belongs to whoever is signed in: their library, covers, likes, downloads and
      *  queue. */
@@ -323,7 +272,7 @@ class Graph(
                 inUse = { org.medianexus.music.downloads.DownloadKeeper.visible || playing },
                 settingsStore = settings,
                 front = front,
-                requests = { requestsOwners },
+                requests = requestsRouter,
                 quality = quality,
             ).also { wiring ->
                 nexus?.let { driver ->
@@ -418,18 +367,26 @@ class Graph(
             scope.launch { accounts.state.collect { made.sharingWaitingChanged() } }
             scope.launch { network.defaultRoute.drop(1).collect { made.liveRouteChanged() } }
         }
-        if (org.medianexus.music.requests.RequestsBuild.on) {
-            org.medianexus.music.core.CoreHttp.directRequests = requestsRouter::directEndpoint
-            scope.launch { requestsRouter.follow(made) }
-        }
-        // **While a sign-in is under way the app keeps its standing** (6.4): out of sight behind
-        // another app (a password manager, the system's settings), Android freezes it within a
-        // minute, and the answer would wait unread. The same short foreground hold as Lidarr's
-        // sign-in, let go of the moment the try has ended.
         scope.launch {
-            var held: org.medianexus.music.requests.Requests.Hold? = null
+            if (!requestsUpgrade.run()) diagnostics.note("Earlier Requests cleanup will be retried.")
+        }
+        scope.launch { requestsRouter.follow(made) }
+        scope.launch {
+            var prefetched: org.medianexus.music.nexus.AppScope? = null
+            combine(made.appSession, resumed) { session, visible ->
+                session?.takeIf { visible && it.verified && !it.offline && it.statsOverview }
+            }.distinctUntilChanged().collectLatest { session ->
+                if (session != null && session.scope != prefetched && interactive()) {
+                    made.listening.prefetch(session.scope)
+                    prefetched = session.scope
+                }
+            }
+        }
+        // Keep the process available while the Nexus sign-in completes.
+        scope.launch {
+            var held: org.medianexus.music.requests.SignInService.Hold? = null
             made.shown.map { it?.signIn?.state == "working" }.distinctUntilChanged().collect { working ->
-                if (working && held == null) held = org.medianexus.music.requests.SignInService.hold(app, org.medianexus.music.requests.SignInService.For.NEXUS)
+                if (working && held == null) held = org.medianexus.music.requests.SignInService.hold(app)
                 if (!working) {
                     held?.release?.invoke()
                     held = null
