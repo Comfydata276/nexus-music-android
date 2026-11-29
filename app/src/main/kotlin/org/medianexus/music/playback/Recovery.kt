@@ -5,15 +5,8 @@ import androidx.media3.common.Player
 /** The rules for carrying on when something goes wrong, kept apart from the player so they
  *  can be tested on their own. */
 object Recovery {
-    /**
-     * Whether playback carries on when the app is swiped away from the recent apps. Only a
-     * pause by the person ends it. It carries on if it is playing; if it is buffering; if it
-     * has given way for a moment to a navigation prompt or a call (the player still means
-     * to play: Media3's own rule asks "is it playing right now?", which is no for all of
-     * these, and stops the music for good); and if it is waiting for the server to come back.
-     */
-    fun carriesOnWhenSwipedAway(playWhenReady: Boolean, playbackState: Int, waitingForServer: Boolean): Boolean =
-        playWhenReady && (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING || waitingForServer)
+    /** A connected car controls playback even after the phone task is dismissed. */
+    fun carriesOnWhenSwipedAway(carConnected: Boolean): Boolean = carConnected
 
     /**
      * Whether a playback error, met while a song's **downloaded file** was playing, can be

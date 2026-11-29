@@ -98,21 +98,9 @@ class AccessTest {
     // ---- Carrying on ---------------------------------------------------------------------------
 
     @Test
-    fun swipingTheAppAwayOnlyStopsMusicThatWasPaused() {
-        fun carriesOn(playWhenReady: Boolean, state: Int, waiting: Boolean = false) = Recovery.carriesOnWhenSwipedAway(playWhenReady, state, waiting)
-        assertTrue(carriesOn(true, Player.STATE_READY))
-        // Buffering, and silent for a navigation prompt or a call (still READY, still meaning
-        // to play): Media3 asks "is it sounding right now?" and would stop both for good.
-        assertTrue(carriesOn(true, Player.STATE_BUFFERING))
-        // Waiting for the server to come back.
-        assertTrue(carriesOn(true, Player.STATE_IDLE, waiting = true))
-        // Paused by the person, at whatever stage.
-        assertFalse(carriesOn(false, Player.STATE_READY))
-        assertFalse(carriesOn(false, Player.STATE_BUFFERING))
-        assertFalse(carriesOn(false, Player.STATE_IDLE, waiting = true))
-        // Nothing going on at all.
-        assertFalse(carriesOn(true, Player.STATE_IDLE))
-        assertFalse(carriesOn(true, Player.STATE_ENDED))
+    fun swipingTheAppAwayOnlyKeepsPlaybackForAConnectedCar() {
+        assertTrue(Recovery.carriesOnWhenSwipedAway(carConnected = true))
+        assertFalse(Recovery.carriesOnWhenSwipedAway(carConnected = false))
     }
 
     @Test

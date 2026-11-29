@@ -9,6 +9,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -76,6 +78,11 @@ internal class NexusRecording(
 
     fun scopeFor(person: String): JournalScope? = scope()?.takeIf { it.person == person }
 
+    /** The local queue can rejoin a play which the journal had actually written. */
+    suspend fun continuation(scope: JournalScope, songId: String): EventId? = withContext(Dispatchers.IO) {
+        journal.continuation(scope, songId)
+    }
+
     fun capture(data: Listening, scope: JournalScope? = scope(), at: Long = wall()): EventId? {
         if (scope == null) return null
         val id = journal.takeId(positionOnly = data is Listening.Position) ?: return null
@@ -140,6 +147,14 @@ internal data class JournalScope(val backend: JsonPrimitive, val number: JsonPri
 internal data class EventId(private val high: Long, private val low: Long) {
     fun wire() = high.toULong().toString(16).padStart(16, '0') + low.toULong().toString(16).padStart(16, '0')
 
+    companion object {
+        fun fromWire(text: String): EventId? {
+            if (text.length != 32) return null
+            val high = text.substring(0, 16).toULongOrNull(16) ?: return null
+            val low = text.substring(16).toULongOrNull(16) ?: return null
+            return EventId(high.toLong(), low.toLong())
+        }
+    }
 }
 
 internal data class Captured(val scope: JournalScope, val id: EventId, val at: Long, val data: Listening) {
@@ -494,6 +509,14 @@ internal class ListeningJournal(
         lastSentAt = now
         lastSent = summary
         emit?.invoke(recordingEvent("events_waiting", summary))
+    }
+
+    fun continuation(scope: JournalScope, songId: String): EventId? = safe {
+        val result = call("continuation", buildJsonObject {
+            put("scope", scope.wire())
+            put("song_id", songId)
+        })
+        (result as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(EventId::fromWire)
     }
 
     private fun call(name: String, body: JsonObject): JsonElement = port(buildJsonObject {
