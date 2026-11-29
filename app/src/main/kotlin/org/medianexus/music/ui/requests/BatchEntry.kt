@@ -23,10 +23,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import org.medianexus.music.R
 import org.medianexus.music.ui.parts.TextButton
+import org.medianexus.music.ui.parts.Toggle
 import org.medianexus.music.ui.theme.Theme
 
 @Composable
-internal fun BatchEntry(close: () -> Unit, submit: (String) -> Unit) {
+internal fun BatchEntry(
+    includeSingles: Boolean,
+    savingPreference: Boolean,
+    setSingles: (Boolean) -> Unit,
+    close: () -> Unit,
+    submit: (String) -> Unit,
+) {
     val state = remember { TextFieldState() }
     val title = stringResource(R.string.nexus_batch_request)
     val labels = stringResource(R.string.nexus_batch_lines)
@@ -45,10 +52,15 @@ internal fun BatchEntry(close: () -> Unit, submit: (String) -> Unit) {
                 cursorBrush = SolidColor(Theme.colors.accentBright),
                 lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 4, maxHeightInLines = 8),
             )
+            val singles = stringResource(R.string.nexus_batch_singles)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                BasicText(singles, Modifier.weight(1f), style = Theme.type.rowDetail.copy(color = Theme.colors.text))
+                Toggle(includeSingles, setSingles, singles, enabled = !savingPreference)
+            }
             Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(stringResource(R.string.cancel), onClick = close)
                 TextButton(stringResource(R.string.nexus_batch_send), primary = true,
-                    enabled = state.text.isNotBlank(), onClick = { submit(state.text.toString()) })
+                    enabled = state.text.isNotBlank() && !savingPreference, onClick = { submit(state.text.toString()) })
             }
         }
     }

@@ -77,6 +77,10 @@ enum Observation {
     Open { version: String },
     Start {
         song_id: String, title: String, artist: String, album: String,
+        #[serde(default)]
+        genre_names: Vec<String>,
+        #[serde(default)]
+        legacy_genre: String,
         from: events::PlayedFrom, began: events::Began, sound: events::Sound, position_ms: u32,
     },
     Stop {
@@ -96,8 +100,11 @@ impl Observation {
     fn kind(self) -> io::Result<Kind> {
         Ok(match self {
             Self::Open { version: app } => Kind::Open { version: version(&app), device: DeviceKind::Phone },
-            Self::Start { song_id, title, artist, album, from, began, sound, position_ms } =>
-                Kind::Start { song_id, title, artist, album, from, began, sound, position_ms },
+            Self::Start { song_id, title, artist, album, genre_names, legacy_genre, from, began, sound, position_ms } =>
+                Kind::Start {
+                    song_id, title, artist, album, from, began, sound, position_ms,
+                    genres: events::recorded_genres(genre_names.iter().map(String::as_str), &legacy_genre),
+                },
             Self::Stop { start, position_ms, duration_ms, heard_ms, why } =>
                 Kind::Stop { start: id(&start)?, position_ms: Some(position_ms), duration_ms, heard_ms: Some(heard_ms), why },
             Self::Pause { start, position_ms } => Kind::Pause { start: id(&start)?, position_ms },

@@ -2,6 +2,7 @@ package org.medianexus.music.store
 
 import java.io.IOException
 import org.medianexus.music.net.Credit
+import org.medianexus.music.net.ItemGenre
 import org.medianexus.music.net.ReplayGain
 import org.medianexus.music.net.Song
 
@@ -29,6 +30,8 @@ class SongTable private constructor(
     /** The text songs share, by number. */
     private val texts: Array<String>,
     private val credits: Array<List<Credit>>,
+    private val genres: Array<List<ItemGenre>>,
+    private val genreRefs: IntArray,
     /** Numbers into [texts], [TEXTS] to a song. */
     private val textRefs: IntArray,
     /** [NUMBERS] to a song. */
@@ -102,6 +105,7 @@ class SongTable private constructor(
             samplingRate = numbers[n + SAMPLING_RATE],
             bitDepth = numbers[n + BIT_DEPTH],
             genre = texts[textRefs[t + GENRE]],
+            genres = genres[genreRefs[i]],
             starred = if (times[i * TIMES + STARRED] == NO_TIME && starred.isEmpty()) null else starred,
             created = timeText(i, CREATED),
             playCount = numbers[n + PLAY_COUNT],
@@ -133,6 +137,12 @@ class SongTable private constructor(
                 writeText(out, credit.name)
             }
         }
+        out.count(genres.size)
+        for (list in genres) {
+            out.count(list.size)
+            for (genre in list) writeText(out, genre.name)
+        }
+        for (i in 0 until size) out.int(genreRefs[i])
         for (i in 0 until size) {
             writeText(out, ids[i])
             writeText(out, titles[i])
@@ -161,6 +171,10 @@ class SongTable private constructor(
         private val creditIds = HashMap<List<Credit>, Int>()
         private var credits = arrayOfNulls<List<Credit>>(64)
         private var creditCount = 0
+        private val genreIds = HashMap<List<ItemGenre>, Int>()
+        private var genres = arrayOfNulls<List<ItemGenre>>(64)
+        private var genreRefs = IntArray(INITIAL)
+        private var genreCount = 0
         private var textRefs = IntArray(INITIAL * TEXTS)
         private var numbers = IntArray(INITIAL * NUMBERS)
         private var times = LongArray(INITIAL * TIMES)
@@ -184,11 +198,18 @@ class SongTable private constructor(
             creditCount++
         }
 
+        private fun genresOf(value: List<ItemGenre>): Int = genreIds.getOrPut(value) {
+            if (genreCount == genres.size) genres = genres.copyOf(genreCount * 2)
+            genres[genreCount] = value
+            genreCount++
+        }
+
         private fun room() {
             if (size < ids.size) return
             val grown = ids.size * 2
             ids = ids.copyOf(grown)
             titles = titles.copyOf(grown)
+            genreRefs = genreRefs.copyOf(grown)
             textRefs = textRefs.copyOf(grown * TEXTS)
             numbers = numbers.copyOf(grown * NUMBERS)
             times = times.copyOf(grown * TIMES)
@@ -203,6 +224,7 @@ class SongTable private constructor(
             val i = size
             ids[i] = song.id
             titles[i] = song.title
+            genreRefs[i] = genresOf(song.genres)
             val t = i * TEXTS
             textRefs[t + ALBUM] = text(song.album)
             textRefs[t + ARTIST] = text(song.artist)
@@ -254,6 +276,8 @@ class SongTable private constructor(
             titles.copyOf(size).requireNoNulls(),
             texts.copyOf(textCount).requireNoNulls(),
             credits.copyOf(creditCount).requireNoNulls(),
+            genres.copyOf(genreCount).requireNoNulls(),
+            genreRefs.copyOf(size),
             textRefs.copyOf(size * TEXTS),
             numbers.copyOf(size * NUMBERS),
             times.copyOf(size * TIMES),
@@ -271,7 +295,7 @@ class SongTable private constructor(
         @Suppress("UNCHECKED_CAST")
         fun snapshot(): SongTable = SongTable(
             size, ids as Array<String>, titles as Array<String>, texts as Array<String>, credits as Array<List<Credit>>,
-            textRefs, numbers, times, gains, HashMap(oddTimes),
+            genres as Array<List<ItemGenre>>, genreRefs, textRefs, numbers, times, gains, HashMap(oddTimes),
         )
     }
 
@@ -332,11 +356,19 @@ class SongTable private constructor(
          * damaged in a way its checksum missed is still never more than refused.
          */
         @Throws(IOException::class)
-        fun read(input: Unpacker): SongTable {
+        fun read(input: Unpacker, withGenres: Boolean = true): SongTable {
             val size = count(input)
             val texts = Array(count(input)) { readText(input) }
             val credits = Array(count(input)) {
                 List(count(input)) { Credit(readText(input), readText(input)) }
+            }
+            val genres = if (withGenres) Array(count(input)) {
+                List(count(input)) { ItemGenre(readText(input)) }
+            } else arrayOf(emptyList())
+            val genreRefs = IntArray(size) {
+                if (!withGenres) 0 else input.int().also { ref ->
+                    if (ref !in genres.indices) throw IOException("damaged: a song names genres that aren't there")
+                }
             }
             val ids = arrayOfNulls<String>(size)
             val titles = arrayOfNulls<String>(size)
@@ -354,7 +386,7 @@ class SongTable private constructor(
             val gains = FloatArray(size * 4) { input.float() }
             val odd = HashMap<Long, String>()
             repeat(count(input)) { odd[input.long()] = readText(input) }
-            return SongTable(size, ids.requireNoNulls(), titles.requireNoNulls(), texts, credits, textRefs, numbers, times, gains, odd)
+            return SongTable(size, ids.requireNoNulls(), titles.requireNoNulls(), texts, credits, genres, genreRefs, textRefs, numbers, times, gains, odd)
         }
 
         /** How many of something follow, refusing a number no library comes near. */

@@ -52,7 +52,6 @@ class CoreHttpTest {
     fun tidy() {
         CoreHttp.publicOnly = true
         closing.forEach { it.close() }
-        CoreHttp.unsent = { null }
         CoreHttp.dress = {}
         CoreHttp.afterStopMillis = 10_000
         CoreHttp.graceMillis = 30_000
@@ -474,6 +473,56 @@ class CoreHttpTest {
         assertEquals(1, busy.asked.size)
     }
 
+    @Test
+    fun `a refusal and a timeout on the public lookup line use words without the address`() {
+        val gone = StandIn { _, _ -> }.also { it.close() }
+        assertEquals(Outcome.Failed("The connection was refused."),
+            probe(Core.Probe(line = "musicbrainz", url = gone.address)))
+        val stalls = standIn { _, reply -> reply.hungUpWithin(5_000) }
+        assertEquals(Outcome.Failed("It didn't answer in time."),
+            probe(Core.Probe(line = "musicbrainz", url = stalls.address, patience = 400)))
+    }
+
+    @Test
+    fun `a public lookup with an unusable address or header never sends`() {
+        val server = standIn { _, reply -> reply.json("{}") }
+        assertEquals(Outcome.Failed("That address isn't one the app can use."),
+            probe(Core.Probe(line = "musicbrainz", url = "music.example:8686/api")))
+        assertEquals(Outcome.Failed("The app couldn't make the request."),
+            probe(Core.Probe(line = "musicbrainz", url = server.address, headers = listOf(listOf("X-Example", "é")))))
+        assertTrue(server.asked.isEmpty())
+    }
+
+    @Test
+    fun `cancelling a public lookup cuts its request without another send`() = runBlocking {
+        val cut = AtomicReference<Boolean?>(null)
+        val server = standIn { _, reply -> cut.set(reply.hungUpWithin(10_000)) }
+        val lookup = launch(Dispatchers.Default) {
+            Core.wireProbe(Core.Probe(line = "musicbrainz", url = "${server.address}/lookup"))
+        }
+        assertTrue(server.awaitAsked { it.target == "/lookup" })
+        val took = elapsed { runBlocking { lookup.cancelAndJoin() } }
+        assertTrue("took $took ms", took < 2_000)
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (cut.get() == null && System.nanoTime() < until) Thread.sleep(10)
+        assertEquals(true, cut.get())
+        assertEquals(listOf("/lookup"), server.asked.map { it.target })
+    }
+
+    @Test
+    fun `an unexpected phone transport error is the library's failure and the next lookup works`() {
+        val server = standIn { _, reply -> reply.json("{}") }
+        val request = Core.Probe(line = "musicbrainz", url = server.address)
+        CoreHttp.dress = { builder ->
+            builder.addInterceptor { throw AssertionError("unexpected test transport failure") }
+        }
+        assertEquals(Outcome.Failed("The app couldn't make the request."), probe(request))
+        assertTrue(server.asked.isEmpty())
+        CoreHttp.dress = {}
+        assertEquals(200, probe(request).got().status)
+        assertEquals("still here", Core.echo("still here"))
+    }
+
     // ---- stopping -------------------------------------------------------------------------------
 
     @Test
@@ -638,9 +687,11 @@ class CoreHttpTest {
     @Test
     fun `the library's calls run on threads kept for them, four at once for looking and two for changing`() = runBlocking {
         val threads = CopyOnWriteArrayList<String>()
-        CoreHttp.unsent = {
-            threads += Thread.currentThread().name
-            null
+        CoreHttp.dress = { builder ->
+            builder.addInterceptor { chain ->
+                threads += Thread.currentThread().name
+                chain.proceed(chain.request())
+            }
         }
         val looks = standIn { _, reply ->
             Thread.sleep(400)

@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
@@ -673,6 +675,138 @@ class SignInTest {
         graph.resumed.value = true
         until { probes.get().takeIf { it == parked + 1 } }
         assertEquals(current, router.forPerson(person))
+    }
+
+    @Test
+    fun historyLifeChangeKeepsRequestsVisibleWhileTheSavedSessionIsBetweenLives() = runBlocking {
+        val holdNextKeep = java.util.concurrent.atomic.AtomicBoolean()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val graph = plainGraph(beforeSeal = {
+            if (holdNextKeep.compareAndSet(true, false)) {
+                entered.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+        })
+        standIn.signIn(app)
+        val nexus = graph.nexus!!
+        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        until { graph.recording.scope() }
+        val away = java.util.concurrent.atomic.AtomicBoolean()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/requests" -> if (away.get()) standIn.feature("requests_away", life = 2)
+                    else standIn.feature("requests_ready")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/grant" -> standIn.feature("granted")
+                "/nexus/api/delete-listening-data" -> {
+                    away.set(true)
+                    holdNextKeep.set(true)
+                    standIn.feature("signed_out", life = 2)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        val scope = until { nexus.appSession.value?.scope }
+        val person = requireNotNull(scope.person)
+        val router = graph.requestsRouter
+        graph.resumed.value = true
+        val endpoint = until { router.forPerson(person) }
+        val deleted = async(Dispatchers.Default) { nexus.listening.delete(scope, PASSWORD) }
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            assertNull(nexus.appSession.value)
+            assertFalse(endpoint.active())
+            withTimeout(3_000) { router.access.first { it.scope?.life == JsonPrimitive(2) } }
+            assertTrue(router.visibleTo(person))
+            assertNull(router.forPerson(person))
+        } finally {
+            release.countDown()
+        }
+        assertTrue(deleted.await() is ListeningResult.Done)
+        withTimeout(10_000) { router.access.first { it.observation == "unavailable" } }
+        assertTrue(router.visibleTo(person))
+        nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        withTimeout(10_000) { router.access.first { it.scope == null } }
+        assertFalse(router.visibleTo(person))
+    }
+
+    @Test
+    fun todayIsPrefetchedOnlyForAForegroundSignIn() {
+        val graph = plainGraph()
+        graph.resumed.value = true
+        val reads = AtomicInteger()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> standIn.feature("hello_overview")
+                "/nexus/api/events/overview" -> {
+                    reads.incrementAndGet()
+                    standIn.feature("overview")
+                }
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/grant" -> standIn.feature("granted")
+                "/nexus/api/delete-listening-data" -> standIn.feature("signed_out", life = 2)
+                else -> standIn.there(request)
+            }
+        }
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        val original = until { driver.listening.pages.value[0]?.scope }
+        driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        until { graph.recording.scope() }
+        assertEquals(1, reads.get())
+        assertTrue(runBlocking { driver.listening.delete(original, PASSWORD) } is ListeningResult.Done)
+        val restored = plainGraph()
+        restored.resumed.value = true
+        val restoredDriver = nexus(restored)
+        val newScope = until { restoredDriver.appSession.value?.takeIf { it.statsOverview }?.scope }
+        Thread.sleep(400)
+        assertEquals(1, reads.get())
+        assertEquals(JsonPrimitive(2), newScope.life)
+        assertTrue(runBlocking { restoredDriver.listening.read(newScope, 0) } is ListeningResult.Done)
+        assertEquals(2, reads.get())
+    }
+
+    @Test
+    fun verifiedVersionTwoNoticeUpgradesAnUnversionedAcknowledgementAndSurvivesRestart() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        graph.nexus!!.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(graph.nexus!!) { it.screen == "signed_in" && it.notice == null }
+        val notices = File(app.noBackupFilesDir, "nexus-notices-seen.json")
+        assertTrue(notices.isFile)
+        notices.writeText("""[{"backend_id":"${BackendStandIn.BACKEND_ID}","account":7}]""")
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/hello") standIn.feature("hello_recording_2")
+            else standIn.there(request)
+        }
+        val upgraded = plainGraph()
+        val driver = nexus(upgraded)
+        val notice = shown(driver) { it.notice?.contains("genres") == true }.notice
+        assertNotNull(upgraded.recording.scope())
+        val stillWaiting = nexus(plainGraph())
+        assertEquals(notice, shown(stillWaiting) { it.notice?.contains("genres") == true }.notice)
+        stillWaiting.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(stillWaiting) { it.screen == "signed_in" && it.notice == null }
+        assertEquals(setOf(JsonPrimitive(1), JsonPrimitive(2)),
+            app.graph.nexusKept.noticesSeen().map { it.jsonObject["version"] }.toSet())
+        val restarted = nexus(plainGraph())
+        until { restarted.appSession.value?.takeIf { it.verified } }
+        assertNull(shown(restarted) { it.screen == "signed_in" }.notice)
+    }
+
+    @Test
+    fun statsProjectsGenreRanksWhenTheServerHasThem() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        val scope = until { driver.appSession.value?.takeIf { it.verified }?.scope }
+        standIn.answer = { standIn.feature("overview_genres") }
+        val tagged = runBlocking { driver.listening.read(scope, 0) } as ListeningResult.Done
+        assertEquals(listOf(ListeningOverview.Rank("", "Fixture genre", "", "", "2")), tagged.value.genres)
+        standIn.answer = { standIn.feature("overview") }
+        val old = runBlocking { driver.listening.read(scope, 0) } as ListeningResult.Done
+        assertTrue(old.value.genres.isEmpty())
     }
 
     @Test

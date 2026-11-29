@@ -142,14 +142,6 @@ internal object CoreHttp {
     /** How long finishing a sign-in may take **in all**, however many requests it makes. */
     @Volatile var signInWholeMillis = 12_000L
 
-    /**
-     * Whether requests may not be sent at all just now, and if so the words for why (the end
-     * of the library's own sentence, as in "Couldn't reach Lidarr. Offline mode is on.").
-     * Set by whoever owns the signed-in account; asked before every request.
-     */
-
-    @Volatile var unsent: () -> String? = { null }
-
     /** For the tests, which stand in for MusicBrainz and ListenBrainz on this machine:
      *  whether those two may be reached only at public addresses. Nothing in the app
      *  changes it. */
@@ -903,14 +895,13 @@ internal object CoreHttp {
     private val endedNow = ThreadLocal<String?>()
 
     private fun sending(asked: Asked): ByteArray {
-        unsent()?.let { return failed(it) }
         val doing: Doing? = if (asked.operation == 0L) null else doings[asked.operation] ?: return stopped
         val nexus = doing?.nexus?.first
         if (asked.line == "lidarr" && (!BuildConfig.DEBUG || nexus != null)) return stopped
         val url = asked.url.toHttpUrlOrNull() ?: return failed(BAD_ADDRESS)
         val permit = nexus?.let { endpoint ->
             if (!endpoint.active() || doing.isStopped) return stopped
-            RequestFence { endpoint.active() && !doing.isStopped && unsent() == null }
+            RequestFence { endpoint.active() && !doing.isStopped }
         }
         when (doing?.allowance()) {
             Doing.REFUSED -> return stopped

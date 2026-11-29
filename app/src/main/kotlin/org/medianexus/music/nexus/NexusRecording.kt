@@ -35,11 +35,13 @@ internal class NexusRecording(
     private val journal: ListeningJournal = ListeningJournal(File(root, "nexus-listening"), wall, port, ::journalLossChanged)
     val diagnostics: CleanDiagnostics = CleanDiagnostics(File(root, "nexus-diagnostics"), version, wall, journal::losses, ::fault)
     private var opened = false
+    @Volatile private var genreScope: JournalScope? = null
 
-    fun publish(saved: JsonObject?, noticeOutstanding: Boolean, emit: RecordingEvent) {
+    fun publish(saved: JsonObject?, noticeOutstanding: Boolean, emit: RecordingEvent, genresAcknowledged: Boolean = false) {
         diagnostics.attach(emit)
         val next = saved?.takeUnless { noticeOutstanding || it["session"] == null || it["session"] == JsonNull }
             ?.let(JournalScope::saved)
+        genreScope = next?.takeIf { genresAcknowledged }
         journal.publish(next, emit)
         if (next != null && !opened) {
             opened = true
@@ -84,7 +86,10 @@ internal class NexusRecording(
     fun capture(data: Listening, scope: JournalScope? = scope(), at: Long = wall()): EventId? {
         if (scope == null) return null
         val id = journal.takeId(positionOnly = data is Listening.Position) ?: return null
-        return id.takeIf { journal.offer(Captured(scope, id, at, data)) }
+        val event = if (data is Listening.Start && scope != genreScope) {
+            data.copy(genreNames = emptyList(), legacyGenre = "")
+        } else data
+        return id.takeIf { journal.offer(Captured(scope, id, at, event)) }
     }
 
     fun search(words: String, person: String, requests: Boolean = false): SearchObservation? {

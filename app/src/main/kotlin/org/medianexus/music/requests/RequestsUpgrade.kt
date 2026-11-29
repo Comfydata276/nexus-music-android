@@ -10,6 +10,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -17,34 +20,45 @@ import org.medianexus.music.core.Core
 import org.medianexus.music.store.writeAtomically
 
 /** Saves the owner-scoped notice before deleting the files it describes. Connection files and
- * sealed credentials are unlinked without opening them or asking Android Keystore for a key. */
+ * sealed credentials are unlinked without opening them or asking Android Keystore for a key.
+ * The batch preference is the only field copied from the old connection file. */
 internal class RequestsUpgrade(
     private val files: File,
     private val cache: File,
     private val privateFiles: File,
 ) {
     @Serializable
-    private data class State(val complete: Boolean = false, val notices: Map<String, String> = emptyMap())
+    private data class State(
+        val complete: Boolean = false,
+        val notices: Map<String, String> = emptyMap(),
+        val batchSingles: Map<String, Boolean> = emptyMap(),
+    )
 
     private val record = File(privateFiles, "requests-upgrade.json")
     private val turn = Mutex()
     private val pending = MutableStateFlow<Map<String, String>>(emptyMap())
     val notices = pending.asStateFlow()
+    private val preferences = MutableStateFlow<Map<String, Boolean>?>(null)
+    val batchSingles = preferences.asStateFlow()
 
     suspend fun run() = onDisk {
         val before = read()
         if (before.complete) {
+            preferences.value = before.batchSingles
             pending.value = before.notices
             return@onDisk
         }
         val accounts = children(File(files, "accounts")).filter(File::isDirectory)
         val next = before.notices.toMutableMap()
+        val singles = before.batchSingles.toMutableMap()
         for (account in accounts) {
             val text = summary(account)
             if (text.isNotBlank() && account.name !in next) next[account.name] = text
+            if (account.name !in singles) previousSingles(account)?.let { singles[account.name] = it }
         }
-        val prepared = State(notices = next)
+        val prepared = State(notices = next, batchSingles = singles)
         if (prepared != before) keep(prepared)
+        preferences.value = singles
 
         val credentials = File(privateFiles, "requests")
         if (credentials.exists() && !credentials.deleteRecursively()) throw IOException()
@@ -67,6 +81,24 @@ internal class RequestsUpgrade(
             keep(current.copy(notices = remaining))
             pending.value = remaining
         }
+    }
+
+    suspend fun setBatchSingles(account: String, include: Boolean) = onDisk {
+        val current = read()
+        val next = current.batchSingles + (account to include)
+        keep(current.copy(batchSingles = next))
+        preferences.value = next
+    }
+
+    private fun previousSingles(account: File): Boolean? {
+        val text = legacyText(account, "requests.json") ?: return null
+        val item = try {
+            Json.parseToJsonElement(text) as? JsonObject
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        val preference = item?.get("singles") as? JsonPrimitive
+        return preference?.takeUnless { it.isString }?.booleanOrNull
     }
 
     private fun summary(dir: File): String {

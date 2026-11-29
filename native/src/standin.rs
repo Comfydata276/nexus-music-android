@@ -99,12 +99,14 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
     call_private(env, input, |given: StandInIn| {
         let count = given.music.as_ref().map(|music| music.count).unwrap_or(given.count);
         match given.kind.as_str() {
-            "hello" | "hello_overview" => {
+            "hello" | "hello_overview" | "hello_recording_2" => {
                 let version = Version::parse("0.2.0").ok_or(BAD)?;
                 let backend = BackendId::from_hex(&given.backend).ok_or(BAD)?;
-                let hello = if given.kind == "hello_overview" {
-                    Hello::new(version, backend, SPEAKS, &["accounts", events::stats::CAPABILITY]).ok_or(BAD)?
-                } else { Hello::for_accounts(version, backend, SPEAKS) };
+                let hello = match given.kind.as_str() {
+                    "hello_overview" => Hello::new(version, backend, SPEAKS, &["accounts", events::stats::CAPABILITY]).ok_or(BAD)?,
+                    "hello_recording_2" => Hello::new(version, backend, SPEAKS, &["accounts", Notice::RECORDING_CAPABILITY]).ok_or(BAD)?,
+                    _ => Hello::for_accounts(version, backend, SPEAKS),
+                };
                 Ok(StandInOut { status: 200, body: hello.to_json().into_bytes() })
             }
             "signed_in" => reply!((|| {
@@ -139,13 +141,18 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 Refusal::TooManyTries(account::Wait::new(12).ok_or(BAD)?),
             ))),
             "password_changed" => reply!((|| Some(Reply::Done { result: PasswordChanged {}, receipt: receipt(&given, count)? }))()),
-            "overview" | "overview_empty" => reply!((|| {
-                let result = if given.kind == "overview" {
+            "overview" | "overview_empty" | "overview_genres" => reply!((|| {
+                let mut result = if given.kind != "overview_empty" {
                     events::stats::Overview {
                         starts: 2, unique_songs: 2, unique_artists: 1, heard_ms: 76_000,
                         ..Default::default()
                     }
                 } else { events::stats::Overview::default() };
+                if given.kind == "overview_genres" {
+                    result.genres.push(events::stats::Rank {
+                        name: "Fixture genre".into(), starts: 2, key: String::new(), detail: String::new(), album: String::new(),
+                    });
+                }
                 Some(Reply::Done { result, receipt: receipt(&given, count)? })
             })()),
             "stats" => reply!((|| {

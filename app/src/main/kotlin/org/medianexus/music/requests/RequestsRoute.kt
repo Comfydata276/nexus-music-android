@@ -61,10 +61,9 @@ class RequestsRouter internal constructor(
         var lastForced = 0L
         var uponReturn = true
         fun now() = System.nanoTime() / 1_000_000
-        combine(nexus.appSession, front, requestsPage, refresh) { session, visible, onPage, asked ->
-            Probe(session, visible, onPage, asked)
-        }.distinctUntilChanged().collectLatest { (session, visible, onPage, forced) ->
-            val scope = session?.scope
+        combine(nexus.requestsScope, nexus.appSession, front, requestsPage, refresh) { scope, session, visible, onPage, asked ->
+            Probe(scope, session, visible, onPage, asked)
+        }.distinctUntilChanged().collectLatest { (scope, session, visible, onPage, forced) ->
             if (scope == null) {
                 selected.value = RequestsAccess()
                 uponReturn = true
@@ -73,7 +72,7 @@ class RequestsRouter internal constructor(
 
             val prior = selected.value.takeIf { it.scope?.sameSession(scope) == true }
             selected.value = RequestsAccess(scope, prior?.decision, prior?.observation, prior?.endpoint?.takeIf { it.scope == scope })
-            if (!visible || !interactive() || session.offline || !session.verified) {
+            if (session == null || session.scope != scope || !visible || !interactive() || session.offline || !session.verified) {
                 uponReturn = true
                 return@collectLatest
             }
@@ -125,6 +124,7 @@ class RequestsRouter internal constructor(
     })
 
     private data class Probe(
+        val scope: AppScope?,
         val session: org.medianexus.music.nexus.AppSession?,
         val visible: Boolean,
         val onPage: Boolean,

@@ -9,6 +9,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.medianexus.music.net.Song
+import org.medianexus.music.net.ItemGenre
 
 /** The packed form's writer never writes what its reader would refuse. */
 class PackedTest {
@@ -19,6 +20,15 @@ class PackedTest {
     private fun roundTrip(table: SongTable): SongTable {
         val out = Packer().also { table.write(it) }
         return SongTable.read(Unpacker(out.bytes, 0, out.size))
+    }
+
+    @Test
+    fun aPackedLibraryKeepsTheOpenSubsonicGenreArrayInOrder() {
+        val tags = listOf(ItemGenre("Rock"), ItemGenre("Jazz"))
+        val restored = roundTrip(table(Song(id = "a", genres = tags), Song(id = "b"), Song(id = "c", genres = tags)))
+        assertEquals(tags, restored.song(0).genres)
+        assertEquals(emptyList<ItemGenre>(), restored.song(1).genres)
+        assertEquals(tags, restored.song(2).genres)
     }
 
     @Test

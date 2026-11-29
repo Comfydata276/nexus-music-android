@@ -61,4 +61,24 @@ class RequestsUpgradeTest {
         assertTrue(reopened.run())
         assertTrue(reopened.notices.value.isEmpty())
     }
+    @Test
+    fun keepsTheOldBatchPreferenceThroughCleanupAndOnlyChangesTheChosenAccount() = runBlocking {
+        val files = temporary.newFolder("files")
+        val cache = temporary.newFolder("cache")
+        val sealed = temporary.newFolder("private")
+        val profile = File(files, "accounts/first").apply { mkdirs() }
+        val legacy = File(profile, "requests.json").apply {
+            writeText("""{"singles":false,"on":true,"address":"http://old.example"}""")
+        }
+        val upgrade = RequestsUpgrade(files, cache, sealed)
+        assertTrue(upgrade.run())
+        assertFalse(legacy.exists())
+        assertEquals(mapOf("first" to false), upgrade.batchSingles.value)
+        assertFalse(File(sealed, "requests-upgrade.json").readText().contains("old.example"))
+        assertTrue(upgrade.setBatchSingles("second", false))
+        assertTrue(upgrade.setBatchSingles("first", true))
+        val reopened = RequestsUpgrade(files, cache, sealed)
+        assertTrue(reopened.run())
+        assertEquals(mapOf("first" to true, "second" to false), reopened.batchSingles.value)
+    }
 }

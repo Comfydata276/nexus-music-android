@@ -67,9 +67,14 @@ data class Song(
      *  it's in "Next in queue", ahead of the rest of whatever list is playing. Left out of
      *  what's written when false, as on Windows. */
     val queued: Boolean = false,
+    val genres: List<ItemGenre> = emptyList(),
 ) {
     val artistLabel: String get() = displayArtist.ifEmpty { artist }
 }
+
+/** An OpenSubsonic genre attached to a song. */
+@Serializable
+data class ItemGenre(val name: String = "")
 
 /** An artist named on a song. */
 @Serializable

@@ -439,7 +439,7 @@ class LibraryCopy(
  */
 internal object CopyFile {
     private const val MAGIC = 0x4E584C43 // "NXLC"
-    private const val VERSION = 1
+    private const val VERSION = 2
     private const val COPY = 1
     // (2 was a page without the server's counts: read as nothing, and fetched again.)
     private const val PAGE = 4
@@ -452,9 +452,9 @@ internal object CopyFile {
         writeArtists(out, copy.artists)
     }
 
-    fun read(file: File): LibrarySnapshot? = readChecked(file, COPY) { input ->
+    fun read(file: File): LibrarySnapshot? = readChecked(file, COPY) { input, version ->
         val stamp = readStamp(input)
-        val songs = SongTable.read(input)
+        val songs = SongTable.read(input, withGenres = version >= 2)
         LibrarySnapshot(songs, readAlbums(input), readArtists(input), stamp, complete = true)
     }
 
@@ -475,12 +475,12 @@ internal object CopyFile {
     }
 
     /** A page, with the note of the fetch it was kept under. */
-    fun readPage(file: File): Pair<CopyStamp, LibraryCopy.Part>? = readChecked(file, PAGE) { input ->
+    fun readPage(file: File): Pair<CopyStamp, LibraryCopy.Part>? = readChecked(file, PAGE) { input, version ->
         val stamp = readStamp(input)
         val page = input.int()
         val asked = LibraryCopy.Asked(SongTable.count(input), SongTable.count(input), SongTable.count(input))
         val returned = LibraryCopy.Asked(SongTable.count(input), SongTable.count(input), SongTable.count(input))
-        val table = SongTable.read(input)
+        val table = SongTable.read(input, withGenres = version >= 2)
         val songs = List(table.size) { table.song(it) }
         // In the order written: albums, then artists.
         val albums = readAlbums(input)
@@ -492,7 +492,7 @@ internal object CopyFile {
         out.int(pageSize)
     }
 
-    fun readBegan(file: File): Pair<CopyStamp, Int>? = readChecked(file, BEGAN) { input -> readStamp(input) to input.int() }
+    fun readBegan(file: File): Pair<CopyStamp, Int>? = readChecked(file, BEGAN) { input, _ -> readStamp(input) to input.int() }
 
     /** Written through a buffer as it is packed, with the checksum after it: never whole in
      *  memory. */
@@ -507,7 +507,7 @@ internal object CopyFile {
     }
 
     /** Read whole (the copy is a few megabytes), checked once, then taken apart in memory. */
-    private fun <T> readChecked(file: File, kind: Int, body: (Unpacker) -> T): T? {
+    private fun <T> readChecked(file: File, kind: Int, body: (Unpacker, Int) -> T): T? {
         if (!file.isFile) return null
         return try {
             val bytes = file.readBytes()
@@ -516,8 +516,10 @@ internal object CopyFile {
             val sum = CRC32().apply { update(bytes, 0, end) }.value.toInt()
             if (Unpacker(bytes, end).int() != sum) return null
             val input = Unpacker(bytes, 0, end)
-            if (input.int() != MAGIC || input.int() != VERSION || input.int() != kind) return null
-            val value = body(input)
+            if (input.int() != MAGIC) return null
+            val version = input.int()
+            if (version !in 1..VERSION || input.int() != kind) return null
+            val value = body(input, version)
             if (input.done) value else null
         } catch (_: IOException) {
             null

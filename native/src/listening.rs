@@ -86,6 +86,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
             "title": stats::TITLE, "periods": stats::PERIODS, "all": stats::ALL,
             "empty": (0..=stats::ALL + 1).map(stats::empty).collect::<Vec<_>>(),
             "groups": [stats::TOP_SONGS_TITLE, stats::TOP_ARTISTS_TITLE, stats::TOP_ALBUMS_TITLE, stats::TOP_PLAYLISTS_TITLE],
+            "top_genres": stats::TOP_GENRES_TITLE,
             "unnamed_playlist": stats::UNNAMED_PLAYLIST, "update_server": stats::UPDATE_SERVER,
             "checking": stats::CHECKING, "unreachable": stats::UNREACHABLE, "offline": stats::OFFLINE,
             "sign_in": stats::SIGN_IN, "unavailable": stats::UNAVAILABLE, "refresh": stats::REFRESH,
@@ -154,12 +155,16 @@ fn step(Input { scope, step }: Input) -> Result<Value, HistoryDeleteError> {
                         "key": row.key, "name": row.name, "detail": row.detail, "album": row.album,
                         "starts": stats::starts(row.starts),
                     })).collect::<Vec<_>>();
-                    Ok(json!({
+                    let mut overview = json!({
                         "first_ms": result.first_ms, "starts": result.starts, "figures": result.figures().into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>(),
                         "partial": result.partial.then(stats::partial),
                         "songs": rank(&result.songs), "artists": rank(&result.artists),
                         "albums": rank(&result.albums), "playlists": rank(&result.playlists),
-                    }))
+                    });
+                    if !result.genres.is_empty() {
+                        overview["genres"] = json!(rank(&result.genres));
+                    }
+                    Ok(overview)
                 }
                 Reply::Refused(Refusal::Busy { retry_after_seconds }) => Ok(json!({
                     "error": stats::UNAVAILABLE,

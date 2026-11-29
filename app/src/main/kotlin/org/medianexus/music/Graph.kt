@@ -347,6 +347,11 @@ class Graph(
             clearRecentlyPlayed = { owner ->
                 if (nexus?.appSession?.value?.scope?.sameSession(owner) == true) accounts.state.value?.clearRecentlyPlayed(owner)
             },
+            statsSignedIn = { signedIn ->
+                scope.launch {
+                    if (resumed.value && interactive()) nexus?.listening?.prefetch(signedIn)
+                }
+            },
             liveUse = liveVisibility?.let { visible ->
                 {
                     org.medianexus.music.nexus.LiveUse(
@@ -371,17 +376,6 @@ class Graph(
             if (!requestsUpgrade.run()) diagnostics.note("Earlier Requests cleanup will be retried.")
         }
         scope.launch { requestsRouter.follow(made) }
-        scope.launch {
-            var prefetched: org.medianexus.music.nexus.AppScope? = null
-            combine(made.appSession, resumed) { session, visible ->
-                session?.takeIf { visible && it.verified && !it.offline && it.statsOverview }
-            }.distinctUntilChanged().collectLatest { session ->
-                if (session != null && session.scope != prefetched && interactive()) {
-                    made.listening.prefetch(session.scope)
-                    prefetched = session.scope
-                }
-            }
-        }
         // Keep the process available while the Nexus sign-in completes.
         scope.launch {
             var held: org.medianexus.music.requests.SignInService.Hold? = null

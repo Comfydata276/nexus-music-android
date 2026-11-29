@@ -798,6 +798,8 @@
     <string name="nexus_batch_request">Request a batch</string>
     <string name="nexus_batch_lines">Songs to request</string>
     <string name="nexus_batch_detail">Enter each song on its own line as Artist | Album | Song. Leave Album empty if you only know the song.</string>
+    <string name="nexus_batch_singles">Include singles and EPs</string>
+    <string name="nexus_batch_preference_failed">Couldn’t save the batch preference.</string>
     <string name="nexus_batch_send">Request</string>
     <string name="nexus_records_title">What this server records</string>
     <string name="nexus_records_read">Read</string>

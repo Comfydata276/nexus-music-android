@@ -38,6 +38,7 @@ internal data class ListeningOverview(
     val artists: List<Rank>,
     val albums: List<Rank>,
     val playlists: List<Rank>,
+    val genres: List<Rank> = emptyList(),
 ) {
     @Serializable
     data class Rank(val key: String, val name: String, val detail: String, val album: String, val starts: String)

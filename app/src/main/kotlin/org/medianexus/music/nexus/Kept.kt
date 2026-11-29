@@ -199,12 +199,16 @@ class NexusKept(
 
     internal fun noticesSeen(): JsonArray = try {
         val entries = json.parseToJsonElement(noticeFile.readText(Charsets.UTF_8)) as? JsonArray
-        JsonArray(entries.orEmpty().filter { entry ->
-            val item = entry as? JsonObject ?: return@filter false
+        JsonArray(entries.orEmpty().mapNotNull { entry ->
+            val item = entry as? JsonObject ?: return@mapNotNull null
             val backend = item["backend_id"] as? JsonPrimitive
             val account = item["account"] as? JsonPrimitive
-            item.size == 2 && backend?.isString == true && account?.isString == false &&
-                account.content.toULongOrNull() != null
+            val version = item["version"] ?: JsonPrimitive(1)
+            if (item.keys.any { it !in NOTICE_KEYS } || backend?.isString != true ||
+                account?.isString != false || account.content.toULongOrNull() == null ||
+                version !is JsonPrimitive || version.isString || version.content.toUIntOrNull()?.let { it > 0u } != true
+            ) return@mapNotNull null
+            JsonObject(item + ("version" to version))
         })
     } catch (_: IOException) {
         JsonArray(emptyList())
@@ -224,6 +228,7 @@ class NexusKept(
 
     private companion object {
         val UNREADABLE = JsonPrimitive("unreadable")
+        val NOTICE_KEYS = setOf("backend_id", "account", "version")
     }
 }
 

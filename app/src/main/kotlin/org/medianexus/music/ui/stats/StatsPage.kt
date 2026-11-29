@@ -48,6 +48,7 @@ import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.ListeningResult
 import org.medianexus.music.nexus.StatsCalendar
 import org.medianexus.music.nexus.StatsWords
+import org.medianexus.music.ui.parts.Chip
 import org.medianexus.music.ui.parts.ChipRow
 import org.medianexus.music.ui.parts.SectionTitle
 import org.medianexus.music.ui.parts.TextButton
@@ -168,9 +169,7 @@ fun StatsPage(route: Route.Stats) {
         TitleBar(StatsWords["title"], onBack = ui.navigator::back)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "periods") {
-                ChipRow(StatsWords.periods, period.coerceAtMost(all), onChoose = {
-                    if (it != period.coerceAtMost(all)) period = it
-                })
+                StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) period = it })
             }
             if (period >= all) item(key = "filters") {
                 ChipRow(filters.map { it.first }, filters.indexOfFirst { it.second == period }.coerceAtLeast(0),
@@ -211,7 +210,21 @@ fun StatsPage(route: Route.Stats) {
                         { ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt)) }
                     } },
                 )
+                ranking("genres", StatsWords["top_genres"], overview.genres, open = { null })
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun StatsPeriods(selected: Int, onChoose: (Int) -> Unit) {
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        StatsWords.periods.forEachIndexed { index, name ->
+            Chip(name, selected = index == selected, onClick = { onChoose(index) })
         }
     }
 }

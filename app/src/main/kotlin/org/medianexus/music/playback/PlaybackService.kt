@@ -1835,13 +1835,20 @@ class PlaybackService : MediaLibraryService() {
             journalBegan == PlayBegan.NEXT && journalInAutoplay && !onPage && !song.queued -> PlayBegan.AUTOMATIC
             else -> journalBegan
         }
-        val sound = when (val opened = reading[entry]) {
+        val opened = reading[entry]
+        val sound = when (opened) {
             is SongCopy.Download -> PlaySound.DOWNLOAD
             is SongCopy.Stream -> if (opened.fromKept) PlaySound.KEPT else PlaySound.STREAM
             null -> PlaySound.STREAM
         }
         val duration = exo.duration.takeIf { it > 0 } ?: (song.duration * 1000L).takeIf { it > 0 }
-        listening.sounding(scope, entry, song, PlayOrigin.from(source, if (fromRadio) queue.songs.takeIf { it.isNotEmpty() }?.id(0) else null), began, sound, exo.currentPosition, duration, evidenceEntry)
+        val downloaded = if (opened is SongCopy.Download && song.genres.isEmpty()) {
+            era?.account?.downloads?.state?.value?.downloaded?.get(song.id)?.song
+        } else null
+        val observed = if (downloaded != null) {
+            song.copy(genres = downloaded.genres, genre = song.genre.ifEmpty { downloaded.genre })
+        } else song
+        listening.sounding(scope, entry, observed, PlayOrigin.from(source, if (fromRadio) queue.songs.takeIf { it.isNotEmpty() }?.id(0) else null), began, sound, exo.currentPosition, duration, evidenceEntry)
         journalBegan = PlayBegan.HERE
         journalCarEntry = null
     }

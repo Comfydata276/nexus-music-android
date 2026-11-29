@@ -73,26 +73,49 @@ fun RequestsPage() {
 
     val pages = here.pages
     val batch by pages.serverBatch.state.collectAsStateWithLifecycle()
+    val resources = LocalResources.current
+    val upgrade = ui.graph.requestsUpgrade
+    val preferences by upgrade.batchSingles.collectAsStateWithLifecycle()
+    val owner = here.account.account.key
+    val includeSingles = preferences?.get(owner) ?: true
+    val work = rememberCoroutineScope()
+    var savingPreference by remember(owner) { mutableStateOf(false) }
     var batchEntry by remember(here.key) { mutableStateOf(false) }
-    var batchInput by remember(here.key) { mutableStateOf<String?>(null) }
+    var batchInput by remember(here.key) { mutableStateOf<Pair<String, Boolean>?>(null) }
     var batchWords by remember(here.key) { mutableStateOf<String?>(null) }
     val visible = ui.navigator.visible.lastOrNull()?.route == Route.Requests && !ui.nowPlaying
     LaunchedEffect(here.key, here.connected, visible, batchInput) {
         if (visible && here.connected) {
             val input = batchInput
             try {
-                batchWords = pages.batch(input)
+                batchWords = pages.batch(input?.first, input?.second ?: includeSingles)
             } finally {
                 if (input != null && batchInput == input) batchInput = null
             }
         }
     }
     if (batchEntry) {
-        BatchEntry(close = { batchEntry = false }, submit = { songs ->
-            batchEntry = false
-            batchWords = null
-            batchInput = songs
-        })
+        BatchEntry(
+            includeSingles = includeSingles, savingPreference = savingPreference,
+            setSingles = { include ->
+                savingPreference = true
+                work.launch {
+                    try {
+                        if (!upgrade.setBatchSingles(owner, include)) {
+                            ui.graph.toasts.show(resources.getString(R.string.nexus_batch_preference_failed))
+                        }
+                    } finally {
+                        savingPreference = false
+                    }
+                }
+            },
+            close = { batchEntry = false },
+            submit = { songs ->
+                batchEntry = false
+                batchWords = null
+                batchInput = songs to includeSingles
+            },
+        )
     }
     val model = remember(here.key) { PageLoad { pages.onTheirWay() } }
     Running(here, model, model::run, model::again)
@@ -136,7 +159,7 @@ fun RequestsPage() {
                     item(key = "batch-action") {
                         TextButton(stringResource(R.string.nexus_batch_open), onClick = { batchEntry = true },
                             modifier = Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp),
-                            enabled = here.connected && batchInput == null && current?.working != true)
+                            enabled = preferences != null && here.connected && batchInput == null && current?.working != true)
                     }
                     val notice = if (here.connected) batchWords ?: current?.notice else null
                     if (!notice.isNullOrEmpty()) item(key = "batch-notice") { Warning(notice) }

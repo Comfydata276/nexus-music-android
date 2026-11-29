@@ -31,6 +31,7 @@ import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 import org.medianexus.music.core.Core
 import org.medianexus.music.net.Song
+import org.medianexus.music.net.ItemGenre
 
 class RecordingTest {
     @get:Rule val folder = TemporaryFolder()
@@ -176,6 +177,29 @@ class RecordingTest {
             val elsewhere = IllegalStateException().apply { stackTrace = arrayOf(StackTraceElement(helper, "a", "SourceFile", 5)) }
             assertEquals(DiagnosticFault(DiagnosticPlace.APP, DiagnosticShape.PANIC, null), DiagnosticFault.crash(elsewhere))
         }
+    }
+
+    @Test fun downloadedStartKeepsGenresOnlyAfterAcknowledgementAndResumeHasNone() {
+        val service = recording()
+        val saved = saved(1)
+        val scope = JournalScope.saved(saved)!!
+        service.publish(saved, false, events::add)
+        val song = Song(id = "media", title = "Fixture",
+            genre = "Unused legacy", genres = listOf(ItemGenre(" Rock "), ItemGenre("Rock"), ItemGenre("rock")))
+        val start = Listening.Start(song, PlayOrigin.from("queue"), PlayBegan.CAR, PlaySound.DOWNLOAD, 0)
+        val first = checkNotNull(service.capture(start, scope))
+        service.publish(saved, false, events::add, genresAcknowledged = true)
+        assertNotNull(service.capture(Listening.Resume(first, 0), scope))
+        assertNotNull(service.capture(start, scope))
+        assertNotNull(service.capture(start.copy(genreNames = listOf(" "), legacyGenre = "Jazz; Pop"), scope))
+        waitForPending(scope, 5)
+        val records = read(service, scope).map { it.jsonObject.getValue("event").jsonObject }
+        assertEquals(listOf("open", "start", "resume", "start", "start"), records.map { it["kind"]?.jsonPrimitive?.content })
+        assertFalse("genres" in records[1])
+        assertFalse("genres" in records[2])
+        assertEquals(first.wire(), records[2]["start"]?.jsonPrimitive?.content)
+        assertEquals(listOf("Rock", "rock"), records[3]["genres"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(listOf("Jazz; Pop"), records[4]["genres"]!!.jsonArray.map { it.jsonPrimitive.content })
     }
 
     @Test fun unsignedAndOutstandingNoticeRecordNothing() {

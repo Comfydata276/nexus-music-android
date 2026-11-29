@@ -1,5 +1,6 @@
 package org.medianexus.music.nexus
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -55,9 +56,12 @@ internal sealed interface Listening {
         val began: PlayBegan,
         val sound: PlaySound,
         val position: Long,
+        val genreNames: List<String> = emptyList(),
+        val legacyGenre: String = "",
     ) : Listening {
         constructor(song: Song, origin: PlayOrigin, began: PlayBegan, sound: PlaySound, position: Long) :
-            this(song.id, song.title, song.artistLabel, song.album, origin, began, sound, position)
+            this(song.id, song.title, song.artistLabel, song.album, origin, began, sound, position,
+                song.genres.map { it.name }, song.genre)
 
         override fun toString() = "Start"
     }
@@ -78,6 +82,8 @@ internal sealed interface Listening {
             put("title", title.displayPrefix())
             put("artist", artist.displayPrefix())
             put("album", album.displayPrefix())
+            if (genreNames.isNotEmpty()) put("genre_names", JsonArray(genreNames.map(::JsonPrimitive)))
+            if (legacyGenre.isNotEmpty()) put("legacy_genre", legacyGenre)
             put("from", origin.wire())
             put("began", began.wire)
             put("sound", sound.wire)

@@ -81,9 +81,9 @@ class RequestsPages internal constructor(
         }
     }
 
-    internal suspend fun batch(songs: String? = null): String? {
+    internal suspend fun batch(songs: String? = null, singles: Boolean): String? {
         val endpoint = router.forPerson(person) ?: return null
-        return serverBatch.show(endpoint, songs, singles = true) { router.temporarilyUnavailable(endpoint) }
+        return serverBatch.show(endpoint, songs, singles) { router.temporarilyUnavailable(endpoint) }
     }
 
     internal fun batchVisible(scope: AppScope?): Boolean =

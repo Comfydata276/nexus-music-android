@@ -81,6 +81,7 @@ class Nexus internal constructor(
     private val sharingFetch: (SharingFetch) -> Boolean = { false },
     private val phoneLink: PhoneLink? = null,
     clearRecentlyPlayed: suspend (AppScope) -> Unit = {},
+    private val statsSignedIn: (AppScope) -> Unit = {},
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -159,6 +160,9 @@ class Nexus internal constructor(
 
     private val featureSession = MutableStateFlow<AppSession?>(null)
     internal val appSession: StateFlow<AppSession?> = featureSession
+    private val featureOwner = MutableStateFlow<AppScope?>(null)
+    internal val requestsScope: StateFlow<AppScope?> = featureOwner
+    private var statsSignIn: AppScope? = null
     private val sharingState = MutableStateFlow<SharingSession?>(null)
     internal val sharingSession: StateFlow<SharingSession?> = sharingState
     internal val listening = AccountListening(this, clearRecentlyPlayed)
@@ -335,11 +339,16 @@ class Nexus internal constructor(
 
     /** Tells the journal and Diagnostics who is signed in, from what is kept on the disk now:
      *  on this thread, before anything after the write that made it so. The notice not yet seen
-     *  (13.6) holds recording back; nobody (null) is only a sign-in forgotten. */
+     *  originally governed all recording. Version 2 gates only the newly added genres. */
     private fun publish() {
         val recording = recording ?: return
         val saved = parts.saved
-        safe { recording.publish(saved, noticeOutstanding = saved != null && saved["notice"].let { it != null && it != JsonNull }, sink) }
+        val hasNewNotice = (saved?.get("notice_version") as? JsonPrimitive)?.intOrNull?.let { it >= 2 } == true
+        val waitingForOk = saved?.get("notice").let { it != null && it != JsonNull }
+        safe {
+            recording.publish(saved, noticeOutstanding = waitingForOk && !hasNewNotice, sink,
+                genresAcknowledged = hasNewNotice && !waitingForOk)
+        }
         tellDiagnostics(toldOffline)
     }
 
@@ -554,6 +563,10 @@ class Nexus internal constructor(
         )
         if (app?.scope != sharingClock?.scope || app?.offline == true || app?.verified == false) sharingClock = null
         listening.sessionChanged(app?.scope)
+        statsSignIn?.takeIf { it == app?.scope }?.let { scope ->
+            statsSignIn = null
+            if (app?.verified == true && !app.offline && app.statsOverview) statsSignedIn(scope)
+        }
         val results = featureResults.toMap()
         featureResults.clear()
         for ((request, result) in results) {
@@ -589,6 +602,7 @@ class Nexus internal constructor(
                     pendingLineInput = null
                     liveCapability.value = false
                     featureSession.value = null
+                    featureOwner.value = null
                     features.values.forEach { it.continuation.resume(FeatureResult.Stopped) }
                     features.clear()
                     featureResults.clear()
@@ -671,12 +685,18 @@ class Nexus internal constructor(
         if (live != null) {
             liveCapability.value = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }
+        val wasSigningIn = signingIn
         signingIn = (out["is_signing_in"] as? JsonPrimitive)?.booleanOrNull == true
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)?.copy(
             statsOverview = (out["stats_overview_supported"] as? JsonPrimitive)?.booleanOrNull == true,
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) phoneLink?.retireAccount()
+        if (wasSigningIn && !signingIn && nextApp?.scope != liveApp?.scope) statsSignIn = nextApp?.scope
+        if (statsSignIn != nextApp?.scope) statsSignIn = null
         liveApp = nextApp
+        // Requests can keep its navigation decision while the new life is being kept.
+        // The transport still requires a fully published feature session.
+        featureOwner.value = nextApp?.scope
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
         ready.addLast(Effects(
             does, atStart, signOut, line,
