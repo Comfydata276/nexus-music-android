@@ -3,6 +3,7 @@ package org.medianexus.music.ui.player
 import org.medianexus.music.net.Song
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import org.medianexus.music.playback.Steered
 import org.medianexus.music.playback.UpNext
 
 /** A row of the queue sheet's list of what's to come: a song (with its queue entry's own
@@ -82,6 +83,16 @@ object QueueRows {
     /** As [entryMove], against the player's queue as it published it. */
     fun entryMove(upNext: UpNext, row: Int, target: Int): EntryMove? = entryMove(of(upNext.songs, upNext.queuedAhead, upNext.uids), row, target)
 
+    /** Places in the captured remote queue, with the destination measured after lifting the entry. */
+    internal fun remoteMove(queue: UpNext, move: EntryMove): QueueMove? {
+        val from = queue.uids.indexOf(move.uid)
+        if (from < 0) return null
+        val anchor = move.after ?: return QueueMove(from, 0, move.queued)
+        val after = queue.uids.indexOf(anchor)
+        if (after < 0 || after == from) return null
+        return QueueMove(from, if (after < from) after + 1 else after, move.queued)
+    }
+
     /**
      * The rows the player will report once it has made `move` (as `Queue.moveUid` makes it):
      * the entry lifted out and put straight after `after` (at the top if that has gone),
@@ -144,15 +155,23 @@ class QueueDrag(private val optimistic: Boolean = true) {
 
     /** The rows each edit sent and not yet reported should leave, oldest first. */
     private val expected = ArrayList<List<QueueRow>>()
+    /** The Full that supplied the rows, including while a newer report is held for a drag. */
+    internal var shownRemote: Steered? by androidx.compose.runtime.mutableStateOf(null)
+        private set
+
+    private data class Report(val rows: List<QueueRow>, val remote: Steered?)
+
     /** A report that came while a song was being dragged. */
-    private var held: List<QueueRow>? = null
+    private var held: Report? = null
     /** The rows as shown when the drag began, and where the dragged one was. */
     private var before: List<QueueRow> = emptyList()
     private var from = -1
 
     /** The player's queue now. */
-    fun show(upNext: UpNext) {
-        val reported = QueueRows.of(upNext.songs, upNext.queuedAhead, upNext.uids)
+    fun show(upNext: UpNext) = show(upNext, null)
+
+    internal fun show(upNext: UpNext, remote: Steered?) {
+        val reported = Report(QueueRows.of(upNext.songs, upNext.queuedAhead, upNext.uids), remote)
         if (dragging != null) {
             held = reported
             return
@@ -160,7 +179,9 @@ class QueueDrag(private val optimistic: Boolean = true) {
         follow(reported)
     }
 
-    private fun follow(reported: List<QueueRow>) {
+    private fun follow(report: Report) {
+        shownRemote = report.remote
+        val reported = report.rows
         val at = expected.indexOfFirst { QueueRows.sameOrder(it, reported) }
         if (at >= 0) {
             // On the way to what's shown: the edits it accounts for are done.

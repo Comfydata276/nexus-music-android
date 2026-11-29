@@ -77,13 +77,11 @@ android {
         }
     }
 
+    val live = providers.gradleProperty("nexusLive").map { it == "true" }.orElse(true)
+    defaultConfig.buildConfigField("boolean", "NEXUS_LIVE", live.get().toString())
+
     buildTypes {
-        debug {
-            val live = providers.gradleProperty("nexusLive").map { it == "true" }.orElse(false)
-            buildConfigField("boolean", "NEXUS_LIVE", live.get().toString())
-        }
         release {
-            buildConfigField("boolean", "NEXUS_LIVE", "false")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

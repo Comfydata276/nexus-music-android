@@ -322,6 +322,10 @@ internal class PhoneLink(
         return remoteAction(event) || captured != null
     }
 
+    fun queueViewChanged() {
+        door?.let { enqueue(Turn(JsonPrimitive("queue_view_changed"), door = it)) }
+    }
+
     fun startTarget(): Long? {
         val route = shown.value?.route ?: return null
         if (route.decide(LinkRouting.Origin.APP, LinkRouting.Input.START).action != LinkRouting.Action.REMOTE_START) return null

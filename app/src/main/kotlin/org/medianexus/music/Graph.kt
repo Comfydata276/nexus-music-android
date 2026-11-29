@@ -405,7 +405,7 @@ class Graph(
         if (liveVisibility != null && playingForLive != null) {
             scope.launch {
                 combine(liveVisibility, playingForLive, settings.state.map { it.linkMyDevices }.distinctUntilChanged()) { front, playing, link ->
-                    (front || playing) to link
+                    Triple(front, playing, link)
                 }.distinctUntilChanged().collect { made.liveUseChanged() }
             }
             scope.launch { network.defaultRoute.drop(1).collect { made.liveRouteChanged() } }

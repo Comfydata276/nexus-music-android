@@ -82,6 +82,42 @@ class QueueRowsTest {
     }
 
     @Test
+    fun steeredRowsRetainTheirOwnFullUntilTheDragReleasesIt() {
+        fun view(handle: Long, first: String, second: String) = requireNotNull(Steered.read(
+            Json.parseToJsonElement(
+                """{"handle":$handle,"view":{"against":{"queue_number":1},"player":{"full":{"queue":[
+                    {"id":"$first"},{"id":"$second"}
+                ]}}}}""",
+            ).jsonObject,
+        ))
+        val old = view(7, "first", "second")
+        val new = view(8, "second", "first")
+        val drag = QueueDrag(optimistic = false)
+        drag.show(old.queue, old)
+        val row = drag.rows.first() as QueueRow.Entry
+        val tappedView = requireNotNull(drag.shownRemote)
+        drag.start(row.key)
+        drag.show(new.queue, new)
+        assertEquals(7L, drag.shownRemote?.handle)
+        val tappedIndex = tappedView.queue.uids.indexOf(row.uid)
+        assertEquals("first", tappedView.queue.songs[tappedIndex].id)
+        assertEquals("second", new.queue.songs[tappedIndex].id)
+        drag.cancel()
+        assertEquals(8L, drag.shownRemote?.handle)
+        assertEquals("second first", names(drag.rows))
+    }
+
+    @Test
+    fun aRemoteMoveRequiresBothEntriesFromTheCapture() {
+        val queue = upNext(listOf("first", "second", "third"), listOf(0, 1, 2))
+        assertNull(QueueRows.remoteMove(queue, EntryMove(9, 1, true)))
+        assertNull(QueueRows.remoteMove(queue, EntryMove(1, 9, true)))
+        assertEquals(QueueMove(2, 0, true), QueueRows.remoteMove(queue, EntryMove(2, null, true)))
+        assertEquals(QueueMove(2, 1, true), QueueRows.remoteMove(queue, EntryMove(2, 0, true)))
+        assertEquals(QueueMove(0, 2, false), QueueRows.remoteMove(queue, EntryMove(0, 2, false)))
+    }
+
+    @Test
     fun aSteeredQueueCanDragEitherWayAcrossTheHeadingAndWithinASection() {
         val wire = Json.parseToJsonElement(
             """{"handle":7,"view":{"against":{"queue_number":1},"player":{"full":{"queue":[

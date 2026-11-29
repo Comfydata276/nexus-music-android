@@ -81,7 +81,8 @@ internal fun NexusAccount(graph: Graph) {
 
     ListeningSetting(nexus)
 
-    if (graph.phoneLink != null && nexus.liveSupported) {
+    val liveSupported by nexus.liveSupported.collectAsStateWithLifecycle()
+    if (graph.phoneLink != null && liveSupported) {
         val settings by graph.settings.state.collectAsStateWithLifecycle()
         val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
         val link = stringResource(R.string.link_my_devices)

@@ -132,6 +132,7 @@ enum Event {
     Ingress,
     Tick,
     Leave,
+    QueueViewChanged,
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
@@ -459,6 +460,7 @@ impl Phone {
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         match event {
             Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
+            Event::QueueViewChanged => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
             Event::Leave => { self.device.let_go(); Vec::new() }
             Event::Takeover { routing, stale, origin, input } => {
                 if let (Some(route), Some(&origin), Some(&input)) =
@@ -766,6 +768,15 @@ mod tests {
         assert_eq!(ask.nonce, WaitingPhone::nonce(3));
         assert!(matches!(LiveAsk::read(&ask.payload),
             Some((LiveAsk::Do { command: Command::Shuffle { on: true }, .. }, _))));
+    }
+
+    #[test]
+    fn an_unprojectable_queue_move_only_says_why() {
+        let mut link = WaitingPhone::new();
+        link.release(2);
+        let event = serde_json::from_value(json!("queue_view_changed")).unwrap();
+        let effects = link.act(event, 3);
+        assert!(matches!(effects.as_slice(), [LiveEffect::Say(note)] if note == words::STEERING_VIEW_CHANGED));
     }
 
     #[test]

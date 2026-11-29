@@ -45,7 +45,7 @@ internal fun canConnect(): Boolean {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val nexus = graph.nexus
     val status = nexus?.liveStatus?.collectAsStateWithLifecycle()?.value
-    return settings.linkMyDevices && nexus?.liveSupported == true && status?.state != "unsupported"
+    return settings.linkMyDevices && nexus?.liveSupported?.collectAsStateWithLifecycle()?.value == true && status?.state != "unsupported"
 }
 
 @Composable
@@ -90,10 +90,12 @@ internal fun ConnectSheet(onClose: () -> Unit) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = Theme.colors
-    LaunchedEffect(nexus) {
-        nexus.press(PhoneLink.effect("open_devices") {})
+    val supported by nexus.liveSupported.collectAsStateWithLifecycle()
+    val canShow = settings.linkMyDevices && supported
+    LaunchedEffect(nexus, canShow) {
+        if (canShow) nexus.press(PhoneLink.effect("open_devices") {}) else onClose()
     }
-    LaunchedEffect(settings.linkMyDevices) { if (!settings.linkMyDevices) onClose() }
+    if (!canShow) return
 
     val snapshot = snap
     val roster = account?.devices?.rows.orEmpty()

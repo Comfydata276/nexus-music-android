@@ -66,6 +66,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import org.medianexus.music.R
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.playback.Steered
 import org.medianexus.music.ui.link.ConnectSheet
 import org.medianexus.music.ui.link.SteeringLine
 import org.medianexus.music.ui.link.linkSnapshot
@@ -146,38 +147,44 @@ private fun QueueList() {
     // can change their order after the drop. Local entries have stable IDs.
     val drag = remember(steering) { QueueDrag(optimistic = !steering) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
-    var dragView by remember { mutableStateOf<org.medianexus.music.playback.Steered?>(null) }
-    var shownRemote by remember(steering) { mutableStateOf<org.medianexus.music.playback.Steered?>(null) }
     LaunchedEffect(upNext, remote?.handle) {
-        drag.show(upNext)
-        shownRemote = remote
+        drag.show(upNext, remote)
     }
-    val rows = drag.rows
+    val rows = drag.rows.toList()
+    val shownRemote = drag.shownRemote
 
-    fun send(move: EntryMove?, view: org.medianexus.music.playback.Steered? = shownRemote) {
+    fun send(move: EntryMove?, view: Steered? = shownRemote) {
         if (move == null) return
-        if (view == null) {
+        if (!steering) {
             player.move(move.uid, move.after, move.queued)
             return
         }
-        val from = view.queue.uids.indexOf(move.uid)
-        val after = view.queue.uids.indexOf(move.after)
-        val to = if (after < from) after + 1 else after
-        player.linkedControl(PhoneLink.press("move", JsonArray(listOf(JsonPrimitive(from), JsonPrimitive(to), JsonPrimitive(move.queued)))), view.handle)
+        val places = view?.let { QueueRows.remoteMove(it.queue, move) }
+        if (view == null || places == null) {
+            ui.graph.phoneLink?.queueViewChanged()
+            return
+        }
+        val press = PhoneLink.press("move", JsonArray(listOf(
+            JsonPrimitive(places.from), JsonPrimitive(places.to), JsonPrimitive(places.queued),
+        )))
+        player.linkedControl(press, view.handle)
+    }
+
+    fun remoteRowControl(action: String, row: QueueRow.Entry) {
+        val view = shownRemote ?: return
+        val index = view.queue.uids.indexOf(row.uid)
+        if (index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), view.handle)
     }
 
     fun removeRow(row: QueueRow.Entry) {
-        if (remote == null) {
+        if (steering) remoteRowControl("remove", row) else {
             drag.removeNow(row.key)
             player.remove(row.uid)
-        } else {
-            val index = remote.queue.uids.indexOf(row.uid)
-            if (index >= 0) player.linkedControl(PhoneLink.press("remove", JsonPrimitive(index)), remote.handle)
         }
     }
 
     fun clear(queued: Boolean) {
-        if (remote == null) player.clear(queued) else player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), remote.handle)
+        if (!steering) player.clear(queued) else shownRemote?.let { player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), it.handle) }
     }
 
     fun dragBy(amount: Float) {
@@ -283,28 +290,22 @@ private fun QueueList() {
                             playing = false,
                             lifted = lifted,
                             onClick = {
-                                if (remote == null) player.jump(row.uid) else {
-                                    val index = remote.queue.uids.indexOf(row.uid)
-                                    if (index >= 0) player.linkedControl(PhoneLink.press("jump", JsonPrimitive(index)), remote.handle)
-                                }
+                                if (steering) remoteRowControl("jump", row) else player.jump(row.uid)
                             },
                             onMenu = { ui.menu = SongMenu(row.song, upcoming = row.uid, remove = { removeRow(row) }) },
-                            handle = Modifier.pointerInput(row.key, drag) {
+                            handle = Modifier.pointerInput(row.key, drag, shownRemote?.handle) {
                                 detectDragGestures(
                                     onDragStart = {
-                                        dragView = shownRemote
                                         drag.start(row.key)
                                         dragOffset = 0f
                                     },
                                     onDragEnd = {
                                         dragOffset = 0f
-                                        send(drag.drop(), dragView)
-                                        dragView = null
+                                        send(drag.drop(), shownRemote)
                                     },
                                     onDragCancel = {
                                         dragOffset = 0f
                                         drag.cancel()
-                                        dragView = null
                                     },
                                 ) { change, amount ->
                                     change.consume()

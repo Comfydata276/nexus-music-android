@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -531,12 +532,9 @@ class AccountGraph(
         scope.launch(Dispatchers.IO) {
             profile.open()
             val attempts = org.medianexus.music.sync.SharingAttempts()
-            var wasFront = false
-            kotlinx.coroutines.flow.combine(
-                side.nexus.sharingSession,
+            side.nexus.sharingSession.combine(
                 settings.map { Triple(it.sync, it.syncOffs, it.offline) }.distinctUntilChanged(),
-                front,
-            ) { turn, setting, inFront -> Triple(turn, setting, inFront) }.collect { (turn, setting, inFront) ->
+            ) { turn, setting -> turn to setting }.collect { (turn, setting) ->
                 val (on, offs, offline) = setting
                 val scopeNow = turn?.scope
                 sharingQueue?.scopeChanged(scopeNow.takeUnless { turn?.app?.verified == true && !turn.capable })
@@ -544,17 +542,16 @@ class AccountGraph(
                     if (attempts.changed(turn, on, offs, offline)) record.working {
                         record.start(turn, resumedLegacy = { step?.shareSoon() }) { step?.drain(); queueStep?.drain() }
                     }
-                    if (inFront && !wasFront && record.active(turn.scope)) side.nexus.refreshSharing(turn.scope)
                 } else {
                     attempts.changed(null, on, offs, offline)
                 }
                 sharingMode.value = when {
                     !profile.cutOver -> SharingMode.LEGACY
+                    turn?.app?.verified == true && !turn.capable -> SharingMode.UNAVAILABLE
                     !on -> SharingMode.NEXUS
                     !BuildConfig.NEXUS_LIVE -> SharingMode.BUILD
                     offline -> SharingMode.OFFLINE
                     turn?.app?.verified != true -> SharingMode.HELLO
-                    !turn.capable -> SharingMode.UNAVAILABLE
                     else -> SharingMode.NEXUS
                 }
                 if (profile.cutOver) {
@@ -563,7 +560,6 @@ class AccountGraph(
                     sharingQueue?.changed()
                     side.nexus.liveUseChanged()
                 }
-                wasFront = inFront
             }
         }
     }

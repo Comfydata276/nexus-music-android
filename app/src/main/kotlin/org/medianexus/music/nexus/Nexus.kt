@@ -194,8 +194,8 @@ class Nexus internal constructor(
     }
 
     internal val liveStatus: StateFlow<LiveDriver.Status?>? get() = live?.status
-    @Volatile internal var liveSupported: Boolean = false
-        private set
+    private val liveCapability = MutableStateFlow(false)
+    internal val liveSupported: StateFlow<Boolean> = liveCapability
 
     private val showing = MutableStateFlow<NexusShown?>(null)
 
@@ -415,21 +415,20 @@ class Nexus internal constructor(
         // A route replacement can arrive with no disconnected edge. Tell core what is
         // available now and let it keep the current opening schedule.
         val current = liveUse?.invoke()
-        if (machine != 0L && current?.route != null && current.connected) tell(networkEvent(true))
+        if (machine != 0L && liveCapability.value && current?.steering == true && current.route != null && current.connected) {
+            tell(networkEvent(true))
+        }
     }
 
-    private fun configureLive() {
+    private fun configureLive(refresh: Boolean = false) {
         val line = live ?: return
         val origin = (parts.saved?.get("nexus") as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
         val app = featureSession.value
-        line.configure(app, origin, sharing = app?.let { sharingUse(it.scope) } == true)
+        line.configure(app, origin, sharing = app?.let { sharingUse(it.scope) } == true, refresh = refresh)
     }
 
     internal fun refreshSharing(scope: AppScope) = onWorker {
-        if (sharingUse(scope)) {
-            configureLive()
-            tellLine(buildJsonObject { put("refresh", buildJsonObject { put("scope", scope.wire) }) })
-        }
+        if (sharingUse(scope)) configureLive(refresh = true)
     }
 
     internal fun sharingFetched(fetch: SharingFetch, cursor: JsonPrimitive?) = onWorker {
@@ -521,7 +520,7 @@ class Nexus internal constructor(
         featureSession.value = app
         val device = parts.saved?.get("device") as? JsonPrimitive
         sharingState.value = if (live == null || app == null || device == null) null else SharingSession(
-            app, liveSupported, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
+            app, liveCapability.value, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
         )
         if (app?.scope != sharingClock?.scope || app?.offline == true || app?.verified == false) sharingClock = null
         listening.sessionChanged(app?.scope)
@@ -558,7 +557,7 @@ class Nexus internal constructor(
                 worker.submit {
                     live?.stop()
                     pendingLineInput = null
-                    liveSupported = false
+                    liveCapability.value = false
                     featureSession.value = null
                     features.values.forEach { it.continuation.resume(FeatureResult.Stopped) }
                     features.clear()
@@ -640,7 +639,7 @@ class Nexus internal constructor(
             return
         }
         if (live != null) {
-            liveSupported = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
+            liveCapability.value = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)
         if (liveApp != null && nextApp?.scope != liveApp?.scope) phoneLink?.retireAccount()

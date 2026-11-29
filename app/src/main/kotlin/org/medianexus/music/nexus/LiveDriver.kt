@@ -55,8 +55,9 @@ internal class LiveDriver(
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
-    private data class Policy(val scope: AppScope, val steering: Boolean, val eligible: Boolean, val sharing: Boolean)
+    private data class Policy(val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean)
     private var configured: Policy? = null
+    private var wasForeground = false
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
     private var updateSequence = 0L
@@ -72,26 +73,49 @@ internal class LiveDriver(
     data class Status(val state: String, val words: String)
     val status = MutableStateFlow<Status?>(null)
 
-    fun configure(session: AppSession?, address: HttpUrl?, sharing: Boolean = false) {
+    fun configure(session: AppSession?, address: HttpUrl?, sharing: Boolean = false, refresh: Boolean = false) {
         origin = address
         val current = use()
+        val comingForward = current.foreground && !wasForeground
+        wasForeground = current.foreground
+        val before = configured
+        val at = now()
         val policy = session?.let {
-            // Core's HTTP schedule needs eligibility even with Link off. A sharing-only
-            // wake while idle must not keep a transport place open.
-            Policy(it.scope, current.steering && (!sharing || current.eligible), current.eligible || sharing, sharing)
+            // An accepted write can finish after the phone parks. Give its follow-up
+            // reads time to finish without leaving the five-minute timer running.
+            val until = when {
+                current.eligible -> Long.MAX_VALUE
+                sharing && refresh -> at + WRITE_REFRESH_MILLIS
+                sharing && before?.scope == it.scope -> before.until?.takeIf { end -> end > at && end != Long.MAX_VALUE }
+                else -> null
+            }
+            val steer = current.steering && (current.eligible || until == null)
+            Policy(it.scope, steer, until, sharing)
         }
-        if (configured == policy) return
-        configured = policy
-        if (policy == null) {
-            retire()
-            return
+        if (before != policy) {
+            configured = policy
+            if (policy == null) {
+                retire()
+                return
+            }
+            event(lineEvent("configure") {
+                put("scope", policy.scope.wire)
+                put("steering", policy.steering)
+                put("sharing", policy.sharing)
+                put("eligible_until_ms", when (val until = policy.until) {
+                    Long.MAX_VALUE -> Nexus.number("18446744073709551615")
+                    null -> JsonNull
+                    else -> JsonPrimitive(until)
+                })
+            })
         }
-        event(lineEvent("configure") {
-            put("scope", policy.scope.wire)
-            put("steering", policy.steering)
-            put("sharing", policy.sharing)
-            put("eligible_until_ms", if (policy.eligible) Nexus.number("18446744073709551615") else JsonNull)
-        })
+        // Eligibility starting already prompts a read in core. On foreground entry
+        // during playback, the policy was already eligible and needs an explicit read.
+        if ((refresh || comingForward) && policy?.sharing == true && policy.until != null &&
+            before?.scope == policy.scope && before.sharing && before.until?.let { it > at } == true
+        ) {
+            event(lineEvent("refresh") { put("scope", policy.scope.wire) })
+        }
     }
 
     /** An explicit opportunity from the person's permission grant. */
@@ -343,6 +367,7 @@ internal class LiveDriver(
     private fun effects(line: JsonObject) = (line["effects"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
 
     private companion object {
+        const val WRITE_REFRESH_MILLIS = 30_000L
         fun executor(name: String, slots: Int) = ThreadPoolExecutor(
             1, 1, 0L, SECONDS, ArrayBlockingQueue(slots), namedNexusThread(name),
         )

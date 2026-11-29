@@ -40,6 +40,7 @@ class LiveDriverTest {
     private val wire = LinkedBlockingQueue<String>()
     private lateinit var driver: Nexus
     @Volatile private var refuseOpening = false
+    @Volatile private var advertiseLinking = true
 
     @Before
     fun start() {
@@ -54,7 +55,7 @@ class LiveDriverTest {
                     val json = Json.parseToJsonElement(hello.bytes.decodeToString()).jsonObject
                     val capable = JsonObject(json + ("has" to buildJsonArray {
                         add(JsonPrimitive("accounts"))
-                        add(JsonPrimitive("live"))
+                        if (advertiseLinking) add(JsonPrimitive("live"))
                     }))
                     MockResponse.Builder().code(hello.status).body(capable.toString()).build()
                 }
@@ -115,6 +116,20 @@ class LiveDriverTest {
     }
 
     @Test
+    fun aVerifiedOldServerIsNeverProbedForLiveOrSharedRoutes() {
+        advertiseLinking = false
+        begin(enabled = true)
+        assertFalse(driver.liveSupported.value)
+        uses.set(LiveUse(foreground = false, playing = true, steering = true))
+        driver.liveUseChanged()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertNull(wire.poll(300, TimeUnit.MILLISECONDS))
+        val sharingPaths = setOf("/nexus/api/live", "/nexus/api/record-read", "/nexus/api/record-write",
+            "/nexus/api/queue-read", "/nexus/api/queue-save", "/nexus/api/recent-starts")
+        assertTrue(backend.asked.none { it.substringAfter(' ') in sharingPaths })
+    }
+
+    @Test
     fun replacingAnAvailableRouteAfterARefusalDoesNotRequestAnotherTicket() {
         refuseOpening = true
         uses.updateAndGet { it.copy(route = 1) }
@@ -127,6 +142,48 @@ class LiveDriverTest {
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
         assertNull(wire.poll(500, TimeUnit.MILLISECONDS))
         assertEquals(1, backend.asked.count { it == "GET /nexus/api/live" })
+    }
+
+    @Test
+    fun linkOffSharesWhileVisibleOrPlayingAndForAnAcceptedWrite() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
+        val now = 10_000L
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { now }, whenReadable = { it() }, event = { events.add(it) }, grant = { null },
+        )
+        fun configure(refresh: Boolean = false) = live.configure(session, null, sharing = true, refresh = refresh)
+        fun eligibility() = events.removeFirst().getValue("configure").jsonObject.getValue("eligible_until_ms")
+        try {
+            uses.set(LiveUse(foreground = false, playing = false, steering = false))
+            configure()
+            assertEquals(JsonNull, eligibility())
+
+            uses.updateAndGet { it.copy(playing = true) }
+            configure()
+            assertEquals("18446744073709551615", eligibility().toString())
+
+            uses.updateAndGet { it.copy(foreground = true) }
+            configure()
+            assertEquals(setOf("refresh"), events.removeFirst().keys)
+            configure()
+            assertTrue(events.isEmpty())
+
+            uses.updateAndGet { it.copy(foreground = false, playing = false, steering = true) }
+            configure()
+            assertEquals(JsonNull, eligibility())
+            configure(refresh = true)
+            val write = events.removeFirst().getValue("configure").jsonObject
+            assertEquals(JsonPrimitive(now + 30_000), write["eligible_until_ms"])
+            assertEquals(JsonPrimitive(false), write["steering"])
+            configure()
+            assertTrue(events.isEmpty())
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
     }
 
     @Test
