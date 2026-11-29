@@ -29,6 +29,8 @@ import org.medianexus.music.core.CoreException
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.FeaturePost
 import org.medianexus.music.nexus.FeatureResult
+import org.medianexus.music.nexus.Folders
+import org.medianexus.music.nexus.KeptAccount
 import org.medianexus.music.store.Added
 import org.medianexus.music.store.Settings
 import org.medianexus.music.store.writeAtomically
@@ -134,6 +136,34 @@ internal class PhoneRecord(private val file: File, private val unreadable: () ->
 
     suspend fun abandonQueueWrite(owner: JsonObject, allowed: () -> Boolean) {
         work(owner, "queue_abandon", allowed)
+    }
+
+    /** Forget the local capture without disturbing the record outbox or its write numbering. */
+    suspend fun forgetQueue(person: String) = withContext(Dispatchers.IO) {
+        turn.withLock {
+            open()
+            val owner = durableOwner ?: return@withLock
+            val backend = (owner["backend"] as? JsonPrimitive)?.contentOrNull ?: return@withLock
+            val account = (owner["account"] as? JsonPrimitive)?.contentOrNull ?: return@withLock
+            if (Folders.personOf(KeptAccount("", backend, account)) != person) return@withLock
+            try {
+                resident("turn") {
+                    put("entry", buildJsonObject {
+                        put("owner", owner)
+                        put("work", buildJsonObject { put("kind", "queue_forget") })
+                    })
+                }
+                // Replace the checkpoint even after an acknowledged capture: old journal
+                // entries still contain the queue and would otherwise survive on disk.
+                checkpoint()
+                RecordJournal.discardObsolete(file)
+                Files.deleteIfExists(writerFile.toPath())
+                org.medianexus.music.store.syncDirOrFail(file.parentFile!!)
+            } catch (error: Exception) {
+                close()
+                throw error
+            }
+        }
     }
 
     suspend fun reserveQueue(

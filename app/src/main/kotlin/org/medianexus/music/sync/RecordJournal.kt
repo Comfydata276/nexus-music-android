@@ -122,11 +122,18 @@ internal class RecordJournal(base: File, generation: String, private val writes:
 
     private fun part(index: Int) = File(dir, prefix + index.toString().padStart(8, '0'))
 
-    private companion object {
-        const val PART_SIZE = 256
-        const val MAX_ENTRY = 64 * 1024 * 1024
-        const val REPLAY_BYTES = 1024 * 1024
-        fun checksum(bytes: ByteArray) = CRC32().apply { update(bytes) }.value.toInt()
+    companion object {
+        /** After sign-out checkpoints, no generation with a captured queue should stay on disk. */
+        fun discardObsolete(base: File) {
+            val dir = base.absoluteFile.parentFile!!
+            val files = dir.listFiles() ?: throw IOException("The record folder couldn't be read.")
+            for (file in files) if (file.name.startsWith("${base.name}.journal.")) Files.deleteIfExists(file.toPath())
+        }
+
+        private const val PART_SIZE = 256
+        private const val MAX_ENTRY = 64 * 1024 * 1024
+        private const val REPLAY_BYTES = 1024 * 1024
+        private fun checksum(bytes: ByteArray) = CRC32().apply { update(bytes) }.value.toInt()
     }
 }
 

@@ -106,6 +106,24 @@ internal class SharingProfile(private val file: File) {
         }
     }
 
+    suspend fun forgetQueue(person: String): Boolean = try {
+        record.forgetQueue(person)
+        true
+    } catch (_: IOException) {
+        false
+    } catch (_: org.medianexus.music.core.CoreException) {
+        false
+    }
+
+    companion object {
+        private val profiles = HashMap<File, SharingProfile>()
+
+        fun of(data: File): SharingProfile = synchronized(profiles) {
+            val file = File(data, "nexus-shared-record.json")
+            profiles.getOrPut(file) { SharingProfile(file) }
+        }
+    }
+
     private fun readRefusal(): String? = try {
         refusalFile.readText().takeIf { it.isNotBlank() }
     } catch (_: IOException) {

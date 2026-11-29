@@ -340,19 +340,24 @@ class Session(
      * is signed in from now; the queue and Recently played go; downloads stay. The job returned
      * finishes when it has.
      */
-    fun forgotten() = inOrder {
+    fun forgotten(leaveOffline: Boolean = false, owner: KeptAccount? = null) = inOrder {
         waiting = null
         signingIn.value = SignInState()
         val was = current.value as? SessionState.SignedIn
         // Nothing more is sent with its login, from anywhere, from this instant.
         letGo(was)
         current.value = SessionState.SignedOut
-        settings.update { it.copy(folder = "") }
+        settings.update { it.copy(folder = "", offline = it.offline && !leaveOffline) }
         // **The queue and Recently played go, and stay gone**: fenced and deleted in one step, so
         // no writer still running for that account (the queue's saver, a history write under way,
         // the service saving as it lets go) can put either back (see `Fence`).
-        if (was != null) withContext(io) {
-            if (!org.medianexus.music.store.Fence.close(was.account.dirs.data, SIGNED_OUT_FILES)) notices.post(Notice.SignInNotKept)
+        val person = was?.person ?: owner?.let { Folders.personOf(it) }
+        val dirs = was?.account?.dirs ?: person?.let { dirsFor(folders.of(it)) }
+        if (dirs != null && dirs.data.exists()) withContext(io) {
+            if (!org.medianexus.music.store.Fence.close(dirs.data, SIGNED_OUT_FILES)) notices.post(Notice.SignInNotKept)
+            if (person != null && !org.medianexus.music.sync.SharingProfile.of(dirs.data).forgetQueue(person)) {
+                notices.post(Notice.SignInNotKept)
+            }
         }
     }
 

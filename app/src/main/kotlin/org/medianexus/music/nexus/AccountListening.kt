@@ -44,9 +44,13 @@ internal sealed interface ListeningResult<out T> {
 
 /** The last fetched page is for this session and life, including when Offline. */
 internal class AccountListening(
-    private val nexus: Nexus,
+    private val currentScope: () -> AppScope?,
+    private val post: suspend (AppScope, FeaturePost) -> FeatureResult,
     private val clearRecentlyPlayed: suspend (AppScope) -> Unit,
 ) {
+    constructor(nexus: Nexus, clearRecentlyPlayed: suspend (AppScope) -> Unit) :
+        this({ nexus.appSession.value?.scope }, { scope, request -> nexus.postFeature(scope, request) }, clearRecentlyPlayed)
+
     data class Page(val scope: AppScope, val stats: ListeningStats)
 
     private val kept = MutableStateFlow<Page?>(null)
@@ -62,7 +66,7 @@ internal class AccountListening(
 
     @Synchronized
     private fun save(scope: AppScope, stats: ListeningStats): ListeningStats {
-        if (nexus.appSession.value?.scope == scope) kept.value = Page(scope, stats)
+        if (currentScope() == scope) kept.value = Page(scope, stats)
         return stats
     }
 
@@ -80,8 +84,10 @@ internal class AccountListening(
         val stats = try {
             fetchStats(scope)
         } catch (error: ListeningFailure) {
-            val now = nexus.appSession.value?.scope
+            val now = currentScope()
             if (now != null && now.sameSession(scope) && now != scope) {
+                withContext(NonCancellable) { clearRecentlyPlayed(now) }
+                save(now, ListeningStats(0u, emptyList(), true))
                 return@inBackground ListeningResult.Error("Your listening history was already deleted.", now)
             }
             throw error
@@ -95,20 +101,18 @@ internal class AccountListening(
         val spend = step(scope, "spend") { put("delete", plan); put("answer", granted) }
         val deleted = send(scope, spend)
         val confirmation = step(scope, "confirm") { put("delete", plan); put("answer", deleted) }
-        val now = nexus.appSession.value
-        if (now == null || !now.scope.sameSession(scope) || now.scope.life != confirmation["life"]) {
-            throw ListeningFailure(STOPPED)
-        }
-        withContext(NonCancellable) { clearRecentlyPlayed(now.scope) }
-        save(now.scope, ListeningStats(0u, emptyList(), true))
-        ListeningResult.Done(now.scope)
+        val now = currentScope()?.takeIf { it.sameSession(scope) } ?: throw ListeningFailure(STOPPED)
+        withContext(NonCancellable) { clearRecentlyPlayed(now) }
+        save(now, ListeningStats(0u, emptyList(), true))
+        val confirmed = currentScope()?.takeIf { it.sameSession(scope) && it.life == confirmation["life"] }
+        ListeningResult.Done(confirmed ?: throw ListeningFailure(STOPPED))
     }
 
     private suspend fun fetchStats(scope: AppScope): JsonObject = send(scope, step(scope, "stats"))
 
     private suspend fun send(scope: AppScope, command: JsonObject): JsonObject {
-        val post = FeaturePost.read(command) ?: throw ListeningFailure(INVALID)
-        return when (val answer = nexus.postFeature(scope, post)) {
+        val request = FeaturePost.read(command) ?: throw ListeningFailure(INVALID)
+        return when (val answer = post(scope, request)) {
             is FeatureResult.Checked -> buildJsonObject { put("status", answer.status); put("body", answer.body) }
             FeatureResult.Invalid, FeatureResult.NotAvailable -> throw ListeningFailure(INVALID)
             FeatureResult.Stopped, FeatureResult.HelloPending -> throw ListeningFailure(STOPPED)

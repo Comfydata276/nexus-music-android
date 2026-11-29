@@ -12,6 +12,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -66,6 +68,31 @@ class PhoneRecordTest {
         val next = checkNotNull(PhoneRecord(path).reserve(owner, 1_800_000_004, allowed))
         val write = Json.parseToJsonElement(next.body).jsonObject.getValue("write").jsonObject
         assertEquals(JsonPrimitive(2), write["number"])
+    }
+
+    @Test
+    fun signOutDropsTheCaptureAndItsJournalButKeepsThePendingRecord() = runBlocking {
+        val path = folder.root.resolve("record.json")
+        writeAtomically(path, opened(1).toString().toByteArray(), durable = true)
+        val phone = PhoneRecord(path)
+        val captured = Json.parseToJsonElement(capture.toString().replace("\"song\"", "\"discarded-queue-song\"")).jsonObject
+        assertNotNull(phone.reserveQueue(owner, JsonPrimitive(8), captured, 1_800_000_003, null, allowed))
+        assertEquals(true, phone.choice(owner, Change.Theme("Ocean"), 1_800_000_004, allowed))
+        val longGoneJournal = folder.root.resolve("record.json.journal.old.tail").apply { writeText(captured.toString()) }
+        phone.forgetQueue("a-different-person")
+        assertTrue(longGoneJournal.exists())
+        assertNull(phone.reserve(owner, 1_800_000_005, allowed))
+        val person = org.medianexus.music.nexus.Folders.personOf(
+            org.medianexus.music.nexus.KeptAccount("", "11111111111111111111111111111111", "7"),
+        )
+        phone.forgetQueue(person)
+        assertFalse(folder.root.listFiles()!!.any { it.name.startsWith("record.json.journal.") })
+        assertFalse(path.readText().contains("discarded-queue-song"))
+        val restarted = PhoneRecord(path)
+        assertEquals(owner, restarted.keptOwner(allowed))
+        assertEquals(JsonPrimitive("Ocean"), restarted.shown(owner, allowed)?.get("theme"))
+        val next = checkNotNull(restarted.reserve(owner, 1_800_000_005, allowed))
+        assertEquals(JsonPrimitive(2), Json.parseToJsonElement(next.body).jsonObject.getValue("write").jsonObject["number"])
     }
 
     @Test

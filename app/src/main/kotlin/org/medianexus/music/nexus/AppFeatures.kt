@@ -96,6 +96,7 @@ internal sealed interface FeatureResult {
 internal class FeatureFlight(
     val scope: AppScope,
     val deletesHistory: Boolean,
+    val sharing: Boolean,
     val continuation: CancellableContinuation<FeatureResult>,
     val allowed: () -> Boolean,
 ) {

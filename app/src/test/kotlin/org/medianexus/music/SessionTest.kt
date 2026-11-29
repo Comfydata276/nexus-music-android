@@ -133,8 +133,8 @@ class SessionTest {
             override fun restored(music: KeptMusic, account: KeptAccount, generation: String) = m.session.restoredFrom(music, account, generation)
             override fun started() = m.session.started()
             override fun notKept() = m.session.notKept()
-            override fun musicForgotten() {
-                m.session.forgotten()
+            override fun musicForgotten(account: KeptAccount?, leaveOffline: Boolean) {
+                m.session.forgotten(leaveOffline, account)
             }
             override fun inside(host: String): Boolean? = null
             override val permission: Boolean? get() = null

@@ -130,6 +130,9 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
             })()),
             "signed_out" => reply!((|| Some(Reply::Done { result: SignedOut {}, receipt: receipt(&given, count)? }))()),
             "forced_out" => reply!((|| Some(Reply::Done { result: ForcedOut { music_cut_off: false }, receipt: receipt(&given, count)? }))()),
+            "password_backoff" => reply!(Some(Reply::<PasswordChanged>::Refused(
+                Refusal::TooManyTries(account::Wait::new(12).ok_or(BAD)?),
+            ))),
             "password_changed" => reply!((|| Some(Reply::Done { result: PasswordChanged {}, receipt: receipt(&given, count)? }))()),
             "stats" => reply!((|| {
                 let result = nexus_core::nexus::events::StatsPage {

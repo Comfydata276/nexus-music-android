@@ -201,10 +201,7 @@ class AccountGraph(
      *  `playlist-added.json`, the name it has there; kept as `added.json` before): "Date
      *  added" sorts by it. */
     internal val sharingProfile = wiring?.settingsStore?.takeIf { org.medianexus.music.sync.InStepBuild.on }?.let {
-        val file = File(account.dirs.data, "nexus-shared-record.json")
-        synchronized(sharingProfiles) {
-            sharingProfiles.getOrPut(file) { org.medianexus.music.sync.SharingProfile(file) }
-        }
+        org.medianexus.music.sync.SharingProfile.of(account.dirs.data)
     }
 
     val added = org.medianexus.music.store.Added(File(account.dirs.data, "playlist-added.json"), scope, io, formerly = File(account.dirs.data, "added.json"), note = wiring?.note ?: {}, sharing = { sharingProfile?.capturesDates == true })
@@ -275,25 +272,37 @@ class AccountGraph(
     internal suspend fun linkedSongs(ids: List<String>): Map<String, org.medianexus.music.net.Song> =
         sharingSongs(ids, online = !reach.value.offline).filterValues { it.radioUrl.isEmpty() }
 
-    private suspend fun sharingSongs(ids: List<String>, online: Boolean, includeDownloads: Boolean = true): Map<String, org.medianexus.music.net.Song> {
+    private fun knownSharingSongs(ids: List<String>, includeDownloads: Boolean = true): Map<String, org.medianexus.music.net.Song> {
         val found = HashMap<String, org.medianexus.music.net.Song>()
         if (includeDownloads) for (id in ids) catalogue.entry(id)?.song?.let { found[id] = it }
         val wanted = ids.toHashSet()
         copy.state.value?.songs?.let { table ->
-            for (i in 0 until table.size) if (table.id(i) in wanted && table.id(i) !in found) found[table.id(i)] = table.song(i)
-        }
-        if (!online) return found
-        for (id in ids) {
-            if (id in found || id in songsGone) continue
-            try {
-                api.song(id).takeIf { it.id == id }?.let { found[id] = it }
-            } catch (e: org.medianexus.music.net.ApiError.Server) {
-                if (e.code == 70L) songsGone += id
-            } catch (_: org.medianexus.music.net.ApiError) {
-                // Asked for again at the next exchange.
+            for (i in 0 until table.size) {
+                val id = table.id(i)
+                if (id in wanted && id !in found) found[id] = table.song(i)
             }
         }
         return found
+    }
+
+    private suspend fun sharingSong(id: String): org.medianexus.music.net.Song? {
+        if (id in songsGone) return null
+        return try {
+            api.song(id).takeIf { it.id == id }
+        } catch (e: org.medianexus.music.net.ApiError.Server) {
+            if (e.code == 70L) songsGone += id
+            null
+        } catch (_: org.medianexus.music.net.ApiError) {
+            null
+        }
+    }
+
+    private suspend fun sharingSongs(ids: List<String>, online: Boolean, includeDownloads: Boolean = true): Map<String, org.medianexus.music.net.Song> {
+        val found = knownSharingSongs(ids, includeDownloads)
+        if (!online) return found
+        val resolved = found.toMutableMap()
+        for (id in ids) if (id !in resolved) sharingSong(id)?.let { resolved[id] = it }
+        return resolved
     }
 
     /** This phone's side of what is shared between devices (see [step]). None in a build
@@ -483,7 +492,7 @@ class AccountGraph(
         val record = recordSync ?: return@let null
         val projection = recentProjection ?: return@let null
         org.medianexus.music.sync.NexusRecent(
-            record, side.recording, recentlyPlayed, { ids, online -> sharingSongs(ids, online) }, account.nexusPerson,
+            record, side.recording, recentlyPlayed, { knownSharingSongs(it) }, ::sharingSong, account.nexusPerson,
             checkedAllowed = { side.nexus.sharingSession.value?.scope?.let(record::turn) != null },
             publish = { projection.value = it },
         )
@@ -887,7 +896,6 @@ class AccountGraph(
     }
 
     private companion object {
-        val sharingProfiles = HashMap<File, org.medianexus.music.sync.SharingProfile>()
         const val MOST_COVER_BYTES = 16L * 1024 * 1024
 
         /** How often the copy of the library is checked against the server while the app is

@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         // No grey wash over the three-button bar: the bottom bar is under it.
         window.isNavigationBarContrastEnforced = false
         val graph = graph

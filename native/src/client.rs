@@ -123,6 +123,7 @@ enum FormIn {
     Confirmation { password: String, again: String },
     Visibility { visible: bool, api_key: bool },
     SignIn { working: bool, wait_s: u64 },
+    PasswordWait { too_many_tries: bool },
 }
 
 /// The same form feedback and accessible action names that the desktop asks core for.
@@ -140,6 +141,9 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusForm<'l>(env: JN
         } else {
             words::password_visibility(visible)
         }}),
+        FormIn::PasswordWait { too_many_tries } => json!({
+            "words": if too_many_tries { "Too many password attempts. Try again after the countdown.".to_owned() } else { words::busy(0) }
+        }),
         FormIn::SignIn { working, wait_s } => json!({
             "words": words::sign_in_button(working, wait_s),
             "slow_ms": words::SIGN_IN_SLOW_MS,

@@ -1,5 +1,9 @@
 package org.medianexus.music.ui.parts
 
+import android.view.View
+import android.view.Window
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -22,6 +26,7 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -32,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -55,6 +61,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.serialization.json.JsonPrimitive
@@ -118,11 +125,25 @@ fun Field(
         val dots = remember(state.text.length) { AnnotatedString("•".repeat(state.text.length)) }
         // (A code shown as typed: its semantics are the field's own text, still with no copy.)
         var revealed by remember(state) { mutableStateOf(false) }
-        val blank = state.text.isEmpty()
-        LaunchedEffect(focused, enabled, blank) {
-            if (!focused || !enabled || blank) revealed = false
+        val view = LocalView.current
+        val activityWindow = LocalActivity.current?.window
+        val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+        val secure = remember(view, activityWindow, dialogWindow) {
+            SecureFieldWindow(view, listOfNotNull(activityWindow, dialogWindow).distinct())
         }
-        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { revealed = false }
+        val blank = state.text.isEmpty()
+        fun hide() {
+            revealed = false
+            secure.hide()
+        }
+        LaunchedEffect(focused, enabled, blank) {
+            if (!focused || !enabled || blank) hide()
+        }
+        LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { hide() }
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { hide() }
+        DisposableEffect(secure) {
+            onDispose { secure.hide() }
+        }
         Row(modifier.then(frame), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier.weight(1f).padding(start = 14.dp, end = if (secret) 0.dp else 14.dp, top = 12.dp, bottom = 12.dp)
@@ -146,7 +167,7 @@ fun Field(
                 BasicSecureTextField(
                     state = state,
                     modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                    textObfuscationMode = if (uncopyable || revealed && enabled) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    textObfuscationMode = if (uncopyable || revealed && focused && enabled) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     enabled = enabled,
                     textStyle = style,
                     keyboardOptions = if (secret) keyboardOptions.copy(keyboardType = KeyboardType.Password, autoCorrectEnabled = false) else keyboardOptions,
@@ -167,7 +188,9 @@ fun Field(
                 IconButton(
                     if (revealed) R.drawable.ic_eye_off else R.drawable.ic_eye,
                     action,
-                    onClick = { revealed = !revealed },
+                    onClick = {
+                        if (revealed || !focused) hide() else revealed = secure.show()
+                    },
                     enabled = enabled && !blank,
                 )
             }
@@ -218,6 +241,50 @@ internal fun PasswordMatch(confirmation: Confirmation) {
             Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = Theme.type.rowDetail.copy(color = if (confirmation.canSubmit) Theme.colors.muted else Theme.colors.danger),
         )
+    }
+}
+
+/** A reveal holds each enclosing window secure until the masked field has drawn again. */
+internal class SecureFieldWindow(private val view: View, private val windows: List<Window>) {
+    private var showing = false
+
+    fun show(): Boolean {
+        if (windows.isEmpty()) return false
+        if (!showing) {
+            showing = true
+            for (window in windows) {
+                val hold = held.getOrPut(window) {
+                    Hold(window.attributes.flags and FLAG_SECURE == 0).also { window.addFlags(FLAG_SECURE) }
+                }
+                hold.count++
+            }
+        }
+        return true
+    }
+
+    fun hide() {
+        if (!showing) return
+        showing = false
+        // Post on the activity decor, which remains attached when a dialog is dismissed.
+        val decor = windows.firstOrNull()?.decorView ?: view
+        decor.postOnAnimation {
+            decor.postOnAnimation {
+                for (window in windows) {
+                    val hold = held.getValue(window)
+                    if (--hold.count == 0) {
+                        if (hold.clear) window.clearFlags(FLAG_SECURE)
+                        held.remove(window)
+                    }
+                }
+            }
+        }
+    }
+
+    private class Hold(val clear: Boolean, var count: Int = 0)
+
+    private companion object {
+        // All field events and window changes are on the main thread.
+        val held = java.util.WeakHashMap<Window, Hold>()
     }
 }
 

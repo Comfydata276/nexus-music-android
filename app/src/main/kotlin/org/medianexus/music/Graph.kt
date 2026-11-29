@@ -374,10 +374,9 @@ class Graph(
                 override fun started() = session.started()
                 override fun notKept() = session.notKept()
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
-                override fun musicForgotten() {
-                    session.forgotten()
+                override fun musicForgotten(account: org.medianexus.music.nexus.KeptAccount?, leaveOffline: Boolean) {
+                    session.forgotten(leaveOffline, account)
                 }
-                override fun leaveOffline() = settings.update { it.copy(offline = false) }
                 override fun passwordResult(words: String) = toasts.show(words)
                 override fun noLogin() {
                     session.noLogin()
@@ -395,7 +394,7 @@ class Graph(
             sharingWaiting = { scope -> accounts.state.value?.sharingWaiting(scope) == true },
             sharingFetch = { fetch -> accounts.state.value?.fetchSharing(fetch) == true },
             clearRecentlyPlayed = { owner ->
-                if (nexus?.appSession?.value?.scope == owner) accounts.state.value?.clearRecentlyPlayed(owner)
+                if (nexus?.appSession?.value?.scope?.sameSession(owner) == true) accounts.state.value?.clearRecentlyPlayed(owner)
             },
             liveUse = liveVisibility?.let { visible ->
                 {

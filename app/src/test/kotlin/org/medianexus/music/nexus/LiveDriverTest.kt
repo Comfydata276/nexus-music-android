@@ -324,7 +324,7 @@ class LiveDriverTest {
                 override fun handLogin(music: KeptMusic, account: KeptAccount?, generation: String) {}
                 override fun notKept() = error("The fake sign-in could not be kept")
                 override fun refused(count: String, generation: String) {}
-                override fun musicForgotten() {}
+                override fun musicForgotten(account: KeptAccount?, leaveOffline: Boolean) {}
                 override fun inside(host: String): Boolean? = null
                 override val permission: Boolean? = null
             },

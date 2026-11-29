@@ -480,6 +480,7 @@ enum Work {
     Finish { scope: FeatureScope, status: u16, body: String },
     QueueAcknowledged,
     QueueAbandon,
+    QueueForget,
     QueueReserve { choice: u64, capture: Value, sent_at: i64, clock: Option<ClockReport> },
     QueueFinish { scope: FeatureScope, status: u16, body: String },
 }
@@ -601,6 +602,12 @@ fn execute(state: &mut State, scope: Scope, work: Work, project: bool) -> Result
         Work::QueueAcknowledged => json!(state.queue.acknowledged_choice),
         Work::QueueAbandon => {
             state.abandon_queue();
+            Value::Null
+        }
+        Work::QueueForget => {
+            state.abandon_queue();
+            changed = state.queue.flight.is_some() || state.queue.acknowledged_choice.is_some();
+            state.queue = SavedQueueWrite::default();
             Value::Null
         }
         Work::QueueReserve { choice, capture, sent_at, clock } => {

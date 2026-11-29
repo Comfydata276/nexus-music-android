@@ -107,13 +107,12 @@ class Nexus internal constructor(
 
         /** Another account was signed in with no music login: the one before is not the player's
          *  any more (`Hand::NoLogin`). */
-        fun noLogin() = musicForgotten()
+        fun noLogin() = musicForgotten(null, leaveOffline = false)
 
         /** The music login is forgotten (signed out, here or by the backend): the account goes,
          *  what is on the phone stays. */
-        fun musicForgotten()
+        fun musicForgotten(account: KeptAccount?, leaveOffline: Boolean)
 
-        fun leaveOffline() {}
         fun passwordResult(words: String) {}
 
         /** Whether `host` leads inside the house on this network now (Android 17's local
@@ -362,11 +361,6 @@ class Nexus internal constructor(
         onWorker {
             try {
                 if (machine == 0L || signIn && signingIn) return@onWorker
-                if (form?.containsKey("sign_out") == true && parts.saved != null && (toldOffline || offlineNow())) {
-                    side.leaveOffline()
-                    // The press itself leaves Offline in core without reopening the outgoing session.
-                    toldOffline = false
-                }
                 tell(buildJsonObject { put("pressed", press) })
             } finally {
                 if (signIn) signInQueued.set(false)
@@ -460,6 +454,12 @@ class Nexus internal constructor(
         if (sharingUse(scope)) configureLive(refresh = true)
     }
 
+    private fun sharingRouteMissing(scope: AppScope) {
+        tellLine(buildJsonObject {
+            put("check_hello", buildJsonObject { put("scope", scope.wire) })
+        })
+    }
+
     internal fun sharingFetched(fetch: SharingFetch, cursor: JsonPrimitive?) = onWorker {
         tellLine(buildJsonObject {
             put("fetched", buildJsonObject {
@@ -507,6 +507,7 @@ class Nexus internal constructor(
         scope: AppScope,
         post: FeaturePost,
         allowed: () -> Boolean = { true },
+        sharing: Boolean = false,
     ): FeatureResult =
         withTimeoutOrNull(FEATURE_WITHIN_MS) {
             suspendCancellableCoroutine { continuation ->
@@ -518,7 +519,7 @@ class Nexus internal constructor(
                         continuation.resume(FeatureResult.Stopped)
                         return@onWorker
                     }
-                    features[request] = FeatureFlight(scope, post.deletesHistory, continuation, allowed)
+                    features[request] = FeatureFlight(scope, post.deletesHistory, sharing, continuation, allowed)
                     tell(buildJsonObject {
                         put("app_post", buildJsonObject {
                             put("request", request)
@@ -794,6 +795,7 @@ class Nexus internal constructor(
                 writeFailed("the sign-out records")
                 if (forgot && !kept.forgetSignIn()) writeFailed("the removal of the sign-in")
             }
+            val outgoing = this.parts.account
             this.parts = parts
             dirty = false
             if (keepSaved) {
@@ -802,7 +804,7 @@ class Nexus internal constructor(
             }
             keepSaved = false
             publish()
-            if (forgot) side.musicForgotten()
+            if (forgot) side.musicForgotten(outgoing, leaveOffline = batch.signOut)
             forgot = false
             return true
         }
@@ -858,12 +860,17 @@ class Nexus internal constructor(
                 "show" -> (value as? JsonObject)?.let {
                     var shown = NexusShown.of(it, batch.signInIsError)
                     val before = showing.value?.password
-                    val password = shown.password
+                    var password = shown.password
                     password.waitS?.let { seconds ->
                         val until = if (before != null && before.attempt == password.attempt && before.waitS == seconds) {
                             before.retryAt
                         } else elapsed() + seconds * 1_000
-                        shown = shown.copy(password = password.copy(retryAt = until))
+                        val waitWords = Core.nexusForm(buildJsonObject {
+                            put("kind", "password_wait")
+                            put("too_many_tries", password.state == "too_many_tries")
+                        })["words"] as JsonPrimitive
+                        password = password.copy(words = waitWords.content, retryAt = until)
+                        shown = shown.copy(password = password)
                     }
                     if (password.attempt != 0uL && password.words.isNotEmpty() &&
                         (before?.attempt != password.attempt || before?.words.isNullOrEmpty())
@@ -993,6 +1000,8 @@ class Nexus internal constructor(
         val body = (answered?.get("body") as? JsonPrimitive)?.contentOrNull
         if (status != null && body != null) flight.answer = FeatureResult.Checked(status, body, sample)
         tell(event)
+        // A missing route can return a plain HTTP error instead of a Nexus reply.
+        if (flight.sharing && (status == 404 || status == 405)) sharingRouteMissing(flight.scope)
     }
 
     private fun backendHttp(): OkHttpClient = http ?: synchronized(this) {

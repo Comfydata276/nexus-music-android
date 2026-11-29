@@ -191,15 +191,41 @@ class SignInTest {
     }
 
     @Test
-    fun signingOutWhileOfflineClearsTheSettingBeforeTheServerAnswers() {
-        val graph = plainGraph()
+    fun signingOutWhileOfflineSendsOnlyTheSignOut() {
+        val saving = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pause = java.util.concurrent.atomic.AtomicBoolean()
+        val graph = plainGraph(beforeSeal = {
+            if (pause.compareAndSet(true, false)) {
+                saving.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+        })
         standIn.signIn(app)
         val driver = graph.nexus!!
+        val account = until { graph.accounts.state.value }
         graph.settings.update { it.copy(offline = true) }
         until { driver.appSession.value?.takeIf { it.offline } }
+        runBlocking {
+            account.submit(org.medianexus.music.store.Pending.Star("song", "s1", true))
+            account.submit(org.medianexus.music.store.Pending.Rating("s2", 4))
+            account.submit(org.medianexus.music.store.Pending.Played("s3", 1234))
+        }
+        standIn.backendThere = true
+        val before = standIn.asked.size
+        pause.set(true)
         driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        try {
+            assertTrue(saving.await(5, TimeUnit.SECONDS))
+            assertTrue("Offline still holds while the outgoing session is on the phone", graph.settings.value.offline)
+            assertEquals(emptyList<String>(), standIn.asked.drop(before))
+        } finally {
+            release.countDown()
+        }
         shown(driver) { it.screen == "sign_in" }
-        assertFalse(graph.settings.value.offline)
+        until { Unit.takeIf { graph.session.state.value == SessionState.SignedOut && !graph.settings.value.offline } }
+        until { Unit.takeIf { "/nexus/api/signout-note" in standIn.backendAnswered } }
+        assertEquals(listOf("POST /nexus/api/signout-note"), standIn.asked.drop(before))
         assertFalse(graph.nexusKept.load()!!.session)
     }
 
@@ -321,6 +347,29 @@ class SignInTest {
     }
 
     @Test
+    fun passwordBackoffKeepsTheCoresWaitAndAReasonWithoutASecondCountdown() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        until { driver.appSession.value?.takeIf { it.verified } }
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/change-password") standIn.feature("password_backoff")
+            else standIn.there(request)
+        }
+        driver.press(buildJsonObject {
+            put("change_password", buildJsonObject {
+                put("current", PASSWORD)
+                put("new", "a changed fixture password")
+                put("again", "a changed fixture password")
+            })
+        })
+        val said = shown(driver) { it.password.state == "too_many_tries" }.password
+        assertEquals(12L, said.waitS)
+        assertEquals(12L, org.medianexus.music.ui.parts.retryRemaining(said.retryAt))
+        assertEquals("Too many password attempts. Try again after the countdown.", said.words)
+    }
+
+    @Test
     fun signingInSendsAShortExistingPassword() {
         val driver = nexus(plainGraph())
         val sent = CopyOnWriteArrayList<String>()
@@ -412,6 +461,80 @@ class SignInTest {
             assertTrue(account.recentlyPlayed.state.value.isEmpty())
             assertFalse(localHistory.exists())
         }
+    }
+
+    @Test
+    fun retryAfterALostDeletionAnswerClearsThePhoneWhenStatsMoveTheLife() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val nexus = graph.nexus!!
+        val scope = until { nexus.appSession.value?.takeIf { it.verified }?.scope }
+        val account = until { graph.accounts.state.value }
+        account.recentlyPlayed.played(org.medianexus.music.net.Song(id = "erased"))
+        val history = File(account.account.dirs.data, "history.json")
+        until { history.takeIf(File::isFile) }
+        val damaged = File(history.path + ".damaged").apply { writeText("local damaged copy") }
+        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        until { graph.recording.scope() }
+        val spent = java.util.concurrent.atomic.AtomicBoolean()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/events/stats" -> standIn.feature("stats", life = if (spent.get()) 2 else 1)
+                "/nexus/api/grant" -> standIn.feature("granted")
+                "/nexus/api/delete-listening-data" -> {
+                    check(spent.compareAndSet(false, true))
+                    mockwebserver3.MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseSocket()).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+        runBlocking {
+            assertTrue(nexus.listening.delete(scope, PASSWORD) is ListeningResult.Error)
+            assertTrue(spent.get() && history.exists() && damaged.exists())
+            val retry = nexus.listening.delete(scope, PASSWORD) as ListeningResult.Error
+            assertEquals("Your listening history was already deleted.", retry.words)
+            assertEquals("2", retry.owner?.life.toString())
+            assertTrue(account.recentlyPlayed.state.value.isEmpty())
+            assertFalse(history.exists())
+            assertFalse(damaged.exists())
+            assertEquals(1, standIn.asked.count { it == "POST /nexus/api/delete-listening-data" })
+        }
+    }
+
+    @Test
+    fun confirmationClearsHistoryWhenTheSameSessionHasAlreadyMovedPastItsReply() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val scope = until { graph.nexus?.appSession?.value?.takeIf { it.verified }?.scope }
+        val account = until { graph.accounts.state.value }
+        account.recentlyPlayed.played(org.medianexus.music.net.Song(id = "erased"))
+        val history = File(account.account.dirs.data, "history.json")
+        until { history.takeIf(File::isFile) }
+        var current = scope
+        val after = AppScope(JsonObject(scope.wire + ("life" to kotlinx.serialization.json.JsonPrimitive(3))))
+        val cleared = mutableListOf<AppScope>()
+        val listening = AccountListening({ current }, { _, request ->
+            val (kind, life) = when (request.path) {
+                "/nexus/api/events/stats" -> "stats" to 1
+                "/nexus/api/grant" -> "granted" to 1
+                "/nexus/api/delete-listening-data" -> {
+                    current = after
+                    "signed_out" to 2
+                }
+                else -> error("unexpected listening request")
+            }
+            val out = Core.nexusStandIn(buildJsonObject {
+                put("kind", kind); put("backend", BackendStandIn.BACKEND_ID); put("life", life); put("count", 1)
+            })
+            FeatureResult.Checked(out.status, out.bytes.decodeToString())
+        }, { matching ->
+            cleared += matching
+            account.clearRecentlyPlayed(matching)
+        })
+        assertTrue(runBlocking { listening.delete(scope, PASSWORD) } is ListeningResult.Error)
+        assertEquals(listOf(after), cleared)
+        assertTrue(account.recentlyPlayed.state.value.isEmpty())
+        assertFalse(history.exists())
     }
 
     @Test
@@ -739,10 +862,11 @@ class SignInTest {
 
     /** The app's objects made again, sealing with a box the test runner can open (it has no
      *  Keystore), and made the app's own. */
-    private fun plainGraph(openSealed: (ByteArray) -> ByteArray? = { it }): Graph {
+    private fun plainGraph(beforeSeal: () -> Unit = {}, openSealed: (ByteArray) -> ByteArray? = { it }): Graph {
         runCatching { app.graph.nexus?.stop() }
         return Graph(app, object : org.medianexus.music.store.SecretBox {
             override fun seal(plain: ByteArray): ByteArray {
+                beforeSeal()
                 if (rejectSeals || (refuseSaved && "\"saved\":" in plain.decodeToString())) {
                     throw java.io.IOException("test write failure")
                 }

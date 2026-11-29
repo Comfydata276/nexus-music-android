@@ -158,11 +158,17 @@ private fun ChangePassword(graph: Graph, said: NexusShown.Said) {
     }
     var open by rememberSaveable { mutableStateOf(false) }
     var claimed by remember { mutableStateOf(false) }
-    val working = said.state == "working" || claimed
+    val working = said.state == "working"
     val wait = retryCountdown(said.retryAt)
     LaunchedEffect(said.attempt, said.state) {
         claimed = false
         if (said.state == "changed") open = false
+    }
+    LaunchedEffect(claimed) {
+        if (claimed) {
+            kotlinx.coroutines.delay(2_000)
+            claimed = false
+        }
     }
     if (!open) {
         SettingRow(stringResource(R.string.change_password), stringResource(R.string.change_password_detail)) {
@@ -171,7 +177,7 @@ private fun ChangePassword(graph: Graph, said: NexusShown.Said) {
         return
     }
     val confirmation = passwordConfirmation(new, again)
-    val ready = !working && wait == 0L && current.text.isNotEmpty() && confirmation.canSubmit
+    val ready = !working && !claimed && wait == 0L && current.text.isNotEmpty() && confirmation.canSubmit
     fun wipe() = listOf(current, new, again).forEach { it.clearText(); it.undoState.clearHistory() }
     fun submit() {
         if (!ready || claimed || retryRemaining(said.retryAt) != 0L) return
@@ -208,6 +214,7 @@ private fun ChangePassword(graph: Graph, said: NexusShown.Said) {
         )
         TextButton(stringResource(R.string.cancel), onClick = {
             wipe()
+            claimed = false
             open = false
         }, modifier = Modifier.fillMaxWidth(), enabled = !working)
         Spacer(Modifier.height(4.dp))
