@@ -109,6 +109,9 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         ) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
         if wake_link {
             parsed["link_ready"] = true.into();
+            if machine.link.as_ref().is_some_and(|link| link.inbox.pause_reader()) {
+                parsed["link_pause_reader"] = true.into();
+            }
         }
         Ok(parsed)
     })

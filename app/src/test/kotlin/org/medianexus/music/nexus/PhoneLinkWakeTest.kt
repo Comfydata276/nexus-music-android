@@ -11,6 +11,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -51,7 +53,35 @@ class PhoneLinkWakeTest {
         assertEquals(listOf(120_000L, 150_000L, 180_000L), turns)
     }
 
-    private fun wire(effect: String) = kotlinx.serialization.json.Json.decodeFromString(
-        JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true}""",
+    @Test
+    fun aFullInboxHoldsTheReaderAndATurnFaultReportsOnlyItsOwnLine() = runTest {
+        var resume = false
+        var failed = false
+        var turns = 0
+        val first = """{"account_generation":1,"line_generation":2}"""
+        val second = """{"account_generation":1,"line_generation":3}"""
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                if (turns++ == 0) error("Bridge fixture")
+                JsonObject(emptyMap())
+            })
+        link.open(1, {}, { line ->
+            assertEquals(kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), first), line)
+            failed = true
+        })
+        link.ingress(wire("""{"ready":{"line":$first,"ready":{"places":[]}}}""", paused = true))
+        link.whenReaderHasRoom { resume = true }
+        assertFalse(resume)
+        runCurrent()
+        assertTrue(failed)
+        assertTrue(resume)
+        link.ingress(wire("""{"ready":{"line":$second,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(2, turns)
+    }
+
+    private fun wire(effect: String, paused: Boolean = false) = kotlinx.serialization.json.Json.decodeFromString(
+        JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true,"link_pause_reader":$paused}""",
     )
 }

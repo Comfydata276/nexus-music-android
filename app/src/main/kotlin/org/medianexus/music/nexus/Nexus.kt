@@ -184,6 +184,7 @@ class Nexus internal constructor(
             http = ::backendHttp, now = elapsed, whenReadable = ::acceptLineInput,
             event = ::tellLine, grant = ::lineGrant, clock = clock, heardClock = ::heardSharingClock,
             transportLost = { phoneLink?.transportLost(it) },
+            whenReaderHasRoom = { resume -> phoneLink?.whenReaderHasRoom(resume) ?: resume() },
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -284,7 +285,13 @@ class Nexus internal constructor(
         machine = Core.nexusMachine(link = phoneLink != null)
         phoneLink?.open(machine, send = { body ->
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
-        }, close = { live?.cancelSocket() })
+        }, fault = { line ->
+            onWorker {
+                tellLine(buildJsonObject {
+                    put("malformed", buildJsonObject { put("line", line) })
+                })
+            }
+        })
         val keptJson = buildJsonObject {
             // The same Keystore may be busy. Leave the on-disk device key alone until
             // a fresh sign-in succeeds. The machine starts with a provisional key.

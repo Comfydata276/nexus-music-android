@@ -51,6 +51,7 @@ internal class LiveDriver(
     private val heardClock: (AppScope, SharingClock.Sample) -> Unit = { _, _ -> },
     private val fetch: (JsonObject) -> Unit = {},
     private val transportLost: (JsonObject) -> Unit = {},
+    private val whenReaderHasRoom: (() -> Unit) -> Unit = { it() },
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -220,6 +221,7 @@ internal class LiveDriver(
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
         val line = LiveLine(this, clock)
         @Volatile private var receiving: CompletableFuture<Boolean>? = null
+        @Volatile private var readerRoom: CompletableFuture<Unit>? = null
 
         override fun opened() = read("upgraded")
 
@@ -240,7 +242,9 @@ internal class LiveDriver(
          * message is waiting, and its wait ends on cancellation or the handoff deadline. */
         private fun read(kind: String, sample: SharingClock.Sample? = null, fields: (JsonObjectBuilder.() -> Unit)? = null) {
             val received = CompletableFuture<Boolean>()
+            val room = CompletableFuture<Unit>()
             receiving = received
+            readerRoom = room
             try {
                 worker.execute {
                     whenReadable {
@@ -249,22 +253,32 @@ internal class LiveDriver(
                             if (accepted) {
                                 event(scoped(kind, fields))
                                 if (sample != null && active === this) heardClock(scope, sample)
+                                whenReaderHasRoom { room.complete(Unit) }
                             }
                             received.complete(accepted)
                         }
                     }
                 }
-                if (received.untilDeadline() != true) line.cancel()
+                if (received.untilDeadline() == true) {
+                    // The existing core transport timer and cancellation still run.
+                    // Only this socket reader waits for a drained player inbox.
+                    room.get()
+                } else line.cancel()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                line.cancel()
             } catch (_: RejectedExecutionException) {
                 line.cancel()
             } finally {
                 receiving = null
+                readerRoom = null
             }
         }
 
         /** Cancellation can come from the worker itself. Its terminal callback must never wait. */
         private fun terminal(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
             receiving?.complete(false)
+            readerRoom?.complete(Unit)
             if (active === this) transportLost(id)
             try {
                 worker.execute {

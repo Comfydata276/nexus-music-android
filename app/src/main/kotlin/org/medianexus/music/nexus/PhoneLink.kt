@@ -16,7 +16,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import org.medianexus.music.core.Core
-import org.medianexus.music.core.CoreException
 import org.medianexus.music.net.Song
 import org.medianexus.music.playback.LinkSide
 import org.medianexus.music.playback.PlaybackPress
@@ -52,7 +51,7 @@ internal class PhoneLink(
     private data class Door(
         val machine: Long,
         val send: (JsonObject) -> Unit,
-        val close: () -> Unit,
+        val fault: (JsonObject) -> Unit,
     )
 
     private data class Turn(
@@ -80,6 +79,10 @@ internal class PhoneLink(
     private val reduction = AtomicBoolean()
     private val clearNote = AtomicBoolean()
     private val wakeQueued = AtomicBoolean()
+    private val room = Any()
+    private var roomEpoch = 0L
+    private var readerPaused = false
+    private var readerWaiting: (() -> Unit)? = null
     // Socket ingress has its own bounded native inbox. This mailbox only posts
     // the one coalesced inbox wake and the app's own ordered intents.
     private val mailbox = Channel<Turn>(Channel.UNLIMITED)
@@ -117,7 +120,21 @@ internal class PhoneLink(
                 }
                 timer?.cancel()
                 if (turn.event == TICK && !ready()) continue
-                val next = takeTurn(current, turn)
+                val line = authority?.line
+                val epoch = synchronized(room) { roomEpoch }
+                val next = try {
+                    takeTurn(current, turn)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failed(current, line)
+                    null
+                } catch (_: LinkageError) {
+                    failed(current, line)
+                    null
+                } finally {
+                    drained(epoch)
+                }
                 if (next != null && ready()) {
                     timer = launch {
                         delay((next - clock()).coerceAtLeast(1))
@@ -148,8 +165,8 @@ internal class PhoneLink(
         }
     }
 
-    fun open(machine: Long, send: (JsonObject) -> Unit, close: () -> Unit) {
-        door = Door(machine, send, close)
+    fun open(machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit) {
+        door = Door(machine, send, fault)
         authority = null
         fence.incrementAndGet()
     }
@@ -168,6 +185,7 @@ internal class PhoneLink(
         authority = null
         fence.incrementAndGet()
         shown.value = null
+        drained()
     }
 
     /** Called around a C12 reduction. It fences the final apply even if an account
@@ -182,7 +200,35 @@ internal class PhoneLink(
             authority = null
             fence.incrementAndGet()
             fadeDepartedView()
+            drained()
         }
+    }
+
+    /** One socket frame can wait for the player worker. The account lane stays free. */
+    fun whenReaderHasRoom(resume: () -> Unit) {
+        val idle = synchronized(room) {
+            if (!readerPaused) true else {
+                readerWaiting = resume
+                false
+            }
+        }
+        if (idle) resume()
+    }
+
+    private fun drained(epoch: Long? = null) {
+        val resume = synchronized(room) {
+            if (epoch != null && epoch != roomEpoch) return
+            readerPaused = false
+            readerWaiting.also { readerWaiting = null }
+        }
+        resume?.invoke()
+    }
+
+    private fun failed(current: Door, line: JsonObject?) {
+        android.util.Log.w("NexusLink", "The phone's link turn could not be completed.")
+        if (current !== door || line == null || authority?.line != line) return
+        transportLost(line)
+        current.fault(line)
     }
 
     private fun fadeDepartedView() {
@@ -220,6 +266,13 @@ internal class PhoneLink(
             }
         }
         fadeDepartedView()
+        if (closedActiveLine) drained()
+        if (ready() && out["link_pause_reader"] == JsonPrimitive(true)) {
+            synchronized(room) {
+                roomEpoch++
+                readerPaused = true
+            }
+        }
         if (out["link_ready"]?.jsonPrimitive?.booleanOrNull == true && (ready() || closedActiveLine)) {
             wakeIngress()
         }
@@ -351,20 +404,10 @@ internal class PhoneLink(
                 })
             })
         }
-        val out = try {
-            nativeTurn(input, port)
-        } catch (fault: CoreException) {
-            android.util.Log.w("NexusLink", fault.message.orEmpty())
-            door.close()
-            shown.value = null
-            return null
-        }
+        val out = nativeTurn(input, port)
+        check(!port.failed && out["ingress_fault"] != JsonPrimitive(true))
         lastChoice = port.appliedChoice ?: choice
         if (this.door !== door) return null
-        if (out["ingress_fault"]?.jsonPrimitive?.booleanOrNull == true) {
-            android.util.Log.w("NexusLink", "The checked line could not be handed to the link worker.")
-            door.close()
-        }
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
             if (effect["takeover_fallback"] == JsonPrimitive(true)) fallbacks.value++
@@ -416,7 +459,13 @@ internal class PhoneLink(
                 } catch (_: Exception) {
                     null
                 }
-                    val kept = previous != null && withContext(Dispatchers.Main.immediate) { mark.plan.wrote(owner) }
+                    val kept = previous != null && try {
+                        withContext(Dispatchers.Main.immediate) { mark.plan.wrote(owner) }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
                     mailbox.send(Turn(
                         effect("mark_finished") { put("mark", handle); put("written", kept) },
                         door = door, stamp = WrittenMark(handle, mark, previous),
@@ -449,6 +498,10 @@ internal class PhoneLink(
         scope.launch {
             try {
                 if (previous != null) mark.plan.writer.undo(previous)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                android.util.Log.w("NexusLink", "The phone could not undo its handoff mark.")
             } finally {
                 withContext(Dispatchers.Main.immediate) { mark.plan.release() }
             }
@@ -489,9 +542,23 @@ internal class PhoneLink(
     ) {
         var appliedChoice: LinkSide.ChoiceState? = null
             private set
+        var failed = false
+            private set
 
         @Keep
         fun applyLinkCommand(input: ByteArray): ByteArray {
+            return try {
+                apply(input)
+            } catch (fault: Exception) {
+                failed = true
+                throw fault
+            } catch (fault: LinkageError) {
+                failed = true
+                throw fault
+            }
+        }
+
+        private fun apply(input: ByteArray): ByteArray {
             val request = Json.decodeFromString(LinkSide.PlayerCommand.serializer(), input.decodeToString())
             val applied = runBlocking {
                 withContext(Dispatchers.Main.immediate) {

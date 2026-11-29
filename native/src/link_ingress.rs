@@ -87,6 +87,11 @@ pub(crate) struct Inbox {
 
 impl Inbox {
     const CAPACITY: usize = 16;
+    const READ_WATERMARK: usize = 12;
+
+    pub(crate) fn pause_reader(&self) -> bool {
+        self.marked.len() >= Self::READ_WATERMARK
+    }
 
     /// True if the player worker needs waking. Call before publishing the C12
     /// turn to any other worker, while the C12 client still owns that turn.
@@ -109,11 +114,16 @@ impl Inbox {
             if !matches!(kind, "ready" | "places" | "dispatch" | "delivery" | "cancel") {
                 continue;
             }
+            let effect = format!(r#"{{"{kind}":{}}}"#, body.get());
+            let marked = serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked()?;
+            if matches!((&marked, self.marked.back()),
+                (Ingress::Places { line: next, .. }, Some(Ingress::Places { line: previous, .. })) if next == previous)
+            {
+                self.marked.pop_back();
+            }
             if self.marked.len() == Self::CAPACITY {
                 return Err(());
             }
-            let effect = format!(r#"{{"{kind}":{}}}"#, body.get());
-            let marked = serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked()?;
             self.marked.push_back(marked);
             changed = true;
         }
@@ -158,5 +168,19 @@ mod tests {
         }
         assert!(inbox.take().is_err());
         assert!(inbox.take().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pause_the_socket_reader_before_the_reliable_slots_are_full() {
+        let mut inbox = Inbox::default();
+        let one = format!(r#"{{"line":{{"effects":[{DELIVERY}]}}}}"#);
+        for _ in 0..Inbox::READ_WATERMARK - 1 {
+            assert!(inbox.mark(one.as_bytes()));
+            assert!(!inbox.pause_reader());
+        }
+        inbox.mark(one.as_bytes());
+        assert!(inbox.pause_reader());
+        assert_eq!(inbox.take().unwrap().len(), Inbox::READ_WATERMARK);
+        assert!(!inbox.pause_reader());
     }
 }
