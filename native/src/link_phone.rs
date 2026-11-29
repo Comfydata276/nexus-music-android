@@ -226,7 +226,7 @@ fn action_code(routing: PhoneRouting, origin: PhoneOrigin, input: PhoneInput) ->
         PhoneAction::Remote(_) | PhoneAction::Ignore
             if matches!(origin, PhoneOrigin::Notification | PhoneOrigin::System |
                 PhoneOrigin::Headset | PhoneOrigin::AuthorizedController)
-                && matches!(input, PhoneInput::Control(_)) => 6,
+                && matches!(input, PhoneInput::Control(_)) => 0,
         PhoneAction::Remote(_) => 1,
         PhoneAction::RemoteStart => 2,
         PhoneAction::TakeOver => 3,
@@ -756,9 +756,13 @@ mod tests {
         use PhoneOrigin::*;
         let external = [
             (Control(Press::Play(true)), 3),
-            (Control(Press::Play(false)), 6),
-            (Control(Press::Next), 6),
-            (Control(Press::Previous), 6),
+            (Control(Press::Play(false)), 0), // Pause and Android's Stop/dismissal.
+            (Control(Press::Next), 0),
+            (Control(Press::Previous), 0),
+            (Control(Press::Seek(0.5)), 0),
+            (Control(Press::Jump(1)), 0),
+            (Control(Press::Shuffle), 0),
+            (Control(Press::Repeat), 0),
             (Start, 3),
             (ResumeProbe, 4),
         ];

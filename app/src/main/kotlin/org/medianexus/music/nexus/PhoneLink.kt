@@ -361,7 +361,6 @@ internal class PhoneLink(
     fun detachLocal(decision: LinkRouting.Decision): Boolean {
         val takeover = when (decision.action) {
             LinkRouting.Action.TAKE_OVER, LinkRouting.Action.TAKE_OVER_AND_COUNT_FALLBACK -> decision
-            LinkRouting.Action.LOCAL_CONTROL -> null
             else -> return false
         }
         val current = door ?: return false

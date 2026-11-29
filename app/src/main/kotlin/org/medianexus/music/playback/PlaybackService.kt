@@ -246,7 +246,7 @@ class PlaybackService : MediaLibraryService() {
         val decision = linkRouting?.decide(origin, input) ?: return true
         return when (decision.action) {
             Action.EXISTING -> true
-            Action.TAKE_OVER, Action.TAKE_OVER_AND_COUNT_FALLBACK, Action.LOCAL_CONTROL -> {
+            Action.TAKE_OVER, Action.TAKE_OVER_AND_COUNT_FALLBACK -> {
                 detachLocalSteering(decision)
                 true
             }
