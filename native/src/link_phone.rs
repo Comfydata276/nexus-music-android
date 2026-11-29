@@ -217,15 +217,26 @@ struct RoutingCapture {
     peer: Option<LivePeer>,
 }
 
-fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
-    ORIGINS.map(|origin| INPUTS.map(|input| match routing.decide(origin, input).action() {
+// Android presents the parked phone player to system callers. Keep C15's
+// start, fallback and caller decisions, and let its external non-start
+// controls operate the displayed local player.
+fn action_code(routing: PhoneRouting, origin: PhoneOrigin, input: PhoneInput) -> u8 {
+    match routing.decide(origin, input).action() {
         PhoneAction::Existing => 0,
+        PhoneAction::Remote(_) | PhoneAction::Ignore
+            if matches!(origin, PhoneOrigin::Notification | PhoneOrigin::System |
+                PhoneOrigin::Headset | PhoneOrigin::AuthorizedController)
+                && matches!(input, PhoneInput::Control(_)) => 6,
         PhoneAction::Remote(_) => 1,
         PhoneAction::RemoteStart => 2,
         PhoneAction::TakeOver => 3,
         PhoneAction::Ignore => 4,
         PhoneAction::TakeOverAndCountFallback => 5,
-    }))
+    }
+}
+
+fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+    ORIGINS.map(|origin| INPUTS.map(|input| action_code(routing, origin, input)))
 }
 
 pub(crate) struct Phone {
@@ -693,6 +704,94 @@ mod tests {
         assert!(std::mem::take(&mut phone.took_over_at_fallback));
         assert!(phone.act(take(), None, &mut turn).is_empty());
         assert!(!phone.took_over_at_fallback);
+    }
+
+    #[test]
+    fn android_external_controls_follow_the_local_surface_at_every_cell() {
+        let line = LineId { account_generation: 3, line_generation: 4 };
+        let own = line::Place {
+            place: PlaceId::from_bytes([1; 16]),
+            device: DeviceId::new(1).unwrap(),
+            name: Name::new("Phone").unwrap(),
+            kind: DeviceKind::Phone,
+            speaks: Speaks::new(1, 1).unwrap(),
+        };
+        let desk = line::Place {
+            place: PlaceId::from_bytes([2; 16]),
+            device: DeviceId::new(2).unwrap(),
+            name: Name::new("Desk").unwrap(),
+            kind: DeviceKind::Pc,
+            speaks: Speaks::new(1, 1).unwrap(),
+        };
+        let peer = LivePeer { line, place: desk.place, device: desk.device };
+        let ready = |place| line::Ready {
+            place,
+            places: PlaceList::new(vec![own.clone(), desk.clone()]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        };
+        let mut phone = LiveDevice::new(Here::Phone);
+        phone.ready(line, ready(own.place), 10);
+        let mut pc = LiveDevice::new(Here::Pc);
+        pc.ready(line, ready(desk.place), 10);
+        let mut player = Player { state: PlayerState::default(), apply: &|_, _, _, _, _| unreachable!() };
+        let authorized = |_: LivePeer, _: u64| true;
+        let mut turn = LiveTurn { now_ms: 10, authorized: &authorized, player: &mut player };
+        assert!(phone.steer(peer, &turn));
+        let nonce = Nonce::from_bytes([7; 16]);
+        let Some(LiveEffect::Send { peer: look, .. }) = phone.ask(peer, LiveAsk::Look(Want::Brief), nonce, &turn) else {
+            panic!("no look for the selected PC");
+        };
+        let mut pc_player = Player {
+            state: PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), ..Default::default() },
+            apply: &|_, _, _, _, _| unreachable!(),
+        };
+        let mut pc_turn = LiveTurn { now_ms: 10, authorized: &authorized, player: &mut pc_player };
+        let answer = pc.receive(MarkedPeer::at_ingress(line, look.forward(&own)), &mut pc_turn);
+        let [LiveEffect::Send { peer: brief, .. }] = answer.as_slice() else {
+            panic!("the PC did not answer with its confirmed player");
+        };
+        phone.receive(MarkedPeer::at_ingress(line, brief.clone().forward(&desk)), &mut turn);
+        assert!(phone.routing(10, false, &authorized).displayed_playing());
+        use PhoneInput::{Control, ResumeProbe, Start};
+        use PhoneOrigin::*;
+        let external = [
+            (Control(Press::Play(true)), 3),
+            (Control(Press::Play(false)), 6),
+            (Control(Press::Next), 6),
+            (Control(Press::Previous), 6),
+            (Start, 3),
+            (ResumeProbe, 4),
+        ];
+        let rows = [
+            (App, Control(Press::Toggle), 1),
+            (App, Control(Press::Next), 1),
+            (App, Start, 2),
+            (ColdReceiver, Control(Press::Play(true)), 0),
+            (OwnDevice, Control(Press::Play(true)), 4),
+            (HostedJamGuest, Start, 4),
+            (Untrusted, Control(Press::Play(true)), 4),
+            (LocalMayPlay, Control(Press::Play(true)), 5),
+            (LocalMayPlay, Control(Press::Toggle), 5),
+            (LocalMayPlay, ResumeProbe, 4),
+        ];
+        for (condition, route) in [
+            ("up", phone.routing(10, false, &authorized)),
+            ("down", phone.routing(10, false, &|_, _| false)),
+            ("swallowing", phone.routing(10_000, false, &authorized)),
+        ] {
+            for origin in [Notification, System, Headset, AuthorizedController] {
+                for (input, code) in external {
+                    assert_eq!(action_code(route, origin, input), code, "{condition}: {origin:?} {input:?}");
+                }
+            }
+            for (origin, input, code) in rows {
+                assert_eq!(action_code(route, origin, input), code, "{condition}: {origin:?} {input:?}");
+            }
+        }
+        let jam = phone.routing(10, true, &authorized);
+        assert_eq!(actions(jam), [[0; INPUTS.len()]; ORIGINS.len()]);
+        phone.let_go();
+        assert_eq!(actions(phone.routing(10, false, &authorized)), [[0; INPUTS.len()]; ORIGINS.len()]);
     }
 
     #[test]

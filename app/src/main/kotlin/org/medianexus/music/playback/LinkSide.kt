@@ -46,6 +46,8 @@ internal class LinkSide(
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
     var applying = false
         private set
+    var applyingFromHere = false
+        private set
 
     private fun slot(): Int {
         val uid = (exo.currentMediaItem?.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid
@@ -166,9 +168,11 @@ internal class LinkSide(
     fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>): Int {
         if (expected != gateNumber || gate() != gate || !ready()) return REFUSED
         applying = true
+        applyingFromHere = command.who == "here"
         return try {
             choice(command) { carryOut(command, songs) }
         } finally {
+            applyingFromHere = false
             applying = false
         }
     }

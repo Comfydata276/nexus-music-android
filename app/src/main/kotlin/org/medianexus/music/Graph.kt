@@ -210,6 +210,7 @@ class Graph(
             wanted = { settings.value.linkMyDevices && !settings.value.offline },
             speak = { words -> toasts.show(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
+            noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
         )
     }
 
@@ -548,6 +549,8 @@ class Graph(
     companion object {
         /** How long the server is given to answer the first time it is asked after start-up. */
         const val FIRST_ASK_MILLIS = 4_000L
+
+        internal const val LINK_FALLBACK_NOTE = "Link my devices: local Play took over at the final playback check"
 
         @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         private fun databaseFor(context: Context): androidx.media3.database.DatabaseProvider = androidx.media3.database.StandaloneDatabaseProvider(context)

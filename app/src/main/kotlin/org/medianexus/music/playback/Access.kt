@@ -1,6 +1,7 @@
 package org.medianexus.music.playback
 
 import androidx.media3.common.Player
+import org.medianexus.music.nexus.LinkRouting
 
 /** Who is at the other end of a connection to the player's session. */
 enum class Caller {
@@ -64,6 +65,14 @@ object Access {
         allowed -> Caller.ALLOWED
         else -> Caller.REFUSED
     }
+
+    internal fun linkOrigin(caller: Caller, button: LinkRouting.Origin? = null): LinkRouting.Origin =
+        when (caller) {
+            Caller.REFUSED -> LinkRouting.Origin.UNTRUSTED
+            Caller.OWN_INTERFACE -> LinkRouting.Origin.APP
+            Caller.NOTIFICATION -> button ?: LinkRouting.Origin.SYSTEM
+            Caller.TRUSTED, Caller.ALLOWED -> button ?: LinkRouting.Origin.AUTHORIZED_CONTROLLER
+        }
 
     /** Whether this caller may send this custom command. */
     fun mayCustom(caller: Caller, action: String): Boolean = when {

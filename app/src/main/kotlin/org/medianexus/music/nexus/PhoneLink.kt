@@ -32,6 +32,7 @@ internal class PhoneLink(
     private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
+    private val noteFallback: () -> Unit = {},
 ) {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -307,6 +308,16 @@ internal class PhoneLink(
         }) || captured != null
     }
 
+    fun startTarget(): Long? {
+        val route = shown.value?.route ?: return null
+        if (route.decide(LinkRouting.Origin.APP, LinkRouting.Input.START).action != LinkRouting.Action.REMOTE_START) return null
+        return target() ?: run {
+            // A stale app view carries on with this phone as soon as C12 loses the place.
+            detachLocal()
+            null
+        }
+    }
+
     fun target(): Long? {
         val captured = shown.value ?: return null
         if (!wanted() || !captured.controlsRemote || !live(captured.selected)) return null
@@ -348,21 +359,27 @@ internal class PhoneLink(
 
     /** Retire the captured target before local Play. C15 supplies words and the fallback count. */
     fun detachLocal(decision: LinkRouting.Decision): Boolean {
-        if (decision.action != LinkRouting.Action.TAKE_OVER &&
-            decision.action != LinkRouting.Action.TAKE_OVER_AND_COUNT_FALLBACK
-        ) return false
+        val takeover = when (decision.action) {
+            LinkRouting.Action.TAKE_OVER, LinkRouting.Action.TAKE_OVER_AND_COUNT_FALLBACK -> decision
+            LinkRouting.Action.LOCAL_CONTROL -> null
+            else -> return false
+        }
         val current = door ?: return false
         while (true) {
             val before = shown.value ?: return false
             if (decision.target == null || before.route?.target != decision.target) return false
             fence.incrementAndGet()
-            if (shown.compareAndSet(before, null)) return enqueue(Turn(LEAVE, door = current, takeover = decision))
+            if (shown.compareAndSet(before, null)) {
+                enqueue(Turn(LEAVE, door = current, takeover = takeover))
+                return true
+            }
         }
     }
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
         if (clearNote.getAndSet(false)) note = null
         val oldSide = player
+        val before = shown.value
         val oldFence = fence.get()
         val capture = if (oldSide != null && ready()) withContext(Dispatchers.Main.immediate) {
             oldSide.takeIf { it === player && ready() }?.capture()
@@ -410,7 +427,10 @@ internal class PhoneLink(
         if (this.door !== door) return null
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
-            if (effect["takeover_fallback"] == JsonPrimitive(true)) fallbacks.value++
+            if (effect["takeover_fallback"] == JsonPrimitive(true)) {
+                fallbacks.value++
+                noteFallback()
+            }
             effect.obj("send")?.let(door.send)
             effect.text("say")?.let {
                 note = it
@@ -481,7 +501,9 @@ internal class PhoneLink(
                 marks.remove(handle)?.let(::rollback)
             }
         }
-        if (fence.get() == oldFence && wanted()) shown.value = out.obj("snapshot")?.let { Snapshot(it, note) }
+        if (fence.get() == oldFence && wanted()) {
+            shown.compareAndSet(before, out.obj("snapshot")?.let { Snapshot(it, note) })
+        }
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }
 

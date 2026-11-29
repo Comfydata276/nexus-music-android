@@ -22,7 +22,7 @@ internal class LinkRouting private constructor(
         OWN_DEVICE, HOSTED_JAM_GUEST, UNTRUSTED, LOCAL_MAY_PLAY,
     }
     enum class Input { PLAY, PAUSE, TOGGLE, NEXT, PREVIOUS, START, RESUME_PROBE, SEEK, VOLUME, REMOVE, JUMP, MOVE, CLEAR, SHUFFLE, REPEAT }
-    enum class Action { EXISTING, REMOTE, REMOTE_START, TAKE_OVER, IGNORE, TAKE_OVER_AND_COUNT_FALLBACK }
+    enum class Action { EXISTING, REMOTE, REMOTE_START, TAKE_OVER, IGNORE, TAKE_OVER_AND_COUNT_FALLBACK, LOCAL_CONTROL }
 
     data class Decision internal constructor(
         val action: Action,

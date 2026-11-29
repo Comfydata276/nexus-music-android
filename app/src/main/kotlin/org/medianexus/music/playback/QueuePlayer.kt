@@ -286,6 +286,10 @@ class QueuePlayer(
     /** In [handleSetPlayWhenReady]: the listener's pause is that one's, not another. */
     private var asking = false
 
+    // Media3's session callback only supplies COMMAND_PLAY_PAUSE. Here it has
+    // resolved the requested operation, including a toggle on the local player.
+    internal var routePlayPause: (Boolean) -> Boolean = { true }
+
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         // A Pause is the person saying "not now", whatever the player was doing: it takes its
         // one place even when already paused, so a start still being looked up gives way to it
@@ -294,6 +298,7 @@ class QueuePlayer(
         // is not overtaken by its own earlier Pause arriving.
         val tapped = placeTakenAtTap
         placeTakenAtTap = false
+        if (!routePlayPause(playWhenReady)) return Futures.immediateVoidFuture()
         if (!playWhenReady && !tapped) moved()
         if (playWhenReady) {
             if (!mayPlay()) return Futures.immediateVoidFuture()

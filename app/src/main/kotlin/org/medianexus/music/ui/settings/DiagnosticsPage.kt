@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -40,11 +41,20 @@ fun DiagnosticsPage(graph: Graph, onBack: () -> Unit) {
             if (report != null) TextButton(stringResource(R.string.diagnostics_export), onClick = { export.launch("Nexus Music Diagnostics.txt") })
         }
         SelectionContainer(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-            BasicText(
-                report ?: stringResource(R.string.diagnostics_loading_report),
-                Modifier.padding(horizontal = Theme.dimens.pagePad).padding(bottom = 32.dp),
-                style = Theme.type.rowDetail.copy(color = Theme.colors.text, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp),
-            )
+            val style = Theme.type.rowDetail.copy(color = Theme.colors.text, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp)
+            Column(Modifier.padding(horizontal = Theme.dimens.pagePad).padding(bottom = 32.dp)) {
+                if (graph.phoneLink != null) {
+                    val local = graph.diagnostics
+                    val revision by local.changes.collectAsStateWithLifecycle()
+                    val fallbacks = remember(local, revision) {
+                        local.entries().firstOrNull { it.text == Graph.LINK_FALLBACK_NOTE }?.count ?: 0
+                    }
+                    if (fallbacks > 0) {
+                        BasicText(stringResource(R.string.diagnostics_link_fallbacks, fallbacks), Modifier.padding(bottom = 12.dp), style = style)
+                    }
+                }
+                BasicText(report ?: stringResource(R.string.diagnostics_loading_report), style = style)
+            }
         }
     }
 }

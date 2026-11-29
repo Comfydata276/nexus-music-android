@@ -881,6 +881,7 @@
     <string name="diagnostics_recording_notice">What your Nexus server records</string>
     <string name="diagnostics_what_sent">What is sent</string>
     <string name="diagnostics_export">Export</string>
+    <string name="diagnostics_link_fallbacks">Local Play takeovers at the final playback check (kept on this phone): %1$d</string>
     <string name="diagnostics_loading_report">Preparing the diagnostics report…</string>
     <string name="sharing_blocked">This phone couldn’t read its shared record. Sharing with your other devices is paused.</string>
     <string name="sharing_held_future">This phone kept your choice. Its date is ahead of your Nexus server’s clock.</string>

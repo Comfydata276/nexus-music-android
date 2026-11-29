@@ -70,6 +70,10 @@ import org.medianexus.music.nexus.DiagnosticFault
 import org.medianexus.music.nexus.DiagnosticNote
 import org.medianexus.music.nexus.DiagnosticPlace
 import org.medianexus.music.nexus.DiagnosticShape
+import org.medianexus.music.nexus.LinkRouting
+import org.medianexus.music.nexus.LinkRouting.Action
+import org.medianexus.music.nexus.LinkRouting.Input
+import org.medianexus.music.nexus.LinkRouting.Origin
 import org.medianexus.music.nexus.PlayBegan
 import org.medianexus.music.nexus.PlayOrigin
 import org.medianexus.music.nexus.PlaySound
@@ -231,16 +235,24 @@ class PlaybackService : MediaLibraryService() {
     private val watcher = Watcher()
     private var linkSide: LinkSide? = null
 
-    /** P14 can call this from an authorised local entry before running its existing action. */
-    internal fun detachLocalSteering() {
-        graph.phoneLink?.detachLocal()
-    }
-
-    internal val linkRouting get() = graph.phoneLink?.state?.value?.route
+    internal val linkRouting get() = graph.phoneLink?.takeIf { graph.settings.value.linkMyDevices }?.state?.value?.route
     internal val linkTakeoverFallbacks get() = graph.phoneLink?.takeoverFallbacks
 
-    internal fun detachLocalSteering(decision: org.medianexus.music.nexus.LinkRouting.Decision): Boolean =
+    internal fun detachLocalSteering(decision: LinkRouting.Decision): Boolean =
         graph.phoneLink?.detachLocal(decision) == true
+
+    /** Dispatch only local decisions here. App controls that steer are sent by PlayerConnection. */
+    private fun localRoute(origin: Origin, input: Input): Boolean {
+        val decision = linkRouting?.decide(origin, input) ?: return true
+        return when (decision.action) {
+            Action.EXISTING -> true
+            Action.TAKE_OVER, Action.TAKE_OVER_AND_COUNT_FALLBACK, Action.LOCAL_CONTROL -> {
+                detachLocalSteering(decision)
+                true
+            }
+            Action.IGNORE, Action.REMOTE, Action.REMOTE_START -> false
+        }
+    }
 
     /** A remote command takes the ordinary start path only with existing Android standing. */
     private fun canStartFromLink(): Boolean =
@@ -311,6 +323,7 @@ class PlaybackService : MediaLibraryService() {
         )
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
+            player.routePlayPause = callback::routePlayPause
             val volume = LinkVolume(getSystemService(android.media.AudioManager::class.java)) { graph.settings.value.linkVolume }
             exo.volume = 1f
             linkSide = LinkSide(
@@ -351,9 +364,10 @@ class PlaybackService : MediaLibraryService() {
         // OwnButtons).
         setMediaNotificationProvider(
             OwnButtons(
-                DefaultMediaNotificationProvider.Builder(this).build().apply { setSmallIcon(R.drawable.ic_bars) },
+                notificationProvider(),
                 mark, press = { action ->
-                    detachLocalSteering()
+                    val input = customControl(action)
+                    if (input != null && !localRoute(Origin.NOTIFICATION, input)) return@OwnButtons
                     if (action == SHUFFLE.customAction && era?.account?.sharingProfile?.cutOver == true) {
                         claimQueue(PlaybackPress(PlaybackPress.Kind.QueueEdit(action), PlaybackPress.Origin.NOTIFICATION))
                     }
@@ -361,6 +375,13 @@ class PlaybackService : MediaLibraryService() {
                 }, note = { graph.diagnostics.note(it) },
             ),
         )
+        graph.phoneLink?.let { link ->
+            scope.launch {
+                link.state.map { it?.steering }.distinctUntilChanged().drop(1).collect {
+                    triggerNotificationUpdate()
+                }
+            }
+        }
         // Media3's hook for a foreground start Android refuses (Android 12 and later): it
         // catches the exception and tells this, wherever in its own code the start was made.
         setListener(object : Listener {
@@ -450,6 +471,22 @@ class PlaybackService : MediaLibraryService() {
             },
         )
         return super.onBind(intent)
+    }
+
+    private fun notificationProvider(): DefaultMediaNotificationProvider {
+        val provider = if (graph.phoneLink == null) DefaultMediaNotificationProvider.Builder(this).build()
+        else object : DefaultMediaNotificationProvider(this) {
+            override fun addNotificationActions(
+                mediaSession: MediaSession,
+                mediaButtons: ImmutableList<CommandButton>,
+                builder: NotificationCompat.Builder,
+                actionFactory: androidx.media3.session.MediaNotification.ActionFactory,
+            ): IntArray {
+                graph.phoneLink?.state?.value?.steering?.let { builder.setSubText(getString(R.string.link_steering, it)) }
+                return super.addNotificationActions(mediaSession, mediaButtons, builder, actionFactory)
+            }
+        }
+        return provider.apply { setSmallIcon(R.drawable.ic_bars) }
     }
 
     override fun onUpdateNotificationAsync(session: MediaSession, startInForegroundRequired: Boolean): ListenableFuture<Void?> {
@@ -679,7 +716,17 @@ class PlaybackService : MediaLibraryService() {
         // The Play that Media3 sends after a request that was overtaken, or failed: not a
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
-        if (linkSide?.applying == true && !canStartFromLink()) return false
+        val side = linkSide
+        if (side?.applying == true && !canStartFromLink()) return false
+        val route = linkRouting
+        if (route?.steering == true && side?.applyingFromHere != true) {
+            val controller = session.controllerForCurrentRequest
+            // An unattributed internal start, peer and future jam guest cannot take over.
+            if (side?.applying == true || controller == null ||
+                !callback.mayRoutePlay(controller)
+            ) return false
+            if (!localRoute(Origin.LOCAL_MAY_PLAY, Input.PLAY)) return false
+        }
         if (!holdForeground(why = "to play")) {
             cannotStart("Android would not let the player into the foreground")
             return false
@@ -2338,6 +2385,17 @@ class PlaybackService : MediaLibraryService() {
     // ---- The session's callback: the car, the notification, the app's screens ----------------
 
     private inner class Callback : MediaLibrarySession.Callback {
+        // Playback can be applied later than its request, including after a legacy
+        // key was decoded. Keep the last checked permission on the application looper.
+        private val checkedCallers = mutableMapOf<MediaSession.ControllerInfo, Caller>()
+
+        fun mayRoutePlay(controller: MediaSession.ControllerInfo): Boolean =
+            Access.mayPlayer(checkedCallers[controller] ?: Caller.REFUSED, Player.COMMAND_PLAY_PAUSE)
+
+        fun forgetPermission(controller: MediaSession.ControllerInfo) {
+            checkedCallers.remove(controller)
+        }
+
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             // Media3 sorts callers into trusted (this app, the system, and anything allowed to
             // read notifications or control media, which is what a car's own screens are, and
@@ -2349,6 +2407,7 @@ class PlaybackService : MediaLibraryService() {
             val caller = callerOf(session, controller)
             noteConnection(controller, caller)
             if (caller == Caller.REFUSED) return MediaSession.ConnectionResult.reject()
+            if (graph.phoneLink != null) checkedCallers[controller] = caller
             // An app the person allowed in Settings gets what a headset gets, and it is
             // narrowed here, for this controller alone: transport and what is playing. No
             // session commands at all, so nothing of the library, and none of the buttons.
@@ -2400,23 +2459,43 @@ class PlaybackService : MediaLibraryService() {
          * are told from a forgery by the mark they carry, and are carried out without ever
          * becoming that controller's commands (see OwnButtons).
          */
-        private var buttonController: MediaSession.ControllerInfo? = null
+        private var mediaButton: Pair<MediaSession.ControllerInfo, Origin>? = null
 
         override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent): Boolean {
             val key = mediaKey(intent)
-            // Media3 also uses a synthetic key in notification intents. An input
-            // device or Android's system flag identifies an actual media key there.
-            if (key != null && (!session.isMediaNotificationController(controllerInfo) ||
-                    key.deviceId >= 0 || key.flags and android.view.KeyEvent.FLAG_FROM_SYSTEM != 0)
-            ) {
-                buttonController = controllerInfo
-                main.post { if (buttonController == controllerInfo) buttonController = null }
+            if (key != null && key.action == android.view.KeyEvent.ACTION_DOWN) {
+                // Media3's own notification uses synthetic keys. Android can also
+                // dispatch a device key under the notification controller's identity.
+                val fromKey = !session.isMediaNotificationController(controllerInfo) ||
+                    key.deviceId >= 0 || key.flags and android.view.KeyEvent.FLAG_FROM_SYSTEM != 0
+                val source = if (fromKey) Origin.HEADSET else Origin.NOTIFICATION
+                val button = controllerInfo to source
+                mediaButton = button
+                // Legacy toggles can be handled at the end of Media3's double-tap
+                // interval. The identity is only used for matching session requests.
+                val delay = if (linkRouting?.steering == true && fromKey && key.keyCode in TOGGLE_KEYS &&
+                    controllerInfo.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
+                ) android.view.ViewConfiguration.getDoubleTapTimeout().toLong() + 1 else 0L
+                main.postDelayed({ if (mediaButton === button) mediaButton = null }, delay)
             }
+            // Media3 owns dispatch, including headset double-tap and cold resumption.
             return false
         }
 
+        private fun buttonOf(controller: MediaSession.ControllerInfo): Origin? =
+            mediaButton?.takeIf { it.first == controller }?.second
+
         private fun pressOrigin(controller: MediaSession.ControllerInfo, caller: Caller): PlaybackPress.Origin =
-            PlaybackPress.origin(caller, carController(controller), buttonController == controller)
+            PlaybackPress.origin(caller, carController(controller), buttonOf(controller) == Origin.HEADSET)
+
+        fun routePlayPause(play: Boolean): Boolean {
+            if (linkRouting?.steering != true || linkSide?.applying == true) return true
+            val controller = session.controllerForCurrentRequest ?: return true
+            val caller = checkedCallers[controller] ?: return true
+            if (!Access.mayPlayer(caller, Player.COMMAND_PLAY_PAUSE)) return false
+            if (requests.isDropped(controller)) return false
+            return localRoute(Access.linkOrigin(caller, buttonOf(controller)), if (play) Input.PLAY else Input.PAUSE)
+        }
 
         @Deprecated("Media3 offers nothing else that is asked per command and per controller")
         override fun onPlayerCommandRequest(session: MediaSession, controller: MediaSession.ControllerInfo, playerCommand: Int): Int {
@@ -2424,11 +2503,15 @@ class PlaybackService : MediaLibraryService() {
             // ("Play that entry of the queue", by its place, from someone whose screen may
             // still show the places as they were a moment ago, is the player's to act on or
             // not: see QueuePlayer.placeIsSure.)
+            if (graph.phoneLink != null) checkedCallers[controller] = caller
             if (!Access.mayPlayer(caller, playerCommand)) return SessionError.ERROR_PERMISSION_DENIED
             // The person's press, about to be carried out: the queue is this phone's own
             // from now (see claimQueue).
             if (playerCommand in PRESSES) {
-                if (pressOrigin(controller, caller) != PlaybackPress.Origin.APP) detachLocalSteering()
+                val input = transportControl(playerCommand)
+                if (input != null && !localRoute(Access.linkOrigin(caller, buttonOf(controller)), input)) {
+                    return SessionError.ERROR_NOT_SUPPORTED
+                }
                 if (carController(controller) && playerCommand == Player.COMMAND_PLAY_PAUSE) {
                     journalCarEntry = entryOf(exo.currentMediaItem)
                 }
@@ -2609,15 +2692,23 @@ class PlaybackService : MediaLibraryService() {
             // A start: it takes its ticket now, before anything is looked up (see
             // QueuePlayer.beginStart), and is dropped if a newer one has begun by the time it
             // is ready.
-            val origin = pressOrigin(controller, callerOf(mediaSession, controller))
-            if (origin != PlaybackPress.Origin.APP) detachLocalSteering()
+            val caller = callerOf(mediaSession, controller)
+            if (!Access.mayPlayer(caller, Player.COMMAND_SET_MEDIA_ITEM)) return deniedStart()
+            val origin = pressOrigin(controller, caller)
+            val voice = mediaItems.singleOrNull()?.requestMetadata?.searchQuery != null
+            val source = if (voice && caller == Caller.OWN_INTERFACE) Origin.AUTHORIZED_CONTROLLER
+                else Access.linkOrigin(caller, buttonOf(controller))
+            if (!localRoute(source, Input.START)) {
+                requests.drop(controller)
+                return deniedStart()
+            }
             val request = requests.begin(controller, player.beginStart(PlaybackPress(PlaybackPress.Kind.Start, origin)))
             // And the service is in the foreground now, at the request's arrival, whoever
             // sent it. Android gives a command from a car a short allowance to enter the
             // foreground, and the sound goes only to a service that is in it: what follows
             // (who is signed in, the list, a search of up to seven seconds, the queue) could
             // use the allowance up, and used to be done first.
-            holdForeground(why = if (mediaItems.singleOrNull()?.requestMetadata?.searchQuery != null) "for a spoken request" else "for a choice")
+            holdForeground(why = if (voice) "for a spoken request" else "for a choice")
             return setMediaItems(request, controller, mediaItems, startIndex, startPositionMs)
         }
 
@@ -2675,12 +2766,19 @@ class PlaybackService : MediaLibraryService() {
             // Play: in the foreground at once, before the saved sign-in and the saved queue
             // are waited for (three seconds each at most). Not a start: it carries on, and
             // gives way to any.
+            val caller = callerOf(mediaSession, controller)
+            if (!Access.mayPlayer(caller, Player.COMMAND_PLAY_PAUSE)) return deniedStart()
+            val input = if (isForPlayback) Input.START else Input.RESUME_PROBE
+            val allowed = localRoute(Access.linkOrigin(caller, buttonOf(controller)), input)
+            if (isForPlayback && !allowed) {
+                requests.drop(controller)
+                return deniedStart()
+            }
             val request = if (isForPlayback) requests.begin(controller, start = null) else null
             if (request != null) holdForeground(why = "for Play with nothing loaded")
             // A Play: its place in the order of choices is taken as it arrives; if anything
             // takes a later one while the saved queue is waited for (a Stop, a choice), it is
             // dropped (order of choices).
-            if (isForPlayback) detachLocalSteering()
             val place = if (isForPlayback) Choices.take() else null
             return scope.future {
                 try {
@@ -2690,6 +2788,9 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         }
+
+        private fun deniedStart(): ListenableFuture<MediaItemsWithStartPosition> =
+            com.google.common.util.concurrent.Futures.immediateFailedFuture(UnsupportedOperationException("Playback is unavailable for this request"))
 
         private suspend fun resumption(controller: MediaSession.ControllerInfo, isForPlayback: Boolean, place: Long?): MediaItemsWithStartPosition {
             val era = withTimeoutOrNull(RESUME_WAIT_MILLIS) { eraOrNull() }
@@ -2719,6 +2820,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            forgetPermission(controller)
             requests.gone(controller)
         }
 
@@ -2729,7 +2831,10 @@ class PlaybackService : MediaLibraryService() {
             if (!Access.mayCustom(caller, customCommand.customAction)) {
                 return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             }
-            if (pressOrigin(controller, caller) != PlaybackPress.Origin.APP) detachLocalSteering()
+            val input = customControl(customCommand.customAction)
+            if (input != null && caller != Caller.OWN_INTERFACE &&
+                !localRoute(Access.linkOrigin(caller), input)
+            ) return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
             // (The app's own commands for the queue, and shuffle, are the person's doing.)
             if (customCommand.customAction in Access.APP_ONLY || customCommand.customAction == SHUFFLE.customAction) {
                 val kind = PlaybackPress.Kind.QueueEdit(customCommand.customAction)
@@ -2858,6 +2963,7 @@ class PlaybackService : MediaLibraryService() {
     private fun cutThoseNoLongerAllowed() {
         for (controller in session.connectedControllers) {
             if (callerOf(session, controller) != Caller.REFUSED) continue
+            callback.forgetPermission(controller)
             session.setAvailableCommands(controller, androidx.media3.session.SessionCommands.EMPTY, Player.Commands.EMPTY)
             graph.diagnostics.note("connection from ${controller.packageName}: cut, now that it is no longer allowed in Settings")
         }
@@ -3302,6 +3408,25 @@ class PlaybackService : MediaLibraryService() {
         internal val PRESSES: Set<Int> = (Access.TRANSPORT - Player.COMMAND_PREPARE) + setOf(
             Player.COMMAND_SET_MEDIA_ITEM, Player.COMMAND_CHANGE_MEDIA_ITEMS, Player.COMMAND_SEEK_TO_MEDIA_ITEM, Player.COMMAND_SET_SHUFFLE_MODE,
         )
+
+        private val TOGGLE_KEYS = setOf(android.view.KeyEvent.KEYCODE_HEADSETHOOK, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+
+        private fun transportControl(command: Int): Input? = when (command) {
+            Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> Input.NEXT
+            Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> Input.PREVIOUS
+            Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD,
+            Player.COMMAND_SEEK_TO_DEFAULT_POSITION -> Input.SEEK
+            Player.COMMAND_SEEK_TO_MEDIA_ITEM -> Input.JUMP
+            Player.COMMAND_STOP -> Input.PAUSE
+            Player.COMMAND_SET_SHUFFLE_MODE -> Input.SHUFFLE
+            else -> null
+        }
+
+        private fun customControl(action: String): Input? = when (action) {
+            SHUFFLE.customAction -> Input.SHUFFLE
+            REPEAT.customAction -> Input.REPEAT
+            else -> null
+        }
 
         private const val TAG = "NexusPlayback"
 

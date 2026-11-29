@@ -361,7 +361,7 @@ class PlayerConnection(
     /** Sends a PLAY made by [playArgs] or [pageArgs]. */
     fun play(args: Bundle) {
         val link = phoneLink
-        val target = link?.target()
+        val target = link?.startTarget()
         if (link != null && target != null) {
             val asked = Choices.take()
             val account = accounts.state.value
