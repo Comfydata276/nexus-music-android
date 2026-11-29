@@ -736,16 +736,20 @@ class SignInTest {
         val graph = plainGraph()
         graph.resumed.value = true
         val reads = AtomicInteger()
+        val life = AtomicInteger(1)
         standIn.answer = { request ->
             when (request.url.encodedPath) {
                 "/nexus/api/hello" -> standIn.feature("hello_overview")
                 "/nexus/api/events/overview" -> {
                     reads.incrementAndGet()
-                    standIn.feature("overview")
+                    standIn.feature("overview", life = life.get().toLong())
                 }
                 "/nexus/api/events/stats" -> standIn.feature("stats")
                 "/nexus/api/grant" -> standIn.feature("granted")
-                "/nexus/api/delete-listening-data" -> standIn.feature("signed_out", life = 2)
+                "/nexus/api/delete-listening-data" -> {
+                    life.set(2)
+                    standIn.feature("signed_out", life = 2)
+                }
                 else -> standIn.there(request)
             }
         }
@@ -803,7 +807,7 @@ class SignInTest {
         val scope = until { driver.appSession.value?.takeIf { it.verified }?.scope }
         standIn.answer = { standIn.feature("overview_genres") }
         val tagged = runBlocking { driver.listening.read(scope, 0) } as ListeningResult.Done
-        assertEquals(listOf(ListeningOverview.Rank("", "Fixture genre", "", "", "2")), tagged.value.genres)
+        assertEquals(listOf(ListeningOverview.Rank("", "Fixture genre", "", "", "2 starts")), tagged.value.genres)
         standIn.answer = { standIn.feature("overview") }
         val old = runBlocking { driver.listening.read(scope, 0) } as ListeningResult.Done
         assertTrue(old.value.genres.isEmpty())
