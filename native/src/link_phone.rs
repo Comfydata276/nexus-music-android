@@ -1,15 +1,19 @@
 //! The phone's C15 event turn. The account machine stays available to ingress
 //! while the link worker is waiting for an ordinary player operation to return.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+};
 
 use jni::{JNIEnv, JavaVM, objects::{GlobalRef, JByteArray, JClass, JObject, JValue}, sys::jbyteArray};
 use nexus_core::{
     link::{
         command::Command,
-        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
-        message::{Full, Handed, LiveAsk},
+        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready},
+        message::{Full, Handed, LiveAsk, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
+        news::News,
         rule::Waiting,
         view::{PhoneAction, PhoneInput, PhoneOrigin, RemoteView},
         words::{self, Here},
@@ -200,6 +204,8 @@ pub(crate) struct Phone {
     keys: Slots<MarkKey>,
     choosing: Option<(u64, Waiting)>,
     place_kinds: Option<(LineId, BTreeMap<DeviceId, DeviceKind>)>,
+    news: News,
+    telling: VecDeque<LivePeer>,
 }
 
 impl Phone {
@@ -215,6 +221,8 @@ impl Phone {
             keys: Slots { next: 0, values: BTreeMap::new() },
             choosing: None,
             place_kinds: None,
+            news: News::default(),
+            telling: VecDeque::new(),
         }
     }
 
@@ -241,6 +249,8 @@ impl Phone {
                 effects.extend(match input {
                     Ingress::Ready { line, ready } => {
                         self.remember_places(line, &ready.places);
+                        self.news.forget();
+                        self.telling.clear();
                         self.device.ready(line, ready, now_ms)
                     }
                     Ingress::Places { line, places } => {
@@ -287,7 +297,11 @@ impl Phone {
             }
         }
 
-        let rows: Vec<_> = self.device.rows(now_ms, &authorized).into_iter().map(|row| {
+        let rows = self.device.rows(now_ms, &authorized);
+        if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
+            effects.extend(self.announce(&rows, nonce, &mut turn));
+        }
+        let rows: Vec<_> = rows.into_iter().map(|row| {
             let handle = self.rows.remember(row.peer);
             let kind = self.place_kinds.as_ref().and_then(|(_, kinds)| kinds.get(&row.peer.device)).copied();
             let detail = kind.map(|kind| words::device_detail(kind, row.peer.device.get()));
@@ -308,12 +322,33 @@ impl Phone {
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE, "looking": words::LOOKING_FOR_IT, "waiting": words::WAITING_FOR_DEVICE,
         });
-        let next_ms = now_ms.saturating_add(if view.is_some() && routing.displayed_playing() { 250 } else { 1_000 })
+        let frequent = !self.telling.is_empty() || view.is_some() && routing.displayed_playing();
+        let next_ms = now_ms.saturating_add(if frequent { 250 } else { 1_000 })
             .min(self.device.next_deadline_ms().unwrap_or(u64::MAX))
             .min(self.device.presentation_deadline_ms(now_ms).unwrap_or(u64::MAX));
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         let effects = staged;
         Output { effects, snapshot, next_ms, ingress_fault }
+    }
+
+    /// Prompt each peer to read again after a local choice. The notice alone
+    /// never authorizes an action against the new player state.
+    fn announce(&mut self, rows: &[LiveRow], nonce: Nonce, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
+        let facts = turn.player.facts();
+        let sounding = facts.sounding_queue == Some(facts.queue_number);
+        if facts.playing && !sounding {
+            return None;
+        }
+        if self.telling.is_empty() {
+            let brief = turn.player.brief();
+            let mut stamp = DefaultHasher::new();
+            (self.device.rule().generation(), facts.queue_number, self.device.rule().busy(turn.now_ms),
+                sounding, facts.can_set_volume, brief.title, brief.artist, self.device.steering()).hash(&mut stamp);
+            if self.news.due(stamp.finish(), rows.len(), turn.now_ms) {
+                self.telling.extend(rows.iter().map(|row| row.peer));
+            }
+        }
+        self.telling.pop_front().and_then(|peer| self.device.publish(peer, nonce, Want::Brief, turn))
     }
 
     fn remember_places(&mut self, line: LineId, places: &PlaceList) {
@@ -458,7 +493,73 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_core::nexus::line::{Payload, PeerKind, PlaceId, ToPeer};
+    use nexus_core::{
+        link::{bind::MarkedPeer, message::LiveState},
+        nexus::{account::Name, line::{self, Payload, PeerKind, PlaceId, ToPeer}, proto::Speaks},
+    };
+
+    #[test]
+    fn a_local_pause_prompts_the_pc_to_refresh_its_give_stamp() {
+        let line = LineId { account_generation: 2, line_generation: 4 };
+        let place = |id, name, kind| line::Place {
+            place: PlaceId::from_bytes([id; 16]),
+            device: DeviceId::new(u64::from(id)).unwrap(),
+            name: Name::new(name).unwrap(),
+            kind,
+            speaks: Speaks::new(1, 1).unwrap(),
+        };
+        let android = place(1, "Phone", DeviceKind::Phone);
+        let pc = place(2, "Desk", DeviceKind::Pc);
+        let ready = |own| line::Ready {
+            place: own,
+            places: PlaceList::new(vec![android.clone(), pc.clone()]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        };
+        let mut phone = Phone::new();
+        phone.device.ready(line, ready(android.place), 0);
+        let mut desk = LiveDevice::new(Here::Pc);
+        desk.ready(line, ready(pc.place), 0);
+
+        let mut player = Player {
+            state: PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), ..Default::default() },
+            apply: &|_, _, _, _, _| unreachable!(),
+        };
+        let authorized = |_: LivePeer, _| true;
+        let mut turn = LiveTurn { now_ms: 0, authorized: &authorized, player: &mut player };
+        let rows = phone.device.rows(0, &authorized);
+        let nonce = Nonce::from_bytes([7; 16]);
+        let target = LivePeer { line, place: android.place, device: android.device };
+        let Some(LiveEffect::Send { peer: look, .. }) = desk.ask(target, LiveAsk::Look(Want::Brief), nonce, &turn) else {
+            panic!("no initial look");
+        };
+        let answers = phone.device.receive(MarkedPeer::at_ingress(line, look.forward(&pc)), &mut turn);
+        let [LiveEffect::Send { peer: brief, .. }] = answers.as_slice() else {
+            panic!("no initial brief");
+        };
+        desk.receive(MarkedPeer::at_ingress(line, brief.clone().forward(&android)), &mut turn);
+        assert!(desk.looks_due(2_000).is_empty());
+        assert!(phone.announce(&rows, nonce, &mut turn).is_some());
+
+        player.state.playing = false;
+        player.state.sounding_queue = None;
+        phone.device.counted(Ways::default().touch(Who::Here, What::Playing));
+        let mut turn = LiveTurn { now_ms: 1_000, authorized: &authorized, player: &mut player };
+        assert!(phone.announce(&rows, nonce, &mut turn).is_none());
+
+        turn.now_ms = 2_000;
+        let Some(LiveEffect::Send { peer, .. }) = phone.announce(&rows, nonce, &mut turn) else {
+            panic!("the paused phone was silent until the next periodic read");
+        };
+        let state = LiveState::read(&peer.payload).unwrap();
+        assert_eq!(peer.kind, PeerKind::State);
+        assert_eq!(state.against.at.generation, 2);
+        assert_eq!(state.against.queue_number, 5);
+        assert!(!state.playing);
+        desk.receive(MarkedPeer::at_ingress(line, peer.forward(&android)), &mut turn);
+        assert_eq!(desk.looks_due(2_000), vec![(target, Want::Brief)]);
+        turn.now_ms = 4_000;
+        assert!(phone.announce(&rows, nonce, &mut turn).is_none());
+    }
 
     #[test]
     fn outbound_effect_carries_the_complete_c12_frame_as_body_text() {
