@@ -119,6 +119,10 @@ internal fun ConnectSheet(onClose: () -> Unit) {
         Device(it.id.content, it.name, it.kind, snapshot?.away.orEmpty(), "", "", null, ready = false, playing = false, away = true)
     }
     val counts = (devices.map { it.name } + localName).groupingBy { it }.eachCount()
+    val ownName = if (own != null && counts.getOrDefault(localName, 0) > 1) {
+        val detail = stringResource(R.string.link_phone_number, own.id.content)
+        "$localName ($detail)"
+    } else localName
     val steering = snapshot?.steering
     val selected = snapshot?.selected?.text("device")
     ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
@@ -134,7 +138,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
             }
             item {
                 DeviceRow(
-                    localName, stringResource(R.string.link_this_phone),
+                    ownName, stringResource(R.string.link_this_phone),
                     ready = false, away = false, playing = false, onChoose = {}, onPause = {},
                 )
             }
@@ -146,6 +150,10 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                         TextButton(stringResource(R.string.link_stop_steering), onClick = link::detachLocal)
                     }
                 }
+            }
+            val note = snapshot?.note ?: status?.words
+            if (!note.isNullOrEmpty()) item {
+                BasicText(note, Modifier.padding(8.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.body.copy(color = colors.muted))
             }
             val other = devices.filter { it.id != selected }
             items(other, key = { it.id }) { row ->
@@ -171,10 +179,6 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                     stringResource(R.string.link_no_devices), Modifier.padding(8.dp),
                     style = Theme.type.body.copy(color = colors.muted),
                 )
-            }
-            val note = snapshot?.note ?: status?.words
-            if (!note.isNullOrEmpty()) item {
-                BasicText(note, Modifier.padding(8.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.body.copy(color = colors.muted))
             }
         }
     }
