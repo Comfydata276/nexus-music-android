@@ -156,6 +156,93 @@ class SignInTest {
         assertFalse(app.graph.nexusKept.load()!!.session)
     }
 
+    @Test
+    fun firstSignInSendsAnEightCharacterPasswordAndRefusesSevenLocally() {
+        val driver = nexus(plainGraph())
+        val sent = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/signin") {
+                val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                sent += body.getValue("credential").jsonObject.getValue("code").jsonObject
+                    .getValue("new_password").jsonPrimitive.content
+            }
+            standIn.there(request)
+        }
+        fun submit(password: String) = driver.press(buildJsonObject {
+            put("sign_in_with_code", buildJsonObject {
+                put("address", standIn.address)
+                put("code", "0123456789AB")
+                put("password", password)
+                put("again", password)
+                put("look", Nexus.look(inside = false, permission = true))
+            })
+        })
+
+        submit("1234567")
+        val refused = shown(driver) { it.signIn.state == "password_not_allowed" }
+        assertEquals("A password is 8 to 128 characters, and not your email.", refused.signIn.words)
+        assertTrue(standIn.asked.isEmpty())
+
+        submit("12345678")
+        shown(driver) { it.screen == "signed_in" }
+        assertEquals(listOf("12345678"), sent.toList())
+    }
+
+    @Test
+    fun changePasswordSendsAnEightCharacterPasswordAndRefusesSevenLocally() {
+        plainGraph()
+        standIn.signIn(app)
+        val driver = app.graph.nexus!!
+        val sent = CopyOnWriteArrayList<Pair<String, String>>()
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/change-password") {
+                val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                sent += body.getValue("current_password").jsonPrimitive.content to
+                    body.getValue("new_password").jsonPrimitive.content
+            }
+            standIn.there(request)
+        }
+        fun submit(password: String) = driver.press(buildJsonObject {
+            put("change_password", buildJsonObject {
+                put("current", "short")
+                put("new", password)
+                put("again", password)
+            })
+        })
+
+        submit("1234567")
+        val refused = shown(driver) { it.password.state == "not_allowed" }
+        assertEquals("A password is 8 to 128 characters, and not your email.", refused.password.words)
+        assertFalse("POST /nexus/api/change-password" in standIn.asked)
+
+        submit("12345678")
+        shown(driver) { it.password.state == "changed" }
+        assertEquals(listOf("short" to "12345678"), sent.toList())
+    }
+
+    @Test
+    fun signingInSendsAShortExistingPassword() {
+        val driver = nexus(plainGraph())
+        val sent = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/signin") {
+                val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                sent += body.getValue("credential").jsonObject.getValue("password").jsonObject
+                    .getValue("password").jsonPrimitive.content
+            }
+            standIn.there(request)
+        }
+        driver.press(buildJsonObject {
+            put("sign_in", buildJsonObject {
+                put("address", standIn.address)
+                put("email", "tester@example.org")
+                put("password", "short")
+            })
+        })
+        shown(driver) { it.screen == "signed_in" }
+        assertEquals(listOf("short"), sent.toList())
+    }
+
     /** **The journal and Diagnostics hear who is signed in from the driver** (the ten cautions,
      *  3, 7): nobody while the notice of what the server records waits to be seen, the account
      *  once it is, Diagnostics signed in and knowing the default `hello` said; nobody after
