@@ -5,6 +5,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -375,7 +376,7 @@ class Graph(
                 override fun notKept() = session.notKept()
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
                 override fun musicForgotten(account: org.medianexus.music.nexus.KeptAccount?, leaveOffline: Boolean) {
-                    session.forgotten(leaveOffline, account)
+                    session.forgotten(leaveOffline, account) { accounts.state.first { it == null } }
                 }
                 override fun passwordResult(words: String) = toasts.show(words)
                 override fun noLogin() {

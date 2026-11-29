@@ -204,6 +204,7 @@ class SignInTest {
         standIn.signIn(app)
         val driver = graph.nexus!!
         val account = until { graph.accounts.state.value }
+        until { Unit.takeIf { "GET /rest/getStarred2" in standIn.asked } }
         graph.settings.update { it.copy(offline = true) }
         until { driver.appSession.value?.takeIf { it.offline } }
         runBlocking {
@@ -225,6 +226,8 @@ class SignInTest {
         shown(driver) { it.screen == "sign_in" }
         until { Unit.takeIf { graph.session.state.value == SessionState.SignedOut && !graph.settings.value.offline } }
         until { Unit.takeIf { "/nexus/api/signout" in standIn.backendAnswered } }
+        assertNull(graph.accounts.state.value)
+        assertTrue(account.api.login.isRefused)
         assertEquals(listOf("POST /nexus/api/signout"), standIn.asked.drop(before))
         assertFalse(graph.nexusKept.load()!!.session)
     }
