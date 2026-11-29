@@ -44,14 +44,10 @@ internal class PhoneLink(
         val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
         val route = LinkRouting.read(wire, live, remote?.handle)
         val away get() = wire.text("away").orEmpty()
-        val looking get() = wire.text("looking").orEmpty()
-        val waiting get() = wire.text("waiting").orEmpty()
+        val steeringStatus get() = if (live) wire.text("steering_status").orEmpty() else away
         val awaitingFull get() = controlsRemote && remote == null
-        private val pendingWords get() = if (remote?.stale != false) looking else waiting
-        val playHereWaiting: String?
-            get() = pendingWords.takeIf { controlsRemote && wire["play_here_pending"] == JsonPrimitive(true) }
-        val transportWaiting: String?
-            get() = pendingWords.takeIf { controlsRemote && wire["transport_waiting_for_full"] == JsonPrimitive(true) }
+        val playHereWaiting get() = wire.text("play_here_waiting")?.takeIf { controlsRemote && it.isNotEmpty() }
+        val transportWaiting get() = wire.text("transport_waiting")?.takeIf { controlsRemote && it.isNotEmpty() }
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
     }
@@ -312,11 +308,18 @@ internal class PhoneLink(
     fun control(press: JsonElement, captured: Long? = null): Boolean {
         val current = shown.value
         val handle = captured ?: current?.remote?.handle
-        return remoteAction(effect("press") {
+        val event = effect("press") {
             put("view", handle?.let(::JsonPrimitive) ?: JsonNull)
             put("origin", "app")
             put("input", buildJsonObject { put("control", press) })
-        }) || captured != null
+        }
+        if (captured != null && (press as? JsonObject)?.containsKey("move") == true) {
+            // The drop belongs to the view the finger picked up. Give core
+            // the press even if that device left while the finger was down.
+            door?.let { enqueue(Turn(event, door = it)) }
+            return true
+        }
+        return remoteAction(event) || captured != null
     }
 
     fun startTarget(): Long? {

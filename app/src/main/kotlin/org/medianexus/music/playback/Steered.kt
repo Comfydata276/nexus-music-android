@@ -45,7 +45,9 @@ internal data class Steered(
                 queue = UpNext(
                     songs, upcoming.takeWhile { it.value("queued")?.booleanOrNull == true }.size,
                     full.value("context")?.content.orEmpty(), songs.size + more,
-                    songs.indices.map { -2L - it },
+                    // These row keys belong only to the captured Full. The remote move
+                    // goes back with that view's handle, so it can't edit a newer queue.
+                    songs.indices.map(Int::toLong),
                 ),
                 positionMs = envelope.value("position_ms")?.longOrNull ?: 0,
                 durationMs = now?.duration?.times(1_000L) ?: 0,

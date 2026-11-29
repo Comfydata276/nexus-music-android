@@ -63,23 +63,19 @@ internal fun SteeringLine(snapshot: PhoneLink.Snapshot?, onOpen: () -> Unit) {
         Icon(R.drawable.ic_monitor_speaker, size = 18.dp, tint = if (current?.stale == true) colors.muted else colors.accentBright)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             BasicText(
-                stringResource(R.string.link_steering, name),
+                steeringLabel(name, snapshot.steeringStatus),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = Theme.type.label.copy(color = colors.text),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
-            val status = when {
-                current?.stale == true -> snapshot.away
-                current == null -> snapshot.looking
-                current.pending -> snapshot.waiting
-                else -> null
-            }
-            if (!status.isNullOrEmpty()) {
-                BasicText(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.caption.copy(color = colors.muted))
-            }
         }
         Icon(R.drawable.ic_chevron_down, size = 18.dp, tint = colors.muted)
     }
+}
+
+@Composable
+private fun steeringLabel(name: String, status: String): String {
+    val heading = stringResource(R.string.link_steering, name)
+    return if (status.isEmpty()) heading else "$heading · $status"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -145,7 +141,11 @@ internal fun ConnectSheet(onClose: () -> Unit) {
             }
             if (steering != null) item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
-                    BasicText(stringResource(R.string.link_steering, steering), style = Theme.type.rowTitle.copy(color = colors.text))
+                    BasicText(
+                        steeringLabel(steering, snapshot.steeringStatus),
+                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        style = Theme.type.rowTitle.copy(color = colors.text),
+                    )
                     FlowRow(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

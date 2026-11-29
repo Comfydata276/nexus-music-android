@@ -46,10 +46,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -140,13 +142,19 @@ private fun QueueList() {
 
     // The rows as shown, and every edit made on them (see QueueDrag): worked out against what
     // is on screen, named by entry, and put right by whatever the player reports next.
-    val drag = remember(snapshot?.selectedRow, remote?.queueNumber) { QueueDrag() }
+    // Remote row keys are offsets in a captured Full, so only a new report
+    // can change their order after the drop. Local entries have stable IDs.
+    val drag = remember(steering) { QueueDrag(optimistic = !steering) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
     var dragView by remember { mutableStateOf<org.medianexus.music.playback.Steered?>(null) }
-    LaunchedEffect(upNext) { drag.show(upNext) }
+    var shownRemote by remember(steering) { mutableStateOf<org.medianexus.music.playback.Steered?>(null) }
+    LaunchedEffect(upNext, remote?.handle) {
+        drag.show(upNext)
+        shownRemote = remote
+    }
     val rows = drag.rows
 
-    fun send(move: EntryMove?, view: org.medianexus.music.playback.Steered? = remote) {
+    fun send(move: EntryMove?, view: org.medianexus.music.playback.Steered? = shownRemote) {
         if (move == null) return
         if (view == null) {
             player.move(move.uid, move.after, move.queued)
@@ -154,7 +162,6 @@ private fun QueueList() {
         }
         val from = view.queue.uids.indexOf(move.uid)
         val after = view.queue.uids.indexOf(move.after)
-        if (from < 0 || move.after != null && after < 0) return
         val to = if (after < from) after + 1 else after
         player.linkedControl(PhoneLink.press("move", JsonArray(listOf(JsonPrimitive(from), JsonPrimitive(to), JsonPrimitive(move.queued)))), view.handle)
     }
@@ -215,7 +222,16 @@ private fun QueueList() {
         }
         // Another device has been playing since this one did anything: offer to pick it up
         // where it had got to (Windows' queue panel has the same card, in the same words).
-        if (steering) item(key = "steering") { SteeringLine(snapshot) { connectOpen = true } }
+        if (steering) item(key = "steering") {
+            SteeringLine(snapshot) { connectOpen = true }
+            snapshot?.note?.let { note ->
+                BasicText(
+                    note,
+                    Modifier.padding(horizontal = Theme.dimens.pagePad).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = Theme.type.caption.copy(color = colors.muted),
+                )
+            }
+        }
         (sharedElsewhere ?: elsewhere)?.takeUnless { steering }?.let { there ->
             item(key = "elsewhere", contentType = "elsewhere") {
                 ElsewhereCard(there, shared = sharedElsewhere != null) {
@@ -273,10 +289,10 @@ private fun QueueList() {
                                 }
                             },
                             onMenu = { ui.menu = SongMenu(row.song, upcoming = row.uid, remove = { removeRow(row) }) },
-                            handle = Modifier.pointerInput(row.key) {
+                            handle = Modifier.pointerInput(row.key, drag) {
                                 detectDragGestures(
                                     onDragStart = {
-                                        dragView = remote
+                                        dragView = shownRemote
                                         drag.start(row.key)
                                         dragOffset = 0f
                                     },
@@ -288,6 +304,7 @@ private fun QueueList() {
                                     onDragCancel = {
                                         dragOffset = 0f
                                         drag.cancel()
+                                        dragView = null
                                     },
                                 ) { change, amount ->
                                     change.consume()

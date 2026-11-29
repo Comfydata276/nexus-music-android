@@ -2,8 +2,12 @@ package org.medianexus.music.ui.player
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.medianexus.music.net.Song
+import org.medianexus.music.playback.Steered
 
 /** The queue sheet's rows and the moves dragging them makes, as the Windows queue panel's
  *  (`show_queue` and `queue_row_moved` in src/playback.rs). */
@@ -75,6 +79,36 @@ class QueueRowsTest {
         assertEquals(EntryMove(13, null, false), QueueRows.entryMove(queue, 2, 0))
         // The first "x" dragged below "y": it follows "y".
         assertEquals(EntryMove(11, 12, false), QueueRows.entryMove(queue, 0, 1))
+    }
+
+    @Test
+    fun aSteeredQueueCanDragEitherWayAcrossTheHeadingAndWithinASection() {
+        val wire = Json.parseToJsonElement(
+            """{"handle":7,"view":{"against":{"queue_number":1},"player":{"full":{"queue":[
+                {"id":"q1","queued":true},{"id":"q2","queued":true},{"id":"r1"},{"id":"r2"}
+            ]}}}}""",
+        ).jsonObject
+        val queue = requireNotNull(Steered.read(wire)).queue
+        val drag = QueueDrag(optimistic = false)
+        fun drop(from: Int, over: Int, expected: QueueMove) {
+            drag.show(queue)
+            val reported = drag.rows.toList()
+            val fromKey = drag.rows[from].key
+            val overKey = drag.rows[over].key
+            drag.start(fromKey)
+            assertTrue(drag.over(overKey))
+            val move = requireNotNull(drag.drop())
+            val start = queue.uids.indexOf(move.uid)
+            val after = queue.uids.indexOf(move.after)
+            val target = if (after < start) after + 1 else after
+            assertEquals(expected, QueueMove(start, target, move.queued))
+            assertEquals(reported, drag.rows.toList())
+        }
+        drop(4, 0, QueueMove(3, 0, true))
+        drop(0, 3, QueueMove(0, 2, false))
+        drop(1, 0, QueueMove(1, 0, true))
+        drop(1, 2, QueueMove(1, 1, false))
+        drop(3, 2, QueueMove(2, 2, true))
     }
 
     @Test

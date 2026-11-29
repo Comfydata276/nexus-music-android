@@ -135,7 +135,7 @@ object QueueRows {
  * While a song is being dragged nothing moves under the finger: reports wait until it is let
  * go (or the drag cancelled), and then count as above, before the drag's own edit.
  */
-class QueueDrag {
+class QueueDrag(private val optimistic: Boolean = true) {
     val rows = androidx.compose.runtime.mutableStateListOf<QueueRow>()
 
     /** The key of the row being dragged. */
@@ -206,7 +206,7 @@ class QueueDrag {
         // the move on top of that.
         set(before)
         takeHeld()
-        if (move != null) edited(QueueRows.moved(rows.toList(), move))
+        if (move != null && optimistic) edited(QueueRows.moved(rows.toList(), move))
         return move
     }
 
@@ -225,7 +225,7 @@ class QueueDrag {
         val at = rows.indexOfFirst { it.key == key }
         if (at < 0 || at + by !in rows.indices) return null
         val move = QueueRows.entryMove(rows.toList(), at, at + by) ?: return null
-        edited(QueueRows.moved(rows.toList(), move))
+        if (optimistic) edited(QueueRows.moved(rows.toList(), move))
         return move
     }
 

@@ -393,7 +393,9 @@ impl Phone {
             let detail = kind.map(|kind| words::device_detail(kind, row.peer.device.get()));
             json!({"handle": handle, "row": row, "detail": detail, "kind": kind})
         }).collect();
-        let view = self.device.view(now_ms, &authorized).map(|view| {
+        let view = self.device.view(now_ms, &authorized);
+        let steering_words = self.device.steering_words(view.as_ref(), now_ms, &authorized);
+        let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
             let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
             json!({"handle": handle, "view": view, "position_ms": position_ms})
@@ -409,10 +411,10 @@ impl Phone {
             "route_handle": routing_handle, "route_target": route_target,
             "route_actions": actions(routing), "stale_route_actions": actions(stale_route),
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
-            "play_here_pending": self.device.play_here_pending(),
-            "transport_waiting_for_full": self.device.transport_waiting_for_full(),
+            "play_here_waiting": steering_words.play_here, "transport_waiting": steering_words.transport,
+            "steering_status": steering_words.status,
             "player_version": self.device.player_version(turn.player.facts().queue_number),
-            "away": words::NOT_HERE, "looking": words::LOOKING_FOR_IT, "waiting": words::WAITING_FOR_DEVICE,
+            "away": words::NOT_HERE,
         });
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         if std::mem::take(&mut self.took_over_at_fallback) {
@@ -479,6 +481,13 @@ impl Phone {
                 self.device.choose(peer, false, nonce, turn)),
             Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.pause_row(peer, nonce, turn)),
+            Event::Press { view: Some(handle), origin: PhoneOrigin::App, input: PhoneInput::Control(press @ Press::Move(..)) } => {
+                match (self.views.get(handle), nonce) {
+                    (Some(view), Some(nonce)) => self.device.press(Some(view), press, nonce, turn),
+                    (None, _) => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
+                    _ => Vec::new(),
+                }
+            }
             Event::Press { view, origin, input } => {
                 let decision = self.device.routing(turn.now_ms, false, turn.authorized).decide(origin, input);
                 match decision.action() {
@@ -757,6 +766,22 @@ mod tests {
         assert_eq!(ask.nonce, WaitingPhone::nonce(3));
         assert!(matches!(LiveAsk::read(&ask.payload),
             Some((LiveAsk::Do { command: Command::Shuffle { on: true }, .. }, _))));
+    }
+
+    #[test]
+    fn dropping_a_captured_queue_row_after_leaving_still_says_why() {
+        let mut link = WaitingPhone::new();
+        link.release(2);
+        let view = link.phone.device.view(2, &|_, _| true).unwrap();
+        let handle = link.phone.views.remember(view);
+        link.phone.device.let_go();
+        let effects = link.act(Event::Press {
+            view: Some(handle),
+            origin: PhoneOrigin::App,
+            input: PhoneInput::Control(Press::Move(0, 1, true)),
+        }, 3);
+        let wire: Vec<_> = effects.into_iter().filter_map(|effect| link.phone.effect(effect)).collect();
+        assert_eq!(wire, [json!({"say": words::NOT_HERE})]);
     }
 
     #[test]
