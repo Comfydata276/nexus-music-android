@@ -784,7 +784,8 @@ class SignInTest {
         }
         standIn.signIn(app)
         val driver = graph.nexus!!
-        shown(driver) { it.notice?.contains("genres") == true }
+        shown(driver) { it.notice != null }
+        assertEquals(JsonPrimitive(2), graph.nexusKept.load()?.saved?.get("notice_version"))
         val play = noticePlay()
         assertNull(graph.recording.scope())
         assertNull(graph.recording.capture(play))
