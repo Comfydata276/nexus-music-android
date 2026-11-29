@@ -231,6 +231,11 @@ class PlaybackService : MediaLibraryService() {
     private val watcher = Watcher()
     private var linkSide: LinkSide? = null
 
+    /** P14 can call this from an authorised local entry before running its existing action. */
+    internal fun detachLocalSteering() {
+        graph.phoneLink?.detachLocal()
+    }
+
     /** A remote command takes the ordinary start path only with existing Android standing. */
     private fun canStartFromLink(): Boolean =
         !inCall() && (graph.liveForeground?.visible?.value == true || exo.playWhenReady && inForeground())
@@ -338,6 +343,7 @@ class PlaybackService : MediaLibraryService() {
             OwnButtons(
                 DefaultMediaNotificationProvider.Builder(this).build().apply { setSmallIcon(R.drawable.ic_bars) },
                 mark, press = { action ->
+                    detachLocalSteering()
                     if (action == SHUFFLE.customAction && era?.account?.sharingProfile?.cutOver == true) {
                         claimQueue(PlaybackPress(PlaybackPress.Kind.QueueEdit(action), PlaybackPress.Origin.NOTIFICATION))
                     }
@@ -2357,6 +2363,7 @@ class PlaybackService : MediaLibraryService() {
             // The person's press, about to be carried out: the queue is this phone's own
             // from now (see claimQueue).
             if (playerCommand in PRESSES) {
+                if (pressOrigin(controller, caller) != PlaybackPress.Origin.APP) detachLocalSteering()
                 if (carController(controller) && playerCommand == Player.COMMAND_PLAY_PAUSE) {
                     journalCarEntry = entryOf(exo.currentMediaItem)
                 }
@@ -2538,6 +2545,7 @@ class PlaybackService : MediaLibraryService() {
             // QueuePlayer.beginStart), and is dropped if a newer one has begun by the time it
             // is ready.
             val origin = pressOrigin(controller, callerOf(mediaSession, controller))
+            if (origin != PlaybackPress.Origin.APP) detachLocalSteering()
             val request = requests.begin(controller, player.beginStart(PlaybackPress(PlaybackPress.Kind.Start, origin)))
             // And the service is in the foreground now, at the request's arrival, whoever
             // sent it. Android gives a command from a car a short allowance to enter the
@@ -2607,6 +2615,7 @@ class PlaybackService : MediaLibraryService() {
             // A Play: its place in the order of choices is taken as it arrives; if anything
             // takes a later one while the saved queue is waited for (a Stop, a choice), it is
             // dropped (order of choices).
+            if (isForPlayback) detachLocalSteering()
             val place = if (isForPlayback) Choices.take() else null
             return scope.future {
                 try {
@@ -2655,6 +2664,7 @@ class PlaybackService : MediaLibraryService() {
             if (!Access.mayCustom(caller, customCommand.customAction)) {
                 return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             }
+            if (pressOrigin(controller, caller) != PlaybackPress.Origin.APP) detachLocalSteering()
             // (The app's own commands for the queue, and shuffle, are the person's doing.)
             if (customCommand.customAction in Access.APP_ONLY || customCommand.customAction == SHUFFLE.customAction) {
                 val kind = PlaybackPress.Kind.QueueEdit(customCommand.customAction)
