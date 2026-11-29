@@ -135,16 +135,14 @@ private fun CollectionMenu(target: Collection, choose: (() -> Unit) -> Unit) {
     Entry(R.drawable.ic_list_start, stringResource(R.string.play_next)) {
         choose {
             ui.player.afterLookup(ui.graph.scope, songs, moved) {
-                ui.player.playNext(it)
-                ui.toast(res.getString(R.string.playing_next))
+                if (ui.player.playNext(it)) ui.toast(res.getString(R.string.playing_next))
             }
         }
     }
     Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) {
         choose {
             ui.player.afterLookup(ui.graph.scope, songs, moved) {
-                ui.player.addToQueue(it)
-                ui.toast(res.getString(R.string.added_to_queue))
+                if (ui.player.addToQueue(it)) ui.toast(res.getString(R.string.added_to_queue))
             }
         }
     }

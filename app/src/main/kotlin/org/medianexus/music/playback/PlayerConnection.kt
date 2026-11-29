@@ -409,21 +409,22 @@ class PlayerConnection(
         afterLookup(scope, kotlinx.coroutines.Dispatchers.Main.immediate, lookup, stands = { Choices.stands(asked) && accounts.state.value === who }, act = act, moved = moved)
     }
 
-    /** Plays these straight after the song playing, ahead of anything else queued. */
+    /** Plays these straight after the song playing. True if queued for the local player. */
     fun playNext(songs: List<Song>) = enqueue(songs, playNext = true)
 
-    /** Adds these to the end of "Next in queue". */
+    /** Adds these to the end of "Next in queue". True if queued for the local player. */
     fun addToQueue(songs: List<Song>) = enqueue(songs, playNext = false)
 
-    private fun enqueue(songs: List<Song>, playNext: Boolean) {
+    private fun enqueue(songs: List<Song>, playNext: Boolean): Boolean {
         val link = phoneLink
         val target = link?.target()
         if (link != null && target != null) {
             link.selection(target, songs, playNext)
-            return
+            return false
         }
         Choices.take()
         send(AppCommands.ENQUEUE, AppCommands.enqueueArgs(songs, playNext))
+        return true
     }
 
     // Each of these names the queue entry it means by the entry's own number (`UpNext.uids`),
