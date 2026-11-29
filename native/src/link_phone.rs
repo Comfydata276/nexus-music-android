@@ -774,11 +774,13 @@ mod tests {
             (LocalMayPlay, Control(Press::Toggle), 5),
             (LocalMayPlay, ResumeProbe, 4),
         ];
-        for (condition, route) in [
-            ("up", phone.routing(10, false, &authorized)),
-            ("down", phone.routing(10, false, &|_, _| false)),
-            ("swallowing", phone.routing(10_000, false, &authorized)),
+        let expired = 10 + nexus_core::link::FRESH_MS;
+        for (condition, route, confirmed_playing) in [
+            ("up", phone.routing(10, false, &authorized), true),
+            ("down", phone.routing(10, false, &|_, _| false), false),
+            ("swallowing", phone.routing(expired, false, &authorized), false),
         ] {
+            assert_eq!(route.displayed_playing(), confirmed_playing, "{condition}");
             for origin in [Notification, System, Headset, AuthorizedController] {
                 for (input, code) in external {
                     assert_eq!(action_code(route, origin, input), code, "{condition}: {origin:?} {input:?}");
