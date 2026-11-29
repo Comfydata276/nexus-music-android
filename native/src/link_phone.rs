@@ -457,16 +457,21 @@ impl Phone {
             Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
             Event::Leave => { self.device.let_go(); Vec::new() }
             Event::Takeover { routing, stale, origin, input } => {
-                let Some(route) = self.routes.get(routing) else { return Vec::new(); };
-                let (Some(&origin), Some(&input)) = (ORIGINS.get(origin), INPUTS.get(input)) else { return Vec::new(); };
-                if route.peer.is_none() || route.peer != self.device.selected_peer().or(self.route_peer) {
-                    return Vec::new();
+                if let (Some(route), Some(&origin), Some(&input)) =
+                    (self.routes.get(routing), ORIGINS.get(origin), INPUTS.get(input))
+                    && route.peer.is_some()
+                    && route.peer == self.device.selected_peer().or(self.route_peer)
+                {
+                    let decision = if stale { route.stale } else { route.shown }.decide(origin, input);
+                    if let Some((words, fallback)) = self.device.phone_takeover(decision) {
+                        self.took_over_at_fallback = fallback;
+                        return vec![LiveEffect::Say(words)];
+                    }
                 }
-                let decision = if stale { route.stale } else { route.shown }.decide(origin, input);
-                self.device.phone_takeover(decision).map(|(words, fallback)| {
-                    self.took_over_at_fallback = fallback;
-                    LiveEffect::Say(words)
-                }).into_iter().collect()
+                // The phone already took back its player. An old capture can
+                // lose its words, but cannot bring back the native selection.
+                self.device.let_go();
+                Vec::new()
             }
             Event::Choose { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.choose(peer, false, nonce, turn)),
@@ -703,6 +708,11 @@ mod tests {
         assert!(matches!(phone.act(take(), None, &mut turn)[..], [LiveEffect::Say(_)]));
         assert!(std::mem::take(&mut phone.took_over_at_fallback));
         assert!(phone.act(take(), None, &mut turn).is_empty());
+        assert!(!phone.took_over_at_fallback);
+        assert!(phone.device.steer(peer, &turn));
+        let lost = Event::Takeover { routing: u64::MAX, stale: true, origin: 9, input: 0 };
+        assert!(phone.act(lost, None, &mut turn).is_empty());
+        assert!(!phone.device.routing(10, false, &|_, _| false).steering());
         assert!(!phone.took_over_at_fallback);
     }
 

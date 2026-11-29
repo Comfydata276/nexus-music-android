@@ -5,6 +5,7 @@ import androidx.annotation.Keep
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -73,7 +74,7 @@ internal class PhoneLink(
     @Volatile private var player: LinkSide? = null
     @Volatile private var door: Door? = null
     @Volatile private var authority: Authority? = null
-    private val retired = java.util.concurrent.atomic.AtomicReference<JsonObject?>()
+    private val retired = AtomicReference<JsonObject?>()
     private data class Authority(val line: JsonObject, val peers: List<JsonObject>)
 
     private val fence = AtomicLong()
@@ -88,6 +89,7 @@ internal class PhoneLink(
     // the one coalesced inbox wake and the app's own ordered intents.
     private val mailbox = Channel<Turn>(Channel.UNLIMITED)
     private val random by lazy { SecureRandom() }
+    private val detaching = AtomicReference<Turn?>()
     private val shown = MutableStateFlow<Snapshot?>(null)
     val state = shown.asStateFlow()
     private val fallbacks = MutableStateFlow(0L)
@@ -168,6 +170,7 @@ internal class PhoneLink(
 
     fun open(machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit) {
         door = Door(machine, send, fault)
+        detaching.set(null)
         authority = null
         fence.incrementAndGet()
     }
@@ -177,12 +180,14 @@ internal class PhoneLink(
         authority = null
         fence.incrementAndGet()
         clearNote.set(true)
+        detaching.set(null)
         shown.value = null
         if (active) door?.let { enqueue(Turn(LEAVE, door = it)) }
     }
 
     fun shut() {
         door = null
+        detaching.set(null)
         authority = null
         fence.incrementAndGet()
         shown.value = null
@@ -351,28 +356,26 @@ internal class PhoneLink(
     /** Called by already permitted local inputs. All subsequent controls see the
      * local player immediately, while the worker queues the same detach for C15. */
     fun detachLocal() {
-        if (shown.value?.steering == null) return
-        fence.incrementAndGet()
-        shown.value = null
-        post(LEAVE)
+        if (shown.value?.steering != null) detachLocalOnPlayer()
     }
 
-    /** Retire the captured target before local Play. C15 supplies words and the fallback count. */
+    /** Retire the selected target before local Play. C15 supplies words and the fallback count. */
     fun detachLocal(decision: LinkRouting.Decision): Boolean {
-        val takeover = when (decision.action) {
-            LinkRouting.Action.TAKE_OVER, LinkRouting.Action.TAKE_OVER_AND_COUNT_FALLBACK -> decision
-            else -> return false
-        }
+        if (decision.action != LinkRouting.Action.TAKE_OVER &&
+            decision.action != LinkRouting.Action.TAKE_OVER_AND_COUNT_FALLBACK
+        ) return false
+        if (shown.value?.route?.steering != true) return false
+        return detachLocalOnPlayer(decision)
+    }
+
+    private fun detachLocalOnPlayer(decision: LinkRouting.Decision? = null): Boolean {
         val current = door ?: return false
-        while (true) {
-            val before = shown.value ?: return false
-            if (decision.target == null || before.route?.target != decision.target) return false
-            fence.incrementAndGet()
-            if (shown.compareAndSet(before, null)) {
-                enqueue(Turn(LEAVE, door = current, takeover = takeover))
-                return true
-            }
-        }
+        val leave = Turn(LEAVE, door = current, takeover = decision)
+        if (!detaching.compareAndSet(null, leave)) return false
+        fence.incrementAndGet()
+        shown.value = null
+        enqueue(leave)
+        return true
     }
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
@@ -500,8 +503,14 @@ internal class PhoneLink(
                 marks.remove(handle)?.let(::rollback)
             }
         }
-        if (fence.get() == oldFence && wanted()) {
-            shown.compareAndSet(before, out.obj("snapshot")?.let { Snapshot(it, note) })
+        val next = out.obj("snapshot")?.let { Snapshot(it, note) }
+        if (turn === detaching.get() && next?.route?.steering != true) {
+            detaching.compareAndSet(turn, null)
+        }
+        // A turn queued before the leave may have captured the new fence and
+        // still hold the old native selection. The leave owns that interval.
+        if (fence.get() == oldFence && wanted() && detaching.get() == null) {
+            shown.compareAndSet(before, next)
         }
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }

@@ -20,12 +20,15 @@ class PhoneTakeoverTest {
         val eventLog = mutableListOf<JsonObject>()
         var diagnosticCount = 0
         var sends = 0
-        val link = PhoneLink(
+        lateinit var link: PhoneLink
+        var steeringBeforeTakeover: Boolean? = null
+        link = PhoneLink(
             backgroundScope, { true }, {}, { emptyMap() },
             clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
             nativeTurn = { call, _ ->
                 eventLog += call
                 if ((call["event"] as? JsonObject)?.containsKey("takeover") == true) {
+                    steeringBeforeTakeover = link.state.value?.route?.steering
                     read("""{"effects":[{"takeover_fallback":true}]}""")
                 } else {
                     read("""{"snapshot":{
@@ -46,6 +49,8 @@ class PhoneTakeoverTest {
         runCurrent()
         val missed = requireNotNull(link.state.value?.route).decide(LinkRouting.Origin.LOCAL_MAY_PLAY, LinkRouting.Input.PLAY)
 
+        // This ingress will run ahead of the detach with the old native selection.
+        link.wake()
         assertTrue(link.detachLocal(missed))
         assertNull(link.state.value)
         assertFalse(link.detachLocal(missed))
@@ -53,7 +58,8 @@ class PhoneTakeoverTest {
         assertEquals(0, diagnosticCount)
 
         runCurrent()
-        assertEquals(2, eventLog.size)
+        assertEquals(3, eventLog.size)
+        assertNull("A queued turn published the retired route", steeringBeforeTakeover)
         assertEquals(read("""{"takeover":{"routing":3,"stale":false,"origin":9,"input":0}}"""), eventLog.last()["event"])
         assertEquals(1L, link.takeoverFallbacks.value)
         assertEquals(1, diagnosticCount)
