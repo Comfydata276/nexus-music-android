@@ -25,7 +25,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -37,6 +36,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
@@ -44,6 +44,9 @@ import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.ListeningResult
 import org.medianexus.music.nexus.ListeningStats
 import org.medianexus.music.nexus.Nexus
+import org.medianexus.music.ui.parts.retryCountdown
+import org.medianexus.music.ui.parts.retryButtonWords
+import org.medianexus.music.ui.parts.retryRemaining
 import org.medianexus.music.ui.parts.Field
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.theme.Theme
@@ -76,7 +79,7 @@ internal fun RecordingSetting() {
     }
 }
 
-private data class Reading(val scope: AppScope, val word: String)
+private data class Reading(val scope: AppScope, val word: String, val until: Long = 0)
 
 @Composable
 private fun ListeningDialog(nexus: Nexus, close: () -> Unit) {
@@ -111,12 +114,17 @@ private fun ListeningDialog(nexus: Nexus, close: () -> Unit) {
         busy = false
     }
 
+    val refused = result?.takeIf { it.scope == scope }
+    val waitUntil = refused?.until ?: 0L
+    val waiting = retryCountdown(waitUntil)
     val deletion = deleteOpen
     if (deletion != null && (deleting || deletion == scope)) {
         DeleteHistory(
             working = deleting,
-            words = result?.takeIf { it.scope == scope }?.word.orEmpty(),
-            close = { if (!deleting) { deleteOpen = null; result = null } },
+            words = refused?.word.orEmpty(),
+            wait = waiting,
+            waitUntil = waitUntil,
+            close = { if (!deleting) { deleteOpen = null; if (waiting == 0L) result = null } },
             delete = { password ->
                 if (!deleting && nexus.appSession.value?.scope == deletion) {
                     deleting = true
@@ -133,7 +141,10 @@ private fun ListeningDialog(nexus: Nexus, close: () -> Unit) {
                                 result = Reading(now, outcome.words)
                                 deleteOpen = null
                             }
-                            outcome is ListeningResult.Error && now == deletion -> result = Reading(deletion, outcome.words)
+                            outcome is ListeningResult.Error && now == deletion -> {
+                                val until = outcome.waitS?.let { android.os.SystemClock.elapsedRealtime() + it * 1_000 } ?: 0L
+                                result = Reading(deletion, outcome.words, until)
+                            }
                             else -> deleteOpen = null
                         }
                         deleting = false
@@ -148,7 +159,7 @@ private fun ListeningDialog(nexus: Nexus, close: () -> Unit) {
         TextButton(
             stringResource(R.string.nexus_history_delete_open),
             onClick = { result = null; deleteOpen = scope },
-            enabled = session?.verified == true && session?.offline == false && !busy && stats?.canDelete == true,
+            enabled = session?.verified == true && session?.offline == false && !busy && waiting == 0L && stats?.canDelete == true,
         )
         TextButton(stringResource(R.string.refresh), onClick = { refresh++ }, enabled = !busy && session?.offline == false)
         TextButton(stringResource(R.string.nexus_listening_done), onClick = close, primary = true)
@@ -180,7 +191,9 @@ private fun ListeningDialog(nexus: Nexus, close: () -> Unit) {
 }
 
 @Composable
-private fun DeleteHistory(working: Boolean, words: String, close: () -> Unit, delete: (String) -> Unit) {
+private fun DeleteHistory(
+    working: Boolean, words: String, wait: Long, waitUntil: Long, close: () -> Unit, delete: (String) -> Unit,
+) {
     val password = remember { TextFieldState() }
     fun clear() {
         password.clearText()
@@ -188,22 +201,24 @@ private fun DeleteHistory(working: Boolean, words: String, close: () -> Unit, de
     }
     DisposableEffect(password) { onDispose { clear() } }
     val submit = {
-        if (!working && password.text.isNotEmpty()) {
+        if (!working && retryRemaining(waitUntil) == 0L && password.text.isNotEmpty()) {
             delete(password.text.toString())
             clear()
         }
     }
     ListeningDialogFrame(stringResource(R.string.nexus_history_delete_title), close, actions = {
         TextButton(stringResource(R.string.cancel), onClick = close, enabled = !working)
-        TextButton(stringResource(if (working) R.string.nexus_history_deleting else R.string.nexus_history_delete),
-            onClick = submit, enabled = !working && password.text.isNotEmpty(), danger = true)
+        TextButton(
+            if (wait > 0L) remember(wait) { retryButtonWords(wait) }
+            else stringResource(if (working) R.string.nexus_history_deleting else R.string.nexus_history_delete),
+            onClick = submit, enabled = !working && wait == 0L && password.text.isNotEmpty(), danger = true, loading = working,
+        )
     }) {
         ListeningText(stringResource(R.string.nexus_history_delete_detail))
         ListeningText(stringResource(R.string.nexus_history_delete_copies))
         ListeningText(stringResource(R.string.nexus_history_delete_password))
         val label = stringResource(R.string.nexus_history_password)
         Field(password, label, placeholder = label, secret = true, enabled = !working,
-            contentType = ContentType.Password,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
             onKeyboardAction = { submit() })
         if (words.isNotEmpty()) ListeningText(words, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -212,13 +227,14 @@ private fun DeleteHistory(working: Boolean, words: String, close: () -> Unit, de
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ListeningDialogFrame(
+internal fun ListeningDialogFrame(
     title: String,
     close: () -> Unit,
+    dismissible: Boolean = true,
     actions: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    Dialog(onDismissRequest = close) {
+    Dialog(onDismissRequest = close, properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissible)) {
         Column(
             Modifier.fillMaxWidth().heightIn(max = 620.dp)
                 .background(Theme.colors.raised, RoundedCornerShape(12.dp))
@@ -240,6 +256,6 @@ private fun ListeningDialogFrame(
 }
 
 @Composable
-private fun ListeningText(text: String, modifier: Modifier = Modifier) {
+internal fun ListeningText(text: String, modifier: Modifier = Modifier) {
     BasicText(text, modifier, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
 }

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use nexus_core::nexus::account::{self, NotAllowed, Password, Refusal, Reply, RequestId, Stamp};
+use nexus_core::nexus::client::words as account_words;
 use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, Kind, StatsPage, StatsRequest};
 use crate::client::FeatureScope;
 
@@ -63,9 +64,10 @@ fn words(error: HistoryDeleteError) -> String {
         HistoryDeleteError::Refused(Refusal::NotAllowed(NotAllowed::WrongLogin)) => {
             "That password didn't match. Try again.".into()
         }
-        HistoryDeleteError::Refused(Refusal::Busy { retry_after_seconds: Some(wait) }) => {
-            format!("Try again in {} seconds.", wait.seconds())
+        HistoryDeleteError::Refused(Refusal::Busy { retry_after_seconds }) => {
+            account_words::busy(retry_after_seconds.as_ref().map_or(0, |wait| wait.seconds()))
         }
+        HistoryDeleteError::Refused(Refusal::TooManyTries(wait)) => account_words::too_many_tries(wait.seconds()),
         HistoryDeleteError::Refused(Refusal::NotSignedIn(_)) => {
             "Sign in again or turn off Offline mode to continue.".into()
         }
@@ -74,6 +76,14 @@ fn words(error: HistoryDeleteError) -> String {
         }
         _ => "Your Nexus server couldn't complete this action. Try again.".into(),
     }
+}
+
+fn refusal(error: HistoryDeleteError) -> Value {
+    let wait = match &error {
+        HistoryDeleteError::Refused(Refusal::Busy { retry_after_seconds: Some(wait) } | Refusal::TooManyTries(wait)) => Some(wait.seconds()),
+        _ => None,
+    };
+    json!({"error": words(error), "wait_s": wait})
 }
 
 fn post(path: &str, bytes: &[u8]) -> Result<Value, HistoryDeleteError> {
@@ -124,6 +134,23 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusListening<'l>(
     env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
 ) -> jbyteArray {
     call_private(env, input, |input: Input| {
-        Ok(step(input).unwrap_or_else(|error| json!({"error": words(error)})))
+        Ok(step(input).unwrap_or_else(refusal))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deletion_grants_report_both_marked_and_legacy_password_waits() {
+        let wait = account::Wait::new(2).unwrap();
+        let marked = refusal(HistoryDeleteError::Refused(Refusal::TooManyTries(wait)));
+        assert_eq!(marked["error"], account_words::too_many_tries(2));
+        assert_eq!(marked["wait_s"], 2);
+
+        let legacy = refusal(HistoryDeleteError::Refused(Refusal::Busy { retry_after_seconds: Some(wait) }));
+        assert_eq!(legacy["error"], account_words::busy(2));
+        assert_eq!(legacy["wait_s"], 2);
+    }
 }

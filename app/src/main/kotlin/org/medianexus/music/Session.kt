@@ -373,7 +373,7 @@ class Session(
         @Volatile internal var sharedRecordForTests: Boolean? = null
 
         /** What a sign-out removes of an account's folder (downloads stay). */
-        val SIGNED_OUT_FILES = listOf("queue.json", "queue-place.json", "history.json")
+        val SIGNED_OUT_FILES = listOf("queue.json", "queue-place.json", "history.json", "history.json.damaged")
     }
 }
 

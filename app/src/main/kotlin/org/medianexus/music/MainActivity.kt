@@ -127,6 +127,9 @@ private fun Root(graph: Graph) {
                     val message = org.medianexus.music.ui.signin.signedInWithoutPlaybackMessage(shown, phone)
                     if (message != null && shown != null) {
                         org.medianexus.music.ui.signin.SignedInNoMusic(graph, shown, message)
+                        org.medianexus.music.ui.parts.ToastHost(
+                            graph.toasts.all, Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.navigationBars),
+                        )
                     } else {
                         SignInScreen(graph)
                     }

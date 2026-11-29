@@ -118,6 +118,37 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FormIn {
+    Confirmation { password: String, again: String },
+    Visibility { visible: bool, api_key: bool },
+    SignIn { working: bool, wait_s: u64 },
+}
+
+/// The same form feedback and accessible action names that the desktop asks core for.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusForm<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
+    use nexus_core::nexus::client::words;
+    use serde_json::json;
+    call_private(env, input, |form| Ok(match form {
+        FormIn::Confirmation { password, again } => {
+            let confirmation = words::PasswordConfirmation::compare(&password, &again);
+            json!({"words": confirmation.words(), "can_submit": confirmation.can_submit()})
+        }
+        FormIn::Visibility { visible, api_key } => json!({"words": if api_key {
+            words::api_key_visibility(visible)
+        } else {
+            words::password_visibility(visible)
+        }}),
+        FormIn::SignIn { working, wait_s } => json!({
+            "words": words::sign_in_button(working, wait_s),
+            "slow_ms": words::SIGN_IN_SLOW_MS,
+            "slow_words": words::SIGN_IN_SLOW,
+        }),
+    }))
+}
+
+#[derive(Deserialize)]
 struct CarriesIn {
     before_address: String,
     before_user: String,

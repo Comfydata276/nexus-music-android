@@ -484,7 +484,7 @@ class AccountGraph(
         val projection = recentProjection ?: return@let null
         org.medianexus.music.sync.NexusRecent(
             record, side.recording, recentlyPlayed, { ids, online -> sharingSongs(ids, online) }, account.nexusPerson,
-            checkedAllowed = { side.nexus.sharingSession.value?.scope?.let(record::active) == true },
+            checkedAllowed = { side.nexus.sharingSession.value?.scope?.let(record::turn) != null },
             publish = { projection.value = it },
         )
     }
@@ -522,7 +522,7 @@ class AccountGraph(
                 cursor = when (fetch.kind) {
                     "record" -> recordSync?.fetch(fetch)
                     "queue" -> sharingQueue?.fetch(fetch)
-                    "recent" -> recentSync?.fetch(fetch)
+                    "recent" -> recentSync?.fetch(fetch.scope)
                     else -> null
                 }
             } finally {
@@ -530,6 +530,33 @@ class AccountGraph(
             }
         }
         return true
+    }
+
+    /** Recent can read as soon as the incoming login is usable, while record cutover settles. */
+    private fun watchRecent() {
+        val side = sharing ?: return
+        val record = recordSync ?: return
+        val recent = recentSync ?: return
+        if (!BuildConfig.NEXUS_LIVE) return
+        scope.launch(Dispatchers.IO) {
+            side.nexus.appSession.map { it?.scope }.distinctUntilChanged().collect(recent::scopeChanged)
+        }
+        scope.launch(Dispatchers.IO) {
+            var checked: org.medianexus.music.nexus.AppScope? = null
+            combine(
+                side.nexus.sharingSession, front, settings.map { it.sync }.distinctUntilChanged(),
+            ) { turn, visible, on ->
+                turn?.scope?.takeIf { visible && on && record.turn(it) != null }
+            }.distinctUntilChanged().collectLatest { choice ->
+                if (choice != null && choice != checked && recent.fetch(choice) != null) checked = choice
+            }
+        }
+    }
+
+    internal suspend fun clearRecentlyPlayed(now: org.medianexus.music.nexus.AppScope) {
+        if (closed || now.person != account.nexusPerson) return
+        recentlyPlayed.erase()
+        recentSync?.scopeChanged(now)
     }
 
     private fun watchSharing() {
@@ -607,6 +634,7 @@ class AccountGraph(
         library.likedShown = likes::songsOf
         library.playlistShown = playlists::fetched
         likes.load()
+        watchRecent()
         watchSharing()
         scope.launch {
             recentlyPlayed.open()

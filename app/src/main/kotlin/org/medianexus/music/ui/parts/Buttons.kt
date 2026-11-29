@@ -9,6 +9,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.heightIn
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -128,6 +131,7 @@ fun TextButton(
     primary: Boolean = false,
     danger: Boolean = false,
     enabled: Boolean = true,
+    loading: Boolean = false,
 ) {
     val colors = Theme.colors
     val source = remember { MutableInteractionSource() }
@@ -146,20 +150,21 @@ fun TextButton(
         modifier
             .heightIn(min = Theme.dimens.touch)
             .defaultMinSize(minWidth = 88.dp)
-            .alpha(if (enabled) 1f else 0.5f)
+            .alpha(if (enabled || loading) 1f else 0.5f)
             .clip(CircleShape)
             .background(fill)
             .then(if (filled) Modifier else Modifier.border(1.dp, if (pressed) colors.text else colors.faint, CircleShape))
-            .clickable(source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(source, indication = null, enabled = enabled && !loading, role = Role.Button, onClick = onClick)
             .padding(horizontal = 22.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        BasicText(
-            text,
-            style = Theme.type.button.copy(color = if (filled) colors.onAccent else colors.text),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        val textColor = if (filled) colors.onAccent else colors.text
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = textColor, strokeWidth = 2.dp)
+            }
+            BasicText(text, style = Theme.type.button.copy(color = textColor), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

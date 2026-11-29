@@ -209,6 +209,7 @@ fun RequestsSettings() {
                     Modifier.fillMaxWidth(),
                     placeholder = hint.ifEmpty { stringResource(R.string.lidarr_key_hint) },
                     secret = true,
+                    apiKey = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
                     onKeyboardAction = { connect() },
                 )

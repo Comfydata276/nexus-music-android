@@ -5,7 +5,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -152,8 +155,105 @@ class SignInTest {
         press(nexus)
         val said = shown(nexus) { it.signIn.state == "wrong_login" }
         assertTrue("the machine's words for it", said.signIn.words.isNotEmpty())
+        assertTrue(said.signIn.isError)
         assertEquals(SessionState.SignedOut, app.graph.session.state.value)
         assertFalse(app.graph.nexusKept.load()!!.session)
+    }
+
+    @Test
+    fun aSlowSignInKeepsOneFlightAndShowsNeutralWorking() {
+        val graph = plainGraph()
+        standIn.backendThere = true
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/hello") {
+                arrived.countDown()
+                check(release.await(8, TimeUnit.SECONDS))
+            }
+            standIn.there(request)
+        }
+        val driver = nexus(graph)
+        press(driver)
+        try {
+            assertTrue(arrived.await(8, TimeUnit.SECONDS))
+            val working = shown(driver) { it.signIn.state == "working" }
+            assertFalse(working.signIn.isError)
+            assertEquals("", working.signIn.words)
+            press(driver)
+            driver.workers.first().submit {}.get(3, TimeUnit.SECONDS)
+            assertEquals(1, standIn.asked.count { it == "GET /nexus/api/hello" })
+        } finally {
+            release.countDown()
+        }
+        shown(driver) { it.screen == "signed_in" }
+        assertEquals(1, standIn.asked.count { it == "POST /nexus/api/signin" })
+    }
+
+    @Test
+    fun signingOutWhileOfflineClearsTheSettingBeforeTheServerAnswers() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        graph.settings.update { it.copy(offline = true) }
+        until { driver.appSession.value?.takeIf { it.offline } }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        shown(driver) { it.screen == "sign_in" }
+        assertFalse(graph.settings.value.offline)
+        assertFalse(graph.nexusKept.load()!!.session)
+    }
+
+    @Test
+    fun signingOutAgainKeepsTheSignedOutOfflineSetting() {
+        val graph = plainGraph()
+        graph.settings.update { it.copy(offline = true) }
+        val driver = nexus(graph)
+        shown(driver) { it.screen == "sign_in" }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        driver.workers.first().submit {}.get(3, TimeUnit.SECONDS)
+        assertTrue(graph.settings.value.offline)
+    }
+
+    @Test
+    fun theAcknowledgedRecordingNoticeStaysDismissedAcrossSignOutAndRestart() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        assertTrue(shown(driver) { it.screen == "signed_in" }.notice != null)
+        driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(driver) { it.screen == "signed_in" && it.notice == null }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        shown(driver) { it.screen == "sign_in" }
+
+        val restarted = plainGraph()
+        standIn.signIn(app)
+        assertNull(shown(restarted.nexus!!) { it.screen == "signed_in" }.notice)
+    }
+
+    @Test
+    fun eachCompletedPasswordAttemptShowsOneToastEvenWhenTheWordsMatch() = runBlocking {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        val said = Channel<String>(Channel.UNLIMITED)
+        val listener = launch(start = CoroutineStart.UNDISPATCHED) { graph.toasts.shown.collect { said.send(it) } }
+        try {
+            val short = PASSWORD.take(7)
+            repeat(2) {
+                driver.press(buildJsonObject {
+                    put("change_password", buildJsonObject {
+                        put("current", PASSWORD)
+                        put("new", short)
+                        put("again", short)
+                    })
+                })
+                assertEquals("A password is 8 to 128 characters, and not your email.", withTimeout(5_000) { said.receive() })
+            }
+            driver.workers.first().submit {}.get(3, TimeUnit.SECONDS)
+            assertTrue(said.tryReceive().isFailure)
+        } finally {
+            listener.cancel()
+        }
     }
 
     @Test
@@ -276,6 +376,10 @@ class SignInTest {
         val scope = until { nexus.appSession.value?.takeIf { it.verified }?.scope }
         nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         until { graph.recording.scope() }
+        val account = until { graph.accounts.state.value }
+        account.recentlyPlayed.played(org.medianexus.music.net.Song(id = "erased"))
+        val localHistory = File(account.account.dirs.data, "history.json")
+        until { localHistory.takeIf(File::isFile) }
         var allowDeletion = false
         standIn.answer = { request ->
             when (request.url.encodedPath) {
@@ -305,6 +409,8 @@ class SignInTest {
             assertEquals("2", graph.recording.scope()?.life?.content)
             assertNull(nexus.listening.cached(scope))
             assertEquals(0uL, nexus.listening.cached(deleted.value)?.starts)
+            assertTrue(account.recentlyPlayed.state.value.isEmpty())
+            assertFalse(localHistory.exists())
         }
     }
 

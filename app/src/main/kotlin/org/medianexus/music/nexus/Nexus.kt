@@ -80,6 +80,7 @@ class Nexus internal constructor(
     private val sharingWaiting: (AppScope) -> Boolean = { false },
     private val sharingFetch: (SharingFetch) -> Boolean = { false },
     private val phoneLink: PhoneLink? = null,
+    clearRecentlyPlayed: suspend (AppScope) -> Unit = {},
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -111,6 +112,9 @@ class Nexus internal constructor(
         /** The music login is forgotten (signed out, here or by the backend): the account goes,
          *  what is on the phone stays. */
         fun musicForgotten()
+
+        fun leaveOffline() {}
+        fun passwordResult(words: String) {}
 
         /** Whether `host` leads inside the house on this network now (Android 17's local
          *  network), for an ask that never connected: null if it couldn't be judged. */
@@ -146,6 +150,8 @@ class Nexus internal constructor(
     private var savedCouldNotOpen = false
 
     private val stopped = AtomicBoolean()
+    private val signInQueued = AtomicBoolean()
+    private var signingIn = false
     private val inFlight = java.util.concurrent.ConcurrentHashMap<String, Call>()
     private val random = SecureRandom()
 
@@ -153,7 +159,7 @@ class Nexus internal constructor(
     internal val appSession: StateFlow<AppSession?> = featureSession
     private val sharingState = MutableStateFlow<SharingSession?>(null)
     internal val sharingSession: StateFlow<SharingSession?> = sharingState
-    internal val listening = AccountListening(this)
+    internal val listening = AccountListening(this, clearRecentlyPlayed)
     @Volatile private var liveApp: AppSession? = null
     private var failedLifeMove: AppScope? = null
     private val features = mutableMapOf<Long, FeatureFlight>()
@@ -237,6 +243,7 @@ class Nexus internal constructor(
 
     private data class Effects(
         val items: List<JsonObject>, val atStart: Boolean, val signOut: Boolean, val line: LiveDriver.Update?,
+        val signInIsError: Boolean, val noticeAcknowledged: JsonObject?,
     )
     private class Awaiting(val rest: Effects, val change: JsonObject)
     private val ready = ArrayDeque<Effects>()
@@ -301,6 +308,7 @@ class Nexus internal constructor(
             // (Every slot as it was read, notes or not: the machine names one that does not read
             // by its place.)
             put("notes", JsonArray(parts.raw))
+            put("notice_seen", kept.noticesSeen())
             put("offline", toldOffline)
             // (The person's own Diagnostics choice, read here on this thread; none made: null.)
             put("diagnostics", recording?.let { safe { it.diagnostics.choice() } }?.let(::JsonPrimitive) ?: JsonNull)
@@ -347,7 +355,24 @@ class Nexus internal constructor(
 
     /** The person pressed something: `press` as the machine reads it (`client::Press`, as
      *  `{"sign_out":{}}` and the rest). */
-    fun press(press: JsonElement) = happened(buildJsonObject { put("pressed", press) })
+    fun press(press: JsonElement) {
+        val form = press as? JsonObject
+        val signIn = form?.containsKey("sign_in") == true || form?.containsKey("sign_in_with_code") == true
+        if (signIn && !signInQueued.compareAndSet(false, true)) return
+        onWorker {
+            try {
+                if (machine == 0L || signIn && signingIn) return@onWorker
+                if (form?.containsKey("sign_out") == true && parts.saved != null && (toldOffline || offlineNow())) {
+                    side.leaveOffline()
+                    // The press itself leaves Offline in core without reopening the outgoing session.
+                    toldOffline = false
+                }
+                tell(buildJsonObject { put("pressed", press) })
+            } finally {
+                if (signIn) signInQueued.set(false)
+            }
+        }
+    }
 
     /** The phone's network went away or came back. */
     fun network(up: Boolean) = happened(networkEvent(up))
@@ -645,11 +670,16 @@ class Nexus internal constructor(
         if (live != null) {
             liveCapability.value = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }
+        signingIn = (out["is_signing_in"] as? JsonPrimitive)?.booleanOrNull == true
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)
         if (liveApp != null && nextApp?.scope != liveApp?.scope) phoneLink?.retireAccount()
         liveApp = nextApp
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
-        ready.addLast(Effects(does, atStart, signOut, line))
+        ready.addLast(Effects(
+            does, atStart, signOut, line,
+            (out["sign_in_is_error"] as? JsonPrimitive)?.booleanOrNull == true,
+            out["recording_notice_acknowledged"] as? JsonObject,
+        ))
         drain()
     }
 
@@ -737,7 +767,7 @@ class Nexus internal constructor(
     private fun showKeepFailure(shown: NexusShown) {
         showing.value = shown.copy(
             screen = if (parts.session) "signed_in" else "sign_in",
-            signIn = shown.signIn.copy(state = "not_kept", words = "", waitS = null),
+            signIn = shown.signIn.copy(state = "not_kept", words = "", waitS = null, isError = true),
         )
     }
 
@@ -749,6 +779,7 @@ class Nexus internal constructor(
      */
     private fun doAll(batch: Effects) {
         val does = batch.items
+        if (batch.atStart) batch.noticeAcknowledged?.let(kept::rememberNotice)
         var parts = this.parts
         var dirty = false
         var keepSaved = false
@@ -765,7 +796,10 @@ class Nexus internal constructor(
             }
             this.parts = parts
             dirty = false
-            if (keepSaved) savedCouldNotOpen = false
+            if (keepSaved) {
+                savedCouldNotOpen = false
+                batch.noticeAcknowledged?.let(kept::rememberNotice)
+            }
             keepSaved = false
             publish()
             if (forgot) side.musicForgotten()
@@ -822,11 +856,22 @@ class Nexus internal constructor(
                         (((value["unreadable_note"] as JsonObject)["index"]) as? JsonPrimitive)?.content?.toIntOrNull()?.let { parts = parts.withoutNoteAt(it) }
                 }
                 "show" -> (value as? JsonObject)?.let {
-                    val shown = NexusShown.of(it)
+                    var shown = NexusShown.of(it, batch.signInIsError)
+                    val before = showing.value?.password
+                    val password = shown.password
+                    password.waitS?.let { seconds ->
+                        val until = if (before != null && before.attempt == password.attempt && before.waitS == seconds) {
+                            before.retryAt
+                        } else elapsed() + seconds * 1_000
+                        shown = shown.copy(password = password.copy(retryAt = until))
+                    }
+                    if (password.attempt != 0uL && password.words.isNotEmpty() &&
+                        (before?.attempt != password.attempt || before?.words.isNullOrEmpty())
+                    ) side.passwordResult(password.words)
                     when {
                         criticalKeepFailed -> showKeepFailure(shown)
                         savedCouldNotOpen && shown.screen == "sign_in" && shown.signIn.state == "idle" ->
-                            showing.value = shown.copy(signIn = shown.signIn.copy(state = "not_opened"))
+                            showing.value = shown.copy(signIn = shown.signIn.copy(state = "not_opened", isError = true))
                         else -> showing.value = shown
                     }
                 }
@@ -1114,21 +1159,21 @@ data class NexusShown(
 ) {
     /** `waitS`: "come back in so many seconds", exactly: the form counts it down, its button
      *  disabled, and the person presses again. */
-    data class SignInShown(val state: String, val words: String, val address: String, val email: String, val askPermission: Boolean, val waitS: Long? = null)
+    data class SignInShown(val state: String, val words: String, val address: String, val email: String, val askPermission: Boolean, val waitS: Long? = null, val isError: Boolean = false)
     data class DevicesShown(val state: String, val rows: List<DeviceRow>, val words: String)
 
     /** `id` is the device's number as the machine wrote it, handed back as it is. */
     data class DeviceRow(val id: JsonPrimitive, val name: String, val kind: String, val thisOne: Boolean, val seen: String, val canForceOut: Boolean, val working: Boolean)
-    data class Said(val state: String, val words: String)
+    data class Said(val state: String, val words: String, val attempt: ULong = 0uL, val waitS: Long? = null, val retryAt: Long = 0L)
 
     companion object {
-        fun of(shown: JsonObject): NexusShown {
+        fun of(shown: JsonObject, signInIsError: Boolean = false): NexusShown {
             val signIn = shown["sign_in"] as? JsonObject ?: JsonObject(emptyMap())
             val devices = shown["devices"] as? JsonObject ?: JsonObject(emptyMap())
             val password = shown["password"] as? JsonObject ?: JsonObject(emptyMap())
             return NexusShown(
                 screen = shown.text("screen").orEmpty(),
-                signIn = SignInShown(signIn.text("state").orEmpty(), signIn.text("words").orEmpty(), signIn.text("address").orEmpty(), signIn.text("email").orEmpty(), signIn.flag("ask_permission"), (signIn["wait_s"] as? JsonPrimitive)?.longOrNull),
+                signIn = SignInShown(signIn.text("state").orEmpty(), signIn.text("words").orEmpty(), signIn.text("address").orEmpty(), signIn.text("email").orEmpty(), signIn.flag("ask_permission"), (signIn["wait_s"] as? JsonPrimitive)?.longOrNull, signInIsError),
                 row = shown.text("row").orEmpty(),
                 who = shown.text("who"),
                 music = shown.text("music"),
@@ -1141,7 +1186,11 @@ data class NexusShown(
                     },
                     devices.text("words").orEmpty(),
                 ),
-                password = Said(password.text("state").orEmpty(), password.text("words").orEmpty()),
+                password = Said(
+                    password.text("state").orEmpty(), password.text("words").orEmpty(),
+                    (password["attempt"] as? JsonPrimitive)?.content?.toULongOrNull() ?: 0uL,
+                    (password["wait_s"] as? JsonPrimitive)?.longOrNull,
+                ),
                 plays = shown.flag("plays"),
                 askPermission = shown.flag("ask_permission"),
                 musicAskPermission = shown.flag("music_ask_permission"),

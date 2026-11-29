@@ -7,6 +7,7 @@ import java.security.MessageDigest
 import java.security.ProviderException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -40,6 +41,7 @@ class NexusKept(
     /** The Diagnostics schedule (`client::DiagSchedule`), kept per DEVICE, not per account: it
      *  outlives signing out. Not a secret (times only). */
     private val scheduleFile: File = File(secretFile.parentFile, "nexus-diag-schedule.json"),
+    private val noticeFile: File = File(secretFile.parentFile, "nexus-notices-seen.json"),
 ) {
     /**
      * What is kept: `saved` (the machine's `Saved`, or none) and `notes`. **The notes are held by
@@ -194,6 +196,31 @@ class NexusKept(
     }
 
     fun forgetDiagSchedule(): Boolean = removeDurably(scheduleFile)
+
+    internal fun noticesSeen(): JsonArray = try {
+        val entries = json.parseToJsonElement(noticeFile.readText(Charsets.UTF_8)) as? JsonArray
+        JsonArray(entries.orEmpty().filter { entry ->
+            val item = entry as? JsonObject ?: return@filter false
+            val backend = item["backend_id"] as? JsonPrimitive
+            val account = item["account"] as? JsonPrimitive
+            item.size == 2 && backend?.isString == true && account?.isString == false &&
+                account.content.toULongOrNull() != null
+        })
+    } catch (_: IOException) {
+        JsonArray(emptyList())
+    } catch (_: IllegalArgumentException) {
+        JsonArray(emptyList())
+    }
+
+    /** The acknowledgement is a convenience. Failure here leaves the saved sign-in usable. */
+    internal fun rememberNotice(account: JsonObject) {
+        val before = noticesSeen()
+        if (account in before) return
+        try {
+            writeAtomically(noticeFile, JsonArray(before + account).toString().encodeToByteArray(), durable = true)
+        } catch (_: IOException) {
+        }
+    }
 
     private companion object {
         val UNREADABLE = JsonPrimitive("unreadable")

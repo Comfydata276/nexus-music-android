@@ -56,11 +56,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.medianexus.music.Graph
 import org.medianexus.music.R
 import org.medianexus.music.nexus.NexusShown
+import org.medianexus.music.ui.parts.PasswordMatch
+import org.medianexus.music.ui.parts.passwordConfirmation
+import org.medianexus.music.ui.parts.signInWords
 import org.medianexus.music.ui.parts.Field
 import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.TextButton
@@ -176,10 +181,21 @@ private fun SignInForm(graph: Graph, shown: NexusShown?, onBack: (() -> Unit)?) 
     }
     var withCode by rememberSaveable { mutableStateOf(false) }
     val working = form?.state == "working" || claimed
+    val confirmation = if (withCode) passwordConfirmation(chosen, again) else null
+    val button = remember(working, waitLeft) { signInWords(working, waitLeft) }
+    var slow by remember { mutableStateOf(false) }
+    LaunchedEffect(working) {
+        slow = false
+        if (working) {
+            val delayMs = (button.getValue("slow_ms") as JsonPrimitive).longOrNull ?: return@LaunchedEffect
+            kotlinx.coroutines.delay(delayMs)
+            slow = true
+        }
+    }
     val keyboard = LocalSoftwareKeyboardController.current
     val storageBlocked = form?.state == "not_kept"
     val ready = shown != null && !storageBlocked && !working && waitLeft == 0L && address.text.isNotBlank() && secret.text.isNotEmpty() &&
-        (if (withCode) chosen.text.isNotEmpty() && again.text.isNotEmpty() else email.text.isNotBlank())
+        (if (withCode) confirmation?.canSubmit == true else email.text.isNotBlank())
     // (Not saved: after the screen is rebuilt the person presses again, and is asked again.)
     var explaining by remember { mutableStateOf(false) }
     val ask = rememberLocalNetworkAsk(local)
@@ -321,21 +337,23 @@ private fun SignInForm(graph: Graph, shown: NexusShown?, onBack: (() -> Unit)?) 
                     // with its field.
                     val password = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next)
                     Label(stringResource(R.string.choose_password))
-                    Field(chosen, stringResource(R.string.choose_password), secret = true, keyboardOptions = password, contentType = ContentType.NewPassword, enabled = !working)
+                    Field(chosen, stringResource(R.string.choose_password), secret = true, keyboardOptions = password, enabled = !working)
                     BasicText(stringResource(R.string.choose_password_hint), style = Theme.type.rowDetail.copy(color = colors.muted))
                     Label(stringResource(R.string.same_again))
-                    Field(again, stringResource(R.string.same_again), secret = true, keyboardOptions = password.copy(imeAction = ImeAction.Done), onKeyboardAction = { connect() }, contentType = ContentType.NewPassword, enabled = !working)
+                    Field(again, stringResource(R.string.same_again), secret = true, keyboardOptions = password.copy(imeAction = ImeAction.Done), onKeyboardAction = { connect() }, enabled = !working)
+                    PasswordMatch(checkNotNull(confirmation))
                 }
 
                 // How it went, in the machine's words; then the phone's own about its music.
                 val said = when {
+                    working -> if (slow) (button.getValue("slow_words") as JsonPrimitive).content else ""
                     form?.state == "not_opened" -> stringResource(R.string.sign_in_could_not_open)
                     form?.state == "not_kept" -> stringResource(R.string.sign_in_storage_failed)
                     phone.choicesNotPutAway && form?.words.isNullOrEmpty() -> stringResource(R.string.sign_in_choices_not_put_away)
                     else -> form?.words.orEmpty()
                 }
                 if (said.isNotEmpty()) {
-                    BasicText(said, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.rowDetail.copy(color = if (form?.state == "working") colors.muted else colors.danger))
+                    BasicText(said, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.rowDetail.copy(color = if (!working && (form?.isError == true || phone.choicesNotPutAway)) colors.danger else colors.muted))
                 }
                 when {
                     explaining -> {
@@ -382,11 +400,8 @@ private fun SignInForm(graph: Graph, shown: NexusShown?, onBack: (() -> Unit)?) 
                         }
                         Spacer(Modifier.height(4.dp))
                         TextButton(
-                            when {
-                                waitLeft > 0 -> stringResource(R.string.sign_in_in_seconds, waitLeft.toInt())
-                                working -> stringResource(R.string.signing_in)
-                                else -> stringResource(R.string.sign_in)
-                            },
+                            (button.getValue("words") as JsonPrimitive).content,
+                            loading = working,
                             onClick = connect,
                             modifier = Modifier.fillMaxWidth(),
                             primary = true,

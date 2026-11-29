@@ -20,7 +20,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -36,6 +35,11 @@ import kotlinx.serialization.json.put
 import org.medianexus.music.Graph
 import org.medianexus.music.R
 import org.medianexus.music.nexus.NexusShown
+import org.medianexus.music.ui.parts.PasswordMatch
+import org.medianexus.music.ui.parts.passwordConfirmation
+import org.medianexus.music.ui.parts.retryButtonWords
+import org.medianexus.music.ui.parts.retryCountdown
+import org.medianexus.music.ui.parts.retryRemaining
 import org.medianexus.music.ui.parts.Field
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.Toggle
@@ -117,6 +121,7 @@ internal fun NexusAccount(graph: Graph) {
                         onClick = { nexus.press(buildJsonObject { put("force_out", buildJsonObject { put("device", row.id) }) }) },
                         danger = true,
                         enabled = !row.working,
+                        loading = row.working,
                     )
                 }
             }
@@ -124,9 +129,11 @@ internal fun NexusAccount(graph: Graph) {
         if (devices.words.isNotEmpty()) {
             BasicText(devices.words, Modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.rowDetail.copy(color = colors.muted))
         }
-        if (devices.state != "working") {
-            TextButton(stringResource(R.string.refresh), onClick = { nexus.press(buildJsonObject { put("open_devices", buildJsonObject {}) }) })
-        }
+        TextButton(
+            stringResource(R.string.refresh),
+            onClick = { nexus.press(buildJsonObject { put("open_devices", buildJsonObject {}) }) },
+            loading = devices.state == "working",
+        )
     }
 
     // ---- Change password ----------------------------------------------------------------
@@ -150,45 +157,57 @@ private fun ChangePassword(graph: Graph, said: NexusShown.Said) {
         onDispose { listOf(current, new, again).forEach { it.clearText(); it.undoState.clearHistory() } }
     }
     var open by rememberSaveable { mutableStateOf(false) }
-    val working = said.state == "working"
-    LaunchedEffect(said.state) { if (said.state == "changed") open = false }
+    var claimed by remember { mutableStateOf(false) }
+    val working = said.state == "working" || claimed
+    val wait = retryCountdown(said.retryAt)
+    LaunchedEffect(said.attempt, said.state) {
+        claimed = false
+        if (said.state == "changed") open = false
+    }
     if (!open) {
-        SettingRow(stringResource(R.string.change_password), said.words.ifEmpty { stringResource(R.string.change_password_detail) }) {
+        SettingRow(stringResource(R.string.change_password), stringResource(R.string.change_password_detail)) {
             TextButton(stringResource(R.string.change), onClick = { open = true })
         }
         return
     }
+    val confirmation = passwordConfirmation(new, again)
+    val ready = !working && wait == 0L && current.text.isNotEmpty() && confirmation.canSubmit
+    fun wipe() = listOf(current, new, again).forEach { it.clearText(); it.undoState.clearHistory() }
+    fun submit() {
+        if (!ready || claimed || retryRemaining(said.retryAt) != 0L) return
+        claimed = true
+        nexus.press(buildJsonObject {
+            put("change_password", buildJsonObject {
+                put("current", current.text.toString())
+                put("new", new.text.toString())
+                put("again", again.text.toString())
+            })
+        })
+        wipe()
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val password = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next)
         BasicText(stringResource(R.string.current_password), style = Theme.type.label.copy(color = Theme.colors.text))
-        Field(current, stringResource(R.string.current_password), secret = true, keyboardOptions = password, contentType = ContentType.Password, enabled = !working)
+        Field(current, stringResource(R.string.current_password), secret = true, keyboardOptions = password, enabled = !working)
         BasicText(stringResource(R.string.new_password), style = Theme.type.label.copy(color = Theme.colors.text))
-        Field(new, stringResource(R.string.new_password), secret = true, keyboardOptions = password, contentType = ContentType.NewPassword, enabled = !working)
+        Field(new, stringResource(R.string.new_password), secret = true, keyboardOptions = password, enabled = !working)
         BasicText(stringResource(R.string.password_again), style = Theme.type.label.copy(color = Theme.colors.text))
-        Field(again, stringResource(R.string.password_again), secret = true, keyboardOptions = password.copy(imeAction = ImeAction.Done), contentType = ContentType.NewPassword, enabled = !working)
-        if (said.words.isNotEmpty()) {
-            BasicText(said.words, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.rowDetail.copy(color = if (said.state == "changed") Theme.colors.muted else Theme.colors.danger))
+        Field(again, stringResource(R.string.password_again), secret = true, keyboardOptions = password.copy(imeAction = ImeAction.Done),
+            onKeyboardAction = { submit() }, enabled = !working)
+        PasswordMatch(confirmation)
+        if (wait > 0L) {
+            BasicText(said.words, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.rowDetail.copy(color = Theme.colors.danger))
         }
         TextButton(
-            stringResource(if (working) R.string.saving else R.string.change_password),
-            onClick = {
-                nexus.press(buildJsonObject {
-                    put("change_password", buildJsonObject {
-                        put("current", current.text.toString())
-                        put("new", new.text.toString())
-                        put("again", again.text.toString())
-                    })
-                })
-                // (Handed to the machine, which holds it for the one call: wiped here.)
-                listOf(current, new, again).forEach { it.clearText(); it.undoState.clearHistory() }
-            },
+            if (wait > 0L) remember(wait) { retryButtonWords(wait) } else stringResource(if (working) R.string.saving else R.string.change_password),
+            onClick = ::submit,
             modifier = Modifier.fillMaxWidth(),
             primary = true,
-            enabled = !working && current.text.isNotEmpty() && new.text.isNotEmpty() && again.text.isNotEmpty(),
+            enabled = ready,
+            loading = working,
         )
-        // Back to the row, with what was typed wiped (a change already sent goes on).
         TextButton(stringResource(R.string.cancel), onClick = {
-            listOf(current, new, again).forEach { it.clearText(); it.undoState.clearHistory() }
+            wipe()
             open = false
         }, modifier = Modifier.fillMaxWidth(), enabled = !working)
         Spacer(Modifier.height(4.dp))

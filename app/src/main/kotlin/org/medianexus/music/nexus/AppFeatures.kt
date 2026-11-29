@@ -10,6 +10,13 @@ import kotlinx.serialization.json.contentOrNull
 internal class AppScope(val wire: JsonObject) {
     val life get() = wire["life"]
 
+    val person: String?
+        get() {
+            val backend = wire["backend"] as? JsonPrimitive ?: return null
+            val account = wire["account"] as? JsonPrimitive ?: return null
+            return Folders.personOf(KeptAccount("", backend.content, account.content))
+        }
+
     override fun equals(other: Any?) = other is AppScope && wire == other.wire
     override fun hashCode() = wire.hashCode()
 

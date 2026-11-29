@@ -5,6 +5,7 @@ import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import org.medianexus.music.core.Core
 
@@ -37,11 +39,14 @@ internal data class ListeningStats(
 
 internal sealed interface ListeningResult<out T> {
     data class Done<T>(val value: T) : ListeningResult<T>
-    data class Error(val words: String, val owner: AppScope? = null) : ListeningResult<Nothing>
+    data class Error(val words: String, val owner: AppScope? = null, val waitS: Long? = null) : ListeningResult<Nothing>
 }
 
 /** The last fetched page is for this session and life, including when Offline. */
-internal class AccountListening(private val nexus: Nexus) {
+internal class AccountListening(
+    private val nexus: Nexus,
+    private val clearRecentlyPlayed: suspend (AppScope) -> Unit,
+) {
     data class Page(val scope: AppScope, val stats: ListeningStats)
 
     private val kept = MutableStateFlow<Page?>(null)
@@ -94,6 +99,7 @@ internal class AccountListening(private val nexus: Nexus) {
         if (now == null || !now.scope.sameSession(scope) || now.scope.life != confirmation["life"]) {
             throw ListeningFailure(STOPPED)
         }
+        withContext(NonCancellable) { clearRecentlyPlayed(now.scope) }
         save(now.scope, ListeningStats(0u, emptyList(), true))
         ListeningResult.Done(now.scope)
     }
@@ -117,7 +123,7 @@ internal class AccountListening(private val nexus: Nexus) {
             fields()
         })
         val error = (result["error"] as? JsonPrimitive)?.contentOrNull
-        if (error != null) throw ListeningFailure(error)
+        if (error != null) throw ListeningFailure(error, (result["wait_s"] as? JsonPrimitive)?.longOrNull)
         return result
     }
 
@@ -126,7 +132,7 @@ internal class AccountListening(private val nexus: Nexus) {
             try {
                 work()
             } catch (e: ListeningFailure) {
-                ListeningResult.Error(e.words)
+                ListeningResult.Error(e.words, waitS = e.waitS)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -134,7 +140,7 @@ internal class AccountListening(private val nexus: Nexus) {
             }
         }
 
-    private class ListeningFailure(val words: String) : Exception()
+    private class ListeningFailure(val words: String, val waitS: Long? = null) : Exception()
 
     private companion object {
         const val INVALID = "Your Nexus server couldn't complete this action. Try again."

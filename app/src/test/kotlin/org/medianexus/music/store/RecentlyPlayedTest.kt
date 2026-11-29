@@ -76,6 +76,30 @@ class RecentlyPlayedTest {
     }
 
     @Test
+    fun aConfirmedDeletionRemovesLocalHistoryAndFencesTheOldServerRecord() = runBlocking {
+        val file = File(folder.root, "history.json")
+        val damaged = File(folder.root, "history.json.damaged")
+        damaged.writeText("damaged fixture")
+        val history = played(file)
+        history.open()
+        history.played(Song(id = "local"))
+        assertTrue(file.exists())
+        history.erase()
+        assertTrue(history.ids().isEmpty())
+        assertFalse(file.exists())
+        assertFalse(damaged.exists())
+
+        val restarted = played(file)
+        restarted.open()
+        val theirs = listOf(org.medianexus.music.core.Play("old", clock), org.medianexus.music.core.Play("fresh", clock + 1))
+        restarted.take(theirs) { ids -> ids.associateWith { Song(id = it) } }
+        assertEquals(listOf("fresh"), restarted.ids())
+        clock += 2
+        restarted.played(Song(id = "offline"))
+        assertEquals(listOf("offline", "fresh"), restarted.ids())
+    }
+
+    @Test
     fun nothingIsWrittenOverBeforeTheListIsRead() {
         val file = File(folder.root, "history.json")
         file.writeText("""[{"song":{"id":"old"},"at":5}]""")

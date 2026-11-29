@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -50,6 +51,9 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
     @Volatile private var written = 0L
     /** The file read and was no list: it is kept aside before the first write. */
     private var damaged = false
+    /** Released playlist records can still contain plays made before a confirmed deletion. */
+    private val deletionFile = File(file.path + ".deleted")
+    @Volatile private var deletedThrough = Long.MIN_VALUE
 
     /**
      * Reads the account's list from the phone (off the main thread). Plays noted before it
@@ -63,7 +67,10 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
             if (opened) return
             val read = kotlinx.coroutines.withContext(io) {
                 try {
+                    if (deletionFile.isFile) deletedThrough = deletionFile.readText().toLong()
                     read(file)
+                } catch (_: NumberFormatException) {
+                    null
                 } catch (_: java.io.IOException) {
                     null
                 }
@@ -75,7 +82,7 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
                 return
             }
             damaged = read.second
-            val list = read.first
+            val list = read.first.filter { it.at > deletedThrough }
             var early = false
             songs.update { mine ->
                 early = mine.isNotEmpty()
@@ -86,6 +93,27 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
             early
         }
         if (early) save()
+    }
+
+    /** Clear the local history and fence legacy records read before the server confirmed deletion. */
+    suspend fun erase() {
+        writing.withLock {
+            deletedThrough = maxOf(deletedThrough, now())
+            songs.value = emptyList()
+            val cleared = ++version
+            withContext(io) {
+                try {
+                    writeAtomically(deletionFile, deletedThrough.toString().encodeToByteArray(), durable = true)
+                    java.nio.file.Files.deleteIfExists(file.toPath())
+                    java.nio.file.Files.deleteIfExists(File(file.path + ".damaged").toPath())
+                    file.parentFile?.let(::syncDirOrFail)
+                    written = cleared
+                    damaged = false
+                } catch (_: java.io.IOException) {
+                    note("recently played: the recording deletion could not be kept on this phone")
+                }
+            }
+        }
     }
 
     /** Told when a song that started playing here went into the list: worth passing on to
@@ -137,7 +165,8 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
         if (!opened) return false
         fun plays(list: List<Played>) = list.map { org.medianexus.music.core.Play(it.song.id, it.at) }
         val before = songs.value
-        val merged = if (theirs.isEmpty()) plays(before) else org.medianexus.music.core.Core.history(plays(before), theirs)
+        val fresh = theirs.filter { it.at > deletedThrough }
+        val merged = if (fresh.isEmpty()) plays(before) else org.medianexus.music.core.Core.history(plays(before), fresh)
         if (merged == plays(before)) {
             // Nothing new: but what an earlier try could not write is still due.
             sure()
@@ -154,7 +183,7 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
             // (Something may have started playing while the songs were looked up: merged
             // with what is here now, so that isn't lost.)
             for (played in now) known.putIfAbsent(played.song.id, played.song)
-            val list = org.medianexus.music.core.Core.history(plays(now), theirs).mapNotNull { play -> known[play.song]?.let { Played(it, play.at) } }
+            val list = org.medianexus.music.core.Core.history(plays(now), fresh.filter { it.at > deletedThrough }).mapNotNull { play -> known[play.song]?.let { Played(it, play.at) } }
             changed = list != now
             if (changed) list else now
         }

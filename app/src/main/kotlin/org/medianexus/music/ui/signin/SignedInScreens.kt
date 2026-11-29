@@ -33,6 +33,8 @@ import org.medianexus.music.SignInState
 import org.medianexus.music.nexus.NexusShown
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.settings.NexusAccount
+import org.medianexus.music.ui.settings.ListeningDialogFrame
+import org.medianexus.music.ui.settings.ListeningText
 import org.medianexus.music.ui.theme.Theme
 
 /** A live backend session can be signed out even if the phone has no playable account. */
@@ -89,14 +91,17 @@ fun SignInAgainBar(shown: NexusShown, onSignIn: () -> Unit) {
 @Composable
 fun NexusNotice(graph: Graph, shown: NexusShown) {
     val notice = shown.notice ?: return
-    val colors = Theme.colors
-    Column(
-        Modifier.fillMaxWidth().background(colors.raised, RoundedCornerShape(12.dp)).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        // (The heading both apps use: "What your Nexus server records", one button, "OK".)
-        BasicText(stringResource(R.string.diagnostics_recording_notice), style = Theme.type.rowTitle.copy(color = colors.text))
-        BasicText(notice, style = Theme.type.rowDetail.copy(color = colors.text))
-        TextButton(stringResource(R.string.ok), onClick = { graph.nexus?.press(buildJsonObject { put("notice_seen", buildJsonObject {}) }) }, modifier = Modifier.fillMaxWidth())
+    val title = stringResource(R.string.diagnostics_recording_notice)
+    val repeatedTitle = stringResource(R.string.nexus_records_title)
+    ListeningDialogFrame(title, close = {}, dismissible = false, actions = {
+        TextButton(
+            stringResource(R.string.ok),
+            onClick = { graph.nexus?.press(buildJsonObject { put("notice_seen", buildJsonObject {}) }) },
+            primary = true,
+        )
+    }) {
+        notice.removePrefix("$repeatedTitle\n\n").split("\n\n").forEach { paragraph ->
+            ListeningText(paragraph)
+        }
     }
 }

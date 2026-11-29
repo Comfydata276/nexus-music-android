@@ -406,6 +406,10 @@ object Core {
      *  `client/json.rs` in the core): gives what the core wrote, `{"generation", "do"}`. */
     fun nexusCall(input: JsonObject): JsonObject = acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusCall)
 
+    /** Shared feedback for password and sign-in forms. The comparison can hold typed secrets. */
+    internal fun nexusForm(input: JsonObject): JsonObject =
+        acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusForm)
+
     internal fun nexusLineEvent(machine: Long, event: JsonObject, elapsedMillis: Long, given: JsonObject): JsonObject =
         nexusCall(buildJsonObject {
             put("machine", machine)
@@ -1150,6 +1154,7 @@ object Core {
     @JvmStatic private external fun nexusHello(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusMachine(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCall(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusForm(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusSharing(input: ByteArray): ByteArray?

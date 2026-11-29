@@ -38,9 +38,11 @@ class LiveDriverTest {
     private val root = java.nio.file.Files.createTempDirectory("nexus-live-driver").toFile()
     private val uses = AtomicReference(LiveUse(foreground = true, playing = false, steering = true))
     private val wire = LinkedBlockingQueue<String>()
+    private val socket = AtomicReference<WebSocket?>()
     private lateinit var driver: Nexus
     @Volatile private var refuseOpening = false
     @Volatile private var advertiseLinking = true
+    @Volatile private var sendReady = true
 
     @Before
     fun start() {
@@ -64,8 +66,9 @@ class LiveDriverTest {
                     MockResponse.Builder().code(503).body("{}").build()
                 } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        socket.set(webSocket)
                         wire.add("opened")
-                        webSocket.send(READY)
+                        if (sendReady) webSocket.send(READY)
                     }
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         wire.add("closed")
@@ -106,6 +109,17 @@ class LiveDriverTest {
         state("disabled")
         assertEquals("closed", next())
         assertEquals(2, backend.asked.count { it == "GET /nexus/api/live" })
+    }
+
+    @Test
+    fun anAuthenticatedEndBeforeReadyImmediatelySignsThisPhoneOut() = runBlocking {
+        sendReady = false
+        begin(enabled = true)
+        assertEquals("opened", next())
+        checkNotNull(socket.get()).send("""{"end":"session_ended"}""")
+        val out = withTimeout(5_000) { driver.shown.first { it?.signIn?.state == "forced_out" } }
+        assertEquals("sign_in", out?.screen)
+        assertFalse(File(root, "signin").exists())
     }
 
     @Test
