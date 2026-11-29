@@ -112,7 +112,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusRequests<'l>(
         Ok(run(given).unwrap_or_else(|error| json!({
             "error": error.to_string(),
             "missing": error == RequestError::Refused(Refusal::JobNotFound),
-            "temporary": error.temporarily_unreachable(),
+            "temporary": error.temporarily_unreachable() || matches!(error, RequestError::Wire(_)),
             "refused": matches!(error, RequestError::Refused(reason)
                 if !error.temporarily_unreachable() && !matches!(reason, Refusal::Busy | Refusal::NotDealtWith)),
         })))

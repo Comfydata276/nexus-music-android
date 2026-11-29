@@ -104,7 +104,12 @@ internal class AccountListening(
     constructor(nexus: Nexus, clearRecentlyPlayed: suspend (AppScope) -> Unit) :
         this({ nexus.appSession.value?.scope }, { scope, request -> nexus.postFeature(scope, request) }, clearRecentlyPlayed)
 
-    data class Page(val scope: AppScope, val period: Int, val stats: ListeningOverview?, val words: String? = null)
+    data class Page(
+        val scope: AppScope, val period: Int, val stats: ListeningOverview?, val words: String? = null,
+        val checkedAt: Long = android.os.SystemClock.elapsedRealtime(),
+    )
+
+    fun recent(page: Page?) = page != null && android.os.SystemClock.elapsedRealtime() - page.checkedAt < 20_000L
 
     private val kept = MutableStateFlow<Map<Int, Page>>(emptyMap())
     val pages: StateFlow<Map<Int, Page>> = kept
@@ -135,7 +140,7 @@ internal class AccountListening(
     suspend fun read(scope: AppScope, period: Int): ListeningResult<ListeningOverview> = reading.withLock {
         suspend fun fetch() = inBackground {
             val command = step(scope, "overview") { put("span", StatsCalendar().span(period)) }
-            val answer = send(scope, command)
+            val answer = send(scope, command, invalid = StatsWords["unavailable"])
             ListeningResult.Done(Json.decodeFromJsonElement<ListeningOverview>(
                 step(scope, "read_overview") { put("answer", answer) },
             ))
@@ -183,11 +188,11 @@ internal class AccountListening(
 
     private suspend fun fetchStats(scope: AppScope): JsonObject = send(scope, step(scope, "stats"))
 
-    private suspend fun send(scope: AppScope, command: JsonObject): JsonObject {
+    private suspend fun send(scope: AppScope, command: JsonObject, invalid: String = INVALID): JsonObject {
         val request = FeaturePost.read(command) ?: throw ListeningFailure(INVALID)
         return when (val answer = post(scope, request)) {
             is FeatureResult.Checked -> buildJsonObject { put("status", answer.status); put("body", answer.body) }
-            FeatureResult.Invalid, FeatureResult.NotAvailable -> throw ListeningFailure(INVALID)
+            FeatureResult.Invalid, FeatureResult.NotAvailable -> throw ListeningFailure(invalid)
             FeatureResult.Stopped, FeatureResult.HelloPending -> throw ListeningFailure(STOPPED)
             FeatureResult.Unreachable -> throw ListeningFailure(StatsWords["unreachable"])
         }

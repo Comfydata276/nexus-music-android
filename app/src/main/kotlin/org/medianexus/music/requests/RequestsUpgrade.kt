@@ -108,6 +108,8 @@ internal class RequestsUpgrade(
                 false
             } catch (_: IllegalArgumentException) {
                 false
+            } catch (_: org.medianexus.music.core.CoreException) {
+                false
             }
         }
     }

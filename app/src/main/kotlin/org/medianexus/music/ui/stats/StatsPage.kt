@@ -1,6 +1,7 @@
 package org.medianexus.music.ui.stats
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -37,7 +39,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.ListeningResult
@@ -75,21 +80,22 @@ fun StatsPage(route: Route.Stats) {
     val pages = nexus?.listening?.pages?.collectAsStateWithLifecycle()?.value.orEmpty()
     val page = pages[period]?.takeIf { it.scope == scope }
     val online = session?.verified == true && !session.offline
-    val overview = page?.stats?.takeIf { online && session?.statsOverview == true }
+    val capable = session?.statsOverview == true
+    val overview = page?.stats?.takeIf { online && capable && nexus?.listening?.recent(page) == true }
     val all = StatsWords.all
     val first = pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs ?: overview?.firstMs
     val filters = remember(first) { StatsCalendar().filters(first) }
 
     LaunchedEffect(session, visible, period, refresh, deleteOpen, deleting) {
         if (!deleting && deleteOpen != scope) deleteOpen = null
-        if (nexus == null || scope == null || session?.statsOverview != true || !online || !visible || deleteOpen != null || deleting) return@LaunchedEffect
-        if (page == null || refresh != 0) {
+        if (nexus == null || scope == null || !capable || !online || !visible || deleteOpen != null || deleting) return@LaunchedEffect
+        if (!nexus.listening.recent(page) || page?.words != null || refresh != 0) {
             busy = true
             try { nexus.listening.read(scope, period) } finally { busy = false }
         }
         while (true) {
             delay(20_000)
-            nexus.listening.read(scope, period)
+            if (ui.graph.interactive()) nexus.listening.read(scope, period)
         }
     }
 
@@ -139,8 +145,24 @@ fun StatsPage(route: Route.Stats) {
         else -> null
     }
     val playlists = if (visible && overview?.playlists?.isNotEmpty() == true) {
-        rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associate { it.id to it.name }
+        rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id }
     } else emptyMap()
+    val library = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
+    val rankedSongs = overview?.songs.orEmpty()
+    val tracks by produceState(emptyList<Song>(), library, rankedSongs) {
+        value = emptyList()
+        if (library != null && rankedSongs.isNotEmpty()) value = withContext(Dispatchers.Default) {
+            val ids = rankedSongs.mapTo(HashSet()) { it.key }
+            val songs = library.songs
+            val found = HashMap<String, Song>()
+            for (i in 0 until songs.size) {
+                val id = songs.id(i)
+                if (ids.remove(id)) found[id] = songs.song(i)
+                if (ids.isEmpty()) break
+            }
+            rankedSongs.mapNotNull { found[it.key] }
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
         TitleBar(StatsWords["title"], onBack = ui.navigator::back)
@@ -157,7 +179,7 @@ fun StatsPage(route: Route.Stats) {
             item(key = "actions") {
                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(StatsWords["refresh"], onClick = { refresh++ }, enabled = online && session?.statsOverview == true && !busy)
+                    TextButton(StatsWords["refresh"], onClick = { refresh++ }, enabled = online && capable && !busy)
                     TextButton(StatsWords["delete_history"], onClick = { message = null; deleteOpen = scope },
                         enabled = online && !deleting && waiting == 0L)
                 }
@@ -169,22 +191,44 @@ fun StatsPage(route: Route.Stats) {
                 overview.partial?.let { item(key = "partial") { Note(it) } }
                 item(key = "about") { Note(StatsWords["about"]) }
                 val groups = StatsWords.groups
-                ranking("songs", groups[0], overview.songs)
-                ranking("artists", groups[1], overview.artists)
-                ranking("albums", groups[2], overview.albums)
-                ranking("playlists", groups[3], overview.playlists) { playlists[it.key] ?: StatsWords["unnamed_playlist"] }
+                ranking("songs", groups[0], overview.songs, open = { row ->
+                    val index = tracks.indexOfFirst { it.id == row.key }
+                    if (index < 0) null else ({ ui.play(tracks, index, groups[0], route.key) })
+                })
+                ranking("artists", groups[1], overview.artists, open = { row ->
+                    library?.artists?.firstOrNull { it.name == row.name }?.let { artist ->
+                        { ui.open(Route.Artist(artist.id, artist.name, artist.coverArt)) }
+                    }
+                })
+                ranking("albums", groups[2], overview.albums, open = { row ->
+                    library?.albums?.firstOrNull { it.name == row.name && it.artistLabel == row.detail }?.let { album ->
+                        { ui.open(Route.Album(album.id, album.name, album.artistLabel, album.coverArt)) }
+                    }
+                })
+                ranking("playlists", groups[3], overview.playlists,
+                    name = { playlists[it.key]?.name ?: StatsWords["unnamed_playlist"] },
+                    open = { row -> playlists[row.key]?.let { playlist ->
+                        { ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt)) }
+                    } },
+                )
             }
         }
     }
 }
 
 private fun LazyListScope.ranking(
-    key: String, title: String, rows: List<ListeningOverview.Rank>, name: (ListeningOverview.Rank) -> String = { it.name },
+    key: String,
+    title: String,
+    rows: List<ListeningOverview.Rank>,
+    name: (ListeningOverview.Rank) -> String = { it.name },
+    open: (ListeningOverview.Rank) -> (() -> Unit)?,
 ) {
     if (rows.isEmpty()) return
     item(key = "$key-heading") { SectionTitle(title) }
     itemsIndexed(rows, key = { index, _ -> "$key/$index" }) { _, row ->
-        Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)) {
+        val action = open(row)
+        val click = if (action != null) Modifier.clickable(onClick = action) else Modifier
+        Column(Modifier.fillMaxWidth().then(click).padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)) {
             BasicText(name(row), style = Theme.type.rowTitle.copy(color = Theme.colors.text))
             val subtitle = listOf(row.detail, row.album, row.starts).filter(String::isNotBlank).joinToString(" · ")
             BasicText(subtitle, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))

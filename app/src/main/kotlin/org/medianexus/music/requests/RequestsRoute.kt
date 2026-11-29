@@ -56,21 +56,37 @@ class RequestsRouter internal constructor(
     fun visibleTo(person: String): Boolean = access.value.let { it.scope?.person == person && it.showsRequests }
 
     internal suspend fun follow(nexus: Nexus) {
+        var lastScope: AppScope? = null
+        var lastProbe = 0L
+        var lastForced = 0L
+        var uponReturn = true
+        fun now() = System.nanoTime() / 1_000_000
         combine(nexus.appSession, front, requestsPage, refresh) { session, visible, onPage, asked ->
             Probe(session, visible, onPage, asked)
-        }.distinctUntilChanged().collectLatest { (session, visible, onPage) ->
+        }.distinctUntilChanged().collectLatest { (session, visible, onPage, forced) ->
             val scope = session?.scope
             if (scope == null) {
                 selected.value = RequestsAccess()
+                uponReturn = true
                 return@collectLatest
             }
 
             val prior = selected.value.takeIf { it.scope?.sameSession(scope) == true }
             selected.value = RequestsAccess(scope, prior?.decision, prior?.observation, prior?.endpoint?.takeIf { it.scope == scope })
-            if (!visible || !interactive() || session.offline || !session.verified) return@collectLatest
-
+            if (!visible || !interactive() || session.offline || !session.verified) {
+                uponReturn = true
+                return@collectLatest
+            }
+            val interval = if (onPage) requestsInterval else otherInterval
+            if (!uponReturn && lastScope == scope && lastForced == forced) {
+                delay((lastProbe + interval - now()).coerceAtLeast(0))
+            }
             val probe = FeatureEndpoint(nexus, scope) { front.value && interactive() }
             while (probe.active()) {
+                lastScope = scope
+                lastForced = forced
+                lastProbe = now()
+                uponReturn = false
                 val previous = selected.value.decision
                 val reply = try {
                     Core.nexusRequestsStatus(probe, previous)
@@ -83,7 +99,7 @@ class RequestsRouter internal constructor(
                 val decision = reply["decision"]?.jsonPrimitive?.contentOrNull
                 val endpoint = if (decision == "server") selected.value.endpoint ?: endpoint(nexus, scope) else null
                 selected.value = RequestsAccess(scope, decision, reply["state"]?.jsonPrimitive?.contentOrNull, endpoint)
-                delay(if (onPage) requestsInterval else otherInterval)
+                delay((lastProbe + interval - now()).coerceAtLeast(1))
             }
         }
     }

@@ -71,8 +71,12 @@ class RequestsPages internal constructor(
         scope.launch(Dispatchers.IO) {
             library.collectLatest { lists ->
                 val handle = ready() ?: return@collectLatest
-                Core.placeLibrary(handle, lists)
-                haveLibrary = lists.albums.isNotEmpty() || lists.songs.isNotEmpty()
+                try {
+                    Core.placeLibrary(handle, lists)
+                    haveLibrary = lists.albums.isNotEmpty() || lists.songs.isNotEmpty()
+                } catch (failure: org.medianexus.music.core.CoreException) {
+                    if (synchronized(this@RequestsPages) { !closed }) throw failure
+                }
             }
         }
     }

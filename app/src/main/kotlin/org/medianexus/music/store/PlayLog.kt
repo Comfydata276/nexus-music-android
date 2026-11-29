@@ -293,12 +293,17 @@ class PlayLog(
 
     /** Drop local listening history at a confirmed history-life change. */
     internal suspend fun erase() {
+        open()
         ready.await()
         writing.withLock {
             withContext(io) {
                 synchronized(this@PlayLog) {
                     size = 0
-                    names.fill(null)
+                    // A published Plays still holds its earlier arrays.
+                    songs = IntArray(INITIAL)
+                    ats = LongArray(INITIAL)
+                    froms = IntArray(INITIAL)
+                    names = arrayOfNulls(64)
                     nameCount = 0
                     nameRefs.clear()
                     base = 0
