@@ -720,11 +720,8 @@ class PlaybackService : MediaLibraryService() {
         if (side?.applying == true && !canStartFromLink()) return false
         val route = linkRouting
         if (route?.steering == true && side?.applyingFromHere != true) {
-            val controller = session.controllerForCurrentRequest
             // An unattributed internal start, peer and future jam guest cannot take over.
-            if (side?.applying == true || controller == null ||
-                !callback.mayRoutePlay(controller)
-            ) return false
+            if (side?.applying == true || callback.takePlayPress() == null) return false
             if (!localRoute(Origin.LOCAL_MAY_PLAY, Input.PLAY)) return false
         }
         if (!holdForeground(why = "to play")) {
@@ -2384,16 +2381,41 @@ class PlaybackService : MediaLibraryService() {
 
     // ---- The session's callback: the car, the notification, the app's screens ----------------
 
+    private data class PlayPress(
+        val controller: MediaSession.ControllerInfo,
+        val caller: Caller,
+        val origin: Origin,
+        val until: Long = 0,
+    )
+
     private inner class Callback : MediaLibrarySession.Callback {
         // Playback can be applied later than its request, including after a legacy
         // key was decoded. Keep the last checked permission on the application looper.
         private val checkedCallers = mutableMapOf<MediaSession.ControllerInfo, Caller>()
 
-        fun mayRoutePlay(controller: MediaSession.ControllerInfo): Boolean =
-            Access.mayPlayer(checkedCallers[controller] ?: Caller.REFUSED, Player.COMMAND_PLAY_PAUSE)
+        // Media3 1.11.1 can finish the foreground check on a later main-loop turn
+        // on 31/32. It then calls Play without its current controller.
+        private var deferredPlay: PlayPress? = null
+
+        fun takePlayPress(): PlayPress? {
+            val current = session.controllerForCurrentRequest
+            val deferred = deferredPlay
+            deferredPlay = null
+            val press = if (current != null) {
+                val caller = checkedCallers[current] ?: return null
+                PlayPress(current, caller, Access.linkOrigin(caller, buttonOf(current)))
+            } else {
+                deferred?.takeIf { clock() < it.until } ?: return null
+            }
+            return press.takeIf {
+                checkedCallers[it.controller] == it.caller &&
+                    Access.mayPlayer(it.caller, Player.COMMAND_PLAY_PAUSE) && !requests.isDropped(it.controller)
+            }
+        }
 
         fun forgetPermission(controller: MediaSession.ControllerInfo) {
             checkedCallers.remove(controller)
+            if (deferredPlay?.controller == controller) deferredPlay = null
         }
 
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
@@ -2490,11 +2512,8 @@ class PlaybackService : MediaLibraryService() {
 
         fun routePlayPause(play: Boolean): Boolean {
             if (linkRouting?.steering != true || linkSide?.applying == true) return true
-            val controller = session.controllerForCurrentRequest ?: return true
-            val caller = checkedCallers[controller] ?: return true
-            if (!Access.mayPlayer(caller, Player.COMMAND_PLAY_PAUSE)) return false
-            if (requests.isDropped(controller)) return false
-            return localRoute(Access.linkOrigin(caller, buttonOf(controller)), if (play) Input.PLAY else Input.PAUSE)
+            val press = takePlayPress() ?: return !play
+            return localRoute(press.origin, if (play) Input.PLAY else Input.PAUSE)
         }
 
         @Deprecated("Media3 offers nothing else that is asked per command and per controller")
@@ -2504,7 +2523,13 @@ class PlaybackService : MediaLibraryService() {
             // still show the places as they were a moment ago, is the player's to act on or
             // not: see QueuePlayer.placeIsSure.)
             if (graph.phoneLink != null) checkedCallers[controller] = caller
+            deferredPlay = null
             if (!Access.mayPlayer(caller, playerCommand)) return SessionError.ERROR_PERMISSION_DENIED
+            if (playerCommand == Player.COMMAND_PLAY_PAUSE && caller != Caller.OWN_INTERFACE &&
+                Build.VERSION.SDK_INT in 31..32 && linkRouting?.steering == true
+            ) {
+                deferredPlay = PlayPress(controller, caller, Access.linkOrigin(caller, buttonOf(controller)), clock() + 2_000)
+            }
             // The person's press, about to be carried out: the queue is this phone's own
             // from now (see claimQueue).
             if (playerCommand in PRESSES) {

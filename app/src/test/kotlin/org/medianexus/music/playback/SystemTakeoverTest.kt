@@ -142,6 +142,41 @@ class SystemTakeoverTest {
         }
     }
 
+    @Test
+    @Config(sdk = [31])
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.LEGACY)
+    @org.robolectric.annotation.SQLiteMode(org.robolectric.annotation.SQLiteMode.Mode.LEGACY)
+    fun deferredPlayUsesTheCheckedPressOnce() {
+        val server = StandInServer().also { it.start() }
+        try {
+            server.signIn(app)
+            settle()
+            inside.player.play(listOf(Song(id = "parked", title = "Parked")), 0, "Phone", playNow = false)
+            settle()
+            steered()
+            @Suppress("DEPRECATION")
+            val admitted = inside.callback.onPlayerCommandRequest(inside.session, car, Player.COMMAND_PLAY_PAUSE)
+            assertEquals(androidx.media3.session.SessionResult.RESULT_SUCCESS, admitted)
+
+            // Playback after Media3 has returned from the checked controller's request.
+            assertNull(inside.session.controllerForCurrentRequest)
+            inside.player.play()
+            assertTrue(inside.exo.playWhenReady)
+            assertNull(link.state.value)
+            scheduler.runCurrent()
+            assertEquals(read("""{"takeover":{"routing":3,"stale":false,"origin":4,"input":0}}"""), events.single())
+            assertEquals(0, diagnosticCount)
+
+            inside.exo.pause()
+            val nextRoute = steered()
+            inside.player.play()
+            assertFalse(inside.exo.playWhenReady)
+            assertSame(nextRoute, link.state.value)
+        } finally {
+            server.stop()
+        }
+    }
+
     private fun steered(): PhoneLink.Snapshot {
         val route = listOf(
             listOf(1), listOf(3), listOf(3), listOf(3),
