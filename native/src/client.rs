@@ -14,9 +14,9 @@
 //! Everything here can hold a secret (a password typed, a session, a music login): every call
 //! is `call_private`, and nothing it was given is ever quoted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
@@ -28,10 +28,20 @@ use nexus_core::nexus::account::{RequestHead, Stamp};
 use nexus_core::nexus::client::Client;
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
-use crate::call_private;
+use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
 
-fn machines() -> &'static Mutex<HashMap<u64, Client>> {
-    static MACHINES: OnceLock<Mutex<HashMap<u64, Client>>> = OnceLock::new();
+struct Machine {
+    client: Client,
+    link: Option<LinkMachine>,
+}
+
+struct LinkMachine {
+    inbox: Inbox,
+    phone: Arc<Mutex<Phone>>,
+}
+
+fn machines() -> &'static Mutex<HashMap<u64, Machine>> {
+    static MACHINES: OnceLock<Mutex<HashMap<u64, Machine>>> = OnceLock::new();
     MACHINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -39,12 +49,32 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 const REFUSED: &str = "The shared library was handed something it doesn't take.";
 
+pub(crate) fn take_link_ingress(machine: u64) -> Result<VecDeque<Ingress>, ()> {
+    machines().lock().map_err(|_| ())?.get_mut(&machine).ok_or(())?.link.as_mut().ok_or(())?.inbox.take()
+}
+
+pub(crate) fn link_phone(machine: u64) -> Option<Arc<Mutex<Phone>>> {
+    Some(machines().lock().ok()?.get(&machine)?.link.as_ref()?.phone.clone())
+}
+
+pub(crate) fn link_authorized(machine: u64, peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
+    machines().lock().is_ok_and(|all| all.get(&machine).is_some_and(|machine|
+        machine.client.line_has_peer(peer.line, peer.place, peer.device, now_ms)
+    ))
+}
+
+#[derive(Deserialize)]
+struct MachineIn {
+    #[serde(default)]
+    link: bool,
+}
+
 /// A new machine: its number.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_nexusMachine<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
-    call_private(env, input, |_: serde_json::Value| {
+    call_private(env, input, |given: MachineIn| {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Client::default());
+        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine { client: Client::default(), link: given.link.then(|| LinkMachine { inbox: Inbox::default(), phone: Arc::new(Mutex::new(Phone::new())) }) });
         Ok(number)
     })
 }
@@ -71,9 +101,13 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         }
         let machine = all.get_mut(&given.machine).ok_or_else(|| "There is no such machine.".to_string())?;
         let call = given.call.ok_or(REFUSED)?;
-        let answer = machine.call_json(call.get().as_bytes());
-        // (Handed back as the value the core wrote, so that Kotlin reads exactly that.)
-        serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())
+        let answer = machine.client.call_json(call.get().as_bytes());
+        let wake_link = machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
+        let mut answer = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
+        if wake_link {
+            answer["link_ready"] = true.into();
+        }
+        Ok(answer)
     })
 }
 

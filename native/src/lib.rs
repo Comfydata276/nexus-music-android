@@ -22,6 +22,8 @@
 //! of what it said goes anywhere.
 
 mod client;
+mod link_ingress;
+mod link_phone;
 mod sharing;
 mod listening;
 mod nexus_requests;

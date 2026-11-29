@@ -229,6 +229,12 @@ class PlaybackService : MediaLibraryService() {
     private val mark = OwnMark()
     private val callback = Callback()
     private val watcher = Watcher()
+    private var linkSide: LinkSide? = null
+
+    /** A remote command takes the ordinary start path only with existing Android standing. */
+    private fun canStartFromLink(): Boolean =
+        !inCall() && (graph.liveForeground?.visible?.value == true || exo.playWhenReady && inForeground())
+
 
     override fun onCreate() {
         super.onCreate()
@@ -293,6 +299,18 @@ class PlaybackService : MediaLibraryService() {
             chosen = ::queueStartChosen,
         )
         player.observeTransport = ::observeTransport
+        graph.phoneLink?.let { link ->
+            val audio = getSystemService(android.media.AudioManager::class.java)
+            linkSide = LinkSide(
+                player, exo, revision = { queueRevision },
+                ready = { era != null && !leaving && graph.settings.value.linkMyDevices && !graph.settings.value.offline },
+                canStart = ::canStartFromLink,
+                canSetVolume = { graph.settings.value.linkVolume && audio != null && !audio.isVolumeFixed },
+                volume = { exo.volume.toDouble() },
+                setVolume = { exo.volume = it.toFloat() },
+                changed = link::wake,
+            ).also(link::attach)
+        }
         exo.addListener(watcher)
         exo.addListener(sleepWatch)
         // The sleep timer: the time is up (told on this, the player's thread, while that timer
@@ -538,6 +556,7 @@ class PlaybackService : MediaLibraryService() {
      *  once Media3 has done with what was handed over. */
     private fun requestEnded(request: PlayRequests.Request<MediaSession.ControllerInfo>) {
         requests.end(request)
+        request.start?.let { linkSide?.startEnded(it) }
         if (overdue && requests.waiting == 0) main.post(deadline)
     }
 
@@ -644,6 +663,7 @@ class PlaybackService : MediaLibraryService() {
         // The Play that Media3 sends after a request that was overtaken, or failed: not a
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
+        if (linkSide?.applying == true && !canStartFromLink()) return false
         if (!holdForeground(why = "to play")) {
             cannotStart("Android would not let the player into the foreground")
             return false
@@ -779,6 +799,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        linkSide?.let { graph.phoneLink?.detach(it) }
         if (::graph.isInitialized) {
             graph.playing = false
             graph.recording.diagnostics.playing(false)
@@ -1376,11 +1397,13 @@ class PlaybackService : MediaLibraryService() {
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
 
     private fun queueStartAsked(ticket: Long, action: PlaybackPress) {
+        linkSide?.startAsked(ticket, action)
         val shared = era?.account?.sharingQueue ?: return
         pendingQueueStart = shared.atPress(action)?.let { ticket to it }
     }
 
     private fun queueStartChosen(ticket: Long, action: PlaybackPress) {
+        linkSide?.startEnded(ticket)
         if (queueQuiet || !action.origin.local) return
         queueSharingClaim = null
         val shared = era?.account?.sharingQueue ?: return
@@ -1658,6 +1681,7 @@ class PlaybackService : MediaLibraryService() {
 
     private inner class Watcher : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) graph.phoneLink?.wake() else linkSide?.interrupted()
             era?.account?.sharingQueue?.changed()
             listening.running(isPlaying)
             if (isPlaying) {
@@ -1996,6 +2020,7 @@ class PlaybackService : MediaLibraryService() {
 
     private val heard = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
         override fun onAudioPositionAdvancing(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+            linkSide?.audioAdvanced(eventTime)
             if (exo.isPlaying) observeSounding()
             if (heardThisTime) return
             heardThisTime = true

@@ -271,6 +271,9 @@ class AccountGraph(
      *  as Windows asks. */
     private suspend fun songsById(ids: List<String>): Map<String, org.medianexus.music.net.Song> = sharingSongs(ids, true, includeDownloads = false)
 
+    internal suspend fun linkedSongs(ids: List<String>): Map<String, org.medianexus.music.net.Song> =
+        sharingSongs(ids, online = !reach.value.offline).filterValues { it.radioUrl.isEmpty() }
+
     private suspend fun sharingSongs(ids: List<String>, online: Boolean, includeDownloads: Boolean = true): Map<String, org.medianexus.music.net.Song> {
         val found = HashMap<String, org.medianexus.music.net.Song>()
         if (includeDownloads) for (id in ids) catalogue.entry(id)?.song?.let { found[id] = it }

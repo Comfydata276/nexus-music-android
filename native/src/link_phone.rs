@@ -1,0 +1,377 @@
+//! The phone's C15 event turn. The account machine stays available to ingress
+//! while the link worker is waiting for an ordinary player operation to return.
+
+use std::collections::{BTreeMap, HashSet};
+
+use jni::{JNIEnv, JavaVM, objects::{GlobalRef, JByteArray, JClass, JObject, JValue}, sys::jbyteArray};
+use nexus_core::{
+    link::{
+        command::Command,
+        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
+        message::{Full, Handed, LiveAsk},
+        moving::{MarkKey, MarkRequest, MarkResult},
+        rule::Waiting,
+        view::{PhoneAction, PhoneInput, PhoneOrigin, RemoteView},
+        words::{self, Here},
+    },
+    nexus::line::Nonce,
+    requests::{AlbumRef, Library, SongRef},
+    ways::{Ways, What, Who},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{call_private, client::{link_authorized, link_phone, take_link_ingress}, link_ingress::Ingress};
+
+const UNAVAILABLE: &str = "The phone's link turn could not be completed.";
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PlayerState {
+    queue_number: u64,
+    playing: bool,
+    sounding_queue: Option<u64>,
+    can_set_volume: bool,
+    accepts_control: bool,
+    full: Full,
+    ahead: Vec<String>,
+    movable: Vec<String>,
+    queued: usize,
+    revision: u64,
+    choosing: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ApplyResult {
+    changed: i32,
+    player: PlayerState,
+}
+
+struct Player<'a> {
+    state: PlayerState,
+    apply: &'a dyn Fn(&Command, &Ready, Who, u64, bool) -> Option<ApplyResult>,
+}
+
+impl LivePlayer for Player<'_> {
+    fn catch_up(&mut self) -> bool {
+        // The main looper observes choices and reads the actual Exo window
+        // before this turn. Every mutation returns the new facts synchronously.
+        false
+    }
+
+    fn facts(&self) -> LiveFacts {
+        let s = &self.state;
+        LiveFacts {
+            queue_number: s.queue_number,
+            playing: s.playing,
+            sounding_queue: s.sounding_queue,
+            can_set_volume: s.can_set_volume,
+            accepts_control: s.accepts_control,
+        }
+    }
+
+    fn brief(&self) -> Brief {
+        let now = self.state.full.now.as_ref();
+        Brief {
+            playing: self.state.playing,
+            title: now.map_or_else(String::new, |entry| entry.title.clone()),
+            artist: now.map_or_else(String::new, |entry| entry.artist.clone()),
+        }
+    }
+
+    fn full(&self) -> Full {
+        let f = &self.state.full;
+        Full::fitted(f.position, f.now.clone(), f.queue.iter().cloned(), self.to_come(), &f.context, f.shuffle, f.repeat, f.volume)
+    }
+
+    fn handed(&self) -> Handed {
+        let s = &self.state;
+        Handed::fitted(&s.movable, s.queued, s.full.position, &s.full.context)
+    }
+
+    fn has_song(&self) -> bool { self.state.full.now.is_some() }
+    fn entry_at(&self, at: usize) -> Option<String> { self.state.ahead.get(at).cloned() }
+    fn ahead(&self) -> Vec<String> { self.state.ahead.clone() }
+    fn to_come(&self) -> usize { self.state.ahead.len() }
+
+    fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried {
+        let mut ways = Ways::default();
+        ways.begin(who, true);
+        let owed = ways.touch(who, command.touches());
+        ways.end();
+        let Some(applied) = (self.apply)(command, ready, who, self.state.revision, owed.claim) else {
+            return Carried::Refused;
+        };
+        self.state = applied.player;
+        match applied.changed {
+            1 => Carried::Changed,
+            2 => Carried::AlreadySo,
+            _ => Carried::Refused,
+        }
+    }
+}
+
+struct Available(HashSet<String>);
+impl Library for Available {
+    fn albums(&self) -> Box<dyn Iterator<Item = AlbumRef<'_>> + '_> { Box::new(std::iter::empty()) }
+    fn songs(&self) -> Box<dyn Iterator<Item = SongRef<'_>> + '_> { Box::new(std::iter::empty()) }
+    fn artists(&self) -> Box<dyn Iterator<Item = &str> + '_> { Box::new(std::iter::empty()) }
+    fn has_songs(&self, ids: &[String]) -> Vec<bool> {
+        ids.iter().map(|id| self.0.contains(id)).collect()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Event {
+    Ingress,
+    Tick,
+    Leave,
+    Choose { row: u64 },
+    PauseRow { row: u64 },
+    Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
+    Add { songs: Vec<String>, next: bool },
+    Play { songs: Vec<String>, start: usize, context: String },
+    PlayHere,
+    FinishWork { work: u64, found: Vec<String> },
+    FinishPull { work: u64, found: Vec<String> },
+    MarkFinished { mark: u64, written: bool },
+    PauseMarked { mark: u64 },
+}
+
+#[derive(Deserialize)]
+struct Input {
+    machine: u64,
+    now_ms: u64,
+    event: Event,
+    player: PlayerState,
+    nonces: Vec<String>,
+    #[serde(default)]
+    choices: Vec<Choice>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    who: Who,
+    what: What,
+}
+
+#[derive(Serialize)]
+struct Output {
+    effects: Vec<Value>,
+    snapshot: Value,
+    next_ms: u64,
+    ingress_fault: bool,
+}
+
+#[derive(Default)]
+struct Slots<T> {
+    next: u64,
+    values: BTreeMap<u64, T>,
+}
+
+impl<T: PartialEq> Slots<T> {
+    fn remember(&mut self, value: T) -> u64 {
+        if let Some((&handle, _)) = self.values.iter().find(|(_, previous)| **previous == value) {
+            return handle;
+        }
+        self.next += 1;
+        self.values.insert(self.next, value);
+        if self.values.len() > 32 {
+            self.values.pop_first();
+        }
+        self.next
+    }
+
+    fn get(&self, handle: u64) -> Option<&T> { self.values.get(&handle) }
+    fn remove(&mut self, handle: u64) -> Option<T> { self.values.remove(&handle) }
+}
+
+pub(crate) struct Phone {
+    device: LiveDevice,
+    rows: Slots<LivePeer>,
+    views: Slots<RemoteView>,
+    work: Slots<AskId>,
+    pulls: Slots<AskId>,
+    marks: BTreeMap<u64, MarkRequest>,
+    keys: Slots<MarkKey>,
+    choosing: Option<(u64, Waiting)>,
+}
+
+impl Phone {
+    pub(crate) fn new() -> Self {
+        Self {
+            device: LiveDevice::new(Here::Phone),
+            rows: Slots { next: 0, values: BTreeMap::new() },
+            views: Slots { next: 0, values: BTreeMap::new() },
+            work: Slots { next: 0, values: BTreeMap::new() },
+            pulls: Slots { next: 0, values: BTreeMap::new() },
+            marks: BTreeMap::new(),
+            keys: Slots { next: 0, values: BTreeMap::new() },
+            choosing: None,
+        }
+    }
+
+    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool) -> Option<ApplyResult>) -> Output {
+        let Input { machine, now_ms, event, player, nonces, choices } = input;
+        let mut player = Player { state: player, apply };
+        let authorized = |peer, at| link_authorized(machine, peer, at);
+        let mut nonces = nonces.iter().filter_map(|text| Nonce::from_hex(text));
+        let mut ways = Ways::default();
+        for choice in choices {
+            self.device.counted(ways.touch(choice.who, choice.what));
+        }
+        if self.choosing.as_ref().map(|(id, _)| *id) != player.state.choosing {
+            if let Some((_, waiting)) = self.choosing.take() {
+                self.device.local_done(waiting);
+            }
+            self.choosing = player.state.choosing.map(|id| (id, self.device.local_wait(now_ms, 7_000)));
+        }
+        let mut turn = LiveTurn { now_ms, authorized: &authorized, player: &mut player };
+        let mut effects = Vec::new();
+        let mut ingress_fault = false;
+        match take_link_ingress(machine) {
+            Ok(inputs) => for input in inputs {
+                effects.extend(match input {
+                    Ingress::Ready { line, ready } => self.device.ready(line, ready, now_ms),
+                    Ingress::Places { line, places } => self.device.places(line, places, now_ms),
+                    Ingress::Dispatch(marked) => self.device.receive(marked, &mut turn),
+                    Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
+                    Ingress::Cancel { line } => self.device.close(line, now_ms),
+                });
+            },
+            Err(()) => {
+                ingress_fault = true;
+                self.device.let_go();
+            }
+        }
+        if !ingress_fault {
+            effects.extend(self.act(event, nonces.next(), &mut turn));
+            effects.extend(self.device.poll(nonces.next(), &mut turn));
+            for (peer, want) in self.device.looks_due(now_ms) {
+                if let Some(nonce) = nonces.next() {
+                    effects.extend(self.device.ask(peer, LiveAsk::Look(want), nonce, &turn));
+                }
+            }
+        }
+
+        let rows: Vec<_> = self.device.rows(now_ms, &authorized).into_iter().map(|row| {
+            let handle = self.rows.remember(row.peer);
+            json!({"handle": handle, "row": row})
+        }).collect();
+        let view = self.device.view(now_ms, &authorized).map(|view| {
+            let handle = self.views.remember(view.clone());
+            json!({"handle": handle, "view": view})
+        });
+        let routing = self.device.routing(now_ms, false, &authorized);
+        let controls_remote = !ingress_fault && self.device.selected_peer().is_some_and(|peer| authorized(peer, now_ms));
+        let snapshot = json!({
+            "rows": rows, "remote": view, "routing": routing, "steering": self.device.steering(),
+            "controls_remote": controls_remote, "selected": self.device.selected_peer(),
+            "player_version": self.device.player_version(turn.player.facts().queue_number),
+        });
+        let next_ms = now_ms.saturating_add(1_000)
+            .min(self.device.next_deadline_ms().unwrap_or(u64::MAX))
+            .min(self.device.presentation_deadline_ms(now_ms).unwrap_or(u64::MAX));
+        let effects = effects.into_iter().filter_map(|effect| self.effect(effect)).collect();
+        Output { effects, snapshot, next_ms, ingress_fault }
+    }
+
+    fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        match event {
+            Event::Ingress | Event::Tick => Vec::new(),
+            Event::Leave => { self.device.let_go(); Vec::new() }
+            Event::Choose { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
+                self.device.choose(peer, false, nonce, turn)),
+            Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
+                self.device.pause_row(peer, nonce, turn)),
+            Event::Press { view, origin, input } => {
+                let decision = self.device.routing(turn.now_ms, false, turn.authorized).decide(origin, input);
+                match decision.action() {
+                    PhoneAction::Remote(press) => {
+                        let captured = view.and_then(|handle| self.views.get(handle));
+                        if view.is_some() && captured.is_none() {
+                            vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+                        } else {
+                            nonce.map_or_else(Vec::new, |nonce| self.device.press(captured, press, nonce, turn))
+                        }
+                    }
+                    PhoneAction::TakeOver | PhoneAction::TakeOverAndCountFallback => {
+                        self.device.phone_takeover(decision).map(|(words, _)| LiveEffect::Say(words)).into_iter().collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Event::Add { songs, next } => nonce.and_then(|nonce| self.device.add(&songs, next, nonce, turn)).unwrap_or_default(),
+            Event::Play { songs, start, context } => nonce.and_then(|nonce| self.device.play(&songs, start, &context, nonce, turn)).unwrap_or_default(),
+            Event::PlayHere => nonce.and_then(|nonce| self.device.play_here(nonce, turn)).into_iter().collect(),
+            Event::FinishWork { work, found } => self.work.remove(work).map_or_else(Vec::new, |id| {
+                let library = Available(found.iter().cloned().collect());
+                self.device.finish(id, &library, &found, turn)
+            }),
+            Event::FinishPull { work, found } => self.pulls.remove(work).map_or_else(Vec::new, |id|
+                self.device.finish_pull(id, &Available(found.into_iter().collect()), turn)),
+            Event::MarkFinished { mark, written } => self.marks.remove(&mark).map_or_else(Vec::new, |request| {
+                let result = if written { MarkResult::Written } else { MarkResult::Failed };
+                self.device.mark_finished(request, result, turn)
+            }),
+            Event::PauseMarked { mark } => self.keys.get(mark).map_or_else(Vec::new, |&key| self.device.pause_marked(key, turn)),
+        }
+    }
+
+    fn effect(&mut self, effect: LiveEffect) -> Option<Value> {
+        Some(match effect {
+            LiveEffect::Work { id, command } => {
+                let handle = self.work.remember(id);
+                json!({"work": {"handle": handle, "command": command}})
+            }
+            LiveEffect::LoadPull { id, queue } => {
+                let handle = self.pulls.remember(id);
+                json!({"load_pull": {"handle": handle, "queue": queue}})
+            }
+            LiveEffect::WriteMark(request) => {
+                let handle = self.keys.remember(request.key());
+                let player = request.key().player;
+                self.marks.insert(handle, request);
+                json!({"write_mark": {"handle": handle, "player": player}})
+            }
+            LiveEffect::PauseMarked(key) => json!({"pause_marked": self.keys.remember(key)}),
+            LiveEffect::UndoMark(key) => json!({"undo_mark": self.keys.remember(key)}),
+            LiveEffect::Send { .. } | LiveEffect::Say(_) => serde_json::to_value(effect).ok()?,
+            LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
+        })
+    }
+}
+
+fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool) -> Option<ApplyResult> {
+    let input = serde_json::to_vec(&json!({
+        "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim,
+    })).ok()?;
+    let mut env = vm.get_env().ok()?;
+    let outcome = env.with_local_frame(8, |env| {
+        let input = JObject::from(env.byte_array_from_slice(&input)?);
+        let output = env.call_method(port.as_obj(), "applyLinkCommand", "([B)[B", &[JValue::Object(&input)])?.l()?;
+        env.convert_byte_array(JByteArray::from(output))
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    serde_json::from_slice(&outcome.ok()?).ok()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
+    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>, port: JObject<'l>,
+) -> jbyteArray {
+    let vm = env.get_java_vm();
+    let port = env.new_global_ref(port);
+    call_private(env, input, |input: Input| {
+        let vm = vm.map_err(|_| UNAVAILABLE)?;
+        let port = port.map_err(|_| UNAVAILABLE)?;
+        let phone = link_phone(input.machine).ok_or(UNAVAILABLE)?;
+        let apply = |command: &Command, ready: &Ready, who, revision, claim|
+            apply_player(&vm, &port, command, ready, who, revision, claim);
+        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply);
+        Ok(output)
+    })
+}

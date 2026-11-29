@@ -204,6 +204,15 @@ class Graph(
 
     internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground() else null
 
+    internal val phoneLink = liveForeground?.let {
+        org.medianexus.music.nexus.PhoneLink(
+            scope,
+            wanted = { settings.value.linkMyDevices && !settings.value.offline },
+            speak = { words -> toasts.show(words) },
+            find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
+        )
+    }
+
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
     @Volatile private var playingWithoutLive = false
 
@@ -375,7 +384,8 @@ class Graph(
             },
             userAgent = "NexusMusic/${BuildConfig.VERSION_NAME} (Android)",
             appVersion = BuildConfig.VERSION_NAME.substringBefore('-'),
-            deviceName = deviceName(app),
+            deviceName = settings.value.deviceName.ifBlank { deviceName(app) },
+            phoneLink = phoneLink,
             offlineNow = { settings.value.offline },
             recording = recording,
             sharingUse = { scope -> accounts.state.value?.sharingEnabled(scope) == true },
@@ -383,7 +393,7 @@ class Graph(
             liveUse = liveVisibility?.let { visible ->
                 {
                     org.medianexus.music.nexus.LiveUse(
-                        visible.value, playing, settings.value.linkDevices,
+                        visible.value, playing, settings.value.linkMyDevices,
                         network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
                     )
                 }
@@ -393,7 +403,7 @@ class Graph(
         made.start()
         if (liveVisibility != null && playingForLive != null) {
             scope.launch {
-                combine(liveVisibility, playingForLive, settings.state.map { it.linkDevices }.distinctUntilChanged()) { front, playing, link ->
+                combine(liveVisibility, playingForLive, settings.state.map { it.linkMyDevices }.distinctUntilChanged()) { front, playing, link ->
                     (front || playing) to link
                 }.distinctUntilChanged().collect { made.liveUseChanged() }
             }

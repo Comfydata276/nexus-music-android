@@ -222,6 +222,9 @@ data class Settings(
     val jamGuestsControl: Boolean = true,
     /** Find the person's other devices through the relay. */
     val linkDevices: Boolean = true,
+    /** The Nexus account line. The released Android app never enabled relay linking. */
+    val linkMyDevices: Boolean = false,
+    val linkVolume: Boolean = true,
     /** What this phone is called in other devices' lists; empty for the phone's own name. */
     val deviceName: String = "",
 

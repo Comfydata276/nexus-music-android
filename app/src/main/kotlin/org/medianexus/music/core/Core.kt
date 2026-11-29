@@ -392,7 +392,15 @@ object Core {
     // a session, a music login): nothing given or answered is ever quoted.
 
     /** A new machine: its number, for [nexusCall]. */
-    fun nexusMachine(): Long = acrossPrivately(JsonObject(emptyMap()), JsonObject.serializer(), Long.serializer(), ::nexusMachine)
+    fun nexusMachine(): Long = nexusMachine(link = false)
+
+    internal fun nexusMachine(link: Boolean): Long = acrossPrivately(
+        buildJsonObject { if (link) put("link", true) }, JsonObject.serializer(), Long.serializer(), ::nexusMachine,
+    )
+
+    /** Called by the link worker. The port's upcall returns only after the player turn. */
+    internal fun nexusLink(input: JsonObject, port: Any): JsonObject =
+        acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer()) { nexusLink(it, port) }
 
     /** One of the machine's calls, `{"machine": n, "call": <the core's envelope>}` (see
      *  `client/json.rs` in the core): gives what the core wrote, `{"generation", "do"}`. */
@@ -1142,6 +1150,7 @@ object Core {
     @JvmStatic private external fun nexusHello(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusMachine(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCall(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusSharing(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusListening(input: ByteArray): ByteArray?

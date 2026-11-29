@@ -1,0 +1,325 @@
+package org.medianexus.music.playback
+
+import androidx.annotation.OptIn
+import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.*
+import org.medianexus.music.net.Song
+
+/** The current Media3 queue, sampled on its application looper. The worker uses the
+ * retained queue copy to make the description and resolve tracks off that looper. */
+@OptIn(UnstableApi::class)
+internal class LinkSide(
+    private val player: QueuePlayer,
+    private val exo: ExoPlayer,
+    private val revision: () -> Long,
+    private val ready: () -> Boolean,
+    private val canStart: () -> Boolean,
+    private val canSetVolume: () -> Boolean,
+    private val volume: () -> Double,
+    private val setVolume: (Double) -> Unit,
+    private val changed: () -> Unit,
+) {
+    private val queue get() = player.queue
+    private var listKey: Triple<Long, Long, Int>? = null
+    private var list: () -> List<Song> = { emptyList() }
+    private var whole = -1L
+    private var queueNumber = 0L
+    private var gate: Gate? = null
+    private var gateNumber = 0L
+    private var choosing: Long? = null
+    private var heardQueue: Long? = null
+    private var heardAt = Long.MIN_VALUE
+    private var soundNotBefore = 0L
+
+    /** True only inside an already judged command. The ordinary mayPlay path still checks
+     * foreground and actual focus. A remote start has no MediaSession controller identity. */
+    var applying = false
+        private set
+
+    private fun slot(): Int {
+        val uid = (exo.currentMediaItem?.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid
+        if (uid == null || queue.currentUid() == uid) return queue.cursor
+        return queue.placeOf(uid).takeIf { it >= 0 } ?: queue.cursor
+    }
+
+    private fun uidAt(slot: Int) = queue.order.getOrNull(slot)?.let { queue.uids[it] }
+    private fun queuedAt(slot: Int) = queue.order.getOrNull(slot)?.let(queue.songs::isQueued) == true
+
+    /** Audio position advancement is emitted by Media3's audio sink. A queued event from a
+     * replaced timeline can only name the old entry number, even if the song ID is equal. */
+    fun audioAdvanced(event: AnalyticsListener.EventTime) {
+        if (event.mediaPeriodId == null || event.realtimeMs < soundNotBefore ||
+            event.realtimeMs < heardAt || event.windowIndex !in 0 until event.timeline.windowCount
+        ) return
+        val item = event.timeline.getWindow(event.windowIndex, Timeline.Window()).mediaItem
+        val uid = (item.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid ?: return
+        if (uid != uidAt(slot())) return
+        heardQueue = player.whole
+        heardAt = event.realtimeMs
+        changed()
+    }
+
+    fun interrupted() {
+        soundNotBefore = android.os.SystemClock.elapsedRealtime()
+        heardQueue = null
+        changed()
+    }
+
+    fun startAsked(ticket: Long, press: PlaybackPress) {
+        if (press.origin.local) {
+            choosing = ticket
+            changed()
+        }
+    }
+
+    fun startEnded(ticket: Long) {
+        if (choosing != ticket) return
+        choosing = null
+        changed()
+    }
+
+    data class Gate(
+        val serviceRevision: Long,
+        val intent: Long,
+        val whole: Long,
+        val queueRevision: Long,
+        val current: Long?,
+        val playing: Boolean,
+        val sounds: Boolean,
+        val shuffle: Boolean,
+        val repeat: Int,
+        val volume: Double,
+        val control: Boolean,
+        val volumeAllowed: Boolean,
+        val choosing: Long?,
+    )
+
+    private fun gate(): Gate {
+        val pending = choosing?.takeIf(player::stands)
+        return Gate(
+            revision(), player.intent, player.whole, queue.revision, uidAt(slot()),
+            exo.playWhenReady && !queue.isEmpty, exo.isPlaying && heardQueue == player.whole,
+            queue.shuffle, queue.repeat, volume(), ready(), canSetVolume(), pending,
+        )
+    }
+
+    fun capture(): Capture {
+        val current = gate()
+        if (gate != current) {
+            gate = current
+            gateNumber = numbers.incrementAndGet()
+        }
+        if (whole != current.whole) {
+            whole = current.whole
+            queueNumber = numbers.incrementAndGet()
+        }
+        val cursor = slot()
+        val key = Triple(whole, current.queueRevision, cursor)
+        if (key != listKey) {
+            listKey = key
+            list = queue.fromPlaceOn(cursor)
+        }
+        return Capture(
+            gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
+            queue.context, list,
+        )
+    }
+
+    /** Compare on the player turn immediately before invoking any player operation. */
+    fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>): Int {
+        if (expected != gateNumber || gate() != gate || !ready()) return REFUSED
+        applying = true
+        return try {
+            carryOut(command, songs)
+        } finally {
+            applying = false
+        }
+    }
+
+    private fun carryOut(request: PlayerCommand, songs: Map<String, Song>): Int {
+        val command = request.command
+        val with = command["with"] as? JsonObject ?: JsonObject(emptyMap())
+        val entry = (request.ready as? JsonObject)?.get("entry")?.jsonPrimitive?.int
+        val here = slot()
+        val current = queue.order.getOrNull(here)?.let(queue.songs::get)
+        return when (command.getValue("do").jsonPrimitive.content) {
+            "play" -> when {
+                current == null -> REFUSED
+                exo.playWhenReady && exo.playbackState in setOf(Player.STATE_BUFFERING, Player.STATE_READY) -> ALREADY
+                !canStart() -> REFUSED
+                else -> {
+                    Util.handlePlayButtonAction(player)
+                    if (exo.playWhenReady && exo.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE) CHANGED else REFUSED
+                }
+            }
+            "pause", "moved" -> if (!exo.playWhenReady) ALREADY else {
+                player.pause()
+                if (!exo.playWhenReady) CHANGED else REFUSED
+            }
+            "next" -> if (current == null) REFUSED else transported { player.seekToNext() }
+            "previous" -> if (current == null) REFUSED else transported { player.seekToPrevious() }
+            "seek" -> if (current == null || current.radioUrl.isNotEmpty()) REFUSED else
+                transported { player.seekTo((with.getValue("to").jsonPrimitive.double * 1_000).toLong()) }
+            "volume" -> {
+                if (!canSetVolume()) return REFUSED
+                val target = with.getValue("to").jsonPrimitive.double
+                val was = volume()
+                if (target == was) return ALREADY
+                setVolume(target)
+                if (volume() != was) CHANGED else ALREADY
+            }
+            "jump" -> {
+                val uid = entry?.let { uidAt(here + 1 + it) } ?: return REFUSED
+                if (!canStart()) REFUSED else transported { player.jumpTo(uid) }
+            }
+            "remove" -> {
+                val uid = entry?.let { uidAt(here + 1 + it) } ?: return REFUSED
+                edited { player.removeEntry(uid) }
+            }
+            "move" -> {
+                val from = entry ?: return REFUSED
+                val base = here + 1
+                val uid = uidAt(base + from) ?: return REFUSED
+                val queued = with.getValue("queued").jsonPrimitive.boolean
+                val last = (queue.order.size - base - 1).coerceAtLeast(0)
+                val to = with.getValue("to").jsonPrimitive.int.coerceIn(0, last)
+                if (to == from && queuedAt(base + from) == queued) return ALREADY
+                val after = if (to == 0) null else uidAt(base + if (to <= from) to - 1 else to)
+                edited { player.moveEntry(uid, after, queued) }
+            }
+            "clear" -> {
+                val queued = with.getValue("queued").jsonPrimitive.boolean
+                val manual = queue.queuedAhead()
+                val none = if (queued) manual == 0 else queue.order.size - here - 1 <= manual
+                if (none) ALREADY else edited { player.clearAhead(queued) }
+            }
+            "shuffle" -> {
+                val on = with.getValue("on").jsonPrimitive.boolean
+                if (queue.shuffle == on) ALREADY else {
+                    player.setShuffle(on)
+                    CHANGED
+                }
+            }
+            "repeat" -> {
+                val mode = with.getValue("mode").jsonPrimitive.int
+                if (queue.repeat == mode) ALREADY else {
+                    player.setRepeat(mode)
+                    CHANGED
+                }
+            }
+            "add" -> {
+                val ids = (request.ready as? JsonObject)?.get("songs")?.jsonArray ?: return REFUSED
+                val additions = ids.mapNotNull { songs[it.jsonPrimitive.content] }.filter { it.radioUrl.isEmpty() }
+                if (additions.size != ids.size || additions.isEmpty()) return REFUSED
+                edited { player.enqueue(additions, playNext = with.getValue("next").jsonPrimitive.boolean) }
+            }
+            "adopt" -> {
+                val given = (request.ready as? JsonObject)?.get("queue")?.jsonArray ?: return REFUSED
+                adopt(given, with, songs, request.who)
+            }
+            else -> REFUSED
+        }
+    }
+
+    private fun adopt(given: JsonArray, args: JsonObject, found: Map<String, Song>, who: String): Int {
+        val begin = given[1].jsonPrimitive.int
+        val entries = given[0].jsonArray.map { row ->
+            val pair = row.jsonArray
+            val song = found[pair[0].jsonPrimitive.content]?.takeIf { it.radioUrl.isEmpty() } ?: return REFUSED
+            song to pair[1].jsonPrimitive.boolean
+        }
+        val first = entries.getOrNull(begin)?.first ?: return REFUSED
+        val manual = entries.drop(begin + 1).takeWhile { it.second }.map { it.first }
+        val plain = entries.take(begin + 1).map { it.first } + entries.drop(begin + 1 + manual.size).map { it.first }
+        val seconds = args.getValue("position").jsonPrimitive.double
+        val position = if (first.duration > 0 && seconds >= first.duration - 1) 0L else (seconds * 1_000).toLong()
+        if (!canStart()) return REFUSED
+        val next = player.prepare(plain, begin, context = args.getValue("context").jsonPrimitive.content, shuffle = false)
+        next.queueUp(manual, playNext = false)
+        val origin = if (who == "here") PlaybackPress.Origin.HANDOFF else PlaybackPress.Origin.STEERED
+        val press = PlaybackPress(PlaybackPress.Kind.Start, origin)
+        val ticket = player.beginStart(press)
+        return if (player.playFor(ticket, next, position, press = press)) CHANGED else REFUSED
+    }
+
+    private inline fun edited(action: () -> Unit): Int {
+        val before = queue.revision
+        action()
+        return if (queue.revision != before) CHANGED else REFUSED
+    }
+
+    private inline fun transported(action: () -> Unit): Int {
+        val uid = uidAt(slot())
+        val at = exo.currentPosition
+        action()
+        return if (uid != uidAt(slot()) || at != exo.currentPosition) CHANGED else REFUSED
+    }
+
+    data class Capture(
+        val revision: Long,
+        val queueNumber: Long,
+        val gate: Gate,
+        val position: Double,
+        val context: String,
+        val list: () -> List<Song>,
+    ) {
+        fun wire(): JsonObject = buildJsonObject {
+            val rows = list()
+            val now = rows.firstOrNull()
+            val next = rows.drop(1)
+            val move = if (now == null || now.radioUrl.isNotEmpty()) emptyList()
+                else rows.filter { it.radioUrl.isEmpty() && it.id.isNotEmpty() }
+            put("queue_number", queueNumber)
+            put("revision", revision)
+            put("playing", gate.playing)
+            put("sounding_queue", if (gate.sounds && gate.playing) JsonPrimitive(queueNumber) else JsonNull)
+            put("can_set_volume", gate.volumeAllowed)
+            put("accepts_control", gate.control)
+            put("choosing", gate.choosing?.let(::JsonPrimitive) ?: JsonNull)
+            put("ahead", buildJsonArray { next.forEach { add(JsonPrimitive(it.id)) } })
+            put("movable", buildJsonArray { move.forEach { add(JsonPrimitive(it.id)) } })
+            put("queued", next.takeWhile { it.queued }.count { it.radioUrl.isEmpty() })
+            put("full", buildJsonObject {
+                put("now", now?.let(::entryOf) ?: JsonNull)
+                put("queue", buildJsonArray { next.take(200).forEach { add(entryOf(it)) } })
+                put("position", position)
+                put("context", context)
+                put("shuffle", gate.shuffle)
+                put("repeat", gate.repeat)
+                put("volume", gate.volume)
+            })
+        }
+    }
+
+    @Serializable
+    data class PlayerCommand(
+        val command: JsonObject,
+        val ready: JsonElement,
+        val who: String,
+        val revision: Long,
+        val claim: Boolean,
+    )
+
+    companion object {
+        private val numbers = AtomicLong()
+        const val REFUSED = 0
+        private const val CHANGED = 1
+        private const val ALREADY = 2
+
+        private fun entryOf(song: Song) = buildJsonObject {
+            put("id", song.id)
+            put("title", song.title)
+            put("artist", song.artistLabel)
+            put("album", song.album)
+            put("duration", song.duration.coerceAtLeast(0))
+            put("queued", song.queued)
+        }
+    }
+}

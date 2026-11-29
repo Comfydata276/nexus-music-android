@@ -78,6 +78,7 @@ class Nexus internal constructor(
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val sharingUse: (AppScope) -> Boolean = { false },
     private val sharingFetch: (SharingFetch) -> Boolean = { false },
+    private val phoneLink: PhoneLink? = null,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -279,7 +280,10 @@ class Nexus internal constructor(
         // (Waits for the shared library's load if another thread has begun it: only this
         // thread waits.)
         Core.warm()
-        machine = Core.nexusMachine()
+        machine = Core.nexusMachine(link = phoneLink != null)
+        phoneLink?.open(machine, send = { body ->
+            onWorker { tellLine(buildJsonObject { put("peer", body) }) }
+        }, close = { live?.cancelSocket() })
         val keptJson = buildJsonObject {
             // The same Keystore may be busy. Leave the on-disk device key alone until
             // a fresh sign-in succeeds. The machine starts with a provisional key.
@@ -389,7 +393,10 @@ class Nexus internal constructor(
         })
     }
 
-    internal fun liveUseChanged() = onWorker { configureLive() }
+    internal fun liveUseChanged() = onWorker {
+        configureLive()
+        phoneLink?.wake()
+    }
 
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
 
@@ -429,7 +436,7 @@ class Nexus internal constructor(
 
     private fun tellLine(event: JsonObject) {
         if (machine == 0L || stopped.get() || criticalKeepFailed) return
-        applyOut(Core.nexusLineEvent(machine, event, elapsed(), given()), false, false)
+        applyOut(linkReduction { Core.nexusLineEvent(machine, event, elapsed(), given()) }, false, false)
     }
 
     /** Called on the worker while the transport is waiting at its write. The returned grant
@@ -439,7 +446,7 @@ class Nexus internal constructor(
         val app = liveApp?.takeIf { it.verified && !it.offline && it.scope.matchesKept(parts.saved) } ?: return null
         val line = permit["line"] as? JsonObject ?: return null
         if (line["account_generation"] != app.scope.wire["generation"]) return null
-        val out = Core.nexusLinePermit(machine, permit, elapsed())
+        val out = linkReduction { Core.nexusLinePermit(machine, permit, elapsed()) }
         (out["line"] as? JsonObject)?.let { line ->
             live?.let { it.apply(it.receive(line)) }
         }
@@ -536,6 +543,7 @@ class Nexus internal constructor(
      */
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
+        phoneLink?.shut()
         val closer = {
             live?.cancelSocket()
             quiet {
@@ -600,8 +608,21 @@ class Nexus internal constructor(
         val press = event?.get("pressed") as? JsonObject
         val signOut = press?.containsKey("sign_out") == true
         if (criticalKeepFailed && !signOut) return
-        val out = Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope) })
+        val out = linkReduction {
+            Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope) })
+        }
         applyOut(out, atStart, signOut)
+    }
+
+    /** Publish the new C12 roster before an older work item's final player check. */
+    private inline fun linkReduction(call: () -> JsonObject): JsonObject {
+        val link = phoneLink ?: return call()
+        link.reducing()
+        return try {
+            call().also(link::ingress)
+        } finally {
+            link.reduced()
+        }
     }
 
     private fun applyOut(out: JsonObject, atStart: Boolean, signOut: Boolean) {
