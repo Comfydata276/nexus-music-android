@@ -51,8 +51,8 @@ sealed interface Route {
     @Serializable data object Radio : Route
     /** One of the "Made for you" mixes, by its id ("on-repeat", "genre:Rock", "rule:<id>"). */
     @Serializable data class Mix(val id: String, val title: String = "", val cover: String = "") : Route
-    /** "Your stats", for a period (`Stats.TODAY` … `Stats.ALL`, a finer choice, or a year). */
-    @Serializable data class Stats(val period: Int = org.medianexus.music.library.Stats.TODAY) : Route
+    /** "Your stats", for a period (a core period or a calendar year). */
+    @Serializable data class Stats(val period: Int = 0) : Route
     /** Requests: an artist as the wider world knows them (Lidarr's name for them), with what
      *  the card or row it was opened from said of them. */
     @Serializable data class OutsideArtist(val id: String, val name: String = "", val cover: String = "") : Route

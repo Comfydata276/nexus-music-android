@@ -111,31 +111,6 @@ class CoreHttpTest {
         assertEquals(CoreHttp.NAME, server.asked.single().header("User-Agent"))
     }
 
-    @Test
-    fun `an address the client can't use and a header it can't send fail in the app's words, never the client's`() {
-        val server = standIn { _, reply -> reply.json("{}") }
-        assertEquals(Outcome.Failed("That address isn't one the app can use."), probe(Core.Probe(url = "lidarr.example:8686/api")))
-        // A key with a letter that can't go in a header: the client's own complaint quotes it.
-        val secret = "sécret-key-0123456789"
-        val failed = probe(Core.Probe(url = server.address, headers = listOf(listOf("X-Api-Key", secret))))
-        assertEquals(Outcome.Failed("The app couldn't make the request."), failed)
-        // And through the library's own sentence, which is what a person is shown.
-        val shown = runBlocking { Core.lidarrVersion(LidarrAt(server.address, secret)) }
-        assertEquals(Outcome.Failed("Couldn't reach Lidarr. The app couldn't make the request."), shown)
-        assertTrue(server.asked.isEmpty())
-    }
-
-    @Test
-    fun `while nothing may be sent every call fails as the library says, and nothing leaves the phone`() {
-        val server = standIn { _, reply -> reply.json("""{"version":"2.9.6"}""") }
-        CoreHttp.unsent = { "Offline mode is on." }
-        assertEquals(Outcome.Failed("Couldn't reach Lidarr. Offline mode is on."), runBlocking { Core.lidarrVersion(LidarrAt(server.address, "k")) })
-        assertEquals(Outcome.Failed("Couldn't reach Lidarr. Offline mode is on."), runBlocking { Core.gateFind(server.address) })
-        assertTrue(server.asked.isEmpty())
-        CoreHttp.unsent = { null }
-        assertEquals(Outcome.Got("2.9.6"), runBlocking { Core.lidarrVersion(LidarrAt(server.address, "k")) })
-    }
-
     // ---- how an answer is read ----------------------------------------------------------------
 
     @Test
@@ -235,40 +210,6 @@ class CoreHttpTest {
     }
 
     @Test
-    fun `signing in is not held up by a name that comes back as a page that never ends`() {
-        // The same, through the library's own sign-in: the token is collected and tried,
-        // then who it belongs to is asked, and the answer is that endless page.
-        val service = standIn { asked, reply ->
-            when {
-                asked.target == "/application/o/token/" && "grant_type=authorization_code" in asked.body ->
-                    reply.json("""{"access_token":"access-1","refresh_token":"refresh-1","expires_in":300}""")
-                asked.target == "/application/o/token/" -> reply.json("""{"access_token":"pass-1","expires_in":300}""")
-                asked.target == "/application/o/userinfo/" -> {
-                    reply.raw("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>")
-                    while (true) {
-                        reply.raw("<p>and more</p>")
-                        Thread.sleep(20)
-                    }
-                }
-                else -> reply.send(404)
-            }
-        }
-        val door = SignInDoor(service.address, "lidarr-proxy")
-        val took = elapsed {
-            val done = runBlocking { Core.gateFinish(door, "the-code", "http://127.0.0.1:41234/callback", "the-secret") }.got()
-            assertEquals("refresh-1", done.token)
-            assertEquals("", done.name)
-        }
-        assertTrue("took $took ms", took < 5_000)
-        // What was sent for it, as the Windows app sends it.
-        val (code, trade, who) = service.asked
-        assertEquals("grant_type=authorization_code&code=the-code&redirect_uri=http%3A%2F%2F127.0.0.1%3A41234%2Fcallback&client_id=nexus-music&code_verifier=the-secret", code.body)
-        assertEquals("application/x-www-form-urlencoded", code.header("Content-Type"))
-        assertTrue(trade.body, trade.body.startsWith("grant_type=client_credentials&") && "client_assertion=access-1" in trade.body && "client_id=lidarr-proxy" in trade.body)
-        assertEquals("Bearer access-1", who.header("Authorization"))
-    }
-
-    @Test
     fun `a header that isn't text is there and unreadable, and the first of a name still counts`() {
         val server = standIn { _, reply ->
             reply.raw("HTTP/1.1 503 Service Unavailable\r\nRetry-After: ".encodeToByteArray() + byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
@@ -315,28 +256,6 @@ class CoreHttpTest {
     }
 
     // ---- redirects ------------------------------------------------------------------------------
-
-    @Test
-    fun `Lidarr and its sign-in are never followed anywhere, and what the library then asks carries nothing`() {
-        // Hostile: whatever answers at Lidarr's address points at the music server. The
-        // request with the key in it goes no further than where it was sent.
-        val music = standIn { _, reply -> reply.json("{}") }
-        val lidarr = standIn { _, reply -> reply.send(302, "", "Location" to "${music.address}/rest/ping?u=someone", "Set-Cookie" to "session=abc; Path=/") }
-        val answer = probe(Core.Probe(url = "${lidarr.address}/api/v1/system/status", headers = listOf(listOf("X-Api-Key", "the-key")))).got()
-        assertEquals(302, answer.status)
-        assertTrue(music.asked.isEmpty())
-
-        // The library reads a redirect as a sign-in in front of Lidarr, and looks once at
-        // where it points: with no key, no cookie, nothing of anyone's.
-        val found = runBlocking { Core.gateFind(lidarr.address) }
-        assertEquals(Outcome.Failed("Lidarr is behind a sign-in this app doesn't know how to use."), found)
-        val looked = music.asked.single()
-        assertEquals("GET /rest/ping?u=someone", looked.line)
-        assertTrue(looked.headers.toString(), looked.headers.map { it.first.lowercase() }.toSet() == setOf("user-agent", "accept", "accept-encoding", "host", "connection"))
-        // And asking Lidarr with the key says a sign-in is needed, and sends the key nowhere else.
-        assertEquals(Outcome.Failed("Lidarr is behind a sign-in. In Settings, under Requests, sign in with your browser."), runBlocking { Core.lidarrVersion(LidarrAt(lidarr.address, "the-key")) })
-        assertTrue(music.asked.none { it.header("X-Api-Key") != null || it.header("Cookie") != null })
-    }
 
     /** Every address but this machine's own turned to `server`: so that a test can ask for
      *  `https://musicbrainz.example/…` and be answered by a stand-in. */
@@ -427,36 +346,6 @@ class CoreHttpTest {
     }
 
     @Test
-    fun `a sign-in service that turns out to be the music server is sent nothing, though the place is the one its traffic is bound to`() {
-        // (What answered at Lidarr's address pointed at a "sign-in service" that is the
-        // music server itself. The sign-in's own requests are bound to that place: that
-        // is no leave to send them there. Only Lidarr's API at an address the person typed
-        // may be on the music server's host and port.)
-        val music = standIn { _, reply -> reply.json("""{"access_token":"a","refresh_token":"r"}""") }
-        val place = Core.lidarrPlace(music.address)!!
-        val home = Outcome.Failed("It was for the music server's own address, which requests are never sent to.")
-        assertEquals(home, probe(Core.Probe(method = "POST", url = "${music.address}/application/o/token/", body = "grant_type=authorization_code&code=c", bound = place, home = place), changing = true))
-        assertEquals(home, probe(Core.Probe(url = "${music.address}/application/o/userinfo/", headers = listOf(listOf("Authorization", "Bearer a")), bound = place, home = place)))
-        assertTrue(music.asked.isEmpty())
-        // Through the library's own sign-in: the trade of a code, the handing back of a token.
-        val door = SignInDoor(music.address, "lidarr-proxy")
-        val traded = runBlocking { Core.gateFinish(door, "the-code", "http://127.0.0.1:41234/callback", "the-secret", home = place) }
-        assertTrue("$traded", traded is Outcome.Failed)
-        runBlocking { Core.gateGiveUp(door, "a-token", home = place) }
-        assertTrue(music.asked.isEmpty())
-        // The place is judged for the account the request is made for, and comes with it:
-        // for an account whose music server is somewhere else, this address is just an
-        // address, whatever account the app has signed in by now.
-        assertEquals(200, probe(Core.Probe(method = "POST", url = "${music.address}/application/o/token/", body = "x", bound = place, home = "https://elsewhere.example:443"), changing = true).got().status)
-        assertEquals(1, music.asked.size)
-        // And where a browser may be sent is judged the same way.
-        assertFalse(CoreHttp.mayOpen("${music.address}/application/o/authorize/?x=1", place, place))
-        assertTrue(CoreHttp.mayOpen("${music.address}/application/o/authorize/?x=1", place, "https://elsewhere.example:443"))
-        assertFalse(CoreHttp.mayOpen("http://other.example/application/o/authorize/", place, null))
-        assertFalse(CoreHttp.mayOpen(music.address.replace("http://", "http://me:secret@") + "/application/o/authorize/", place, null))
-    }
-
-    @Test
     fun `with a proxy set on the phone the proxy looks the name up, and only an address written as inside a network is refused`() {
         val proxy = standIn { _, reply -> reply.json("""{"through":"the proxy"}""") }
         CoreHttp.publicOnly = true
@@ -543,39 +432,6 @@ class CoreHttpTest {
         assertEquals("""{"through":"the proxy"}""", probe(Core.Probe(line = "musicbrainz", url = "http://musicbrainz.invalid/ws/2/release")).got().body)
     }
 
-    @Test
-    fun `the public services are reached only at public addresses, and nothing of requests is ever sent to the music server`() {
-        val music = standIn { _, reply -> reply.json("{}") }
-        val place = Core.lidarrPlace(music.address)!!
-        // A public service's own address inside a network: not asked at all.
-        CoreHttp.publicOnly = true
-        val inside = Outcome.Failed("It pointed at an address inside a private network.")
-        assertEquals(inside, probe(Core.Probe(line = "musicbrainz", url = "${music.address}/ws/2/release")))
-        assertEquals(inside, probe(Core.Probe(line = "listenbrainz", url = "http://localhost:${music.port}/1/popularity")))
-        assertEquals(inside, probe(Core.Probe(line = "musicbrainz", url = "https://192.168.0.2/x")))
-        assertTrue(music.asked.isEmpty())
-        CoreHttp.publicOnly = false
-
-        // The music server: whatever answers at Lidarr's address points there, and the look
-        // the library takes at where a redirect points is not sent.
-        val home = "It was for the music server's own address, which requests are never sent to."
-        val lidarr = standIn { _, reply -> reply.send(302, "", "Location" to "${music.address}/rest/ping?u=someone") }
-        assertEquals(Outcome.Failed(home), probe(Core.Probe(url = "${music.address}/rest/ping", home = place)))
-        assertEquals(Outcome.Failed(home), probe(Core.Probe(line = "musicbrainz", url = "${music.address}/ws/2/release", home = place)))
-        val found = runBlocking { Core.gateFind(lidarr.address, home = place) }
-        assertTrue("$found", found is Outcome.Failed)
-        // (So is the look taken when Lidarr itself is asked and answers with a sign-in.)
-        val checked = runBlocking { Core.lidarrCheck(LidarrAt(lidarr.address, "the-key", home = place)) }
-        assertTrue("$checked", (checked as Outcome.Got).value.doorWhy != null)
-        assertTrue(music.asked.isEmpty())
-        // The one exception is the person's own doing: Lidarr's address, as they typed it,
-        // is on the music server's host and port (one proxy, two paths).
-        val typedThere = runBlocking { Core.lidarrVersion(LidarrAt("${music.address}/lidarr", "the-key", home = place)) }
-        assertEquals(1, music.asked.size)
-        assertEquals("GET /lidarr/api/v1/system/status", music.asked.single().line)
-        assertTrue("$typedThere", typedThere is Outcome.Failed)
-    }
-
     // ---- limits ---------------------------------------------------------------------------------
 
     @Test
@@ -593,39 +449,6 @@ class CoreHttpTest {
             assertEquals("It didn't answer in time.", answer.unread)
         }
         assertTrue("took $took ms", took in 600..5_000)
-    }
-
-    @Test
-    fun `what carries a secret goes to the place the secret was given for, and nowhere else`() {
-        val lidarr = standIn { _, reply -> reply.json("""{"version":"2.9.6"}""") }
-        val other = standIn { _, reply -> reply.json("""{"version":"9"}""") }
-        val place = Core.lidarrPlace(lidarr.address)!!
-        assertEquals("http://127.0.0.1:${lidarr.port}", place)
-        val refused = Outcome.Failed("The request would have carried a key to an address it wasn't given for, so it wasn't sent.")
-        // A key, a pass, a body: each stays at home.
-        assertEquals(refused, probe(Core.Probe(url = "${other.address}/api/v1/system/status", headers = listOf(listOf("X-Api-Key", "the-key")), bound = place)))
-        assertEquals(refused, probe(Core.Probe(url = "${other.address}/x", headers = listOf(listOf("authorization", "Bearer a-pass")), bound = place)))
-        assertEquals(refused, probe(Core.Probe(method = "POST", url = "${other.address}/application/o/token/", body = "refresh_token=r", bound = place), changing = true))
-        // The same host by another scheme or on another port is another place.
-        assertEquals(refused, probe(Core.Probe(url = lidarr.address.replace("http://", "https://"), headers = listOf(listOf("X-Api-Key", "the-key")), bound = place)))
-        // And an address that reads as home to another reader and is elsewhere to the client.
-        assertEquals(refused, probe(Core.Probe(url = "${other.address}\\@127.0.0.1:${lidarr.port}/api", headers = listOf(listOf("X-Api-Key", "the-key")), bound = place)))
-        assertTrue(other.asked.isEmpty())
-        assertTrue(lidarr.asked.isEmpty())
-        // Bound to nowhere (a key kept without its place), it carries nothing anywhere.
-        assertEquals(refused, probe(Core.Probe(url = lidarr.address, headers = listOf(listOf("X-Api-Key", "the-key")), bound = "")))
-        // At home it goes, however the address is written.
-        assertEquals(200, probe(Core.Probe(url = "${lidarr.address.replace("http://", "HTTP://")}/api/v1/system/status", headers = listOf(listOf("X-Api-Key", "the-key")), bound = place)).got().status)
-        // What carries nothing may be asked of another place (a look at where a redirect
-        // points), as before.
-        assertEquals(200, probe(Core.Probe(url = "${other.address}/look", bound = place)).got().status)
-        assertEquals(listOf("GET /look"), other.asked.map { it.line })
-        // A connection made without saying where its key is for is bound to its own address.
-        val shown = runBlocking { Core.lidarrVersion(LidarrAt(lidarr.address, "the-key")) }
-        assertEquals(Outcome.Got("2.9.6"), shown)
-        val elsewhere = runBlocking { Core.lidarrVersion(LidarrAt(other.address, "the-key", origin = place)) }
-        assertEquals(Outcome.Failed("Couldn't reach Lidarr. The request would have carried a key to an address it wasn't given for, so it wasn't sent."), elsewhere)
-        assertEquals(1, other.asked.size)
     }
 
     @Test
@@ -651,36 +474,7 @@ class CoreHttpTest {
         assertEquals(1, busy.asked.size)
     }
 
-    @Test
-    fun `nothing answering is said in the app's words, without the address`() {
-        val gone = StandIn { _, _ -> }.also { it.close() }
-        val failed = runBlocking { Core.lidarrVersion(LidarrAt(gone.address, "k")) }
-        assertEquals(Outcome.Failed("Couldn't reach Lidarr. The connection was refused."), failed)
-        val stalls = standIn { _, reply -> reply.hungUpWithin(20_000) }
-        assertEquals(Outcome.Failed("It didn't answer in time."), probe(Core.Probe(url = stalls.address, patience = 400)))
-    }
-
     // ---- stopping -------------------------------------------------------------------------------
-
-    @Test
-    fun `stopping something that only looks cuts its request off and sends no more`() = runBlocking {
-        val cut = AtomicReference<Boolean?>(null)
-        val server = standIn { asked, reply ->
-            // The first page of what is on its way: never answered.
-            if ("wanted/missing" in asked.target) cut.set(reply.hungUpWithin(10_000)) else reply.json("""{"records":[]}""")
-        }
-        val looking = launch(Dispatchers.Default) { Core.lidarrPending(LidarrAt(server.address, "k")) }
-        assertTrue(server.awaitAsked { "wanted/missing" in it.target })
-        val took = elapsed { runBlocking { looking.cancelAndJoin() } }
-        // The caller is let go at once, the request in flight is cut off...
-        assertTrue("took $took ms", took < 2_000)
-        val until = System.nanoTime() + 5_000_000_000
-        while (cut.get() == null && System.nanoTime() < until) Thread.sleep(10)
-        assertEquals(true, cut.get())
-        // ...and the rest of what it would have asked is never asked.
-        Thread.sleep(300)
-        assertEquals(listOf("wanted/missing"), server.asked.map { it.target.substringAfter("/api/v1/").substringBefore("?") })
-    }
 
     @Test
     fun `a wait is ended by a stop, and says so`() = runBlocking {
@@ -696,95 +490,6 @@ class CoreHttpTest {
         assertTrue("took $took ms", took < 2_000)
         Thread.sleep(300)
         assertEquals(before, server.asked.size)
-    }
-
-    /** A stand-in Lidarr with one artist whose profile doesn't list singles, and one single
-     *  of theirs: what asking for it changes, and what is put back. */
-    private inner class LidarrWithOneArtist(val slowAfter: () -> Boolean = { false }) {
-        @Volatile var newReleases = "all"
-        @Volatile var profile = 1
-        val wanted = AtomicBoolean(false)
-
-        private fun artist() = """{"id":1,"foreignArtistId":"artist-1","artistName":"Quillon Vane","monitored":true,"metadataProfileId":$profile,"monitorNewItems":"$newReleases"}"""
-        private val standard = """{"id":1,"name":"Standard","primaryAlbumTypes":[{"albumType":{"name":"Album"},"allowed":true},{"albumType":{"name":"EP"},"allowed":false},{"albumType":{"name":"Single"},"allowed":false}],""" +
-            """"secondaryAlbumTypes":[{"albumType":{"name":"Studio"},"allowed":true}],"releaseStatuses":[{"releaseStatus":{"name":"Official"},"allowed":true}]}"""
-
-        val server = standIn { asked, reply ->
-            val path = asked.target.substringAfter("/api/v1/")
-            if (slowAfter()) Thread.sleep(3_000)
-            when {
-                asked.method == "GET" && path == "artist" -> reply.json("[${artist()}]")
-                asked.method == "GET" && path == "metadataprofile" -> reply.json("[$standard]")
-                asked.method == "POST" && path == "metadataprofile" -> reply.json(asked.body.replaceFirst("{", """{"id":2,"""))
-                asked.method == "GET" && path == "artist/1" -> reply.json(artist())
-                asked.method == "PUT" && path == "artist/1" -> {
-                    newReleases = Regex(""""monitorNewItems":"(\w+)"""").find(asked.body)!!.groupValues[1]
-                    profile = Regex(""""metadataProfileId":(\d+)""").find(asked.body)!!.groupValues[1].toInt()
-                    reply.json(artist())
-                }
-                asked.method == "GET" && path.startsWith("album?artistId=1") -> reply.json("""[{"id":7,"title":"One Song","foreignAlbumId":"single-1","albumType":"Single","monitored":${wanted.get()}}]""")
-                asked.method == "GET" && path == "command" -> reply.json("[]")
-                asked.method == "PUT" && path == "album/monitor" -> {
-                    wanted.set(true)
-                    reply.json("[]")
-                }
-                asked.method == "GET" && path == "album/7" -> reply.json("""{"id":7,"monitored":${wanted.get()}}""")
-                asked.method == "POST" && path == "command" -> reply.json("{}")
-                else -> reply.send(404)
-            }
-        }
-        val at get() = LidarrAt(server.address, "k")
-        /** (What must be put back is counted as written down: see `RequestsPagesTest`.) */
-        val place = Core.placeOpen { _, _ -> true }
-        val single = Offer(album = "single-1", artistId = "artist-1", title = "One Song", artist = "Quillon Vane", kind = "Single")
-        fun turnedOff() = server.asked.any { it.method == "PUT" && it.target.endsWith("artist/1") && "\"monitorNewItems\":\"none\"" in it.body }
-    }
-
-    @Test
-    fun `asking for a single, left alone, turns new releases off while Lidarr reads and back on after`() {
-        val lidarr = LidarrWithOneArtist()
-        assertEquals(Outcome.Got(true), runBlocking { withTimeout(60_000) { Core.lidarrRequest(lidarr.at, lidarr.place, lidarr.single) } })
-        assertTrue(lidarr.turnedOff())
-        assertEquals("all", lidarr.newReleases)
-        assertEquals("POST command", lidarr.server.asked.last { it.method == "POST" }.let { "${it.method} ${it.target.substringAfter("/api/v1/")}" })
-    }
-
-    @Test
-    fun `asking for a single, stopped once it has begun to change Lidarr, is seen through to the end`() = runBlocking {
-        val lidarr = LidarrWithOneArtist()
-        val asking = launch(Dispatchers.Default) { Core.lidarrRequest(lidarr.at, lidarr.place, lidarr.single) }
-        // New releases have been turned off, and the library is waiting for Lidarr to begin.
-        assertTrue(lidarr.server.awaitAsked { it.method == "PUT" && it.target.endsWith("artist/1") })
-        assertEquals("none", lidarr.newReleases)
-        val took = elapsed { runBlocking { asking.cancelAndJoin() } }
-        // Whoever asked is let go at once. Behind them the library carries on as if nobody
-        // had stopped it (it said "keep going" before its first change): the waits are
-        // waited out, the album is marked and looked for, and new releases are put back.
-        // Stopped half-way it would leave an album marked and never looked for.
-        assertTrue("took $took ms", took < 2_000)
-        assertTrue(lidarr.server.awaitAsked(30_000) { it.method == "POST" && it.target.endsWith("/command") })
-        val until = System.nanoTime() + 20_000_000_000
-        while (lidarr.newReleases != "all" && System.nanoTime() < until) Thread.sleep(20)
-        assertEquals("all", lidarr.newReleases)
-        assertTrue(lidarr.wanted.get())
-    }
-
-    @Test
-    fun `asking for a single, stopped before it has changed anything, changes nothing`() = runBlocking {
-        // Lidarr is slow to say which artists it has: the first thing asked, and only a look.
-        val held = CountDownLatch(1)
-        val lidarr = LidarrWithOneArtist(slowAfter = { held.await(5, TimeUnit.SECONDS); false })
-        val asking = launch(Dispatchers.Default) { Core.lidarrRequest(lidarr.at, lidarr.place, lidarr.single) }
-        assertTrue(lidarr.server.awaitAsked { it.method == "GET" && it.target.endsWith("/artist") })
-        val took = elapsed { runBlocking { asking.cancelAndJoin() } }
-        assertTrue("took $took ms", took < 2_000)
-        held.countDown()
-        Thread.sleep(1_500)
-        // Nothing but looks ever reached Lidarr, and no more after the stop.
-        val asked = lidarr.server.asked.map { "${it.method} ${it.target.substringAfter("/api/v1/")}" }
-        assertEquals(listOf("GET artist"), asked)
-        assertEquals("all", lidarr.newReleases)
-        assertFalse(lidarr.wanted.get())
     }
 
     @Test
@@ -928,66 +633,6 @@ class CoreHttpTest {
 
     // ---- a sign-in kept open ----------------------------------------------------------------------
 
-    @Test
-    fun `a sign-in's token is handed over to be put away each time the service replaces it`() = runBlocking {
-        val refusing = AtomicBoolean(false)
-        val service = standIn { asked, reply ->
-            when {
-                asked.target != "/application/o/token/" -> reply.send(404)
-                refusing.get() -> reply.json("""{"error":"invalid_grant"}""", status = 400)
-                "grant_type=refresh_token" in asked.body -> {
-                    val had = asked.body.substringAfter("refresh_token=").substringBefore("&")
-                    reply.json("""{"access_token":"access-of-$had","refresh_token":"$had-next","expires_in":300}""")
-                }
-                // (A pass that has run out already, so that each request renews.)
-                else -> reply.json("""{"access_token":"pass-for-${asked.body.substringAfter("client_assertion=").substringBefore("&")}","expires_in":0}""")
-            }
-        }
-        val lidarr = standIn { _, reply -> reply.json("""{"version":"2.9.6"}""") }
-        val kept = CopyOnWriteArrayList<String>()
-        val threads = CopyOnWriteArrayList<String>()
-        val session = Core.gateOpen(SignInDoor(service.address, "lidarr-proxy"), "first") {
-            kept += it
-            threads += Thread.currentThread().name
-        }
-        val at = LidarrAt(lidarr.address, "the-key", session)
-
-        assertEquals(Outcome.Got("2.9.6"), Core.lidarrVersion(at))
-        assertEquals(listOf("first-next"), kept.toList())
-        assertEquals("Bearer pass-for-access-of-first", lidarr.asked.last().header("Authorization"))
-        assertEquals("the-key", lidarr.asked.last().header("X-Api-Key"))
-        assertEquals("grant_type=refresh_token&refresh_token=first&client_id=nexus-music", service.asked.first().body)
-
-        assertEquals(Outcome.Got("2.9.6"), Core.lidarrVersion(at))
-        assertEquals(listOf("first-next", "first-next-next"), kept.toList())
-        assertTrue("$threads", threads.all { it.startsWith("requests-look-") })
-
-        // The service stops honouring it: there is nothing left to keep, and the library says so.
-        refusing.set(true)
-        assertEquals(Outcome.Failed("Your sign-in to Lidarr has ended. In Settings, under Requests, sign in with your browser again."), Core.lidarrVersion(at))
-        assertEquals("", kept.last())
-        // Closed, it hands back what it holds (nothing, now), and is no longer a way through.
-        assertEquals("", Core.gateClose(session))
-        assertEquals(Outcome.Failed("Lidarr is behind a sign-in. In Settings, under Requests, sign in with your browser."), Core.lidarrVersion(at))
-    }
-
-    @Test
-    fun `a sign-in closed with a token hands back the newest`() = runBlocking {
-        val service = standIn { asked, reply ->
-            if ("grant_type=refresh_token" in asked.body) reply.json("""{"access_token":"a","refresh_token":"second","expires_in":300}""") else reply.json("""{"access_token":"p","expires_in":300}""")
-        }
-        val lidarr = standIn { _, reply -> reply.json("""{"version":"2.9.6"}""") }
-        val door = SignInDoor(service.address, "lidarr-proxy")
-        val session = Core.gateOpen(door, "first") {}
-        Core.lidarrVersion(LidarrAt(lidarr.address, "k", session)).got()
-        assertEquals("second", Core.gateClose(session))
-        // Handing it back to the service, as the Windows app does at sign-out.
-        Core.gateGiveUp(door, "second")
-        val revoke = service.asked.last()
-        assertEquals("POST /application/o/revoke/", revoke.line)
-        assertEquals("token=second&client_id=nexus-music", revoke.body)
-    }
-
     // ---- threads, and what going wrong looks like ---------------------------------------------------
 
     @Test
@@ -1024,7 +669,7 @@ class CoreHttpTest {
             reply.json("""{"version":"2.9.6"}""")
         }
         val busy = Outcome.Failed("The app is busy with other requests. Try again in a moment.")
-        fun look() = async(Dispatchers.Default) { Core.lidarrVersion(LidarrAt(server.address, "k")) }
+        fun look() = async(Dispatchers.Default) { Core.wireProbe(Core.Probe(url = server.address)) }
         fun change() = async(Dispatchers.Default) { Core.wireProbe(Core.Probe(method = "PUT", url = server.address, body = "{}"), changing = true) }
         // Four are being answered...
         val looking = (1..CoreHttp.LOOKING).map { look() }
@@ -1033,7 +678,7 @@ class CoreHttpTest {
         val waiting = (1..CoreHttp.LOOKING_WAITING).map { look() }
         delay(500)
         val began = System.nanoTime()
-        assertEquals(busy, withTimeout(5_000) { Core.lidarrVersion(LidarrAt(server.address, "k")) })
+        assertEquals(busy, withTimeout(5_000) { Core.wireProbe(Core.Probe(url = server.address)) })
         assertTrue((System.nanoTime() - began) / 1_000_000 < 1_000)
         // The same for changes: two under way, eight waiting.
         val changing = (1..CoreHttp.CHANGING).map { change() }
@@ -1049,21 +694,7 @@ class CoreHttpTest {
         assertTrue((looking + waiting).awaitAll().all { it == Outcome.Got("2.9.6") })
         assertEquals(10, (changing + changes).awaitAll().count { it is Outcome.Got })
         // And then there is room again.
-        assertEquals(Outcome.Got("2.9.6"), Core.lidarrVersion(LidarrAt(server.address, "k")))
-    }
-
-    @Test
-    fun `something thrown on the phone's side of a request is the library's failure, and nothing is left behind`() {
-        val server = standIn { _, reply -> reply.json("""{"version":"2.9.6"}""") }
-        // Not an ordinary failure, which the phone's side answers in words itself: an error
-        // that goes straight up through it, into the library.
-        CoreHttp.unsent = { throw StackOverflowError("thrown on purpose, with the-key in its words") }
-        val failed = runBlocking { Core.lidarrVersion(LidarrAt(server.address, "the-key")) }
-        assertEquals(Outcome.Failed("Couldn't reach Lidarr. The app couldn't make the request."), failed)
-        // Nothing was left waiting in the Java machine to be thrown at the next call.
-        CoreHttp.unsent = { null }
-        assertEquals(Outcome.Got("2.9.6"), runBlocking { Core.lidarrVersion(LidarrAt(server.address, "the-key")) })
-        assertEquals("still here", Core.echo("still here"))
+        assertTrue(Core.wireProbe(Core.Probe(url = server.address)) is Outcome.Got)
     }
 
     @Test

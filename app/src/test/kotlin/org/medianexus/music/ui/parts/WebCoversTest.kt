@@ -23,7 +23,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
-import org.medianexus.music.requests.RequestsBuild
 
 /**
  * Covers that are web addresses (albums and artists not in the library): **where the loader
@@ -59,7 +58,6 @@ class WebCoversTest {
     fun stop() {
         server.close()
         other.close()
-        RequestsBuild.forTests = null
     }
 
     /** The rule, but the stand-in's own address passes for a public site; the music
@@ -184,7 +182,7 @@ class WebCoversTest {
     }
 
     @Test
-    fun offlineOrWithRequestsOffNothingIsFetchedButWhatIsKeptIsShown() = runBlocking {
+    fun forbiddenFetchesStillShowTheCachedCover() = runBlocking {
         server.enqueue(pictureReply())
         val covers = covers()
         val address = "$site/front-250"
@@ -336,15 +334,4 @@ class WebCoversTest {
         assertEquals(2, server.requestCount)
     }
 
-    @Test
-    fun withoutRequestsInTheBuildNothingOfWebCoversIsRegistered() {
-        RequestsBuild.forTests = false
-        val off = coil3.ComponentRegistry.Builder()
-        assertFalse(off.addWebCovers(folder.newFolder(), { null }, { false }))
-        assertEquals(0, off.build().fetcherFactories.size)
-        RequestsBuild.forTests = true
-        val on = coil3.ComponentRegistry.Builder()
-        assertTrue(on.addWebCovers(folder.newFolder(), { null }, { false }))
-        assertEquals(1, on.build().fetcherFactories.size)
-    }
 }

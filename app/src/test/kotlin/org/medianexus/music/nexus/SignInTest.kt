@@ -42,10 +42,6 @@ import org.medianexus.music.core.StandIn
 import org.medianexus.music.graph
 import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.await
-import org.medianexus.music.requests.RequestsNow
-import org.medianexus.music.requests.RequestsRoute
-import org.medianexus.music.requests.RequestsSettings
-import org.medianexus.music.requests.RequestsSecrets
 import org.medianexus.music.requests.ServerBatch
 import org.medianexus.music.store.SecretBox
 import org.robolectric.RobolectricTestRunner
@@ -498,7 +494,7 @@ class SignInTest {
     }
 
     @Test
-    fun statsAreCachedOnlyForTheirLifeAndDeletionWaitsForTheJournal() {
+    fun overviewClearsOnFailureAndDeletionWaitsForTheJournal() {
         val graph = plainGraph()
         standIn.signIn(app)
         val nexus = graph.nexus!!
@@ -510,8 +506,11 @@ class SignInTest {
         val localHistory = File(account.account.dirs.data, "history.json")
         until { localHistory.takeIf(File::isFile) }
         var allowDeletion = false
+        val failing = java.util.concurrent.atomic.AtomicBoolean(false)
         standIn.answer = { request ->
             when (request.url.encodedPath) {
+                "/nexus/api/events/overview" -> if (failing.get()) mockwebserver3.MockResponse.Builder().code(503).build()
+                    else standIn.feature("overview")
                 "/nexus/api/events/stats" -> standIn.feature("stats")
                 "/nexus/api/grant" -> standIn.feature(if (allowDeletion) "granted" else "wrong_login")
                 "/nexus/api/delete-listening-data" -> standIn.feature("signed_out", life = 2)
@@ -519,15 +518,19 @@ class SignInTest {
             }
         }
         runBlocking {
-            val read = nexus.listening.read(scope) as ListeningResult.Done
-            assertEquals(0uL, read.value.starts)
-            assertEquals(read.value, nexus.listening.cached(scope))
+            val read = nexus.listening.read(scope, 0) as ListeningResult.Done
+            assertEquals(2L, read.value.starts)
+            assertEquals(listOf("1" to "minute listened", "2" to "song starts", "2" to "different songs", "1" to "artist"), read.value.figures)
+            assertEquals(read.value, nexus.listening.pages.value[0]?.stats)
+            failing.set(true)
+            assertTrue(nexus.listening.read(scope, 0) is ListeningResult.Error)
+            assertNull(nexus.listening.pages.value[0]?.stats)
+            failing.set(false)
             graph.settings.update { it.copy(offline = true) }
             withTimeout(30_000) { nexus.appSession.first { it?.offline == true } }
-            val before = standIn.asked.count { it == "POST /nexus/api/events/stats" }
-            assertTrue(nexus.listening.read(scope) is ListeningResult.Error)
-            assertEquals(before, standIn.asked.count { it == "POST /nexus/api/events/stats" })
-            assertEquals(read.value, nexus.listening.cached(scope))
+            val before = standIn.asked.count { it == "POST /nexus/api/events/overview" }
+            assertTrue(nexus.listening.read(scope, 0) is ListeningResult.Error)
+            assertEquals(before, standIn.asked.count { it == "POST /nexus/api/events/overview" })
             graph.settings.update { it.copy(offline = false) }
             withTimeout(30_000) { nexus.appSession.first { it?.offline == false } }
             assertEquals(ListeningResult.Error("That password didn't match. Try again."), nexus.listening.delete(scope, "wrong password"))
@@ -536,8 +539,8 @@ class SignInTest {
             val deleted = nexus.listening.delete(scope, PASSWORD) as ListeningResult.Done
             assertEquals("2", deleted.value.life.toString())
             assertEquals("2", graph.recording.scope()?.life?.content)
-            assertNull(nexus.listening.cached(scope))
-            assertEquals(0uL, nexus.listening.cached(deleted.value)?.starts)
+            assertEquals(deleted.value, nexus.listening.pages.value[0]?.scope)
+            assertEquals(0L, nexus.listening.pages.value[0]?.stats?.starts)
             assertTrue(account.recentlyPlayed.state.value.isEmpty())
             assertFalse(localHistory.exists())
         }
@@ -618,111 +621,54 @@ class SignInTest {
     }
 
     @Test
-    fun requestsOnlyUseDirectAfterTheCheckedUnconfiguredStatus() {
+    fun requestsRetainTheLastDecisionDuringAnOutageAndRevokeTheOldEndpoint() {
         val graph = plainGraph()
         standIn.signIn(app)
-        val nexus = graph.nexus!!
-        until { nexus.appSession.value?.takeIf { it.verified } }
+        val person = until { graph.nexus!!.appSession.value?.takeIf { it.verified }?.scope?.person }
         val results = java.util.concurrent.atomic.AtomicReference("requests_ready")
+        val probes = java.util.concurrent.atomic.AtomicInteger()
         standIn.answer = { request ->
             if (request.url.encodedPath == "/nexus/api/requests") {
-                if (results.get() == "failure") mockwebserver3.MockResponse.Builder().code(503).build()
-                else standIn.feature(results.get())
+                val kind = results.get()
+                probes.incrementAndGet()
+                if (kind == "failure") mockwebserver3.MockResponse.Builder().code(503).build()
+                else standIn.feature(kind)
             } else standIn.there(request)
         }
         val router = graph.requestsRouter
-        fun select(kind: String, next: (org.medianexus.music.requests.RequestsRoute) -> Boolean) = runBlocking {
-            val previous = router.route.value
+        assertFalse(router.access.value.showsRequests)
+        assertEquals(0, probes.get())
+        graph.resumed.value = true
+        val ready = until { router.forPerson(person) }
+        assertTrue(router.access.value.reachable)
+        fun select(kind: String, observation: String) {
             results.set(kind)
             router.refresh()
-            withTimeout(30_000) { router.route.first { it !== previous && next(it) } }
+            until { router.access.value.takeIf { it.observation == observation } }
         }
-        val usable: (org.medianexus.music.requests.RequestsRoute) -> Boolean = { it is org.medianexus.music.requests.RequestsRoute.Usable }
-        val refused: (org.medianexus.music.requests.RequestsRoute) -> Boolean = { it is org.medianexus.music.requests.RequestsRoute.Unavailable }
-        select("requests_ready", usable)
-        assertNull(router.directEndpoint())
-        select("requests_unconfigured", usable)
-        assertTrue(router.directEndpoint() != null)
-        select("requests_off", refused)
-        assertNull(router.directEndpoint())
-        select("requests_unconfigured", usable)
-        select("requests_denied", refused)
-        assertNull(router.directEndpoint())
-        select("requests_unconfigured", usable)
-        select("failure", refused)
-        assertNull(router.directEndpoint())
-        select("requests_unconfigured", usable)
-        graph.settings.update { it.copy(offline = true) }
-        runBlocking { withTimeout(30_000) { nexus.appSession.first { it?.offline == true } } }
-        assertNull(router.directEndpoint())
-    }
-
-    @Test
-    fun directLidarrReadRecoversWhenAKeptConnectionCloses() {
-        val graph = plainGraph()
-        standIn.signIn(app)
-        until { graph.nexus!!.appSession.value?.takeIf { it.verified } }
-        standIn.answer = { request ->
-            if (request.url.encodedPath == "/nexus/api/requests") standIn.feature("requests_unconfigured")
-            else standIn.there(request)
-        }
-        graph.requestsRouter.refresh()
-        assertTrue(until { graph.requestsRouter.directEndpoint() }.active())
-        val drop = CountDownLatch(1)
-        val closed = CountDownLatch(1)
-        val attempts = AtomicInteger()
-        StandIn { request, reply ->
-            if (request.target == "/warm") {
-                reply.raw("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                if (drop.await(5, TimeUnit.SECONDS)) reply.out.close()
-                closed.countDown()
-            } else reply.json("{}")
-        }.use { lidarr ->
-            CoreHttp.dress = { builder ->
-                builder.addNetworkInterceptor { chain ->
-                    if (chain.request().url.encodedPath == "/requests-list" && attempts.incrementAndGet() == 1) {
-                        drop.countDown()
-                        check(closed.await(5, TimeUnit.SECONDS))
-                    }
-                    chain.proceed(chain.request())
-                }
-            }
-            try {
-                runBlocking {
-                    assertTrue(Core.wireProbe(Core.Probe(url = "${lidarr.address}/warm"), false) is Outcome.Got)
-                    assertTrue(Core.wireProbe(Core.Probe(url = "${lidarr.address}/requests-list"), false) is Outcome.Got)
-                }
-                assertEquals(2, attempts.get())
-            } finally {
-                drop.countDown()
-                CoreHttp.dress = {}
-            }
-        }
-    }
-
-    @Test
-    fun signingOutOnTheServerRouteForgetsTheReleasedLidarrSecrets() {
-        val graph = plainGraph()
-        standIn.signIn(app)
-        val nexus = graph.nexus!!
-        until { nexus.appSession.value?.takeIf { it.verified } }
-        val account = until { graph.accounts.state.value }
-        val dir = File(app.noBackupFilesDir, "requests/${account.account.key}")
-        val secrets = RequestsSecrets(dir, object : SecretBox {
-            override fun seal(plain: ByteArray) = plain
-            override fun open(sealed: ByteArray) = sealed
-        }, account.account.server, account.account.username)
-        assertTrue(secrets.keepKey("http://127.0.0.1:9130", "a test key"))
-        assertTrue(secrets.keepToken("http://127.0.0.1:9131", "a test token"))
-        standIn.answer = { request ->
-            if (request.url.encodedPath == "/nexus/api/requests") standIn.feature("requests_ready")
-            else standIn.there(request)
-        }
-        graph.requestsRouter.refresh()
-        until { (account.requestsNow.value as? RequestsNow.On)?.takeIf { it.server } }
-        assertTrue(secrets.exist())
-        nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
-        until { Unit.takeUnless { secrets.exist() } }
+        select("requests_away", "unavailable")
+        assertTrue(router.access.value.showsRequests)
+        assertFalse(ready.active())
+        assertEquals(ready, router.access.value.endpoint)
+        select("requests_ready", "server")
+        assertEquals(ready, router.forPerson(person))
+        select("requests_unconfigured", "disabled")
+        assertFalse(router.access.value.showsRequests)
+        assertTrue(router.access.value.disabled)
+        select("failure", "unavailable")
+        assertTrue(router.access.value.disabled)
+        select("requests_ready", "server")
+        assertFalse(ready.active())
+        val current = until { router.forPerson(person) }
+        graph.resumed.value = false
+        assertFalse(current.active())
+        val parked = probes.get()
+        router.refresh()
+        Thread.sleep(250)
+        assertEquals(parked, probes.get())
+        graph.resumed.value = true
+        until { probes.get().takeIf { it == parked + 1 } }
+        assertEquals(current, router.forPerson(person))
     }
 
     @Test
@@ -737,7 +683,7 @@ class SignInTest {
         }
         val error = ListeningResult.Error("Your Nexus server couldn't complete this action. Try again.")
         runBlocking {
-            assertEquals(error, nexus.listening.read(malformed))
+            assertEquals(error, nexus.listening.read(malformed, 0))
             assertEquals(error, nexus.listening.delete(malformed, PASSWORD))
         }
         assertEquals(scope, nexus.appSession.value?.scope)
@@ -768,61 +714,25 @@ class SignInTest {
                 }
             }
         }
+        graph.resumed.value = true
         graph.requestsRouter.refresh()
-        val route = until { (graph.requestsRouter.route.value as? RequestsRoute.Usable)?.takeUnless { it.direct } }
+        val route = until { graph.requestsRouter.access.value.endpoint?.takeIf { it.active() } }
         val dir = java.nio.file.Files.createTempDirectory("nexus-batch-restart").toFile()
         try {
             runBlocking {
-                assertTrue(ServerBatch(dir).show(route.status, "First Artist | First Album | First Song", true) != null)
+                assertTrue(ServerBatch(dir).show(route, "First Artist | First Album | First Song", true) != null)
                 assertEquals(1, begins.size)
                 val reopened = ServerBatch(dir)
-                assertEquals("The phone couldn't confirm the previous batch number.", reopened.show(route.status, null, false))
+                assertEquals("The phone couldn't confirm the previous batch number.", reopened.show(route, null, false))
                 assertEquals(1, begins.size)
                 assertEquals("The previous batch finished. Send the changed batch again.",
-                    reopened.show(route.status, "Other Artist | Other Album | Other Song", false))
+                    reopened.show(route, "Other Artist | Other Album | Other Song", false))
                 assertEquals(2, begins.size)
                 assertEquals(begins[0], begins[1])
                 assertTrue(dir.listFiles()!!.single().readText().contains("\"job\":9"))
             }
         } finally {
             dir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun signingOutOfDirectRequestsRevokesTheRememberedBrowserToken() {
-        val graph = plainGraph()
-        standIn.signIn(app)
-        val nexus = graph.nexus!!
-        until { nexus.appSession.value?.takeIf { it.verified } }
-        val account = until { graph.accounts.state.value }
-        val dir = File(app.noBackupFilesDir, "requests/${account.account.key}")
-        val secrets = RequestsSecrets(dir, object : SecretBox {
-            override fun seal(plain: ByteArray) = plain
-            override fun open(sealed: ByteArray) = sealed
-        }, account.account.server, account.account.username)
-        val revokedAfterSignOut = java.util.concurrent.atomic.AtomicReference<Boolean>()
-        StandIn { _, reply ->
-            revokedAfterSignOut.set(nexus.appSession.value == null)
-            reply.json("{}")
-        }.use { service ->
-            val settings = RequestsSettings(address = service.address, service = service.address, client = "fixture", signedIn = "Tester")
-            account.account.dirs.data.mkdirs()
-            File(account.account.dirs.data, "requests.json").writeText(Json.encodeToString(RequestsSettings.serializer(), settings))
-            val token = "direct-test-token"
-            assertTrue(secrets.keepToken(Core.servicePlace(service.address)!!, token))
-            standIn.answer = { request ->
-                if (request.url.encodedPath == "/nexus/api/requests") standIn.feature("requests_unconfigured")
-                else standIn.there(request)
-            }
-            graph.requestsRouter.refresh()
-            until { graph.requestsRouter.directEndpoint() }
-            until { (account.requestsNow.value as? RequestsNow.Off) }
-            nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
-            assertTrue(service.awaitAsked { it.line == "POST /application/o/revoke/" })
-            until { Unit.takeUnless { secrets.exist() } }
-            assertTrue(until { revokedAfterSignOut.get() })
-            assertTrue(service.asked.single().body.contains("token=$token"))
         }
     }
 

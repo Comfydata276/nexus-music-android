@@ -291,6 +291,33 @@ class PlayLog(
         persist()
     }
 
+    /** Drop local listening history at a confirmed history-life change. */
+    internal suspend fun erase() {
+        ready.await()
+        writing.withLock {
+            withContext(io) {
+                synchronized(this@PlayLog) {
+                    size = 0
+                    names.fill(null)
+                    nameCount = 0
+                    nameRefs.clear()
+                    base = 0
+                    written = 0
+                    lines = 0
+                    rewrite = false
+                    unreadable = false
+                    asidesRead = emptyList()
+                    asideHere = aside
+                    joining = false
+                    good = 0
+                    newlineWanted = false
+                    current.value = Plays.EMPTY
+                }
+                if (!removeCopies(file)) note("The local play history couldn't be removed.")
+            }
+        }
+    }
+
     /**
      * Closes the log: no play is taken from now on, everything it holds is written, and then
      * the file is let go for the next log (see the class's note). Returns at once; what it
@@ -622,6 +649,21 @@ class PlayLog(
         private val writer = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private val locks = HashMap<String, Mutex>()
+
+        internal suspend fun forget(dir: File, io: CoroutineDispatcher): Boolean {
+            val file = File(dir, "plays.log")
+            return lockFor(file).withLock { withContext(io) { removeCopies(file) } }
+        }
+
+        private fun removeCopies(file: File): Boolean {
+            val candidates = file.parentFile?.listFiles { item ->
+                item.name == file.name || item.name.startsWith("${file.name}.") ||
+                    (item.name.startsWith(".${file.name}.") && item.name.endsWith(".tmp"))
+            }.orEmpty()
+            var removed = true
+            for (copy in candidates) if (!copy.delete() && copy.exists()) removed = false
+            return removed
+        }
 
         private fun lockFor(file: File): Mutex = synchronized(locks) { locks.getOrPut(file.absolutePath) { Mutex() } }
 

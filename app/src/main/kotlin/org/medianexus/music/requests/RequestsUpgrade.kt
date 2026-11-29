@@ -33,8 +33,10 @@ internal class RequestsUpgrade(
 
     suspend fun run() = onDisk {
         val before = read()
-        pending.value = before.notices
-        if (before.complete) return@onDisk
+        if (before.complete) {
+            pending.value = before.notices
+            return@onDisk
+        }
         val accounts = children(File(files, "accounts")).filter(File::isDirectory)
         val next = before.notices.toMutableMap()
         for (account in accounts) {
@@ -43,7 +45,6 @@ internal class RequestsUpgrade(
         }
         val prepared = State(notices = next)
         if (prepared != before) keep(prepared)
-        pending.value = next
 
         val credentials = File(privateFiles, "requests")
         if (credentials.exists() && !credentials.deleteRecursively()) throw IOException()
@@ -56,6 +57,7 @@ internal class RequestsUpgrade(
         val covers = File(cache, "web-covers")
         if (covers.exists() && !covers.deleteRecursively()) throw IOException()
         keep(prepared.copy(complete = true))
+        pending.value = next
     }
 
     suspend fun acknowledge(account: String) = onDisk {

@@ -18,6 +18,7 @@ use nexus_core::nexus::account::{
     NotSignedIn, Notice, PasswordChanged, Person, Receipt, Refusal, Reply, Session, SessionId, SignInAnswer, SignOutNote, SignOutSecret, SignedIn,
     SignedOut, Stamp, StampTag,
 };
+use nexus_core::nexus::events;
 use nexus_core::nexus::proto::{BackendId, Hello, SPEAKS, Version};
 
 use crate::call_private;
@@ -98,8 +99,12 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
     call_private(env, input, |given: StandInIn| {
         let count = given.music.as_ref().map(|music| music.count).unwrap_or(given.count);
         match given.kind.as_str() {
-            "hello" => {
-                let hello = Hello::for_accounts(Version::parse("0.2.0").ok_or(BAD)?, BackendId::from_hex(&given.backend).ok_or(BAD)?, SPEAKS);
+            "hello" | "hello_overview" => {
+                let version = Version::parse("0.2.0").ok_or(BAD)?;
+                let backend = BackendId::from_hex(&given.backend).ok_or(BAD)?;
+                let hello = if given.kind == "hello_overview" {
+                    Hello::new(version, backend, SPEAKS, &["accounts", events::stats::CAPABILITY]).ok_or(BAD)?
+                } else { Hello::for_accounts(version, backend, SPEAKS) };
                 Ok(StandInOut { status: 200, body: hello.to_json().into_bytes() })
             }
             "signed_in" => reply!((|| {
@@ -134,6 +139,15 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 Refusal::TooManyTries(account::Wait::new(12).ok_or(BAD)?),
             ))),
             "password_changed" => reply!((|| Some(Reply::Done { result: PasswordChanged {}, receipt: receipt(&given, count)? }))()),
+            "overview" | "overview_empty" => reply!((|| {
+                let result = if given.kind == "overview" {
+                    events::stats::Overview {
+                        starts: 2, unique_songs: 2, unique_artists: 1, heard_ms: 76_000,
+                        ..Default::default()
+                    }
+                } else { events::stats::Overview::default() };
+                Some(Reply::Done { result, receipt: receipt(&given, count)? })
+            })()),
             "stats" => reply!((|| {
                 let result = nexus_core::nexus::events::StatsPage {
                     starts: 0, recent: Vec::new(), next: None, account_revision: Some(1),

@@ -34,16 +34,14 @@ class Accounts internal constructor(
             states.collect { now ->
                 val before = current.value
                 if (now is SessionState.SignedIn) {
-                    // (At once: an account's music waits for nothing. What an earlier
-                    // sign-in left of its requests is finished behind it, by what owns
-                    // them: see `requests/RequestsOwners`.)
                     if (before?.api !== now.api) {
                         before?.close()
                         current.value = make(now)
                     }
                 } else if (before != null) {
+                    val closing = before.close()
+                    if (now is SessionState.SignedOut) closing.join()
                     current.value = null
-                    before.close()
                 }
             }
         }

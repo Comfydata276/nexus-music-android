@@ -366,9 +366,12 @@ class Session(
                 notices.post(Notice.SignInNotKept)
             }
         }
+        // The outgoing graph has drained the older local play log before it detaches.
+        awaitDetached()
+        if (dirs != null && !org.medianexus.music.store.PlayLog.forget(dirs.data, io)) {
+            notices.post(Notice.SignInNotKept)
+        }
         if (leaveOffline && settings.value.offline) {
-            // Leaving Offline starts network watchers. They need the outgoing account gone.
-            awaitDetached()
             settings.update { it.copy(offline = false) }
         }
     }

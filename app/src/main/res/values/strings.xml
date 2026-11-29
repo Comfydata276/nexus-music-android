@@ -105,8 +105,6 @@
     <!-- Ends the shared library's sentence when a request was not sent: "Couldn't reach Lidarr. Offline mode is on." -->
     <string name="requests_offline">Offline mode is on.</string>
     <!-- The notification shown while a sign-in for requests waits for the browser (requests/SignInService). -->
-    <string name="requests_sign_in_channel">Signing in for requests</string>
-    <string name="requests_sign_in_waiting">Waiting for you to sign in in your browser</string>
     <!-- The same, while the app signs in to the Nexus server (nexus/Nexus.kt's sign-in under way). -->
     <string name="nexus_sign_in_channel">Signing in</string>
     <string name="nexus_sign_in_waiting">Signing in to your Nexus server</string>
@@ -771,45 +769,8 @@
     <string name="mix_words_years">%1$d to %2$d</string>
     <string name="mix_words_added">added %1$s</string>
     <string name="mix_words_any_song">Any song, %1$s</string>
-    <string name="your_stats">Your stats</string>
-    <string name="stats_detail">What you\'ve played most</string>
-    <string name="stats_today">Today</string>
-    <string name="stats_week">This week</string>
-    <string name="stats_month">This month</string>
-    <string name="stats_all">All time</string>
-    <string name="stats_everything">Everything</string>
-    <string name="stats_3_months">Last 3 months</string>
-    <string name="stats_6_months">Last 6 months</string>
-    <string name="stats_12_months">Last 12 months</string>
-    <string name="stats_note_everything">“Everything” goes by your server\'s count of each song\'s plays, which takes in every app you\'ve listened with. The shorter stretches of time, and the playlists, go by the plays Nexus Music itself has counted, which start on %1$s.</string>
-    <string name="stats_note_before">Plays here are the ones Nexus Music has counted, which start on %1$s. “All time” uses your server\'s own count, which takes in every app.</string>
-    <string name="stats_empty_today">Nothing played yet today. Songs show up here once you\'re half way through them.</string>
-    <string name="stats_empty_week">Nothing played yet this week.</string>
-    <string name="stats_empty_month">Nothing played yet this month.</string>
-    <string name="stats_empty_all">Nothing has been played yet.</string>
-    <string name="stats_empty_other">Nothing was played in this time.</string>
-    <string name="stats_hours_listened">hours listened</string>
-    <string name="stats_minute_listened">minute listened</string>
-    <string name="stats_minutes_listened">minutes listened</string>
-    <string name="stats_song_played">song played</string>
-    <string name="stats_songs_played">songs played</string>
-    <string name="stats_different_song">different song</string>
-    <string name="stats_different_songs">different songs</string>
-    <string name="stats_artist">artist</string>
-    <string name="stats_artists">artists</string>
-    <string name="stats_play">%1$s play</string>
-    <string name="stats_plays">%1$s plays</string>
-    <string name="stats_album_plays">%1$s • %2$s</string>
-    <string name="stats_top_artists">Top artists</string>
-    <string name="stats_top_songs">Top songs</string>
-    <string name="stats_top_albums">Top albums</string>
-    <string name="stats_top_genres">Top genres</string>
-    <string name="stats_top_playlists">Top playlists</string>
-    <string name="stats_figure">%1$s %2$s</string>
 
-    <!-- Requests (M7b): asking Lidarr for music that isn't in the library. The words here are the
-         Windows app's own (its pages and settings); every sentence that comes back from the shared
-         library (a caption, a question, how something went) is shown as it comes and is not here. -->
+    <!-- Requests navigation and controls. -->
     <string name="requests">Requests</string>
     <string name="request">Request</string>
     <string name="add_artist">Add artist</string>
@@ -824,38 +785,8 @@
     <string name="take_off_the_list">Take off the list</string>
     <string name="artists_you_might_like">Artists you might like</string>
     <string name="like_named">Like %1$s</string>
-    <string name="requests_on">Ask for music that isn\'t in your library</string>
-    <string name="requests_on_detail">For people who run Lidarr beside their music server. Search gains a “Not in your library” section; asking for something there puts it on Lidarr\'s list, and the Requests page shows what\'s on its way. Songs and track lists are looked up at MusicBrainz, which is sent what you search for. How much each is played comes from ListenBrainz, which is told which artists and songs came up.</string>
-    <string name="requests_singles">Singles and EPs too</string>
-    <string name="requests_singles_detail">A song that never came out on an album is offered on its single or EP, and artists\' pages list those as well. Asking for one has Lidarr list that artist\'s singles and EPs alongside their albums; only what you ask for is fetched.</string>
-    <string name="lidarr_address">Lidarr\'s address</string>
-    <string name="lidarr_address_hint">https://lidarr.example.org</string>
-    <string name="lidarr_key">API key</string>
-    <string name="lidarr_key_label">Lidarr API key</string>
-    <string name="lidarr_key_hint">In Lidarr: Settings, General</string>
-    <string name="requests_connect">Connect</string>
-    <string name="sign_in_with_browser">Sign in with browser</string>
-    <!-- Windows: "… This PC keeps a token …". -->
-    <string name="requests_signed_in_as">Signed in as %1$s at %2$s. This phone keeps a token from that sign-in, not your password.</string>
-    <string name="requests_signed_in_at">Signed in at %1$s. This phone keeps a token from that sign-in, not your password.</string>
-    <!-- The phone's own, until the library has its sentences for these (at the next pin move). -->
-    <string name="requests_kept_unreadable">What this phone keeps about requests couldn\'t be read. It has been left as it is, and nothing here can be changed until the app can read it.</string>
-    <string name="requests_sign_in_note">You sign in on its own page, in your browser. Your password isn\'t typed into this app or kept by it.</string>
     <string name="diagnostics_send">Send diagnostics to your Nexus server</string>
     <string name="diagnostics_send_detail">Sends app and Android versions, settings, timings and counts of what went wrong.</string>
-    <string name="nexus_stats_detail">Recent plays and listening counts from your Nexus account on every device.</string>
-    <string name="nexus_show_stats">Show stats</string>
-    <string name="nexus_stats_getting">Getting your stats…</string>
-    <string name="nexus_stats_empty">No recent plays yet.</string>
-    <string name="nexus_stats_waiting">Waiting to check your Nexus server…</string>
-    <string name="nexus_stats_unavailable">Your stats are unavailable right now.</string>
-    <string name="nexus_stats_offline">You\'re offline. Turn off Offline mode to refresh your stats.</string>
-    <string name="nexus_recent_plays">Recent plays</string>
-    <plurals name="nexus_song_starts">
-        <item quantity="one">%1$s song start across your devices</item>
-        <item quantity="other">%1$s song starts across your devices</item>
-    </plurals>
-    <string name="nexus_history_delete_open">Delete history…</string>
     <string name="nexus_history_delete_title">Delete my listening history</string>
     <string name="nexus_history_delete_detail">This deletes the listening and app activity your Nexus server recorded for this account across all your devices, including search words. You can\'t undo it.</string>
     <string name="nexus_history_delete_copies">Nightly backups can retain this history for seven nights. Your server\'s admin may also have an earlier copy.</string>
@@ -863,19 +794,15 @@
     <string name="nexus_history_password">Nexus password</string>
     <string name="nexus_history_delete">Delete history</string>
     <string name="nexus_history_deleting">Deleting…</string>
-    <string name="nexus_history_deleted">Your listening history was deleted.</string>
     <string name="nexus_batch_open">Request a batch…</string>
     <string name="nexus_batch_request">Request a batch</string>
     <string name="nexus_batch_lines">Songs to request</string>
     <string name="nexus_batch_detail">Enter each song on its own line as Artist | Album | Song. Leave Album empty if you only know the song.</string>
     <string name="nexus_batch_send">Request</string>
-    <string name="nexus_requests_server">Your Nexus server handles requests for music.</string>
-    <string name="nexus_requests_setup">Requests are switched off. Turn them on in Settings.</string>
     <string name="nexus_records_title">What this server records</string>
     <string name="nexus_records_read">Read</string>
     <string name="nexus_records_songs">Your Nexus server records the songs you start, with their titles, artists and albums. It records when you played them, what you played them from, which device played them, how long you listened, and when you skipped, paused or moved within a song.</string>
     <string name="nexus_records_search">It also records the words you type into search, including searches that find nothing, when you open the app, and kinds of errors.</string>
-    <string name="nexus_records_copies">Your server\'s admin can see what you listened to and keep a copy. You can delete your listening history in Account settings. The server keeps its nightly backups for seven nights. Copies already taken stay with whoever took them.</string>
     <string name="nexus_records_diagnostics">This phone also sends Diagnostics unless you turn them off in About. The separate Diagnostics report contains counts and kinds of app activity and errors.</string>
     <string name="nexus_listening_done">Done</string>
     <string name="diagnostics_recording_notice">What your Nexus server records</string>

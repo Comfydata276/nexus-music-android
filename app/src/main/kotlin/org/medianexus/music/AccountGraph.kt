@@ -534,6 +534,7 @@ class AccountGraph(
     internal suspend fun clearRecentlyPlayed(now: org.medianexus.music.nexus.AppScope) {
         if (closed || now.person != account.nexusPerson) return
         recentlyPlayed.erase()
+        playLog.erase()
         recentSync?.scopeChanged(now)
     }
 
@@ -850,14 +851,15 @@ class AccountGraph(
         if (report) scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { runCatching { submit(Pending.Played(songId, atMillis)) } }
     }
 
-    fun close() {
+    fun close(): kotlinx.coroutines.Job {
         closed = true
         synchronized(going) { gone = true }
         if (requestsPagesDelegate.isInitialized()) requestsPages?.close()
         downloads?.release()
         // Everything it holds written, then the file let go for whoever opens it next.
-        playLog.close()
+        val closing = playLog.close()
         scope.cancel()
+        return closing
     }
 
     private companion object {
