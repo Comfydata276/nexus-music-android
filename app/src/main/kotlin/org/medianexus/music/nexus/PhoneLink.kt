@@ -19,6 +19,7 @@ import org.medianexus.music.core.Core
 import org.medianexus.music.core.CoreException
 import org.medianexus.music.net.Song
 import org.medianexus.music.playback.LinkSide
+import org.medianexus.music.playback.PlaybackPress
 import org.medianexus.music.playback.Steered
 import org.medianexus.music.playback.QueuePlace
 
@@ -82,7 +83,7 @@ internal class PhoneLink(
     private val random by lazy { SecureRandom() }
     private val shown = MutableStateFlow<Snapshot?>(null)
     val state = shown.asStateFlow()
-    private var lastRevision: Long? = null
+    private var lastChoice: LinkSide.ChoiceState? = null
     private var lookup = false
     private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
@@ -279,7 +280,7 @@ internal class PhoneLink(
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot)
         val markTurn = (turn.event as? JsonObject)?.keys?.any { it == "mark_finished" || it == "pause_marked" } == true
         val event = if (wanted() || markTurn) turn.event else JsonPrimitive("leave")
-        val revision = capture?.revision
+        val choice = capture?.gate?.choice()
         val input = buildJsonObject {
             put("machine", door.machine)
             put("now_ms", SystemClock.elapsedRealtime())
@@ -287,9 +288,20 @@ internal class PhoneLink(
             put("player", snapshot)
             put("nonces", buildJsonArray { repeat(14) { add(JsonPrimitive(nonce())) } })
             put("choices", buildJsonArray {
-                if (revision != null && lastRevision != null && lastRevision != revision) add(buildJsonObject {
-                    put("who", "nobody")
+                val previous = lastChoice
+                if (choice != null && previous != null && previous != choice) add(buildJsonObject {
+                    val press = choice.press?.takeIf { it != previous.press }?.value
+                    put("who", if (press != null) "here" else "nobody")
                     put("what", "playing")
+                    press?.let {
+                        put("origin", it.origin.name.lowercase())
+                        when (val kind = it.kind) {
+                            PlaybackPress.Kind.Start -> put("press", "start")
+                            PlaybackPress.Kind.Pickup -> put("press", "pickup")
+                            is PlaybackPress.Kind.Transport -> put("transport", kind.command)
+                            is PlaybackPress.Kind.QueueEdit -> put("queue_edit", kind.action)
+                        }
+                    }
                 })
             })
         }
@@ -301,7 +313,7 @@ internal class PhoneLink(
             shown.value = null
             return null
         }
-        lastRevision = port.appliedRevision ?: revision
+        lastChoice = port.appliedChoice ?: choice
         if (this.door !== door) return null
         if (out["ingress_fault"]?.jsonPrimitive?.booleanOrNull == true) {
             android.util.Log.w("NexusLink", "The checked line could not be handed to the link worker.")
@@ -428,7 +440,7 @@ internal class PhoneLink(
         private val songs: Map<String, Song>,
         private val original: JsonObject,
     ) {
-        var appliedRevision: Long? = null
+        var appliedChoice: LinkSide.ChoiceState? = null
             private set
 
         @Keep
@@ -444,7 +456,7 @@ internal class PhoneLink(
                 }
             }
             val updated = applied?.second
-            appliedRevision = updated?.revision
+            appliedChoice = updated?.gate?.choice()
             return buildJsonObject {
                 put("changed", applied?.first ?: LinkSide.REFUSED)
                 put("player", updated?.wire() ?: original)

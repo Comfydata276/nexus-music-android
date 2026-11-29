@@ -40,6 +40,7 @@ internal class LinkSide(
     private var heardQueue: Long? = null
     private var heardAt = Long.MIN_VALUE
     private var soundNotBefore = 0L
+    private var press: ObservedPress? = null
 
     /** True only inside an already judged command. The ordinary mayPlay path still checks
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
@@ -78,6 +79,13 @@ internal class LinkSide(
     fun startAsked(ticket: Long, press: PlaybackPress) {
         if (press.origin.local) {
             choosing = ticket
+            localPress(press)
+        }
+    }
+
+    fun localPress(value: PlaybackPress) {
+        if (!applying && value.origin.local) {
+            press = ObservedPress(numbers.incrementAndGet(), value)
             changed()
         }
     }
@@ -102,6 +110,19 @@ internal class LinkSide(
         val control: Boolean,
         val volumeAllowed: Boolean,
         val choosing: Long?,
+        val press: ObservedPress?,
+    ) {
+        /** Evidence of sound, route permission and Media3's asynchronous bookkeeping
+         * can change after an accepted start. Only a new player choice advances Ways. */
+        fun choice() = ChoiceState(intent, whole, queueRevision, current, playing, shuffle, repeat, volume, press)
+    }
+
+    data class ObservedPress(val number: Long, val value: PlaybackPress)
+
+    data class ChoiceState(
+        val intent: Long, val whole: Long, val queueRevision: Long, val current: Long?,
+        val playing: Boolean, val shuffle: Boolean, val repeat: Int, val volume: Double,
+        val press: ObservedPress?,
     )
 
     private fun gate(): Gate {
@@ -109,7 +130,7 @@ internal class LinkSide(
         return Gate(
             revision(), player.intent, player.whole, queue.revision, uidAt(slot()),
             exo.playWhenReady && !queue.isEmpty, exo.isPlaying && heardQueue == player.whole,
-            queue.shuffle, queue.repeat, volume(), ready(), canSetVolume(), pending,
+            queue.shuffle, queue.repeat, volume(), ready(), canSetVolume(), pending, press,
         )
     }
 

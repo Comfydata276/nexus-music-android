@@ -27,6 +27,19 @@ class SteeredProjectionTest {
     }
 
     @Test
+    fun audioProofAndMedia3AcknowledgementsDoNotOvertakeAnAcceptedStart() {
+        val loaded = LinkSide.Gate(
+            serviceRevision = 3, intent = 4, whole = 5, queueRevision = 6, current = 7,
+            playing = true, sounds = false, shuffle = false, repeat = 0, volume = 0.5,
+            control = true, volumeAllowed = true, choosing = null, press = null,
+        )
+        val sounding = loaded.copy(serviceRevision = 4, sounds = true)
+        assertEquals(loaded.choice(), sounding.choice())
+        assertFalse(loaded.choice() == sounding.copy(intent = 5).choice())
+        assertFalse(loaded.choice() == sounding.copy(current = 8).choice())
+    }
+
+    @Test
     fun theReleasedAndTrialKeysCannotEnableNexusLinking() {
         val released = Json.decodeFromString(Settings.serializer(), """{"linkDevices":true,"jamRelay":"https://example.invalid/"}""")
         assertFalse(released.linkMyDevices)

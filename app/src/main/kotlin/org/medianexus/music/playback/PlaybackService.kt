@@ -1497,6 +1497,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun claimQueue(action: PlaybackPress) {
         if (!action.origin.local) return
+        linkSide?.localPress(action)
         queueTaken = null
         if (player.queue.isEmpty) return
         queueStamp = System.currentTimeMillis() / 1000
