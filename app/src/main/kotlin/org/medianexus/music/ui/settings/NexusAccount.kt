@@ -84,7 +84,8 @@ internal fun NexusAccount(graph: Graph) {
     }
 
     val requests by graph.requestsRouter.access.collectAsStateWithLifecycle()
-    if (requests.disabled && requests.scope?.person == graph.accounts.state.value?.account?.nexusPerson) {
+    val activeAccount by graph.accounts.state.collectAsStateWithLifecycle()
+    if (requests.disabled && requests.scope?.person == activeAccount?.account?.nexusPerson) {
         BasicText(org.medianexus.music.requests.RequestsWords["disabled"], Modifier.padding(vertical = 6.dp),
             style = Theme.type.rowDetail.copy(color = colors.muted))
     }
