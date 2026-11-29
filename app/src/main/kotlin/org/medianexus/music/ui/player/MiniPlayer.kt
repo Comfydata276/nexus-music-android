@@ -33,8 +33,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,7 +67,10 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
     val song by player.song.collectAsStateWithLifecycle()
     val snapshot = linkSnapshot()
     val remote = snapshot?.remote
-    val now = (if (snapshot?.steering != null) remote?.song else song) ?: run {
+    val awaitingFull = snapshot?.awaitingFull == true
+    val waiting = snapshot?.transportWaiting
+    val now = if (snapshot?.steering != null) remote?.song else song
+    if (now == null && !awaitingFull && waiting == null) {
         if (canConnect()) {
             var openDevices by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
             if (openDevices) ConnectSheet { openDevices = false }
@@ -85,7 +90,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
         return
     }
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
-    val playing = remote?.playButtonShowsPause ?: ownPlaying
+    val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
@@ -115,8 +120,8 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .clip(shape)
             .background(colors.overlay)
             .progressLine(
-                if (remote == null) position else androidx.compose.runtime.rememberUpdatedState(remote.positionMs),
-                if (remote == null) duration else androidx.compose.runtime.rememberUpdatedState(remote.durationMs),
+                if (remote == null && !awaitingFull) position else androidx.compose.runtime.rememberUpdatedState(remote?.positionMs ?: 0L),
+                if (remote == null && !awaitingFull) duration else androidx.compose.runtime.rememberUpdatedState(remote?.durationMs ?: 0L),
                 colors.text, colors.track,
             )
             .pointerInput(Unit) {
@@ -158,23 +163,25 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Cover(now.coverArt, Modifier.size(44.dp), CoverShape.ROW)
+            Cover(now?.coverArt.orEmpty(), Modifier.size(44.dp), CoverShape.ROW)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                BasicText(now.title, style = Theme.type.rowTitle.copy(color = colors.text, fontSize = Theme.type.cardTitle.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                BasicText(now?.title ?: stringResource(R.string.nothing_playing), style = Theme.type.rowTitle.copy(color = colors.text, fontSize = Theme.type.cardTitle.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 // What the player is waiting on takes the artist's place for a moment.
-                val status = when {
+                val status = waiting ?: when {
+                    awaitingFull -> stringResource(R.string.link_steering, snapshot.steering.orEmpty())
                     error != null -> error
                     buffering -> stringResource(R.string.buffering)
                     else -> null
                 }
                 BasicText(
-                    status ?: now.artistLabel,
-                    style = Theme.type.rowDetail.copy(color = if (error != null) colors.warm else colors.muted),
+                    status ?: now?.artistLabel.orEmpty(),
+                    modifier = if (waiting == null) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = Theme.type.rowDetail.copy(color = if (error != null && !awaitingFull) colors.warm else colors.muted),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(
+            if (now != null) IconButton(
                 if (liked) R.drawable.ic_heart_fill else R.drawable.ic_heart,
                 stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
                 {
@@ -184,7 +191,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             },
                 tint = if (liked) colors.warm else colors.muted,
             )
-            IconButton(
+            if (now != null || awaitingFull) IconButton(
                 if (playing) R.drawable.ic_pause_fill else R.drawable.ic_play_fill,
                 stringResource(if (playing) R.string.pause else R.string.play),
                 {

@@ -46,6 +46,12 @@ internal class PhoneLink(
         val away get() = wire.text("away").orEmpty()
         val looking get() = wire.text("looking").orEmpty()
         val waiting get() = wire.text("waiting").orEmpty()
+        val awaitingFull get() = controlsRemote && remote == null
+        private val pendingWords get() = if (remote?.stale != false) looking else waiting
+        val playHereWaiting: String?
+            get() = pendingWords.takeIf { controlsRemote && wire["play_here_pending"] == JsonPrimitive(true) }
+        val transportWaiting: String?
+            get() = pendingWords.takeIf { controlsRemote && wire["transport_waiting_for_full"] == JsonPrimitive(true) }
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
     }
@@ -327,6 +333,10 @@ internal class PhoneLink(
         val captured = shown.value ?: return null
         if (!wanted() || !captured.controlsRemote || !live(captured.selected)) return null
         return captured.selectedRow
+    }
+
+    fun playHere() {
+        if (target() != null && shown.value?.playHereWaiting == null) post(JsonPrimitive("play_here"))
     }
 
     private fun remoteAction(event: JsonElement): Boolean {

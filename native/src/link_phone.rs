@@ -409,6 +409,8 @@ impl Phone {
             "route_handle": routing_handle, "route_target": route_target,
             "route_actions": actions(routing), "stale_route_actions": actions(stale_route),
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
+            "play_here_pending": self.device.play_here_pending(),
+            "transport_waiting_for_full": self.device.transport_waiting_for_full(),
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE, "looking": words::LOOKING_FOR_IT, "waiting": words::WAITING_FOR_DEVICE,
         });
@@ -485,7 +487,13 @@ impl Phone {
                         if view.is_some() && captured.is_none() {
                             vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
                         } else {
-                            nonce.map_or_else(Vec::new, |nonce| self.device.press(captured, press, nonce, turn))
+                            nonce.map_or_else(Vec::new, |nonce| {
+                                if origin == PhoneOrigin::App {
+                                    self.device.press_on_player(captured, press, nonce, turn)
+                                } else {
+                                    self.device.press(captured, press, nonce, turn)
+                                }
+                            })
                         }
                     }
                     PhoneAction::TakeOver | PhoneAction::TakeOverAndCountFallback => {
@@ -508,8 +516,13 @@ impl Phone {
                     vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
                 }
             }
-            Event::PlayHere => nonce.and_then(|nonce| self.device.play_here(nonce, turn)).map_or_else(Vec::new, |send|
-                vec![send, LiveEffect::Say(words::moving(Here::Phone.this_lower()))]),
+            Event::PlayHere => {
+                // Two taps can reach the worker before Compose has drawn the waiting button.
+                if self.device.play_here_pending() || self.device.steering().is_none() {
+                    return Vec::new();
+                }
+                nonce.map_or_else(Vec::new, |nonce| self.device.play_here(nonce, turn))
+            }
             Event::FinishWork { work, found } => self.work.remove(work).map_or_else(Vec::new, |id| {
                 let library = Available(found.iter().cloned().collect());
                 self.device.finish(id, &library, &found, turn)
@@ -613,6 +626,138 @@ mod tests {
         link::{bind::MarkedPeer, message::LiveState},
         nexus::{account::Name, line::{self, Payload, ToPeer}, proto::Speaks},
     };
+
+    struct WaitingPhone {
+        phone: Phone,
+        line: LineId,
+        full: line::FromPeer,
+    }
+
+    impl WaitingPhone {
+        fn new() -> Self {
+            let line = LineId { account_generation: 1, line_generation: 1 };
+            let place = |id, name, kind| line::Place {
+                place: PlaceId::from_bytes([id; 16]),
+                device: DeviceId::new(u64::from(id)).unwrap(),
+                name: Name::new(name).unwrap(),
+                kind,
+                speaks: Speaks::new(1, 1).unwrap(),
+            };
+            let own = place(1, "Phone", DeviceKind::Phone);
+            let den = place(2, "Den", DeviceKind::Pc);
+            let ready = |place| line::Ready {
+                place,
+                places: PlaceList::new(vec![own.clone(), den.clone()]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            };
+            let mut phone = Phone::new();
+            phone.device.ready(line, ready(own.place), 0);
+            let mut pc = LiveDevice::new(Here::Pc);
+            pc.ready(line, ready(den.place), 0);
+            let mut pc_player = Player {
+                state: PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), accepts_control: true, ..Default::default() },
+                apply: &|_, _, _, _, _| unreachable!(),
+            };
+            let mut pc_turn = LiveTurn { now_ms: 0, authorized: &|_, _| true, player: &mut pc_player };
+            let mut answer = |ask: ToPeer| {
+                let effects = pc.receive(MarkedPeer::at_ingress(line, ask.forward(&own)), &mut pc_turn);
+                Self::send(&effects).forward(&den)
+            };
+            let target = LivePeer { line, place: den.place, device: den.device };
+            Self::turn(0, |turn| {
+                let ask = phone.device.ask(target, LiveAsk::Look(Want::Brief), Self::nonce(1), turn).unwrap();
+                let brief = answer(Self::send(&[ask]));
+                phone.device.receive(MarkedPeer::at_ingress(line, brief), turn);
+            });
+            let row = phone.rows.remember(target);
+            let choose = Self::turn(1, |turn| phone.act(Event::Choose { row }, Some(Self::nonce(2)), turn));
+            let ask = Self::send(&choose);
+            assert!(matches!(LiveAsk::read(&ask.payload), Some((LiveAsk::Look(Want::Full), _))));
+            Self { phone, line, full: answer(ask) }
+        }
+
+        fn nonce(id: u8) -> Nonce { Nonce::from_bytes([id; 16]) }
+
+        fn turn<T>(now_ms: u64, run: impl FnOnce(&mut LiveTurn<'_>) -> T) -> T {
+            let mut player = Player { state: PlayerState::default(), apply: &|_, _, _, _, _| unreachable!() };
+            run(&mut LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player })
+        }
+
+        fn send(effects: &[LiveEffect]) -> ToPeer {
+            let mut sends = effects.iter().filter_map(|effect| match effect {
+                LiveEffect::Send { peer, .. } => Some(peer.clone()),
+                _ => None,
+            });
+            let send = sends.next().expect("expected an outbound frame");
+            assert!(sends.next().is_none(), "expected only one outbound frame");
+            send
+        }
+
+        fn act(&mut self, event: Event, id: u8) -> Vec<LiveEffect> {
+            Self::turn(2, |turn| self.phone.act(event, Some(Self::nonce(id)), turn))
+        }
+
+        fn release(&mut self, at: u64) -> Vec<LiveEffect> {
+            Self::turn(at, |turn| self.phone.device.receive(MarkedPeer::at_ingress(self.line, self.full.clone()), turn))
+        }
+    }
+
+    #[test]
+    fn waiting_phone_first_play_here_sends_one_queue_ask_on_full() {
+        let mut link = WaitingPhone::new();
+        assert!(link.act(Event::PlayHere, 3).is_empty());
+        let effects = link.release(3);
+        let ask = WaitingPhone::send(&effects);
+        assert_eq!(ask.nonce, WaitingPhone::nonce(3));
+        assert!(matches!(LiveAsk::read(&ask.payload), Some((LiveAsk::Look(Want::Queue), _))));
+        let wire: Vec<_> = effects.into_iter().filter_map(|effect| link.phone.effect(effect)).collect();
+        assert_eq!(wire.len(), 2);
+        assert!(wire[0].get("send").is_some());
+        assert_eq!(wire[1]["say"], words::moving(Here::Phone.this_lower()));
+        assert!(link.release(4).is_empty());
+    }
+
+    #[test]
+    fn waiting_phone_duplicate_play_here_is_ignored() {
+        let mut link = WaitingPhone::new();
+        link.act(Event::PlayHere, 3);
+        assert!(link.act(Event::PlayHere, 4).is_empty());
+        let effects = link.release(3);
+        assert_eq!(WaitingPhone::send(&effects).nonce, WaitingPhone::nonce(3));
+        assert!(effects.iter().all(|effect| !matches!(effect, LiveEffect::Say(words) if words.contains("queued press"))));
+        assert!(link.act(Event::PlayHere, 5).is_empty());
+    }
+
+    #[test]
+    fn waiting_phone_expired_lookup_uses_core_words_and_retires_the_reply() {
+        let mut link = WaitingPhone::new();
+        link.act(Event::PlayHere, 3);
+        let expired = 1 + nexus_core::link::WAIT_MS;
+        let effects = WaitingPhone::turn(expired, |turn| link.phone.device.poll(None, turn));
+        assert!(effects.into_iter().filter_map(|effect| link.phone.effect(effect)).any(|effect|
+            effect["say"] == "1 queued press wasn't sent to Den."));
+        assert!(link.release(expired + 1).is_empty());
+    }
+
+    #[test]
+    fn waiting_phone_transport_and_play_here_share_eight_slots() {
+        let mut link = WaitingPhone::new();
+        for (i, press) in [Press::Shuffle, Press::Toggle, Press::Repeat, Press::Next,
+            Press::Previous, Press::Next, Press::Previous].into_iter().enumerate()
+        {
+            assert!(link.act(Event::Press { view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(press) },
+                3 + i as u8).is_empty());
+        }
+        assert!(link.act(Event::PlayHere, 10).is_empty());
+        let overflow = link.act(Event::Press {
+            view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Toggle),
+        }, 11);
+        assert!(matches!(overflow.as_slice(), [LiveEffect::Say(note)] if note == &words::steering_presses_full("Den")));
+        let ask = WaitingPhone::send(&link.release(3));
+        assert_eq!(ask.nonce, WaitingPhone::nonce(3));
+        assert!(matches!(LiveAsk::read(&ask.payload),
+            Some((LiveAsk::Do { command: Command::Shuffle { on: true }, .. }, _))));
+    }
 
     #[test]
     fn a_local_pause_prompts_the_pc_to_refresh_its_give_stamp() {

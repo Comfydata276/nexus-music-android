@@ -15,6 +15,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -145,8 +146,25 @@ internal fun ConnectSheet(onClose: () -> Unit) {
             if (steering != null) item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
                     BasicText(stringResource(R.string.link_steering, steering), style = Theme.type.rowTitle.copy(color = colors.text))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(stringResource(R.string.link_play_here), onClick = { link.post(JsonPrimitive("play_here")) }, enabled = link.target() != null)
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (snapshot.controlsRemote) {
+                            val playHere = stringResource(R.string.link_play_here)
+                            val waiting = snapshot.playHereWaiting
+                            TextButton(
+                                waiting ?: playHere,
+                                onClick = link::playHere,
+                                modifier = if (waiting == null) Modifier else Modifier.semantics {
+                                    contentDescription = "$playHere · $waiting"
+                                    liveRegion = LiveRegionMode.Polite
+                                },
+                                primary = waiting != null,
+                                enabled = waiting == null,
+                            )
+                        }
                         TextButton(stringResource(R.string.link_stop_steering), onClick = link::detachLocal)
                     }
                 }

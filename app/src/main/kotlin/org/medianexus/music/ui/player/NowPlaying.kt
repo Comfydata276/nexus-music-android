@@ -97,6 +97,7 @@ fun NowPlaying(onClose: () -> Unit) {
     val player = ui.player
     val snapshot = linkSnapshot()
     val remote = snapshot?.remote
+    val transportWaiting = snapshot?.transportWaiting
     val localSong by player.song.collectAsStateWithLifecycle()
     val localQueue by player.queue.collectAsStateWithLifecycle()
     val song = if (snapshot?.steering != null) remote?.song else localSong
@@ -205,7 +206,27 @@ fun NowPlaying(onClose: () -> Unit) {
             SteeringLine(snapshot) { connectOpen = true }
             if (now == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    BasicText(stringResource(R.string.nothing_playing), style = Theme.type.section.copy(color = colors.muted))
+                    val awaitingFull = snapshot?.awaitingFull == true
+                    if (awaitingFull || transportWaiting != null) {
+                        Column(
+                            Modifier.width(360.dp).padding(horizontal = 24.dp).verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (awaitingFull) {
+                                TransportControls(playing = false, shuffle = false, repeat = Repeat.OFF, canPrevious = true)
+                            }
+                            transportWaiting?.let { waiting ->
+                                BasicText(
+                                    waiting,
+                                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    style = Theme.type.label.copy(color = colors.accentBright),
+                                )
+                            }
+                        }
+                    } else {
+                        BasicText(stringResource(R.string.nothing_playing), style = Theme.type.section.copy(color = colors.muted))
+                    }
                 }
                 return@Column
             }
@@ -218,7 +239,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
                         if (lyrics) LyricsPanel(now, Modifier.size(side)) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(remote, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }) }
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(remote, transportWaiting, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -231,7 +252,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     ) {
                         Spacer(Modifier.height(8.dp))
                         if (lyrics) LyricsPanel(now, Modifier.fillMaxWidth().height(side)) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(remote, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }) }
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(remote, transportWaiting, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }) }
                     }
                 }
             }
@@ -249,7 +270,10 @@ private fun Art(cover: String, side: Dp) {
 }
 
 @Composable
-private fun ColumnScope.Controls(remote: Steered?, showAlbum: Boolean, queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {}) {
+private fun ColumnScope.Controls(
+    remote: Steered?, transportWaiting: String?, showAlbum: Boolean,
+    queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {},
+) {
     val ui = LocalUi.current
     val res = androidx.compose.ui.platform.LocalResources.current
     val player = ui.player
@@ -318,7 +342,7 @@ private fun ColumnScope.Controls(remote: Steered?, showAlbum: Boolean, queueButt
         )
     }
     // What the player is waiting on, in words, where the format line goes; else the format.
-    val waiting = when {
+    val waiting = transportWaiting ?: when {
         remote != null -> if (remote.pending) stringResource(R.string.link_waiting) else null
         error != null -> error
         buffering -> stringResource(R.string.buffering)
@@ -346,6 +370,20 @@ private fun ColumnScope.Controls(remote: Steered?, showAlbum: Boolean, queueButt
             onRelease = { target -> player.linkedControl(PhoneLink.press("volume", JsonPrimitive(target)), remote.handle) },
         )
     }
+    TransportControls(playing, shuffle, repeat, canPrevious)
+    // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        SleepButton()
+        IconButton(R.drawable.ic_mic_vocal, stringResource(if (lyrics) R.string.hide_lyrics else R.string.lyrics), onLyrics, active = lyrics)
+        Spacer(Modifier.weight(1f))
+        if (queueButton) IconButton(R.drawable.ic_list_music, stringResource(R.string.queue), { ui.queueOpen = true }, tint = colors.text)
+    }
+}
+
+@Composable
+private fun TransportControls(playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean) {
+    val player = LocalUi.current.player
+    val colors = Theme.colors
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         IconButton(
             R.drawable.ic_shuffle,
@@ -370,13 +408,6 @@ private fun ColumnScope.Controls(remote: Steered?, showAlbum: Boolean, queueButt
             active = repeat != Repeat.OFF,
             iconSize = 24.dp,
         )
-    }
-    // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        SleepButton()
-        IconButton(R.drawable.ic_mic_vocal, stringResource(if (lyrics) R.string.hide_lyrics else R.string.lyrics), onLyrics, active = lyrics)
-        Spacer(Modifier.weight(1f))
-        if (queueButton) IconButton(R.drawable.ic_list_music, stringResource(R.string.queue), { ui.queueOpen = true }, tint = colors.text)
     }
 }
 
