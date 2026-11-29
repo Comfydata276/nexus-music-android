@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.store.Settings
 
 class SteeredProjectionTest {
@@ -24,6 +25,21 @@ class SteeredProjectionTest {
         assertFalse(stale.playing)
         assertFalse(stale.playButtonShowsPause)
         assertNull(stale.volume)
+    }
+
+    @Test
+    fun theMediaSessionReadsTheTargetFromTheSameLiveSnapshot() {
+        val wire = Json.decodeFromString(JsonObject.serializer(), """
+            {"controls_remote":true,"steering":"Desk","remote":{
+                "handle":1,"view":{"against":{"at":{"generation":13},"queue_number":42},
+                "stale":false,"player":{"full":{"now":{"id":"song","title":"North Arcade"}}}}
+            }}
+        """.trimIndent())
+        val shown = PhoneLink.Snapshot(wire, note = null)
+        assertEquals("Desk", shown.media?.device)
+        assertEquals("North Arcade", shown.media?.song?.title)
+        assertEquals(shown.remote?.song, shown.media?.song)
+        assertNull(shown.copy(live = false).media)
     }
 
     @Test

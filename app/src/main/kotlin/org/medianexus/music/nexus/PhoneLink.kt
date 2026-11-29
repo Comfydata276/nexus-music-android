@@ -31,6 +31,8 @@ internal class PhoneLink(
     private val speak: (String) -> Unit,
     private val find: suspend (List<String>) -> Map<String, Song>,
 ) {
+    internal data class Media(val device: String, val song: Song?)
+
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
         val remote = wire.obj("remote")?.let(Steered::read)?.let {
@@ -44,7 +46,7 @@ internal class PhoneLink(
         val waiting get() = wire.text("waiting").orEmpty()
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
-
+        val media = steering?.takeIf { controlsRemote && remote?.stale != true }?.let { Media(it, remote?.song) }
     }
 
     private data class Door(
@@ -280,6 +282,7 @@ internal class PhoneLink(
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot)
         val markTurn = (turn.event as? JsonObject)?.keys?.any { it == "mark_finished" || it == "pause_marked" } == true
         val event = if (wanted() || markTurn) turn.event else JsonPrimitive("leave")
+        if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
             put("machine", door.machine)

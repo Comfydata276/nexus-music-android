@@ -354,6 +354,13 @@ class PlaybackService : MediaLibraryService() {
                 }, note = { graph.diagnostics.note(it) },
             ),
         )
+        graph.phoneLink?.let { link ->
+            scope.launch {
+                link.state.map { it?.media }.distinctUntilChanged().collect { media ->
+                    player.showLink(media?.device?.let { getString(R.string.link_steering, it) }, media?.song)
+                }
+            }
+        }
         // Media3's hook for a foreground start Android refuses (Android 12 and later): it
         // catches the exception and tells this, wherever in its own code the start was made.
         setListener(object : Listener {

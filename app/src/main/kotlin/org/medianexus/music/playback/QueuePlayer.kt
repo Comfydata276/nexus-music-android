@@ -220,6 +220,19 @@ class QueuePlayer(
 
     // ---- What the session and the car see --------------------------------------------------
 
+    private var linkMetadata: MediaMetadata? = null
+
+    /** Metadata for the active steering target, for the session and its notification. */
+    internal fun showLink(label: String?, song: Song?) {
+        val metadata = label?.let {
+            val shown = song?.let(metadataFor)?.buildUpon() ?: MediaMetadata.Builder().setTitle(label)
+            shown.setSubtitle(label).build()
+        }
+        if (linkMetadata == metadata) return
+        linkMetadata = metadata
+        invalidateState()
+    }
+
     override fun getState(): State {
         val state = super.getState()
         val builder = state.buildUpon()
@@ -255,7 +268,8 @@ class QueuePlayer(
         if (exo.isCommandAvailable(COMMAND_GET_TIMELINE)) {
             // The playlist is already in playing order, whatever shuffle says: nobody should
             // look for a shuffled order underneath it.
-            builder.setPlaylist(InOrderTimeline(exo.currentTimeline, sent), exo.currentTracks, stationShown() ?: exo.mediaMetadata)
+            val metadata = linkMetadata ?: stationShown() ?: exo.mediaMetadata
+            builder.setPlaylist(InOrderTimeline(exo.currentTimeline, sent), exo.currentTracks, metadata)
         }
         val failed = exo.playerError
         if (failed != null) {
