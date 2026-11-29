@@ -369,7 +369,7 @@ internal class PhoneLink(
         } else null
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot)
-        val markTurn = (turn.event as? JsonObject)?.keys?.any { it == "mark_finished" || it == "pause_marked" } == true
+        val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
             effect("takeover") {
                 put("routing", decision.token)
@@ -476,14 +476,11 @@ internal class PhoneLink(
                 marks.remove(handle)?.let(::rollback)
                 markFinished(handle, false)
             }
-            effect.text("pause_marked")?.toLongOrNull()?.let { mark ->
-                post(effect("pause_marked") { put("mark", mark) })
-            }
+            effect.text("settled_mark")?.toLongOrNull()?.let { marks.remove(it) }
             effect.obj("undo_mark")?.text("handle")?.toLongOrNull()?.let { handle ->
                 marks.remove(handle)?.let(::rollback)
             }
         }
-        (event as? JsonObject)?.obj("pause_marked")?.text("mark")?.toLongOrNull()?.let { marks.remove(it) }
         if (fence.get() == oldFence && wanted()) shown.value = out.obj("snapshot")?.let { Snapshot(it, note) }
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }

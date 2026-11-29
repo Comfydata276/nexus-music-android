@@ -144,7 +144,6 @@ enum Event {
     LookupBusy { work: u64, pull: bool },
     PrepareMark { mark: u64, previous: Option<String> },
     MarkFinished { mark: u64, written: bool },
-    PauseMarked { mark: u64 },
 }
 
 #[derive(Deserialize)]
@@ -247,6 +246,7 @@ pub(crate) struct Phone {
     routes: Slots<RoutingCapture>,
     route_peer: Option<LivePeer>,
     took_over_at_fallback: bool,
+    settled_mark: Option<u64>,
 }
 
 impl Phone {
@@ -269,6 +269,7 @@ impl Phone {
             routes: Slots { next: 0, values: BTreeMap::new() },
             route_peer: None,
             took_over_at_fallback: false,
+            settled_mark: None,
         }
     }
 
@@ -404,6 +405,9 @@ impl Phone {
         if std::mem::take(&mut self.took_over_at_fallback) {
             staged.push(json!({"takeover_fallback": true}));
         }
+        if let Some(mark) = self.settled_mark.take() {
+            staged.push(json!({"settled_mark": mark}));
+        }
         let effects = staged;
         Output { effects, snapshot, next_ms, ingress_fault }
     }
@@ -502,16 +506,19 @@ impl Phone {
             }
             Event::MarkFinished { mark, written } => self.marks.remove(&mark).map_or_else(Vec::new, |request| {
                 let result = if written { MarkResult::Written } else { MarkResult::Failed };
-                self.device.mark_finished(request, result, turn)
-            }),
-            Event::PauseMarked { mark } => {
-                let Some(&key) = self.keys.get(mark) else { return Vec::new() };
-                let effects = self.device.pause_marked(key, turn);
-                if !effects.iter().any(|effect| matches!(effect, LiveEffect::UndoMark(undo) if *undo == key)) {
+                let key = request.key();
+                let mut effects = self.device.mark_finished(request, result, turn);
+                let Some(pause) = effects.iter().position(|effect| matches!(effect, LiveEffect::PauseMarked(_))) else {
+                    return effects;
+                };
+                let pause_effects = self.device.pause_marked(key, turn);
+                if !pause_effects.iter().any(|effect| matches!(effect, LiveEffect::UndoMark(undo) if *undo == key)) {
                     self.installed.remove(&mark);
+                    self.settled_mark = Some(mark);
                 }
+                effects.splice(pause..=pause, pause_effects);
                 effects
-            }
+            }),
         }
     }
 
@@ -531,7 +538,6 @@ impl Phone {
                 self.marks.insert(handle, request);
                 json!({"write_mark": {"handle": handle, "player": player}})
             }
-            LiveEffect::PauseMarked(key) => json!({"pause_marked": self.keys.remember(key)}),
             LiveEffect::UndoMark(key) => {
                 let handle = self.keys.remember(key);
                 let compare = self.installed.remove(&handle).and_then(|(installed_key, installed)|
@@ -546,7 +552,7 @@ impl Phone {
                 json!({"send": {"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?}})
             }
             LiveEffect::Say(_) => serde_json::to_value(effect).ok()?,
-            LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
+            LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
         })
     }
 }
