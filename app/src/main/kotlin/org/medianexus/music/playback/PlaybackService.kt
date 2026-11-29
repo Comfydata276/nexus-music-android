@@ -2718,14 +2718,16 @@ class PlaybackService : MediaLibraryService() {
             // QueuePlayer.beginStart), and is dropped if a newer one has begun by the time it
             // is ready.
             val caller = callerOf(mediaSession, controller)
-            if (!Access.mayPlayer(caller, Player.COMMAND_SET_MEDIA_ITEM)) return deniedStart()
             val origin = pressOrigin(controller, caller)
             val voice = mediaItems.singleOrNull()?.requestMetadata?.searchQuery != null
-            val source = if (voice && caller == Caller.OWN_INTERFACE) Origin.AUTHORIZED_CONTROLLER
-                else Access.linkOrigin(caller, buttonOf(controller))
-            if (!localRoute(source, Input.START)) {
-                requests.drop(controller)
-                return deniedStart()
+            if (linkRouting?.steering == true) {
+                if (!Access.mayPlayer(caller, Player.COMMAND_SET_MEDIA_ITEM)) return deniedStart()
+                val source = if (voice && caller == Caller.OWN_INTERFACE) Origin.AUTHORIZED_CONTROLLER
+                    else Access.linkOrigin(caller, buttonOf(controller))
+                if (!localRoute(source, Input.START)) {
+                    requests.drop(controller)
+                    return deniedStart()
+                }
             }
             val request = requests.begin(controller, player.beginStart(PlaybackPress(PlaybackPress.Kind.Start, origin)))
             // And the service is in the foreground now, at the request's arrival, whoever
@@ -2791,13 +2793,15 @@ class PlaybackService : MediaLibraryService() {
             // Play: in the foreground at once, before the saved sign-in and the saved queue
             // are waited for (three seconds each at most). Not a start: it carries on, and
             // gives way to any.
-            val caller = callerOf(mediaSession, controller)
-            if (!Access.mayPlayer(caller, Player.COMMAND_PLAY_PAUSE)) return deniedStart()
-            val input = if (isForPlayback) Input.START else Input.RESUME_PROBE
-            val allowed = localRoute(Access.linkOrigin(caller, buttonOf(controller)), input)
-            if (isForPlayback && !allowed) {
-                requests.drop(controller)
-                return deniedStart()
+            if (linkRouting?.steering == true) {
+                val caller = callerOf(mediaSession, controller)
+                if (!Access.mayPlayer(caller, Player.COMMAND_PLAY_PAUSE)) return deniedStart()
+                val input = if (isForPlayback) Input.START else Input.RESUME_PROBE
+                val allowed = localRoute(Access.linkOrigin(caller, buttonOf(controller)), input)
+                if (isForPlayback && !allowed) {
+                    requests.drop(controller)
+                    return deniedStart()
+                }
             }
             val request = if (isForPlayback) requests.begin(controller, start = null) else null
             if (request != null) holdForeground(why = "for Play with nothing loaded")

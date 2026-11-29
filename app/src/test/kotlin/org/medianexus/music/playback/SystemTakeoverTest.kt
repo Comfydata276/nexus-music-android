@@ -177,6 +177,22 @@ class SystemTakeoverTest {
         }
     }
 
+    @Test
+    fun startsUseTheReleasedCallbackWhenLinkingIsOff() {
+        val caller = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            "com.example.legacy", 4321, 10124, MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, false, Bundle.EMPTY, true,
+        )
+        // These callbacks sit behind Media3 admission. A direct call isolates the
+        // routing-only guard from that unchanged admission boundary.
+        ReflectionHelpers.setField(app.graph, "phoneLink", null)
+        val item = androidx.media3.common.MediaItem.Builder().setMediaId("track/example").build()
+        inside.callback.onSetMediaItems(inside.session, caller, listOf(item), 0, 0)
+        assertEquals(1, foregroundStarts)
+        val resumed = inside.callback.onPlaybackResumption(inside.session, caller, true)
+        assertFalse(resumed.isDone)
+        assertTrue(events.isEmpty())
+    }
+
     private fun steered(): PhoneLink.Snapshot {
         val route = listOf(
             listOf(1), listOf(3), listOf(3), listOf(3),
