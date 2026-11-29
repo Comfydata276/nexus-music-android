@@ -87,7 +87,7 @@ class AccountGraph(
     val account: Account,
     val api: Subsonic,
     io: CoroutineDispatcher = Dispatchers.IO,
-    wiring: AccountWiring? = null,
+    private val wiring: AccountWiring? = null,
     /** Where its work runs (a test holds it at a gate). */
     work: CoroutineDispatcher = Dispatchers.Default,
 ) {

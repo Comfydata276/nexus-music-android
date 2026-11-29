@@ -19,6 +19,34 @@ class SecureFieldWindowTest {
     private fun secure(window: Window) = window.attributes.flags and FLAG_SECURE != 0
 
     @Test
+    fun allPasswordFieldsRemaskOnTheHostPauseEvenWhenTheirFormLifecyclesStayResumed() {
+        Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java).setup().use { activity ->
+            val window = activity.get().window
+            val names = listOf("sign-in", "code password", "code repeated password", "present password",
+                "new password", "repeated new password", "delete history confirmation")
+            val detach = names.map { name ->
+                val form = androidx.lifecycle.LifecycleRegistry.createUnsafe(activity.get()).apply {
+                    currentState = androidx.lifecycle.Lifecycle.State.RESUMED
+                }
+                val protection = SecureFieldWindow(window.decorView, listOf(window))
+                check(protection.show())
+                var revealed = true
+                val close = observeFieldBackground(window.decorView, listOf(form, activity.get().lifecycle)) {
+                    revealed = false
+                    protection.hide()
+                }
+                Triple(name, close, { revealed })
+            }
+            assertTrue(secure(window))
+            activity.pause().stop().start().resume()
+            for ((name, close, shown) in detach) {
+                assertFalse(name, shown())
+                close()
+            }
+        }
+    }
+
+    @Test
     fun eachRevealedFieldKeepsItsWindowsProtectedUntilItHasHidden() {
         Robolectric.buildActivity(Activity::class.java).setup().use { activity ->
             val host = activity.get()

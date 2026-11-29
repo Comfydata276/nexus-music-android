@@ -65,16 +65,19 @@ internal class ServerBatch(private val dir: File) {
     private val shown = MutableStateFlow(View())
     val state: StateFlow<View> = shown
 
-    suspend fun show(endpoint: FeatureEndpoint, songs: String?, singles: Boolean): String? = withContext(Dispatchers.IO) {
+    suspend fun show(endpoint: FeatureEndpoint, songs: String?, singles: Boolean, waitForServer: (() -> Unit)? = null): String? = withContext(Dispatchers.IO) {
         if (!endpoint.active()) return@withContext null
         if (!deviceTurn.tryLock()) return@withContext if (songs == null) null else "A request batch is already running on this phone."
         try {
-            poll(endpoint, songs, singles)
+            poll(endpoint, songs, singles, resumeUnconfirmed = waitForServer != null)
             null
         } catch (e: CancellationException) {
             throw e
         } catch (e: BatchFailure) {
-            e.words
+            if (e.temporary && waitForServer != null) {
+                waitForServer()
+                null
+            } else e.words
         } catch (e: IOException) {
             "Couldn't keep the batch on this phone."
         } catch (_: CoreHttp.Busy) {
@@ -87,7 +90,7 @@ internal class ServerBatch(private val dir: File) {
         }
     }
 
-    private suspend fun poll(endpoint: FeatureEndpoint, songs: String?, singles: Boolean) {
+    private suspend fun poll(endpoint: FeatureEndpoint, songs: String?, singles: Boolean, resumeUnconfirmed: Boolean) {
         val scope = endpoint.scope
         val restore = (scope.wire["restore"] as? JsonPrimitive)?.content ?: return
         val session = scope.wire["session"] as? JsonPrimitive ?: return
@@ -101,21 +104,21 @@ internal class ServerBatch(private val dir: File) {
 
         val toReplay = previous?.takeIf { it.job == null && it.session == session }
         var changedInput = false
-        var saved = if (songs == null) {
+        var saved = if (songs == null && (!resumeUnconfirmed || toReplay == null)) {
             previous ?: return
         } else {
-            if (previous?.job != null) {
+            if (songs != null && previous?.job != null) {
                 val reply = ask(endpoint, "batch_progress", allowMissing = true) { put("job", previous.job) }
                 if ((reply["working"] as? JsonPrimitive)?.booleanOrNull == true) {
                     throw BatchFailure("Your Nexus server is still handling the previous batch.")
                 }
             }
-            val lines = readLines(songs)
+            val lines = songs?.let(::readLines)
             val pending = if (toReplay != null) {
-                changedInput = toReplay.lines != lines || toReplay.singles != singles
+                changedInput = lines != null && (toReplay.lines != lines || toReplay.singles != singles)
                 toReplay
             } else {
-                Saved(random.nextLong().ushr(1).coerceAtLeast(1), session, singles, lines).also { keep(file, it) }
+                Saved(random.nextLong().ushr(1).coerceAtLeast(1), session, singles, checkNotNull(lines)).also { keep(file, it) }
             }
             val answer = try {
                 ask(endpoint, "batch_begin") {
@@ -228,7 +231,10 @@ internal class ServerBatch(private val dir: File) {
         if (!endpoint.active()) throw CancellationException("Requests session changed")
         val words = (result["error"] as? JsonPrimitive)?.contentOrNull
         if (words != null && !(allowMissing && (result["missing"] as? JsonPrimitive)?.booleanOrNull == true)) {
-            throw BatchFailure(words, refused = (result["refused"] as? JsonPrimitive)?.booleanOrNull == true)
+            throw BatchFailure(
+                words, refused = (result["refused"] as? JsonPrimitive)?.booleanOrNull == true,
+                temporary = (result["temporary"] as? JsonPrimitive)?.booleanOrNull == true,
+            )
         }
         return result
     }
@@ -237,7 +243,7 @@ internal class ServerBatch(private val dir: File) {
         writeAtomically(file, Json.encodeToString(Saved.serializer(), saved).encodeToByteArray(), durable = true)
     }
 
-    private class BatchFailure(val words: String, val refused: Boolean = false) : Exception()
+    private class BatchFailure(val words: String, val refused: Boolean = false, val temporary: Boolean = false) : Exception()
 
     private companion object {
         const val UNCONFIRMED = "The phone couldn't confirm the previous batch number."

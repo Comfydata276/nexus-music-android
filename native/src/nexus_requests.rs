@@ -276,7 +276,7 @@ pub(crate) fn waiting(
     waiting.empty = if !words.is_empty() {
         words
     } else if waiting.pending.is_empty() && waiting.arrived.is_empty() {
-        "You haven't asked for any music yet. Search for something that isn't in your library to make a request.".into()
+        requests::APP_EMPTY.into()
     } else {
         String::new()
     };

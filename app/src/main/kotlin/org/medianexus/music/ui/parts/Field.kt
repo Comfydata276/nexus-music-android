@@ -145,19 +145,9 @@ fun Field(
         }
         DisposableEffect(secure, view, activity, lifecycleOwner) {
             val lifecycles = listOfNotNull(lifecycleOwner.lifecycle, (activity as? LifecycleOwner)?.lifecycle).distinct()
-            val lifecycleEvents = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) hide()
-            }
-            lifecycles.forEach { it.addObserver(lifecycleEvents) }
-            // Recents can take window focus before the activity or navigation lifecycle moves.
-            val tree = view.viewTreeObserver
-            val focusEvents = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focusedWindow ->
-                if (!focusedWindow) hide()
-            }
-            tree.addOnWindowFocusChangeListener(focusEvents)
+            val stop = observeFieldBackground(view, lifecycles, ::hide)
             onDispose {
-                if (tree.isAlive) tree.removeOnWindowFocusChangeListener(focusEvents)
-                lifecycles.forEach { it.removeObserver(lifecycleEvents) }
+                stop()
                 hide()
             }
         }
@@ -258,6 +248,23 @@ internal fun PasswordMatch(confirmation: Confirmation) {
             Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = Theme.type.rowDetail.copy(color = if (confirmation.canSubmit) Theme.colors.muted else Theme.colors.danger),
         )
+    }
+}
+
+/** Recents can take window focus before the activity or navigation lifecycle moves. */
+internal fun observeFieldBackground(view: View, lifecycles: List<Lifecycle>, hide: () -> Unit): () -> Unit {
+    val lifecycleEvents = LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) hide()
+    }
+    lifecycles.forEach { it.addObserver(lifecycleEvents) }
+    val tree = view.viewTreeObserver
+    val focusEvents = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+        if (!focused) hide()
+    }
+    tree.addOnWindowFocusChangeListener(focusEvents)
+    return {
+        if (tree.isAlive) tree.removeOnWindowFocusChangeListener(focusEvents)
+        lifecycles.forEach { it.removeObserver(lifecycleEvents) }
     }
 }
 

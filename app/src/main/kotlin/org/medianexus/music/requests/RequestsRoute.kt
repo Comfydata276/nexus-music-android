@@ -88,6 +88,13 @@ class RequestsRouter internal constructor(
         }
     }
 
+    internal fun temporarilyUnavailable(endpoint: FeatureEndpoint) {
+        selected.update { current ->
+            if (current.endpoint === endpoint && current.reachable) current.copy(observation = "unavailable")
+            else current
+        }
+    }
+
     private fun endpoint(nexus: Nexus, scope: AppScope): FeatureEndpoint {
         lateinit var endpoint: FeatureEndpoint
         endpoint = FeatureEndpoint(nexus, scope) {
