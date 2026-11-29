@@ -46,6 +46,7 @@ pub(super) struct Request {
 #[serde(rename_all = "snake_case")]
 enum Action {
     Inspect {},
+    Continuation { scope: Scope, song_id: String },
     Activate { scope: Scope, now: u64 },
     Append { records: Vec<Capture>, lost: u64, active: Option<Scope>, now: u64 },
     Change { effect: Change, active: Option<Scope>, now: u64 },
@@ -131,6 +132,17 @@ struct AccountState {
     settled: BTreeMap<u64, Settled>,
     #[serde(rename = "position", skip_serializing)]
     old_position: Option<(String, u32)>,
+    /// Kept when pruning so the active play does not expire with its sent event file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_play: Option<LastPlay>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LastPlay {
+    sequence: u64,
+    id: EventId,
+    song: String,
+    stopped: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -404,7 +416,7 @@ impl Writer {
         if !self.set_life(scope)? { return Ok(false); }
         self.catalog(scope)?;
         if self.recovered.contains(scope) { return Ok(true); }
-        let open = events::open_starts(self.catalogs[scope].segments.values().flat_map(|s| &s.events));
+        let open = open_plays(self.catalogs[scope].segments.values().flat_map(|s| &s.events));
         let key = scope.account.key()?;
         let checkpoint: Option<(String, u32)> = read(&scope.position(&self.root)?, 128).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -499,6 +511,22 @@ impl Writer {
         if plan.remove.is_empty() { return Ok(()); }
         let mut state = self.state.clone();
         let account = state.accounts.get_mut(&key).unwrap();
+        for event in catalog.segments.values().flat_map(|segment| &segment.events) {
+            let record = event.record();
+            match record.kind() {
+                Kind::Start { song_id, .. } if account.last_play.as_ref().is_none_or(|last| last.sequence < event.sequence()) => {
+                    account.last_play = Some(LastPlay {
+                        sequence: event.sequence(), id: record.id(), song: song_id.clone(), stopped: false,
+                    });
+                }
+                Kind::Stop { start, heard_ms: Some(_), .. } => {
+                    if let Some(last) = account.last_play.as_mut().filter(|last| last.id == *start) {
+                        last.stopped = true;
+                    }
+                }
+                _ => {}
+            }
+        }
         for index in plan.remove {
             let (first, segment) = catalog.segments.iter().nth(index).ok_or_else(|| invalid(()))?;
             for event in &segment.events {
@@ -590,6 +618,61 @@ fn random_id() -> Option<EventId> {
     Some(EventId::from_bytes(bytes))
 }
 
+// A Resume after a recovery Stop continues the same Start into another process.
+fn open_plays<'a>(events: impl Iterator<Item = &'a Placed>) -> Vec<EventId> {
+    let mut open = HashMap::new();
+    for event in events {
+        match event.record().kind() {
+            Kind::Start { .. } => { open.insert(event.record().id(), event.sequence()); }
+            Kind::Resume { start, .. } => { open.entry(*start).or_insert(event.sequence()); }
+            Kind::Stop { start, .. } => { open.remove(start); }
+            _ => {}
+        }
+    }
+    let mut plays: Vec<_> = open.into_iter().collect();
+    plays.sort_unstable_by_key(|(_, sequence)| *sequence);
+    plays.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Inspect the newest play, including sent events. A Stop made by recovery has no
+/// heard time. It closes the lost process's run without ending the person's play.
+fn continuation(root: &Path, scope: &Scope, song: &str) -> io::Result<Option<EventId>> {
+    let state = load(root)?;
+    let Some(account) = state.accounts.get(&scope.account.key()?).filter(|account| account.life == scope.life) else {
+        return Ok(None);
+    };
+    let cached = account.last_play.as_ref();
+    let mut ended = HashSet::new();
+    'segments: for first in segment_numbers(&scope.folder(root)?, "events")?.into_iter().rev() {
+        if state.repairs.iter().any(|repair| repair.remove && !repair.scratch && !repair.position
+            && repair.scope == *scope && repair.first == first) {
+            continue;
+        }
+        let (file, _) = match event_file(&scope.segment(root, first)?) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if file.life != scope.life {
+            return Err(invalid(()));
+        }
+        for event in file.events.iter().rev() {
+            if cached.is_some_and(|last| event.sequence() <= last.sequence) {
+                break 'segments;
+            }
+            let record = event.record();
+            match record.kind() {
+                Kind::Stop { start, heard_ms: Some(_), .. } => { ended.insert(*start); }
+                Kind::Start { song_id, .. } => {
+                    return Ok((song_id == song && !ended.contains(&record.id())).then(|| record.id()));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(cached.filter(|last| last.song == song && !last.stopped && !ended.contains(&last.id)).map(|last| last.id))
+}
+
 fn read_events(root: &Path, scope: &Scope, from: u64, limit: usize, bytes: usize, through: u64) -> io::Result<Value> {
     let state = load(root)?;
     let Some(account) = state.accounts.get(&scope.account.key()?).filter(|a| a.life == scope.life) else {
@@ -652,6 +735,9 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
         let state = load(&root)?;
         return Ok(json!({ "loss": state.loss, "through": 0, "waiting": null }));
     }
+    if let Action::Continuation { scope, song_id } = action {
+        return Ok(json!(continuation(&root, &scope, &song_id)?.map(|id| id.to_hex())));
+    }
     if let Action::Read { account, life, from_sequence, max_events, max_bytes, through } = action {
         return read_events(&root, &Scope { account, life }, from_sequence, max_events, max_bytes, through);
     }
@@ -676,7 +762,7 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
                 writer.change(effect, now)?;
                 Ok(writer.summary(active, 0))
             }
-            Action::Read { .. } | Action::Inspect {} | Action::Recent { .. } => unreachable!(),
+            Action::Read { .. } | Action::Inspect {} | Action::Recent { .. } | Action::Continuation { .. } => unreachable!(),
         }
     })
 }
@@ -724,6 +810,54 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_start_is_resumable_across_two_deaths_and_sent_once() {
+        const RESUME: &str = "03030303030303030303030303030303";
+        let root = TestRoot::new();
+        let scope = scope();
+        append_start(&root, &scope);
+        drop(WRITERS.with_borrow_mut(|writers| writers.remove(&root.0)));
+        request(&root, json!({ "activate": { "scope": scope, "now": NOW } }));
+
+        let saved = || request(&root, json!({ "continuation": { "scope": scope, "song_id": "song" } }));
+        assert_eq!(saved(), START);
+        assert!(request(&root, json!({ "continuation": { "scope": scope, "song_id": "other" } })).is_null());
+        let pending = read_events(&root.0, &scope, 1, 500, events::BATCH_BYTES, u64::MAX).unwrap();
+        assert_eq!(pending[0]["id"], START);
+        assert_eq!(pending[1]["event"]["position_ms"], 1234);
+        let taken = json!({ "taken": { "account": scope.account, "life": scope.life, "ids": [START], "at_ms": NOW } });
+        request(&root, json!({ "change": { "effect": taken, "active": scope, "now": NOW } }));
+        assert_eq!(saved(), START);
+
+        request(&root, json!({ "append": { "active": scope, "lost": 0, "now": NOW, "records": [{
+            "scope": scope, "id": RESUME, "at": NOW, "data": { "resume": { "start": START, "position_ms": 0 } }
+        }] } }));
+        drop(WRITERS.with_borrow_mut(|writers| writers.remove(&root.0)));
+        request(&root, json!({ "activate": { "scope": scope, "now": NOW } }));
+        let pending = read_events(&root.0, &scope, 1, 500, events::BATCH_BYTES, u64::MAX).unwrap();
+        let events = pending.as_array().unwrap();
+        assert_eq!(events.iter().map(|event| event["event"]["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["stop", "resume", "stop"]);
+        assert!(events.iter().all(|event| event["event"]["start"] == START));
+        assert_eq!(saved(), START);
+    }
+
+    #[test]
+    fn a_real_stop_or_a_different_account_life_blocks_continuation() {
+        const STOP: &str = "04040404040404040404040404040404";
+        let root = TestRoot::new();
+        let scope = scope();
+        append_start(&root, &scope);
+        let other_life = Scope { life: scope.life + 1, ..scope.clone() };
+        assert!(continuation(&root.0, &other_life, "song").unwrap().is_none());
+        request(&root, json!({ "append": { "active": scope, "lost": 0, "now": NOW, "records": [{
+            "scope": scope, "id": STOP, "at": NOW, "data": { "stop": {
+                "start": START, "position_ms": 1500, "duration_ms": null, "heard_ms": 1500, "why": { "kind": "unknown" }
+            } }
+        }] } }));
+        assert!(continuation(&root.0, &scope, "song").unwrap().is_none());
+    }
+
+    #[test]
     fn replay_keeps_ids_and_taken_expiration_uses_the_core_lifetime() {
         let root = TestRoot::new();
         let scope = scope();
@@ -739,6 +873,7 @@ mod tests {
         assert_eq!(reply[0]["id"], START);
         request(&root, json!({ "change": { "effect": ack, "active": scope, "now": NOW + events::KEEP_MS } }));
         assert!(!scope.segment(&root.0, 1).unwrap().exists());
+        assert_eq!(continuation(&root.0, &scope, "song").unwrap(), Some(id(START).unwrap()));
         assert_eq!(load(&root.0).unwrap().loss, LossCounts::default());
     }
 

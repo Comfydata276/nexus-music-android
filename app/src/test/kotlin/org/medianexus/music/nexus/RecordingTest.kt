@@ -219,6 +219,27 @@ class RecordingTest {
         assertTrue(File(folder.root, "nexus-listening/state.json").readText().contains("\"line_full\":45"))
     }
 
+    @Test fun continuationLooksUpThePreviousPlayOnTheWriterAfterRecovery() {
+        val recovery = LinkedBlockingQueue<Thread>()
+        val lookup = LinkedBlockingQueue<Thread>()
+        val previous = EventId(0, 4)
+        val service = recording { request ->
+            when {
+                "activate" in request -> Core.nexusJournal(request).also {
+                    recovery.add(Thread.currentThread())
+                }
+                "continuation" in request -> {
+                    lookup.add(Thread.currentThread())
+                    if (recovery.isEmpty()) JsonNull else JsonPrimitive(previous.wire())
+                }
+                else -> Core.nexusJournal(request)
+            }
+        }
+        val scope = publish(service, 1)
+        assertEquals(previous, runBlocking { withTimeout(8_000) { service.continuation(scope, "fixture") } })
+        assertEquals(recovery.remove(), lookup.remove())
+    }
+
     @Test fun failedWriterCountsTheAcceptedAndSubsequentEvents() {
         val failed = CountDownLatch(1)
         val die = CountDownLatch(1)

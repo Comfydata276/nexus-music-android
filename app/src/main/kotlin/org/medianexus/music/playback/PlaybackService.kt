@@ -23,6 +23,8 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.util.EventLogger
 import androidx.media3.session.CommandButton
@@ -528,14 +530,9 @@ class PlaybackService : MediaLibraryService() {
         return updated
     }
 
-    /**
-     * The app was swiped away from the recent apps. Media3 stops the service unless a song
-     * is sounding at that very moment, which ends the music for good if it was only
-     * buffering, or had given way to a navigation prompt. Only a pause by the person ends it
-     * here (see [Recovery.carriesOnWhenSwipedAway]).
-     */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (Recovery.carriesOnWhenSwipedAway(exo.playWhenReady, exo.playbackState, waitingFor != null)) return
+        if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) return
+        Choices.take()
         pauseAndStop()
     }
 
@@ -873,7 +870,7 @@ class PlaybackService : MediaLibraryService() {
         session.release()
         player.release()
         exo.release()
-        leave()
+        leave(serviceEnding = true)
         super.onDestroy()
     }
 
@@ -936,8 +933,18 @@ class PlaybackService : MediaLibraryService() {
         // Media3's sink with the sound processor in it, and after it, in debug builds only, a
         // tap that can write what goes to the speaker to a file (see DebugAudio); none in a
         // release build.
-        override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean) =
-            sound.sink(context, enableFloatOutput, enableAudioTrackPlaybackParams, DebugAudio.processors(context))
+        override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
+            val sink = sound.sink(context, enableFloatOutput, enableAudioTrackPlaybackParams, DebugAudio.processors(context))
+            return object : ForwardingAudioSink(sink) {
+                override fun getCurrentPositionUs(sourceEnded: Boolean): Long =
+                    super.getCurrentPositionUs(sourceEnded).also { journalOutputPositionUs = it }
+
+                override fun flush() {
+                    journalOutputPositionUs = AudioSink.CURRENT_POSITION_NOT_SET
+                    super.flush()
+                }
+            }
+        }
     }
 
     // ---- Who is signed in ---------------------------------------------------------------------
@@ -1094,6 +1101,10 @@ class PlaybackService : MediaLibraryService() {
         if (saved != null) {
             // Made ready off the main thread: it can be thousands of songs.
             val revived = withContext(Dispatchers.Default) { player.revive(saved) }
+            val journalScope = era.account.account.nexusPerson?.let(graph.recording::scopeFor)
+            val continuation = if (journalScope != null && saved.taken == null && player.queue.isEmpty) {
+                revived.current()?.let { graph.recording.continuation(journalScope, it.id) }
+            } else null
             // Putting it back isn't a change to pass on: it keeps the time it last changed.
             if (player.queue.isEmpty) {
                 queueStamp = saved.stamp
@@ -1101,8 +1112,15 @@ class PlaybackService : MediaLibraryService() {
                 // (A queue marked as handed to another device by the device linking that
                 // earlier builds had is this phone's own: nothing hands a queue on now.)
                 queueTaken = saved.taken.takeUnless { it == HANDED_BY_LINKING }
+                val entry = revived.currentUid()
+                val position = (saved.position * 1000).toLong()
+                if (journalScope != null && continuation != null && entry != null) {
+                    listening.restore(journalScope, entry, continuation, position)
+                }
+                quietly { player.restore(revived, position) }
+                graph.diagnostics.note("listening: saved queue at row ${revived.cursor + 1}; " +
+                    "saved position=${if (position > 0) "offset" else "beginning"}, continuing=${continuation != null}")
             }
-            quietly { player.restore(revived, (saved.position * 1000).toLong()) }
         }
         // Only now: the saved queue is the player's, or there was none.
         era.queue.settle()
@@ -1143,9 +1161,12 @@ class PlaybackService : MediaLibraryService() {
      * from now on is refused), whatever was running for it is dropped, and its kept songs
      * close as soon as the reads still using them have.
      */
-    private fun leave() {
+    private fun leave(serviceEnding: Boolean = false) {
         val old = era ?: return
-        listening.retire(null, entryOf(exo.currentMediaItem), exo.currentPosition)
+        if (serviceEnding) listening.detach()
+        else listening.retire(null, entryOf(exo.currentMediaItem), exo.currentPosition)
+        journalSoundingEntry = null
+        journalGapless = null
         journalCarEntry = null
         journalAutoplayFrom = null
         journalInAutoplay = false
@@ -1688,8 +1709,12 @@ class PlaybackService : MediaLibraryService() {
             if (!done) queueStamp = before
             // It is that device's queue, and not this phone's to save, until something is
             // done to it here.
-            if (done) queueTaken = taken.takeIf { choice == null }
-            if (done) save()
+            if (done) {
+                queueTaken = taken.takeIf { choice == null }
+                graph.diagnostics.note("listening: released device queue replaced at row ${player.queue.cursor + 1}; " +
+                    "requested playback=${choice != null}")
+                save()
+            }
             // "Continue here", once taken, is the person's own choice: this phone's own
             // queue from this moment, by its own clock.
             if (done && choice != null) claimQueue(PlaybackPress.ContinueHere)
@@ -1746,6 +1771,28 @@ class PlaybackService : MediaLibraryService() {
     private var journalAutoplayFrom: Long? = null
     private var journalInAutoplay = false
     private var journalFault: DiagnosticFault? = null
+    private var journalSoundingEntry: Long? = null
+    private var journalPlayoutNotBefore = Long.MIN_VALUE
+
+    // Media3 can advance its player clock on a standalone timer. A gapless Start also
+    // needs progress in the sink, where the renderer samples the audio output clock.
+    @Volatile private var journalOutputPositionUs = AudioSink.CURRENT_POSITION_NOT_SET
+
+    private data class GaplessStart(val entry: Long, val position: Long, val outputPositionUs: Long, val deadline: Long)
+    private var journalGapless: GaplessStart? = null
+    private val confirmGaplessStart = object : Runnable {
+        override fun run() {
+            val next = journalGapless ?: return
+            if (entryOf(exo.currentMediaItem) != next.entry || !exo.isPlaying || clock() >= next.deadline) {
+                journalGapless = null
+            } else if (exo.currentPosition > next.position && journalOutputPositionUs > next.outputPositionUs) {
+                journalGapless = null
+                observeSounding(next.entry)
+            } else {
+                main.postDelayed(this, JOURNAL_GAPLESS_SAMPLE_MILLIS)
+            }
+        }
+    }
 
     private fun foregroundFault() {
         graph.recording.diagnostics.fault(DiagnosticFault(DiagnosticPlace.FOREGROUND, DiagnosticShape.PERMISSION))
@@ -1771,12 +1818,14 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun observeSounding() {
+    private fun observeSounding(evidenceEntry: Long) {
         val queue = player.queue
         val scope = era?.account?.account?.nexusPerson?.let(graph.recording::scopeFor)
         val entry = entryOf(exo.currentMediaItem)
         listening.retire(scope, entry, exo.currentPosition)
-        if (scope == null || entry == null || entry != queue.currentUid()) return
+        if (entry == null || entry != evidenceEntry || entry != queue.currentUid()) return
+        journalSoundingEntry = entry
+        if (scope == null) return
         val song = queue.current() ?: return
         val fromRadio = Autoplay.isRadio(queue.source)
         val onPage = queue.currentOrigin() != null
@@ -1792,7 +1841,7 @@ class PlaybackService : MediaLibraryService() {
             null -> PlaySound.STREAM
         }
         val duration = exo.duration.takeIf { it > 0 } ?: (song.duration * 1000L).takeIf { it > 0 }
-        listening.sounding(scope, entry, song, PlayOrigin.from(source, if (fromRadio) queue.songs.takeIf { it.isNotEmpty() }?.id(0) else null), began, sound, exo.currentPosition, duration)
+        listening.sounding(scope, entry, song, PlayOrigin.from(source, if (fromRadio) queue.songs.takeIf { it.isNotEmpty() }?.id(0) else null), began, sound, exo.currentPosition, duration, evidenceEntry)
         journalBegan = PlayBegan.HERE
         journalCarEntry = null
     }
@@ -1801,9 +1850,9 @@ class PlaybackService : MediaLibraryService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) graph.phoneLink?.wake() else linkSide?.interrupted()
             era?.account?.sharingQueue?.changed()
+            if (isPlaying) listening.resumeAlreadySounded(entryOf(exo.currentMediaItem), exo.currentPosition)
             listening.running(isPlaying)
             if (isPlaying) {
-                listening.resume(entryOf(exo.currentMediaItem), exo.currentPosition)
                 journalFault = null
                 heardUid = player.queue.currentUid()
                 failures = 0
@@ -1838,10 +1887,7 @@ class PlaybackService : MediaLibraryService() {
             passOverOutOfReach()
             // Rolled into the next song while playing (the song before it has had its last
             // sample, in onPositionDiscontinuity, which comes first).
-            if (exo.isPlaying) {
-                if (heardThisTime) observeSounding()
-                countPlaying()
-            }
+            if (exo.isPlaying) countPlaying()
             aheadNow()
         }
 
@@ -1852,7 +1898,27 @@ class PlaybackService : MediaLibraryService() {
             if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) queueRevision++
             val from = oldPosition.positionMs / 1000.0
             val oldEntry = entryOf(oldPosition.mediaItem)
-            val sameEntry = oldEntry != null && oldEntry == entryOf(newPosition.mediaItem)
+            val newEntry = entryOf(newPosition.mediaItem)
+            val sameEntry = oldEntry != null && oldEntry == newEntry
+            val automatic = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+            if (!sameEntry || automatic) {
+                main.removeCallbacks(confirmGaplessStart)
+                journalGapless = null
+                val outputPosition = journalOutputPositionUs
+                if (automatic && oldEntry != null && journalSoundingEntry == oldEntry && newEntry != null &&
+                    outputPosition != AudioSink.CURRENT_POSITION_NOT_SET
+                ) {
+                    // The playing period crossed its media-clock boundary. Wait until the
+                    // next period moves, too, so a boundary followed by a skip isn't a Start.
+                    journalGapless = GaplessStart(newEntry, newPosition.positionMs, outputPosition, clock() + JOURNAL_GAPLESS_WAIT_MILLIS)
+                    main.post(confirmGaplessStart)
+                } else {
+                    // A delayed audio callback can carry the *new* reading period in its
+                    // analytics envelope. Its playout time still belongs to the old output.
+                    journalPlayoutNotBefore = System.currentTimeMillis()
+                }
+                journalSoundingEntry = null
+            }
             val intent = journalReason
             journalReason = null
             when {
@@ -2139,7 +2205,29 @@ class PlaybackService : MediaLibraryService() {
     private val heard = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
         override fun onAudioPositionAdvancing(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
             linkSide?.audioAdvanced(eventTime)
-            if (exo.isPlaying) observeSounding()
+            val period = eventTime.mediaPeriodId
+            val window = eventTime.windowIndex
+            val evidence = if (period != null && period == eventTime.currentMediaPeriodId &&
+                window in 0 until eventTime.timeline.windowCount
+            ) entryOf(eventTime.timeline.getWindow(window, androidx.media3.common.Timeline.Window()).mediaItem) else null
+            val current = entryOf(exo.currentMediaItem)
+            if (evidence != null && evidence == current && playoutStartSystemTimeMs >= journalPlayoutNotBefore) {
+                journalGapless = null
+                observeSounding(evidence)
+                // The event is delivered on the application looper. The person may have
+                // paused in the time since the sink advanced.
+                if (!exo.isPlaying) listening.running(false)
+                if (exo.playbackState == Player.STATE_ENDED) {
+                    listening.stop(evidence, exo.currentPosition, StopReason.FINISHED)
+                } else if (!exo.playWhenReady) {
+                    listening.pause(evidence, exo.currentPosition)
+                }
+            } else if (!heardThisTime) {
+                graph.diagnostics.note("listening: ignored audio callback at queue row ${player.queue.cursor + 1}; " +
+                    "period matches=${period != null && period == eventTime.currentMediaPeriodId}, " +
+                    "entry matches=${evidence != null && evidence == current}, " +
+                    "audio preceded selection=${playoutStartSystemTimeMs < journalPlayoutNotBefore}")
+            }
             if (heardThisTime) return
             heardThisTime = true
             graph.recording.diagnostics.note(DiagnosticNote.SOUND_MOVED)
@@ -2853,6 +2941,7 @@ class PlaybackService : MediaLibraryService() {
                 main.post { if (holding) standDown() }
                 throw UnsupportedOperationException("Nothing to resume")
             }
+            graph.diagnostics.note("listening: media resumption requested at queue row ${player.queue.cursor + 1}")
             return MediaItemsWithStartPosition(items, start, exo.currentPosition)
         }
 
@@ -3251,6 +3340,7 @@ class PlaybackService : MediaLibraryService() {
             if (carController(controller)) journalCarEntry = entryOf(items.getOrNull(start))
             return MediaItemsWithStartPosition(items, start, exo.currentPosition)
         }
+        graph.diagnostics.note("listening: unnamed voice request with an empty queue; choosing from Liked songs")
         val liked = try {
             fromTree(era) { it.shuffledLiked() }
         } catch (e: ApiError) {
@@ -3551,5 +3641,7 @@ class PlaybackService : MediaLibraryService() {
         /** A service made this soon after its process began was what the process began for. */
         private const val COLD_START_MILLIS = 3_000L
         private const val CHECKPOINT_MILLIS = 20_000L
+        private const val JOURNAL_GAPLESS_SAMPLE_MILLIS = 20L
+        private const val JOURNAL_GAPLESS_WAIT_MILLIS = 1_000L
     }
 }
