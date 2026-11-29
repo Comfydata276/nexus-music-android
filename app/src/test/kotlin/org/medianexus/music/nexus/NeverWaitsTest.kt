@@ -700,7 +700,10 @@ class NeverWaitsTest(private val broken: Broken) {
         val test = "a_like_and_a_play_reach_the_music_server"
         standIn.failing += "scrobble"
         account().played("s3", System.currentTimeMillis(), "", report = true)
-        until("the play held, the music server not told") { standIn.asked.any { "/rest/scrobble" in it } && account().held.waiting.value > 0 }
+        // Seeing the request arrive alone can race the fixture's decision to drop it.
+        until("the play held, the music server not told") {
+            "scrobble" in standIn.failedMusic && account().held.waiting.value > 0
+        }
         val asked = standIn.asked.count { "/rest/scrobble" in it }
         standIn.failing -= "scrobble"
         timed(test, "play_again") {

@@ -111,6 +111,9 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
      *  they are in here (a report that can't be made until the test lets it). */
     val failing: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+    /** Music requests for which the fixture has committed to closing the connection. */
+    val failedMusic = CopyOnWriteArrayList<String>()
+
     /** Streams cut after their first bytes, once each, by song id (a download cut off). */
     val cutOnce: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
@@ -295,7 +298,11 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
             return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
                 .body("""{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","serverVersion":"0.64.2","openSubsonic":true,"error":{"code":40,"message":"Wrong username or password"}}}""").build()
         }
-        if (endpoint in failing) return MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build()
+        if (endpoint in failing) {
+            val failed = MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build()
+            failedMusic += endpoint
+            return failed
+        }
         if ((endpoint == "stream" || endpoint == "download") && cutOnce.remove(request.url.queryParameter("id"))) {
             // (Its length the whole file's, a third of it sent, and the connection closed.)
             return MockResponse.Builder().code(200).setHeader("Content-Type", "audio/flac")
