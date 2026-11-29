@@ -1,0 +1,76 @@
+package org.medianexus.music.playback
+
+import androidx.compose.runtime.Immutable
+import kotlinx.serialization.json.*
+import org.medianexus.music.net.Song
+
+/** The core's one view for the phone's three player surfaces. The handle stays
+ * with a row or seek that the person started on this view. */
+@Immutable
+internal data class Steered(
+    val handle: Long,
+    val queueNumber: Long,
+    val generation: Long,
+    val song: Song?,
+    val queue: UpNext,
+    val positionMs: Long,
+    val durationMs: Long,
+    val playing: Boolean,
+    val playButtonShowsPause: Boolean,
+    val stale: Boolean,
+    val pending: Boolean,
+    val shuffle: Boolean,
+    val repeat: Int,
+    val volume: Float?,
+) {
+    companion object {
+        fun read(envelope: JsonObject): Steered? {
+            val handle = envelope.value("handle")?.longOrNull ?: return null
+            val view = envelope.obj("view") ?: return null
+            val against = view.obj("against") ?: return null
+            val player = view.obj("player") ?: return null
+            val full = player.obj("full") ?: return null
+            val now = full.obj("now")?.let(::songOf)
+            val upcoming = (full["queue"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            val songs = upcoming.map(::songOf)
+            val more = full.value("more")?.intOrNull ?: 0
+            val stale = view.value("stale")?.booleanOrNull == true
+            val projected = !stale && player.value("playing")?.booleanOrNull == true
+            return Steered(
+                handle = handle,
+                queueNumber = against.value("queue_number")?.longOrNull ?: return null,
+                generation = against.obj("at")?.value("generation")?.longOrNull
+                    ?: (against["at"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.longOrNull ?: 0,
+                song = now,
+                queue = UpNext(
+                    songs, upcoming.takeWhile { it.value("queued")?.booleanOrNull == true }.size,
+                    full.value("context")?.content.orEmpty(), songs.size + more,
+                    songs.indices.map { -2L - it },
+                ),
+                positionMs = envelope.value("position_ms")?.longOrNull ?: 0,
+                durationMs = now?.duration?.times(1_000L) ?: 0,
+                playing = !stale && (view.value("confirmed_playing")?.booleanOrNull ?: projected),
+                playButtonShowsPause = projected,
+                stale = stale,
+                pending = view.value("pending")?.booleanOrNull == true,
+                shuffle = full.value("shuffle")?.booleanOrNull == true,
+                repeat = full.value("repeat")?.intOrNull ?: Repeat.OFF,
+                volume = full.value("volume")?.floatOrNull?.takeIf { !stale && view.value("can_set_volume")?.booleanOrNull == true },
+            )
+        }
+
+        private fun songOf(entry: JsonObject): Song {
+            val id = entry.value("id")?.content.orEmpty()
+            return Song(
+                id = id, title = entry.value("title")?.content.orEmpty(),
+                artist = entry.value("artist")?.content.orEmpty(),
+                album = entry.value("album")?.content.orEmpty(),
+                duration = entry.value("duration")?.intOrNull ?: 0,
+                coverArt = id,
+            )
+        }
+
+        private fun JsonObject.obj(key: String) = this[key] as? JsonObject
+        private fun JsonObject.value(key: String) = this[key] as? JsonPrimitive
+    }
+}

@@ -25,10 +25,13 @@ internal class LinkSide(
     private val volume: () -> Double,
     private val setVolume: (Double) -> Unit,
     private val changed: () -> Unit,
+    private val markQueue: (String, () -> Boolean) -> MarkPlan?,
+    private val acceptedMark: () -> Unit,
+    private val choice: (PlayerCommand, () -> Int) -> Int,
 ) {
     private val queue get() = player.queue
     private var listKey: Triple<Long, Long, Int>? = null
-    private var list: () -> List<Song> = { emptyList() }
+    private var list = CapturedQueue { emptyList() }
     private var whole = -1L
     private var queueNumber = 0L
     private var gate: Gate? = null
@@ -124,7 +127,7 @@ internal class LinkSide(
         val key = Triple(whole, current.queueRevision, cursor)
         if (key != listKey) {
             listKey = key
-            list = queue.fromPlaceOn(cursor)
+            list = CapturedQueue(queue.fromPlaceOn(cursor))
         }
         return Capture(
             gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
@@ -132,12 +135,18 @@ internal class LinkSide(
         )
     }
 
+    /** Reserve the exact queue sampled by the native turn. */
+    fun planMark(expected: Long, tag: String, authorized: () -> Boolean): MarkPlan? {
+        if (expected != gateNumber || gate() != gate || !ready()) return null
+        return markQueue(tag, authorized)
+    }
+
     /** Compare on the player turn immediately before invoking any player operation. */
     fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>): Int {
         if (expected != gateNumber || gate() != gate || !ready()) return REFUSED
         applying = true
         return try {
-            carryOut(command, songs)
+            choice(command) { carryOut(command, songs) }
         } finally {
             applying = false
         }
@@ -159,9 +168,13 @@ internal class LinkSide(
                     if (exo.playWhenReady && exo.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE) CHANGED else REFUSED
                 }
             }
-            "pause", "moved" -> if (!exo.playWhenReady) ALREADY else {
-                player.pause()
-                if (!exo.playWhenReady) CHANGED else REFUSED
+            "pause", "moved" -> {
+                val result = if (!exo.playWhenReady) ALREADY else {
+                    player.pause()
+                    if (!exo.playWhenReady) CHANGED else REFUSED
+                }
+                if (command.getValue("do").jsonPrimitive.content == "moved" && result != REFUSED) acceptedMark()
+                result
             }
             "next" -> if (current == null) REFUSED else transported { player.seekToNext() }
             "previous" -> if (current == null) REFUSED else transported { player.seekToPrevious() }
@@ -268,14 +281,10 @@ internal class LinkSide(
         val gate: Gate,
         val position: Double,
         val context: String,
-        val list: () -> List<Song>,
+        val list: CapturedQueue,
     ) {
         fun wire(): JsonObject = buildJsonObject {
-            val rows = list()
-            val now = rows.firstOrNull()
-            val next = rows.drop(1)
-            val move = if (now == null || now.radioUrl.isNotEmpty()) emptyList()
-                else rows.filter { it.radioUrl.isEmpty() && it.id.isNotEmpty() }
+            val rows = list.wire
             put("queue_number", queueNumber)
             put("revision", revision)
             put("playing", gate.playing)
@@ -283,12 +292,12 @@ internal class LinkSide(
             put("can_set_volume", gate.volumeAllowed)
             put("accepts_control", gate.control)
             put("choosing", gate.choosing?.let(::JsonPrimitive) ?: JsonNull)
-            put("ahead", buildJsonArray { next.forEach { add(JsonPrimitive(it.id)) } })
-            put("movable", buildJsonArray { move.forEach { add(JsonPrimitive(it.id)) } })
-            put("queued", next.takeWhile { it.queued }.count { it.radioUrl.isEmpty() })
+            put("ahead", rows.ahead)
+            put("movable", rows.move)
+            put("queued", rows.queued)
             put("full", buildJsonObject {
-                put("now", now?.let(::entryOf) ?: JsonNull)
-                put("queue", buildJsonArray { next.take(200).forEach { add(entryOf(it)) } })
+                put("now", rows.now)
+                put("queue", rows.upcoming)
                 put("position", position)
                 put("context", context)
                 put("shuffle", gate.shuffle)
@@ -297,6 +306,33 @@ internal class LinkSide(
             })
         }
     }
+
+    class CapturedQueue(songs: () -> List<Song>) {
+        data class Wire(val now: JsonElement, val upcoming: JsonArray, val ahead: JsonArray, val move: JsonArray, val queued: Int)
+
+        // Built at most once for this layout, on the link worker.
+        val wire by lazy {
+            val rows = songs()
+            val now = rows.firstOrNull()
+            val next = rows.drop(1)
+            val move = if (now == null || now.radioUrl.isNotEmpty()) emptyList()
+                else rows.filter { it.radioUrl.isEmpty() && it.id.isNotEmpty() }
+            Wire(
+                now?.let(::entryOf) ?: JsonNull,
+                buildJsonArray { next.take(200).forEach { add(entryOf(it)) } },
+                buildJsonArray { next.forEach { add(JsonPrimitive(it.id)) } },
+                buildJsonArray { move.forEach { add(JsonPrimitive(it.id)) } },
+                next.takeWhile { it.queued }.count { it.radioUrl.isEmpty() },
+            )
+        }
+    }
+
+    class MarkPlan(
+        val previous: String?,
+        val writer: LinkQueueWriter,
+        val wrote: (String) -> Boolean,
+        val release: () -> Unit,
+    )
 
     @Serializable
     data class PlayerCommand(
@@ -310,7 +346,7 @@ internal class LinkSide(
     companion object {
         private val numbers = AtomicLong()
         const val REFUSED = 0
-        private const val CHANGED = 1
+        const val CHANGED = 1
         private const val ALREADY = 2
 
         private fun entryOf(song: Song) = buildJsonObject {

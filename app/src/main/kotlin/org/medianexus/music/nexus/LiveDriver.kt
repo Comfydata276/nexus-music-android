@@ -50,6 +50,7 @@ internal class LiveDriver(
     private val clock: SharingClock? = null,
     private val heardClock: (AppScope, SharingClock.Sample) -> Unit = { _, _ -> },
     private val fetch: (JsonObject) -> Unit = {},
+    private val transportLost: (JsonObject) -> Unit = {},
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -264,6 +265,7 @@ internal class LiveDriver(
         /** Cancellation can come from the worker itself. Its terminal callback must never wait. */
         private fun terminal(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
             receiving?.complete(false)
+            if (active === this) transportLost(id)
             try {
                 worker.execute {
                     if (active === this) {

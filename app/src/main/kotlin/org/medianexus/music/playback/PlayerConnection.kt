@@ -28,7 +28,12 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.put
 import org.medianexus.music.Accounts
+import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.SettingsStore
 
@@ -94,6 +99,8 @@ class PlayerConnection(
      *  the player has opened the song. */
     private val quality: StreamQuality = StreamQuality(settings.state),
 ) {
+    internal var phoneLink: PhoneLink? = null
+
     private var future: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private val main = Handler(Looper.getMainLooper())
@@ -353,6 +360,36 @@ class PlayerConnection(
 
     /** Sends a PLAY made by [playArgs] or [pageArgs]. */
     fun play(args: Bundle) {
+        val link = phoneLink
+        val target = link?.target()
+        if (link != null && target != null) {
+            val asked = Choices.take()
+            val account = accounts.state.value
+            val drawn = Drawn.take(AppCommands.drawnOf(args))
+            scope.launch {
+                val list = drawn?.songs ?: if (args.getBoolean("byPage")) {
+                    account?.library?.keptSongs(args.getString("source").orEmpty()).orEmpty()
+                } else AppCommands.songsOf(args)
+                val order = drawn?.shown
+                val rows = order?.map { list.getOrNull(it) }?.filterNotNull() ?: list
+                val chosen = args.getString("startId")?.takeUnless { args.getBoolean("anyStart") }
+                val start = if (chosen == null) 0 else {
+                    val position = args.getInt("start")
+                    val at = order?.indexOf(position) ?: position
+                    if (rows.getOrNull(at)?.id == chosen) at else rows.indexOfFirst { it.id == chosen }
+                }
+                if (!Choices.stands(asked) || accounts.state.value !== account) return@launch
+                link.post(PhoneLink.effect("play") {
+                    put("row", target)
+                    put("start", start.coerceAtLeast(0))
+                    put("context", args.getString("context").orEmpty())
+                    put("songs", buildJsonArray {
+                        if (start >= 0) rows.forEach { song -> add(JsonPrimitive(song.id.takeIf { song.radioUrl.isEmpty() }.orEmpty())) }
+                    })
+                })
+            }
+            return
+        }
         // Its place in the order of choices is taken here, at the tap, and goes with it: the
         // service plays it only if nothing has taken a later place by the time it lands.
         args.putLong(AppCommands.PLACE, Choices.take())
@@ -379,6 +416,12 @@ class PlayerConnection(
     fun addToQueue(songs: List<Song>) = enqueue(songs, playNext = false)
 
     private fun enqueue(songs: List<Song>, playNext: Boolean) {
+        val link = phoneLink
+        val target = link?.target()
+        if (link != null && target != null) {
+            link.selection(target, songs, playNext)
+            return
+        }
         Choices.take()
         send(AppCommands.ENQUEUE, AppCommands.enqueueArgs(songs, playNext))
     }
@@ -422,6 +465,7 @@ class PlayerConnection(
     }
 
     fun playPause() {
+        if (linkedControl(JsonPrimitive("toggle"))) return
         // Resuming (or pausing) takes its place at the tap (order of choices): a lookup still
         // out for something chosen before it gives way to it. Arriving, it takes no other.
         Choices.tapPlayPause()
@@ -443,14 +487,17 @@ class PlayerConnection(
     }
 
     fun next() {
+        if (linkedControl(JsonPrimitive("next"))) return
         withController { it.seekToNext() }
     }
 
     fun previous() {
+        if (linkedControl(JsonPrimitive("previous"))) return
         withController { it.seekToPrevious() }
     }
 
     fun seek(positionMs: Long) {
+        if (linkedControl(PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0)))) return
         withController {
             it.seekTo(positionMs)
             // The place the player holds, never the place that was asked for: a seek the
@@ -462,10 +509,12 @@ class PlayerConnection(
     }
 
     fun setShuffle(on: Boolean) {
+        if (linkedControl(JsonPrimitive("shuffle"))) return
         withController { it.shuffleModeEnabled = on }
     }
 
     fun setRepeat(mode: Int) {
+        if (linkedControl(JsonPrimitive("repeat"))) return
         withController { it.repeatMode = QueuePlayer.exoRepeat(mode) }
     }
 
@@ -479,6 +528,9 @@ class PlayerConnection(
         val song = this.song.value ?: return
         accounts.state.value?.likes?.toggle(song)
     }
+
+    internal fun linkedControl(press: JsonElement, captured: Long? = null): Boolean =
+        phoneLink?.control(press, captured) == true
 
     private fun withController(block: (MediaController) -> Unit) {
         val c = controller

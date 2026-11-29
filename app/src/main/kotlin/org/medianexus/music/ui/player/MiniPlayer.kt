@@ -19,6 +19,8 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -41,6 +43,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.abs
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
+import org.medianexus.music.ui.link.ConnectSheet
+import org.medianexus.music.ui.link.canConnect
+import org.medianexus.music.ui.link.linkSnapshot
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.IconButton
@@ -58,8 +63,29 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
     val ui = LocalUi.current
     val player = ui.player
     val song by player.song.collectAsStateWithLifecycle()
-    val now = song ?: return
-    val playing by player.playing.collectAsStateWithLifecycle()
+    val snapshot = linkSnapshot()
+    val remote = snapshot?.remote
+    val now = (if (snapshot?.steering != null) remote?.song else song) ?: run {
+        if (canConnect()) {
+            var openDevices by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+            if (openDevices) ConnectSheet { openDevices = false }
+            Row(
+                modifier.fillMaxWidth().clickable(role = Role.Button) { openDevices = true }
+                    .padding(horizontal = Theme.dimens.pagePad, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                org.medianexus.music.ui.parts.Icon(R.drawable.ic_monitor_speaker, size = 18.dp, tint = Theme.colors.muted)
+                BasicText(
+                    stringResource(R.string.link_connect),
+                    style = Theme.type.label.copy(color = Theme.colors.text),
+                )
+            }
+        }
+        return
+    }
+    val ownPlaying by player.playing.collectAsStateWithLifecycle()
+    val playing = remote?.playButtonShowsPause ?: ownPlaying
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
@@ -88,7 +114,11 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .height(Theme.dimens.miniPlayer)
             .clip(shape)
             .background(colors.overlay)
-            .progressLine(position, duration, colors.text, colors.track)
+            .progressLine(
+                if (remote == null) position else androidx.compose.runtime.rememberUpdatedState(remote.positionMs),
+                if (remote == null) duration else androidx.compose.runtime.rememberUpdatedState(remote.durationMs),
+                colors.text, colors.track,
+            )
             .pointerInput(Unit) {
                 var dx = 0f
                 var dy = 0f

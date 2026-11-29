@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -37,6 +38,7 @@ import org.medianexus.music.R
 import org.medianexus.music.nexus.NexusShown
 import org.medianexus.music.ui.parts.Field
 import org.medianexus.music.ui.parts.TextButton
+import org.medianexus.music.ui.parts.Toggle
 import org.medianexus.music.ui.theme.Theme
 
 /** What the Nexus server's machine shows now; null until it has started. */
@@ -78,6 +80,25 @@ internal fun NexusAccount(graph: Graph) {
     }
 
     ListeningSetting(nexus)
+
+    if (graph.phoneLink != null && nexus.liveSupported) {
+        val settings by graph.settings.state.collectAsStateWithLifecycle()
+        val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
+        val link = stringResource(R.string.link_my_devices)
+        val help = stringResource(R.string.link_my_devices_detail)
+        SettingRow(link, listOfNotNull(help, status?.words).joinToString(" ")) {
+            Toggle(settings.linkMyDevices, { on ->
+                if (!on) graph.phoneLink.detachLocal()
+                graph.settings.update { it.copy(linkMyDevices = on) }
+            }, link)
+        }
+        if (settings.linkMyDevices) {
+            val volume = stringResource(R.string.link_volume_permission)
+            SettingRow(volume, stringResource(R.string.link_volume_permission_detail), nested = true) {
+                Toggle(settings.linkVolume, { on -> graph.settings.update { it.copy(linkVolume = on) } }, volume)
+            }
+        }
+    }
 
     // ---- Your devices -------------------------------------------------------------------
     SettingHeading(stringResource(R.string.your_devices))

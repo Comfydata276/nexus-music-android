@@ -19,6 +19,8 @@ import org.medianexus.music.core.Core
 import org.medianexus.music.core.CoreException
 import org.medianexus.music.net.Song
 import org.medianexus.music.playback.LinkSide
+import org.medianexus.music.playback.Steered
+import org.medianexus.music.playback.QueuePlace
 
 /** C12 stays on the account worker, C15 on this worker, and Media3 on its own looper.
  * The player looper does not call JNI, wait for a link turn, or perform a song lookup. */
@@ -28,12 +30,20 @@ internal class PhoneLink(
     private val speak: (String) -> Unit,
     private val find: suspend (List<String>) -> Map<String, Song>,
 ) {
-    internal data class Snapshot(val wire: JsonObject) {
+    internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
-        val remote get() = wire.obj("remote")
+        val remote = wire.obj("remote")?.let(Steered::read)?.let {
+            if (live) it else it.copy(stale = true, playing = false, playButtonShowsPause = false, volume = null)
+        }
         val steering get() = wire.text("steering")
-        val controlsRemote get() = wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
+        val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
         val route get() = wire.obj("routing")
+        val away get() = wire.text("away").orEmpty()
+        val looking get() = wire.text("looking").orEmpty()
+        val waiting get() = wire.text("waiting").orEmpty()
+        val selected get() = wire.obj("selected")
+        val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
+
     }
 
     private data class Door(
@@ -47,31 +57,58 @@ internal class PhoneLink(
         val songs: Map<String, Song> = emptyMap(),
         val door: Door? = null,
         val lookupFinished: Boolean = false,
+        val stamp: WrittenMark? = null,
     )
+
+    private class Mark(val plan: LinkSide.MarkPlan, val valid: AtomicBoolean) {
+        var previous: QueuePlace? = null
+    }
+
+    private data class WrittenMark(val handle: Long, val mark: Mark, val previous: QueuePlace?)
 
     @Volatile private var player: LinkSide? = null
     @Volatile private var door: Door? = null
     @Volatile private var authority: Authority? = null
+    private val retired = java.util.concurrent.atomic.AtomicReference<JsonObject?>()
     private data class Authority(val line: JsonObject, val peers: List<JsonObject>)
 
     private val fence = AtomicLong()
     private val reduction = AtomicBoolean()
+    private val clearNote = AtomicBoolean()
     private val wakeQueued = AtomicBoolean()
-    private val mailbox = Channel<Turn>(64)
+    // Socket ingress has its own bounded native inbox. This mailbox only posts
+    // the one coalesced inbox wake and the app's own ordered intents.
+    private val mailbox = Channel<Turn>(Channel.UNLIMITED)
     private val random by lazy { SecureRandom() }
     private val shown = MutableStateFlow<Snapshot?>(null)
     val state = shown.asStateFlow()
     private var lastRevision: Long? = null
     private var lookup = false
+    private var note: String? = null
+    private val marks = mutableMapOf<Long, Mark>()
 
     init {
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             var timer: kotlinx.coroutines.Job? = null
             for (turn in mailbox) {
                 if (turn.event == INGRESS) wakeQueued.set(false)
                 if (turn.lookupFinished) lookup = false
                 val current = door
-                if (current == null || turn.door != null && turn.door !== current) continue
+                if (current == null || turn.door != null && turn.door !== current) {
+                    turn.stamp?.let { stamp ->
+                        stamp.mark.previous = stamp.previous
+                        rollback(stamp.mark)
+                    }
+                    continue
+                }
+                turn.stamp?.let { stamp ->
+                    if (marks[stamp.handle] !== stamp.mark) {
+                        stamp.mark.previous = stamp.previous
+                        rollback(stamp.mark)
+                    } else {
+                        stamp.mark.previous = stamp.previous
+                    }
+                }
                 timer?.cancel()
                 val next = takeTurn(current, turn)
                 if (next != null && wanted()) {
@@ -103,6 +140,14 @@ internal class PhoneLink(
         wake()
     }
 
+    fun retireAccount() {
+        authority = null
+        fence.incrementAndGet()
+        clearNote.set(true)
+        shown.value = null
+        post(JsonPrimitive("leave"))
+    }
+
     fun shut() {
         door = null
         authority = null
@@ -115,6 +160,23 @@ internal class PhoneLink(
     fun reducing() { reduction.set(true) }
     fun reduced() { reduction.set(false) }
 
+    /** A terminal socket callback can precede C12's turn while the journal is kept. */
+    fun transportLost(line: JsonObject) {
+        retired.set(line)
+        if (authority?.line == line) {
+            authority = null
+            fence.incrementAndGet()
+            fadeDepartedView()
+        }
+    }
+
+    private fun fadeDepartedView() {
+        val before = shown.value ?: return
+        if (before.steering != null && before.live && !live(before.selected)) {
+            shown.compareAndSet(before, before.copy(live = false))
+        }
+    }
+
     fun ingress(out: JsonObject) {
         val line = out.obj("line")
         for (entry in (line?.get("effects") as? JsonArray).orEmpty()) {
@@ -125,6 +187,7 @@ internal class PhoneLink(
             }
             effect.obj("ready")?.let { body ->
                 val current = body.obj("line") ?: return@let
+                if (retired.get() == current) return@let
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
                 fence.incrementAndGet()
@@ -137,6 +200,7 @@ internal class PhoneLink(
                 }
             }
         }
+        fadeDepartedView()
         if (out["link_ready"]?.jsonPrimitive?.booleanOrNull == true) wake()
     }
 
@@ -148,26 +212,51 @@ internal class PhoneLink(
 
     private fun live(peer: JsonObject?): Boolean {
         val now = authority ?: return false
-        return peer != null && peer.obj("line") == now.line && now.peers.any {
+        return peer != null && retired.get() != now.line && peer.obj("line") == now.line && now.peers.any {
             it["place"] == peer["place"] && it["device"] == peer["device"]
         }
     }
 
     /** The rendered view can remain dimmed. App presses resume locally as soon as
      * C12 observes that the corresponding place has left. */
-    fun remoteAction(event: JsonElement): Boolean {
-        val captured = shown.value ?: return false
-        val peer = captured.wire.obj("selected")
-        if (!wanted() || !captured.controlsRemote || !live(peer)) return false
+    fun control(press: JsonElement, captured: Long? = null): Boolean {
+        val current = shown.value
+        val handle = captured ?: current?.remote?.handle
+        return remoteAction(effect("press") {
+            put("view", handle?.let(::JsonPrimitive) ?: JsonNull)
+            put("origin", "app")
+            put("input", buildJsonObject { put("control", press) })
+        }) || captured != null
+    }
+
+    fun target(): Long? {
+        val captured = shown.value ?: return null
+        if (!wanted() || !captured.controlsRemote || !live(captured.selected)) return null
+        return captured.selectedRow
+    }
+
+    private fun remoteAction(event: JsonElement): Boolean {
+        if (target() == null) {
+            if (shown.value?.steering != null) detachLocal()
+            return false
+        }
         post(event)
         return true
     }
 
+    fun selection(row: Long, songs: List<Song>, next: Boolean) {
+        scope.launch {
+            post(effect("add") {
+                put("row", row)
+                put("songs", buildJsonArray { songs.forEach { song -> add(JsonPrimitive(song.id.takeIf { song.radioUrl.isEmpty() }.orEmpty())) } })
+                put("next", next)
+            })
+        }
+    }
+
     fun post(event: JsonElement) {
         val current = door ?: return
-        if (mailbox.trySend(Turn(event, door = current)).isFailure) {
-            scope.launch { mailbox.send(Turn(event, door = current)) }
-        }
+        mailbox.trySend(Turn(event, door = current))
     }
 
     /** Called by already permitted local inputs. All subsequent controls see the
@@ -180,12 +269,16 @@ internal class PhoneLink(
     }
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
+        if (clearNote.getAndSet(false)) note = null
         val oldSide = player
         val oldFence = fence.get()
-        val capture = withContext(Dispatchers.Main.immediate) { oldSide?.capture() }
+        val capture = withContext(Dispatchers.Main.immediate) {
+            oldSide?.takeIf { it === player }?.capture()
+        }
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot)
-        val event = if (wanted()) turn.event else JsonPrimitive("leave")
+        val markTurn = (turn.event as? JsonObject)?.keys?.any { it == "mark_finished" || it == "pause_marked" } == true
+        val event = if (wanted() || markTurn) turn.event else JsonPrimitive("leave")
         val revision = capture?.revision
         val input = buildJsonObject {
             put("machine", door.machine)
@@ -210,11 +303,13 @@ internal class PhoneLink(
         lastRevision = port.appliedRevision ?: revision
         if (this.door !== door) return null
         if (out["ingress_fault"]?.jsonPrimitive?.booleanOrNull == true) door.close()
-        if (fence.get() == oldFence && wanted()) shown.value = out.obj("snapshot")?.let(::Snapshot)
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
             effect.obj("send")?.let(door.send)
-            effect.text("say")?.let(speak)
+            effect.text("say")?.let {
+                note = it
+                speak(it)
+            }
             effect.obj("work")?.let { work ->
                 val command = work.obj("command") ?: return@let
                 val args = command.obj("with")
@@ -226,27 +321,91 @@ internal class PhoneLink(
                 val ids = (work.obj("queue")?.get("songs") as? JsonArray).orEmpty().map { it.jsonPrimitive.content }
                 finish(door, "finish_pull", work, ids)
             }
-            // Until the durable writer is attached, a move can never pause the giver.
-            effect.obj("write_mark")?.text("handle")?.toLongOrNull()?.let { mark ->
-                post(effect("mark_finished") { put("mark", mark); put("written", false) })
+            effect.obj("write_mark")?.let { body ->
+                val handle = body.text("handle")?.toLongOrNull() ?: return@let
+                val valid = AtomicBoolean(true)
+                val tag = nonce()
+                val plan = withContext(Dispatchers.Main.immediate) {
+                    if (capture == null || oldSide !== player || fence.get() != oldFence || !wanted()) null
+                    else oldSide?.planMark(capture.revision, tag) {
+                        valid.get() && this@PhoneLink.door === door && fence.get() == oldFence && wanted()
+                    }
+                }
+                if (plan == null) {
+                    markFinished(handle, false)
+                } else {
+                    marks[handle] = Mark(plan, valid)
+                    post(effect("prepare_mark") {
+                        put("mark", handle)
+                        put("previous", plan.previous?.let(::JsonPrimitive) ?: JsonNull)
+                    })
+                }
+            }
+            effect.obj("install_mark")?.let { body ->
+                val handle = body.text("handle")?.toLongOrNull() ?: return@let
+                val owner = body.text("owner") ?: return@let
+                val mark = marks[handle] ?: return@let
+                scope.launch {
+                    val previous = try {
+                    mark.plan.writer.write(owner)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                    val kept = previous != null && withContext(Dispatchers.Main.immediate) { mark.plan.wrote(owner) }
+                    mailbox.send(Turn(
+                        effect("mark_finished") { put("mark", handle); put("written", kept) },
+                        door = door, stamp = WrittenMark(handle, mark, previous),
+                    ))
+                }
+            }
+            effect.text("reject_mark")?.toLongOrNull()?.let { handle ->
+                marks.remove(handle)?.let(::rollback)
+                markFinished(handle, false)
             }
             effect.text("pause_marked")?.toLongOrNull()?.let { mark ->
                 post(effect("pause_marked") { put("mark", mark) })
             }
+            effect.obj("undo_mark")?.text("handle")?.toLongOrNull()?.let { handle ->
+                marks.remove(handle)?.let(::rollback)
+            }
         }
+        (event as? JsonObject)?.obj("pause_marked")?.text("mark")?.toLongOrNull()?.let { marks.remove(it) }
+        if (fence.get() == oldFence && wanted()) shown.value = out.obj("snapshot")?.let { Snapshot(it, note) }
         return out["next_ms"]?.jsonPrimitive?.longOrNull
+    }
+
+    private fun markFinished(handle: Long, written: Boolean) {
+        post(effect("mark_finished") { put("mark", handle); put("written", written) })
+    }
+
+    private fun rollback(mark: Mark) {
+        mark.valid.set(false)
+        val previous = mark.previous
+        scope.launch {
+            try {
+                if (previous != null) mark.plan.writer.undo(previous)
+            } finally {
+                withContext(Dispatchers.Main.immediate) { mark.plan.release() }
+            }
+        }
     }
 
     private fun finish(door: Door, kind: String, work: JsonObject, ids: List<String>) {
         val handle = work.text("handle")?.toLongOrNull() ?: return
-        if (ids.isEmpty() || lookup) {
+        if (ids.isEmpty()) {
             post(effect(kind) { put("work", handle); put("found", JsonArray(emptyList())) })
+            return
+        }
+        if (lookup) {
+            post(effect("lookup_busy") { put("work", handle); put("pull", kind == "finish_pull") })
             return
         }
         lookup = true
         scope.launch {
             val songs = try {
-                withContext(Dispatchers.IO) { find(ids.distinct()) }
+                kotlinx.coroutines.withTimeoutOrNull(7_000) { withContext(Dispatchers.IO) { find(ids.distinct()) } }.orEmpty()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -298,6 +457,9 @@ internal class PhoneLink(
         private const val HEX = "0123456789abcdef"
         private val INGRESS = JsonPrimitive("ingress")
         private val TICK = JsonPrimitive("tick")
+
+        fun press(name: String, value: JsonElement): JsonObject =
+            buildJsonObject { put(name, value) }
 
         fun effect(name: String, fields: JsonObjectBuilder.() -> Unit): JsonObject =
             buildJsonObject { put(name, buildJsonObject(fields)) }

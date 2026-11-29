@@ -384,7 +384,7 @@ class Graph(
             },
             userAgent = "NexusMusic/${BuildConfig.VERSION_NAME} (Android)",
             appVersion = BuildConfig.VERSION_NAME.substringBefore('-'),
-            deviceName = settings.value.deviceName.ifBlank { deviceName(app) },
+            deviceName = settings.value.deviceName.takeIf { BuildConfig.NEXUS_LIVE && it.isNotBlank() } ?: deviceName(app),
             phoneLink = phoneLink,
             offlineNow = { settings.value.offline },
             recording = recording,
@@ -539,7 +539,7 @@ class Graph(
     }
 
     /** The screens' one way to the player (the playback service's session). */
-    val player = PlayerConnection(context.applicationContext, accounts, settings, scope, context.getString(R.string.live_stream), context.getString(R.string.lost_connection), quality = quality)
+    val player = PlayerConnection(context.applicationContext, accounts, settings, scope, context.getString(R.string.live_stream), context.getString(R.string.lost_connection), quality = quality).also { it.phoneLink = phoneLink }
 
     /** For the tests only: where an address leads and whether the local-network permission is
      *  held, as a test says (the build machine is not a phone on the owner's Wi-Fi). */

@@ -9,12 +9,12 @@ use nexus_core::{
         command::Command,
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
         message::{Full, Handed, LiveAsk},
-        moving::{MarkKey, MarkRequest, MarkResult},
+        moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         rule::Waiting,
         view::{PhoneAction, PhoneInput, PhoneOrigin, RemoteView},
         words::{self, Here},
     },
-    nexus::line::Nonce,
+    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{Nonce, PlaceList}},
     requests::{AlbumRef, Library, SongRef},
     ways::{Ways, What, Who},
 };
@@ -130,11 +130,13 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
-    Add { songs: Vec<String>, next: bool },
-    Play { songs: Vec<String>, start: usize, context: String },
+    Add { row: u64, songs: Vec<String>, next: bool },
+    Play { row: u64, songs: Vec<String>, start: usize, context: String },
     PlayHere,
     FinishWork { work: u64, found: Vec<String> },
     FinishPull { work: u64, found: Vec<String> },
+    LookupBusy { work: u64, pull: bool },
+    PrepareMark { mark: u64, previous: Option<String> },
     MarkFinished { mark: u64, written: bool },
     PauseMarked { mark: u64 },
 }
@@ -194,8 +196,10 @@ pub(crate) struct Phone {
     work: Slots<AskId>,
     pulls: Slots<AskId>,
     marks: BTreeMap<u64, MarkRequest>,
+    installed: BTreeMap<u64, (MarkKey, InstalledMark)>,
     keys: Slots<MarkKey>,
     choosing: Option<(u64, Waiting)>,
+    place_kinds: Option<(LineId, BTreeMap<DeviceId, DeviceKind>)>,
 }
 
 impl Phone {
@@ -207,8 +211,10 @@ impl Phone {
             work: Slots { next: 0, values: BTreeMap::new() },
             pulls: Slots { next: 0, values: BTreeMap::new() },
             marks: BTreeMap::new(),
+            installed: BTreeMap::new(),
             keys: Slots { next: 0, values: BTreeMap::new() },
             choosing: None,
+            place_kinds: None,
         }
     }
 
@@ -233,11 +239,24 @@ impl Phone {
         match take_link_ingress(machine) {
             Ok(inputs) => for input in inputs {
                 effects.extend(match input {
-                    Ingress::Ready { line, ready } => self.device.ready(line, ready, now_ms),
-                    Ingress::Places { line, places } => self.device.places(line, places, now_ms),
+                    Ingress::Ready { line, ready } => {
+                        self.remember_places(line, &ready.places);
+                        self.device.ready(line, ready, now_ms)
+                    }
+                    Ingress::Places { line, places } => {
+                        if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
+                            self.remember_places(line, &places);
+                        }
+                        self.device.places(line, places, now_ms)
+                    }
                     Ingress::Dispatch(marked) => self.device.receive(marked, &mut turn),
                     Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
-                    Ingress::Cancel { line } => self.device.close(line, now_ms),
+                    Ingress::Cancel { line } => {
+                        if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
+                            self.place_kinds = None;
+                        }
+                        self.device.close(line, now_ms)
+                    }
                 });
             },
             Err(()) => {
@@ -245,8 +264,21 @@ impl Phone {
                 self.device.let_go();
             }
         }
+        let mut staged = Vec::new();
         if !ingress_fault {
-            effects.extend(self.act(event, nonces.next(), &mut turn));
+            if let Event::PrepareMark { mark, previous } = event {
+                let current = self.device.player_version(turn.player.facts().queue_number);
+                if let Some(request) = self.marks.get(&mark)
+                    && let Some(installed) = request.install(current, previous)
+                {
+                    staged.push(json!({"install_mark": {"handle": mark, "owner": installed.owner()}}));
+                    self.installed.insert(mark, (request.key(), installed));
+                } else {
+                    staged.push(json!({"reject_mark": mark}));
+                }
+            } else {
+                effects.extend(self.act(event, nonces.next(), &mut turn));
+            }
             effects.extend(self.device.poll(nonces.next(), &mut turn));
             for (peer, want) in self.device.looks_due(now_ms) {
                 if let Some(nonce) = nonces.next() {
@@ -257,29 +289,40 @@ impl Phone {
 
         let rows: Vec<_> = self.device.rows(now_ms, &authorized).into_iter().map(|row| {
             let handle = self.rows.remember(row.peer);
-            json!({"handle": handle, "row": row})
+            let kind = self.place_kinds.as_ref().and_then(|(_, kinds)| kinds.get(&row.peer.device)).copied();
+            let detail = kind.map(|kind| words::device_detail(kind, row.peer.device.get()));
+            json!({"handle": handle, "row": row, "detail": detail, "kind": kind})
         }).collect();
         let view = self.device.view(now_ms, &authorized).map(|view| {
             let handle = self.views.remember(view.clone());
-            json!({"handle": handle, "view": view})
+            let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
+            json!({"handle": handle, "view": view, "position_ms": position_ms})
         });
         let routing = self.device.routing(now_ms, false, &authorized);
-        let controls_remote = !ingress_fault && self.device.selected_peer().is_some_and(|peer| authorized(peer, now_ms));
+        let selected = self.device.selected_peer();
+        let selected_row = selected.map(|peer| self.rows.remember(peer));
+        let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let snapshot = json!({
             "rows": rows, "remote": view, "routing": routing, "steering": self.device.steering(),
-            "controls_remote": controls_remote, "selected": self.device.selected_peer(),
+            "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
             "player_version": self.device.player_version(turn.player.facts().queue_number),
+            "away": words::NOT_HERE, "looking": words::LOOKING_FOR_IT, "waiting": words::WAITING_FOR_DEVICE,
         });
-        let next_ms = now_ms.saturating_add(1_000)
+        let next_ms = now_ms.saturating_add(if view.is_some() && routing.displayed_playing() { 250 } else { 1_000 })
             .min(self.device.next_deadline_ms().unwrap_or(u64::MAX))
             .min(self.device.presentation_deadline_ms(now_ms).unwrap_or(u64::MAX));
-        let effects = effects.into_iter().filter_map(|effect| self.effect(effect)).collect();
+        staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
+        let effects = staged;
         Output { effects, snapshot, next_ms, ingress_fault }
+    }
+
+    fn remember_places(&mut self, line: LineId, places: &PlaceList) {
+        self.place_kinds = Some((line, places.as_slice().iter().map(|row| (row.device, row.kind)).collect()));
     }
 
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         match event {
-            Event::Ingress | Event::Tick => Vec::new(),
+            Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
             Event::Leave => { self.device.let_go(); Vec::new() }
             Event::Choose { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.choose(peer, false, nonce, turn)),
@@ -302,20 +345,44 @@ impl Phone {
                     _ => Vec::new(),
                 }
             }
-            Event::Add { songs, next } => nonce.and_then(|nonce| self.device.add(&songs, next, nonce, turn)).unwrap_or_default(),
-            Event::Play { songs, start, context } => nonce.and_then(|nonce| self.device.play(&songs, start, &context, nonce, turn)).unwrap_or_default(),
-            Event::PlayHere => nonce.and_then(|nonce| self.device.play_here(nonce, turn)).into_iter().collect(),
+            Event::Add { row, songs, next } => {
+                if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {
+                    nonce.and_then(|nonce| self.device.add(&songs, next, nonce, turn)).unwrap_or_default()
+                } else {
+                    vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+                }
+            }
+            Event::Play { row, songs, start, context } => {
+                if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {
+                    nonce.and_then(|nonce| self.device.play(&songs, start, &context, nonce, turn)).unwrap_or_default()
+                } else {
+                    vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+                }
+            }
+            Event::PlayHere => nonce.and_then(|nonce| self.device.play_here(nonce, turn)).map_or_else(Vec::new, |send|
+                vec![send, LiveEffect::Say(words::moving(Here::Phone.this_lower()))]),
             Event::FinishWork { work, found } => self.work.remove(work).map_or_else(Vec::new, |id| {
                 let library = Available(found.iter().cloned().collect());
                 self.device.finish(id, &library, &found, turn)
             }),
             Event::FinishPull { work, found } => self.pulls.remove(work).map_or_else(Vec::new, |id|
                 self.device.finish_pull(id, &Available(found.into_iter().collect()), turn)),
+            Event::LookupBusy { work, pull } => {
+                let id = if pull { self.pulls.remove(work) } else { self.work.remove(work) };
+                id.map_or_else(Vec::new, |id| self.device.lookup_busy(id, turn))
+            }
             Event::MarkFinished { mark, written } => self.marks.remove(&mark).map_or_else(Vec::new, |request| {
                 let result = if written { MarkResult::Written } else { MarkResult::Failed };
                 self.device.mark_finished(request, result, turn)
             }),
-            Event::PauseMarked { mark } => self.keys.get(mark).map_or_else(Vec::new, |&key| self.device.pause_marked(key, turn)),
+            Event::PauseMarked { mark } => {
+                let Some(&key) = self.keys.get(mark) else { return Vec::new() };
+                let effects = self.device.pause_marked(key, turn);
+                if !effects.iter().any(|effect| matches!(effect, LiveEffect::UndoMark(undo) if *undo == key)) {
+                    self.installed.remove(&mark);
+                }
+                effects
+            }
         }
     }
 
@@ -336,7 +403,14 @@ impl Phone {
                 json!({"write_mark": {"handle": handle, "player": player}})
             }
             LiveEffect::PauseMarked(key) => json!({"pause_marked": self.keys.remember(key)}),
-            LiveEffect::UndoMark(key) => json!({"undo_mark": self.keys.remember(key)}),
+            LiveEffect::UndoMark(key) => {
+                let handle = self.keys.remember(key);
+                let compare = self.installed.remove(&handle).and_then(|(installed_key, installed)|
+                    installed.compare_and_undo(key, key.player.queue_number, Some(installed_key))
+                        .map(|previous| previous.map(str::to_owned))
+                );
+                json!({"undo_mark": {"handle": handle, "previous": compare.flatten()}})
+            }
             LiveEffect::Send { .. } | LiveEffect::Say(_) => serde_json::to_value(effect).ok()?,
             LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
         })

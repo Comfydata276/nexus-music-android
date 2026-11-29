@@ -91,6 +91,7 @@ data class QueuePlace(
     val taken: String? = null,
     @SerialName("sharing_claim") val sharingClaim: SavedSharingClaim? = null,
     @SerialName("sharing_epoch") val sharingEpoch: ULong? = null,
+    @SerialName("link_mark") val linkMark: String? = null,
 )
 
 /**
@@ -232,6 +233,33 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
                 if (ask != 0L) written = ask
             }
         }
+    }
+
+    /** Ordered with ordinary checkpoints. A source can be paused only after
+     * both the matching whole queue and this exact ownership mark are durable. */
+    internal fun markLink(token: Long, tag: String, owner: String, still: () -> Boolean): QueuePlace? {
+        val shape = savedShape ?: return null
+        if (token == 0L || token != savedToken || !still()) return null
+        val whole = read(queueFile, SavedQueue.serializer())?.takeIf { it.valid } ?: return null
+        if (whole.shape() != shape || whole.sharingEpoch != savedSharingEpoch) return null
+        val before = read(placeFile, QueuePlace.serializer())
+            ?.takeIf { it.shape == shape && it.sharingEpoch == savedSharingEpoch && it.cursor in whole.order.indices } ?: return null
+        try {
+            java.io.FileInputStream(queueFile).use { it.fd.sync() }
+        } catch (_: IOException) {
+            return null
+        }
+        if (!still()) return null
+        return before.takeIf { writePlace(before.copy(taken = owner, linkMark = tag), durable = true) }
+    }
+
+    /** Late compensation cannot replace a newer whole queue or newer mark. */
+    internal fun undoLink(tag: String, previous: QueuePlace) {
+        val now = read(placeFile, QueuePlace.serializer()) ?: return
+        if (now.linkMark != tag || now.shape != previous.shape || now.sharingEpoch != previous.sharingEpoch ||
+            now.shape != savedShape || now.sharingEpoch != savedSharingEpoch
+        ) return
+        writePlace(now.copy(taken = previous.taken, linkMark = previous.linkMark), durable = true)
     }
 
     /**
@@ -390,6 +418,12 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
     /** Waits until everything asked for so far has been written. */
     suspend fun flush() = inLine { }
 
+    internal suspend fun markLink(files: QueueFiles, token: Long, tag: String, owner: String, still: () -> Boolean): QueuePlace? =
+        inLine { files.markLink(token, tag, owner, still) }
+
+    internal suspend fun undoLink(files: QueueFiles, tag: String, previous: QueuePlace) =
+        inLine { files.undoLink(tag, previous) }
+
     private suspend fun <T> inLine(step: () -> T): T {
         val done = CompletableDeferred<T>()
         steps.trySend {
@@ -484,9 +518,24 @@ class KeptQueue(private val files: QueueFiles, private val saver: QueueSaver) {
         return true
     }
 
+    /** Captured on the application looper. The returned functions run on the queue writer. */
+    internal fun linkWriter(tag: String, still: () -> Boolean): LinkQueueWriter? {
+        if (!settled || token == 0L) return null
+        val forToken = token
+        return LinkQueueWriter(
+            write = { owner -> saver.markLink(files, forToken, tag, owner, still) },
+            undo = { previous -> saver.undoLink(files, tag, previous) },
+        )
+    }
+
     private companion object {
         /** Names for hand-overs, never reused while the app runs: two lives of the service
          *  never share one. */
         val tokens = java.util.concurrent.atomic.AtomicLong()
     }
 }
+
+internal class LinkQueueWriter(
+    val write: suspend (String) -> QueuePlace?,
+    val undo: suspend (QueuePlace) -> Unit,
+)

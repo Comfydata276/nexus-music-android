@@ -891,4 +891,19 @@
     <string name="sharing_build">Sharing with your other devices is paused in this build.</string>
     <string name="sharing_hello">Sharing is paused until your Nexus server can be checked.</string>
     <string name="sharing_unavailable">This Nexus server does not offer device linking.</string>
+    <string name="link_connect">Connect</string>
+    <string name="link_this_phone">This phone</string>
+    <string name="link_steering">Steering %1$s</string>
+    <string name="link_play_here">Play here</string>
+    <string name="link_stop_steering">Stop steering</string>
+    <string name="link_pause_device">Pause %1$s</string>
+    <string name="link_no_devices">No other device is linked yet.</string>
+    <string name="link_waiting">Waiting for the device…</string>
+    <string name="link_phone_number">Phone %1$s</string>
+    <string name="link_pc_number">PC %1$s</string>
+    <string name="link_volume">Volume</string>
+    <string name="link_my_devices">Link my devices</string>
+    <string name="link_my_devices_detail">See and control your other devices signed in to this Nexus account.</string>
+    <string name="link_volume_permission">Let other devices change volume</string>
+    <string name="link_volume_permission_detail">Allow your linked devices to change the volume on this phone.</string>
 </resources>

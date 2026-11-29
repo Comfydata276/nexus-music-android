@@ -60,7 +60,13 @@ import kotlin.math.abs
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import org.medianexus.music.R
+import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.ui.link.ConnectSheet
+import org.medianexus.music.ui.link.SteeringLine
+import org.medianexus.music.ui.link.linkSnapshot
 import org.medianexus.music.net.Song
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
@@ -117,27 +123,54 @@ private fun QueueList() {
     val ui = LocalUi.current
     val player = ui.player
     val colors = Theme.colors
-    val upNext by player.queue.collectAsStateWithLifecycle()
-    val song by player.song.collectAsStateWithLifecycle()
-    val playing by player.playing.collectAsStateWithLifecycle()
+    val snapshot = linkSnapshot()
+    val remote = snapshot?.remote
+    val steering = snapshot?.steering != null
+    val localQueue by player.queue.collectAsStateWithLifecycle()
+    val localSong by player.song.collectAsStateWithLifecycle()
+    val localPlaying by player.playing.collectAsStateWithLifecycle()
+    val upNext = if (steering) remote?.queue ?: org.medianexus.music.playback.UpNext() else localQueue
+    val song = if (steering) remote?.song else localSong
+    val playing = if (steering) remote?.playing == true else localPlaying
+    var connectOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (connectOpen) ConnectSheet { connectOpen = false }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val edge = with(androidx.compose.ui.platform.LocalDensity.current) { 72.dp.toPx() }
 
     // The rows as shown, and every edit made on them (see QueueDrag): worked out against what
     // is on screen, named by entry, and put right by whatever the player reports next.
-    val drag = remember { QueueDrag() }
+    val drag = remember(snapshot?.selectedRow, remote?.queueNumber) { QueueDrag() }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    var dragView by remember { mutableStateOf<org.medianexus.music.playback.Steered?>(null) }
     LaunchedEffect(upNext) { drag.show(upNext) }
     val rows = drag.rows
 
-    fun send(move: org.medianexus.music.ui.player.EntryMove?) {
-        if (move != null) player.move(move.uid, move.after, move.queued)
+    fun send(move: EntryMove?, view: org.medianexus.music.playback.Steered? = remote) {
+        if (move == null) return
+        if (view == null) {
+            player.move(move.uid, move.after, move.queued)
+            return
+        }
+        val from = view.queue.uids.indexOf(move.uid)
+        val after = view.queue.uids.indexOf(move.after)
+        if (from < 0 || move.after != null && after < 0) return
+        val to = if (after < from) after + 1 else after
+        player.linkedControl(PhoneLink.press("move", JsonArray(listOf(JsonPrimitive(from), JsonPrimitive(to), JsonPrimitive(move.queued)))), view.handle)
     }
 
     fun removeRow(row: QueueRow.Entry) {
-        drag.removeNow(row.key)
-        player.remove(row.uid)
+        if (remote == null) {
+            drag.removeNow(row.key)
+            player.remove(row.uid)
+        } else {
+            val index = remote.queue.uids.indexOf(row.uid)
+            if (index >= 0) player.linkedControl(PhoneLink.press("remove", JsonPrimitive(index)), remote.handle)
+        }
+    }
+
+    fun clear(queued: Boolean) {
+        if (remote == null) player.clear(queued) else player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), remote.handle)
     }
 
     fun dragBy(amount: Float) {
@@ -175,14 +208,15 @@ private fun QueueList() {
                     style = Theme.type.heading.copy(color = colors.text),
                 )
                 // Windows' "Save queue as playlist": what is playing and everything after it.
-                if (song != null) org.medianexus.music.ui.parts.IconButton(R.drawable.ic_list_plus, stringResource(R.string.save_queue_as_playlist), {
+                if (song != null && !steering) org.medianexus.music.ui.parts.IconButton(R.drawable.ic_list_plus, stringResource(R.string.save_queue_as_playlist), {
                     ui.saveQueueAsPlaylist(org.medianexus.music.playback.QueueNow.fromNowOn())
                 })
             }
         }
         // Another device has been playing since this one did anything: offer to pick it up
         // where it had got to (Windows' queue panel has the same card, in the same words).
-        (sharedElsewhere ?: elsewhere)?.let { there ->
+        if (steering) item(key = "steering") { SteeringLine(snapshot) { connectOpen = true } }
+        (sharedElsewhere ?: elsewhere)?.takeUnless { steering }?.let { there ->
             item(key = "elsewhere", contentType = "elsewhere") {
                 ElsewhereCard(there, shared = sharedElsewhere != null) {
                     if (sharedElsewhere != null) ui.account?.sharingQueue?.continueHere(there) else ui.account?.queueStep?.continueHere()
@@ -204,8 +238,8 @@ private fun QueueList() {
             // As the rows show it, edits not yet answered included.
             when {
                 rows.isEmpty() -> Heading(stringResource(R.string.nothing_queued))
-                (rows.first() as? QueueRow.Entry)?.queued == true -> Heading(nextInQueue, stringResource(R.string.clear_queue)) { player.clear(queued = true) }
-                else -> Heading(nextFrom, stringResource(R.string.clear)) { player.clear(queued = false) }
+                (rows.first() as? QueueRow.Entry)?.queued == true -> Heading(nextInQueue, stringResource(R.string.clear_queue)) { clear(queued = true) }
+                else -> Heading(nextFrom, stringResource(R.string.clear)) { clear(queued = false) }
             }
         }
         itemsIndexed(rows, key = { _, row -> row.key }, contentType = { _, row -> if (row is QueueRow.Gap) "gap" else "song" }) { index, row ->
@@ -216,7 +250,7 @@ private fun QueueList() {
                 .then(if (lifted) Modifier.zIndex(1f).graphicsLayer { translationY = dragOffset } else Modifier.animateItem(fadeOutSpec = null))
             when (row) {
                 QueueRow.Gap -> Box(place.height(ROW), contentAlignment = Alignment.BottomStart) {
-                    Heading(nextFrom, stringResource(R.string.clear)) { player.clear(queued = false) }
+                    Heading(nextFrom, stringResource(R.string.clear)) { clear(queued = false) }
                 }
                 is QueueRow.Entry -> {
                     // For screen readers: a step up or down, against the rows as shown. Only
@@ -232,17 +266,24 @@ private fun QueueList() {
                             current = false,
                             playing = false,
                             lifted = lifted,
-                            onClick = { player.jump(row.uid) },
+                            onClick = {
+                                if (remote == null) player.jump(row.uid) else {
+                                    val index = remote.queue.uids.indexOf(row.uid)
+                                    if (index >= 0) player.linkedControl(PhoneLink.press("jump", JsonPrimitive(index)), remote.handle)
+                                }
+                            },
                             onMenu = { ui.menu = SongMenu(row.song, upcoming = row.uid, remove = { removeRow(row) }) },
                             handle = Modifier.pointerInput(row.key) {
                                 detectDragGestures(
                                     onDragStart = {
+                                        dragView = remote
                                         drag.start(row.key)
                                         dragOffset = 0f
                                     },
                                     onDragEnd = {
                                         dragOffset = 0f
-                                        send(drag.drop())
+                                        send(drag.drop(), dragView)
+                                        dragView = null
                                     },
                                     onDragCancel = {
                                         dragOffset = 0f

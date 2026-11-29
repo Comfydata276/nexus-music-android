@@ -183,6 +183,7 @@ class Nexus internal constructor(
             worker, use, online = { !stopped.get() && !offlineNow() },
             http = ::backendHttp, now = elapsed, whenReadable = ::acceptLineInput,
             event = ::tellLine, grant = ::lineGrant, clock = clock, heardClock = ::heardSharingClock,
+            transportLost = { phoneLink?.transportLost(it) },
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -634,7 +635,9 @@ class Nexus internal constructor(
             lastFailure = IllegalStateException("The shared machine refused an event.")
             return
         }
-        liveApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)
+        val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)
+        if (liveApp != null && nextApp?.scope != liveApp?.scope) phoneLink?.retireAccount()
+        liveApp = nextApp
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
         ready.addLast(Effects(does, atStart, signOut, line))
         drain()

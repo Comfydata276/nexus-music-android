@@ -314,6 +314,9 @@ class PlaybackService : MediaLibraryService() {
                 volume = { exo.volume.toDouble() },
                 setVolume = { exo.volume = it.toFloat() },
                 changed = link::wake,
+                markQueue = ::markLinkQueue,
+                acceptedMark = ::finishLinkMark,
+                choice = ::carryLinkChoice,
             ).also(link::attach)
         }
         exo.addListener(watcher)
@@ -1329,6 +1332,7 @@ class PlaybackService : MediaLibraryService() {
      *  the newest it has been given, off the main thread, in order. */
     private fun save() {
         if (leaving) return
+        if (linkMark?.valid() == true) return
         val kept = era?.queue ?: return
         val queue = player.queue
         queueSharingCursor = queue.cursor
@@ -1398,6 +1402,59 @@ class PlaybackService : MediaLibraryService() {
     private var queueMark: Triple<Long, Int, Long>? = null
     /** Set while a queue is put in place that is not a change made here. */
     private var queueQuiet = false
+
+    private class LinkMark(val revision: Long, val valid: () -> Boolean, val previous: String?) {
+        var owner: String? = null
+    }
+
+    @Volatile private var linkMark: LinkMark? = null
+
+    private fun markLinkQueue(tag: String, authorized: () -> Boolean): LinkSide.MarkPlan? {
+        val kept = era?.queue ?: return null
+        if (!kept.settled || player.queue.isEmpty || linkMark?.valid() == true) return null
+        save()
+        val revision = queueRevision
+        fun still() = linkMark?.revision == revision && queueRevision == revision && authorized()
+        val mark = LinkMark(revision, ::still, queueTaken)
+        val writer = kept.linkWriter(tag, ::still) ?: return null
+        linkMark = mark
+        return LinkSide.MarkPlan(
+            mark.previous, writer,
+            wrote = { owner ->
+                if (linkMark === mark && still()) {
+                    mark.owner = owner
+                    queueTaken = owner
+                    true
+                } else false
+            },
+            release = {
+                if (linkMark === mark) {
+                    linkMark = null
+                    if (mark.owner != null && queueTaken == mark.owner && queueRevision == revision) queueTaken = mark.previous
+                }
+            },
+        )
+    }
+
+    /** Keep the P12 origin fence even when a peer is admitted through the player port. */
+    private fun carryLinkChoice(command: LinkSide.PlayerCommand, apply: () -> Int): Int {
+        if (!command.claim) return apply()
+        val previousClaim = queueSharingClaim
+        queueSharingClaim = null
+        var result = LinkSide.REFUSED
+        quietly { result = apply() }
+        if (result != LinkSide.CHANGED) {
+            queueSharingClaim = previousClaim
+        } else if (command.who == "here") {
+            claimQueue(PlaybackPress.ContinueHere)
+            save()
+        }
+        return result
+    }
+
+    private fun finishLinkMark() {
+        linkMark = null
+    }
 
     private var queueSharingClaim: SavedSharingClaim? = null
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
