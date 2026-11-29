@@ -312,7 +312,7 @@ private suspend fun Call.await(): Response = suspendCancellableCoroutine { going
 internal class WebCoverFetcher(private val cover: WebCover, private val covers: WebCovers, private val signedIn: () -> org.medianexus.music.AccountGraph?, private val offline: () -> Boolean) : Fetcher {
     override suspend fun fetch(): FetchResult {
         val account = signedIn()
-        val snapshot = covers.fetch(cover.url, account?.account?.server, fetching = { !offline() && account?.requests?.settings?.value?.on == true })
+        val snapshot = covers.fetch(cover.url, account?.account?.server, fetching = { !offline() && account?.requestsReachable() == true })
             // Coil shows nothing for a failure, and the cover's stand-in stays.
             ?: throw IOException("No cover")
         return SourceFetchResult(ImageSource(snapshot.data, FileSystem.SYSTEM, null, snapshot, null), null, DataSource.NETWORK)
@@ -324,11 +324,7 @@ internal class WebCoverFetcher(private val cover: WebCover, private val covers: 
     }
 }
 
-/**
- * Web covers in the app's image loader: **only in a build that has requests**
- * (`RequestsBuild`); without them nothing of this is registered, and a [WebCover] is never
- * loaded. True if it was added.
- */
+/** Register the public cover fetcher used by Requests. */
 internal fun coil3.ComponentRegistry.Builder.addWebCovers(dir: File, signedIn: () -> org.medianexus.music.AccountGraph?, offline: () -> Boolean): Boolean {
     add(WebCoverFetcher.Factory(WebCovers(dir), signedIn, offline), WebCover::class)
     add(WebCoverKeyer, WebCover::class)

@@ -775,19 +775,6 @@ internal object CoreHttp {
         }
     }
 
-    // ---- sign-ins that are open ----------------------------------------------------------------
-
-    /**
-     * Putting back what an earlier run left changed on Lidarr. The library looks at Lidarr
-     * every few seconds until it has finished with the artist, which can take minutes: so
-     * it has **a thread of its own**, and is never in the way of what the person asks for.
-     * Begun, and not waited for: stopping it ends the wait and the request in flight at
-     * once, and **how it ended is known only when the library's worker has ended**
-     * ([Begun.done]), which is what whoever must not start another beside it waits for.
-     * What it had not put back is still written down, for the next time.
-     */
-    fun <T> puttingBack(act: (operation: Long) -> T): Begun<T> = begun(begin(changing = false, callMillis = changeMillis), act, backing)
-
     // ---- what the library calls ----------------------------------------------------------------
     //
     // (Each by its name, from `native/src/wire.rs`: they are kept under these names in a

@@ -396,6 +396,8 @@ class AccountGraph(
         )
     }
 
+    internal fun requestsReachable() = wiring?.requests?.forPerson(account.nexusPerson) != null
+
     val requestsPages get() = requestsPagesDelegate.value
 
     private var lookedAt = 0L
