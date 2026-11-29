@@ -64,9 +64,10 @@ internal class ListeningPlayback(
             running(true)
             return
         }
-        // A play left open (its Stop was missed) is closed as core closes an open Start:
-        // Unknown, at its last checkpoint position. Recording then goes on with this Start.
-        if (existing != null) stop(existing.entry, existing.lastPosition, StopReason.UNKNOWN)
+        // Confirmed audio for a new entry supersedes a dormant continuation, even if
+        // recording its Start fails. A sounding play whose Stop was missed is closed here.
+        if (existing?.restored == true) play = null
+        else if (existing != null) stop(existing.entry, existing.lastPosition, StopReason.UNKNOWN)
         val id = record(Listening.Start(song, from, began, sound, position), scope) ?: return
         play = Play(id, scope, entry, duration, 0, clock(), position)
         // Keep the first tick eligible so even a short play has a recovery position.
@@ -112,16 +113,17 @@ internal class ListeningPlayback(
 
     fun stop(entry: Long?, position: Long, reason: StopReason, fault: DiagnosticFault? = null) {
         val current = play?.takeIf { it.entry == entry } ?: return
+        if (current.restored && reason != StopReason.STOPPED) return
         running(false)
         play = null
-        if (current.restored && reason != StopReason.STOPPED) return
         record(Listening.Stop(current.id, position, current.duration, current.played, reason, fault), current.scope)
     }
 
     fun retire(scope: JournalScope?, entry: Long?, position: Long) {
         val existing = play ?: return
         if (existing.scope == scope) return
-        if (existing.entry == entry) stop(entry, position, StopReason.STOPPED)
+        if (existing.restored) play = null
+        else if (existing.entry == entry) stop(entry, position, StopReason.STOPPED)
         else stop(existing.entry, existing.lastPosition, StopReason.UNKNOWN)
     }
 

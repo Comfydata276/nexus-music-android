@@ -1824,9 +1824,9 @@ class PlaybackService : MediaLibraryService() {
         val entry = entryOf(exo.currentMediaItem)
         listening.retire(scope, entry, exo.currentPosition)
         if (entry == null || entry != evidenceEntry || entry != queue.currentUid()) return
+        journalSoundingEntry = entry
         if (scope == null) return
         val song = queue.current() ?: return
-        journalSoundingEntry = entry
         val fromRadio = Autoplay.isRadio(queue.source)
         val onPage = queue.currentOrigin() != null
         val source = if (onPage || fromRadio) queue.source else ""

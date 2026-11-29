@@ -9,8 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -79,9 +78,8 @@ internal class NexusRecording(
     fun scopeFor(person: String): JournalScope? = scope()?.takeIf { it.person == person }
 
     /** The local queue can rejoin a play which the journal had actually written. */
-    suspend fun continuation(scope: JournalScope, songId: String): EventId? = withContext(Dispatchers.IO) {
+    suspend fun continuation(scope: JournalScope, songId: String): EventId? =
         journal.continuation(scope, songId)
-    }
 
     fun capture(data: Listening, scope: JournalScope? = scope(), at: Long = wall()): EventId? {
         if (scope == null) return null
@@ -200,6 +198,9 @@ internal class ListeningJournal(
         data class Publish(val scope: JournalScope?, val emit: RecordingEvent) : Job
         data class Change(val effect: JsonObject, val complete: (Boolean) -> Unit) : Job
         data class ReaderMiss(val scope: JournalScope) : Job
+        data class Continuation(val scope: JournalScope, val songId: String, val reply: CompletableDeferred<EventId?>) : Job {
+            override fun toString() = "Continuation"
+        }
     }
 
     @Volatile var current: JournalScope? = null
@@ -363,6 +364,7 @@ internal class ListeningJournal(
     private fun abandon() {
         while (true) when (val job = jobs.poll() ?: return) {
             is Job.Change -> job.complete(false)
+            is Job.Continuation -> job.reply.complete(null)
             is Job.Event -> {
                 queued.decrementAndGet()
                 if (job.captured.data !is Listening.Position) lost.incrementAndGet()
@@ -401,6 +403,15 @@ internal class ListeningJournal(
                     }
                     activate(now)
                     retryAt = monotonic + LOSS_RETRY_NANOS
+                }
+                is Job.Continuation -> {
+                    val id = try {
+                        if (active == job.scope && current == job.scope) readContinuation(job.scope, job.songId) else null
+                    } catch (error: Error) {
+                        job.reply.complete(null)
+                        throw error
+                    }
+                    job.reply.complete(id.takeIf { current == job.scope })
                 }
                 is Job.ReaderMiss -> {
                     if (job.scope == active && waiting != retriedRead) {
@@ -511,7 +522,18 @@ internal class ListeningJournal(
         emit?.invoke(recordingEvent("events_waiting", summary))
     }
 
-    fun continuation(scope: JournalScope, songId: String): EventId? = safe {
+    // Publication queues activation before exposing the scope. Look up the Start
+    // on the same worker, so a recovery append or prune cannot race the read.
+    suspend fun continuation(scope: JournalScope, songId: String): EventId? {
+        if (current != scope || !alive) return null
+        val job = Job.Continuation(scope, songId, CompletableDeferred())
+        jobs.offer(job)
+        LockSupport.unpark(writer)
+        if (!alive && jobs.remove(job)) job.reply.complete(null)
+        return job.reply.await()
+    }
+
+    private fun readContinuation(scope: JournalScope, songId: String): EventId? = safe {
         val result = call("continuation", buildJsonObject {
             put("scope", scope.wire())
             put("song_id", songId)

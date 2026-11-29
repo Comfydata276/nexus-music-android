@@ -48,6 +48,52 @@ class ListeningPlaybackTest {
             events.map { it.second }.filterIsInstance<Listening.Resume>())
     }
 
+    @Test fun unheardSkipChoiceOrErrorLeavesTheRestoredPlayAvailable() {
+        val id = EventId(0, 4)
+        playback.restore(one, 10, id, 5_000)
+        for (reason in listOf(StopReason.NEXT, StopReason.CHOICE, StopReason.ERROR)) {
+            playback.stop(10, 5_000, reason)
+        }
+        assertTrue(events.isEmpty())
+        playback.sounding(one, 10, song, PlayOrigin.from(""), PlayBegan.HERE, PlaySound.STREAM, 0, 12_000, 10)
+        assertEquals(Listening.Resume(id, 0), events.single().second)
+    }
+
+    @Test fun anotherSongSoundingMakesTheReturnANewPlayEvenWhenItsStartCouldNotBeRecorded() {
+        for (recordOther in listOf(true, false)) {
+            events.clear()
+            val reopened = ListeningPlayback({ time }) { event, scope ->
+                if (!recordOther && event is Listening.Start && event.songId == "other") null
+                else {
+                    events.add(scope to event)
+                    EventId(0, events.size.toLong())
+                }
+            }
+            reopened.restore(one, 10, EventId(0, 4), 5_000)
+            reopened.sounding(one, 20, song.copy(id = "other"), PlayOrigin.from(""), PlayBegan.NEXT, PlaySound.STREAM, 0, 12_000, 20)
+            reopened.sounding(one, 10, song, PlayOrigin.from(""), PlayBegan.HERE, PlaySound.STREAM, 0, 12_000, 10)
+            val expected = if (recordOther) listOf("other", "first") else listOf("first")
+            assertEquals(expected, events.map { it.second }.filterIsInstance<Listening.Start>().map { it.songId })
+            assertFalse(events.any { it.second is Listening.Resume })
+        }
+    }
+
+    @Test fun retiringOrExplicitlyStoppingAnUnheardRestoredPlayLetsTheSameSongStartAgain() {
+        val id = EventId(0, 4)
+        playback.restore(one, 10, id, 5_000)
+        playback.retire(two, 20, 0)
+        assertTrue(events.isEmpty())
+        playback.sounding(one, 10, song, PlayOrigin.from(""), PlayBegan.HERE, PlaySound.STREAM, 0, 12_000, 10)
+        assertEquals("first", (events.single().second as Listening.Start).songId)
+        playback.detach()
+        events.clear()
+        playback.restore(one, 10, id, 5_000)
+        playback.stop(10, 5_000, StopReason.STOPPED)
+        assertEquals(id, (events.single().second as Listening.Stop).start)
+        playback.sounding(one, 10, song, PlayOrigin.from(""), PlayBegan.HERE, PlaySound.STREAM, 0, 12_000, 10)
+        assertEquals("first", (events.last().second as Listening.Start).songId)
+    }
+
     @Test fun aRestoredQueueOrStaleAudioCannotRecordAnUnheardEntry() {
         playback.restore(one, 10, EventId(0, 4), 5_000)
         val other = song.copy(id = "other")

@@ -32,6 +32,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 /**
  * What the playback service does when it is asked for music from somewhere Android may not
@@ -96,6 +97,25 @@ class StartingTest {
     private fun songs(count: Int) = List(count) { Song(id = "s$it", title = "Song $it") }
 
     private fun noted() = app.graph.diagnostics.entries().map { it.text }
+
+    @Test
+    fun soundWithNoRecordingScopeStillArmsTheNextGaplessStart() {
+        assertNull(app.graph.recording.scope())
+        inside.player.play(songs(2), 0, "An album", playNow = false)
+        val entry = inside.player.queue.currentUid()!!
+        val first = inside.exo.getMediaItemAt(0)
+        val second = inside.exo.getMediaItemAt(1)
+        val slot = ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType!!, entry)
+        // This is the point where the audio sink has already confirmed the first item.
+        ReflectionHelpers.callInstanceMethod<Unit>(service, "observeSounding", slot)
+        ReflectionHelpers.setField(service, "journalOutputPositionUs", 6_000_000L)
+        inside.watcher.onPositionDiscontinuity(
+            Player.PositionInfo(null, 0, first, null, 0, 6_000, 6_000, C.INDEX_UNSET, C.INDEX_UNSET),
+            Player.PositionInfo(null, 1, second, null, 1, 0, 0, C.INDEX_UNSET, C.INDEX_UNSET),
+            Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+        )
+        assertTrue(ReflectionHelpers.getField<Any?>(service, "journalGapless") != null)
+    }
 
     @Test
     fun aSongChosenInTheCarIsInTheForegroundBeforeAnythingIsLookedUp() {
