@@ -628,12 +628,12 @@ class Nexus internal constructor(
 
     private fun applyOut(out: JsonObject, atStart: Boolean, signOut: Boolean) {
         val line = (out["line"] as? JsonObject)?.let { live?.receive(it) }
-        if (live != null) {
-            liveSupported = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
-        }
         val does = (out["do"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: run {
             lastFailure = IllegalStateException("The shared machine refused an event.")
             return
+        }
+        if (live != null) {
+            liveSupported = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)
         if (liveApp != null && nextApp?.scope != liveApp?.scope) phoneLink?.retireAccount()
