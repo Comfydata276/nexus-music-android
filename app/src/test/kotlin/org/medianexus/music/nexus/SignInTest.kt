@@ -311,6 +311,8 @@ class SignInTest {
         val refused = shown(driver) { it.signIn.state == "password_not_allowed" }
         assertEquals("A password is 8 to 128 characters, and not your email.", refused.signIn.words)
         assertTrue(standIn.asked.isEmpty())
+        // Wait for the rejected press to release its queue slot before pressing again.
+        driver.workers.first().submit {}.get(3, TimeUnit.SECONDS)
 
         submit("12345678")
         shown(driver) { it.screen == "signed_in" }
