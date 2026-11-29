@@ -3,13 +3,18 @@ package org.medianexus.music.net
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
 import kotlinx.serialization.json.booleanOrNull
 
 // What the server sends, as the Windows app reads it (src/subsonic.rs). Every field has a
@@ -67,7 +72,7 @@ data class Song(
      *  it's in "Next in queue", ahead of the rest of whatever list is playing. Left out of
      *  what's written when false, as on Windows. */
     val queued: Boolean = false,
-    val genres: List<ItemGenre> = emptyList(),
+    @Serializable(with = SongGenres::class) val genres: List<ItemGenre> = emptyList(),
 ) {
     val artistLabel: String get() = displayArtist.ifEmpty { artist }
 }
@@ -75,6 +80,15 @@ data class Song(
 /** An OpenSubsonic genre attached to a song. */
 @Serializable
 data class ItemGenre(val name: String = "")
+
+/** Same input as core's song_genres. A malformed label must never cost the song. */
+internal object SongGenres : JsonTransformingSerializer<List<ItemGenre>>(ListSerializer(ItemGenre.serializer())) {
+    override fun transformDeserialize(element: JsonElement): JsonElement =
+        JsonArray((element as? JsonArray).orEmpty().mapNotNull { item ->
+            val name = (item as? JsonObject)?.get("name") as? JsonPrimitive
+            if (name?.isString == true) JsonObject(mapOf("name" to name)) else null
+        })
+}
 
 /** An artist named on a song. */
 @Serializable

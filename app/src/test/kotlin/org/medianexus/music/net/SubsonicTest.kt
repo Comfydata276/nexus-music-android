@@ -161,6 +161,31 @@ class SubsonicTest {
     }
 
     @Test
+    fun anAlbumLoadsWhenSongGenresAreNull() = assertAlbumGenres("null")
+
+    @Test
+    fun anAlbumLoadsWhenSongGenresAreAString() = assertAlbumGenres(""""Rock"""")
+
+    @Test
+    fun anAlbumLoadsWhenSongGenresAreStringsInAnArray() = assertAlbumGenres("""["Rock","Jazz"]""")
+
+    @Test
+    fun anAlbumLoadsWhenASongGenreHasANullName() = assertAlbumGenres("""[{"name":null}]""")
+
+    @Test
+    fun anAlbumKeepsWellFormedSongGenresInOrderAmongMalformedItems() =
+        assertAlbumGenres("""[{"name":"Rock","extra":1},"ignore",{"name":null},{"name":1},{},{"name":"Jazz"}]""",
+            listOf(ItemGenre("Rock"), ItemGenre("Jazz")))
+
+    private fun assertAlbumGenres(field: String, genres: List<ItemGenre> = emptyList()) = runBlocking {
+        ok(""""album":{"id":"album","song":[{"id":"first","genres":$field,"genre":"Old; label"},{"id":"second"}]}""")
+        val songs = client().album("album").songs
+        assertEquals(listOf("first", "second"), songs.map(Song::id))
+        assertEquals(genres, songs.first().genres)
+        assertEquals("Old; label", songs.first().genre)
+    }
+
+    @Test
     fun longRequestsGoAsAFormPost() = runBlocking {
         ok()
         client().addToPlaylist("p1", listOf("a", "b"))

@@ -81,4 +81,48 @@ class RequestsUpgradeTest {
         assertTrue(reopened.run())
         assertEquals(mapOf("first" to true, "second" to false), reopened.batchSingles.value)
     }
+
+    @Test
+    fun damagedUpgradeRecordRecoversWithTheDefaultAndFinishesCleanup() = runBlocking {
+        val files = temporary.newFolder("files")
+        val cache = temporary.newFolder("cache")
+        val sealed = temporary.newFolder("private")
+        val record = File(sealed, "requests-upgrade.json").apply { writeText("{broken") }
+        val legacy = File(sealed, "requests/old").apply {
+            parentFile.mkdirs()
+            writeText("fixture")
+        }
+
+        val upgrade = RequestsUpgrade(files, cache, sealed)
+        assertTrue(upgrade.run())
+        assertEquals(emptyMap<String, Boolean>(), upgrade.batchSingles.value)
+        assertFalse(legacy.exists())
+        assertTrue(record.readText().contains(""""complete":true"""))
+        assertTrue(upgrade.setBatchSingles("first", false))
+        assertEquals(mapOf("first" to false), upgrade.batchSingles.value)
+    }
+
+    @Test
+    fun aFailedFirstWriteMakesTheDefaultAvailableAndCleanupRetriesAtNextStart() = runBlocking {
+        val files = temporary.newFolder("files")
+        val cache = temporary.newFolder("cache")
+        val sealed = File(temporary.newFolder("private"), "store").apply {
+            writeText("fixture")
+        }
+        val legacy = File(files, "accounts/first/requests.json").apply {
+            parentFile.mkdirs()
+            writeText("""{"singles":false}""")
+        }
+
+        val upgrade = RequestsUpgrade(files, cache, sealed)
+        assertFalse(upgrade.run())
+        assertEquals(emptyMap<String, Boolean>(), upgrade.batchSingles.value)
+        assertTrue(legacy.exists())
+
+        assertTrue(sealed.delete())
+        val restarted = RequestsUpgrade(files, cache, sealed)
+        assertTrue(restarted.run())
+        assertFalse(legacy.exists())
+        assertEquals(mapOf("first" to false), restarted.batchSingles.value)
+    }
 }

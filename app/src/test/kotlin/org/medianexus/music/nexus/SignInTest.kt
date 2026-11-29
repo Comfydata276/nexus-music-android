@@ -772,6 +772,48 @@ class SignInTest {
     }
 
     @Test
+    fun firstVersionTwoNoticeBlocksCaptureEvenWithAnAcknowledgementForAnotherOwner() {
+        File(app.noBackupFilesDir, "nexus-notices-seen.json").writeText("""[
+            {"backend_id":"${BackendStandIn.BACKEND_ID}","account":8},
+            {"backend_id":"${"03".repeat(16)}","account":7,"version":1}
+        ]""")
+        val graph = plainGraph()
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/hello") standIn.feature("hello_recording_2")
+            else standIn.there(request)
+        }
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        shown(driver) { it.notice?.contains("genres") == true }
+        val play = noticePlay()
+        assertNull(graph.recording.scope())
+        assertNull(graph.recording.capture(play))
+        driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(driver) { it.screen == "signed_in" && it.notice == null }
+        assertNotNull(graph.recording.capture(play))
+    }
+
+    @Test
+    fun aVersionOneNoticeStillWaitingForOkDoesNotPermitRecordingAfterTheServerUpgrades() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        shown(graph.nexus!!) { it.notice != null }
+        assertNull(graph.recording.capture(noticePlay()))
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/hello") standIn.feature("hello_recording_2")
+            else standIn.there(request)
+        }
+        val upgraded = plainGraph()
+        shown(nexus(upgraded)) { it.notice?.contains("genres") == true }
+        assertNull(upgraded.recording.capture(noticePlay()))
+    }
+
+    private fun noticePlay() = Listening.Start(
+        org.medianexus.music.net.Song(id = "sample", title = "Fixture song", genre = "Rock"),
+        PlayOrigin.from("queue"), PlayBegan.HERE, PlaySound.STREAM, 0,
+    )
+
+    @Test
     fun verifiedVersionTwoNoticeUpgradesAnUnversionedAcknowledgementAndSurvivesRestart() {
         val graph = plainGraph()
         standIn.signIn(app)
@@ -787,7 +829,7 @@ class SignInTest {
         val upgraded = plainGraph()
         val driver = nexus(upgraded)
         val notice = shown(driver) { it.notice?.contains("genres") == true }.notice
-        assertNotNull(upgraded.recording.scope())
+        assertNotNull(upgraded.recording.capture(noticePlay()))
         val stillWaiting = nexus(plainGraph())
         assertEquals(notice, shown(stillWaiting) { it.notice?.contains("genres") == true }.notice)
         stillWaiting.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })

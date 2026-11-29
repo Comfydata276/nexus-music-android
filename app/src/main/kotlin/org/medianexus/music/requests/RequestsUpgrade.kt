@@ -72,6 +72,8 @@ internal class RequestsUpgrade(
         if (covers.exists() && !covers.deleteRecursively()) throw IOException()
         keep(prepared.copy(complete = true))
         pending.value = next
+    }.also {
+        preferences.compareAndSet(null, emptyMap())
     }
 
     suspend fun acknowledge(account: String) = onDisk {
@@ -125,7 +127,15 @@ internal class RequestsUpgrade(
         }
     }
 
-    private fun read() = if (record.exists()) Json.decodeFromString<State>(record.readText()) else State()
+    private fun read(): State {
+        if (!record.exists()) return State()
+        val text = record.readText()
+        return try {
+            Json.decodeFromString<State>(text)
+        } catch (_: IllegalArgumentException) {
+            State()
+        }
+    }
 
     private fun keep(state: State) = writeAtomically(record, Json.encodeToString(state).encodeToByteArray(), durable = true)
 

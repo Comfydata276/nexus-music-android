@@ -148,6 +148,7 @@ class Nexus internal constructor(
 
     /** What is kept, as last put in place. Only touched on [worker]. */
     private var parts = NexusKept.Parts.NONE
+    private var noticesSeen = JsonArray(emptyList())
 
     /** The old sign-in is still sealed on disk. Start signed out and allow a fresh sign-in. */
     private var savedCouldNotOpen = false
@@ -293,6 +294,7 @@ class Nexus internal constructor(
         val loaded = kept.load()
         savedCouldNotOpen = loaded == null
         parts = loaded ?: NexusKept.Parts.NONE
+        noticesSeen = kept.noticesSeen()
         // (Waits for the shared library's load if another thread has begun it: only this
         // thread waits.)
         Core.warm()
@@ -314,7 +316,7 @@ class Nexus internal constructor(
             // (Every slot as it was read, notes or not: the machine names one that does not read
             // by its place.)
             put("notes", JsonArray(parts.raw))
-            put("notice_seen", kept.noticesSeen())
+            put("notice_seen", noticesSeen)
             put("offline", toldOffline)
             // (The person's own Diagnostics choice, read here on this thread; none made: null.)
             put("diagnostics", recording?.let { safe { it.diagnostics.choice() } }?.let(::JsonPrimitive) ?: JsonNull)
@@ -338,15 +340,19 @@ class Nexus internal constructor(
     }
 
     /** Tells the journal and Diagnostics who is signed in, from what is kept on the disk now:
-     *  on this thread, before anything after the write that made it so. The notice not yet seen
-     *  originally governed all recording. Version 2 gates only the newly added genres. */
+     *  on this thread, before anything after the write that made it so. The first acknowledgement
+     *  permits recording. Acknowledging version 2 also permits genres. */
     private fun publish() {
         val recording = recording ?: return
         val saved = parts.saved
         val hasNewNotice = (saved?.get("notice_version") as? JsonPrimitive)?.intOrNull?.let { it >= 2 } == true
         val waitingForOk = saved?.get("notice").let { it != null && it != JsonNull }
+        val alreadyAcknowledged = waitingForOk && hasNewNotice && noticesSeen.any { seen ->
+            seen.jsonObject["backend_id"] == saved?.get("backend_id") &&
+                seen.jsonObject["account"] == saved?.get("account")
+        }
         safe {
-            recording.publish(saved, noticeOutstanding = waitingForOk && !hasNewNotice, sink,
+            recording.publish(saved, noticeOutstanding = waitingForOk && !alreadyAcknowledged, sink,
                 genresAcknowledged = hasNewNotice && !waitingForOk)
         }
         tellDiagnostics(toldOffline)
@@ -802,7 +808,12 @@ class Nexus internal constructor(
      */
     private fun doAll(batch: Effects) {
         val does = batch.items
-        if (batch.atStart) batch.noticeAcknowledged?.let(kept::rememberNotice)
+        fun rememberNotice() {
+            batch.noticeAcknowledged?.let {
+                noticesSeen = kept.rememberNotice(noticesSeen, it)
+            }
+        }
+        if (batch.atStart) rememberNotice()
         var parts = this.parts
         var dirty = false
         var keepSaved = false
@@ -822,7 +833,7 @@ class Nexus internal constructor(
             dirty = false
             if (keepSaved) {
                 savedCouldNotOpen = false
-                batch.noticeAcknowledged?.let(kept::rememberNotice)
+                rememberNotice()
             }
             keepSaved = false
             publish()

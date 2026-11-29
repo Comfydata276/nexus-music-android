@@ -217,13 +217,14 @@ class NexusKept(
     }
 
     /** The acknowledgement is a convenience. Failure here leaves the saved sign-in usable. */
-    internal fun rememberNotice(account: JsonObject) {
-        val before = noticesSeen()
-        if (account in before) return
+    internal fun rememberNotice(before: JsonArray, account: JsonObject): JsonArray {
+        if (account in before) return before
+        val after = JsonArray(before + account)
         try {
-            writeAtomically(noticeFile, JsonArray(before + account).toString().encodeToByteArray(), durable = true)
+            writeAtomically(noticeFile, after.toString().encodeToByteArray(), durable = true)
         } catch (_: IOException) {
         }
+        return after
     }
 
     private companion object {
