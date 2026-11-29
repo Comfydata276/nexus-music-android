@@ -39,7 +39,7 @@
     <string name="code_intro">Type your Nexus server\'s address, the one-time code its admin gave you, and the password you\'ll sign in with from now on.</string>
     <string name="one_time_code_hint">ABCD EFGH JKMN</string>
     <string name="choose_password">Choose a password</string>
-    <string name="choose_password_hint">At least 15 characters, and not your email.</string>
+    <string name="choose_password_hint">At least 8 characters, and not your email.</string>
     <string name="same_again">The same again</string>
     <string name="signing_in">Signing in…</string>
     <string name="signed_in_no_music">You\'re signed in. Your admin hasn\'t set your music sign-in yet. Ask them to set it on the Nexus server\'s admin page.</string>
