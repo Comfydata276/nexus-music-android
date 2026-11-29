@@ -224,8 +224,8 @@ class SignInTest {
         }
         shown(driver) { it.screen == "sign_in" }
         until { Unit.takeIf { graph.session.state.value == SessionState.SignedOut && !graph.settings.value.offline } }
-        until { Unit.takeIf { "/nexus/api/signout-note" in standIn.backendAnswered } }
-        assertEquals(listOf("POST /nexus/api/signout-note"), standIn.asked.drop(before))
+        until { Unit.takeIf { "/nexus/api/signout" in standIn.backendAnswered } }
+        assertEquals(listOf("POST /nexus/api/signout"), standIn.asked.drop(before))
         assertFalse(graph.nexusKept.load()!!.session)
     }
 
