@@ -31,8 +31,6 @@ internal class PhoneLink(
     private val speak: (String) -> Unit,
     private val find: suspend (List<String>) -> Map<String, Song>,
 ) {
-    internal data class Media(val device: String, val song: Song?)
-
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
         val remote = wire.obj("remote")?.let(Steered::read)?.let {
@@ -46,7 +44,6 @@ internal class PhoneLink(
         val waiting get() = wire.text("waiting").orEmpty()
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
-        val media = steering?.takeIf { controlsRemote && remote?.stale != true }?.let { Media(it, remote?.song) }
     }
 
     private data class Door(
