@@ -295,14 +295,18 @@ internal class PhoneLink(
         }
         val out = try {
             Core.nexusLink(input, port)
-        } catch (_: CoreException) {
+        } catch (fault: CoreException) {
+            android.util.Log.w("NexusLink", fault.message.orEmpty())
             door.close()
             shown.value = null
             return null
         }
         lastRevision = port.appliedRevision ?: revision
         if (this.door !== door) return null
-        if (out["ingress_fault"]?.jsonPrimitive?.booleanOrNull == true) door.close()
+        if (out["ingress_fault"]?.jsonPrimitive?.booleanOrNull == true) {
+            android.util.Log.w("NexusLink", "The checked line could not be handed to the link worker.")
+            door.close()
+        }
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
             effect.obj("send")?.let(door.send)

@@ -14,7 +14,7 @@ use nexus_core::{
         view::{PhoneAction, PhoneInput, PhoneOrigin, RemoteView},
         words::{self, Here},
     },
-    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{Nonce, PlaceList}},
+    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{ClientFrame, Nonce, PlaceList}},
     requests::{AlbumRef, Library, SongRef},
     ways::{Ways, What, Who},
 };
@@ -411,7 +411,12 @@ impl Phone {
                 );
                 json!({"undo_mark": {"handle": handle, "previous": compare.flatten()}})
             }
-            LiveEffect::Send { .. } | LiveEffect::Say(_) => serde_json::to_value(effect).ok()?,
+            LiveEffect::Send { line, peer } => {
+                // Client::call_json takes the complete checked frame as body text.
+                let frame = ClientFrame::Peer(peer).encode().ok()?;
+                json!({"send": {"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?}})
+            }
+            LiveEffect::Say(_) => serde_json::to_value(effect).ok()?,
             LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
         })
     }
@@ -448,4 +453,27 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply);
         Ok(output)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_core::nexus::line::{Payload, PeerKind, PlaceId, ToPeer};
+
+    #[test]
+    fn outbound_effect_carries_the_complete_c12_frame_as_body_text() {
+        let line = LineId { account_generation: 2, line_generation: 4 };
+        let peer = ToPeer {
+            to: PlaceId::from_hex("01010101010101010101010101010101").unwrap(),
+            nonce: Nonce::from_hex("02020202020202020202020202020202").unwrap(),
+            kind: PeerKind::State,
+            number: None,
+            payload: Payload::read(br#"{"playing":false}"#).unwrap(),
+        };
+        let effect = Phone::new().effect(LiveEffect::Send { line, peer }).unwrap();
+        let send = &effect["send"];
+        assert_eq!(send["line"]["line_generation"], 4);
+        let frame = send["frame"].as_str().unwrap();
+        assert!(matches!(ClientFrame::read(frame.as_bytes()), Ok(ClientFrame::Peer(_))));
+    }
 }
