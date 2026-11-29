@@ -691,7 +691,9 @@ class CoreHttpTest {
         assertTrue(withTimeout(5_000) { runCatching { begun.done.await() }.exceptionOrNull() } is CoreHttp.Busy)
         // What had room is answered once there is someone to answer it.
         go.countDown()
-        assertTrue((looking + waiting).awaitAll().all { it == Outcome.Got("2.9.6") })
+        assertTrue((looking + waiting).awaitAll().all {
+            (it as? Outcome.Got)?.value?.body == """{"version":"2.9.6"}"""
+        })
         assertEquals(10, (changing + changes).awaitAll().count { it is Outcome.Got })
         // And then there is room again.
         assertTrue(Core.wireProbe(Core.Probe(url = server.address)) is Outcome.Got)
