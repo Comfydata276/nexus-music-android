@@ -23,7 +23,7 @@ internal class LinkSide(
     private val canStart: () -> Boolean,
     private val canSetVolume: () -> Boolean,
     private val volume: () -> Double,
-    private val setVolume: (Double) -> Unit,
+    private val setVolume: (Double) -> Boolean,
     private val changed: () -> Unit,
     private val markQueue: (String, () -> Boolean) -> MarkPlan?,
     private val acceptedMark: () -> Unit,
@@ -206,7 +206,7 @@ internal class LinkSide(
                 val target = with.getValue("to").jsonPrimitive.double
                 val was = volume()
                 if (target == was) return ALREADY
-                setVolume(target)
+                if (!setVolume(target)) return REFUSED
                 if (volume() != was) CHANGED else ALREADY
             }
             "jump" -> {

@@ -305,14 +305,15 @@ class PlaybackService : MediaLibraryService() {
         )
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
-            val audio = getSystemService(android.media.AudioManager::class.java)
+            val volume = LinkVolume(getSystemService(android.media.AudioManager::class.java)) { graph.settings.value.linkVolume }
+            exo.volume = 1f
             linkSide = LinkSide(
                 player, exo, revision = { queueRevision },
                 ready = { era != null && !leaving && graph.settings.value.linkMyDevices && !graph.settings.value.offline },
                 canStart = ::canStartFromLink,
-                canSetVolume = { graph.settings.value.linkVolume && audio != null && !audio.isVolumeFixed },
-                volume = { exo.volume.toDouble() },
-                setVolume = { exo.volume = it.toFloat() },
+                canSetVolume = volume::available,
+                volume = volume::read,
+                setVolume = volume::set,
                 changed = link::wake,
                 markQueue = ::markLinkQueue,
                 acceptedMark = ::finishLinkMark,
