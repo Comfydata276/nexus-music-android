@@ -2491,7 +2491,11 @@ class PlaybackService : MediaLibraryService() {
                 val fromKey = !session.isMediaNotificationController(controllerInfo) ||
                     key.deviceId >= 0 || key.flags and android.view.KeyEvent.FLAG_FROM_SYSTEM != 0
                 val source = if (fromKey) Origin.HEADSET else Origin.NOTIFICATION
-                val button = controllerInfo to source
+                // Media3 forwards dedicated keys under the notification controller.
+                val sender = if (fromKey && linkRouting?.steering == true && key.keyCode !in TOGGLE_KEYS) {
+                    session.mediaNotificationControllerInfo ?: controllerInfo
+                } else controllerInfo
+                val button = sender to source
                 mediaButton = button
                 // Legacy toggles can be handled at the end of Media3's double-tap
                 // interval. The identity is only used for matching session requests.
@@ -2505,7 +2509,13 @@ class PlaybackService : MediaLibraryService() {
         }
 
         private fun buttonOf(controller: MediaSession.ControllerInfo): Origin? =
-            mediaButton?.takeIf { it.first == controller }?.second
+            mediaButton?.let { (sender, origin) ->
+                origin.takeIf {
+                    sender == controller || linkRouting?.steering == true && origin == Origin.HEADSET &&
+                        sender.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION &&
+                        sender.uid == controller.uid && sender.packageName == controller.packageName
+                }
+            }
 
         private fun pressOrigin(controller: MediaSession.ControllerInfo, caller: Caller): PlaybackPress.Origin =
             PlaybackPress.origin(caller, carController(controller), buttonOf(controller) == Origin.HEADSET)
