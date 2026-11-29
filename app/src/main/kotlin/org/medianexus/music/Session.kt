@@ -325,6 +325,9 @@ class Session(
         (current.value as? SessionState.SignedIn)?.api?.login?.refuseCount(count, generation)
     }
 
+    /** Fence the outgoing login before the sign-out press is queued. */
+    fun fenceMusicForSignOut() = letGo(current.value as? SessionState.SignedIn)
+
     /** `Hand::NoLogin`: another account was signed in with no music login: the one before is
      *  not the player's any more. Downloads stay where they are. */
     fun noLogin() = inOrder {

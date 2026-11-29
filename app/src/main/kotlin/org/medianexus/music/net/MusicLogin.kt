@@ -7,6 +7,7 @@ import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.Response
 import okio.Buffer
@@ -47,11 +48,10 @@ class Pass internal constructor(val handed: Handed, val generation: String, inte
         internal set
 
     /** Its account ended on the phone (signed out, another account): nothing more is sent with it. */
-    @Volatile var retired: Boolean = false
-        internal set
+    val retired: Boolean get() = owner.retired
 
     /** The one request with this pass on the wire while it is not yet proven, if any. */
-    internal var prover: Any? = null
+    internal var prover: Call? = null
 
     internal val lock = java.util.concurrent.locks.ReentrantLock()
     internal val changed: java.util.concurrent.locks.Condition = lock.newCondition()
@@ -98,6 +98,9 @@ class Pass internal constructor(val handed: Handed, val generation: String, inte
  *   replaces one that was refused, and what was held for it listens.
  */
 class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = false) {
+    @Volatile internal var retired: Boolean = false
+        private set
+    private val sending = mutableSetOf<Call>()
     @Volatile private var current: Pass = Pass(first, generation, this, proven).also(Gate::register)
 
     /** The pass every request sends now. */
@@ -172,9 +175,11 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
      * what replaces what**: it is taken whatever was refused before. A pass with the same pair as
      * the current one keeps what is known of it.
      */
+    @Synchronized
     fun renew(next: Handed, generation: String = this.generation): Boolean {
+        if (retired) return false
         val was = current
-        if (was.handed == next && !was.refused && !was.retired) {
+        if (was.handed == next && !was.refused) {
             if (was.generation != generation) current = Pass(next, generation, this, was.proven).also(Gate::register)
             return true
         }
@@ -184,11 +189,29 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
         return true
     }
 
-    /** Its account ended on the phone: every pass it handed out is refused at the send from now,
-     *  and anyone waiting on one is let go, unsent. */
+    /** Refuse new sends and cancel the account's calls that are still awaiting headers. */
     fun retire() {
-        Gate.retire(this)
+        val active = synchronized(this) {
+            if (retired) return
+            retired = true
+            sending.toList()
+        }
+        active.forEach(Call::cancel)
+        Gate.wakeRetired(this)
         moved()
+    }
+
+    /** Admission and retirement share a lock, so a retiring login cannot miss an active call. */
+    @Synchronized
+    private fun beginSending(call: Call): Boolean {
+        if (retired) return false
+        sending += call
+        return true
+    }
+
+    @Synchronized
+    private fun finishedSending(call: Call) {
+        sending -= call
     }
 
     /**
@@ -205,10 +228,10 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
 
         internal fun passOf(token: String): Pass? = passes[token]
 
-        internal fun retire(login: MusicLogin) {
+        internal fun wakeRetired(login: MusicLogin) {
             for (pass in passes.values) {
                 if (pass.owner !== login) continue
-                pass.changing { pass.retired = true }
+                pass.changing {} // Wake calls waiting for an answer that can no longer prove this pass.
             }
         }
 
@@ -237,6 +260,7 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
                 return response
             } finally {
                 if (proving) release(pass)
+                pass.owner.finishedSending(chain.call())
             }
         }
 
@@ -248,10 +272,12 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
             try {
                 while (true) {
                     if (pass.refused || pass.retired) throw RefusedLogin()
-                    if (pass.proven) return false
-                    if (pass.prover == null) {
-                        pass.prover = chain.call()
-                        return true
+                    val proving = !pass.proven && pass.prover == null
+                    if (pass.proven || proving) {
+                        val call = chain.call()
+                        if (!pass.owner.beginSending(call)) throw RefusedLogin()
+                        if (proving) pass.prover = call
+                        return proving
                     }
                     if (chain.call().isCanceled()) throw IOException("Canceled")
                     val left = until - System.currentTimeMillis()

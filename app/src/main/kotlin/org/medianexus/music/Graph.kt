@@ -375,6 +375,7 @@ class Graph(
                 override fun started() = session.started()
                 override fun notKept() = session.notKept()
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
+                override fun signOutPressed() = session.fenceMusicForSignOut()
                 override fun musicForgotten(account: org.medianexus.music.nexus.KeptAccount?, leaveOffline: Boolean) {
                     session.forgotten(leaveOffline, account) { accounts.state.first { it == null } }
                 }

@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -17,6 +18,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import mockwebserver3.MockResponse
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
@@ -36,6 +40,8 @@ import org.medianexus.music.core.CoreHttp
 import org.medianexus.music.core.Outcome
 import org.medianexus.music.core.StandIn
 import org.medianexus.music.graph
+import org.medianexus.music.net.ApiError
+import org.medianexus.music.net.await
 import org.medianexus.music.requests.RequestsNow
 import org.medianexus.music.requests.RequestsRoute
 import org.medianexus.music.requests.RequestsSettings
@@ -212,6 +218,10 @@ class SignInTest {
             account.submit(org.medianexus.music.store.Pending.Rating("s2", 4))
             account.submit(org.medianexus.music.store.Pending.Played("s3", 1234))
         }
+        // Finish sign-in's already-emitted bootstrap reads before taking the wire baseline.
+        // The next test deliberately leaves work active and queued at the tap.
+        val dispatcher = graph.http.dispatcher
+        until { Unit.takeIf { dispatcher.runningCallsCount() == 0 && dispatcher.queuedCallsCount() == 0 } }
         standIn.backendThere = true
         val before = standIn.asked.size
         pause.set(true)
@@ -230,6 +240,71 @@ class SignInTest {
         assertTrue(account.api.login.isRefused)
         assertEquals(listOf("POST /nexus/api/signout"), standIn.asked.drop(before))
         assertFalse(graph.nexusKept.load()!!.session)
+    }
+
+    @Test
+    fun signOutTapCancelsActiveMusicAndFencesQueuedRequestsBeforeAccountForget() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        val account = until { graph.accounts.state.value }
+        val holdingMusic = CountDownLatch(1)
+        val releaseMusic = CountDownLatch(1)
+        val holdingWorker = CountDownLatch(1)
+        val releaseWorker = CountDownLatch(1)
+        val dispatcher = graph.http.dispatcher
+        val holderPath = "/nexus/test-hold"
+        standIn.answer = { request ->
+            if (request.url.encodedPath == holderPath) {
+                holdingMusic.countDown()
+                check(releaseMusic.await(15, TimeUnit.SECONDS))
+                MockResponse.Builder().code(204).build()
+            } else {
+                standIn.there(request)
+            }
+        }
+        try {
+            runBlocking {
+                // Fill the only HTTP slot so these calls pass the API's Offline check but
+                // cannot reach the send gate until after sign-out is tapped.
+                dispatcher.maxRequests = 1
+                val url = account.api.coverUrl("fixture", 1).toHttpUrl().newBuilder().encodedPath(holderPath).build()
+                val holderCall = graph.http.newCall(Request.Builder().url(url).build())
+                val holder = async(start = CoroutineStart.UNDISPATCHED) {
+                    runCatching { holderCall.await().close() }
+                }
+                assertTrue(holdingMusic.await(10, TimeUnit.SECONDS))
+                driver.workers.first().submit {
+                    holdingWorker.countDown()
+                    check(releaseWorker.await(15, TimeUnit.SECONDS))
+                }
+                assertTrue(holdingWorker.await(5, TimeUnit.SECONDS))
+                val playlists = async(start = CoroutineStart.UNDISPATCHED) { runCatching { account.api.playlistsStated() } }
+                val scan = async(start = CoroutineStart.UNDISPATCHED) { runCatching { account.api.scanStatus() } }
+                val ping = async(start = CoroutineStart.UNDISPATCHED) { runCatching { account.api.ping() } }
+                val endpoints = setOf("/rest/getPlaylists", "/rest/getScanStatus", "/rest/ping")
+                assertTrue(dispatcher.queuedCalls().map { it.request().url.encodedPath }.containsAll(endpoints))
+                val before = standIn.asked.size
+                driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+                releaseMusic.countDown()
+                withTimeout(10_000) {
+                    val activeError = holder.await().exceptionOrNull()
+                    val errors = listOf(playlists.await(), scan.await(), ping.await()).map { it.exceptionOrNull() }
+                    assertEquals(emptyList<String>(), standIn.asked.drop(before))
+                    assertTrue(holderCall.isCanceled())
+                    assertTrue(activeError is java.io.IOException)
+                    assertTrue(errors.all { it is ApiError.Server && it.code == 40L })
+                    assertTrue(graph.session.state.value is SessionState.SignedIn)
+                }
+                releaseWorker.countDown()
+                shown(driver) { it.screen == "sign_in" }
+                until { Unit.takeIf { "/nexus/api/signout" in standIn.backendAnswered } }
+                assertEquals(listOf("POST /nexus/api/signout"), standIn.asked.drop(before))
+            }
+        } finally {
+            releaseMusic.countDown()
+            releaseWorker.countDown()
+        }
     }
 
     @Test

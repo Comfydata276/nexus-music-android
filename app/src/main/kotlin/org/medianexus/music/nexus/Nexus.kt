@@ -109,6 +109,9 @@ class Nexus internal constructor(
          *  any more (`Hand::NoLogin`). */
         fun noLogin() = musicForgotten(null, leaveOffline = false)
 
+        /** Stop admitting music requests for the outgoing account at the tap. */
+        fun signOutPressed() {}
+
         /** The music login is forgotten (signed out, here or by the backend): the account goes,
          *  what is on the phone stays. */
         fun musicForgotten(account: KeptAccount?, leaveOffline: Boolean)
@@ -358,6 +361,7 @@ class Nexus internal constructor(
         val form = press as? JsonObject
         val signIn = form?.containsKey("sign_in") == true || form?.containsKey("sign_in_with_code") == true
         if (signIn && !signInQueued.compareAndSet(false, true)) return
+        if (form?.containsKey("sign_out") == true && !stopped.get()) side.signOutPressed()
         onWorker {
             try {
                 if (machine == 0L || signIn && signingIn) return@onWorker
