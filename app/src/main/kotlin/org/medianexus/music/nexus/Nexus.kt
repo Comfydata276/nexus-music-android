@@ -77,6 +77,7 @@ class Nexus internal constructor(
     private val liveUse: (() -> LiveUse)? = null,
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val sharingUse: (AppScope) -> Boolean = { false },
+    private val sharingWaiting: (AppScope) -> Boolean = { false },
     private val sharingFetch: (SharingFetch) -> Boolean = { false },
     private val phoneLink: PhoneLink? = null,
 ) {
@@ -424,8 +425,11 @@ class Nexus internal constructor(
         val line = live ?: return
         val origin = (parts.saved?.get("nexus") as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
         val app = featureSession.value
-        line.configure(app, origin, sharing = app?.let { sharingUse(it.scope) } == true, refresh = refresh)
+        line.configure(app, origin, sharing = app?.let { sharingUse(it.scope) } == true, refresh = refresh,
+            waiting = app?.let { sharingWaiting(it.scope) } == true)
     }
+
+    internal fun sharingWaitingChanged() = onWorker { configureLive() }
 
     internal fun refreshSharing(scope: AppScope) = onWorker {
         if (sharingUse(scope)) configureLive(refresh = true)

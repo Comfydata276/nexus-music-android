@@ -187,6 +187,35 @@ class LiveDriverTest {
     }
 
     @Test
+    fun waitingEditsAreAdvertisedOncePerScopeAndClearedWhenDrained() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { 0 }, whenReadable = { it() }, event = { events.add(it) }, grant = { null },
+        )
+        val first = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
+        val next = AppSession(AppScope(buildJsonObject { put("generation", 2) }), false, true)
+        fun waiting() = events.mapNotNull { it["sharing_waiting"]?.jsonObject }
+
+        try {
+            live.configure(first, null)
+            assertTrue(waiting().isEmpty())
+            live.configure(first, null, waiting = true)
+            live.configure(first, null, waiting = true)
+            live.configure(first, null)
+            live.configure(next, null, waiting = true)
+            assertEquals(
+                listOf(first.scope.wire to true, first.scope.wire to false, next.scope.wire to true),
+                waiting().map { it["scope"] to (it["waiting"] == JsonPrimitive(true)) },
+            )
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun oneReadWaitsForJournalAndAnExactCancellationMakesItStale() {
         val worker = Executors.newSingleThreadScheduledExecutor()
         val deferred = LinkedBlockingQueue<() -> Unit>()

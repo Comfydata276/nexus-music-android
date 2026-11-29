@@ -57,6 +57,7 @@ internal class LiveDriver(
     private val writer = executor("nexus-live-writer", 16)
     private data class Policy(val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean)
     private var configured: Policy? = null
+    private var sharingWaiting = false
     private var wasForeground = false
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
@@ -73,7 +74,10 @@ internal class LiveDriver(
     data class Status(val state: String, val words: String)
     val status = MutableStateFlow<Status?>(null)
 
-    fun configure(session: AppSession?, address: HttpUrl?, sharing: Boolean = false, refresh: Boolean = false) {
+    fun configure(
+        session: AppSession?, address: HttpUrl?, sharing: Boolean = false, refresh: Boolean = false,
+        waiting: Boolean = false,
+    ) {
         origin = address
         val current = use()
         val comingForward = current.foreground && !wasForeground
@@ -93,6 +97,7 @@ internal class LiveDriver(
             Policy(it.scope, steer, until, sharing)
         }
         if (before != policy) {
+            if (before?.scope != policy?.scope) sharingWaiting = false
             configured = policy
             if (policy == null) {
                 retire()
@@ -107,6 +112,13 @@ internal class LiveDriver(
                     null -> JsonNull
                     else -> JsonPrimitive(until)
                 })
+            })
+        }
+        if (policy != null && configured?.scope == policy.scope && sharingWaiting != waiting) {
+            sharingWaiting = waiting
+            event(lineEvent("sharing_waiting") {
+                put("scope", policy.scope.wire)
+                put("waiting", waiting)
             })
         }
         // Eligibility starting already prompts a read in core. On foreground entry

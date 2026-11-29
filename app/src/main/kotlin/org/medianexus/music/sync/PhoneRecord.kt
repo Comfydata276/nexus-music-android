@@ -110,6 +110,9 @@ internal class PhoneRecord(private val file: File, private val unreadable: () ->
     suspend fun notice(owner: JsonObject, allowed: () -> Boolean): String? =
         (work(owner, "notice", allowed) as? JsonPrimitive)?.contentOrNull
 
+    suspend fun pending(owner: JsonObject, allowed: () -> Boolean): Boolean =
+        work(owner, "pending", allowed) == JsonPrimitive(true)
+
     suspend fun shown(owner: JsonObject, allowed: () -> Boolean): JsonObject? =
         work(owner, "shown", allowed) as? JsonObject
 

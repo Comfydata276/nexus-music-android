@@ -470,6 +470,7 @@ enum Work {
     Shown,
     OpenRead,
     Notice,
+    Pending,
     ApplyRead { scope: FeatureScope, base: ReadBase, replies: Vec<ReadAnswer> },
     Choice { at: i64, change: crate::ChangeIn },
     Seed { local: Local, enabled: bool },
@@ -526,6 +527,7 @@ fn execute(state: &mut State, scope: Scope, work: Work, project: bool) -> Result
         Work::Open => Value::Null,
         Work::Shown => if project { state.shown() } else { Value::Null },
         Work::Notice => state.notice(),
+        Work::Pending => json!(!state.outbox.pending().is_empty()),
         Work::OpenRead => json!({
             "revision": state.replica.revision, "observed": state.replica.observed
         }),
@@ -796,6 +798,9 @@ mod tests {
     #[test]
     fn a_kill_before_ack_retains_the_reservation_and_never_seeds_twice() {
         let started = work(Value::Null, 2, seed(true, Some("adopted"), true)).unwrap();
+        let pending = work(started["state"].clone(), 2, json!({"kind": "pending"})).unwrap();
+        assert_eq!(pending["result"], true);
+        assert_eq!(pending["state"], started["state"]);
         let (durable, sent) = reserve(started["state"].clone(), 2, NOW);
         let resumed = work(durable, 2, seed(true, Some("adopted"), true)).unwrap();
         let (durable, replay) = reserve(resumed["state"].clone(), 2, NOW + 4);
@@ -816,6 +821,7 @@ mod tests {
         assert_eq!(settled["state"]["seed"], "complete");
         assert_eq!(settled["state"]["seed_checked"], 2);
         assert_eq!(settled["state"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(work(settled["state"].clone(), 2, json!({"kind": "pending"})).unwrap()["result"], false);
     }
 
     #[test]

@@ -1425,7 +1425,10 @@ class PlaybackService : MediaLibraryService() {
         // The queue is copied for the writer only when it has changed; while it only plays,
         // where it has got to is all that's handed over.
         val taken = queueTaken
-        kept.save(queue.revision, queue.cursor, position, stamp, taken, queueSharingClaim) { queue.saved(position, stamp, taken) }
+        val handed = kept.save(queue.revision, queue.cursor, position, stamp, taken, queueSharingClaim) { queue.saved(position, stamp, taken) }
+        if (handed && queue.isEmpty && before != null && before.first != mark.first) {
+            era?.account?.sharingQueue?.changed()
+        }
         lastSaveAt = System.currentTimeMillis()
     }
 

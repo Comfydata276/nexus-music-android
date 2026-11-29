@@ -54,6 +54,8 @@ internal class NexusRecord(
     private var shown: Shown? = null
     private val waiting = MutableStateFlow<String?>(null)
     val notice = waiting.asStateFlow()
+    private val pending = MutableStateFlow(false)
+    val hasWaiting = pending.asStateFlow()
 
     suspend fun refreshNotice() = working {
         if (profile.blocked.value) return@working null
@@ -155,8 +157,20 @@ internal class NexusRecord(
     }
 
     private suspend fun flush() {
-        if (!profile.cutOver) return
-        val turn = nexus.sharingSession.value?.let { turn(it.scope) } ?: return
+        val session = nexus.sharingSession.value
+        val turn = session?.let { turn(it.scope) }
+        if (turn == null || !profile.cutOver) {
+            // Date intents can still be in Added while the record outbox is unable to send.
+            val paused = {
+                profile.cutOver && !profile.blocked.value && currentSettings() && settings.value.sync &&
+                    session != null && session == nexus.sharingSession.value && belongs(session) &&
+                    session.app.verified && !session.capable
+            }
+            pending.value = paused() &&
+                (added.pendingDates().isNotEmpty() || phone.pending(checkNotNull(session).owner, paused)) && paused()
+            return
+        }
+        pending.value = false
         val still = networkGuard(turn.scope)
         // A checked response supplies the only clock sample. The core/server judge
         // whether the edit time can be used and retain a retryable edit.

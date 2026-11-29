@@ -503,6 +503,13 @@ class AccountGraph(
 
     internal fun sharingEnabled(scope: org.medianexus.music.nexus.AppScope): Boolean = recordSync?.active(scope) == true
 
+    internal fun sharingWaiting(scope: org.medianexus.music.nexus.AppScope): Boolean =
+        !closed && sharingProfile?.cutOver == true && !sharingProfile.blocked.value && settings.value.sync &&
+            sharing?.let { side ->
+                side.current() && side.nexus.sharingSession.value?.let { it.scope == scope && it.person == account.nexusPerson } == true
+            } == true &&
+            (recordSync?.hasWaiting?.value == true || sharingQueue?.hasWaiting?.value == true)
+
     internal suspend fun chooseShared(did: org.medianexus.music.sync.Chosen.Did): Boolean = recordSync?.choose(did) == true
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -529,6 +536,12 @@ class AccountGraph(
         val side = sharing ?: return
         val profile = sharingProfile ?: return
         val record = recordSync ?: return
+        val queue = sharingQueue
+        if (queue != null) scope.launch {
+            combine(record.hasWaiting, queue.hasWaiting, profile.blocked) { record, queue, blocked ->
+                !blocked && (record || queue)
+            }.distinctUntilChanged().collect { side.nexus.sharingWaitingChanged() }
+        }
         scope.launch(Dispatchers.IO) {
             profile.open()
             val attempts = org.medianexus.music.sync.SharingAttempts()
@@ -556,6 +569,7 @@ class AccountGraph(
                 }
                 if (profile.cutOver) {
                     record.refreshNotice()
+                    record.changed()
                     recentSync?.refreshLocal()
                     sharingQueue?.changed()
                     side.nexus.liveUseChanged()

@@ -390,6 +390,7 @@ class Graph(
             offlineNow = { settings.value.offline },
             recording = recording,
             sharingUse = { scope -> accounts.state.value?.sharingEnabled(scope) == true },
+            sharingWaiting = { scope -> accounts.state.value?.sharingWaiting(scope) == true },
             sharingFetch = { fetch -> accounts.state.value?.fetchSharing(fetch) == true },
             liveUse = liveVisibility?.let { visible ->
                 {
@@ -408,6 +409,7 @@ class Graph(
                     Triple(front, playing, link)
                 }.distinctUntilChanged().collect { made.liveUseChanged() }
             }
+            scope.launch { accounts.state.collect { made.sharingWaitingChanged() } }
             scope.launch { network.defaultRoute.drop(1).collect { made.liveRouteChanged() } }
         }
         if (org.medianexus.music.requests.RequestsBuild.on) {

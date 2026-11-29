@@ -59,6 +59,8 @@ internal class NexusQueue(
     private val offerLock = Any()
     private val offered = MutableStateFlow<Elsewhere?>(null)
     val elsewhere = offered.asStateFlow()
+    private val pending = MutableStateFlow(false)
+    val hasWaiting = pending.asStateFlow()
     private data class Offer(
         val scope: AppScope, val revision: JsonPrimitive, val queue: JsonObject,
         val slots: List<Song?>, val beforeChoice: LocalChoice,
@@ -227,15 +229,20 @@ internal class NexusQueue(
 
     private suspend fun save() {
         dismissOvertakenOffer()
-        if (!profile.cutOver || !enabled()) return
+        if (!profile.cutOver || !enabled()) {
+            pending.value = false
+            return
+        }
         val localAllowed = { profile.cutOver && enabled() }
         val owner = phone.keptOwner(localAllowed) ?: return
         val choiceOfQueue = localChoice
         val latest = choiceOfQueue.press
         val state = step.observeSharing()
         val saved = saver.snapshot(files)
-        val turn = nexus.sharingSession.value?.let { record.turn(it.scope) }
+        val session = nexus.sharingSession.value
+        val turn = session?.let { record.turn(it.scope) }
         if (saved == null) {
+            pending.value = false
             if (turn != null && latest == null) {
                 phone.abandonQueueWrite(turn.owner, record.networkGuard(turn.scope))
                 record.changed()
@@ -258,7 +265,12 @@ internal class NexusQueue(
             next
         } else saved.sharingClaim
 
-        if (turn == null) return
+        if (turn == null) {
+            pending.value = session?.owner == owner && claim != null && claim.owner == owner &&
+                phone.acknowledgedQueueChoice(owner, localAllowed) != claim.choice.number() && localAllowed()
+            return
+        }
+        pending.value = false
         val scope = turn.scope
         val allowed = record.networkGuard(scope)
         if (claim == null || claim.owner != turn.owner) {
