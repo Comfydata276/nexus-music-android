@@ -25,6 +25,7 @@ import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -522,9 +523,12 @@ class SignInTest {
             assertEquals(2L, read.value.starts)
             assertEquals(listOf("1" to "minute listened", "2" to "song starts", "2" to "different songs", "1" to "artist"), read.value.figures)
             assertEquals(read.value, nexus.listening.pages.value[0]?.stats)
+            assertTrue(nexus.listening.read(scope, 1) is ListeningResult.Done)
+            assertNotNull(nexus.listening.pages.value[1]?.stats)
             failing.set(true)
             assertTrue(nexus.listening.read(scope, 0) is ListeningResult.Error)
             assertNull(nexus.listening.pages.value[0]?.stats)
+            assertNull(nexus.listening.pages.value[1])
             failing.set(false)
             graph.settings.update { it.copy(offline = true) }
             withTimeout(30_000) { nexus.appSession.first { it?.offline == true } }

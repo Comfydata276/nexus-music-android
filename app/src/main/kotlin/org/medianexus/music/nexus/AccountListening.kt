@@ -123,7 +123,8 @@ internal class AccountListening(
 
     @Synchronized
     private fun save(page: Page) {
-        if (currentScope() == page.scope) kept.value = kept.value + (page.period to page)
+        if (currentScope() != page.scope) return
+        kept.value = if (page.words == null) kept.value + (page.period to page) else mapOf(page.period to page)
     }
 
     @Synchronized
