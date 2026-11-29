@@ -236,6 +236,12 @@ class PlaybackService : MediaLibraryService() {
         graph.phoneLink?.detachLocal()
     }
 
+    internal val linkRouting get() = graph.phoneLink?.state?.value?.route
+    internal val linkTakeoverFallbacks get() = graph.phoneLink?.takeoverFallbacks
+
+    internal fun detachLocalSteering(decision: org.medianexus.music.nexus.LinkRouting.Decision): Boolean =
+        graph.phoneLink?.detachLocal(decision) == true
+
     /** A remote command takes the ordinary start path only with existing Android standing. */
     private fun canStartFromLink(): Boolean =
         !inCall() && (graph.liveForeground?.visible?.value == true || exo.playWhenReady && inForeground())

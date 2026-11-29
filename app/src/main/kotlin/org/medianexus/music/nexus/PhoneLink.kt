@@ -41,7 +41,7 @@ internal class PhoneLink(
         }
         val steering get() = wire.text("steering")
         val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
-        val route get() = wire.obj("routing")
+        val route = LinkRouting.read(wire, live, remote?.handle)
         val away get() = wire.text("away").orEmpty()
         val looking get() = wire.text("looking").orEmpty()
         val waiting get() = wire.text("waiting").orEmpty()
@@ -61,6 +61,7 @@ internal class PhoneLink(
         val door: Door? = null,
         val lookupFinished: Boolean = false,
         val stamp: WrittenMark? = null,
+        val takeover: LinkRouting.Decision? = null,
     )
 
     private class Mark(val plan: LinkSide.MarkPlan, val valid: AtomicBoolean) {
@@ -85,6 +86,8 @@ internal class PhoneLink(
     private val random by lazy { SecureRandom() }
     private val shown = MutableStateFlow<Snapshot?>(null)
     val state = shown.asStateFlow()
+    private val fallbacks = MutableStateFlow(0L)
+    val takeoverFallbacks = fallbacks.asStateFlow()
     private var lastChoice: LinkSide.ChoiceState? = null
     private var lookup = false
     private var note: String? = null
@@ -290,6 +293,20 @@ internal class PhoneLink(
         post(LEAVE)
     }
 
+    /** Retire the captured target before local Play. C15 supplies words and the fallback count. */
+    fun detachLocal(decision: LinkRouting.Decision): Boolean {
+        if (decision.action != LinkRouting.Action.TAKE_OVER &&
+            decision.action != LinkRouting.Action.TAKE_OVER_AND_COUNT_FALLBACK
+        ) return false
+        val current = door ?: return false
+        while (true) {
+            val before = shown.value ?: return false
+            if (decision.target == null || before.route?.target != decision.target) return false
+            fence.incrementAndGet()
+            if (shown.compareAndSet(before, null)) return enqueue(Turn(LEAVE, door = current, takeover = decision))
+        }
+    }
+
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
         if (clearNote.getAndSet(false)) note = null
         val oldSide = player
@@ -300,7 +317,14 @@ internal class PhoneLink(
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot)
         val markTurn = (turn.event as? JsonObject)?.keys?.any { it == "mark_finished" || it == "pause_marked" } == true
-        val event = if (wanted() || markTurn) turn.event else JsonPrimitive("leave")
+        val event = turn.takeover?.let { decision ->
+            effect("takeover") {
+                put("routing", decision.token)
+                put("stale", decision.stale)
+                put("origin", decision.origin.ordinal)
+                put("input", decision.input.ordinal)
+            }
+        } ?: if (wanted() || markTurn) turn.event else LEAVE
         if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
@@ -343,6 +367,7 @@ internal class PhoneLink(
         }
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
+            if (effect["takeover_fallback"] == JsonPrimitive(true)) fallbacks.value++
             effect.obj("send")?.let(door.send)
             effect.text("say")?.let {
                 note = it

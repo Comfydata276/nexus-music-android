@@ -16,7 +16,7 @@ use nexus_core::{
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
         rule::Waiting,
-        view::{PhoneAction, PhoneInput, PhoneOrigin, RemoteView},
+        view::{PhoneAction, PhoneInput, PhoneOrigin, PhoneRouting, Press, RemoteView},
         words::{self, Here},
     },
     nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{ClientFrame, Nonce, PeerKind, PlaceId, PlaceList}},
@@ -135,6 +135,7 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
+    Takeover { routing: u64, stale: bool, origin: usize, input: usize },
     Add { row: u64, songs: Vec<String>, next: bool },
     Play { row: u64, songs: Vec<String>, start: usize, context: String },
     PlayHere,
@@ -194,6 +195,40 @@ impl<T: PartialEq> Slots<T> {
     fn remove(&mut self, handle: u64) -> Option<T> { self.values.remove(&handle) }
 }
 
+// Keep the ordinal order in step with LinkRouting in the phone adapter.
+const ORIGINS: [PhoneOrigin; 10] = [
+    PhoneOrigin::App, PhoneOrigin::Notification, PhoneOrigin::System, PhoneOrigin::Headset,
+    PhoneOrigin::AuthorizedController, PhoneOrigin::ColdReceiver, PhoneOrigin::OwnDevice,
+    PhoneOrigin::HostedJamGuest, PhoneOrigin::Untrusted, PhoneOrigin::LocalMayPlay,
+];
+const INPUTS: [PhoneInput; 15] = [
+    PhoneInput::Control(Press::Play(true)), PhoneInput::Control(Press::Play(false)),
+    PhoneInput::Control(Press::Toggle), PhoneInput::Control(Press::Next), PhoneInput::Control(Press::Previous),
+    PhoneInput::Start, PhoneInput::ResumeProbe,
+    PhoneInput::Control(Press::Seek(0.0)), PhoneInput::Control(Press::Volume(0.0)),
+    PhoneInput::Control(Press::Remove(0)), PhoneInput::Control(Press::Jump(0)),
+    PhoneInput::Control(Press::Move(0, 0, false)), PhoneInput::Control(Press::Clear(false)),
+    PhoneInput::Control(Press::Shuffle), PhoneInput::Control(Press::Repeat),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RoutingCapture {
+    shown: PhoneRouting,
+    stale: PhoneRouting,
+    peer: Option<LivePeer>,
+}
+
+fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+    ORIGINS.map(|origin| INPUTS.map(|input| match routing.decide(origin, input).action() {
+        PhoneAction::Existing => 0,
+        PhoneAction::Remote(_) => 1,
+        PhoneAction::RemoteStart => 2,
+        PhoneAction::TakeOver => 3,
+        PhoneAction::Ignore => 4,
+        PhoneAction::TakeOverAndCountFallback => 5,
+    }))
+}
+
 pub(crate) struct Phone {
     device: LiveDevice,
     rows: Slots<LivePeer>,
@@ -209,6 +244,9 @@ pub(crate) struct Phone {
     told: Option<(u64, u64)>,
     telling: VecDeque<LivePeer>,
     looked: BTreeMap<PlaceId, u64>,
+    routes: Slots<RoutingCapture>,
+    route_peer: Option<LivePeer>,
+    took_over_at_fallback: bool,
 }
 
 impl Phone {
@@ -228,6 +266,9 @@ impl Phone {
             told: None,
             telling: VecDeque::new(),
             looked: BTreeMap::new(),
+            routes: Slots { next: 0, values: BTreeMap::new() },
+            route_peer: None,
+            took_over_at_fallback: false,
         }
     }
 
@@ -346,14 +387,23 @@ impl Phone {
             json!({"handle": handle, "view": view, "position_ms": position_ms})
         });
         let selected_row = selected.map(|peer| self.rows.remember(peer));
+        self.route_peer = routing.steering().then(|| selected.or(self.route_peer)).flatten();
+        let stale_route = self.device.routing(now_ms, false, &|_, _| false);
+        let routing_handle = self.routes.remember(RoutingCapture { shown: routing, stale: stale_route, peer: self.route_peer });
+        let route_target = self.route_peer.map(|peer| self.rows.remember(peer));
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let snapshot = json!({
             "rows": rows, "remote": view, "routing": routing, "steering": self.device.steering(),
+            "route_handle": routing_handle, "route_target": route_target,
+            "route_actions": actions(routing), "stale_route_actions": actions(stale_route),
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE, "looking": words::LOOKING_FOR_IT, "waiting": words::WAITING_FOR_DEVICE,
         });
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
+        if std::mem::take(&mut self.took_over_at_fallback) {
+            staged.push(json!({"takeover_fallback": true}));
+        }
         let effects = staged;
         Output { effects, snapshot, next_ms, ingress_fault }
     }
@@ -391,6 +441,18 @@ impl Phone {
         match event {
             Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
             Event::Leave => { self.device.let_go(); Vec::new() }
+            Event::Takeover { routing, stale, origin, input } => {
+                let Some(route) = self.routes.get(routing) else { return Vec::new(); };
+                let (Some(&origin), Some(&input)) = (ORIGINS.get(origin), INPUTS.get(input)) else { return Vec::new(); };
+                if route.peer.is_none() || route.peer != self.device.selected_peer().or(self.route_peer) {
+                    return Vec::new();
+                }
+                let decision = if stale { route.stale } else { route.shown }.decide(origin, input);
+                self.device.phone_takeover(decision).map(|(words, fallback)| {
+                    self.took_over_at_fallback = fallback;
+                    LiveEffect::Say(words)
+                }).into_iter().collect()
+            }
             Event::Choose { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.choose(peer, false, nonce, turn)),
             Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
@@ -591,6 +653,40 @@ mod tests {
         assert_eq!(desk.looks_due(2_000), vec![(target, Want::Brief)]);
         turn.now_ms = 4_000;
         assert!(phone.announce(&rows, nonce, &mut turn).is_none());
+    }
+
+    #[test]
+    fn stale_routes_use_cores_play_takeover_and_count_it_only_once() {
+        let line = LineId { account_generation: 3, line_generation: 4 };
+        let place = |id, name, kind| line::Place {
+            place: PlaceId::from_bytes([id; 16]),
+            device: DeviceId::new(u64::from(id)).unwrap(),
+            name: Name::new(name).unwrap(),
+            kind,
+            speaks: Speaks::new(1, 1).unwrap(),
+        };
+        let phone_row = place(1, "Phone", DeviceKind::Phone);
+        let desk = place(2, "Desk", DeviceKind::Pc);
+        let peer = LivePeer { line, place: desk.place, device: desk.device };
+        let mut phone = Phone::new();
+        phone.device.ready(line, line::Ready {
+            place: phone_row.place,
+            places: PlaceList::new(vec![phone_row, desk]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        }, 10);
+        let mut player = Player { state: PlayerState::default(), apply: &|_, _, _, _, _| unreachable!() };
+        let mut turn = LiveTurn { now_ms: 10, authorized: &|_, _| true, player: &mut player };
+        assert!(phone.device.steer(peer, &turn));
+        let stale = phone.device.routing(10, false, &|_, _| false);
+        assert!(!stale.displayed_playing());
+        assert_eq!(actions(stale)[1][2], 3); // Notification Toggle -> TakeOver.
+        let routing = phone.routes.remember(RoutingCapture { shown: stale, stale, peer: Some(peer) });
+        phone.route_peer = Some(peer);
+        let take = || Event::Takeover { routing, stale: true, origin: 9, input: 0 };
+        assert!(matches!(phone.act(take(), None, &mut turn)[..], [LiveEffect::Say(_)]));
+        assert!(std::mem::take(&mut phone.took_over_at_fallback));
+        assert!(phone.act(take(), None, &mut turn).is_empty());
+        assert!(!phone.took_over_at_fallback);
     }
 
     #[test]
