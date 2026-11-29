@@ -30,6 +30,9 @@ internal class PhoneLink(
     private val wanted: () -> Boolean,
     private val speak: (String) -> Unit,
     private val find: suspend (List<String>) -> Map<String, Song>,
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
+    private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
+    private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
 ) {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -87,8 +90,8 @@ internal class PhoneLink(
     private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
 
-    init {
-        scope.launch(Dispatchers.IO) {
+    private val worker by lazy {
+        scope.launch(dispatcher) {
             var timer: kotlinx.coroutines.Job? = null
             for (turn in mailbox) {
                 if (turn.event == INGRESS) wakeQueued.set(false)
@@ -110,16 +113,24 @@ internal class PhoneLink(
                     }
                 }
                 timer?.cancel()
+                if (turn.event == TICK && !ready()) continue
                 val next = takeTurn(current, turn)
-                if (next != null && wanted()) {
+                if (next != null && ready()) {
                     timer = launch {
-                        delay((next - SystemClock.elapsedRealtime()).coerceAtLeast(1))
+                        delay((next - clock()).coerceAtLeast(1))
                         mailbox.send(Turn(TICK, door = current))
                     }
                 }
             }
         }
     }
+
+    private fun enqueue(turn: Turn): Boolean {
+        if (mailbox.trySend(turn).isFailure) return false
+        return worker.isActive
+    }
+
+    private fun ready() = wanted() && authority != null
 
     fun attach(side: LinkSide) {
         player = side
@@ -130,6 +141,7 @@ internal class PhoneLink(
         if (player === side) {
             player = null
             detachLocal()
+            wake()
         }
     }
 
@@ -137,15 +149,15 @@ internal class PhoneLink(
         door = Door(machine, send, close)
         authority = null
         fence.incrementAndGet()
-        wake()
     }
 
     fun retireAccount() {
+        val active = authority != null || shown.value != null
         authority = null
         fence.incrementAndGet()
         clearNote.set(true)
         shown.value = null
-        post(JsonPrimitive("leave"))
+        if (active) door?.let { enqueue(Turn(LEAVE, door = it)) }
     }
 
     fun shut() {
@@ -178,16 +190,20 @@ internal class PhoneLink(
     }
 
     fun ingress(out: JsonObject) {
+        var closedActiveLine = false
         val line = out.obj("line")
         for (entry in (line?.get("effects") as? JsonArray).orEmpty()) {
             val effect = entry as? JsonObject ?: continue
             effect.obj("cancel")?.obj("line")?.let { closed ->
-                if (authority?.line == closed) authority = null
+                if (authority?.line == closed || authority == null && retired.get() == closed) {
+                    authority = null
+                    closedActiveLine = true
+                }
                 fence.incrementAndGet()
             }
             effect.obj("ready")?.let { body ->
                 val current = body.obj("line") ?: return@let
-                if (retired.get() == current) return@let
+                if (!wanted() || retired.get() == current) return@let
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
                 fence.incrementAndGet()
@@ -201,12 +217,18 @@ internal class PhoneLink(
             }
         }
         fadeDepartedView()
-        if (out["link_ready"]?.jsonPrimitive?.booleanOrNull == true) wake()
+        if (out["link_ready"]?.jsonPrimitive?.booleanOrNull == true && (ready() || closedActiveLine)) {
+            wakeIngress()
+        }
     }
 
     fun wake() {
+        if (ready()) wakeIngress()
+    }
+
+    private fun wakeIngress() {
         if (door != null && wakeQueued.compareAndSet(false, true)) {
-            if (mailbox.trySend(Turn(INGRESS)).isFailure) wakeQueued.set(false)
+            if (!enqueue(Turn(INGRESS))) wakeQueued.set(false)
         }
     }
 
@@ -256,7 +278,7 @@ internal class PhoneLink(
 
     fun post(event: JsonElement) {
         val current = door ?: return
-        mailbox.trySend(Turn(event, door = current))
+        if (ready() || event == LEAVE) enqueue(Turn(event, door = current))
     }
 
     /** Called by already permitted local inputs. All subsequent controls see the
@@ -265,16 +287,16 @@ internal class PhoneLink(
         if (shown.value?.steering == null) return
         fence.incrementAndGet()
         shown.value = null
-        post(JsonPrimitive("leave"))
+        post(LEAVE)
     }
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
         if (clearNote.getAndSet(false)) note = null
         val oldSide = player
         val oldFence = fence.get()
-        val capture = withContext(Dispatchers.Main.immediate) {
-            oldSide?.takeIf { it === player }?.capture()
-        }
+        val capture = if (oldSide != null && ready()) withContext(Dispatchers.Main.immediate) {
+            oldSide.takeIf { it === player && ready() }?.capture()
+        } else null
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot)
         val markTurn = (turn.event as? JsonObject)?.keys?.any { it == "mark_finished" || it == "pause_marked" } == true
@@ -283,7 +305,7 @@ internal class PhoneLink(
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
             put("machine", door.machine)
-            put("now_ms", SystemClock.elapsedRealtime())
+            put("now_ms", clock())
             put("event", event)
             put("player", snapshot)
             put("nonces", buildJsonArray { repeat(14) { add(JsonPrimitive(nonce())) } })
@@ -306,7 +328,7 @@ internal class PhoneLink(
             })
         }
         val out = try {
-            Core.nexusLink(input, port)
+            nativeTurn(input, port)
         } catch (fault: CoreException) {
             android.util.Log.w("NexusLink", fault.message.orEmpty())
             door.close()
@@ -473,6 +495,7 @@ internal class PhoneLink(
         private const val HEX = "0123456789abcdef"
         private val INGRESS = JsonPrimitive("ingress")
         private val TICK = JsonPrimitive("tick")
+        private val LEAVE = JsonPrimitive("leave")
 
         fun press(name: String, value: JsonElement): JsonObject =
             buildJsonObject { put(name, value) }

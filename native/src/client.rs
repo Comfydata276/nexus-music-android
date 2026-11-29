@@ -37,7 +37,7 @@ struct Machine {
 
 struct LinkMachine {
     inbox: Inbox,
-    phone: Arc<Mutex<Phone>>,
+    phone: OnceLock<Arc<Mutex<Phone>>>,
 }
 
 fn machines() -> &'static Mutex<HashMap<u64, Machine>> {
@@ -54,7 +54,8 @@ pub(crate) fn take_link_ingress(machine: u64) -> Result<VecDeque<Ingress>, ()> {
 }
 
 pub(crate) fn link_phone(machine: u64) -> Option<Arc<Mutex<Phone>>> {
-    Some(machines().lock().ok()?.get(&machine)?.link.as_ref()?.phone.clone())
+    Some(machines().lock().ok()?.get(&machine)?.link.as_ref()?.phone
+        .get_or_init(|| Arc::new(Mutex::new(Phone::new()))).clone())
 }
 
 pub(crate) fn link_authorized(machine: u64, peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
@@ -74,7 +75,7 @@ struct MachineIn {
 pub extern "system" fn Java_org_medianexus_music_core_Core_nexusMachine<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
     call_private(env, input, |given: MachineIn| {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine { client: Client::default(), link: given.link.then(|| LinkMachine { inbox: Inbox::default(), phone: Arc::new(Mutex::new(Phone::new())) }) });
+        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine { client: Client::default(), link: given.link.then(|| LinkMachine { inbox: Inbox::default(), phone: OnceLock::new() }) });
         Ok(number)
     })
 }
@@ -102,12 +103,14 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let machine = all.get_mut(&given.machine).ok_or_else(|| "There is no such machine.".to_string())?;
         let call = given.call.ok_or(REFUSED)?;
         let answer = machine.client.call_json(call.get().as_bytes());
-        let wake_link = machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
-        let mut answer = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
+        let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
+        let wake_link = parsed["line"]["effects"].as_array().is_some_and(|effects|
+            effects.iter().any(|effect| ["ready", "places", "dispatch", "delivery", "cancel"].iter().any(|key| effect.get(key).is_some()))
+        ) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
         if wake_link {
-            answer["link_ready"] = true.into();
+            parsed["link_ready"] = true.into();
         }
-        Ok(answer)
+        Ok(parsed)
     })
 }
 

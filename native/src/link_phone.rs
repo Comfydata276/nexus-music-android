@@ -9,16 +9,17 @@ use std::{
 use jni::{JNIEnv, JavaVM, objects::{GlobalRef, JByteArray, JClass, JObject, JValue}, sys::jbyteArray};
 use nexus_core::{
     link::{
+        LOOK_EVERY_MS, LOOK_IDLE_MS,
         command::Command,
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready},
         message::{Full, Handed, LiveAsk, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
-        news::News,
+        news::{News, gap_ms},
         rule::Waiting,
         view::{PhoneAction, PhoneInput, PhoneOrigin, RemoteView},
         words::{self, Here},
     },
-    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{ClientFrame, Nonce, PlaceList}},
+    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{ClientFrame, Nonce, PeerKind, PlaceId, PlaceList}},
     requests::{AlbumRef, Library, SongRef},
     ways::{Ways, What, Who},
 };
@@ -166,7 +167,7 @@ struct Choice {
 struct Output {
     effects: Vec<Value>,
     snapshot: Value,
-    next_ms: u64,
+    next_ms: Option<u64>,
     ingress_fault: bool,
 }
 
@@ -205,7 +206,9 @@ pub(crate) struct Phone {
     choosing: Option<(u64, Waiting)>,
     place_kinds: Option<(LineId, BTreeMap<DeviceId, DeviceKind>)>,
     news: News,
+    told: Option<(u64, u64)>,
     telling: VecDeque<LivePeer>,
+    looked: BTreeMap<PlaceId, u64>,
 }
 
 impl Phone {
@@ -222,7 +225,9 @@ impl Phone {
             choosing: None,
             place_kinds: None,
             news: News::default(),
+            told: None,
             telling: VecDeque::new(),
+            looked: BTreeMap::new(),
         }
     }
 
@@ -250,7 +255,9 @@ impl Phone {
                     Ingress::Ready { line, ready } => {
                         self.remember_places(line, &ready.places);
                         self.news.forget();
+                        self.told = None;
                         self.telling.clear();
+                        self.looked.clear();
                         self.device.ready(line, ready, now_ms)
                     }
                     Ingress::Places { line, places } => {
@@ -301,6 +308,32 @@ impl Phone {
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
             effects.extend(self.announce(&rows, nonce, &mut turn));
         }
+        for effect in &effects {
+            if let LiveEffect::Send { peer, .. } = effect
+                && peer.kind == PeerKind::Ask
+                && matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Brief | Want::Full), _)))
+            {
+                self.looked.insert(peer.to, now_ms);
+            }
+        }
+        let routing = self.device.routing(now_ms, false, &authorized);
+        let selected = self.device.selected_peer();
+        let next_ms = self.place_kinds.as_ref().and_then(|_| {
+            let look = rows.iter().filter(|row| authorized(row.peer, now_ms)).filter_map(|row| {
+                let every = if selected == Some(row.peer) { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
+                self.looked.get(&row.peer.place).map(|at| at.saturating_add(every))
+            }).filter(|at| *at > now_ms).min();
+            let news = self.news_stamp(&turn).filter(|_| !rows.is_empty()).and_then(|stamp| {
+                match self.told {
+                    Some((old, _)) if old == stamp && self.telling.is_empty() => None,
+                    Some((_, at)) if self.telling.is_empty() => Some(at.saturating_add(gap_ms(rows.len()))),
+                    _ => Some(now_ms),
+                }.map(|at| at.max(now_ms.saturating_add(250)))
+            });
+            let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
+            [look, news, position, self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)]
+                .into_iter().flatten().filter(|at| *at > now_ms).min()
+        });
         let rows: Vec<_> = rows.into_iter().map(|row| {
             let handle = self.rows.remember(row.peer);
             let kind = self.place_kinds.as_ref().and_then(|(_, kinds)| kinds.get(&row.peer.device)).copied();
@@ -312,8 +345,6 @@ impl Phone {
             let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
             json!({"handle": handle, "view": view, "position_ms": position_ms})
         });
-        let routing = self.device.routing(now_ms, false, &authorized);
-        let selected = self.device.selected_peer();
         let selected_row = selected.map(|peer| self.rows.remember(peer));
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let snapshot = json!({
@@ -322,10 +353,6 @@ impl Phone {
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE, "looking": words::LOOKING_FOR_IT, "waiting": words::WAITING_FOR_DEVICE,
         });
-        let frequent = !self.telling.is_empty() || view.is_some() && routing.displayed_playing();
-        let next_ms = now_ms.saturating_add(if frequent { 250 } else { 1_000 })
-            .min(self.device.next_deadline_ms().unwrap_or(u64::MAX))
-            .min(self.device.presentation_deadline_ms(now_ms).unwrap_or(u64::MAX));
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         let effects = staged;
         Output { effects, snapshot, next_ms, ingress_fault }
@@ -334,24 +361,29 @@ impl Phone {
     /// Prompt each peer to read again after a local choice. The notice alone
     /// never authorizes an action against the new player state.
     fn announce(&mut self, rows: &[LiveRow], nonce: Nonce, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
+        let stamp = self.news_stamp(turn)?;
+        if self.telling.is_empty() && self.news.due(stamp, rows.len(), turn.now_ms) {
+            self.told = Some((stamp, turn.now_ms));
+            self.telling.extend(rows.iter().map(|row| row.peer));
+        }
+        self.telling.pop_front().and_then(|peer| self.device.publish(peer, nonce, Want::Brief, turn))
+    }
+
+    fn news_stamp(&self, turn: &LiveTurn<'_>) -> Option<u64> {
         let facts = turn.player.facts();
         let sounding = facts.sounding_queue == Some(facts.queue_number);
         if facts.playing && !sounding {
             return None;
         }
-        if self.telling.is_empty() {
-            let brief = turn.player.brief();
-            let mut stamp = DefaultHasher::new();
-            (self.device.rule().generation(), facts.queue_number, self.device.rule().busy(turn.now_ms),
-                sounding, facts.can_set_volume, brief.title, brief.artist, self.device.steering()).hash(&mut stamp);
-            if self.news.due(stamp.finish(), rows.len(), turn.now_ms) {
-                self.telling.extend(rows.iter().map(|row| row.peer));
-            }
-        }
-        self.telling.pop_front().and_then(|peer| self.device.publish(peer, nonce, Want::Brief, turn))
+        let brief = turn.player.brief();
+        let mut stamp = DefaultHasher::new();
+        (self.device.rule().generation(), facts.queue_number, self.device.rule().busy(turn.now_ms),
+            sounding, facts.can_set_volume, brief.title, brief.artist, self.device.steering()).hash(&mut stamp);
+        Some(stamp.finish())
     }
 
     fn remember_places(&mut self, line: LineId, places: &PlaceList) {
+        self.looked.retain(|place, _| places.find(*place).is_some());
         self.place_kinds = Some((line, places.as_slice().iter().map(|row| (row.device, row.kind)).collect()));
     }
 
@@ -495,7 +527,7 @@ mod tests {
     use super::*;
     use nexus_core::{
         link::{bind::MarkedPeer, message::LiveState},
-        nexus::{account::Name, line::{self, Payload, PeerKind, PlaceId, ToPeer}, proto::Speaks},
+        nexus::{account::Name, line::{self, Payload, ToPeer}, proto::Speaks},
     };
 
     #[test]
