@@ -211,6 +211,10 @@ class Graph(
 
     internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground() else null
 
+    /** One-host mode: whether the phone is in the car (design D2 4.9). None with the switch
+     *  off: nothing about the car is observed then. */
+    internal val car = if (BuildConfig.NEXUS_ONE_HOST && liveForeground != null) org.medianexus.music.playback.CarPresence() else null
+
     internal val phoneLink = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
@@ -221,6 +225,7 @@ class Graph(
             speak = { words -> toasts.show(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
+            car = { car?.state?.value },
         )
     }
 
@@ -566,6 +571,10 @@ class Graph(
 
     init {
         quietMedia3(BuildConfig.DEBUG)
+        car?.let { car ->
+            car.listen(context)
+            scope.launch { car.state.collect { phoneLink?.carChanged() } }
+        }
         scope.launch { front.collect { recording.diagnostics.visible(it) } }
         scope.launch { toasts.all.collect { recording.diagnostics.note(org.medianexus.music.nexus.DiagnosticNote.APP_MESSAGE) } }
         scope.launch(Dispatchers.IO) {

@@ -125,6 +125,47 @@ class PhoneLinkOneHostTest {
         assertTrue(reports.isEmpty())
     }
 
+    @Test
+    fun eachTurnHandsCoreTheCarRawAndAChangeTakesATurnAtOnce() = runTest {
+        val cars = mutableListOf<JsonElement?>()
+        var seen = org.medianexus.music.playback.CarPresence.Seen(false, 0, 0)
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                cars += input["car"]
+                out()
+            },
+            oneHost = true, car = { seen })
+        link.open(1, {}, {}, report = {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(Json.parseToJsonElement("""{"connected":false,"at_ms":0,"changes":0}"""), cars.last())
+        seen = org.medianexus.music.playback.CarPresence.Seen(true, 1_234, 1)
+        val turns = cars.size
+        link.carChanged()
+        runCurrent()
+        assertEquals(turns + 1, cars.size)
+        assertEquals(Json.parseToJsonElement("""{"connected":true,"at_ms":1234,"changes":1}"""), cars.last())
+    }
+
+    @Test
+    fun withTheSwitchOffTheCarIsNeitherHandedOverNorWakesATurn() = runTest {
+        val cars = mutableListOf<JsonElement?>()
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                cars += input["car"]
+                out()
+            },
+            car = { org.medianexus.music.playback.CarPresence.Seen(true, 1, 1) })
+        link.open(1, {}, {}, report = {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        link.carChanged()
+        runCurrent()
+        assertEquals(listOf<JsonElement?>(null), cars)
+    }
+
     private fun wire(effect: String) = Json.decodeFromString(
         JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true}""",
     )

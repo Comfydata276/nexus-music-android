@@ -166,6 +166,19 @@ struct Input {
     nonces: Vec<String>,
     #[serde(default)]
     choices: Vec<Choice>,
+    /// One-host mode: the car as the app last saw it (design D2 4.9), raw. Core counts the
+    /// five seconds of a disconnect; nothing here does.
+    #[serde(default)]
+    car: Option<CarSeen>,
+}
+
+/// The car's connection as the app last saw it change. `changes` counts every change since
+/// the process started, so a connection that came and went between two turns is not lost.
+#[derive(Deserialize, Clone, Copy, Default)]
+struct CarSeen {
+    connected: bool,
+    at_ms: u64,
+    changes: u64,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +274,8 @@ fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
 /// other system callers act on the phone's own player, as today. A view the app already
 /// knows is stale disables the controls and starts a tapped song here.
 fn host_actions(device: &LiveDevice, stale: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+    // In the car every press acts here: there is no host's view to have gone stale (4.9).
+    let stale = stale && !device.host_rule().is_some_and(|rule| rule.in_car());
     let song = device.host_route(HostPressed::Song);
     let transport = device.host_route(HostPressed::Transport);
     ORIGINS.map(|origin| INPUTS.map(|input| {
@@ -349,6 +364,8 @@ struct HostSide {
     /// The activation the writer was last fenced for: once per stop, however often the
     /// player refuses it.
     fenced: Option<Act>,
+    /// The car as last handed to core: connected, and the app's count of changes then.
+    car: Option<(bool, u64)>,
 }
 
 pub(crate) struct Phone {
@@ -413,7 +430,10 @@ impl Phone {
     }
 
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act)) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car } = input;
+        if let Some(car) = car {
+            self.car(car, now_ms);
+        }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
             apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)))
@@ -588,6 +608,9 @@ impl Phone {
         } else {
             (actions(routing), actions(stale_route))
         };
+        // In the car the phone shows its own player everywhere: no line about answering, and
+        // the answer to a press sent before the car connected is not shown (3.1, 4.11).
+        self.quiet_in_car();
         let brief = turn.player.brief();
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
         let next_ms = if self.host.is_some() {
@@ -630,6 +653,30 @@ impl Phone {
         }
         let effects = staged;
         Output { effects, snapshot, next_ms, ingress_fault }
+    }
+
+    /// One-host mode: the car's connection, handed to core as it changed (design D2 4.9).
+    /// Connecting takes effect at once; core counts the five seconds of a disconnect from the
+    /// moment it happened, not from this turn. A connection that came and went between two
+    /// turns is handed over too, so its five seconds start again from the last disconnect.
+    fn car(&mut self, seen: CarSeen, now_ms: u64) {
+        let Some(side) = self.host.as_mut() else { return };
+        let fed = side.car.replace((seen.connected, seen.changes));
+        let (was, before) = fed.unwrap_or((false, 0));
+        if fed.is_some() && before == seen.changes {
+            return;
+        }
+        let at = seen.at_ms.min(now_ms);
+        if !seen.connected && !was && seen.changes > before {
+            self.device.host_car(true, at);
+        }
+        self.device.host_car(seen.connected, at);
+    }
+
+    fn quiet_in_car(&self) {
+        if self.device.host_rule().is_some_and(|rule| rule.in_car()) {
+            self.device.host_clear_trouble();
+        }
     }
 
     /// One-host mode, on every player turn (design D2 4.1, 4.4): the player's facts become the
@@ -1864,6 +1911,190 @@ mod tests {
             // Nobody the host: everything here.
             phone.device.host_heard(word(2, None, 0), 200);
             assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+        }
+
+        fn car(phone: &mut Phone, connected: bool, at_ms: u64, changes: u64, now_ms: u64) {
+            phone.car(CarSeen { connected, at_ms, changes }, now_ms);
+        }
+
+        fn in_car(phone: &Phone) -> bool {
+            phone.device.host_rule().unwrap().in_car()
+        }
+
+        #[test]
+        fn the_turns_input_reads_the_car() {
+            let input = r#"{"machine":1,"now_ms":5,"event":"tick","player":{},"nonces":[],
+                "car":{"connected":true,"at_ms":4,"changes":1}}"#;
+            let input: Input = serde_json::from_str(input).unwrap();
+            let car = input.car.unwrap();
+            assert!(car.connected && car.at_ms == 4 && car.changes == 1);
+            let input: Input = serde_json::from_str(r#"{"machine":1,"now_ms":5,"event":"tick","player":{},"nonces":[]}"#).unwrap();
+            assert!(input.car.is_none());
+        }
+
+        #[test]
+        fn the_car_is_reported_at_once_and_its_renewal_every_five_seconds() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            car(&mut phone, true, 1_100, 1, 1_200);
+            assert!(in_car(&phone));
+            let (staged, _, _) = turn(&mut phone, 1_200, true, None, &none, &script);
+            let report = reports(&staged)[0];
+            assert_eq!((report["car"].clone(), report["sounding"].clone()), (json!(true), json!(true)));
+            // Renewed every five seconds while sounding in the car, and not between.
+            assert_eq!(phone.device.host_deadline(), Some(6_200));
+            let (staged, _, _) = turn(&mut phone, 4_000, true, None, &none, &script);
+            assert!(reports(&staged).is_empty());
+            let (staged, _, _) = turn(&mut phone, 6_200, true, None, &none, &script);
+            assert_eq!(reports(&staged)[0]["car"], true);
+            // The same answer seen again on later turns is not a new connection.
+            car(&mut phone, true, 1_100, 1, 6_300);
+            let (staged, _, _) = turn(&mut phone, 6_300, true, None, &none, &script);
+            assert!(reports(&staged).is_empty());
+        }
+
+        #[test]
+        fn the_five_seconds_of_a_disconnect_are_counted_once_by_core_from_the_disconnect() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            car(&mut phone, true, 1_000, 1, 1_000);
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            // Gone at 2,000, seen by a turn only at 2,600: due at 7,000, not 7,600.
+            car(&mut phone, false, 2_000, 2, 2_600);
+            let (staged, _, _) = turn(&mut phone, 2_600, false, None, &none, &script);
+            assert!(reports(&staged).is_empty());
+            assert!(in_car(&phone));
+            assert_eq!(phone.device.host_deadline(), Some(7_000));
+            let (staged, _, _) = turn(&mut phone, 6_999, false, None, &none, &script);
+            assert!(reports(&staged).is_empty() && in_car(&phone));
+            let (staged, _, _) = turn(&mut phone, 7_000, false, None, &none, &script);
+            let report = reports(&staged)[0];
+            assert_eq!((report["car"].clone(), report["act"].clone()), (json!(false), Value::Null));
+            assert!(!in_car(&phone));
+        }
+
+        #[test]
+        fn flapping_ten_times_in_ten_seconds_does_nothing_until_it_has_stayed_gone_five_seconds() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 500, true, Some(490), &none, &script);
+            let mut car_reports = Vec::new();
+            for i in 0..20u64 {
+                let at = 1_000 + i * 500;
+                car(&mut phone, i % 2 == 0, at, i + 1, at);
+                let (staged, _, _) = turn(&mut phone, at, true, None, &none, &script);
+                car_reports.extend(reports(&staged).into_iter().map(|report| report["car"].clone()));
+            }
+            // One report on the first connect, renewals while it sounds, never "not in the car".
+            assert!(!car_reports.is_empty() && car_reports.iter().all(|car| *car == json!(true)), "{car_reports:?}");
+            // The last disconnect was at 10,500: the car is gone at 15,500 and not before.
+            let (staged, _, _) = turn(&mut phone, 15_499, true, None, &none, &script);
+            assert!(reports(&staged).iter().all(|report| report["car"] == true) && in_car(&phone));
+            let (staged, _, _) = turn(&mut phone, 15_500, true, None, &none, &script);
+            let report = reports(&staged)[0];
+            assert_eq!((report["car"].clone(), report["sounding"].clone()), (json!(false), json!(true)));
+        }
+
+        #[test]
+        fn a_connection_that_came_and_went_between_two_turns_is_still_a_connection() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            car(&mut phone, false, 0, 0, 0);
+            assert!(!in_car(&phone));
+            // Connected and gone again (two changes) before the next turn.
+            car(&mut phone, false, 3_000, 2, 3_200);
+            assert!(in_car(&phone));
+            assert_eq!(phone.device.host_deadline(), Some(8_000));
+            // Gone, back and gone again since the last turn: counted from the last disconnect.
+            let mut phone = super::one_host::phone();
+            car(&mut phone, true, 1_000, 1, 1_000);
+            car(&mut phone, false, 2_000, 2, 2_000);
+            car(&mut phone, false, 4_000, 4, 4_100);
+            assert_eq!(phone.device.host_deadline(), Some(9_000));
+            let (_, _, _) = turn(&mut phone, 8_999, false, None, &none, &script);
+            assert!(in_car(&phone));
+        }
+
+        #[test]
+        fn in_the_car_the_phone_shows_nobody_and_every_press_acts_here() {
+            let mut phone = phone();
+            phone.place_kinds = Some((LINE, [(DeviceId::new(2).unwrap(), DeviceKind::Pc)].into_iter().collect()));
+            let brief = Brief { playing: false, title: String::new(), artist: String::new() };
+            // Following Den.
+            phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
+            assert_eq!(host_actions(&phone.device, false)[0][0], 1);
+            car(&mut phone, true, 200, 1, 200);
+            phone.quiet_in_car();
+            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+            assert_eq!(host_actions(&phone.device, true)[0][0], 0, "nothing disabled in the car");
+            let view = phone.host_snapshot(300, &|_, _| true, &brief);
+            assert_eq!(view["shown"], "nobody");
+            assert_eq!(view["line"], "");
+            assert_eq!(view["dim"], false);
+            assert_eq!(view["trouble"], "");
+            // Authority is still the word: Den is listed as playing, and the phone obeys it.
+            assert_eq!(view["playing_on"]["kind"], "pc");
+            assert_eq!(phone.device.host_rule().unwrap().may_take_from(), DeviceId::new(2));
+            // Gone for five seconds: following again by the ordinary rules.
+            car(&mut phone, false, 1_000, 2, 1_000);
+            phone.device.host_tick(6_000);
+            assert_eq!(host_actions(&phone.device, false)[0][0], 1);
+        }
+
+        #[test]
+        fn a_car_play_that_is_buffering_is_not_stopped_and_is_reported_when_it_sounds() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            // Den is the host; the word has seen report 3 from this line.
+            phone.device.host_heard(word(1, Some((2, 77)), 3), 100);
+            car(&mut phone, true, 200, 1, 200);
+            let claim = |_: LineId, _: Act| None;
+            // The car's Play: the player starts and buffers.
+            let mut buffering = state(true);
+            buffering.sounding_queue = None;
+            let staged = {
+                let apply = |_: &Command, _: &Ready, _, _, _| panic!("a buffering car Play must not be stopped");
+                let mut player = Player { state: buffering, apply: &apply };
+                let mut effects = Vec::new();
+                let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
+                phone.host_turn(1_000, Some(950), None, &claim, &|_| panic!("nothing to fence"), &mut turn, &mut effects)
+            };
+            assert!(reports(&staged).iter().all(|report| report["sounding"] == false));
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            let (staged, _, playing) = turn(&mut phone, 1_400, true, None, &claim, &script);
+            assert!(playing && script.moved.get() == 0);
+            let report = reports(&staged)[0];
+            assert_eq!(report["act"], act.get());
+            assert_eq!((report["sounding"].clone(), report["car"].clone()), (json!(true), json!(true)));
+            assert_eq!(report["started_at_ms"], 950);
+        }
+
+        #[test]
+        fn when_the_car_has_gone_a_paused_phone_reports_no_car_and_a_playing_one_plays_on() {
+            for playing in [false, true] {
+                let mut phone = phone();
+                let script = Script::new(Vec::new());
+                let none = |_: LineId, _: Act| None;
+                turn(&mut phone, 1_000, true, Some(990), &none, &script);
+                car(&mut phone, true, 1_000, 1, 1_000);
+                turn(&mut phone, 1_100, true, None, &none, &script);
+                if !playing {
+                    turn(&mut phone, 2_000, false, None, &none, &script);
+                }
+                car(&mut phone, false, 3_000, 2, 3_000);
+                turn(&mut phone, 3_000, playing, None, &none, &script);
+                let (staged, _, still) = turn(&mut phone, 8_000, playing, None, &none, &script);
+                let report = reports(&staged)[0];
+                assert_eq!(report["car"], false);
+                assert_eq!(report["sounding"], playing);
+                assert_eq!(still, playing);
+                assert_eq!(script.moved.get(), 0);
+            }
         }
 
         #[test]

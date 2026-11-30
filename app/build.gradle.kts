@@ -202,6 +202,10 @@ dependencies {
     implementation(libs.media3.datasource)
     implementation(libs.media3.database)
     implementation(libs.okhttp)
+    // One-host linking only (design D2 4.9): Android Auto's connection state, CarConnection.
+    // Nothing of it runs with the switch off; its two unused components are taken out of the
+    // manifest (src/main/AndroidManifest.xml).
+    implementation(libs.car.app)
     implementation(libs.serialization.json)
     implementation(libs.coroutines.android)
     implementation(libs.coroutines.guava)

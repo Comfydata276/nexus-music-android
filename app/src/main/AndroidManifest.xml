@@ -158,5 +158,15 @@
             android:authorities="${applicationId}.covers"
             android:exported="true"
             tools:ignore="ExportedContentProvider" />
+
+        <!-- The car library is here for its connection state alone (one-host linking, which
+             asks Android Auto whether the phone is in the car). Its permission screen and
+             notification receiver are for car apps; this is not one, so they are left out. -->
+        <activity
+            android:name="androidx.car.app.CarAppPermissionActivity"
+            tools:node="remove" />
+        <receiver
+            android:name="androidx.car.app.notification.CarAppNotificationBroadcastReceiver"
+            tools:node="remove" />
     </application>
 </manifest>

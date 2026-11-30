@@ -40,6 +40,8 @@ internal class PhoneLink(
     private val noteFallback: () -> Unit = {},
     /** The app's one switch (design D2 5.6): one-host mode. Off is today's steering. */
     val oneHost: Boolean = false,
+    /** One-host mode: the car as last seen (design D2 4.9); handed to core raw each turn. */
+    private val car: () -> org.medianexus.music.playback.CarPresence.Seen? = { null },
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -328,6 +330,11 @@ internal class PhoneLink(
 
     fun wake() {
         if (ready()) wakeIngress()
+    }
+
+    /** One-host mode: the car connected or went; a turn hands it to core at once. */
+    fun carChanged() {
+        if (oneHost) wakeIngress()
     }
 
     private fun wakeIngress() {
@@ -626,6 +633,13 @@ internal class PhoneLink(
             put("now_ms", clock())
             put("event", event)
             put("player", snapshot)
+            if (oneHost) car()?.let { seen ->
+                put("car", buildJsonObject {
+                    put("connected", seen.connected)
+                    put("at_ms", seen.atMs)
+                    put("changes", seen.changes)
+                })
+            }
             put("nonces", buildJsonArray { repeat(14) { add(JsonPrimitive(nonce())) } })
             put("choices", buildJsonArray {
                 val previous = lastChoice

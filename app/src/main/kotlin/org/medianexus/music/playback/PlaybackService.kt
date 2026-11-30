@@ -513,7 +513,11 @@ class PlaybackService : MediaLibraryService() {
                 builder: NotificationCompat.Builder,
                 actionFactory: androidx.media3.session.MediaNotification.ActionFactory,
             ): IntArray {
-                graph.phoneLink?.state?.value?.steering?.let { builder.setSubText(getString(R.string.link_steering, it)) }
+                // One-host mode has no "Steering …" line: the notification shows the phone's
+                // own player (design D2 3.1).
+                if (!BuildConfig.NEXUS_ONE_HOST) {
+                    graph.phoneLink?.state?.value?.steering?.let { builder.setSubText(getString(R.string.link_steering, it)) }
+                }
                 return super.addNotificationActions(mediaSession, mediaButtons, builder, actionFactory)
             }
         }
@@ -900,6 +904,7 @@ class PlaybackService : MediaLibraryService() {
         save()
         scope.cancel()
         session.release()
+        if (::graph.isInitialized) graph.car?.controllersGone()
         player.release()
         exo.release()
         leave(serviceEnding = true)
@@ -2619,6 +2624,9 @@ class PlaybackService : MediaLibraryService() {
          * takes for the one already there.)
          */
         override fun onPostConnect(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            // One-host mode: until Android Auto has answered whether the phone is in the car,
+            // its controller connected here counts as the car (design D2 4.9).
+            if (carController(controller)) graph.car?.controller(controller, true)
             if (told && era == null && session.isMediaNotificationController(controller)) {
                 session.setPlaybackException(null)
                 session.setPlaybackException(signInNeeded())
@@ -3018,6 +3026,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            graph.car?.controller(controller, false)
             forgetPermission(controller)
             requests.gone(controller)
         }
