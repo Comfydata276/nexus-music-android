@@ -147,6 +147,10 @@ class DownloadsTest {
                 }
                 asked += request
                 val id = request.url.queryParameter("id").orEmpty()
+                if (request.url.encodedPath.contains("getCoverArt") && id == "dc-album:1") {
+                    return MockResponse.Builder().code(200).setHeader("Content-Type", "image/png")
+                        .body(Buffer().write(byteArrayOf(1, 2, 3))).build()
+                }
                 // The library's own word on a song: as it was asked for, here.
                 if (request.url.encodedPath.contains("getSong")) {
                     return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
@@ -265,9 +269,9 @@ class DownloadsTest {
     /** What says a file is the song (see above): a test may make it slow to answer. */
     private var check = AudioCheck { _, _, _ -> Inspected("flac", true, -1) }
 
-    private fun downloads(): Downloads {
+    private fun downloads(pinned: File? = null): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
-        val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") })
+        val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") }, pinned = pinned)
         return Downloads(context, catalogue, api, OkHttpClient(), database, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
             // The songs here are not audio (what is and isn't a song is WholeDownloadTest's).
             check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes)
@@ -1138,6 +1142,27 @@ class DownloadsTest {
 
     private val mobileData = org.medianexus.music.net.NetworkNow(connected = true, unmetered = false)
     private val wifi = org.medianexus.music.net.NetworkNow(connected = true, unmetered = true)
+
+    @Test
+    fun startupPinsAnOldDownloadCoverOnWifiWithoutStartingTheKeeper() {
+        settings.value = Settings(downloadWifiOnly = true)
+        network.value = mobileData
+        val available = FakeRoutes().also { routes = it }
+        val track = song("s1").copy(coverArt = "dc-album:1")
+        val audio = File(catalogue.dir, "s1.flac").apply { writeBytes(files.getValue(track.id)) }
+        assertTrue(catalogue.add(Downloaded(track, audio.name, audio.length(), 1, "flac")))
+        val pinned = File(catalogue.dir, "covers")
+        val engine = downloads(pinned)
+        val cover = File(pinned, "dc-album:1.640")
+        until("the old cover asks for Wi-Fi") { engine.state.value.settled && available.wanted.lastOrNull() == true }
+        assertFalse(cover.exists())
+        assertTrue(via("dc-album:1").isEmpty())
+        available.now.value = available.network("wifi")
+        until("the old cover is pinned") { cover.isFile && available.wanted.lastOrNull() == false }
+        assertEquals(listOf<String?>("wifi"), via("dc-album:1"))
+        assertFalse(kept.any { it.first })
+        assertTrue(engine.state.value.downloaded.containsKey(track.id))
+    }
 
     @Test
     fun withWifiOnlyEveryTransferGoesByTheUnmeteredNetworkWhateverTheDefaultRouteIs() {

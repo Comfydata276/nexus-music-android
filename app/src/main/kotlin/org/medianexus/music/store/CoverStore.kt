@@ -69,6 +69,9 @@ class CoverStore(
 
     private fun pinnedFor(id: String, size: Int): File? = pinned?.let { dir -> fileName(id, size)?.let { File(dir, it) } }
 
+    internal fun needsPin(id: String): Boolean =
+        pinnedFor(id, SIZE)?.let { !it.isFile || it.length() == 0L } == true
+
     /**
      * Keeps a cover with the downloads, where the system won't clear it away when space runs
      * short and the budget doesn't trim it: downloaded music has to be shown with no signal

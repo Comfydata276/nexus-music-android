@@ -24,6 +24,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -771,6 +772,7 @@ class Downloads(
         // and the ones already being written are waited for: a cover still arriving used to
         // land in the folder after it had been emptied.
         clearing = true
+        coverBackfill?.cancel()
         try {
             for (request in out) request.stop()
             for (download in manager.currentDownloads) manager.removeDownload(download.request.id)
@@ -801,6 +803,7 @@ class Downloads(
 
     /** Covers being kept with the downloads at this moment (see [keepCover]). */
     private val pinning = MutableStateFlow(0)
+    private var coverBackfill: Job? = null
 
     /** The lists downloaded whole: fetches whatever they have gained (Windows'
      *  `sync_collections`). `fresh` gets a list as the server has it now, with its songs. */
@@ -859,9 +862,45 @@ class Downloads(
         scope.launch { if (!clearing) pin(id) }.invokeOnCompletion { pinning.update { it - 1 } }
     }
 
+    /** Repair earlier downloads on startup using the ordinary pinned-cover route.
+     * The cover count can request Wi-Fi but never starts the download keeper. */
+    private suspend fun backfillCovers() {
+        ready.await()
+        if (released || clearing) return
+        val missing = withContext(disk) {
+            val snapshot = catalogue.state.value
+            (snapshot.songs.values.map { it.song.coverArt } +
+                snapshot.collections.filter { list -> list.songs.any(snapshot.songs::containsKey) }.map { it.coverArt })
+                .distinct().filter(covers::needsPin)
+        }
+        if (missing.isEmpty() || released || clearing) return
+        pinning.update { it + 1 }
+        try {
+            val fetch = missing.filterNot { covers.pin(it) { null } }
+            if (fetch.isEmpty()) {
+                withContext(disk) { unpin(missing) }
+                return
+            }
+            val routeAvailable = kotlinx.coroutines.withTimeoutOrNull(ANSWER_WAIT_MILLIS) {
+                combine(unmetered.now, settings, reach) { bound, prefs, reach ->
+                    reach.manual || !prefs.downloadWifiOnly || bound != null
+                }.first { it }
+            } == true
+            if (routeAvailable && !reach.value.manual) {
+                for (id in fetch) {
+                    if (released || clearing || reach.value.manual) break
+                    pin(id)
+                }
+            }
+            withContext(disk) { unpin(missing) }
+        } finally {
+            pinning.update { it - 1 }
+        }
+    }
+
     private suspend fun pin(id: String) {
         covers.pin(id) {
-            if (clearing) return@pin null
+            if (clearing || released || reach.value.manual) return@pin null
             val wifiOnly = settings.value.downloadWifiOnly
             val bound = if (wifiOnly) unmetered.now.value ?: return@pin null else null
             // (No cover is asked of a server known to be out of reach, nor sent by an
@@ -941,6 +980,7 @@ class Downloads(
                     }
                 }
             }
+            coverBackfill = scope.launch(Dispatchers.Main.immediate) { backfillCovers() }
             // Downloads whose files were found, at sign-in, to be missing or not the length
             // that was recorded: not downloads any more, and fetched again.
             // (Queued, or, if there is no room to queue them, listed as failed for want of
@@ -1107,6 +1147,7 @@ class Downloads(
     fun release() = onMain {
         released = true
         askingThere?.cancel()
+        coverBackfill?.cancel()
         stopEverything()
         unmetered.want(false)
         ticking?.cancel()
