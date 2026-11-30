@@ -537,7 +537,7 @@ class AccountGraph(
         if (closed || now.person != account.nexusPerson) return
         recentlyPlayed.erase()
         playLog.erase()
-        recentSync?.scopeChanged(now)
+        recentSync?.cleared(now)
     }
 
     private fun watchSharing() {

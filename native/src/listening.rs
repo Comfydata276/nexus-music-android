@@ -185,6 +185,9 @@ fn step(Input { scope, step }: Input) -> Result<Value, HistoryDeleteError> {
             post(account::DELETE_LISTENING_DATA, body.bytes())
         }
         Step::Confirm { delete, answer } => {
+            if answer.status == 503 {
+                return Ok(json!({"error": "Your listening history couldn't be deleted. Try again."}));
+            }
             let life = delete.plan(&scope)?.confirmed_life(answer.status, answer.body.as_bytes())?;
             Ok(json!({"life": life}))
         }
