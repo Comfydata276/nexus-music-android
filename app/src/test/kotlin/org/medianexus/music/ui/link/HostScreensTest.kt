@@ -1,0 +1,254 @@
+package org.medianexus.music.ui.link
+
+import android.app.Application
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.BuildConfig
+import org.medianexus.music.ui.link.HostFixtures as F
+import org.medianexus.music.ui.player.MiniPlayerFace
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/**
+ * The one-host screens (design D2 3.1) as TalkBack and a finger meet them: what the device
+ * line and the rows say, what can be pressed, the offer for its own press, and the list
+ * closing once the music has moved. Driven from fixtures, as P23's state will drive them.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
+class HostScreensTest {
+    private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+
+    private fun roots(view: View): List<ViewRootForTest> = when {
+        view is ViewRootForTest -> listOf(view)
+        view is ViewGroup -> (0 until view.childCount).flatMap { roots(view.getChildAt(it)) }
+        else -> emptyList()
+    }
+
+    private fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
+
+    private fun nodes(view: View) = roots(view).flatMap { all(it.semanticsOwner.rootSemanticsNode) }
+
+    private fun show(content: @Composable () -> Unit): ComponentActivity {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        activity.setContent {
+            // Inspection mode: a spinner is drawn still (see HostDeviceRow).
+            androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalInspectionMode provides true) {
+                NexusTheme(THEMES[0]) { content() }
+            }
+        }
+        frames()
+        return activity
+    }
+
+    private val SemanticsNode.said get() = config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() + config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+    private fun List<SemanticsNode>.saying(words: String) = firstOrNull { node -> node.said.any { it == words } }
+    private fun List<SemanticsNode>.starting(words: String) = firstOrNull { node -> node.said.any { it.startsWith(words) } }
+    /** Can be pressed: an action, and not disabled. */
+    private val SemanticsNode.clickable get() = config.getOrNull(SemanticsActions.OnClick) != null && !config.contains(SemanticsProperties.Disabled)
+    private fun SemanticsNode.click() = config[SemanticsActions.OnClick].action!!.invoke()
+
+    @Test
+    fun theSwitchIsOffByDefault() {
+        assertFalse(BuildConfig.NEXUS_ONE_HOST)
+        assertFalse(oneHost)
+    }
+
+    @Test
+    fun theDeviceLineSaysWhereTheMusicPlaysAndOpensTheList() {
+        var opened = 0
+        val activity = show { PlayerDeviceLine(F.there, { opened++ }) }
+        val line = nodes(activity.window.decorView).saying("Playing on STUDY-LAPTOP")
+        assertNotNull("the line is read as where the music plays", line)
+        assertEquals(Role.Button, line!!.config.getOrNull(SemanticsProperties.Role))
+        assertEquals("Choose where the music plays", line.config[SemanticsActions.OnClick].label)
+        line.click()
+        assertEquals(1, opened)
+    }
+
+    @Test
+    fun aHeldDeviceLineCannotBePressed() {
+        val activity = show { PlayerDeviceLine(F.held, {}) }
+        val line = nodes(activity.window.decorView).saying("Playing on STUDY-LAPTOP")!!
+        assertTrue(line.config.contains(SemanticsProperties.Disabled))
+        assertFalse(line.clickable)
+    }
+
+    @Test
+    fun withNoOtherHostTheLineIsThePlainDevicesIcon() {
+        val activity = show { PlayerDeviceLine(F.here, {}) }
+        val all = nodes(activity.window.decorView)
+        assertNotNull(all.saying("Devices"))
+        assertNull(all.starting("Playing on"))
+    }
+
+    @Test
+    fun theMiniPlayerNamesTheHostAndItsPlayIsHeldWithIt() {
+        val host = mutableStateOf(F.there)
+        val position = mutableStateOf(0L)
+        val duration = mutableStateOf(1L)
+        val activity = show {
+            MiniPlayerFace(
+                "", "What Lovers Do", "Maroon 5", host.value, null, false, null, {}, true, true, {}, {},
+                position, duration, {}, {}, {},
+            )
+        }
+        var all = nodes(activity.window.decorView)
+        assertNotNull("line two names the host", all.firstOrNull { node -> node.said.contains("Playing on STUDY-LAPTOP") })
+        assertTrue(all.saying("Pause")!!.clickable)
+        assertTrue(all.saying("Devices")!!.clickable)
+        host.value = F.held
+        frames()
+        all = nodes(activity.window.decorView)
+        assertFalse("held: the play button cannot be pressed", all.saying("Pause")!!.clickable)
+    }
+
+    @Test
+    fun theListHasItsThreeGroupsAndOnlyLiveRowsCanBeTapped() {
+        val chosen = mutableListOf<Long>()
+        val activity = show { HostDevicesList(F.nobody, onChoose = { chosen += it }) }
+        val all = nodes(activity.window.decorView)
+        for (heading in listOf("Nothing is playing", "Play on", "Not here just now")) {
+            assertTrue(heading, all.saying(heading)!!.config.contains(SemanticsProperties.Heading))
+        }
+        assertNotNull(all.saying("Music you start plays on this phone."))
+        val laptop = all.starting("STUDY-LAPTOP")!!
+        assertEquals("STUDY-LAPTOP. Paused on What Lovers Do", laptop.said.first())
+        laptop.click()
+        assertEquals(listOf(11L), chosen)
+        val tablet = all.starting("Tablet")!!
+        assertEquals("Tablet. Update Nexus Music on Tablet to control it from here", tablet.said.first())
+        assertFalse("not here: cannot be tapped", tablet.clickable)
+        assertFalse("with nobody the host, this phone has nothing to take", all.starting("This phone")!!.clickable)
+    }
+
+    @Test
+    fun aFollowerCanOnlyTakeTheMusicInStageA() {
+        val chosen = mutableListOf<Long>()
+        val activity = show { HostDevicesList(F.there, onChoose = { chosen += it }) }
+        val all = nodes(activity.window.decorView)
+        val host = all.starting("STUDY-LAPTOP")!!
+        assertEquals("STUDY-LAPTOP, playing now. Playing What Lovers Do", host.said.first())
+        assertFalse(host.clickable)
+        assertFalse(all.starting("Living room PC")!!.clickable)
+        all.starting("This phone")!!.click()
+        assertEquals(listOf(HostUi.HERE), chosen)
+    }
+
+    @Test
+    fun theHostRowIsThisPhoneWhileItIsTheHost() {
+        val activity = show { HostDevicesList(F.here, onChoose = {}) }
+        val all = nodes(activity.window.decorView)
+        assertEquals("This phone, playing now. Playing Let You Down", all.starting("This phone")!!.said.first())
+        assertTrue(all.starting("STUDY-LAPTOP")!!.clickable)
+    }
+
+    @Test
+    fun aRowBeingMovedToSaysSoAndIsNotPressedTwice() {
+        val activity = show { HostDevicesList(F.moving, onChoose = {}) }
+        val row = nodes(activity.window.decorView).starting("Living room PC")!!
+        assertEquals("Moving the music to Living room PC", row.config.getOrNull(SemanticsProperties.StateDescription))
+        assertFalse(row.clickable)
+    }
+
+    @Test
+    fun theOfferIsForItsOwnPress() {
+        val taken = mutableListOf<Long>()
+        val activity = show { HostTroubleLine(F.notAnswering.trouble!!, { taken += it }) }
+        val all = nodes(activity.window.decorView)
+        assertNotNull(all.saying("STUDY-LAPTOP isn't answering."))
+        all.saying("Play on this phone")!!.click()
+        assertEquals(listOf(7L), taken)
+    }
+
+    @Test
+    fun noOfferWhileTheCarHoldsTheMusic() {
+        val activity = show { HostTroubleLine(F.carNotAnswering.trouble!!, {}) }
+        val all = nodes(activity.window.decorView)
+        assertNotNull(all.saying("Pixel 9 isn't answering."))
+        assertNull(all.saying("Play on this phone"))
+    }
+
+    private class FakeLink(start: HostUi?) : HostLink {
+        override val host = MutableStateFlow(start)
+        val chosen = mutableListOf<Long>()
+        var opened = 0
+        override fun choose(row: Long) { chosen += row }
+        override fun takeOffer(press: Long) {}
+        override fun devicesOpened() { opened++ }
+    }
+
+    @Test
+    fun theListClosesOnceTheMusicHasMoved() {
+        val link = FakeLink(F.here)
+        var closed = 0
+        val activity = show { HostDevicesPane(link) { closed++ } }
+        frames(500)
+        assertEquals(1, link.opened)
+        nodes(activity.window.decorView).starting("Living room PC")!!.click()
+        assertEquals(listOf(12L), link.chosen)
+        link.host.value = F.there.copy(hostName = "Living room PC", line = "Playing on Living room PC", playingOn = F.pc)
+        frames()
+        assertEquals(1, closed)
+    }
+
+    /** The rule the list closes by, the moving state included. */
+    @Test
+    fun aChoiceIsDoneOnlyOnceTheRowHasTheMusicAndNothingMoves() {
+        val pcHosts = F.there.copy(hostName = "Living room PC", playingOn = F.pc)
+        assertFalse(F.moving.hasMusic(12))
+        assertFalse(pcHosts.copy(moving = 12).hasMusic(12))
+        assertTrue(pcHosts.hasMusic(12))
+        assertFalse(F.couldNotMove.hasMusic(12))
+        assertFalse(F.there.hasMusic(HostUi.HERE))
+        assertTrue(F.here.hasMusic(HostUi.HERE))
+    }
+
+    @Test
+    fun theListStaysWithItsWordsWhenTheMusicCouldNotMove() {
+        val link = FakeLink(F.here)
+        var closed = 0
+        val activity = show { HostDevicesPane(link) { closed++ } }
+        frames(500)
+        nodes(activity.window.decorView).starting("Living room PC")!!.click()
+        link.host.value = F.couldNotMove
+        frames()
+        assertEquals(0, closed)
+        assertNotNull(nodes(activity.window.decorView).saying("Living room PC didn't start in time, so this phone was left playing."))
+    }
+
+    @Test
+    fun theListGoesWhenTheLinkHasNothingToShow() {
+        val link = FakeLink(F.here)
+        var closed = 0
+        val activity = show { HostDevicesPane(link) { closed++ } }
+        frames(500)
+        link.host.value = null
+        frames()
+        assertEquals(1, closed)
+    }
+}
