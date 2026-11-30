@@ -46,6 +46,7 @@ internal class NexusQueue(
     private val saver: QueueSaver,
     private val songs: suspend (List<String>, Boolean) -> Map<String, Song>,
     private val playable: (Song) -> Boolean,
+    private val sharingGeneration: () -> Long,
     private val enabled: () -> Boolean,
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
@@ -245,7 +246,8 @@ internal class NexusQueue(
             pending.value = false
             return
         }
-        val localAllowed = { profile.cutOver && enabled() }
+        val generation = sharingGeneration()
+        val localAllowed = { profile.cutOver && enabled() && sharingGeneration() == generation }
         val owner = phone.keptOwner(localAllowed) ?: return
         val choiceOfQueue = localChoice
         val latest = choiceOfQueue.press
@@ -265,7 +267,7 @@ internal class NexusQueue(
             if (state == null || localChoice !== choiceOfQueue) return
             val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
             val id = newId()
-            val next = SavedSharingClaim(owner, id, pending)
+            val next = SavedSharingClaim(owner, id, pending, generation)
             if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && localChoice === choiceOfQueue }) {
                 if (localChoice === choiceOfQueue && step.here === state.here) later(100)
                 return
@@ -275,7 +277,7 @@ internal class NexusQueue(
             choice = id
             lastSend = Long.MIN_VALUE
             next
-        } else saved.sharingClaim
+        } else saved.claimInGeneration(generation)
 
         if (turn == null) {
             pending.value = session?.owner == owner && claim != null && claim.owner == owner &&
@@ -313,7 +315,7 @@ internal class NexusQueue(
         val snapshot = saver.snapshot(files)?.takeIf { it.sharingClaim == claim } ?: return
         val local = localWire(snapshot, current?.state) ?: return
         val permit = {
-            allowed() && localChoice === choiceOfQueue && step.here === current?.here &&
+            localAllowed() && allowed() && localChoice === choiceOfQueue && step.here === current?.here &&
                 (current == null || current.here.sharingStill(current.state.revision, current.state.cursor))
         }
         val capture = work("capture") {

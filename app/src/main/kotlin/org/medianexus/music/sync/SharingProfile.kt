@@ -16,6 +16,10 @@ import org.medianexus.music.nexus.SharingSession
 import org.medianexus.music.store.syncDirOrFail
 import org.medianexus.music.store.writeAtomically
 
+/** Live builds pause legacy exchange until this person's Nexus session offers sharing. */
+internal fun legacySharingAllowed(person: String?, session: SharingSession?, needsLive: Boolean): Boolean =
+    !needsLive || session?.let { it.person == person && it.app.verified && it.capable && !it.app.offline } == true
+
 /** Foreground changes refresh reads but do not repeat a refused seed. */
 internal class SharingAttempts {
     private var previous: Pair<SharingSession, Long>? = null

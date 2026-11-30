@@ -466,7 +466,7 @@ class Nexus internal constructor(
         val use = liveUse?.invoke()
         // The pinned core uses the same scoped hello clock for waiting sharing work and
         // for idle recovery. On a phone, only keep idle recovery armed while it is in use.
-        val recoverLink = !liveCapability.value && use?.steering == true && use.eligible
+        val recoverLink = use?.recoverLink(liveCapability.value) == true
         line.configure(app, origin, sharing = app?.let { sharingUse(it.scope) } == true, refresh = refresh,
             waiting = recoverLink || app?.let { sharingWaiting(it.scope) } == true)
     }

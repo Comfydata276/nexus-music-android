@@ -35,6 +35,8 @@ internal data class LiveUse(
     val localPermission: Boolean? = null,
 ) {
     val eligible get() = foreground || playing
+
+    fun recoverLink(liveSupported: Boolean): Boolean = !liveSupported && steering && eligible
 }
 
 /** Translates the core's live effects into work on the private reader and writer. */

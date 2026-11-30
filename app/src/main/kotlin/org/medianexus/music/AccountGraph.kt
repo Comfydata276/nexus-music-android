@@ -258,10 +258,10 @@ class AccountGraph(
         // Turning sharing on for an old profile must not start its legacy workers
         // against a Nexus server that has not offered sharing for this account.
         val nexus = wiring?.sharing?.nexus ?: return true
-        if (!BuildConfig.NEXUS_LIVE || org.medianexus.music.sync.InStepBuild.forTests == true) return true
-        return nexus.sharingSession.value?.let {
-            it.person == account.nexusPerson && it.app.verified && it.capable && !it.app.offline
-        } == true
+        return org.medianexus.music.sync.legacySharingAllowed(
+            account.nexusPerson, nexus.sharingSession.value,
+            needsLive = BuildConfig.NEXUS_LIVE && org.medianexus.music.sync.InStepBuild.forTests != true,
+        )
     }
 
     /** The account has gone ([close]): nothing more is exchanged for it. */
@@ -491,6 +491,7 @@ class AccountGraph(
         org.medianexus.music.sync.NexusQueue(
             recordSync, sharingProfile, queueStep, side.nexus, scope, queueFiles, side.saver, { ids, online -> sharingSongs(ids, online) },
             playable = { song -> !reach.value.offline || availability.plays(song) },
+            sharingGeneration = { settings.value.syncOffs },
             enabled = { !closed && side.current() && settings.value.sync && !sharingProfile.blocked.value },
         )
     }

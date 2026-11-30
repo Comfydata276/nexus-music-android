@@ -1,6 +1,8 @@
 package org.medianexus.music.playback
 
 import java.io.File
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -10,6 +12,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.medianexus.music.net.Song
+import org.medianexus.music.store.SettingsStore
 
 class SavedSharingClaimTest {
     @get:Rule val temporary = TemporaryFolder()
@@ -31,6 +34,27 @@ class SavedSharingClaimTest {
         songs = listOf(Song(id = "repeat"), Song(id = "repeat"), Song(id = "other")),
         order = listOf(0, 1, 2), cursor = 1, position = 5.0, sharingClaim = claim,
     )
+
+    @Test fun enablingSharingAfterOffCannotBringBackASavedClaim() = runTest {
+        val dir = temporary.newFolder()
+        val settingsFile = File(dir, "settings.json").apply {
+            writeText("""{"sync":false,"link_my_devices":false,"sync_offs":1}""")
+        }
+        val settings = SettingsStore.open(settingsFile, backgroundScope, StandardTestDispatcher(testScheduler))
+        assertTrue(!settings.value.sync && !settings.value.linkMyDevices)
+        val old = queue(claim(1uL, 4))
+        val files = QueueFiles.of(dir)
+        assertTrue(files.save(old, token = 1))
+        settings.enableDeviceSharing()
+        assertTrue(settings.value.sync && settings.value.linkMyDevices)
+        assertEquals(1L, settings.value.syncOffs)
+        val restored = files.load()!!
+        assertEquals(old.songs.map { it.id }, restored.songs.map { it.id })
+        assertNull(restored.claimInGeneration(settings.value.syncOffs))
+        val current = old.copy(sharingClaim = old.sharingClaim!!.copy(syncOffs = 1))
+        assertTrue(files.save(current, token = 2))
+        assertEquals(current.sharingClaim, files.load()?.claimInGeneration(settings.value.syncOffs))
+    }
 
     @Test fun an_old_place_for_the_same_shape_cannot_restore_a_different_claim() {
         val dir = temporary.newFolder()

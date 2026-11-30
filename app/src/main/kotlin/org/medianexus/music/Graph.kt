@@ -83,7 +83,7 @@ class Graph(
     ).also { store ->
         // Apply the new default before either sharing worker can observe these settings.
         // The cutover still needs a verified capable server and its durable checkpoint.
-        if (BuildConfig.NEXUS_LIVE) store.update { it.copy(linkMyDevices = true, sync = true) }
+        if (BuildConfig.NEXUS_LIVE) store.enableDeviceSharing()
     }
 
     /** The apps the person has been asked about, and has allowed, to control playback

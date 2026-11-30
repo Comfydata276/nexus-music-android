@@ -23,6 +23,19 @@ class SharingProfileTest {
     @get:Rule val folder = TemporaryFolder()
 
     @Test
+    fun onlyTheVerifiedCapableSessionForThisPersonCanExchangeInALiveBuild() {
+        val owner = buildJsonObject { put("backend", "fixture"); put("account", "ada") }
+        val capable = SharingSession(AppSession(AppScope(owner), offline = false, verified = true), true, owner)
+        val person = capable.person
+        assertTrue(legacySharingAllowed(person, capable, needsLive = true))
+        assertFalse(legacySharingAllowed(person, null, needsLive = true))
+        assertFalse(legacySharingAllowed(person, capable.copy(capable = false), needsLive = true))
+        assertFalse(legacySharingAllowed(person, capable.copy(app = capable.app.copy(verified = false)), needsLive = true))
+        assertFalse(legacySharingAllowed(person, capable.copy(app = capable.app.copy(offline = true)), needsLive = true))
+        assertFalse(legacySharingAllowed("other", capable, needsLive = true))
+    }
+
+    @Test
     fun theDurableSeedFencesBothLegacyWorkersAcrossRestart() = runBlocking {
         val path = folder.root.resolve("record.json")
         val profile = SharingProfile(path)

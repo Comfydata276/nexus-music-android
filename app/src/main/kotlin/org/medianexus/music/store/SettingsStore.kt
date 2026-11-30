@@ -95,6 +95,9 @@ class SettingsStore private constructor(
         }
     }
 
+    /** An upgrade enables both features before sharing starts, preserving the old off fence. */
+    internal fun enableDeviceSharing() = update { it.copy(linkMyDevices = true, sync = true) }
+
     /** Sharing switched off is counted, whoever switches it ([Settings.syncOffs]): here,
      *  so that no way of changing the settings can miss it. */
     private fun counted(before: Settings, after: Settings): Settings =

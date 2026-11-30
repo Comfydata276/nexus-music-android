@@ -70,6 +70,8 @@ data class SavedQueue(
 
     /** Which queue this is, as Windows works it out (`queue_shape`): where playback had got
      *  to is saved apart, against this. */
+    internal fun claimInGeneration(syncOffs: Long): SavedSharingClaim? = sharingClaim?.takeIf { it.syncOffs == syncOffs }
+
     fun shape(): ULong = queueShape(List(songs.size) { songs.idAt(it) }, order, context, source, origins, sourceList)
 }
 
@@ -78,7 +80,10 @@ data class SavedQueue(
  * the sharing worker after playback has opened its own queue. Readers need no JNI.
  */
 @Serializable
-data class SavedSharingClaim(val owner: JsonObject, val choice: ULong, val pending: JsonObject)
+data class SavedSharingClaim(
+    val owner: JsonObject, val choice: ULong, val pending: JsonObject,
+    @SerialName("sync_offs") val syncOffs: Long = 0,
+)
 
 /** Where playback has got to in the saved queue (`QueuePlace` on Windows). */
 @Serializable

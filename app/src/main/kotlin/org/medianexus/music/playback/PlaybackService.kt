@@ -1128,7 +1128,7 @@ class PlaybackService : MediaLibraryService() {
             // Putting it back isn't a change to pass on: it keeps the time it last changed.
             if (player.queue.isEmpty) {
                 queueStamp = saved.stamp
-                queueSharingClaim = saved.sharingClaim
+                queueSharingClaim = saved.claimInGeneration(graph.settings.value.syncOffs)
                 // (A queue marked as handed to another device by the device linking that
                 // earlier builds had is this phone's own: nothing hands a queue on now.)
                 queueTaken = saved.taken.takeUnless { it == HANDED_BY_LINKING }
