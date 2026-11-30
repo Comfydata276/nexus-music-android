@@ -1,0 +1,94 @@
+package org.medianexus.music.ui.link
+
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
+import kotlinx.coroutines.flow.StateFlow
+import org.medianexus.music.BuildConfig
+
+/**
+ * The one switch for one-host linking (design D2 5.6): `-PnexusOneHost=true` at build time.
+ * Off by default, and off means test7's screens and behaviour exactly.
+ */
+internal val oneHost: Boolean get() = BuildConfig.NEXUS_ONE_HOST
+
+/**
+ * What the phone's screens read in one-host mode (design D2 3.1). The link fills it from
+ * core's `HostView`; the screens decide nothing core has decided. The host's song, place
+ * and queue are not here: they stay where a follower's view is today.
+ */
+@Immutable
+data class HostUi(
+    val shown: Shown,
+    /** The shown host's name and kind, while another device is the host (THERE or HELD). */
+    val hostName: String = "",
+    val hostPhone: Boolean = false,
+    /** Core's device line ("Playing on …"); empty unless another device is the host. */
+    val line: String = "",
+    /** Transport and device line dimmed and not pressable (the host away, or this phone's line down). */
+    val dim: Boolean = false,
+    /** "Playing on": the host's row when another device is the host. */
+    val playingOn: Row? = null,
+    /** With nobody the host: "Nothing is playing" and "Music you start plays on this phone." */
+    val nothingPlaying: String = "",
+    val playsHere: String = "",
+    /** "Play on": this phone's own row first (key [HERE]), then the others. */
+    val thisPhone: Row = Row(HERE, ""),
+    val playOn: List<Row> = emptyList(),
+    /** "Not here just now": never tappable. */
+    val notHere: List<Row> = emptyList(),
+    /** The row whose move or start is under way (a spinner on it), or null. */
+    val moving: Long? = null,
+    /** Words for the list, shown until replaced: e.g. why a move did not happen. */
+    val note: String = "",
+    /** A press that did not get through, its words and the offer. */
+    val trouble: Trouble? = null,
+    /** The muted Settings line when the server has linking off or cannot judge; else empty. */
+    val settings: String = "",
+) {
+    enum class Shown { NOBODY, HERE, THERE, HELD }
+
+    @Immutable
+    data class Row(
+        /** The link's handle for the row; [HERE] for this phone. */
+        val key: Long,
+        val name: String,
+        val phone: Boolean = false,
+        /** What it is playing, or how long since it was seen. */
+        val about: String = "",
+        val tappable: Boolean = false,
+        /** The update words, for a device on another version. */
+        val update: String = "",
+    )
+
+    @Immutable
+    data class Trouble(
+        /** "JEREMY-LAPTOP isn't answering." and the like. */
+        val words: String,
+        /** "Play on this phone", or empty while the host holds the car's lease. */
+        val offer: String,
+        /** The press the offer belongs to, handed back by [HostLink.takeOffer]. */
+        val press: Long,
+    )
+
+    companion object {
+        const val HERE = -1L
+    }
+}
+
+/** What the screens send in one-host mode, and where they read [HostUi] from. */
+interface HostLink {
+    /** Null until the line has said who this device is, and always with the switch off. */
+    val host: StateFlow<HostUi?>
+
+    /** A row of the list tapped: [HostUi.HERE] takes the music here; another moves or starts it there. */
+    fun choose(row: Long)
+
+    /** "Play on this phone" taken, for that press. */
+    fun takeOffer(press: Long)
+
+    /** The list was opened (a chance to ask the others how they stand). */
+    fun devicesOpened() {}
+}
+
+/** The link the screens use; provided by the shell, null with the switch off. */
+val LocalHostLink = staticCompositionLocalOf<HostLink?> { null }
