@@ -141,6 +141,11 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         /** Who may answer: Android Auto, and in a debug build the rig's stand-in. */
         fun owners(): Set<String> = setOfNotNull(ANDROID_AUTO, DebugHosts.carStandIn())
 
+        /** A controller that counts as the car before Android Auto's first answer: Android
+         *  Auto's own, not Android Automotive's media centre or any other (4.9; the lead's
+         *  ruling that Automotive is not "in the car"). */
+        fun isAndroidAuto(packageName: String?): Boolean = packageName != null && packageName in owners()
+
         /** Android Auto's answer now, or null when it could not be read: no Android Auto, a
          *  provider of that name that is not Android Auto's (any app can declare the authority),
          *  an error, a null cursor, no such column, no row. */

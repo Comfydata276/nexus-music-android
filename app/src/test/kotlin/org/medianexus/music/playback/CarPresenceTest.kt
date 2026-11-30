@@ -81,4 +81,13 @@ class CarPresenceTest {
             assertEquals(CarPresence.Seen(i % 2 == 0, now, i + 1L), seen())
         }
     }
+
+    @Test
+    fun beforeTheFirstAnswerOnlyAndroidAutosOwnControllerCounts() {
+        org.junit.Assert.assertTrue(CarPresence.isAndroidAuto("com.google.android.projection.gearhead"))
+        // Android Automotive's media centre is not projection from the phone (the lead's ruling).
+        org.junit.Assert.assertFalse(CarPresence.isAndroidAuto("com.android.car.media"))
+        org.junit.Assert.assertFalse(CarPresence.isAndroidAuto("org.example.player"))
+        org.junit.Assert.assertFalse(CarPresence.isAndroidAuto(null))
+    }
 }
