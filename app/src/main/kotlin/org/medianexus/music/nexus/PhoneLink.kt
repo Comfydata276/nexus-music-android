@@ -664,6 +664,7 @@ internal class PhoneLink(
         lastChoice = port.appliedChoice ?: choice
         if (this.door !== door) return null
         var said = false
+        var offerStart: (() -> Unit)? = null
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
             if (effect["takeover_fallback"] == JsonPrimitive(true)) {
@@ -682,7 +683,8 @@ internal class PhoneLink(
                         play.text("index")?.toIntOrNull() ?: 0, play.text("context").orEmpty(),
                     )
                 }
-                scope.launch(Dispatchers.Main) { startHere(play) }
+                // Started once this turn's routing (the presses here, for the offer) is shown.
+                offerStart = { scope.launch(Dispatchers.Main) { startHere(play) } }
             }
             effect.obj("host_stopped")?.let { stopped ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "stopped ${stopped["act"]}")
@@ -789,6 +791,7 @@ internal class PhoneLink(
             shown.compareAndSet(before, next)
         }
         if (oneHost) next?.host?.let(::publishHost)
+        offerStart?.invoke()
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }
 

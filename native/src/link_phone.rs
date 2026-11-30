@@ -257,7 +257,12 @@ fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
 /// or nowhere while the view is held. The notification, the lock screen, a headset and the
 /// other system callers act on the phone's own player, as today. A view the app already
 /// knows is stale disables the controls and starts a tapped song here.
-fn host_actions(device: &LiveDevice, stale: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+fn host_actions(device: &LiveDevice, stale: bool, offer: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+    // The offer taken: until its start here has happened, the app's own presses play here
+    // (review MUST 2: the other device is still the shown host meanwhile).
+    if offer {
+        return [[0; INPUTS.len()]; ORIGINS.len()];
+    }
     let song = device.host_route(HostPressed::Song);
     let transport = device.host_route(HostPressed::Transport);
     ORIGINS.map(|origin| INPUTS.map(|input| {
@@ -315,8 +320,9 @@ struct ContinueMove {
     cancelled: bool,
 }
 
-/// How long after "Play on this phone" is taken its local start counts as that choice.
-const OFFER_TAKEN_MS: u64 = 3_000;
+/// How long after "Play on this phone" is taken its local start counts as that choice (a
+/// tapped list is looked up first).
+const OFFER_TAKEN_MS: u64 = 10_000;
 /// How soon a stop the player refused is tried again.
 const STOP_AGAIN_MS: u64 = 250;
 /// How long a person's start press here waits for the player to start (a tapped song is
@@ -573,8 +579,9 @@ impl Phone {
         let stale_route = self.device.routing(now_ms, false, &|_, _| false);
         let routing_handle = self.routes.remember(RoutingCapture { shown: routing, stale: stale_route, peer: self.route_peer });
         let route_target = self.route_peer.map(|peer| self.rows.remember(peer));
+        let offer = self.host.as_ref().is_some_and(|side| side.offer_taken.is_some_and(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS)));
         let (route_actions, stale_route_actions) = if self.host.is_some() {
-            (host_actions(&self.device, false), host_actions(&self.device, true))
+            (host_actions(&self.device, false, offer), host_actions(&self.device, true, offer))
         } else {
             (actions(routing), actions(stale_route))
         };
@@ -605,7 +612,7 @@ impl Phone {
             // One-host mode: the player's guard against starts that would take over from a
             // steered device stands only while core sends this phone's starts to the host. In a
             // held view a tapped song starts here (design D2 4.6).
-            snapshot["routing"]["steering"] = matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_))).into();
+            snapshot["routing"]["steering"] = (!offer && matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_)))).into();
         }
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         self.settle_continue();
@@ -1847,10 +1854,10 @@ mod tests {
             let mut phone = phone();
             let app = |table: [[u8; INPUTS.len()]; ORIGINS.len()], input: usize| table[0][input];
             // No word yet: everything acts here.
-            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+            assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
             // The PC is the host: a tapped song and the app's transport go to it.
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            let table = host_actions(&phone.device, false);
+            let table = host_actions(&phone.device, false, false);
             assert_eq!(app(table, 5), 2, "a tapped song starts there");
             assert_eq!(app(table, 0), 1, "Play works the host");
             assert_eq!(app(table, 3), 1, "Next works the host");
@@ -1858,12 +1865,14 @@ mod tests {
                 assert_eq!(table[origin], [0; INPUTS.len()], "{:?} acts on the phone's own player", ORIGINS[origin]);
             }
             // A view the app knows is stale: the controls are disabled, a song starts here.
-            let stale = host_actions(&phone.device, true);
+            let stale = host_actions(&phone.device, true, false);
             assert_eq!(app(stale, 5), 0);
             assert_eq!(app(stale, 0), 4);
+            // The offer taken: until its start here, the app's presses play here.
+            assert_eq!(host_actions(&phone.device, false, true), [[0; INPUTS.len()]; ORIGINS.len()]);
             // Nobody the host: everything here.
             phone.device.host_heard(word(2, None, 0), 200);
-            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+            assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
         }
 
         #[test]
