@@ -79,6 +79,9 @@ android {
 
     val live = providers.gradleProperty("nexusLive").map { it == "true" }.orElse(true)
     defaultConfig.buildConfigField("boolean", "NEXUS_LIVE", live.get().toString())
+    // One-host linking (design D2 5.6): off unless -PnexusOneHost=true; off is test7 exactly.
+    val oneHost = providers.gradleProperty("nexusOneHost").map { it == "true" }.orElse(false)
+    defaultConfig.buildConfigField("boolean", "NEXUS_ONE_HOST", oneHost.get().toString())
 
     buildTypes {
         release {
