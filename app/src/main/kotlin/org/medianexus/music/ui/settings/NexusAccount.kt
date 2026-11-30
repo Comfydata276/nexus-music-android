@@ -37,6 +37,7 @@ import kotlinx.serialization.json.put
 import org.medianexus.music.AccountGraph.SharingMode
 import org.medianexus.music.Graph
 import org.medianexus.music.R
+import org.medianexus.music.nexus.LiveDriver
 import org.medianexus.music.nexus.NexusShown
 import org.medianexus.music.ui.parts.PasswordMatch
 import org.medianexus.music.ui.parts.passwordConfirmation
@@ -94,10 +95,10 @@ internal fun NexusAccount(graph: Graph) {
     }
 
     val liveSupported by nexus.liveSupported.collectAsStateWithLifecycle()
+    val settings by graph.settings.state.collectAsStateWithLifecycle()
+    val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
+    if (!settings.offline) SharingStatus(graph, status)
     if (graph.phoneLink != null && liveSupported) {
-        val settings by graph.settings.state.collectAsStateWithLifecycle()
-        val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
-        if (!settings.offline) SharingStatus(graph, status)
         val volume = stringResource(R.string.link_volume_permission)
         SettingRow(volume, stringResource(R.string.link_volume_permission_detail)) {
             Toggle(settings.linkVolume, { on -> graph.settings.update { it.copy(linkVolume = on) } }, volume)
@@ -168,28 +169,42 @@ private fun DeviceNameSetting(graph: Graph, registeredName: String?) {
 }
 
 @Composable
-private fun SharingStatus(graph: Graph, status: org.medianexus.music.nexus.LiveDriver.Status?) {
+private fun SharingStatus(graph: Graph, status: LiveDriver.Status?) {
     val account by graph.accounts.state.collectAsStateWithLifecycle()
     val mode = account?.sharingMode?.collectAsStateWithLifecycle()?.value
     val refusal = account?.sharingProfile?.seedRefusal?.collectAsStateWithLifecycle()?.value
     val blocked = account?.sharingProfile?.blocked?.collectAsStateWithLifecycle()?.value == true
     val recordNotice = account?.sharingRecordNotice?.collectAsStateWithLifecycle()?.value
     val clockWrong = account?.step?.clockWrong?.collectAsStateWithLifecycle()?.value == true
-    val words = when {
-        blocked || mode == SharingMode.BLOCKED -> stringResource(R.string.sharing_blocked)
-        !refusal.isNullOrBlank() -> refusal
-        clockWrong || recordNotice == "clock" -> stringResource(R.string.keep_in_step_clock)
-        recordNotice == "future_edit" -> stringResource(R.string.sharing_held_future)
-        recordNotice == "account_full" -> stringResource(R.string.sharing_held_full)
-        recordNotice == "before_horizon" -> stringResource(R.string.sharing_held_older)
-        status?.state == "unsupported" || status?.state == "unavailable" ||
-            status?.state == "reopening" -> status.words
-        else -> null
-    }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val words = sharingIssue(mode, refusal, blocked, recordNotice, clockWrong, status, context::getString)
     words?.let {
         BasicText(it, Modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
     }
+}
+
+/** Pick one account issue, preferring a local problem that needs the person's attention. */
+internal fun sharingIssue(
+    mode: SharingMode?,
+    refusal: String?,
+    blocked: Boolean,
+    recordNotice: String?,
+    clockWrong: Boolean,
+    status: LiveDriver.Status?,
+    words: (Int) -> String,
+): String? = when {
+    blocked || mode == SharingMode.BLOCKED -> words(R.string.sharing_blocked)
+    !refusal.isNullOrBlank() -> refusal
+    clockWrong || recordNotice == "clock" -> words(R.string.keep_in_step_clock)
+    recordNotice == "future_edit" -> words(R.string.sharing_held_future)
+    recordNotice == "account_full" -> words(R.string.sharing_held_full)
+    recordNotice == "before_horizon" -> words(R.string.sharing_held_older)
+    mode == SharingMode.UNAVAILABLE -> words(R.string.sharing_unavailable)
+    mode == SharingMode.HELLO -> words(R.string.sharing_hello)
+    status?.state == "unsupported" || status?.state == "unavailable" ||
+        status?.state == "reopening" -> status.words
+    else -> null
 }
 
 /**

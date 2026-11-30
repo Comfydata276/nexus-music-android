@@ -577,12 +577,12 @@ class AccountGraph(
                     attempts.changed(null, on, offs, offline)
                 }
                 sharingMode.value = when {
-                    !profile.cutOver -> SharingMode.LEGACY
-                    turn?.app?.verified == true && !turn.capable -> SharingMode.UNAVAILABLE
-                    !on -> SharingMode.NEXUS
                     !BuildConfig.NEXUS_LIVE -> SharingMode.BUILD
                     offline -> SharingMode.OFFLINE
+                    !on -> SharingMode.NEXUS
                     turn?.app?.verified != true -> SharingMode.HELLO
+                    !turn.capable -> SharingMode.UNAVAILABLE
+                    !profile.cutOver -> SharingMode.LEGACY
                     else -> SharingMode.NEXUS
                 }
                 if (profile.cutOver) {
