@@ -414,7 +414,7 @@ impl Phone {
         }
     }
 
-    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Option<Act>)) -> Output {
+    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices } = input;
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
@@ -640,7 +640,7 @@ impl Phone {
     /// the line is handed over.
     fn host_turn(
         &mut self, now_ms: u64, pressed_at: Option<u64>, act_before: Option<Act>, claim: &dyn Fn(LineId, Act) -> Option<u64>,
-        fence: &dyn Fn(Option<Act>), turn: &mut LiveTurn<'_>, effects: &mut Vec<LiveEffect>,
+        fence: &dyn Fn(Act, bool), turn: &mut LiveTurn<'_>, effects: &mut Vec<LiveEffect>,
     ) -> Vec<Value> {
         let mut staged = Vec::new();
         let Some(side) = self.host.as_mut() else { return staged };
@@ -696,14 +696,14 @@ impl Phone {
             && side.fenced != Some(due.act)
         {
             side.fenced = Some(due.act);
-            fence(Some(due.act));
+            fence(due.act, true);
         }
         // A stop that stopped being due without being carried out (a newer word names this
         // phone again): the writer is not held for it any longer.
         if due.is_none() && let Some(fenced) = side.fenced.take()
             && !self.device.host_retired(fenced)
         {
-            fence(None);
+            fence(fenced, false);
         }
         if let Some((stop, said)) = self.device.host_turn(turn, claim) {
             effects.extend(said);
@@ -1022,14 +1022,12 @@ impl Phone {
     }
 }
 
-/// One-host mode: the writer's fence, set on the app's side before the player is stopped, or
-/// lifted (None) for a stop that stopped being due.
-fn fence_player(vm: &JavaVM, port: &GlobalRef, act: Option<Act>) {
+/// One-host mode: the writer's fence, set on the app's side before the player is stopped
+/// (`set`), or lifted for a stop that stopped being due without being carried out.
+fn fence_player(vm: &JavaVM, port: &GlobalRef, act: Act, set: bool) {
     let Ok(mut env) = vm.get_env() else { return };
-    let _ = match act {
-        Some(act) => env.call_method(port.as_obj(), "fenceActivation", "(J)V", &[JValue::Long(i64::from_ne_bytes(act.get().to_ne_bytes()))]),
-        None => env.call_method(port.as_obj(), "fenceLifted", "()V", &[]),
-    };
+    let number = JValue::Long(i64::from_ne_bytes(act.get().to_ne_bytes()));
+    let _ = env.call_method(port.as_obj(), if set { "fenceActivation" } else { "fenceLifted" }, "(J)V", &[number]);
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
@@ -1063,7 +1061,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let phone = link_phone(input.machine).ok_or(UNAVAILABLE)?;
         let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing|
             apply_player(&vm, &port, command, ready, who, revision, claim, continuing);
-        let fence = |act: Option<Act>| fence_player(&vm, &port, act);
+        let fence = |act: Act, set: bool| fence_player(&vm, &port, act, set);
         let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply, &fence);
         Ok(output)
     })
@@ -1584,9 +1582,9 @@ mod tests {
                 let changed = script.answers.borrow_mut().remove(0);
                 Some(ApplyResult { changed, player: state(changed != 1) })
             };
-            let fence = |act: Option<Act>| {
+            let fence = |act: Act, set: bool| {
                 script.order.borrow_mut().push('f');
-                script.fenced.borrow_mut().push(act.map_or(0, Act::get));
+                script.fenced.borrow_mut().push(if set { act.get() } else { 0 });
             };
             let mut player = Player { state: state(playing), apply: &apply };
             let mut effects = Vec::new();
@@ -1667,7 +1665,7 @@ mod tests {
                 let mut player = Player { state: buffering, apply: &apply };
                 let mut effects = Vec::new();
                 let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
-                (phone.host_turn(1_000, Some(940), None, &none, &|_: Option<Act>| {}, &mut turn, &mut effects), effects, ())
+                (phone.host_turn(1_000, Some(940), None, &none, &|_: Act, _: bool| {}, &mut turn, &mut effects), effects, ())
             };
             assert!(reports(&staged).is_empty());
             let act = phone.device.host_rule().unwrap().act().unwrap();
@@ -1762,7 +1760,7 @@ mod tests {
             let mut live = LiveTurn { now_ms: 1_300, authorized: &|_, _| true, player: &mut player };
             let before = phone.device.host_rule().and_then(|rule| rule.act());
             // (The old stop is no longer due: its fence may be lifted, never set again.)
-            let staged = phone.host_turn(1_300, Some(1_290), before, &claim, &|act: Option<Act>| assert!(act.is_none(), "not fenced"), &mut live, &mut effects);
+            let staged = phone.host_turn(1_300, Some(1_290), before, &claim, &|_: Act, set: bool| assert!(!set, "not fenced"), &mut live, &mut effects);
             let new = phone.device.host_rule().unwrap().act().unwrap();
             assert_ne!(new, old);
             assert!(stopped(&staged).is_empty());
@@ -1802,7 +1800,7 @@ mod tests {
             let mut player = Player { state: PlayerState::default(), apply: &apply };
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_100, authorized: &|_, _| true, player: &mut player };
-            let staged = phone.host_turn(1_100, None, Some(act), &none, &|_: Option<Act>| panic!("not fenced"), &mut live, &mut effects);
+            let staged = phone.host_turn(1_100, None, Some(act), &none, &|_: Act, _: bool| panic!("not fenced"), &mut live, &mut effects);
             assert!(reports(&staged).is_empty());
             assert_eq!(phone.device.host_rule().unwrap().state().act, Some(act));
             assert!(phone.device.host_rule().unwrap().state().sounding);
@@ -1874,7 +1872,7 @@ mod tests {
                     let mut effects = Vec::new();
                     let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
                     let before = phone.device.host_rule().and_then(|rule| rule.act());
-                    phone.host_turn(now_ms, pressed, before, &claim, &|_: Option<Act>| {}, &mut live, &mut effects)
+                    phone.host_turn(now_ms, pressed, before, &claim, &|_: Act, _: bool| {}, &mut live, &mut effects)
                 };
                 // Handed over and taken; the player still plays.
                 let staged = stopping(1_200, &mut phone, true, None, false);
@@ -1915,7 +1913,7 @@ mod tests {
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
             let new = phone.device.activated(false, false, 1_190).unwrap();
-            let staged = phone.host_turn(1_200, None, Some(old), &none, &|_: Option<Act>| {}, &mut live, &mut effects);
+            let staged = phone.host_turn(1_200, None, Some(old), &none, &|_: Act, _: bool| {}, &mut live, &mut effects);
             let report = reports(&staged)[0];
             assert_eq!(report["act"], new.get());
             assert_eq!(report["sounding"], true);
@@ -1936,7 +1934,7 @@ mod tests {
             let mut player = Player { state: state(true), apply: &apply };
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
-            let staged = phone.host_turn(1_200, None, Some(act), &claim, &|_: Option<Act>| {}, &mut live, &mut effects);
+            let staged = phone.host_turn(1_200, None, Some(act), &claim, &|_: Act, _: bool| {}, &mut live, &mut effects);
             assert_eq!(moved.get(), 1);
             assert!(stopped(&staged).is_empty());
             assert!(!phone.device.host_retired(act));

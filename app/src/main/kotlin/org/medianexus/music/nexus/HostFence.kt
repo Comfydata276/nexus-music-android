@@ -29,6 +29,13 @@ internal object HostFence {
     /** A newer choice here (a press, or a command's claim of the queue): saves are allowed again. */
     fun chosen() = synchronized(lock) { lifted = retirements }
 
+    /** A stop that stopped being due without being carried out: as if this activation had
+     * never been retired, for both writers (the choices made before it save again). */
+    fun unretire(act: Long) = synchronized(lock) {
+        if (retired.remove(act)) retirements--
+        lifted = retirements
+    }
+
     /** No activation has been retired since the newest choice here. */
     fun open(): Boolean = synchronized(lock) { lifted == retirements }
 
