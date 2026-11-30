@@ -62,7 +62,7 @@ import org.robolectric.annotation.GraphicsMode
  * Every state of design D2 3.1 drawn from fixtures, as PNGs for looking at (not compared):
  * a small phone and a large one, two themes, and the small phone with large type. The parts
  * are the app's own; the player and the sheet around them are drawn as the app lays them out.
- * Written to `app/build/shots/p25`. About twelve minutes, so only when asked:
+ * Written to `app/build/shots/p25`, only when asked:
  * `scripts/dx env NEXUS_SHOTS=1 ./gradlew --no-daemon :app:testDebugUnitTest --tests '*HostScreensShotsTest'`.
  */
 @RunWith(RobolectricTestRunner::class)
