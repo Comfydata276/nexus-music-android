@@ -629,7 +629,29 @@ impl Phone {
         let mut staged = Vec::new();
         let Some(side) = self.host.as_mut() else { return staged };
         let facts = turn.player.facts();
+        // A turn taken while the app has no line (a socket just dropped) is handed no player at
+        // all (every capture numbers its queue from 1). Nothing is known of the player then: its
+        // facts are not news to the rule, and nothing is stopped without it.
+        if facts.queue_number == 0 {
+            self.device.host_tick(now_ms);
+            if let Some(at) = pressed_at {
+                side.pressed = Some((at, now_ms));
+            }
+            if let Some(state) = self.device.host_report(now_ms) {
+                staged.push(json!({"host_report": state}));
+            }
+            return staged;
+        }
         let now = HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() };
+        // Before the line's first Ready there is no rule to tell (C22 review MUST 2, open): what
+        // the player did meanwhile is kept as a change still to come, and a press waits for it
+        // as long as a press waits at all.
+        if self.device.host_rule().is_none() {
+            if let Some(at) = pressed_at {
+                side.pressed = Some((at, now_ms));
+            }
+            return staged;
+        }
         let before = side.last;
         // A person's press here that set the player going, or started different music while it
         // played (4.1), once the player has started. Next, Previous, a seek and a song ending
@@ -1710,6 +1732,46 @@ mod tests {
             turn(&mut phone, 2_100, false, Some(2_100), &none, &script);
             turn(&mut phone, 12_200, true, None, &none, &script);
             assert_eq!(phone.device.host_rule().unwrap().act(), act);
+        }
+
+        #[test]
+        fn a_turn_with_no_player_seen_changes_nothing_the_rule_knows_of_the_player() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            // The socket dropped: the app has no line, and hands an empty player.
+            let apply = |_: &Command, _: &Ready, _, _, _| -> Option<ApplyResult> { panic!("nothing is applied") };
+            let mut player = Player { state: PlayerState::default(), apply: &apply };
+            let mut effects = Vec::new();
+            let mut live = LiveTurn { now_ms: 1_100, authorized: &|_, _| true, player: &mut player };
+            let staged = phone.host_turn(1_100, None, Some(act), &none, &|_| panic!("not fenced"), &mut live, &mut effects);
+            assert!(reports(&staged).is_empty());
+            assert_eq!(phone.device.host_rule().unwrap().state().act, Some(act));
+            assert!(phone.device.host_rule().unwrap().state().sounding);
+            // Back with a player that still sounds: the same activation, nothing new to say.
+            let (staged, _, _) = turn(&mut phone, 1_200, true, None, &none, &script);
+            assert!(reports(&staged).is_empty());
+            assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn a_start_before_the_first_ready_is_reported_once_the_rule_exists() {
+            let mut phone = Phone::new(Some(0x5eed));
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            // A headset's Play starts the app cold: it sounds before the line is up.
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            assert!(phone.device.host_rule().is_none());
+            let own = place(1, "Phone", DeviceKind::Phone);
+            phone.device.ready(LINE, line::Ready {
+                place: own.place, places: PlaceList::new(vec![own]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            }, 2_000);
+            let (staged, _, _) = turn(&mut phone, 2_100, true, None, &none, &script);
+            assert_eq!(reports(&staged)[0]["started_at_ms"], 990);
+            assert_eq!(reports(&staged)[0]["sounding"], true);
         }
 
         #[test]
