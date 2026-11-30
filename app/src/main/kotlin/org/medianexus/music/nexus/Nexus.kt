@@ -376,7 +376,14 @@ class Nexus internal constructor(
         val form = press as? JsonObject
         val signIn = form?.containsKey("sign_in") == true || form?.containsKey("sign_in_with_code") == true
         if (signIn && !signInQueued.compareAndSet(false, true)) return
-        if (form?.containsKey("sign_out") == true && !stopped.get()) side.signOutPressed()
+        val signOut = form?.containsKey("sign_out") == true
+        if (signOut && !stopped.get()) side.signOutPressed()
+        if (signOut && oneHostLine) {
+            // One-host mode: the line says this phone is leaving, given up to two seconds to
+            // write it, before the sign-out ends the session (review MUST 4).
+            leaveNow { tell(buildJsonObject { put("pressed", press) }) }
+            return
+        }
         onWorker {
             try {
                 if (machine == 0L || signIn && signingIn) return@onWorker
@@ -446,6 +453,13 @@ class Nexus internal constructor(
     }
 
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
+
+    /** One-host mode: leave now and then, on the machine's thread, `then` (at once without a
+     * line): sign-out, and the app closed. */
+    internal fun leaveNow(then: () -> Unit = {}) = onWorker {
+        val line = live
+        if (line == null || machine == 0L) then() else line.leaveNow(LEAVE_WITHIN_MS) { if (machine != 0L) then() }
+    }
 
     /** One-host mode: the link's state for the line, handed over on the line's thread. */
     internal fun hostReport(report: JsonObject) = onWorker { live?.report(report) }
@@ -1137,6 +1151,8 @@ class Nexus internal constructor(
     }
 
     internal companion object {
+        /** How long sign-out and closing wait for "leaving" to be written (review MUST 4). */
+        const val LEAVE_WITHIN_MS = 2_000L
         private val SHARING_OWNER_KEYS = setOf("backend", "account", "restore")
         /** A number the machine wrote, handed back to it as a number. */
         fun number(text: String): JsonPrimitive = JsonPrimitive(text.toBigDecimal())

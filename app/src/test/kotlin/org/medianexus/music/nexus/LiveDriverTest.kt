@@ -567,6 +567,24 @@ class LiveDriverTest {
         assertEquals(JsonPrimitive(false), reopened.second["leaving"])
     }
 
+    /** Review MUST 4: sign-out says "leaving" on the line, written by core's own path, before
+     * the session ends and the line closes; bounded, so the sign-out still finishes. */
+    @Test
+    fun signOutWritesLeavingBeforeTheLineCloses() = runBlocking {
+        judging = true
+        uses.set(LiveUse(foreground = true, playing = true, steering = false, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        driver.hostReport(report(77, sounding = true))
+        sound { it.long("act") == 77L }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        val leaving = sound { it["leaving"] == JsonPrimitive(true) }
+        assertEquals(77L, leaving.second.long("act"))
+        assertEquals("closed", next())
+        withTimeout(8_000) { driver.appSession.first { it == null } }
+        Unit
+    }
+
     private fun report(act: Long, sounding: Boolean, leaving: Boolean = false) = buildJsonObject {
         put("act", act); put("sounding", sounding); put("holding", false); put("car", false)
         put("deliberate", false); put("leaving", leaving); put("started_at_ms", 1)
