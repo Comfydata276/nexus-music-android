@@ -239,7 +239,8 @@ class PlaybackService : MediaLibraryService() {
     private val watcher = Watcher()
     private var linkSide: LinkSide? = null
 
-    internal val linkRouting get() = graph.phoneLink?.takeIf { graph.settings.value.linkMyDevices }?.state?.value?.route
+    // One-host mode does not consult the removed "Link my devices" preference (design D2 5.6).
+    internal val linkRouting get() = graph.phoneLink?.takeIf { BuildConfig.NEXUS_ONE_HOST || graph.settings.value.linkMyDevices }?.state?.value?.route
     internal val linkTakeoverFallbacks get() = graph.phoneLink?.takeoverFallbacks
 
     internal fun detachLocalSteering(decision: LinkRouting.Decision): Boolean =
@@ -349,7 +350,7 @@ class PlaybackService : MediaLibraryService() {
             exo.volume = 1f
             linkSide = LinkSide(
                 player, exo, revision = { queueRevision },
-                ready = { era != null && !leaving && graph.settings.value.linkMyDevices && !graph.settings.value.offline },
+                ready = { era != null && !leaving && (BuildConfig.NEXUS_ONE_HOST || graph.settings.value.linkMyDevices) && !graph.settings.value.offline },
                 canStart = ::canStartFromLink,
                 canSetVolume = volume::available,
                 volume = volume::read,
@@ -358,6 +359,7 @@ class PlaybackService : MediaLibraryService() {
                 markQueue = ::markLinkQueue,
                 acceptedMark = ::finishLinkMark,
                 choice = ::carryLinkChoice,
+                handOn = ::handOnLinkQueue,
             ).also(link::attach)
         }
         exo.addListener(watcher)
@@ -1557,6 +1559,28 @@ class PlaybackService : MediaLibraryService() {
 
     private fun finishLinkMark() {
         linkMark = null
+    }
+
+    /**
+     * One-host mode: the word stopped this phone, the player has stopped and the writer is
+     * fenced in memory; now the saved queue is marked "handed on" on disk, through the same
+     * durable mark a move writes (design D2 4.4). A newer press here overtakes it; if the
+     * write fails the audio is still stopped and the fence still holds for this run.
+     */
+    private fun handOnLinkQueue(owner: String) {
+        val plan = markLinkQueue("host-${android.os.SystemClock.elapsedRealtime()}") { true } ?: return
+        scope.launch {
+            val written = try {
+                plan.writer.write(owner) != null
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            withContext(Dispatchers.Main.immediate) {
+                if (written && plan.wrote(owner)) finishLinkMark() else plan.release()
+            }
+        }
     }
 
     private var queueSharingClaim: SavedSharingClaim? = null

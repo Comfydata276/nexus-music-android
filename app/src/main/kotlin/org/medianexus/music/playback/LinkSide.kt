@@ -28,6 +28,8 @@ internal class LinkSide(
     private val markQueue: (String, () -> Boolean) -> MarkPlan?,
     private val acceptedMark: () -> Unit,
     private val choice: (PlayerCommand, () -> Int) -> Int,
+    /** One-host mode: after the word stopped this phone, write "handed on" to disk. */
+    private val handOn: (String) -> Unit = {},
 ) {
     private val queue get() = player.queue
     private var listKey: Triple<Long, Long, Int>? = null
@@ -87,7 +89,7 @@ internal class LinkSide(
 
     fun localPress(value: PlaybackPress) {
         if (!applying && value.origin.local) {
-            press = ObservedPress(numbers.incrementAndGet(), value)
+            press = ObservedPress(numbers.incrementAndGet(), value, android.os.SystemClock.elapsedRealtime())
             changed()
         }
     }
@@ -119,7 +121,8 @@ internal class LinkSide(
         fun choice() = ChoiceState(intent, whole, queueRevision, current, playing, shuffle, repeat, volume, press)
     }
 
-    data class ObservedPress(val number: Long, val value: PlaybackPress)
+    /** `at`: when it was pressed, on the clock that counts through sleep. */
+    data class ObservedPress(val number: Long, val value: PlaybackPress, val at: Long = 0)
 
     data class ChoiceState(
         val intent: Long, val whole: Long, val queueRevision: Long, val current: Long?,
@@ -157,6 +160,10 @@ internal class LinkSide(
             queue.context, list,
         )
     }
+
+    /** One-host mode: the word stopped this phone and the player has stopped. The disk comes
+     * after the audio, and nothing waits for it. */
+    fun handedOn(owner: String) = handOn(owner)
 
     /** Reserve the exact queue sampled by the native turn. */
     fun planMark(expected: Long, tag: String, authorized: () -> Boolean): MarkPlan? {
@@ -278,13 +285,18 @@ internal class LinkSide(
         val plain = entries.take(begin + 1).map { it.first } + entries.drop(begin + 1 + manual.size).map { it.first }
         val seconds = args.getValue("position").jsonPrimitive.double
         val position = if (first.duration > 0 && seconds >= first.duration - 1) 0L else (seconds * 1_000).toLong()
-        if (!canStart()) return REFUSED
+        // One-host mode's paused move (`adopt` with `paused`): load the music and hold it,
+        // paused. Holding makes no sound, so Android's start rules do not apply to it.
+        val paused = args["paused"]?.jsonPrimitive?.booleanOrNull == true
+        if (!paused && !canStart()) return REFUSED
         val next = player.prepare(plain, begin, context = args.getValue("context").jsonPrimitive.content, shuffle = false)
         next.queueUp(manual, playNext = false)
         val origin = if (who == "here") PlaybackPress.Origin.HANDOFF else PlaybackPress.Origin.STEERED
         val press = PlaybackPress(PlaybackPress.Kind.Start, origin)
         val ticket = player.beginStart(press)
-        return if (player.playFor(ticket, next, position, press = press)) CHANGED else REFUSED
+        if (!player.playFor(ticket, next, position, playNow = !paused, press = press)) return REFUSED
+        if (paused && exo.playWhenReady) player.pause()
+        return CHANGED
     }
 
     private inline fun edited(action: () -> Unit): Int {

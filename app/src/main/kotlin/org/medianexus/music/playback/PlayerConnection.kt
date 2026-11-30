@@ -473,6 +473,17 @@ class PlayerConnection(
         ownPlayPause()
     }
 
+    /** One-host mode's "Play on this phone": this phone's own player starts here, whatever
+     *  the screens are showing (the link has already been told it is this person's choice). */
+    fun ownPlay() {
+        Choices.tapPlayPause()
+        withController { c ->
+            if (c.isPlaying) return@withController
+            if (c.playerError != null || c.playbackState == Player.STATE_IDLE) c.prepare()
+            c.play()
+        }
+    }
+
     /** Pauses this phone's own player, whatever the screens are showing (joining a jam). */
     fun pauseOwn() = withController { it.pause() }
 

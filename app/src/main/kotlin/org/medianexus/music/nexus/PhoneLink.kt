@@ -24,6 +24,8 @@ import org.medianexus.music.playback.LinkSide
 import org.medianexus.music.playback.PlaybackPress
 import org.medianexus.music.playback.Steered
 import org.medianexus.music.playback.QueuePlace
+import org.medianexus.music.ui.link.HostLink
+import org.medianexus.music.ui.link.HostUi
 
 /** C12 stays on the account worker, C15 on this worker, and Media3 on its own looper.
  * The player looper does not call JNI, wait for a link turn, or perform a song lookup. */
@@ -36,7 +38,9 @@ internal class PhoneLink(
     private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
     private val noteFallback: () -> Unit = {},
-) {
+    /** The app's one switch (design D2 5.6): one-host mode. Off is today's steering. */
+    val oneHost: Boolean = false,
+) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
         val remote = wire.obj("remote")?.let(Steered::read)?.let {
@@ -53,12 +57,16 @@ internal class PhoneLink(
         val transportWaiting get() = controlsRemote && (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true))
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
+        /** One-host mode: core's `HostView` with each row's handle, and the activation now. */
+        val host get() = wire.obj("host")?.takeIf { live }
     }
 
     private data class Door(
         val machine: Long,
         val send: (JsonObject) -> Unit,
         val fault: (JsonObject) -> Unit,
+        /** One-host mode: the state owed to the line (core's `LineReport`). */
+        val report: (JsonObject) -> Unit = {},
     )
 
     private data class Turn(
@@ -111,6 +119,17 @@ internal class PhoneLink(
     private val fallbacks = MutableStateFlow(0L)
     val takeoverFallbacks = fallbacks.asStateFlow()
     private var lastChoice: LinkSide.ChoiceState? = null
+
+    // One-host mode: what the screens read (P25's HostUi), filled from core's HostView.
+    private val hostUi = MutableStateFlow<HostUi?>(null)
+    override val host = hostUi.asStateFlow()
+    /** Starts this phone's own player here, past the link's routing ("Play on this phone"). */
+    @Volatile var startHere: () -> Unit = {}
+    private data class Moving(val row: Long, val since: Long)
+    @Volatile private var moving: Moving? = null
+    @Volatile private var listNote = ""
+    private var troubleWords = ""
+    private var troublePress = 0L
     private var lookup = false
     private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
@@ -185,8 +204,8 @@ internal class PhoneLink(
         }
     }
 
-    fun open(machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit) {
-        door = Door(machine, send, fault)
+    fun open(machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit, report: (JsonObject) -> Unit = {}) {
+        door = Door(machine, send, fault, report)
         detaching.set(null)
         authority = null
         fence.incrementAndGet()
@@ -200,6 +219,7 @@ internal class PhoneLink(
         clearNote.set(true)
         detaching.set(null)
         shown.value = null
+        clearHost()
         if (active) door?.let { enqueue(Turn(LEAVE, door = it)) }
     }
 
@@ -210,6 +230,7 @@ internal class PhoneLink(
         authority = null
         fence.incrementAndGet()
         shown.value = null
+        clearHost()
         drained()
     }
 
@@ -363,6 +384,108 @@ internal class PhoneLink(
         if (target() != null && shown.value?.playHereWaiting != true) post(JsonPrimitive("play_here"))
     }
 
+    /** One-host mode: a row of the devices list. This phone's own row takes the music here (a
+     * take); another moves the music there or starts it there, as core decides (`pick`). */
+    fun chooseHost(row: Long?) {
+        if (!oneHost) return
+        if (row == null) post(JsonPrimitive("play_here")) else post(effect("choose") { put("row", row) })
+    }
+
+    /** One-host mode: "Play on this phone" taken. Core is told first, so that the local start
+     * the caller makes next is reported as this person's deliberate choice (design D2 4.6). */
+    fun takeOffer() {
+        if (oneHost) post(JsonPrimitive("take_offer"))
+    }
+
+    /** One-host mode: the words for a press that did not get through were seen. */
+    fun clearTrouble() {
+        if (oneHost) post(JsonPrimitive("clear_trouble"))
+    }
+
+    override fun choose(row: Long) {
+        if (!oneHost) return
+        moving = Moving(row, clock())
+        listNote = ""
+        chooseHost(row.takeUnless { it == HostUi.HERE })
+        hostUi.value?.let { hostUi.value = it.copy(moving = row, note = "") }
+    }
+
+    /** "Play on this phone": core is told first, then this phone's own player starts here. In
+     * stage A that is this phone's own queue, whatever was pressed (design D2 7, weakest 8). */
+    override fun takeOffer(press: Long) {
+        if (!oneHost || hostUi.value?.trouble == null) return
+        takeOffer()
+        startHere()
+    }
+
+    private fun clearHost() {
+        hostUi.value = null
+        moving = null
+        listNote = ""
+        troubleWords = ""
+    }
+
+    /** Core's HostView as the screens' HostUi. Nothing is decided here. */
+    private fun publishHost(view: JsonObject) {
+        val shownWire = view["shown"]
+        val shownKind = when {
+            shownWire is JsonPrimitive && shownWire.contentOrNull == "here" -> HostUi.Shown.HERE
+            shownWire is JsonObject && "there" in shownWire -> HostUi.Shown.THERE
+            shownWire is JsonObject && "held" in shownWire -> HostUi.Shown.HELD
+            else -> HostUi.Shown.NOBODY
+        }
+        fun row(wire: JsonElement?): HostUi.Row? {
+            val body = wire as? JsonObject ?: return null
+            val key = body.text("handle")?.toLongOrNull() ?: return null
+            return HostUi.Row(
+                key, body.text("name").orEmpty(), phone = body.text("kind") == "phone",
+                about = body.text("about").orEmpty(), tappable = body["tappable"] == JsonPrimitive(true),
+                update = body.text("update").orEmpty(),
+            )
+        }
+        val playingOn = row(view["playing_on"])
+        val words = view.text("trouble").orEmpty()
+        if (words != troubleWords) {
+            troubleWords = words
+            if (words.isNotEmpty()) troublePress++
+        }
+        val going = moving?.takeIf { going ->
+            clock() - going.since < MOVE_SHOWN_MS && when (going.row) {
+                HostUi.HERE -> shownKind != HostUi.Shown.HERE
+                else -> playingOn?.key != going.row
+            }
+        }
+        if (going == null) moving = null
+        val before = hostUi.value
+        hostUi.value = HostUi(
+            shown = shownKind,
+            hostName = view.text("host_name").orEmpty(),
+            hostPhone = view.text("host_kind") == "phone",
+            line = view.text("line").orEmpty(),
+            dim = view["dim"] == JsonPrimitive(true),
+            playingOn = playingOn,
+            nothingPlaying = view.text("nothing_playing").orEmpty(),
+            playsHere = view.text("plays_here").orEmpty(),
+            thisPhone = HostUi.Row(
+                HostUi.HERE, view.text("this_name").orEmpty(), phone = true,
+                about = view.text("this_about").orEmpty(), tappable = view["may_take"] == JsonPrimitive(true),
+            ),
+            playOn = (view["play_on"] as? JsonArray).orEmpty().mapNotNull(::row),
+            notHere = (view["not_here"] as? JsonArray).orEmpty().mapNotNull(::row),
+            moving = going?.row,
+            note = listNote,
+            trouble = words.takeIf { it.isNotEmpty() }?.let { HostUi.Trouble(it, view.text("offer").orEmpty(), troublePress) },
+            settings = view.text("settings").orEmpty(),
+        )
+        // Debug builds say what the screens are given, for the walks (no names or songs).
+        val after = hostUi.value
+        if (org.medianexus.music.BuildConfig.DEBUG && after != null && (before?.shown != after.shown ||
+                before.dim != after.dim || before.trouble?.words != after.trouble?.words || before.settings != after.settings)) {
+            android.util.Log.d("NexusHost", "shown=${after.shown} dim=${after.dim} trouble=${after.trouble != null} " +
+                "offer=${after.trouble?.offer?.isNotEmpty() == true} judging=${view.text("judging")} act=${view["act"]}")
+        }
+    }
+
     /** The saved queue's server device ID is the same ID carried in the live roster. */
     suspend fun continueFrom(device: JsonPrimitive, allowed: () -> Boolean): ContinueResult {
         if (!allowed()) return ContinueResult.CANCELLED
@@ -470,6 +593,7 @@ internal class PhoneLink(
             if (turn.allowed()) ContinueResult.PICKUP else ContinueResult.CANCELLED,
         )
         if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
+        val chooseTurn = (event as? JsonObject)?.containsKey("choose") == true || event == JsonPrimitive("play_here")
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
             put("machine", door.machine)
@@ -480,9 +604,12 @@ internal class PhoneLink(
             put("choices", buildJsonArray {
                 val previous = lastChoice
                 if (choice != null && previous != null && previous != choice) add(buildJsonObject {
-                    val press = choice.press?.takeIf { it != previous.press }?.value
+                    val observed = choice.press?.takeIf { it != previous.press }
+                    val press = observed?.value
                     put("who", if (press != null) "here" else "nobody")
                     put("what", "playing")
+                    // One-host mode times an activation from the press itself (design D2 4.1).
+                    if (oneHost && observed != null) put("at_ms", observed.at)
                     press?.let {
                         put("origin", it.origin.name.lowercase())
                         when (val kind = it.kind) {
@@ -507,10 +634,28 @@ internal class PhoneLink(
                 noteFallback()
             }
             effect.obj("send")?.let(door.send)
+            effect.obj("host_report")?.let { report ->
+                if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "report $report")
+                door.report(report)
+            }
+            effect.obj("host_stopped")?.let { stopped ->
+                if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "stopped ${stopped["act"]}")
+                // The audio has stopped and the writer is fenced: "handed on" is written to disk
+                // only now, and the player never waits for it (the lead's ruling on retiring).
+                val owner = stopped.text("owner") ?: return@let
+                val side = oldSide ?: return@let
+                scope.launch(Dispatchers.Main) { if (side === player) side.handedOn(owner) }
+            }
             effect.text("say")?.let {
                 note = it
                 speak(it)
                 said = true
+                // One-host mode: words after a row was tapped belong to the list (design 3.1);
+                // the tap's own turn says only that the music is moving, as the spinner does.
+                if (oneHost && moving != null && !chooseTurn) {
+                    listNote = it
+                    moving = null
+                }
             }
             effect.obj("continued")?.let { body ->
                 val press = continuing.get()?.takeIf { it.number == body.text("press")?.toLongOrNull() } ?: return@let
@@ -597,6 +742,7 @@ internal class PhoneLink(
         if (fence.get() == oldFence && wanted() && detaching.get() == null) {
             shown.compareAndSet(before, next)
         }
+        if (oneHost) next?.host?.let(::publishHost)
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }
 
@@ -658,6 +804,12 @@ internal class PhoneLink(
         var failed = false
             private set
 
+        /** One-host mode, on the link's turn and before the player is stopped: the writer's fence. */
+        @Keep
+        fun fenceActivation(act: Long) {
+            HostFence.retire(act)
+        }
+
         @Keep
         fun applyLinkCommand(input: ByteArray): ByteArray {
             return try {
@@ -700,6 +852,8 @@ internal class PhoneLink(
     }
 
     companion object {
+        /** How long a tapped row shows that the music is moving, at most. */
+        private const val MOVE_SHOWN_MS = 20_000L
         private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."
         private const val HEX = "0123456789abcdef"
         private val INGRESS = JsonPrimitive("ingress")

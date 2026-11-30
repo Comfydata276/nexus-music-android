@@ -24,6 +24,7 @@ import org.medianexus.music.core.Core
 import org.medianexus.music.net.PlayQueue
 import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.AppScope
+import org.medianexus.music.nexus.HostFence
 import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.PhoneLink.ContinueResult
 import org.medianexus.music.nexus.SharingFetch
@@ -52,7 +53,8 @@ internal class NexusQueue(
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     internal class Press(val action: PlaybackPress, val at: Long, val elapsed: Long, val seen: JsonPrimitive)
-    private class LocalChoice(val press: Press?)
+    /** `fence`: one-host mode's writer fence as it stood at the choice ([HostFence]). */
+    private class LocalChoice(val press: Press?, val fence: Long = HostFence.mark())
     @Volatile private var localChoice = LocalChoice(null)
     private val read = Mutex()
     private val sending = Mutex()
@@ -317,9 +319,13 @@ internal class NexusQueue(
         val clock = nexus.sharingClockReport(scope) ?: return
         val snapshot = saver.snapshot(files)?.takeIf { it.sharingClaim == claim } ?: return
         val local = localWire(snapshot, current?.state) ?: return
+        // One-host mode: a save whose choice came before the word retired this phone's
+        // activation is not sent, at the reservation or at the checked send (design D2 5.6).
+        if (!HostFence.allows(choiceOfQueue.fence)) return
         val permit = {
             localAllowed() && allowed() && localChoice === choiceOfQueue && step.here === current?.here &&
-                (current == null || current.here.sharingStill(current.state.revision, current.state.cursor))
+                (current == null || current.here.sharingStill(current.state.revision, current.state.cursor)) &&
+                HostFence.allows(choiceOfQueue.fence)
         }
         val capture = work("capture") {
             put("pending", claim.pending)

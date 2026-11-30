@@ -81,6 +81,8 @@ class Nexus internal constructor(
     private val phoneLink: PhoneLink? = null,
     clearRecentlyPlayed: suspend (AppScope) -> Unit = {},
     private val statsSignedIn: (AppScope) -> Unit = {},
+    /** One-host mode's line (design D2 5.6): the app's switch, as the link carries it. */
+    private val oneHostLine: Boolean = phoneLink?.oneHost == true,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -198,6 +200,7 @@ class Nexus internal constructor(
             event = ::tellLine, grant = ::lineGrant, clock = clock, heardClock = ::heardSharingClock,
             transportLost = { phoneLink?.transportLost(it) },
             whenReaderHasRoom = { resume -> phoneLink?.whenReaderHasRoom(resume) ?: resume() },
+            oneHost = oneHostLine,
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -297,10 +300,10 @@ class Nexus internal constructor(
         // (Waits for the shared library's load if another thread has begun it: only this
         // thread waits.)
         Core.warm()
-        machine = Core.nexusMachine(link = phoneLink != null)
+        machine = Core.nexusMachine(link = phoneLink != null, oneHost = phoneLink?.oneHost == true)
         phoneLink?.open(machine, send = { body ->
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
-        }, fault = { line ->
+        }, report = ::hostReport, fault = { line ->
             onWorker {
                 tellLine(buildJsonObject {
                     put("malformed", buildJsonObject { put("line", line) })
@@ -443,6 +446,9 @@ class Nexus internal constructor(
     }
 
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
+
+    /** One-host mode: the link's state for the line, handed over on the line's thread. */
+    internal fun hostReport(report: JsonObject) = onWorker { live?.report(report) }
 
     internal fun liveRouteChanged() = onWorker {
         clockNotBefore = elapsed()

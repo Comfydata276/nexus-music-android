@@ -1,0 +1,122 @@
+package org.medianexus.music.nexus
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.medianexus.music.ui.link.HostUi
+
+/** One-host mode in the phone's link worker (design D2 3.1, 4.4): what it hands the line and
+ * what it gives the screens, from the bridge's turn. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class PhoneLinkOneHostTest {
+    private val line = """{"account_generation":1,"line_generation":2}"""
+    private val report = Json.parseToJsonElement(
+        """{"act":77,"sounding":true,"holding":false,"car":false,"deliberate":false,"leaving":false,"started_at_ms":940}""",
+    )
+    private val view = Json.parseToJsonElement("""{"judging":"yes","shown":{"there":{"device":2,"car":false}},
+        "host_name":"Den","line":"Playing on Den","dim":false,
+        "playing_on":{"peer":{},"name":"Den","about":"North Arcade","tappable":false,"update":"","handle":4,"kind":"pc"},
+        "nothing_playing":"","plays_here":"",
+        "play_on":[{"peer":{},"name":"Tablet","about":"","tappable":false,"update":"","handle":5,"kind":"phone"}],
+        "not_here":[{"peer":{},"name":"Study PC","about":"","tappable":false,"update":"","handle":6,"kind":"pc"}],
+        "trouble":"Den isn't answering.","offer":"Play on this phone","settings":"",
+        "act":null,"this_name":"This phone","may_take":true,"this_about":"","host_kind":"pc"}""")
+
+    private fun out(vararg effects: JsonElement) = buildJsonObject {
+        put("effects", JsonArray(effects.toList()))
+        put("snapshot", buildJsonObject { put("host", view) })
+    }
+
+    @Test
+    fun handsTheLineItsReportsAndTheScreensCoresView() = runTest {
+        val reports = mutableListOf<JsonObject>()
+        val events = mutableListOf<JsonElement?>()
+        var fenced = false
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, port ->
+                events += input["event"]
+                // The bridge calls this by name, before it stops the player.
+                port.javaClass.getMethod("fenceActivation", Long::class.javaPrimitiveType).invoke(port, 91L)
+                fenced = HostFence.retired(91)
+                out(buildJsonObject { put("host_report", report) })
+            },
+            oneHost = true)
+        link.open(1, {}, {}, report = { reports += it })
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(listOf(report), reports)
+        assertTrue(fenced)
+
+        val ui = link.host.value!!
+        assertEquals(HostUi.Shown.THERE, ui.shown)
+        assertEquals("Den", ui.hostName)
+        assertFalse(ui.hostPhone)
+        assertEquals("Playing on Den", ui.line)
+        assertEquals(HostUi.Row(4, "Den", about = "North Arcade"), ui.playingOn)
+        assertEquals(listOf(HostUi.Row(5, "Tablet", phone = true)), ui.playOn)
+        assertEquals(listOf(6L), ui.notHere.map { it.key })
+        assertEquals(HostUi.Row(HostUi.HERE, "This phone", phone = true, tappable = true), ui.thisPhone)
+        assertEquals(HostUi.Trouble("Den isn't answering.", "Play on this phone", 1), ui.trouble)
+
+        // A row tapped: core picks; the row shows it is moving until the music has moved.
+        link.choose(5)
+        assertEquals(5L, link.host.value?.moving)
+        runCurrent()
+        assertEquals(buildJsonObject { put("choose", buildJsonObject { put("row", 5) }) }, events.last())
+        // This phone's own row is a take.
+        link.choose(HostUi.HERE)
+        runCurrent()
+        assertEquals(JsonPrimitive("play_here"), events.last())
+
+        // The offer taken: core is told first, then this phone's own player starts.
+        var started = 0
+        link.startHere = { started++ }
+        link.takeOffer(1)
+        assertEquals(1, started)
+        runCurrent()
+        assertEquals(JsonPrimitive("take_offer"), events.last())
+    }
+
+    @Test
+    fun theSwitchOffShowsNothingAndSendsNothingNew() = runTest {
+        val events = mutableListOf<JsonElement?>()
+        val reports = mutableListOf<JsonObject>()
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                events += input["event"]
+                out()
+            })
+        link.open(1, {}, {}, report = { reports += it })
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertNull(link.host.value)
+        var started = 0
+        link.startHere = { started++ }
+        link.choose(5)
+        link.takeOffer(1)
+        link.clearTrouble()
+        runCurrent()
+        assertEquals(0, started)
+        assertEquals(listOf<JsonElement?>(JsonPrimitive("ingress")), events)
+        assertTrue(reports.isEmpty())
+    }
+
+    private fun wire(effect: String) = Json.decodeFromString(
+        JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true}""",
+    )
+}

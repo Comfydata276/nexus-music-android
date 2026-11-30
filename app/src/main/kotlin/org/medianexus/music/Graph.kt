@@ -214,7 +214,10 @@ class Graph(
     internal val phoneLink = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
-            wanted = { settings.value.linkMyDevices && !settings.value.offline },
+            // One-host mode: the removed "Link my devices" preference is not consulted; wanted
+            // whenever not Offline (design D2 5.6).
+            wanted = { (BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices) && !settings.value.offline },
+            oneHost = BuildConfig.NEXUS_ONE_HOST,
             speak = { words -> toasts.show(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
@@ -226,6 +229,8 @@ class Graph(
     internal val remoteVolumeSession = kotlinx.coroutines.flow.MutableStateFlow<android.media.session.MediaSession.Token?>(null)
 
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
+    /** One-host mode: when the phone stopped being in front and meaning to play (4.8). */
+    @Volatile private var liveQuietSince: Long? = null
     @Volatile private var playingWithoutLive = false
 
     /** The playback service's existing state write. Connection work observes it off the player. */
@@ -365,8 +370,9 @@ class Graph(
             liveUse = liveVisibility?.let { visible ->
                 {
                     org.medianexus.music.nexus.LiveUse(
-                        visible.value, playing, settings.value.linkMyDevices,
+                        visible.value, playing, BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices,
                         network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
+                        quietSince = liveQuietSince, oneHost = BuildConfig.NEXUS_ONE_HOST,
                     )
                 }
             },
@@ -375,9 +381,16 @@ class Graph(
         made.start()
         if (liveVisibility != null && playingForLive != null) {
             scope.launch {
-                combine(liveVisibility, playingForLive, settings.state.map { it.linkMyDevices }.distinctUntilChanged()) { front, playing, link ->
-                    Triple(front, playing, link)
-                }.distinctUntilChanged().collect { made.liveUseChanged() }
+                val link = if (BuildConfig.NEXUS_ONE_HOST) kotlinx.coroutines.flow.flowOf(true)
+                    else settings.state.map { it.linkMyDevices }.distinctUntilChanged()
+                combine(liveVisibility, playingForLive, link) { front, playing, linked ->
+                    Triple(front, playing, linked)
+                }.distinctUntilChanged().collect { (front, playing) ->
+                    // One-host mode's one deadline counts from when the phone went quiet (4.8).
+                    liveQuietSince = if (front || playing) null
+                        else liveQuietSince ?: android.os.SystemClock.elapsedRealtime()
+                    made.liveUseChanged()
+                }
             }
             scope.launch { accounts.state.collect { made.sharingWaitingChanged() } }
             scope.launch { network.defaultRoute.drop(1).collect { made.liveRouteChanged() } }
@@ -509,7 +522,10 @@ class Graph(
     }
 
     /** The screens' one way to the player (the playback service's session). */
-    val player = PlayerConnection(context.applicationContext, accounts, settings, scope, context.getString(R.string.live_stream), context.getString(R.string.lost_connection), quality = quality).also { it.phoneLink = phoneLink }
+    val player = PlayerConnection(context.applicationContext, accounts, settings, scope, context.getString(R.string.live_stream), context.getString(R.string.lost_connection), quality = quality).also { connection ->
+        connection.phoneLink = phoneLink
+        phoneLink?.startHere = connection::ownPlay
+    }
 
     /** For the tests only: where an address leads and whether the local-network permission is
      *  held, as a test says (the build machine is not a phone on the owner's Wi-Fi). */

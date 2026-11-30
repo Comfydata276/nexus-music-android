@@ -394,8 +394,14 @@ object Core {
     /** A new machine: its number, for [nexusCall]. */
     fun nexusMachine(): Long = nexusMachine(link = false)
 
-    internal fun nexusMachine(link: Boolean): Long = acrossPrivately(
-        buildJsonObject { if (link) put("link", true) }, JsonObject.serializer(), Long.serializer(), ::nexusMachine,
+    /** `oneHost`: the app's switch (design D2 5.6), with a fresh random seed for this run's
+     *  activations. Off, the input is exactly as before. */
+    internal fun nexusMachine(link: Boolean, oneHost: Boolean = false): Long = acrossPrivately(
+        buildJsonObject {
+            if (link) put("link", true)
+            if (link && oneHost) put("one_host", java.security.SecureRandom().nextLong().toULong().toString(16).padStart(16, '0'))
+        },
+        JsonObject.serializer(), Long.serializer(), ::nexusMachine,
     )
 
     /** Called by the link worker. The port's upcall returns only after the player turn. */

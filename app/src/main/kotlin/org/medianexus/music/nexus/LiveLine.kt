@@ -38,7 +38,11 @@ private const val LIVE_PATH = "/nexus/api/live"
 private const val REFUSAL_BYTES = 4096L
 
 /** The opening grant. Kept in memory only, for this call. */
-internal class LiveOpening(val url: HttpUrl, val authorization: String, val speaks: String, val restore: String)
+internal class LiveOpening(
+    val url: HttpUrl, val authorization: String, val speaks: String, val restore: String,
+    /** One-host mode only: `X-Nexus-Host: 1`, asking a server that judges for its word. */
+    val host: String? = null,
+)
 
 /**
  * One possible live connection. OkHttp makes and checks the opening and reads the frames.
@@ -98,18 +102,26 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
         if (done.get()) webSocket?.cancel()
     }
 
+    enum class Sent { NOT_ATTEMPTED, WRITTEN, FAILED }
+
     /** Called only by the line's writer. The grant and text are never queued inside OkHttp. */
-    fun send(authorize: () -> String?) {
-        val socket = wire ?: return cancel()
-        if (done.get()) return
+    fun send(authorize: () -> String?): Sent {
+        val socket = wire ?: run {
+            cancel()
+            return Sent.NOT_ATTEMPTED
+        }
+        if (done.get()) return Sent.NOT_ATTEMPTED
         try {
-            val text = authorize() ?: return
-            if (!done.get()) socket.write(text)
+            val text = authorize() ?: return Sent.NOT_ATTEMPTED
+            if (done.get()) return Sent.NOT_ATTEMPTED
+            socket.write(text)
+            return Sent.WRITTEN
         } catch (_: Exception) {
             cancel()
         } catch (_: LinkageError) {
             cancel()
         }
+        return Sent.FAILED
     }
 
     fun cancel() {
@@ -184,6 +196,7 @@ private fun oneUpgrade(
             .header("Authorization", permitted.authorization)
             .header("X-Nexus-Speaks", permitted.speaks)
             .header("X-Nexus-Restore", permitted.restore)
+            .apply { permitted.host?.let { header("X-Nexus-Host", it) } }
             .build()
         if (!stillWanted()) throw NotWaited()
         val started = clock?.take()

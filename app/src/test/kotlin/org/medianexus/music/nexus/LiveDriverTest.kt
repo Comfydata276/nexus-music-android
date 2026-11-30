@@ -43,6 +43,12 @@ class LiveDriverTest {
     @Volatile private var refuseOpening = false
     @Volatile private var advertiseLinking = true
     @Volatile private var sendReady = true
+    /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
+    @Volatile private var judging = false
+    private val frames = LinkedBlockingQueue<Pair<Int, JsonObject>>()
+    private val sockets = java.util.concurrent.atomic.AtomicInteger()
+    private val started = System.nanoTime()
+    private fun elapsed() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
 
     @Before
     fun start() {
@@ -65,10 +71,22 @@ class LiveDriverTest {
                     wire.add("refused")
                     MockResponse.Builder().code(503).body("{}").build()
                 } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                    val number = sockets.incrementAndGet()
+                    var words = 0
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         socket.set(webSocket)
                         wire.add("opened")
                         if (sendReady) webSocket.send(READY)
+                        if (judging && request.headers["X-Nexus-Host"] == "1") webSocket.send(word(++words, 0))
+                    }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val frame = Json.parseToJsonElement(text).jsonObject
+                        frames.add(number to frame)
+                        val seq = frame["sound"]?.jsonObject?.get("seq")?.toString()?.toLong() ?: return
+                        webSocket.send(word(++words, seq))
+                    }
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        wire.add("closed")
                     }
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         wire.add("closed")
@@ -306,18 +324,275 @@ class LiveDriverTest {
         }
     }
 
+    @Test
+    fun oneHostConfiguresWithItsReportAndThePausedPhonesOneDeadline() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
+        var now = 100_000L
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { now }, whenReadable = { it() }, event = { events.add(it) }, grant = { null }, oneHost = true,
+        )
+        fun configured() = events.removeFirst().getValue("host").jsonObject.getValue("configure").jsonObject
+        try {
+            // The removed preference is not consulted: a phone whose saved default is false still links.
+            uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+            live.configure(session, null)
+            val first = configured()
+            assertEquals("18446744073709551615", first.getValue("eligible_until_ms").toString())
+            assertFalse("steering" in first)
+            assertEquals(JsonNull, first.getValue("report").jsonObject.getValue("act"))
+
+            // Paused and not in front: the one deadline, thirty seconds after it went quiet.
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 1_000, oneHost = true))
+            live.configure(session, null)
+            assertEquals(JsonPrimitive(now - 1_000 + LiveUse.PAUSED_LINE_MILLIS), configured().getValue("eligible_until_ms"))
+
+            // Every state the link hands over goes to the line as it is.
+            val report = buildJsonObject {
+                put("act", 77); put("sounding", true); put("holding", false); put("car", false)
+                put("deliberate", false); put("leaving", false); put("started_at_ms", 90_000)
+            }
+            live.report(report)
+            val sent = events.removeFirst().getValue("host").jsonObject.getValue("report").jsonObject
+            assertEquals(session.scope.wire, sent.getValue("scope"))
+            assertEquals(report, sent.getValue("report"))
+
+            // Past the deadline the line is not wanted, and a new configuration carries the latest report.
+            now += LiveUse.PAUSED_LINE_MILLIS
+            uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+            live.configure(session, null)
+            assertEquals(report, configured().getValue("report"))
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - LiveUse.PAUSED_LINE_MILLIS, oneHost = true))
+            live.configure(session, null)
+            assertEquals(JsonNull, configured().getValue("eligible_until_ms"))
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun steerModeIgnoresReportsAndKeepsItsOrdinaryConfiguration() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { 0 }, whenReadable = { it() }, event = { events.add(it) }, grant = { null },
+        )
+        try {
+            // A deadline handed to a steer driver is not used: today's eligibility exactly.
+            uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = 0, oneHost = false))
+            live.configure(session, null)
+            assertEquals(setOf("configure"), events.single().keys)
+            assertEquals(JsonNull, events.single().getValue("configure").jsonObject.getValue("eligible_until_ms"))
+            live.report(buildJsonObject { put("act", 1) })
+            assertEquals(1, events.size)
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun oneHostOpensWithTheHostHeaderWritesReportsByTheirDeadlineAndSaysWhenLeavingIsWritten() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val delivered = LinkedBlockingQueue<JsonObject>()
+        val heard = LinkedBlockingQueue<String>()
+        val header = AtomicReference<String?>()
+        backend.answer = { request ->
+            header.set(request.headers["X-Nexus-Host"])
+            MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    wire.add("opened")
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    heard.add(text)
+                }
+            }).build()
+        }
+        val origin = backend.address.toHttpUrl()
+        val id = Json.parseToJsonElement("""{"account_generation":1,"line_generation":1}""").jsonObject
+        fun permit(serial: Int) = buildJsonObject { put("line", id); put("serial", serial) }
+        var now = 1_000L
+        val grants = LinkedBlockingQueue<JsonObject>()
+        grants.add(Json.parseToJsonElement(
+            """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"],["X-Nexus-Host","1"]]}}""",
+        ).jsonObject)
+        fun report(serial: Int, body: String, by: Long, terminal: Boolean) = buildJsonObject {
+            put("report", buildJsonObject {
+                put("body", body)
+                put("write", buildJsonObject {
+                    put("permit", permit(serial)); put("seq", serial)
+                    put("report", JsonObject(emptyMap()))
+                    put("write_by_ms", by)
+                    put("close_by_ms", if (terminal) JsonPrimitive(by) else JsonNull)
+                })
+            })
+        }
+        uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { now },
+            whenReadable = { it() }, event = { delivered.add(it) }, grant = { grants.poll() }, oneHost = true,
+        )
+        fun send(serial: Int) = worker.submit {
+            live.apply(live.receive(buildJsonObject {
+                put("effects", buildJsonArray { add(buildJsonObject { put("send", buildJsonObject { put("permit", permit(serial)) }) }) })
+            }))
+        }.get(5, TimeUnit.SECONDS)
+        fun handedBack(): Pair<String, JsonObject>? {
+            while (true) {
+                val event = delivered.poll(5, TimeUnit.SECONDS) ?: return null
+                val host = event["host"]?.jsonObject ?: continue
+                val (kind, body) = host.entries.single()
+                if (kind == "written" || kind == "not_written") return kind to body.jsonObject
+            }
+        }
+        try {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true), origin)
+                live.apply(live.receive(buildJsonObject {
+                    put("effects", buildJsonArray { add(buildJsonObject { put("open", buildJsonObject { put("permit", permit(1)) }) }) })
+                }))
+            }.get(5, TimeUnit.SECONDS)
+            assertEquals("opened", next())
+            assertEquals("1", header.get())
+
+            // An ordinary report: written, and nothing handed back.
+            val sound = """{"sound":{"seq":1,"act":77,"sounding":true,"age_ms":5,"car":false,"deliberate":false,"holding":false,"leaving":false}}"""
+            grants.add(report(2, sound, by = now + 2_000, terminal = false))
+            send(2)
+            assertEquals(sound, heard.poll(5, TimeUnit.SECONDS))
+
+            // A grant whose deadline has passed is handed back unwritten.
+            grants.add(report(3, sound.replace("\"seq\":1", "\"seq\":2"), by = now, terminal = false))
+            send(3)
+            assertEquals("not_written" to permit(3), handedBack()?.let { (kind, body) -> kind to body.getValue("permit").jsonObject })
+            assertNull(heard.poll(200, TimeUnit.MILLISECONDS))
+
+            // "Leaving", written: core is told so that it closes the line at once.
+            val leaving = sound.replace("\"seq\":1", "\"seq\":3").replace("\"leaving\":false", "\"leaving\":true")
+            grants.add(report(4, leaving, by = now + 2_000, terminal = true))
+            send(4)
+            assertEquals(leaving, heard.poll(5, TimeUnit.SECONDS))
+            assertEquals("written" to permit(4), handedBack()?.let { (kind, body) -> kind to body.getValue("permit").jsonObject })
+        } finally {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun oneHostRefusesAnOpeningWithoutExactlyTheHostHeader() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val origin = backend.address.toHttpUrl()
+        val id = Json.parseToJsonElement("""{"account_generation":1,"line_generation":1}""").jsonObject
+        val permit = buildJsonObject { put("line", id); put("serial", 1) }
+        uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { 0 },
+            whenReadable = { it() }, event = {},
+            grant = {
+                Json.parseToJsonElement(
+                    """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]]}}""",
+                ).jsonObject
+            },
+            oneHost = true,
+        )
+        try {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true), origin)
+                live.apply(live.receive(buildJsonObject {
+                    put("effects", buildJsonArray { add(buildJsonObject { put("open", buildJsonObject { put("permit", permit) }) }) })
+                }))
+            }.get(5, TimeUnit.SECONDS)
+            assertNull(wire.poll(500, TimeUnit.MILLISECONDS))
+            assertEquals(0, backend.asked.count { it == "GET /nexus/api/live" })
+        } finally {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
+            worker.shutdownNow()
+        }
+    }
+
+    /** Design D2 section 6, P23 (the third review's B1). A paused phone not in front enters its
+     * leaving window. (1) The write is held back before its permit is used and playback resumes
+     * meanwhile: the unsent "leaving" is checked again against what the phone may now do, and is
+     * not sent; the line stays. (2) "Leaving" already written when the new Play comes: the line
+     * finishes closing, and the new activation is reported on the reopened line. */
+    @Test
+    fun resuming_during_terminal_leave_keeps_or_reopens_the_line() {
+        judging = true
+        uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        driver.hostReport(report(77, sounding = true))
+        assertEquals(77L, sound { it.long("act") == 77L }.second.long("act"))
+
+        // (1) Paused and sent away: the deadline 2.5 s from now, "leaving" due in 0.5 s.
+        driver.hostReport(report(77, sounding = false))
+        uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = elapsed() - 27_500, oneHost = true))
+        driver.liveUseChanged()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        driver.workers.first().submit { gate.await(5, TimeUnit.SECONDS) }
+        Thread.sleep(900)
+        uses.set(LiveUse(foreground = false, playing = true, steering = false, oneHost = true))
+        driver.liveUseChanged()
+        driver.hostReport(report(78, sounding = true))
+        gate.countDown()
+        val resumed = sound { it.long("act") == 78L }
+        assertEquals(1, resumed.first)
+        Thread.sleep(3_000)
+        val seen = generateSequence { frames.poll() }.mapNotNull { (line, frame) -> frame["sound"]?.jsonObject?.let { line to it } }.toList()
+        assertTrue("no leaving was sent: $seen", seen.none { it.second["leaving"] == JsonPrimitive(true) })
+        assertNull("the line stayed", wire.poll(100, TimeUnit.MILLISECONDS))
+
+        // (2) Paused and away again; "leaving" is written, and then the new Play comes.
+        driver.hostReport(report(78, sounding = false))
+        uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = elapsed() - 27_500, oneHost = true))
+        driver.liveUseChanged()
+        val leaving = sound { it["leaving"] == JsonPrimitive(true) }
+        assertEquals(1, leaving.first)
+        uses.set(LiveUse(foreground = false, playing = true, steering = false, oneHost = true))
+        driver.liveUseChanged()
+        driver.hostReport(report(79, sounding = true))
+        assertEquals("closed", next())
+        assertEquals("opened", next())
+        val reopened = sound { it.long("act") == 79L }
+        assertEquals(2, reopened.first)
+        assertEquals(JsonPrimitive(true), reopened.second["sounding"])
+        assertEquals(JsonPrimitive(false), reopened.second["leaving"])
+    }
+
+    private fun report(act: Long, sounding: Boolean) = buildJsonObject {
+        put("act", act); put("sounding", sounding); put("holding", false); put("car", false)
+        put("deliberate", false); put("leaving", false); put("started_at_ms", 1)
+    }
+
+    private fun sound(match: (JsonObject) -> Boolean): Pair<Int, JsonObject> {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (System.nanoTime() < end) {
+            val (line, frame) = frames.poll(200, TimeUnit.MILLISECONDS) ?: continue
+            val sound = frame["sound"]?.jsonObject ?: continue
+            if (match(sound)) return line to sound
+        }
+        error("No matching report reached the server")
+    }
+
+    private fun JsonObject.long(key: String) = (this[key] as? JsonPrimitive)?.content?.toLongOrNull()
+
     private fun state(value: String) = runBlocking {
         withTimeout(8_000) { driver.liveStatus!!.first { it?.state == value } }
     }
 
     private fun next() = wire.poll(5, TimeUnit.SECONDS)
 
-    private fun begin(enabled: Boolean) {
+    private fun begin(enabled: Boolean, oneHost: Boolean = false) {
         val box = object : SecretBox {
             override fun seal(plain: ByteArray) = plain
             override fun open(sealed: ByteArray) = sealed
         }
-        val started = System.nanoTime()
         driver = Nexus(
             kept = NexusKept(File(root, "signin"), File(root, "device"), box),
             side = object : Nexus.Side {
@@ -333,7 +608,8 @@ class LiveDriverTest {
             deviceName = "Test phone",
             offlineNow = { false },
             liveUse = if (enabled) uses::get else null,
-            elapsed = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) },
+            elapsed = ::elapsed,
+            oneHostLine = oneHost,
         )
         driver.start()
         driver.press(buildJsonObject {
@@ -347,6 +623,7 @@ class LiveDriverTest {
     }
 
     private companion object {
+        fun word(n: Int, seen: Long) = """{"host":{"n":$n,"device":null,"act":null,"away":false,"car":false,"seen":$seen}}"""
         const val READY = """{"ready":{"place":"01010101010101010101010101010101","places":[{"place":"01010101010101010101010101010101","device":1,"name":"Test phone","kind":"phone","speaks":[1,1]}],"revisions":{"record":0,"queue":0,"recent":0}}}"""
     }
 }

@@ -33,10 +33,28 @@ internal data class LiveUse(
     val route: Long? = null,
     val connected: Boolean = true,
     val localPermission: Boolean? = null,
+    /**
+     * One-host mode (design D2 4.8): when the phone stopped being in front and meaning to play,
+     * on the clock that counts through sleep; null while it is either. A paused phone not in
+     * front may keep its line until [PAUSED_LINE_MILLIS] after this.
+     */
+    val quietSince: Long? = null,
+    val oneHost: Boolean = false,
 ) {
+    /** May hold a line without a deadline: in front, or the player means to play (as today). */
     val eligible get() = foreground || playing
 
+    /** One-host mode: the one deadline for a paused phone not in front; null in steer mode or
+     * while there is no deadline to keep. */
+    val pausedDeadline: Long? get() = quietSince?.takeIf { oneHost && !eligible }?.plus(PAUSED_LINE_MILLIS)
+
     fun recoverLink(liveSupported: Boolean): Boolean = !liveSupported && steering && eligible
+
+    companion object {
+        /** The one deadline (design D2 4.8): how long a paused phone not in front keeps its line.
+         * A guess at Android's freezer until it is measured on the owner's phone. */
+        const val PAUSED_LINE_MILLIS = 30_000L
+    }
 }
 
 /** Translates the core's live effects into work on the private reader and writer. */
@@ -54,6 +72,8 @@ internal class LiveDriver(
     private val fetch: (JsonObject) -> Unit = {},
     private val transportLost: (JsonObject) -> Unit = {},
     private val whenReaderHasRoom: (() -> Unit) -> Unit = { it() },
+    /** The app's one switch (design D2 5.6): one-host mode's line, with the header and reports. */
+    private val oneHost: Boolean = false,
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -66,6 +86,8 @@ internal class LiveDriver(
     private var updateSequence = 0L
     private var timerSequence = 0L
     private var retiredThrough = 0uL
+    /** One-host mode: the latest state the link has handed over, given to the line as it is. */
+    private var hostReport: JsonObject = QUIET_REPORT
     @Volatile private var active: Attempt? = null
     @Volatile private var placed: Placed? = null
     private data class Placed(val attempt: Attempt, val place: String)
@@ -89,31 +111,45 @@ internal class LiveDriver(
         val policy = session?.let {
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
+            val paused = current.pausedDeadline?.takeIf { end -> end > at }
             val until = when {
                 current.eligible -> Long.MAX_VALUE
+                // One-host mode: the line, the check before each send and the leaving notice
+                // all keep this one deadline (design D2 4.8).
+                paused != null -> paused
                 sharing && refresh -> at + WRITE_REFRESH_MILLIS
                 sharing && before?.scope == it.scope -> before.until?.takeIf { end -> end > at && end != Long.MAX_VALUE }
                 else -> null
             }
-            val steer = current.steering && (current.eligible || until == null)
+            val steer = oneHost || current.steering && (current.eligible || until == null)
             Policy(it.scope, steer, until, sharing)
         }
         if (before != policy) {
-            if (before?.scope != policy?.scope) sharingWaiting = false
+            if (before?.scope != policy?.scope) {
+                sharingWaiting = false
+                // Another account's line never carries this one's activation.
+                hostReport = QUIET_REPORT
+            }
             configured = policy
             if (policy == null) {
                 retire()
                 return
             }
-            event(lineEvent("configure") {
+            val eligibleUntil = when (val until = policy.until) {
+                Long.MAX_VALUE -> Nexus.number("18446744073709551615")
+                null -> JsonNull
+                else -> JsonPrimitive(until)
+            }
+            event(if (oneHost) hostEvent("configure") {
+                put("scope", policy.scope.wire)
+                put("sharing", policy.sharing)
+                put("eligible_until_ms", eligibleUntil)
+                put("report", hostReport)
+            } else lineEvent("configure") {
                 put("scope", policy.scope.wire)
                 put("steering", policy.steering)
                 put("sharing", policy.sharing)
-                put("eligible_until_ms", when (val until = policy.until) {
-                    Long.MAX_VALUE -> Nexus.number("18446744073709551615")
-                    null -> JsonNull
-                    else -> JsonPrimitive(until)
-                })
+                put("eligible_until_ms", eligibleUntil)
             })
         }
         if (policy != null && configured?.scope == policy.scope && sharingWaiting != waiting) {
@@ -130,6 +166,18 @@ internal class LiveDriver(
         ) {
             event(lineEvent("refresh") { put("scope", policy.scope.wire) })
         }
+    }
+
+    /** One-host mode: the link's state for the line (core's `LineReport`), handed over every
+     * time it changes; the line client paces and numbers what it writes. */
+    fun report(report: JsonObject) {
+        if (!oneHost) return
+        hostReport = report
+        val scope = configured?.scope ?: return
+        event(hostEvent("report") {
+            put("scope", scope.wire)
+            put("report", report)
+        })
     }
 
     /** An explicit opportunity from the person's permission grant. */
@@ -219,7 +267,13 @@ internal class LiveDriver(
                     ?.getOrNull(1) as? JsonPrimitive ?: return@authorize null
                 val restore = headers.singleOrNull { (it.getOrNull(0) as? JsonPrimitive)?.content == "X-Nexus-Restore" }
                     ?.getOrNull(1) as? JsonPrimitive ?: return@authorize null
-                LiveOpening(url, authorization, speaks.content, restore.content)
+                // One-host mode asks for the judge's word with exactly one header; steer never does.
+                val hostValue = if (oneHost) {
+                    if (headers.size != 3) return@authorize null
+                    (headers.singleOrNull { (it.getOrNull(0) as? JsonPrimitive)?.content == "X-Nexus-Host" }
+                        ?.getOrNull(1) as? JsonPrimitive)?.content?.takeIf { it == "1" } ?: return@authorize null
+                } else null
+                LiveOpening(url, authorization, speaks.content, restore.content, hostValue)
             }
         } catch (_: Exception) {
             attempt.line.cancel()
@@ -232,15 +286,56 @@ internal class LiveDriver(
         val permit = effect.obj("permit") ?: return
         val attempt = active?.takeIf { it.id == permit.obj("line") } ?: return
         try {
-            writer.execute { attempt.line.send { checked(attempt, permit)?.text("text") } }
+            writer.execute { write(attempt, permit) }
         } catch (_: RejectedExecutionException) {
             attempt.line.cancel()
         }
     }
 
+    /** On the writer. A text frame as before; in one-host mode a report grant is written by its
+     * deadline or handed back unwritten, and a written terminal report ("leaving") is said so
+     * that core closes the line at once. A write not finished by its deadline closes the line. */
+    private fun write(attempt: Attempt, permit: JsonObject) {
+        var report: JsonObject? = null
+        var deadline: ScheduledFuture<*>? = null
+        val sent = attempt.line.send {
+            val grant = checked(attempt, permit) ?: return@send null
+            val granted = grant.obj("report") ?: return@send grant.text("text")
+            if (!oneHost) return@send null
+            report = granted
+            val write = granted.obj("write") ?: return@send null
+            val by = write.long("write_by_ms") ?: return@send null
+            val left = by - now()
+            if (left <= 0) return@send null
+            deadline = try {
+                worker.schedule({ attempt.line.cancel() }, left, MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+                return@send null
+            }
+            granted.text("body")
+        }
+        deadline?.cancel(false)
+        val write = report?.obj("write") ?: return
+        val reportPermit = write.obj("permit") ?: return
+        when (sent) {
+            LiveLine.Sent.NOT_ATTEMPTED -> handBack("not_written", reportPermit)
+            LiveLine.Sent.WRITTEN -> if (write["close_by_ms"].let { it != null && it !is JsonNull }) handBack("written", reportPermit)
+            LiveLine.Sent.FAILED -> Unit
+        }
+    }
+
+    private fun handBack(kind: String, permit: JsonObject) {
+        try {
+            worker.execute { event(hostEvent(kind) { put("permit", permit) }) }
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
-        return active === attempt && online() && current.connected && current.eligible && current.steering &&
+        // One-host mode: the check before each send keeps the line's own deadline (4.8).
+        val eligible = current.eligible || oneHost && current.pausedDeadline?.let { now() < it } == true
+        return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
             current.route == attempt.route && current.localPermission == attempt.localPermission
     }
 
@@ -382,6 +477,16 @@ internal class LiveDriver(
 
     private companion object {
         const val WRITE_REFRESH_MILLIS = 30_000L
+        /** Core's `LineReport` for a device with nothing playing, until the link hands one over. */
+        val QUIET_REPORT = buildJsonObject {
+            put("act", JsonNull)
+            put("sounding", false)
+            put("holding", false)
+            put("car", false)
+            put("deliberate", false)
+            put("leaving", false)
+            put("started_at_ms", JsonNull)
+        }
         fun executor(name: String, slots: Int) = ThreadPoolExecutor(
             1, 1, 0L, SECONDS, ArrayBlockingQueue(slots), namedNexusThread(name),
         )
@@ -391,5 +496,10 @@ internal class LiveDriver(
 private fun lineEvent(kind: String, fields: JsonObjectBuilder.() -> Unit): JsonObject =
     buildJsonObject { put(kind, buildJsonObject(fields)) }
 
+/** One-host mode's line events, nested under `host` (core's `client/json.rs`). */
+private fun hostEvent(kind: String, fields: JsonObjectBuilder.() -> Unit): JsonObject =
+    buildJsonObject { put("host", lineEvent(kind, fields)) }
+
 private fun JsonObject.obj(key: String) = this[key] as? JsonObject
 private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
+private fun JsonObject.long(key: String) = (this[key] as? JsonPrimitive)?.longOrNull
