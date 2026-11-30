@@ -9,7 +9,7 @@ internal object HostFixtures {
     val laptop = Row(11, "STUDY-LAPTOP", about = "Playing What Lovers Do")
     val pc = Row(12, "Living room PC", about = "Paused on Let You Down")
     val tablet = Row(13, "Tablet", phone = true, update = "Update Nexus Music on Tablet to control it from here")
-    val pixel = Row(14, "Pixel 9", phone = true, about = "Playing Homewrecker")
+    val pixel = Row(14, "Pocket Phone", phone = true, about = "Playing Homewrecker")
 
     /** Another device is the host; stage A: only "This phone" can be tapped. */
     val there = HostUi(
@@ -17,7 +17,7 @@ internal object HostFixtures {
         thisPhone = Row(HostUi.HERE, "", tappable = true), playOn = listOf(pc), notHere = listOf(tablet),
     )
     val held = there.copy(shown = Shown.HELD, dim = true)
-    val phoneHost = there.copy(hostName = "Pixel 9", hostPhone = true, line = "Playing on Pixel 9", playingOn = pixel, playOn = listOf(laptop.copy(about = "Nothing playing"), pc))
+    val phoneHost = there.copy(hostName = "Pocket Phone", hostPhone = true, line = "Playing on Pocket Phone", playingOn = pixel, playOn = listOf(laptop.copy(about = "Nothing playing"), pc))
     val here = HostUi(
         Shown.HERE, thisPhone = Row(HostUi.HERE, "", about = "Playing Let You Down"),
         playOn = listOf(laptop.copy(about = "Nothing playing", tappable = true), pc.copy(tappable = true)), notHere = listOf(tablet),
@@ -36,8 +36,8 @@ internal object HostFixtures {
     val notAnswering = there.copy(trouble = trouble("STUDY-LAPTOP isn't answering."))
     val couldNot = there.copy(trouble = trouble("STUDY-LAPTOP couldn't do that."))
     val didNotGet = there.copy(trouble = trouble("STUDY-LAPTOP didn't get that."))
-    val cannotStart = phoneHost.copy(trouble = trouble("Pixel 9 can't be started from here."))
-    val carNotAnswering = phoneHost.copy(trouble = trouble("Pixel 9 isn't answering.", offer = ""))
+    val cannotStart = phoneHost.copy(trouble = trouble("Pocket Phone can't be started from here."))
+    val carNotAnswering = phoneHost.copy(trouble = trouble("Pocket Phone isn't answering.", offer = ""))
     /** "Didn't get that" stays for its press after the screen has gone back to this phone's player. */
     val didNotGetHere = nobody.copy(trouble = trouble("STUDY-LAPTOP didn't get that."))
 

@@ -189,7 +189,7 @@ class HostScreensTest {
     fun noOfferWhileTheCarHoldsTheMusic() {
         val activity = show { HostTroubleLine(F.carNotAnswering.trouble!!, {}) }
         val all = nodes(activity.window.decorView)
-        assertNotNull(all.saying("Pixel 9 isn't answering."))
+        assertNotNull(all.saying("Pocket Phone isn't answering."))
         assertNull(all.saying("Play on this phone"))
     }
 
