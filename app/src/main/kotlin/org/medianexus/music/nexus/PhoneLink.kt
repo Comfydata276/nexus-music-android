@@ -367,6 +367,12 @@ internal class PhoneLink(
         enqueue(Turn(LEAVE, door = current))
     }
 
+    /** One-host mode: the app came to the front or left it, which changes whether this phone
+     *  may be started from elsewhere; the others are told at once (X6 fault 4). */
+    fun frontChanged() {
+        if (oneHost) wake()
+    }
+
     /** One-host mode: the car connected or went; a turn hands it to core at once. */
     fun carChanged() {
         if (oneHost) wakeIngress()

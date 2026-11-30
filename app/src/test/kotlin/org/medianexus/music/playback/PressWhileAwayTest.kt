@@ -46,10 +46,12 @@ class PressWhileAwayTest {
         exo.release()
     }
 
+    private var canStart = true
+
     private fun side(): LinkSide {
         val player = QueuePlayer(exo, Queue(), { MediaMetadata.EMPTY }, changed = {}, mayPlay = { true })
         return LinkSide(
-            player, exo, revision = { 0 }, ready = { true }, canStart = { true }, canSetVolume = { false },
+            player, exo, revision = { 0 }, ready = { true }, canStart = { canStart }, canSetVolume = { false },
             volume = { 1.0 }, setVolume = { false }, changed = {}, markQueue = { _, _ -> null }, acceptedMark = {},
             choice = { _, run -> run() }, oneHost = true,
         )
@@ -91,5 +93,22 @@ class PressWhileAwayTest {
         assertEquals(JsonPrimitive("here"), choice["who"])
         assertEquals(JsonPrimitive("media_key"), choice["origin"])
         assertEquals(JsonPrimitive(pressed), choice["at_ms"])
+    }
+
+    @Test
+    fun goingToTheBackgroundTellsTheOthersAtOnceThatThePhoneCannotBeStarted() {
+        // X6 fault 4: a paused phone put in the background can no longer be started from
+        // elsewhere (Android 12+). That fact goes out when it changes, so another device says
+        // "can't be started from here" without sending a Play that is refused.
+        val side = side()
+        link.open(1, {}, {})
+        link.attach(side)
+        link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(1)},"ready":{"places":[]}}}]},"link_ready":true}"""))
+        settle()
+        assertEquals(JsonPrimitive(true), inputs.last()["player"]!!.jsonObject["can_start"])
+        canStart = false
+        link.frontChanged()
+        settle()
+        assertEquals(JsonPrimitive(false), inputs.last()["player"]!!.jsonObject["can_start"])
     }
 }
