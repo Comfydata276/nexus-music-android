@@ -2592,6 +2592,10 @@ class PlaybackService : MediaLibraryService() {
             val caller = callerOf(session, controller)
             noteConnection(controller, caller)
             if (caller == Caller.REFUSED) return MediaSession.ConnectionResult.reject()
+            // One-host mode: until Android Auto has answered whether the phone is in the car,
+            // its controller connected here counts as the car (design D2 4.9). Here and not
+            // after connecting: Media3 tells nothing after a car's browser has connected.
+            if (carController(controller) || controller.packageName == DebugHosts.carStandIn()) graph.car?.controller(controller, true)
             if (graph.phoneLink != null) checkedCallers[controller] = caller
             // An app the person allowed in Settings gets what a headset gets, and it is
             // narrowed here, for this controller alone: transport and what is playing. No
@@ -2628,9 +2632,6 @@ class PlaybackService : MediaLibraryService() {
          * takes for the one already there.)
          */
         override fun onPostConnect(session: MediaSession, controller: MediaSession.ControllerInfo) {
-            // One-host mode: until Android Auto has answered whether the phone is in the car,
-            // its controller connected here counts as the car (design D2 4.9).
-            if (carController(controller) || controller.packageName == DebugHosts.carStandIn()) graph.car?.controller(controller, true)
             if (told && era == null && session.isMediaNotificationController(controller)) {
                 session.setPlaybackException(null)
                 session.setPlaybackException(signInNeeded())
