@@ -259,7 +259,9 @@ class QueueStep(
             // nothing is sent: the change that came after has a save of its own, or the next
             // look finds one owed.
             val same = withContext(main) { here === player && player.revision() == prepared }
-            if (!same || !may()) return@withLock
+            // One-host mode: nothing is saved after the word retired this phone's activation,
+            // until a newer choice here (the writer's fence, design D2 5.6).
+            if (!same || !may() || !org.medianexus.music.nexus.HostFence.open()) return@withLock
             uploadedAt = clock()
             // (Not abandoned half-way: see InStep.)
             withContext(NonCancellable) { save(name, upload) }

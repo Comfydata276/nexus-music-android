@@ -524,7 +524,18 @@ class Graph(
     /** The screens' one way to the player (the playback service's session). */
     val player = PlayerConnection(context.applicationContext, accounts, settings, scope, context.getString(R.string.live_stream), context.getString(R.string.lost_connection), quality = quality).also { connection ->
         connection.phoneLink = phoneLink
-        phoneLink?.startHere = connection::ownPlay
+        phoneLink?.startHere = { offer ->
+            if (offer == null) connection.ownPlay() else scope.launch {
+                // What was tapped, found as a follower's tapped song is found, then played here.
+                val found = accounts.state.value?.linkedSongs(offer.songs).orEmpty()
+                val songs = offer.songs.mapNotNull(found::get)
+                val start = offer.songs.getOrNull(offer.index)?.let { id -> songs.indexOfFirst { it.id == id } } ?: 0
+                if (songs.isEmpty()) connection.ownPlay()
+                else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    connection.playHere(songs, start.coerceAtLeast(0), offer.context)
+                }
+            }
+        }
     }
 
     /** For the tests only: where an address leads and whether the local-network permission is

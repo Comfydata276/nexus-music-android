@@ -417,6 +417,8 @@ class PlayerConnection(
 
     private fun enqueue(songs: List<Song>, playNext: Boolean): Boolean {
         val link = phoneLink
+        // One-host mode: no queue is edited while the view is held.
+        if (link?.heldView() == true) return false
         val target = link?.target()
         if (link != null && target != null) {
             link.selection(target, songs, playNext)
@@ -471,6 +473,14 @@ class PlayerConnection(
         // out for something chosen before it gives way to it. Arriving, it takes no other.
         Choices.tapPlayPause()
         ownPlayPause()
+    }
+
+    /** One-host mode's offer taken for a tapped song or list: those songs start here, past
+     *  the link's routing (core has already made the deliberate start this is). */
+    fun playHere(songs: List<Song>, start: Int, context: String) {
+        val args = playArgs(songs, start, context)
+        args.putLong(AppCommands.PLACE, Choices.take())
+        send(AppCommands.PLAY, args)
     }
 
     /** One-host mode's "Play on this phone": this phone's own player starts here, whatever

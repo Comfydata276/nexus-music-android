@@ -123,8 +123,10 @@ internal class PhoneLink(
     // One-host mode: what the screens read (P25's HostUi), filled from core's HostView.
     private val hostUi = MutableStateFlow<HostUi?>(null)
     override val host = hostUi.asStateFlow()
-    /** Starts this phone's own player here, past the link's routing ("Play on this phone"). */
-    @Volatile var startHere: () -> Unit = {}
+    /** "Play on this phone", past the link's routing: what was tapped (its song ids, the one
+     * to start at, the list's name), or null for this phone's own player. */
+    @Volatile var startHere: (OfferPlay?) -> Unit = {}
+    data class OfferPlay(val songs: List<String>, val index: Int, val context: String)
     private data class Moving(val row: Long, val since: Long)
     @Volatile private var moving: Moving? = null
     @Volatile private var listNote = ""
@@ -367,6 +369,9 @@ internal class PhoneLink(
     fun startTarget(): Long? {
         val route = shown.value?.route ?: return null
         if (route.decide(LinkRouting.Origin.APP, LinkRouting.Input.START).action != LinkRouting.Action.REMOTE_START) return null
+        // One-host mode: a start core sends to the host never falls through to this phone's
+        // player; with the host's place gone it reaches core with no row, which says so.
+        if (oneHost) return target() ?: NO_ROW
         return target() ?: run {
             // A stale app view carries on with this phone as soon as C12 loses the place.
             detachLocal()
@@ -410,12 +415,17 @@ internal class PhoneLink(
         hostUi.value?.let { hostUi.value = it.copy(moving = row, note = "") }
     }
 
-    /** "Play on this phone": core is told first, then this phone's own player starts here. In
-     * stage A that is this phone's own queue, whatever was pressed (design D2 7, weakest 8). */
+    /** "Play on this phone": core takes the offer (a deliberate start here) and says what to
+     * play, which the next turn hands to [startHere]. */
     override fun takeOffer(press: Long) {
-        if (!oneHost || hostUi.value?.trouble == null) return
+        if (!oneHost || hostUi.value?.trouble?.press != press) return
         takeOffer()
-        startHere()
+    }
+
+    /** One-host mode: the line is to close on purpose (the phone's deadline, sign-out, Offline,
+     * the app closed): core's state, saying "leaving", goes to the line first. */
+    fun leaving() {
+        if (oneHost) post(JsonPrimitive("leaving"))
     }
 
     private fun clearHost() {
@@ -434,9 +444,11 @@ internal class PhoneLink(
             shownWire is JsonObject && "held" in shownWire -> HostUi.Shown.HELD
             else -> HostUi.Shown.NOBODY
         }
+        var coreMoving: Long? = null
         fun row(wire: JsonElement?): HostUi.Row? {
             val body = wire as? JsonObject ?: return null
             val key = body.text("handle")?.toLongOrNull() ?: return null
+            if (body["moving"] == JsonPrimitive(true)) coreMoving = coreMoving ?: key
             return HostUi.Row(
                 key, body.text("name").orEmpty(), phone = body.text("kind") == "phone",
                 about = body.text("about").orEmpty(), tappable = body["tappable"] == JsonPrimitive(true),
@@ -444,16 +456,17 @@ internal class PhoneLink(
             )
         }
         val playingOn = row(view["playing_on"])
+        val playOn = (view["play_on"] as? JsonArray).orEmpty().mapNotNull(::row)
+        val notHere = (view["not_here"] as? JsonArray).orEmpty().mapNotNull(::row)
         val words = view.text("trouble").orEmpty()
         if (words != troubleWords) {
             troubleWords = words
             if (words.isNotEmpty()) troublePress++
         }
+        // Core says which row the music is moving to (until it has moved, been refused, or
+        // 30 s); a take to this phone is followed here until this phone is shown the host.
         val going = moving?.takeIf { going ->
-            clock() - going.since < MOVE_SHOWN_MS && when (going.row) {
-                HostUi.HERE -> shownKind != HostUi.Shown.HERE
-                else -> playingOn?.key != going.row
-            }
+            going.row == HostUi.HERE && clock() - going.since < MOVE_SHOWN_MS && shownKind != HostUi.Shown.HERE
         }
         if (going == null) moving = null
         val before = hostUi.value
@@ -470,9 +483,9 @@ internal class PhoneLink(
                 HostUi.HERE, view.text("this_name").orEmpty(), phone = true,
                 about = view.text("this_about").orEmpty(), tappable = view["may_take"] == JsonPrimitive(true),
             ),
-            playOn = (view["play_on"] as? JsonArray).orEmpty().mapNotNull(::row),
-            notHere = (view["not_here"] as? JsonArray).orEmpty().mapNotNull(::row),
-            moving = going?.row,
+            playOn = playOn,
+            notHere = notHere,
+            moving = coreMoving ?: going?.row,
             note = listNote,
             trouble = words.takeIf { it.isNotEmpty() }?.let { HostUi.Trouble(it, view.text("offer").orEmpty(), troublePress) },
             settings = view.text("settings").orEmpty(),
@@ -517,7 +530,20 @@ internal class PhoneLink(
         }
     }
 
+    /** One-host mode: core shows another device as the host (followed or held), so the app's
+     * own presses are not this phone's to play. */
+    private fun hostShown() = hostUi.value?.shown.let { it == HostUi.Shown.THERE || it == HostUi.Shown.HELD }
+
+    /** One-host mode: the view is held (the host away, or this phone's line down): the queue
+     * is not edited from here (the lead's ruling for stage A). */
+    fun heldView(): Boolean = oneHost && hostUi.value?.dim == true
+
     private fun remoteAction(event: JsonElement): Boolean {
+        if (oneHost && hostShown()) {
+            // Consumed even if the press cannot be sent now: core resolves it, never this player.
+            post(event)
+            return true
+        }
         if (target() == null) {
             if (shown.value?.steering != null) detachLocal()
             return false
@@ -642,6 +668,15 @@ internal class PhoneLink(
             effect.obj("host_report")?.let { report ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "report $report")
                 door.report(report)
+            }
+            effect.obj("offer_taken")?.let { taken ->
+                val play = taken.obj("play")?.let { play ->
+                    OfferPlay(
+                        (play["songs"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
+                        play.text("index")?.toIntOrNull() ?: 0, play.text("context").orEmpty(),
+                    )
+                }
+                scope.launch(Dispatchers.Main) { startHere(play) }
             }
             effect.obj("host_stopped")?.let { stopped ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "stopped ${stopped["act"]}")
@@ -859,6 +894,8 @@ internal class PhoneLink(
     companion object {
         /** How long a tapped row shows that the music is moving, at most. */
         private const val MOVE_SHOWN_MS = 20_000L
+        /** A row handle that is no row: a start for a host whose place has gone. */
+        private const val NO_ROW = -2L
         private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."
         private const val HEX = "0123456789abcdef"
         private val INGRESS = JsonPrimitive("ingress")

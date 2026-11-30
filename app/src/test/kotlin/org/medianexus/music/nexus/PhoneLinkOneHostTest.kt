@@ -22,6 +22,10 @@ import org.medianexus.music.ui.link.HostUi
  * what it gives the screens, from the bridge's turn. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhoneLinkOneHostTest {
+    /** The fence is the process's: reopened for the suites that run after. */
+    @org.junit.After
+    fun reopenTheFence() = HostFence.chosen()
+
     private val line = """{"account_generation":1,"line_generation":2}"""
     private val report = Json.parseToJsonElement(
         """{"act":77,"sounding":true,"holding":false,"car":false,"deliberate":false,"leaving":false,"started_at_ms":940}""",
@@ -60,6 +64,8 @@ class PhoneLinkOneHostTest {
         runCurrent()
         assertEquals(listOf(report), reports)
         assertTrue(fenced)
+        // (The fence is the process's: reopened for the other suites.)
+        HostFence.chosen()
 
         val ui = link.host.value!!
         assertEquals(HostUi.Shown.THERE, ui.shown)
@@ -82,11 +88,13 @@ class PhoneLinkOneHostTest {
         runCurrent()
         assertEquals(JsonPrimitive("play_here"), events.last())
 
-        // The offer taken: core is told first, then this phone's own player starts.
-        var started = 0
-        link.startHere = { started++ }
+        // The offer taken for its own press only: core is told, and plays what it hands back.
+        val started = mutableListOf<PhoneLink.OfferPlay?>()
+        link.startHere = { started += it }
+        link.takeOffer(2)
+        runCurrent()
+        assertEquals(JsonPrimitive("play_here"), events.last())
         link.takeOffer(1)
-        assertEquals(1, started)
         runCurrent()
         assertEquals(JsonPrimitive("take_offer"), events.last())
     }
@@ -107,6 +115,7 @@ class PhoneLinkOneHostTest {
         assertNull(link.host.value)
         var started = 0
         link.startHere = { started++ }
+        link.leaving()
         link.choose(5)
         link.takeOffer(1)
         link.clearTrouble()

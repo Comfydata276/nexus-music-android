@@ -563,6 +563,8 @@ class PlaybackService : MediaLibraryService() {
         if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) return
         Choices.take()
         pauseAndStop()
+        // One-host mode: the person closed the app; the line says it is leaving (design D2 4.8).
+        graph.phoneLink?.leaving()
     }
 
     /**
@@ -1603,6 +1605,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun sharingClaimed(shared: org.medianexus.music.sync.NexusQueue, press: org.medianexus.music.sync.NexusQueue.Press?) {
+        org.medianexus.music.nexus.HostFence.chosen()
         queueSharingClaim = null
         shared.claimed(press)
     }
@@ -1624,6 +1627,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
         if (!action.origin.local) return
+        org.medianexus.music.nexus.HostFence.chosen()
         linkSide?.localPress(action)
         queueTaken = null
         if (player.queue.isEmpty) return

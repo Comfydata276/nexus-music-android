@@ -5,12 +5,15 @@ package org.medianexus.music.nexus
  * 4.4), in memory for this run of the app. When the word stops this phone's activation, the
  * link retires it here, on its turn, before the player is stopped; the shared queue's
  * reservation and its checked send then refuse a save whose local choice was made before that
- * retirement. A newer local press saves normally. Nothing here touches the disk, and in steer
- * mode nothing is ever retired, so every save is allowed as before.
+ * retirement. A newer local press saves normally. Every writer of the saved queue asks it at
+ * its last check before sending: the shared queue (NexusQueue, by the choice it saves) and the
+ * music server's saved queue (QueueStep, by [open]). Nothing here touches the disk, and in
+ * steer mode nothing is ever retired, so every save is allowed as before.
  */
 internal object HostFence {
     private val lock = Any()
     private var retirements = 0L
+    private var lifted = 0L
     private val retired = ArrayDeque<Long>()
 
     /** What a local choice is made under: the retirements so far. */
@@ -22,6 +25,12 @@ internal object HostFence {
         retired.addLast(act)
         if (retired.size > KEPT) retired.removeFirst()
     }
+
+    /** A newer choice here (a press, or a command's claim of the queue): saves are allowed again. */
+    fun chosen() = synchronized(lock) { lifted = retirements }
+
+    /** No activation has been retired since the newest choice here. */
+    fun open(): Boolean = synchronized(lock) { lifted == retirements }
 
     /** A choice made under [mark] may still save: no activation has been retired since. */
     fun allows(mark: Long): Boolean = synchronized(lock) { retirements == mark }

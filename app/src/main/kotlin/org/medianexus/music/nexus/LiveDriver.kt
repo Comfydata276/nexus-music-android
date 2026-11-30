@@ -74,6 +74,8 @@ internal class LiveDriver(
     private val whenReaderHasRoom: (() -> Unit) -> Unit = { it() },
     /** The app's one switch (design D2 5.6): one-host mode's line, with the header and reports. */
     private val oneHost: Boolean = false,
+    /** One-host mode: the paused phone's deadline is two seconds away: the link says leaving. */
+    private val leaving: () -> Unit = {},
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -83,6 +85,7 @@ internal class LiveDriver(
     private var wasForeground = false
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
+    private var leaveTimer: ScheduledFuture<*>? = null
     private var updateSequence = 0L
     private var timerSequence = 0L
     private var retiredThrough = 0uL
@@ -131,6 +134,12 @@ internal class LiveDriver(
                 hostReport = QUIET_REPORT
             }
             configured = policy
+            // One-host mode: the leaving notice two seconds before the one deadline (4.8), the
+            // same instant core's line offers it.
+            leaveTimer?.cancel(false)
+            leaveTimer = policy?.until?.takeIf { oneHost && it == current.pausedDeadline }?.let { until ->
+                worker.schedule({ if (configured?.until == until) leaving() }, (until - LEAVE_BEFORE_MILLIS - at).coerceAtLeast(0), MILLISECONDS)
+            }
             if (policy == null) {
                 retire()
                 return
@@ -468,6 +477,7 @@ internal class LiveDriver(
     fun stop() {
         retire()
         timer?.cancel(false)
+        leaveTimer?.cancel(false)
         status.value = null
         reader.shutdownNow()
         writer.shutdownNow()
@@ -477,6 +487,8 @@ internal class LiveDriver(
 
     private companion object {
         const val WRITE_REFRESH_MILLIS = 30_000L
+        /** Core's line offers "leaving" this long before the deadline (C21's `LEAVE_BEFORE_MS`). */
+        const val LEAVE_BEFORE_MILLIS = 2_000L
         /** Core's `LineReport` for a device with nothing playing, until the link hands one over. */
         val QUIET_REPORT = buildJsonObject {
             put("act", JsonNull)

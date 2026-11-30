@@ -152,6 +152,9 @@ enum Event {
     TakeOffer,
     /// One-host mode: the words for a press that did not get through were seen.
     ClearTrouble,
+    /// One-host mode: the line is closed on purpose (the phone's deadline, sign-out, Offline,
+    /// the app closed): the state handed over says "leaving".
+    Leaving,
 }
 
 #[derive(Deserialize)]
@@ -169,13 +172,9 @@ struct Input {
 struct Choice {
     who: Who,
     what: What,
-    /// A person's press here (start, pickup, or a transport command), and when it was made on
-    /// the clock that counts through sleep: what one-host mode times an activation from.
-    #[serde(default)]
-    press: Option<String>,
-    /// Media3's player command number (`Player.COMMAND_*`).
-    #[serde(default)]
-    transport: Option<i64>,
+    /// When a person's press here was made, on the clock that counts through sleep: what
+    /// one-host mode times an activation from. (The press's kind is not read: a press here
+    /// becomes an activation only if the player then starts.)
     #[serde(default)]
     at_ms: Option<u64>,
 }
@@ -340,16 +339,16 @@ struct HostFacts {
 struct HostSide {
     /// The player as the last turn left it: what a change is measured from.
     last: Option<HostFacts>,
-    /// "Play on this phone" taken then: the next local start is deliberate.
+    /// "Play on this phone" taken then: core has made its deliberate activation, and the
+    /// local start that follows is that one, not another.
     offer_taken: Option<u64>,
     /// A person's start press here (Play, a tapped song or list), when it was pressed and when
     /// it was seen: the activation is made when the player starts, which for a tapped song is
     /// a turn or more later.
     pressed: Option<(u64, u64)>,
-    /// A stop the player has not carried out yet (it refused): tried again each turn until
-    /// it is, or a newer activation here replaces it. (A stand-in until core commits a stop
-    /// only once the player has stopped; asked of C22.)
-    stopping: Option<Act>,
+    /// The activation the writer was last fenced for: once per stop, however often the
+    /// player refuses it.
+    fenced: Option<Act>,
 }
 
 pub(crate) struct Phone {
@@ -376,6 +375,10 @@ pub(crate) struct Phone {
     settled_mark: Option<u64>,
     /// One-host mode (the app's switch on); None is today's steer device.
     host: Option<HostSide>,
+    /// One-host mode: the offer just taken, for the app to play.
+    offer: Option<nexus_core::link::device::OfferTaken>,
+    /// One-host mode: hand the line core's leaving state this turn.
+    leaving: bool,
 }
 
 impl Phone {
@@ -384,6 +387,8 @@ impl Phone {
         Self {
             device: one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed)),
             host: one_host.map(|_| HostSide::default()),
+            offer: None,
+            leaving: false,
             preview: None,
             continuing: None,
             continue_result: None,
@@ -509,6 +514,14 @@ impl Phone {
         if !ingress_fault && self.host.is_some() {
             let claim = |line, act| link_latest_claim(machine, line, act);
             staged.extend(self.host_turn(now_ms, pressed_at, act_before, &claim, fence, &mut turn, &mut effects));
+            if let Some(taken) = self.offer.take() {
+                staged.push(json!({"offer_taken": taken}));
+            }
+            // Leave on the app's word and also on Leave (sign-out, Offline): core's state says
+            // `leaving` until the next socket's Ready; asking twice gives the same state.
+            if std::mem::take(&mut self.leaving) && let Some(state) = self.device.host_leave() {
+                staged.push(json!({"host_report": state}));
+            }
         }
         let rows = self.device.rows(now_ms, &authorized);
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
@@ -578,8 +591,9 @@ impl Phone {
         let brief = turn.player.brief();
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
         let next_ms = if self.host.is_some() {
-            let stopping = self.host.as_ref().and_then(|side| side.stopping).map(|_| now_ms.saturating_add(STOP_AGAIN_MS));
-            [next_ms, self.device.host_deadline(), stopping].into_iter().flatten().filter(|at| *at > now_ms).min()
+            // A stop the player has not carried out is tried again on the next turn.
+            let stopping = self.device.host_stop_due(&|line, act| link_latest_claim(machine, line, act)).map(|_| now_ms.saturating_add(STOP_AGAIN_MS));
+            [next_ms, self.device.host_deadline(), self.device.next_deadline_ms(), stopping].into_iter().flatten().filter(|at| *at > now_ms).min()
         } else {
             next_ms
         };
@@ -628,46 +642,37 @@ impl Phone {
     ) -> Vec<Value> {
         let mut staged = Vec::new();
         let Some(side) = self.host.as_mut() else { return staged };
+        if let Some(at) = pressed_at {
+            side.pressed = Some((at, now_ms));
+        }
+        side.pressed = side.pressed.filter(|(_, seen)| now_ms <= seen.saturating_add(PRESS_WAITS_MS));
+        side.offer_taken = side.offer_taken.filter(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS));
         let facts = turn.player.facts();
         // A turn taken while the app has no line (a socket just dropped) is handed no player at
         // all (every capture numbers its queue from 1). Nothing is known of the player then: its
         // facts are not news to the rule, and nothing is stopped without it.
         if facts.queue_number == 0 {
             self.device.host_tick(now_ms);
-            if let Some(at) = pressed_at {
-                side.pressed = Some((at, now_ms));
-            }
             if let Some(state) = self.device.host_report(now_ms) {
                 staged.push(json!({"host_report": state}));
             }
             return staged;
         }
         let now = HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() };
-        // Before the line's first Ready there is no rule to tell (C22 review MUST 2, open): what
-        // the player did meanwhile is kept as a change still to come, and a press waits for it
-        // as long as a press waits at all.
-        if self.device.host_rule().is_none() {
-            if let Some(at) = pressed_at {
-                side.pressed = Some((at, now_ms));
-            }
-            return staged;
-        }
         let before = side.last;
         // A person's press here that set the player going, or started different music while it
         // played (4.1), once the player has started. Next, Previous, a seek and a song ending
-        // are not activations; a command carried out for another device is made one by core
-        // itself, and then the press here has been overtaken.
-        if let Some(at) = pressed_at {
-            side.pressed = Some((at, now_ms));
-        }
-        side.pressed = side.pressed.filter(|(_, seen)| now_ms <= seen.saturating_add(PRESS_WAITS_MS));
+        // are not activations. Core makes the activation itself for a command carried out here,
+        // a take and the offer taken; then the press here has been overtaken, and the offer's
+        // own start is not a second one.
         let core_made = self.device.host_rule().and_then(|rule| rule.act()) != act_before;
         let started = now.playing && before.is_none_or(|before| !before.playing || before.queue_number != now.queue_number);
         if core_made {
             side.pressed = None;
+        } else if started && side.offer_taken.take().is_some() {
+            side.pressed = None;
         } else if started && let Some((at, _)) = side.pressed.take() {
-            let deliberate = side.offer_taken.take().is_some_and(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS));
-            self.device.activated(deliberate, false, at);
+            self.device.activated(false, false, at);
         }
         if before.is_some_and(|before| before.playing) && !now.playing {
             self.device.host_paused();
@@ -679,29 +684,19 @@ impl Phone {
         self.device.host_sounding(facts.playing && facts.sounding_queue == Some(facts.queue_number));
         self.device.host_tick(now_ms);
 
-        // A stop the player refused before: again, unless a newer activation has replaced it.
-        if let Some(act) = side.stopping {
-            if self.device.host_rule().and_then(|rule| rule.act()).is_some() {
-                side.stopping = None;
-            } else if !turn.player.facts().playing
-                || turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody) == Carried::Changed
-            {
-                side.stopping = None;
-                staged.push(json!({"host_stopped": {"act": act, "owner": nexus_core::handover::HANDED}}));
-            }
-        }
-        // The stopping rule, read against the line client's claim record now (4.4). The
-        // writer is fenced first, in memory; the player stops at once; the disk comes after.
-        if let Some(stop) = self.device.host_rule().and_then(|rule| rule.due(claim)) {
-            fence(stop.act);
+        // The stopping rule, read against the line client's claim record now (4.4). The writer
+        // is fenced first, in memory, once for that activation; the player stops at once; the
+        // stop is committed only once the player has stopped (core keeps a refused one due for
+        // the next turn); "handed on" is written to disk only after that.
+        if let Some(due) = self.device.host_stop_due(claim)
+            && side.fenced != Some(due.act)
+        {
+            side.fenced = Some(due.act);
+            fence(due.act);
         }
         if let Some((stop, said)) = self.device.host_turn(turn, claim) {
             effects.extend(said);
-            if turn.player.facts().playing && !stop.holding {
-                side.stopping = Some(stop.act);
-            } else {
-                staged.push(json!({"host_stopped": {"act": stop.act, "owner": nexus_core::handover::HANDED}}));
-            }
+            staged.push(json!({"host_stopped": {"act": stop.act, "owner": nexus_core::handover::HANDED}}));
         }
         let facts = turn.player.facts();
         side.last = Some(HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() });
@@ -833,10 +828,18 @@ impl Phone {
         match event {
             Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
             Event::TakeOffer => {
-                if let Some(side) = self.host.as_mut() {
-                    side.offer_taken = Some(turn.now_ms);
+                // Core makes the deliberate start and says what to play: what was tapped, or
+                // (none) this phone's own player (4.6).
+                if let Some(taken) = self.device.host_take_offer(turn.now_ms) {
+                    if let Some(side) = self.host.as_mut() {
+                        side.offer_taken = Some(turn.now_ms);
+                    }
+                    self.offer = Some(taken);
                 }
-                self.device.host_clear_trouble();
+                Vec::new()
+            }
+            Event::Leaving => {
+                self.leaving = true;
                 Vec::new()
             }
             Event::ClearTrouble => {
@@ -844,7 +847,11 @@ impl Phone {
                 Vec::new()
             }
             Event::QueueViewChanged => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
-            Event::Leave => { self.device.let_go(); Vec::new() }
+            Event::Leave => {
+                self.device.let_go();
+                self.leaving |= self.host.is_some();
+                Vec::new()
+            }
             Event::Takeover { routing, stale, origin, input } => {
                 if let (Some(route), Some(&origin), Some(&input)) =
                     (self.routes.get(routing), ORIGINS.get(origin), INPUTS.get(input))
@@ -1590,7 +1597,7 @@ mod tests {
                 {"who":"here","what":"playing","origin":"app","queue_edit":"move"},
                 {"who":"nobody","what":"playing"}]}"#;
             let input: Input = serde_json::from_str(input).unwrap();
-            assert_eq!(input.choices[1].transport, Some(1));
+            assert_eq!(input.choices[1].at_ms, None);
             assert_eq!(input.choices[0].at_ms, Some(3));
         }
 
@@ -1757,35 +1764,37 @@ mod tests {
         }
 
         #[test]
-        fn a_start_before_the_first_ready_is_reported_once_the_rule_exists() {
+        fn a_start_before_the_first_ready_is_kept_by_core_and_reported_from_its_press() {
             let mut phone = Phone::new(Some(0x5eed));
             let script = Script::new(Vec::new());
             let none = |_: LineId, _: Act| None;
             // A headset's Play starts the app cold: it sounds before the line is up.
-            turn(&mut phone, 1_000, true, Some(990), &none, &script);
-            assert!(phone.device.host_rule().is_none());
+            let (first, _, _) = turn(&mut phone, 1_000, true, Some(990), &none, &script);
             let own = place(1, "Phone", DeviceKind::Phone);
             phone.device.ready(LINE, line::Ready {
                 place: own.place, places: PlaceList::new(vec![own]).unwrap(),
                 revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
             }, 2_000);
-            let (staged, _, _) = turn(&mut phone, 2_100, true, None, &none, &script);
-            assert_eq!(reports(&staged)[0]["started_at_ms"], 990);
-            assert_eq!(reports(&staged)[0]["sounding"], true);
+            let (second, _, _) = turn(&mut phone, 2_100, true, None, &none, &script);
+            let all: Vec<_> = reports(&first).into_iter().chain(reports(&second)).collect();
+            assert_eq!(all.last().unwrap()["started_at_ms"], 990);
+            assert_eq!(all.last().unwrap()["sounding"], true);
         }
 
         #[test]
-        fn the_offer_taken_makes_the_next_local_start_deliberate() {
+        fn with_no_offer_shown_taking_it_does_nothing_and_the_offers_own_start_is_not_a_second_one() {
             let mut phone = phone();
             let script = Script::new(Vec::new());
             let none = |_: LineId, _: Act| None;
             WaitingPhone::turn(500, |turn| phone.act(Event::TakeOffer, None, turn));
-            let (staged, _, _) = turn(&mut phone, 1_000, true, Some(990), &none, &script);
-            assert_eq!(reports(&staged)[0]["deliberate"], true);
-            // Only that one.
-            turn(&mut phone, 1_100, false, Some(1_050), &none, &script);
-            let (staged, _, _) = turn(&mut phone, 1_200, true, Some(1_150), &none, &script);
-            assert_eq!(reports(&staged).last().unwrap()["deliberate"], false);
+            assert!(phone.offer.is_none());
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+            // Core made the offer's deliberate activation; the start that plays it here is it.
+            phone.host.as_mut().unwrap().offer_taken = Some(600);
+            let made = phone.device.activated(true, false, 600).unwrap();
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), Some(made));
+            assert_eq!(phone.device.host_rule().unwrap().state().deliberate, true);
         }
 
         #[test]
