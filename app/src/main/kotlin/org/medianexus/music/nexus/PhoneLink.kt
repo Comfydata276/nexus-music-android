@@ -66,6 +66,7 @@ internal class PhoneLink(
         val lookupFinished: Boolean = false,
         val stamp: WrittenMark? = null,
         val takeover: LinkRouting.Decision? = null,
+        val allowed: () -> Boolean = { true },
     )
 
     private class Mark(val plan: LinkSide.MarkPlan, val valid: AtomicBoolean) {
@@ -347,6 +348,22 @@ internal class PhoneLink(
         if (target() != null && shown.value?.playHereWaiting != true) post(JsonPrimitive("play_here"))
     }
 
+    /** The saved queue's server device ID is the same ID carried in the live roster. */
+    fun continueFrom(device: JsonPrimitive, allowed: () -> Boolean): Boolean {
+        val current = door ?: return false
+        val roster = authority ?: return false
+        val place = roster.peers.singleOrNull { it["device"] == device } ?: return false
+        val peer = JsonObject(mapOf("line" to roster.line, "place" to place.getValue("place"), "device" to device))
+        if (!wanted() || !live(peer) || !allowed()) return false
+        val row = shown.value?.rows.orEmpty().filterIsInstance<JsonObject>()
+            .firstOrNull { it.obj("row")?.obj("peer") == peer }?.obj("row")
+        if (row?.get("ready") == JsonPrimitive(true) && row["playing"] == JsonPrimitive(false)) return false
+        val event = effect("continue_here") { peer.forEach { (key, value) -> put(key, value) } }
+        // Even if the source has not answered its first look, the live path can
+        // ask for the running queue and decline safely when it is unavailable.
+        return enqueue(Turn(event, door = current, allowed = allowed))
+    }
+
     private fun remoteAction(event: JsonElement): Boolean {
         if (target() == null) {
             if (shown.value?.steering != null) detachLocal()
@@ -414,7 +431,11 @@ internal class PhoneLink(
                 put("origin", decision.origin.ordinal)
                 put("input", decision.input.ordinal)
             }
-        } ?: if (wanted() || markTurn) turn.event else LEAVE
+        } ?: when {
+            !wanted() && !markTurn -> LEAVE
+            turn.allowed() -> turn.event
+            else -> INGRESS
+        }
         if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {

@@ -63,7 +63,7 @@ internal class NexusQueue(
     val hasWaiting = pending.asStateFlow()
     private data class Offer(
         val scope: AppScope, val revision: JsonPrimitive, val queue: JsonObject,
-        val slots: List<Song?>, val beforeChoice: LocalChoice,
+        val slots: List<Song?>, val beforeChoice: LocalChoice, val device: JsonPrimitive?,
     )
     @Volatile private var offer: Offer? = null
     @Volatile private var readStarted: Long? = null
@@ -140,8 +140,11 @@ internal class NexusQueue(
                 dismiss()
                 current
             }
+            val allowed = { offerAllowed(held.scope) && Choices.stands(asked) }
+            // A live source owns the move once it is offered to the link. If it leaves
+            // during the handover, do not start a separate saved queue here.
+            if (held.device != null && nexus.continueFrom(held.device, allowed)) return@launch
             record.working {
-                val allowed = { offerAllowed(held.scope) && Choices.stands(asked) }
                 if (!allowed()) return@working null
                 val slots = held.slots.map { it?.takeIf(playable) }
                 val picked = pickup(held.queue, slots) ?: return@working null
@@ -203,12 +206,14 @@ internal class NexusQueue(
                 put("now", now())
                 put("clock", nexus.sharingClockReport(scope) ?: JsonNull)
             } ?: return@withLock null
-            val offeredQueue = (looked["offer"] as? JsonObject)?.get("queue") as? JsonObject
+            val source = looked["offer"] as? JsonObject
+            val device = source?.number("device")
+            val offeredQueue = source?.get("queue") as? JsonObject
             val next = offeredQueue?.let { queue ->
                 val ids = ids(queue) ?: return@let null
                 val found = songs(ids.distinct(), true)
                 val rows = ids.map { found[it]?.takeIf { song -> song.radioUrl.isEmpty() } }
-                Offer(scope, revision, queue, rows, choiceOfQueue)
+                Offer(scope, revision, queue, rows, choiceOfQueue, device)
             }
             val preview = next?.let {
                 val picked = pickup(it.queue, it.slots.map { song -> song?.takeIf(playable) })

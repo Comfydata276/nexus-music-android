@@ -140,6 +140,7 @@ enum Event {
     Add { row: u64, songs: Vec<String>, next: bool },
     Play { row: u64, songs: Vec<String>, start: usize, context: String },
     PlayHere,
+    ContinueHere { line: LineId, place: String, device: u64 },
     FinishWork { work: u64, found: Vec<String> },
     FinishPull { work: u64, found: Vec<String> },
     LookupBusy { work: u64, pull: bool },
@@ -516,6 +517,14 @@ impl Phone {
         self.place_kinds = Some((line, places.as_slice().iter().map(|row| (row.device, row.kind)).collect()));
     }
 
+    fn play_here(&mut self, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        // Two taps can reach the worker before Compose has drawn the waiting button.
+        if self.device.play_here_pending() || self.device.steering().is_none() {
+            return Vec::new();
+        }
+        nonce.map_or_else(Vec::new, |nonce| self.device.play_here(nonce, turn))
+    }
+
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         match event {
             Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
@@ -586,12 +595,20 @@ impl Phone {
                     vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
                 }
             }
-            Event::PlayHere => {
-                // Two taps can reach the worker before Compose has drawn the waiting button.
-                if self.device.play_here_pending() || self.device.steering().is_none() {
+            Event::PlayHere => self.play_here(nonce, turn),
+            Event::ContinueHere { line, place, device } => {
+                let (Some(place), Some(device)) = (PlaceId::from_hex(&place), DeviceId::new(device)) else {
                     return Vec::new();
+                };
+                let peer = LivePeer { line, place, device };
+                let available = (turn.authorized)(peer, turn.now_ms)
+                    && self.device.rows(turn.now_ms, turn.authorized).iter()
+                        .any(|row| row.peer == peer && (!row.ready || row.playing));
+                if available && (self.device.selected_peer() == Some(peer) || self.device.steer(peer, turn)) {
+                    self.play_here(nonce, turn)
+                } else {
+                    vec![LiveEffect::Say(words::NOT_HERE.into())]
                 }
-                nonce.map_or_else(Vec::new, |nonce| self.device.play_here(nonce, turn))
             }
             Event::FinishWork { work, found } => self.work.remove(work).map_or_else(Vec::new, |id| {
                 let library = Available(found.iter().cloned().collect());
