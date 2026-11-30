@@ -32,6 +32,8 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.medianexus.music.AccountGraph.SharingMode
+import org.medianexus.music.BuildConfig
 import org.medianexus.music.Graph
 import org.medianexus.music.R
 import org.medianexus.music.nexus.NexusShown
@@ -110,6 +112,8 @@ internal fun NexusAccount(graph: Graph) {
         }
     }
 
+    KeepInStep(graph)
+
     // ---- Your devices -------------------------------------------------------------------
     SettingHeading(stringResource(R.string.your_devices))
     val devices = shown.devices
@@ -144,6 +148,53 @@ internal fun NexusAccount(graph: Graph) {
     // ---- Change password ----------------------------------------------------------------
     SettingHeading(stringResource(R.string.change_password))
     ChangePassword(graph, shown.password)
+}
+
+@Composable
+private fun KeepInStep(graph: Graph) {
+    if (!org.medianexus.music.sync.InStepBuild.on) return
+    val settings by graph.settings.state.collectAsStateWithLifecycle()
+    val inStep = stringResource(R.string.keep_in_step)
+    // Said under it while this phone's clock disagrees with the server's: what changes here
+    // is kept, and shared once the clock is right.
+    val account by graph.accounts.state.collectAsStateWithLifecycle()
+    val clockWrong by (account?.step?.clockWrong ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
+    val route by (account?.sharingMode ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow(SharingMode.LEGACY)
+    }).collectAsStateWithLifecycle()
+    val refusal by (account?.sharingProfile?.seedRefusal ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    }).collectAsStateWithLifecycle()
+    val blocked by (account?.sharingProfile?.blocked ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow(false)
+    }).collectAsStateWithLifecycle()
+    val mode = if (blocked) SharingMode.BLOCKED else route
+    val words = when (mode) {
+        SharingMode.BLOCKED -> stringResource(R.string.sharing_blocked)
+        SharingMode.OFFLINE -> stringResource(R.string.sharing_offline)
+        SharingMode.BUILD -> stringResource(R.string.sharing_build)
+        SharingMode.HELLO -> stringResource(R.string.sharing_hello)
+        SharingMode.UNAVAILABLE -> stringResource(R.string.sharing_unavailable)
+        SharingMode.LEGACY -> if (settings.sync) {
+            if (BuildConfig.NEXUS_LIVE && refusal != null) refusal.orEmpty()
+            else if (clockWrong) stringResource(R.string.keep_in_step_clock) else ""
+        } else ""
+        SharingMode.NEXUS -> ""
+    }
+    val recordNotice by (account?.sharingRecordNotice ?: androidx.compose.runtime.remember {
+        kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    }).collectAsStateWithLifecycle()
+    val waiting = when (recordNotice) {
+        "clock" -> stringResource(R.string.keep_in_step_clock)
+        "future_edit" -> stringResource(R.string.sharing_held_future)
+        "account_full" -> stringResource(R.string.sharing_held_full)
+        "before_horizon" -> stringResource(R.string.sharing_held_older)
+        else -> ""
+    }
+    val detail = if (mode == SharingMode.LEGACY) R.string.keep_in_step_detail else R.string.keep_in_step_nexus_detail
+    SettingRow(inStep, listOf(stringResource(detail), words, waiting).filter { it.isNotBlank() }.joinToString(" ")) {
+        Toggle(settings.sync, { on -> graph.settings.update { it.copy(sync = on) } }, inStep)
+    }
 }
 
 /**
