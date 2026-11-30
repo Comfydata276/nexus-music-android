@@ -99,7 +99,7 @@ fun NowPlaying(onClose: () -> Unit) {
     val preview = snapshot?.previewSong
     val remote = snapshot?.remote.takeUnless { preview != null }
     val transportWaiting = snapshot?.transportWaiting == true
-    val awaitingFull = preview != null || snapshot?.awaitingFull == true
+    val awaitingFull = snapshot?.awaitingFull == true
     val localSong by player.song.collectAsStateWithLifecycle()
     val localQueue by player.queue.collectAsStateWithLifecycle()
     val song = if (snapshot?.steering != null) preview ?: remote?.song else localSong
@@ -210,7 +210,7 @@ fun NowPlaying(onClose: () -> Unit) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     if (awaitingFull) {
                         Column(Modifier.width(360.dp).padding(horizontal = 24.dp)) {
-                            TransportControls(false, false, Repeat.OFF, canPrevious = true, waiting = transportWaiting)
+                            TransportControls(false, false, Repeat.OFF, canPrevious = true, waiting = transportWaiting, modesEnabled = false)
                         }
                     } else {
                         BasicText(stringResource(R.string.nothing_playing), style = Theme.type.section.copy(color = colors.muted))
@@ -350,7 +350,7 @@ private fun ColumnScope.Controls(
         overflow = TextOverflow.Ellipsis,
     )
     if (!awaitingFull) SeekBar(remote)
-    TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting)
+    TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting, modesEnabled = !awaitingFull)
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         SleepButton()
@@ -361,7 +361,9 @@ private fun ColumnScope.Controls(
 }
 
 @Composable
-private fun TransportControls(playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean, waiting: Boolean) {
+private fun TransportControls(
+    playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean, waiting: Boolean, modesEnabled: Boolean,
+) {
     val player = LocalUi.current.player
     val colors = Theme.colors
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -370,6 +372,7 @@ private fun TransportControls(playing: Boolean, shuffle: Boolean, repeat: Int, c
             stringResource(if (shuffle) R.string.shuffle_off else R.string.shuffle),
             { player.setShuffle(!shuffle) },
             active = shuffle,
+            enabled = modesEnabled,
             iconSize = 24.dp,
         )
         IconButton(R.drawable.ic_prev_fill, stringResource(R.string.previous), player::previous, tint = colors.text, iconSize = 30.dp, modifier = Modifier.size(56.dp), enabled = canPrevious)
@@ -386,6 +389,7 @@ private fun TransportControls(playing: Boolean, shuffle: Boolean, repeat: Int, c
             ),
             player::cycleRepeat,
             active = repeat != Repeat.OFF,
+            enabled = modesEnabled,
             iconSize = 24.dp,
         )
     }

@@ -48,7 +48,7 @@ internal class PhoneLink(
         val route = LinkRouting.read(wire, live, remote?.handle)
         val away get() = wire.text("away").orEmpty()
         val steeringStatus get() = if (live) wire.text("steering_status").orEmpty() else away
-        val awaitingFull get() = controlsRemote && remote == null
+        val awaitingFull get() = previewSong != null || controlsRemote && remote == null
         val playHereWaiting get() = controlsRemote && wire["play_here_waiting"] == JsonPrimitive(true)
         val transportWaiting get() = controlsRemote && (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true))
         val selected get() = wire.obj("selected")

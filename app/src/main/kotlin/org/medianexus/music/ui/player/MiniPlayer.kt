@@ -66,7 +66,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
     val snapshot = linkSnapshot()
     val preview = snapshot?.previewSong
     val remote = snapshot?.remote.takeUnless { preview != null }
-    val awaitingFull = preview != null || snapshot?.awaitingFull == true
+    val awaitingFull = snapshot?.awaitingFull == true
     val waiting = snapshot?.transportWaiting == true
     val now = if (snapshot?.steering != null) preview ?: remote?.song else song
     if (now == null && !awaitingFull) {

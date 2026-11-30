@@ -2,15 +2,27 @@ package org.medianexus.music.playback
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.store.Settings
 
 class SteeredProjectionTest {
+    @Test
+    fun previewDisablesTrackSpecificControlsEvenWhenAnEarlierFullIsKept() {
+        val base = mapOf("controls_remote" to JsonPrimitive(true), "remote" to view(stale = false))
+        val preview = JsonObject(mapOf("id" to JsonPrimitive("next"), "title" to JsonPrimitive("Next track")))
+        assertFalse(PhoneLink.Snapshot(JsonObject(base), null).awaitingFull)
+        assertTrue(PhoneLink.Snapshot(JsonObject(base + ("remote_preview" to preview)), null).awaitingFull)
+        assertTrue(PhoneLink.Snapshot(JsonObject(base - "remote"), null).awaitingFull)
+        assertFalse(PhoneLink.Snapshot(JsonObject(emptyMap()), null).awaitingFull)
+    }
+
     @Test
     fun thePendingPlayButtonAndConfirmedSoundAreIndependent() {
         val state = requireNotNull(Steered.read(view(stale = false)))
