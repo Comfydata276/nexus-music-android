@@ -72,7 +72,7 @@ internal class PhoneLink(
         val continuation: ContinuePress? = null,
     )
 
-    internal enum class ContinueResult { SENT, PICKUP, DECLINED, CANCELLED }
+    internal enum class ContinueResult { MOVED, PICKUP, DECLINED, CANCELLED }
 
     private class ContinuePress(val number: Long, val allowed: () -> Boolean) {
         val result = CompletableDeferred<ContinueResult>()
@@ -367,8 +367,7 @@ internal class PhoneLink(
     suspend fun continueFrom(device: JsonPrimitive, allowed: () -> Boolean): ContinueResult {
         if (!allowed()) return ContinueResult.CANCELLED
         val current = door
-        val peer = continuePeer(device)
-        if (current == null || peer == null) {
+        if (current == null) {
             detachLocal()
             return ContinueResult.PICKUP
         }
@@ -377,7 +376,7 @@ internal class PhoneLink(
         try {
             val event = effect("continue_here") {
                 put("press", press.number)
-                peer.forEach { (key, value) -> put(key, value) }
+                put("device", device)
             }
             if (!enqueue(Turn(event, door = current, allowed = allowed, continuation = press))) {
                 return ContinueResult.CANCELLED
@@ -392,18 +391,6 @@ internal class PhoneLink(
             if (!press.result.isCompleted) {
                 enqueue(Turn(effect("cancel_continue") { put("press", press.number) }, door = current))
             }
-        }
-    }
-
-    private fun continuePeer(device: JsonPrimitive): JsonObject? {
-        val roster = authority ?: return null
-        val place = roster.peers.singleOrNull { it["device"] == device } ?: return null
-        val peer = JsonObject(mapOf("line" to roster.line, "place" to place.getValue("place"), "device" to device))
-        if (!wanted() || !live(peer)) return null
-        val row = shown.value?.rows.orEmpty().filterIsInstance<JsonObject>()
-            .firstOrNull { it.obj("row")?.obj("peer") == peer }?.obj("row")
-        return peer.takeUnless {
-            row?.get("ready") == JsonPrimitive(true) && row["playing"] == JsonPrimitive(false)
         }
     }
 
@@ -528,7 +515,7 @@ internal class PhoneLink(
             effect.obj("continued")?.let { body ->
                 val press = continuing.get()?.takeIf { it.number == body.text("press")?.toLongOrNull() } ?: return@let
                 val result = when (body.text("result")) {
-                    "sent" -> ContinueResult.SENT
+                    "moved" -> ContinueResult.MOVED
                     "pickup" -> ContinueResult.PICKUP
                     "cancelled" -> ContinueResult.CANCELLED
                     else -> ContinueResult.DECLINED

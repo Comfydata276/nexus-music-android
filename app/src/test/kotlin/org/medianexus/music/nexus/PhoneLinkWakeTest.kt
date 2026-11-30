@@ -104,13 +104,12 @@ class PhoneLinkWakeTest {
         link.open(1, {}, {})
         val line = """{"account_generation":1,"line_generation":2}"""
         link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[{"device":8,"place":"fixture"}]}}}"""))
-        assertEquals(PhoneLink.ContinueResult.PICKUP, link.continueFrom(JsonPrimitive(7)) { true })
         assertEquals(PhoneLink.ContinueResult.CANCELLED, link.continueFrom(JsonPrimitive(8)) { false })
         val turned = async { link.continueFrom(JsonPrimitive(8)) { true } }
         runCurrent()
         assertEquals(PhoneLink.ContinueResult.DECLINED, turned.await())
         assertEquals(JsonPrimitive(8), events.single()["device"])
-        assertEquals(JsonPrimitive("fixture"), events.single()["place"])
+        assertEquals(setOf("press", "device"), events.single().keys)
     }
 
     @Test

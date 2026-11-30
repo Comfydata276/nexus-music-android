@@ -146,7 +146,7 @@ internal class NexusQueue(
                 if (offer?.let { it.scope == held.scope && it.revision == held.revision } == true) dismiss()
             }
             when (nexus.continueFrom(held.device, allowed)) {
-                ContinueResult.SENT -> { finished(); return@launch }
+                ContinueResult.MOVED -> { finished(); return@launch }
                 ContinueResult.PICKUP -> Unit
                 ContinueResult.DECLINED, ContinueResult.CANCELLED -> return@launch
             }
