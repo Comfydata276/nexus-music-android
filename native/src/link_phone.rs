@@ -1949,6 +1949,61 @@ mod tests {
             }
         }
 
+        /// The two-step stop while the car connects (P24, brief item 5): the stop is handed to
+        /// the player, the car connects before the player has stopped. The begun stop is never
+        /// cancelled; the car's report does not claim the stopped music; it is committed once
+        /// when the player stops and never restarts; a new Play in the car is a new start.
+        #[test]
+        fn a_two_step_stop_is_not_undone_by_the_car_connecting_and_a_new_car_play_is_a_new_start() {
+            let mut phone = phone();
+            let none = |_: LineId, _: Act| None;
+            let script = Script::new(Vec::new());
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+            let moved = Cell::new(0);
+            let stopping = |now_ms: u64, phone: &mut Phone, playing: bool, pressed: Option<u64>| {
+                let apply = |command: &Command, _: &Ready, _, _, _| {
+                    assert_eq!(*command, Command::Moved, "only the stop is applied");
+                    moved.set(moved.get() + 1);
+                    Some(ApplyResult { changed: 1, player: state(true) })
+                };
+                let mut player = Player { state: state(playing), apply: &apply };
+                let mut effects = Vec::new();
+                let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
+                let before = phone.device.host_rule().and_then(|rule| rule.act());
+                phone.host_turn(now_ms, pressed, before, &claim, &|_: Option<Act>| {}, &mut live, &mut effects)
+            };
+            // Handed over and taken; the player still plays.
+            let staged = stopping(1_200, &mut phone, true, None);
+            assert!(stopped(&staged).is_empty());
+            assert_eq!(moved.get(), 1);
+            // The car connects before the player has stopped.
+            car(&mut phone, true, 1_250, 1, 1_250);
+            let staged = stopping(1_300, &mut phone, true, None);
+            assert!(stopped(&staged).is_empty());
+            assert_eq!(moved.get(), 1, "the begun stop is neither sent again nor cancelled");
+            for report in reports(&staged) {
+                assert_eq!(report["car"], true);
+                assert!(report["act"] != act.get() || report["sounding"] == false && report["holding"] == false,
+                    "the car's report does not claim the music being stopped: {report}");
+            }
+            // The player has stopped: committed once; the same music is not started again.
+            let staged = stopping(1_400, &mut phone, false, None);
+            assert_eq!(stopped(&staged), vec![act.get()]);
+            assert!(phone.device.host_retired(act));
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+            assert!(reports(&staged).iter().all(|report| report["act"] != act.get()));
+            // A new Play in the car: a new start, reported sounding in the car.
+            let staged = stopping(2_000, &mut phone, true, Some(1_990));
+            let new = phone.device.host_rule().unwrap().act().expect("a new activation");
+            assert_ne!(new, act);
+            let report = reports(&staged)[0];
+            assert_eq!((report["act"].clone(), report["sounding"].clone(), report["car"].clone()), (json!(new.get()), json!(true), json!(true)));
+            assert_eq!(moved.get(), 1);
+        }
+
         #[test]
         fn a_new_activation_with_no_gap_in_the_sound_is_reported_sounding_at_once() {
             let mut phone = phone();
