@@ -97,10 +97,12 @@ internal fun NexusAccount(graph: Graph) {
     val liveSupported by nexus.liveSupported.collectAsStateWithLifecycle()
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
-    if (!settings.offline) SharingStatus(graph, status)
+    // (One-host mode: linking off at the server is said by core's line below, not twice.)
+    if (!settings.offline) SharingStatus(graph, status?.takeUnless { org.medianexus.music.ui.link.oneHost && it.state == "unsupported" })
     if (org.medianexus.music.ui.link.oneHost) {
-        val host = org.medianexus.music.ui.link.LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value
-        org.medianexus.music.ui.link.HostSettingsLine(host?.settings.orEmpty())
+        // Core's words, kept with no line too: linking off at the server opens none (X6 fault 6).
+        val line = org.medianexus.music.ui.link.LocalHostLink.current?.settingsLine?.collectAsStateWithLifecycle()?.value
+        org.medianexus.music.ui.link.HostSettingsLine(line.orEmpty())
     }
     if (graph.phoneLink != null && liveSupported) {
         val volume = stringResource(R.string.link_volume_permission)

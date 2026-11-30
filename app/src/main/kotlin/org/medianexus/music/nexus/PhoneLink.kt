@@ -237,6 +237,8 @@ internal class PhoneLink(
         shown.value = null
         clearHost()
         HostNames.forget()
+        settings.value = ""
+        shownStatus = null
         drained()
     }
 
@@ -334,6 +336,21 @@ internal class PhoneLink(
 
     fun wake() {
         if (ready()) wakeIngress()
+    }
+
+    /** One-host mode: Settings' muted line, from core's view (linking off, a server that
+     *  cannot judge), kept even while there is no line. */
+    private val settings = kotlinx.coroutines.flow.MutableStateFlow("")
+    override val settingsLine = settings.asStateFlow()
+
+    @Volatile private var shownStatus: String? = null
+
+    /** One-host mode: the line client's status as the driver shows it; core words Settings'
+     *  line from it, so a change takes a turn at once, line or none. */
+    fun lineStatus(state: String?) {
+        if (!oneHost || shownStatus == state) return
+        shownStatus = state
+        wakeIngress()
     }
 
     /** One-host mode: the car connected or went; a turn hands it to core at once. */
@@ -647,6 +664,7 @@ internal class PhoneLink(
             put("now_ms", clock())
             put("event", event)
             put("player", snapshot)
+            if (oneHost) shownStatus?.let { put("line_status", it) }
             if (oneHost) car()?.let { seen ->
                 put("car", buildJsonObject {
                     put("connected", seen.connected)
@@ -820,6 +838,11 @@ internal class PhoneLink(
         // in flight across sign-out, or the leave it queues, does not bring the old account's
         // host view back.)
         if (oneHost && ready() && fence.get() == oldFence && wanted() && detaching.get() == null) next?.host?.let(::publishHost)
+        // Settings' line needs no line: with linking off at the server none ever opens.
+        if (oneHost && fence.get() == oldFence) {
+            if (!wanted()) settings.value = ""
+            else out.obj("snapshot")?.let { settings.value = it.obj("host")?.text("settings").orEmpty() }
+        }
         offerStart?.invoke()
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }

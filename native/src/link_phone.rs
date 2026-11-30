@@ -171,6 +171,25 @@ struct Input {
     /// five seconds of a disconnect; nothing here does.
     #[serde(default)]
     car: Option<CarSeen>,
+    /// One-host mode: the line client's status as last shown (C25), for Settings' line.
+    #[serde(default)]
+    line_status: Option<String>,
+}
+
+/// The line client's status as the app's driver shows it (its `show` effect, snake case).
+fn line_status_of(text: &str) -> Option<nexus_core::nexus::client::LineStatus> {
+    use nexus_core::nexus::client::LineStatus::*;
+    Some(match text {
+        "disabled" => Disabled,
+        "unsupported" => Unsupported,
+        "offline" => Offline,
+        "away" => Away,
+        "opening" => Opening,
+        "ready" => Ready,
+        "unavailable" => Unavailable,
+        "reopening" => Reopening,
+        _ => return None,
+    })
 }
 
 /// The car's connection as the app last saw it change. `changes` counts every change since
@@ -432,9 +451,12 @@ impl Phone {
     }
 
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, line_status } = input;
         if let Some(car) = car {
             self.car(car, now_ms);
+        }
+        if let Some(status) = line_status.as_deref().and_then(line_status_of) {
+            self.device.host_line_status(status);
         }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
@@ -2135,6 +2157,18 @@ mod tests {
 
         fn in_car(phone: &Phone) -> bool {
             phone.device.host_rule().unwrap().in_car()
+        }
+
+        #[test]
+        fn settings_say_the_server_has_linking_off_from_the_lines_status() {
+            // X6 fault 6: the status the driver shows reaches core, and the view says it.
+            let mut phone = phone();
+            let input = r#"{"machine":1,"now_ms":5,"event":"tick","player":{},"nonces":[],"line_status":"unsupported"}"#;
+            let input: Input = serde_json::from_str(input).unwrap();
+            let apply = |_: &Command, _: &Ready, _, _, _, _| None;
+            let out = phone.turn(input, &apply, &|_: Act, _: bool| {});
+            assert_eq!(out.snapshot["host"]["settings"],
+                "Your Nexus server has device linking switched off. Each device plays by itself.");
         }
 
         #[test]

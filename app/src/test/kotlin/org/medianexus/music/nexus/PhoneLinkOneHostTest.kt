@@ -100,6 +100,32 @@ class PhoneLinkOneHostTest {
     }
 
     @Test
+    fun settingsLineComesFromCoreEvenWithNoLine() = runTest {
+        // X6 fault 6: linking switched off at the server, so no line ever opens; the status the
+        // driver shows still reaches core, and Settings shows core's words.
+        val inputs = mutableListOf<JsonObject>()
+        val off = "Your Nexus server has device linking switched off. Each device plays by itself."
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                inputs += input
+                buildJsonObject { put("snapshot", buildJsonObject {
+                    put("host", buildJsonObject { put("settings", if (input["line_status"] == JsonPrimitive("unsupported")) off else "") })
+                }) }
+            },
+            oneHost = true)
+        link.open(1, {}, {})
+        link.lineStatus("unsupported")
+        runCurrent()
+        assertEquals(JsonPrimitive("unsupported"), inputs.last()["line_status"])
+        assertEquals(off, link.settingsLine.value)
+        assertNull(link.host.value)
+        link.lineStatus("ready")
+        runCurrent()
+        assertEquals("", link.settingsLine.value)
+    }
+
+    @Test
     fun theRostersNamesNameTheQuietRowsDeviceOnlyForItsOwnAccount() = runTest {
         val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
             clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
