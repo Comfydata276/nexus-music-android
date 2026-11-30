@@ -38,6 +38,9 @@ struct Machine {
 struct LinkMachine {
     inbox: Inbox,
     phone: OnceLock<Arc<Mutex<Phone>>>,
+    /// The app's one switch (design D2 5.6): `Some(seed)` makes a one-host device, None
+    /// today's steer device.
+    one_host: Option<u64>,
 }
 
 fn machines() -> &'static Mutex<HashMap<u64, Machine>> {
@@ -54,8 +57,14 @@ pub(crate) fn take_link_ingress(machine: u64) -> Result<VecDeque<Ingress>, ()> {
 }
 
 pub(crate) fn link_phone(machine: u64) -> Option<Arc<Mutex<Phone>>> {
-    Some(machines().lock().ok()?.get(&machine)?.link.as_ref()?.phone
-        .get_or_init(|| Arc::new(Mutex::new(Phone::new()))).clone())
+    let all = machines().lock().ok()?;
+    let link = all.get(&machine)?.link.as_ref()?;
+    Some(link.phone.get_or_init(|| Arc::new(Mutex::new(Phone::new(link.one_host)))).clone())
+}
+
+/// C21's claim record for the stopping rule, read at the player's turn (`line_latest_claim`).
+pub(crate) fn link_latest_claim(machine: u64, line: nexus_core::nexus::client::LineId, act: nexus_core::nexus::line::Act) -> Option<u64> {
+    machines().lock().ok()?.get(&machine)?.client.line_latest_claim(line, act)
 }
 
 pub(crate) fn link_authorized(machine: u64, peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
@@ -68,14 +77,23 @@ pub(crate) fn link_authorized(machine: u64, peer: nexus_core::link::device::Live
 struct MachineIn {
     #[serde(default)]
     link: bool,
+    /// One-host mode, with this run's random seed for activations (16 hex digits). Absent:
+    /// steer mode, as before.
+    #[serde(default)]
+    one_host: Option<String>,
 }
 
 /// A new machine: its number.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_nexusMachine<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
     call_private(env, input, |given: MachineIn| {
+        let one_host = match given.one_host.as_deref() {
+            None => None,
+            Some(seed) => Some(u64::from_str_radix(seed, 16).ok().filter(|_| seed.len() == 16).ok_or(REFUSED)?),
+        };
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine { client: Client::default(), link: given.link.then(|| LinkMachine { inbox: Inbox::default(), phone: OnceLock::new() }) });
+        let link = given.link.then(|| LinkMachine { inbox: Inbox::new(one_host.is_some()), phone: OnceLock::new(), one_host });
+        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine { client: Client::default(), link });
         Ok(number)
     })
 }
@@ -105,9 +123,9 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let answer = machine.client.call_json(call.get().as_bytes());
         let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
         parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
-        let wake_link = parsed["line"]["effects"].as_array().is_some_and(|effects|
-            effects.iter().any(|effect| ["ready", "places", "dispatch", "delivery", "cancel"].iter().any(|key| effect.get(key).is_some()))
-        ) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
+        let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
+            effects.iter().filter_map(|effect| effect.as_object()).any(|effect| effect.keys().any(|key| link.inbox.wakes(key)))
+        )) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
         if wake_link {
             parsed["link_ready"] = true.into();
             if machine.link.as_ref().is_some_and(|link| link.inbox.pause_reader()) {

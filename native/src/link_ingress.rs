@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nexus_core::{
-    link::{bind::MarkedPeer, device::LivePeer, message::LiveState},
+    link::{bind::MarkedPeer, device::LivePeer, host::Heard, message::LiveState},
     nexus::{
-        client::LineId,
+        client::{HostLineEffect, LineId, LineJudging},
         line::{PeerKind, PlaceList, Ready, Reply, ServerFrame},
     },
 };
@@ -19,6 +19,8 @@ pub(crate) enum Ingress {
     Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
+    /// One-host mode only: what the line hands up for the rule (C21's `HostLineEffect`).
+    Host(Heard),
 }
 
 #[derive(Deserialize)]
@@ -29,6 +31,40 @@ enum WireEffect<'a> {
     Dispatch { line: LineId, #[serde(borrow)] peer: &'a RawValue },
     Delivery { line: LineId, #[serde(borrow)] reply: &'a RawValue },
     Cancel { line: LineId },
+}
+
+/// C21's host effect as core writes it, read back strictly: every field, nothing else.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum HostWire<'a> {
+    Judging { line: LineId, status: JudgingWire },
+    Word { line: LineId, #[serde(borrow)] word: &'a RawValue },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JudgingWire {
+    Waiting,
+    Judging,
+    Unsupported,
+}
+
+impl HostWire<'_> {
+    /// None for what the rule does not hear (Waiting comes with Ready; Judging with the word).
+    fn heard(self) -> Result<Option<Heard>, ()> {
+        let effect = match self {
+            Self::Judging { line, status } => HostLineEffect::Judging { line, status: match status {
+                JudgingWire::Waiting => LineJudging::Waiting,
+                JudgingWire::Judging => LineJudging::Judging,
+                JudgingWire::Unsupported => LineJudging::Unsupported,
+            } },
+            Self::Word { line, word } => match ServerFrame::read(format!(r#"{{"host":{}}}"#, word.get()).as_bytes()) {
+                Ok(ServerFrame::Host(word)) => HostLineEffect::Word { line, word },
+                _ => return Err(()),
+            },
+        };
+        Ok(Heard::from_line(effect))
+    }
 }
 
 #[derive(Deserialize)]
@@ -91,10 +127,23 @@ impl WireEffect<'_> {
 pub(crate) struct Inbox {
     marked: VecDeque<Ingress>,
     fault: bool,
+    /// One-host mode: the line's host effects are taken, strictly. In steer mode they are
+    /// passed over as every other effect this inbox does not carry (core sends none there).
+    one_host: bool,
 }
 
 impl Inbox {
     const CAPACITY: usize = 16;
+
+    pub(crate) fn new(one_host: bool) -> Self {
+        Self { one_host, ..Self::default() }
+    }
+
+    /// The effect names that wake the player worker.
+    pub(crate) fn wakes(&self, kind: &str) -> bool {
+        matches!(kind, "ready" | "places" | "dispatch" | "delivery" | "cancel") || self.one_host && kind == "host"
+    }
+
     const READ_WATERMARK: usize = 12;
 
     pub(crate) fn pause_reader(&self) -> bool {
@@ -119,11 +168,18 @@ impl Inbox {
         let mut changed = false;
         for effect in line.effects {
             let Some((kind, body)) = effect.into_iter().next() else { return Err(()); };
-            if !matches!(kind, "ready" | "places" | "dispatch" | "delivery" | "cancel") {
+            if !self.wakes(kind) {
                 continue;
             }
-            let effect = format!(r#"{{"{kind}":{}}}"#, body.get());
-            let marked = serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked()?;
+            let marked = if kind == "host" {
+                match serde_json::from_str::<HostWire>(body.get()).map_err(|_| ())?.heard()? {
+                    Some(heard) => Ingress::Host(heard),
+                    None => continue,
+                }
+            } else {
+                let effect = format!(r#"{{"{kind}":{}}}"#, body.get());
+                serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked()?
+            };
             if matches!((&marked, self.marked.back()),
                 (Ingress::Places { line: next, .. }, Some(Ingress::Places { line: previous, .. })) if next == previous)
             {
@@ -151,6 +207,7 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_core::link::host::Heard;
 
     const CANCEL: &str = r#"{"cancel":{"line":{"account_generation":1,"line_generation":2}}}"#;
     const DELIVERY: &str = r#"{"delivery":{"line":{"account_generation":1,"line_generation":2},"reply":{"to":"01010101010101010101010101010101","nonce":"02020202020202020202020202020202","delivery":"not_delivered"}}}"#;
@@ -190,5 +247,40 @@ mod tests {
         assert!(inbox.pause_reader());
         assert_eq!(inbox.take().unwrap().len(), Inbox::READ_WATERMARK);
         assert!(!inbox.pause_reader());
+    }
+
+    const WORD: &str = r#"{"host":{"word":{"line":{"account_generation":1,"line_generation":2},"word":{"n":3,"device":7,"act":9,"away":false,"car":false,"seen":1}}}}"#;
+
+    #[test]
+    fn one_host_reads_the_lines_host_effects_strictly() {
+        let mut inbox = Inbox::new(true);
+        let unsupported = r#"{"host":{"judging":{"line":{"account_generation":1,"line_generation":2},"status":"unsupported"}}}"#;
+        let judging = r#"{"host":{"judging":{"line":{"account_generation":1,"line_generation":2},"status":"judging"}}}"#;
+        let output = format!(r#"{{"line":{{"effects":[{judging},{WORD},{unsupported}]}}}}"#);
+        assert!(inbox.mark(output.as_bytes()));
+        let mut taken = inbox.take().unwrap();
+        assert!(matches!(taken.pop_front(), Some(Ingress::Host(Heard::Word { word, .. })) if word.n == 3 && word.seen == 1));
+        assert!(matches!(taken.pop_front(), Some(Ingress::Host(Heard::NotJudging(_)))));
+        assert!(taken.is_empty());
+
+        for bad in [
+            WORD.replace(r#""seen":1"#, r#""seen":1,"extra":0"#),
+            WORD.replace(r#""act":9"#, r#""act":0"#),
+            WORD.replace(r#""device":7,"#, ""),
+            WORD.replace(r#""word":{"line""#, r#""word":{"more":1,"line""#),
+            r#"{"host":{"judging":{"line":{"account_generation":1,"line_generation":2},"status":"maybe"}}}"#.into(),
+        ] {
+            let mut inbox = Inbox::new(true);
+            inbox.mark(format!(r#"{{"line":{{"effects":[{bad}]}}}}"#).as_bytes());
+            assert!(inbox.take().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn steer_mode_passes_host_effects_over_as_before() {
+        let mut inbox = Inbox::new(false);
+        assert!(!inbox.wakes("host"));
+        assert!(!inbox.mark(format!(r#"{{"line":{{"effects":[{WORD}]}}}}"#).as_bytes()));
+        assert!(inbox.take().unwrap().is_empty());
     }
 }

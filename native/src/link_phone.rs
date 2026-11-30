@@ -12,6 +12,7 @@ use nexus_core::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
         command::Command,
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready},
+        host::{Pressed as HostPressed, Route},
         message::{Full, Handed, LiveAsk, LiveState, SPEAKS, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
@@ -19,14 +20,14 @@ use nexus_core::{
         view::{PhoneAction, PhoneInput, PhoneOrigin, PhoneRouting, Press, RemoteView},
         words::{self, Here},
     },
-    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{ClientFrame, Nonce, PeerKind, PlaceId, PlaceList}},
+    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{Act, ClientFrame, Nonce, PeerKind, PlaceId, PlaceList}},
     requests::{AlbumRef, Library, SongRef},
     ways::{Ways, What, Who},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{call_private, client::{link_authorized, link_phone, take_link_ingress}, link_ingress::Ingress};
+use crate::{call_private, client::{link_authorized, link_latest_claim, link_phone, take_link_ingress}, link_ingress::Ingress};
 
 const UNAVAILABLE: &str = "The phone's link turn could not be completed.";
 
@@ -147,6 +148,10 @@ enum Event {
     LookupBusy { work: u64, pull: bool },
     PrepareMark { mark: u64, previous: Option<String> },
     MarkFinished { mark: u64, written: bool },
+    /// One-host mode: "Play on this phone" taken. The local start that follows is deliberate.
+    TakeOffer,
+    /// One-host mode: the words for a press that did not get through were seen.
+    ClearTrouble,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +169,14 @@ struct Input {
 struct Choice {
     who: Who,
     what: What,
+    /// A person's press here (start, pickup, or a transport command), and when it was made on
+    /// the clock that counts through sleep: what one-host mode times an activation from.
+    #[serde(default)]
+    press: Option<String>,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    at_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -242,6 +255,29 @@ fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
     ORIGINS.map(|origin| INPUTS.map(|input| action_code(routing, origin, input)))
 }
 
+/// One-host mode: the same table, filled from core's routing (design D2 4.6, 3.1). The app's
+/// own presses go where core says: a start to the host or here, a control to the host, here,
+/// or nowhere while the view is held. The notification, the lock screen, a headset and the
+/// other system callers act on the phone's own player, as today. A view the app already
+/// knows is stale disables the controls and starts a tapped song here.
+fn host_actions(device: &LiveDevice, stale: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+    let song = device.host_route(HostPressed::Song);
+    let transport = device.host_route(HostPressed::Transport);
+    ORIGINS.map(|origin| INPUTS.map(|input| {
+        let start = matches!(input, PhoneInput::Start | PhoneInput::ResumeProbe);
+        match (origin, start) {
+            (PhoneOrigin::App, true) if !stale && matches!(song, Some(Route::Host(_))) => 2,
+            (PhoneOrigin::App, false) if stale => 4,
+            (PhoneOrigin::App, false) => match transport {
+                Some(Route::Host(_)) => 1,
+                Some(Route::Disabled) => 4,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }))
+}
+
 struct RemotePreview {
     peer: LivePeer,
     order: (u64, u64, u64),
@@ -282,6 +318,32 @@ struct ContinueMove {
     cancelled: bool,
 }
 
+/// How long after "Play on this phone" is taken its local start counts as that choice.
+const OFFER_TAKEN_MS: u64 = 3_000;
+/// How soon a stop the player refused is tried again.
+const STOP_AGAIN_MS: u64 = 250;
+
+#[derive(Clone, Copy)]
+struct HostFacts {
+    queue_number: u64,
+    playing: bool,
+    has_song: bool,
+}
+
+/// One-host mode's own bookkeeping beside the device (design D2 4.1, 4.4). What is decided
+/// is core's; this only turns the player's facts into the rule's inputs.
+#[derive(Default)]
+struct HostSide {
+    /// The player as the last turn left it: what a change is measured from.
+    last: Option<HostFacts>,
+    /// "Play on this phone" taken then: the next local start is deliberate.
+    offer_taken: Option<u64>,
+    /// A stop the player has not carried out yet (it refused): tried again each turn until
+    /// it is, or a newer activation here replaces it. (A stand-in until core commits a stop
+    /// only once the player has stopped; asked of C22.)
+    stopping: Option<Act>,
+}
+
 pub(crate) struct Phone {
     device: LiveDevice,
     preview: Option<RemotePreview>,
@@ -304,12 +366,16 @@ pub(crate) struct Phone {
     route_peer: Option<LivePeer>,
     took_over_at_fallback: bool,
     settled_mark: Option<u64>,
+    /// One-host mode (the app's switch on); None is today's steer device.
+    host: Option<HostSide>,
 }
 
 impl Phone {
-    pub(crate) fn new() -> Self {
+    /// `one_host`: the run's seed with the app's switch on; None builds today's steer device.
+    pub(crate) fn new(one_host: Option<u64>) -> Self {
         Self {
-            device: LiveDevice::new(Here::Phone),
+            device: one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed)),
+            host: one_host.map(|_| HostSide::default()),
             preview: None,
             continuing: None,
             continue_result: None,
@@ -333,7 +399,7 @@ impl Phone {
         }
     }
 
-    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>) -> Output {
+    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act)) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices } = input;
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
@@ -343,7 +409,11 @@ impl Phone {
         let authorized = |peer, at| link_authorized(machine, peer, at);
         let mut nonces = nonces.iter().filter_map(|text| Nonce::from_hex(text));
         let mut ways = Ways::default();
+        let mut pressed_at = None;
         for choice in choices {
+            if choice.who == Who::Here && (choice.press.is_some() || choice.transport.is_some()) {
+                pressed_at = Some(choice.at_ms.filter(|at| *at <= now_ms).unwrap_or(now_ms));
+            }
             self.device.counted(ways.touch(choice.who, choice.what));
         }
         if self.choosing.as_ref().map(|(id, _)| *id) != player.state.choosing {
@@ -390,6 +460,10 @@ impl Phone {
                         }
                         self.device.close(line, now_ms)
                     }
+                    Ingress::Host(heard) => {
+                        self.device.host_heard(heard, now_ms);
+                        Vec::new()
+                    }
                 });
             },
             Err(()) => {
@@ -420,6 +494,10 @@ impl Phone {
             }
         }
 
+        if !ingress_fault && self.host.is_some() {
+            let claim = |line, act| link_latest_claim(machine, line, act);
+            staged.extend(self.host_turn(now_ms, pressed_at, &claim, fence, &mut turn, &mut effects));
+        }
         let rows = self.device.rows(now_ms, &authorized);
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
             effects.extend(self.announce(&rows, nonce, &mut turn));
@@ -480,18 +558,34 @@ impl Phone {
         let stale_route = self.device.routing(now_ms, false, &|_, _| false);
         let routing_handle = self.routes.remember(RoutingCapture { shown: routing, stale: stale_route, peer: self.route_peer });
         let route_target = self.route_peer.map(|peer| self.rows.remember(peer));
+        let (route_actions, stale_route_actions) = if self.host.is_some() {
+            (host_actions(&self.device, false), host_actions(&self.device, true))
+        } else {
+            (actions(routing), actions(stale_route))
+        };
+        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized));
+        let next_ms = if self.host.is_some() {
+            let stopping = self.host.as_ref().and_then(|side| side.stopping).map(|_| now_ms.saturating_add(STOP_AGAIN_MS));
+            [next_ms, self.device.host_deadline(), stopping].into_iter().flatten().filter(|at| *at > now_ms).min()
+        } else {
+            next_ms
+        };
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let snapshot = json!({
             "rows": rows, "remote": view, "remote_preview": self.preview.as_ref().map(|preview| &preview.song),
             "routing": routing, "steering": self.device.steering(),
             "route_handle": routing_handle, "route_target": route_target,
-            "route_actions": actions(routing), "stale_route_actions": actions(stale_route),
+            "route_actions": route_actions, "stale_route_actions": stale_route_actions,
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
             "play_here_waiting": !steering_words.play_here.is_empty(), "transport_waiting": !steering_words.transport.is_empty(),
             "steering_status": if action_waiting || steering_words.status == words::WAITING_FOR_DEVICE { "" } else { steering_words.status },
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE,
         });
+        let mut snapshot = snapshot;
+        if let Some(host) = host {
+            snapshot["host"] = host;
+        }
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         self.settle_continue();
         if let Some((press, result)) = self.continue_result.take() {
@@ -505,6 +599,100 @@ impl Phone {
         }
         let effects = staged;
         Output { effects, snapshot, next_ms, ingress_fault }
+    }
+
+    /// One-host mode, on every player turn (design D2 4.1, 4.4): the player's facts become the
+    /// rule's inputs; a stop the word has made is carried out at once, the writer fenced
+    /// before it, and "handed on" left to the app to write afterwards; then what is owed to
+    /// the line is handed over.
+    fn host_turn(
+        &mut self, now_ms: u64, pressed_at: Option<u64>, claim: &dyn Fn(LineId, Act) -> Option<u64>,
+        fence: &dyn Fn(Act), turn: &mut LiveTurn<'_>, effects: &mut Vec<LiveEffect>,
+    ) -> Vec<Value> {
+        let mut staged = Vec::new();
+        let Some(side) = self.host.as_mut() else { return staged };
+        let facts = turn.player.facts();
+        let now = HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() };
+        let before = side.last;
+        // A person's press here that set the player going, or started different music while it
+        // played (4.1). Next, Previous, a seek and a song ending are not activations; commands
+        // carried out for another device are made activations by core itself.
+        if let Some(at) = pressed_at
+            && now.playing
+            && before.is_none_or(|before| !before.playing || before.queue_number != now.queue_number)
+        {
+            let deliberate = side.offer_taken.take().is_some_and(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS));
+            self.device.activated(deliberate, false, at);
+        }
+        if before.is_some_and(|before| before.playing) && !now.playing {
+            self.device.host_paused();
+        }
+        if !now.has_song && before.is_none_or(|before| before.has_song) {
+            self.device.host_ended();
+        }
+        // Sounding is actual sound (4.8): buffering and stalls are not.
+        self.device.host_sounding(facts.playing && facts.sounding_queue == Some(facts.queue_number));
+        self.device.host_tick(now_ms);
+
+        // A stop the player refused before: again, unless a newer activation has replaced it.
+        if let Some(act) = side.stopping {
+            if self.device.host_rule().and_then(|rule| rule.act()).is_some() {
+                side.stopping = None;
+            } else if !turn.player.facts().playing
+                || turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody) == Carried::Changed
+            {
+                side.stopping = None;
+                staged.push(json!({"host_stopped": {"act": act, "owner": nexus_core::handover::HANDED}}));
+            }
+        }
+        // The stopping rule, read against the line client's claim record now (4.4). The
+        // writer is fenced first, in memory; the player stops at once; the disk comes after.
+        if let Some(stop) = self.device.host_rule().and_then(|rule| rule.due(claim)) {
+            fence(stop.act);
+        }
+        if let Some((stop, said)) = self.device.host_turn(turn, claim) {
+            effects.extend(said);
+            if turn.player.facts().playing && !stop.holding {
+                side.stopping = Some(stop.act);
+            } else {
+                staged.push(json!({"host_stopped": {"act": stop.act, "owner": nexus_core::handover::HANDED}}));
+            }
+        }
+        let facts = turn.player.facts();
+        side.last = Some(HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() });
+        if let Some(state) = self.device.host_report(now_ms) {
+            staged.push(json!({"host_report": state}));
+        }
+        staged
+    }
+
+    /// What the screens read in one-host mode: core's `HostView`, with each row's handle for
+    /// a tap, and the activation the writer's fence is asked about.
+    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Value {
+        let Some(view) = self.device.host_view(now_ms, authorized) else { return Value::Null };
+        let mut wire = serde_json::to_value(&view).unwrap_or(Value::Null);
+        let rows = std::iter::once(&view.playing_on).flatten().chain(&view.play_on).chain(&view.not_here);
+        let handles: Vec<_> = rows.map(|row| {
+            let kind = self.place_kinds.as_ref().and_then(|(_, kinds)| kinds.get(&row.peer.device)).copied();
+            (self.rows.remember(row.peer), kind)
+        }).collect();
+        let mut handles = handles.into_iter();
+        let mut mark = |row: &mut Value| {
+            if let Some((handle, kind)) = handles.next() {
+                row["handle"] = handle.into();
+                row["kind"] = serde_json::to_value(kind).unwrap_or(Value::Null);
+            }
+        };
+        if let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
+            mark(row);
+        }
+        for key in ["play_on", "not_here"] {
+            if let Some(rows) = wire.get_mut(key).and_then(Value::as_array_mut) {
+                rows.iter_mut().for_each(&mut mark);
+            }
+        }
+        wire["act"] = serde_json::to_value(self.device.host_rule().and_then(|rule| rule.act())).unwrap_or(Value::Null);
+        wire
     }
 
     /// Prompt each peer to read again after a local choice. The notice alone
@@ -584,6 +772,17 @@ impl Phone {
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         match event {
             Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
+            Event::TakeOffer => {
+                if let Some(side) = self.host.as_mut() {
+                    side.offer_taken = Some(turn.now_ms);
+                }
+                self.device.host_clear_trouble();
+                Vec::new()
+            }
+            Event::ClearTrouble => {
+                self.device.host_clear_trouble();
+                Vec::new()
+            }
             Event::QueueViewChanged => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
             Event::Leave => { self.device.let_go(); Vec::new() }
             Event::Takeover { routing, stale, origin, input } => {
@@ -743,6 +942,16 @@ impl Phone {
     }
 }
 
+/// One-host mode: the writer's fence, set on the app's side before the player is stopped.
+fn fence_player(vm: &JavaVM, port: &GlobalRef, act: Act) {
+    let Ok(mut env) = vm.get_env() else { return };
+    let number = i64::from_ne_bytes(act.get().to_ne_bytes());
+    let _ = env.call_method(port.as_obj(), "fenceActivation", "(J)V", &[JValue::Long(number)]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool) -> Option<ApplyResult> {
     let input = serde_json::to_vec(&json!({
         "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing,
@@ -771,7 +980,8 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let phone = link_phone(input.machine).ok_or(UNAVAILABLE)?;
         let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing|
             apply_player(&vm, &port, command, ready, who, revision, claim, continuing);
-        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply);
+        let fence = |act: Act| fence_player(&vm, &port, act);
+        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply, &fence);
         Ok(output)
     })
 }
@@ -807,7 +1017,7 @@ mod tests {
                 places: PlaceList::new(vec![own.clone(), den.clone()]).unwrap(),
                 revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
             };
-            let mut phone = Phone::new();
+            let mut phone = Phone::new(None);
             phone.device.ready(line, ready(own.place), 0);
             let mut pc = LiveDevice::new(Here::Pc);
             pc.ready(line, ready(den.place), 0);
@@ -1026,7 +1236,7 @@ mod tests {
             places: PlaceList::new(vec![android.clone(), pc.clone()]).unwrap(),
             revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
         };
-        let mut phone = Phone::new();
+        let mut phone = Phone::new(None);
         phone.device.ready(line, ready(android.place), 0);
         let mut desk = LiveDevice::new(Here::Pc);
         desk.ready(line, ready(pc.place), 0);
@@ -1085,7 +1295,7 @@ mod tests {
         let phone_row = place(1, "Phone", DeviceKind::Phone);
         let desk = place(2, "Desk", DeviceKind::Pc);
         let peer = LivePeer { line, place: desk.place, device: desk.device };
-        let mut phone = Phone::new();
+        let mut phone = Phone::new(None);
         phone.device.ready(line, line::Ready {
             place: phone_row.place,
             places: PlaceList::new(vec![phone_row, desk]).unwrap(),
@@ -1215,10 +1425,272 @@ mod tests {
             number: None,
             payload: Payload::read(br#"{"playing":false}"#).unwrap(),
         };
-        let effect = Phone::new().effect(LiveEffect::Send { line, peer }).unwrap();
+        let effect = Phone::new(None).effect(LiveEffect::Send { line, peer }).unwrap();
         let send = &effect["send"];
         assert_eq!(send["line"]["line_generation"], 4);
         let frame = send["frame"].as_str().unwrap();
         assert!(matches!(ClientFrame::read(frame.as_bytes()), Ok(ClientFrame::Peer(_))));
+    }
+
+    /// One-host mode (the app's switch on): a phone and a PC on one judged line.
+    mod one_host {
+        use super::*;
+        use nexus_core::link::{host::Heard, message::Entry};
+        use std::cell::{Cell, RefCell};
+
+        const LINE: LineId = LineId { account_generation: 3, line_generation: 9 };
+
+        fn place(id: u8, name: &str, kind: DeviceKind) -> line::Place {
+            line::Place {
+                place: PlaceId::from_bytes([id; 16]),
+                device: DeviceId::new(u64::from(id)).unwrap(),
+                name: Name::new(name).unwrap(),
+                kind,
+                speaks: Speaks::new(1, 1).unwrap(),
+            }
+        }
+
+        fn phone() -> Phone {
+            let own = place(1, "Phone", DeviceKind::Phone);
+            let pc = place(2, "Den", DeviceKind::Pc);
+            let mut phone = Phone::new(Some(0x5eed));
+            phone.device.ready(LINE, line::Ready {
+                place: own.place,
+                places: PlaceList::new(vec![own, pc]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            }, 0);
+            phone
+        }
+
+        fn word(n: u64, host: Option<(u8, u64)>, seen: u64) -> Heard {
+            Heard::Word { line: LINE, word: line::Word {
+                n, device: host.map(|(id, _)| DeviceId::new(u64::from(id)).unwrap()),
+                act: host.map(|(_, act)| Act::new(act).unwrap()), away: false, car: false, seen,
+            } }
+        }
+
+        fn state(playing: bool) -> PlayerState {
+            let mut full = Full::default();
+            full.now = Some(Entry { id: "hill".into(), title: "North Arcade".into(), artist: "Pine Atlas".into(), duration: 230, ..Entry::default() });
+            PlayerState {
+                queue_number: 5, playing, sounding_queue: playing.then_some(5), accepts_control: true, full,
+                ..Default::default()
+            }
+        }
+
+        /// The player's answers to `moved`, in order (1 changed, 0 refused), and what it did.
+        struct Script {
+            answers: RefCell<Vec<i32>>,
+            moved: Cell<usize>,
+            fenced: RefCell<Vec<u64>>,
+            /// What happened first: the fence (`f`) or the stop applied (`m`).
+            order: RefCell<String>,
+        }
+
+        impl Script {
+            fn new(answers: Vec<i32>) -> Self {
+                Self { answers: RefCell::new(answers), moved: Cell::new(0), fenced: RefCell::new(Vec::new()), order: RefCell::new(String::new()) }
+            }
+        }
+
+        fn turn(phone: &mut Phone, now_ms: u64, playing: bool, pressed_at: Option<u64>, claim: &dyn Fn(LineId, Act) -> Option<u64>, script: &Script) -> (Vec<Value>, Vec<LiveEffect>, bool) {
+            let apply = |command: &Command, _: &Ready, _, _, _| {
+                assert_eq!(*command, Command::Moved);
+                script.moved.set(script.moved.get() + 1);
+                script.order.borrow_mut().push('m');
+                let changed = script.answers.borrow_mut().remove(0);
+                Some(ApplyResult { changed, player: state(changed != 1) })
+            };
+            let fence = |act: Act| {
+                script.order.borrow_mut().push('f');
+                script.fenced.borrow_mut().push(act.get());
+            };
+            let mut player = Player { state: state(playing), apply: &apply };
+            let mut effects = Vec::new();
+            let staged = {
+                let mut turn = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
+                phone.host_turn(now_ms, pressed_at, claim, &fence, &mut turn, &mut effects)
+            };
+            (staged, effects, player.state.playing)
+        }
+
+        fn reports(staged: &[Value]) -> Vec<&Value> {
+            staged.iter().filter_map(|effect| effect.get("host_report")).collect()
+        }
+
+        fn stopped(staged: &[Value]) -> Vec<u64> {
+            staged.iter().filter_map(|effect| effect["host_stopped"]["act"].as_u64()).collect()
+        }
+
+        #[test]
+        fn the_switch_off_builds_todays_steer_device() {
+            let phone = Phone::new(None);
+            assert!(phone.host.is_none());
+            assert_eq!(phone.device.mode(), nexus_core::link::host::Mode::Steer);
+            assert_eq!(Phone::new(Some(1)).device.mode(), nexus_core::link::host::Mode::OneHost);
+        }
+
+        #[test]
+        fn a_local_press_is_reported_from_confirmed_sound_with_its_press_time() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            // Pressed, still buffering: an activation, not sounding; nothing reported before
+            // it sounds (4.2).
+            let mut buffering = state(true);
+            buffering.sounding_queue = None;
+            let (staged, _, _) = {
+                let apply = |_: &Command, _: &Ready, _, _, _| None;
+                let mut player = Player { state: buffering, apply: &apply };
+                let mut effects = Vec::new();
+                let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
+                (phone.host_turn(1_000, Some(940), &none, &|_| {}, &mut turn, &mut effects), effects, ())
+            };
+            assert!(reports(&staged).is_empty());
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            let (staged, _, _) = turn(&mut phone, 1_400, true, None, &none, &script);
+            let report = reports(&staged)[0];
+            assert_eq!(report["act"], act.get());
+            assert_eq!(report["sounding"], true);
+            assert_eq!(report["deliberate"], false);
+            assert_eq!(report["started_at_ms"], 940);
+            // Next, a seek, a song ending: not activations.
+            let (staged, _, _) = turn(&mut phone, 1_500, true, Some(1_450), &none, &script);
+            assert!(reports(&staged).is_empty());
+            assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn a_word_that_has_seen_the_claim_fences_the_writer_then_stops_the_player() {
+            let mut phone = phone();
+            let script = Script::new(vec![1]);
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            // The word has seen report 1, which claimed this activation.
+            let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+            let (staged, _, playing) = turn(&mut phone, 1_200, true, None, &claim, &script);
+            assert!(!playing);
+            assert_eq!(*script.order.borrow(), "fm");
+            assert_eq!(*script.fenced.borrow(), vec![act.get()]);
+            assert_eq!(stopped(&staged), vec![act.get()]);
+            assert_eq!(staged.iter().find_map(|effect| effect["host_stopped"]["owner"].as_str()), Some(nexus_core::handover::HANDED));
+            assert_eq!(reports(&staged)[0]["act"], Value::Null);
+            assert!(phone.device.host_retired(act));
+        }
+
+        #[test]
+        fn a_word_that_has_not_seen_the_latest_claim_stops_nothing() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, _: Act| Some(2);
+            let (staged, _, playing) = turn(&mut phone, 1_200, true, None, &claim, &script);
+            assert!(playing);
+            assert_eq!(script.moved.get(), 0);
+            assert!(script.fenced.borrow().is_empty() && stopped(&staged).is_empty());
+        }
+
+        #[test]
+        fn a_refused_stop_is_tried_again_on_the_next_turn_and_handed_on_only_once_stopped() {
+            let mut phone = phone();
+            let script = Script::new(vec![0, 1]);
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+            let (staged, _, playing) = turn(&mut phone, 1_200, true, None, &claim, &script);
+            assert!(playing);
+            assert!(stopped(&staged).is_empty());
+            assert_eq!(*script.fenced.borrow(), vec![act.get()]);
+            let (staged, _, playing) = turn(&mut phone, 1_450, true, None, &claim, &script);
+            assert!(!playing);
+            assert_eq!(script.moved.get(), 2);
+            assert_eq!(stopped(&staged), vec![act.get()]);
+            let (staged, _, _) = turn(&mut phone, 1_700, false, None, &claim, &script);
+            assert!(stopped(&staged).is_empty());
+        }
+
+        #[test]
+        fn a_newer_press_here_is_never_stopped_for_an_older_one() {
+            let mut phone = phone();
+            let script = Script::new(vec![0]);
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let old = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, asked: Act| (asked == old).then_some(1);
+            turn(&mut phone, 1_200, true, None, &claim, &script);
+            // The refused stop is pending; the person starts different music here.
+            let mut different = state(true);
+            different.queue_number = 6;
+            different.sounding_queue = Some(6);
+            let apply = |_: &Command, _: &Ready, _, _, _| -> Option<ApplyResult> { panic!("nothing is stopped") };
+            let mut player = Player { state: different, apply: &apply };
+            let mut effects = Vec::new();
+            let mut live = LiveTurn { now_ms: 1_300, authorized: &|_, _| true, player: &mut player };
+            let staged = phone.host_turn(1_300, Some(1_290), &claim, &|_| panic!("not fenced"), &mut live, &mut effects);
+            let new = phone.device.host_rule().unwrap().act().unwrap();
+            assert_ne!(new, old);
+            assert!(stopped(&staged).is_empty());
+            assert!(!phone.device.host_retired(new));
+        }
+
+        #[test]
+        fn the_offer_taken_makes_the_next_local_start_deliberate() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            WaitingPhone::turn(500, |turn| phone.act(Event::TakeOffer, None, turn));
+            let (staged, _, _) = turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            assert_eq!(reports(&staged)[0]["deliberate"], true);
+            // Only that one.
+            turn(&mut phone, 1_100, false, Some(1_050), &none, &script);
+            let (staged, _, _) = turn(&mut phone, 1_200, true, Some(1_150), &none, &script);
+            assert_eq!(reports(&staged).last().unwrap()["deliberate"], false);
+        }
+
+        #[test]
+        fn presses_go_where_core_routes_them() {
+            let mut phone = phone();
+            let app = |table: [[u8; INPUTS.len()]; ORIGINS.len()], input: usize| table[0][input];
+            // No word yet: everything acts here.
+            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+            // The PC is the host: a tapped song and the app's transport go to it.
+            phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
+            let table = host_actions(&phone.device, false);
+            assert_eq!(app(table, 5), 2, "a tapped song starts there");
+            assert_eq!(app(table, 0), 1, "Play works the host");
+            assert_eq!(app(table, 3), 1, "Next works the host");
+            for origin in 1..ORIGINS.len() {
+                assert_eq!(table[origin], [0; INPUTS.len()], "{:?} acts on the phone's own player", ORIGINS[origin]);
+            }
+            // A view the app knows is stale: the controls are disabled, a song starts here.
+            let stale = host_actions(&phone.device, true);
+            assert_eq!(app(stale, 5), 0);
+            assert_eq!(app(stale, 0), 4);
+            // Nobody the host: everything here.
+            phone.device.host_heard(word(2, None, 0), 200);
+            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+        }
+
+        #[test]
+        fn the_view_names_the_host_and_hands_each_row_a_handle() {
+            let mut phone = phone();
+            phone.place_kinds = Some((LINE, [(DeviceId::new(2).unwrap(), DeviceKind::Pc)].into_iter().collect()));
+            phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
+            let view = phone.host_snapshot(200, &|_, _| true);
+            assert_eq!(view["host_name"], "Den");
+            assert_eq!(view["line"], words::playing_on("Den"));
+            let row = &view["playing_on"];
+            assert_eq!(row["kind"], "pc");
+            let handle = row["handle"].as_u64().unwrap();
+            assert_eq!(phone.rows.get(handle).map(|peer| peer.device.get()), Some(2));
+            assert_eq!(view["act"], Value::Null);
+        }
     }
 }
