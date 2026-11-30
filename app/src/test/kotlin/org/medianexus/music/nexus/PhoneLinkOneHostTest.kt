@@ -100,6 +100,20 @@ class PhoneLinkOneHostTest {
     }
 
     @Test
+    fun theRostersNamesNameTheQuietRowsDeviceEvenAfterItLeaves() = runTest {
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ -> out() }, oneHost = true)
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[{"device":81,"place":"aa","name":"Study PC"}]}}}"""))
+        link.ingress(wire("""{"places":{"line":$line,"places":[]}}"""))
+        assertEquals("Study PC", HostNames.of(81))
+        assertNull(HostNames.of(82))
+        assertEquals("Study PC", org.medianexus.music.sync.Elsewhere(
+            org.medianexus.music.net.PlayQueue(changedBy = HostNames.of(81).orEmpty()), "", "").by)
+    }
+
+    @Test
     fun theSwitchOffShowsNothingAndSendsNothingNew() = runTest {
         val events = mutableListOf<JsonElement?>()
         val reports = mutableListOf<JsonObject>()
@@ -123,6 +137,9 @@ class PhoneLinkOneHostTest {
         assertEquals(0, started)
         assertEquals(listOf<JsonElement?>(JsonPrimitive("ingress")), events)
         assertTrue(reports.isEmpty())
+        // Steer mode learns no names for the quiet row.
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[{"device":91,"place":"bb","name":"Den"}]}}}"""))
+        assertNull(HostNames.of(91))
     }
 
     private fun wire(effect: String) = Json.decodeFromString(

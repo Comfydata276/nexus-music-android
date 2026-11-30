@@ -303,12 +303,14 @@ internal class PhoneLink(
                 if (!wanted() || retired.get() == current) return@let
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                authority?.peers?.let(::learnNames)
                 fence.incrementAndGet()
             }
             effect.obj("places")?.let { body ->
                 val previous = authority ?: return@let
                 if (previous.line == body.obj("line")) {
                     authority = previous.copy(peers = (body["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                    authority?.peers?.let(::learnNames)
                     fence.incrementAndGet()
                 }
             }
@@ -328,6 +330,15 @@ internal class PhoneLink(
 
     fun wake() {
         if (ready()) wakeIngress()
+    }
+
+    /** One-host mode: the roster's device names, for the quiet row that names another device. */
+    private fun learnNames(places: List<JsonObject>) {
+        if (!oneHost) return
+        for (place in places) {
+            val device = place.text("device")?.toLongOrNull() ?: continue
+            HostNames.heard(device, place.text("name").orEmpty())
+        }
     }
 
     private fun wakeIngress() {
