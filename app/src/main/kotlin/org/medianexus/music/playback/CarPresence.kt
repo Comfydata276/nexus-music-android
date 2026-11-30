@@ -68,7 +68,11 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
 
     /** One read's outcome. Only a row actually read is an answer: a read that fails (no
      *  provider, an error, no row) is not "not connected", and leaves the controllers deciding
-     *  (review of P24, MUST). It is tried again a few seconds later, at most twice. */
+     *  (review of P24, MUST); it changes nothing. Then the next read is planned: every five
+     *  seconds while in the car (Android Auto may die, or its broadcast be held back from a
+     *  cached app, so "in the car" must not go stale), every thirty while an Android Auto
+     *  controller is bound out of the car, a few seconds after a failed read (twice), and
+     *  otherwise none. */
     private fun asked(value: Int?, later: (Long, Runnable) -> ScheduledFuture<*>, again: Runnable) = synchronized(lock) {
         retry?.cancel(false)
         retry = null
@@ -76,9 +80,16 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
             failures = 0
             answer = value
             settle()
-        } else if (++failures <= RETRIES) {
-            retry = later(RETRY_MILLIS, again)
+        } else {
+            failures++
         }
+        val next = when {
+            seen.value.connected -> IN_CAR_BEAT_MILLIS
+            controllers.isNotEmpty() -> CONTROLLER_BEAT_MILLIS
+            value == null && failures <= RETRIES -> RETRY_MILLIS
+            else -> null
+        }
+        retry = next?.let { later(it, again) }
     }
 
     private fun settle() {
@@ -120,6 +131,9 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         private const val ACTION_UPDATED = "androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"
         private const val RETRIES = 2
         private const val RETRY_MILLIS = 3_000L
+        /** As often as core's car lease is renewed while sounding (4.9). */
+        private const val IN_CAR_BEAT_MILLIS = 5_000L
+        private const val CONTROLLER_BEAT_MILLIS = 30_000L
 
         /** Android Auto's answer now, or null when it could not be read: no Android Auto, no
          *  provider, an error, a null cursor, no such column, no row. */

@@ -103,8 +103,42 @@ class CarConnectionReadTest {
         assertEquals(2, Auto.asked)
     }
 
-    private fun waitFor(condition: () -> Boolean): Boolean {
-        val end = System.currentTimeMillis() + 5_000
+    @Test
+    fun inTheCarAndroidAutoIsAskedAgainEveryFiveSecondsAndAFailedReadChangesNothing() {
+        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        Auto.answer = CarPresence.PROJECTION
+        Auto.asked = 0
+        var now = 1_000L
+        val car = CarPresence { now }
+        car.listen(app)
+        org.junit.Assert.assertTrue(waitFor { car.state.value.connected })
+        // Android Auto stops answering (its process died): nothing changes.
+        Auto.answer = -2
+        val asked = Auto.asked
+        org.junit.Assert.assertTrue(waitFor(8_000) { Auto.asked > asked })
+        org.junit.Assert.assertTrue(car.state.value.connected)
+        // It says "not connected", with no broadcast (it died, or the broadcast is held back):
+        // read on the beat, a disconnect at the read's own time.
+        Auto.answer = CarPresence.NOT_CONNECTED
+        now = 9_000
+        org.junit.Assert.assertTrue(waitFor(8_000) { !car.state.value.connected })
+        assertEquals(9_000L, car.state.value.atMs)
+    }
+
+    @Test
+    fun outOfTheCarWithNoControllerNothingIsAskedOnABeat() {
+        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        Auto.answer = CarPresence.NOT_CONNECTED
+        Auto.asked = 0
+        val car = CarPresence { 1 }
+        car.listen(app)
+        org.junit.Assert.assertTrue(waitFor { Auto.asked == 1 })
+        Thread.sleep(6_000)
+        assertEquals(1, Auto.asked)
+    }
+
+    private fun waitFor(ms: Long = 5_000, condition: () -> Boolean): Boolean {
+        val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end) {
             if (condition()) return true
             Thread.sleep(10)
