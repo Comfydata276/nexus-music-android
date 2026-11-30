@@ -125,6 +125,8 @@ internal class LinkSide(
         val volumeAllowed: Boolean,
         val choosing: Long?,
         val press: ObservedPress?,
+        /** One-host mode: Android would let a remote Play start the phone now (4.8); null off. */
+        val mayStart: Boolean? = null,
     ) {
         /** Evidence of sound, route permission and Media3's asynchronous bookkeeping
          * can change after an accepted start. Only a new player choice advances Ways. */
@@ -146,6 +148,7 @@ internal class LinkSide(
             revision(), player.intent, player.whole, queue.revision, uidAt(slot()),
             exo.playWhenReady && !queue.isEmpty, exo.isPlaying && heardQueue == player.whole,
             queue.shuffle, queue.repeat, volume(), ready(), canSetVolume(), pending, press,
+            if (oneHost) canStart() else null,
         )
     }
 
@@ -342,6 +345,7 @@ internal class LinkSide(
             put("sounding_queue", if (gate.sounds && gate.playing) JsonPrimitive(queueNumber) else JsonNull)
             put("can_set_volume", gate.volumeAllowed)
             put("accepts_control", gate.control)
+            gate.mayStart?.let { put("can_start", it) }
             put("choosing", gate.choosing?.let(::JsonPrimitive) ?: JsonNull)
             put("ahead", rows.ahead)
             put("movable", rows.move)

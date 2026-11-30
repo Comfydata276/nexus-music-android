@@ -39,6 +39,9 @@ struct PlayerState {
     sounding_queue: Option<u64>,
     can_set_volume: bool,
     accepts_control: bool,
+    /// One-host mode: Android would let a remote Play start this phone now (the app's
+    /// `canStartFromLink`). Absent, today's `accepts_control` stands for it, as core's default.
+    can_start: Option<bool>,
     full: Full,
     ahead: Vec<String>,
     movable: Vec<String>,
@@ -96,6 +99,7 @@ impl LivePlayer for Player<'_> {
     }
 
     fn has_song(&self) -> bool { self.state.full.now.is_some() }
+    fn can_start(&self) -> bool { self.state.can_start.unwrap_or(self.state.accepts_control) }
     fn entry_at(&self, at: usize) -> Option<String> { self.state.ahead.get(at).cloned() }
     fn ahead(&self) -> Vec<String> { self.state.ahead.clone() }
     fn to_come(&self) -> usize { self.state.ahead.len() }
@@ -338,11 +342,6 @@ struct ContinueMove {
 /// How long after "Play on this phone" is taken its local start counts as that choice (a
 /// tapped list is looked up first).
 const OFFER_TAKEN_MS: u64 = 10_000;
-/// How soon a stop the player refused is tried again; after five seconds of refusals, every
-/// two seconds.
-const STOP_AGAIN_MS: u64 = 250;
-const STOP_PATIENT_AFTER_MS: u64 = 5_000;
-const STOP_PATIENT_MS: u64 = 2_000;
 /// How long a person's start press here waits for the player to start (a tapped song is
 /// looked up first).
 const PRESS_WAITS_MS: u64 = 10_000;
@@ -367,9 +366,9 @@ struct HostSide {
     /// it was seen: the activation is made when the player starts, which for a tapped song is
     /// a turn or more later.
     pressed: Option<(u64, u64)>,
-    /// The activation the writer was last fenced for, and since when: once per stop, however
-    /// often the player refuses it.
-    fenced: Option<(Act, u64)>,
+    /// The activation the writer was last fenced for: once per stop, however often the player
+    /// refuses it.
+    fenced: Option<Act>,
     /// The car as last handed to core: connected, and the app's count of changes then.
     car: Option<(bool, u64)>,
 }
@@ -592,6 +591,9 @@ impl Phone {
         let steering_words = self.device.steering_words(view.as_ref(), now_ms, &authorized);
         let action_waiting = !steering_words.play_here.is_empty() || !steering_words.transport.is_empty() ||
             view.as_ref().is_some_and(|view| view.pending);
+        // One-host mode: while the view is held, the screens show the host's last player.
+        let view = view.or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized)
+            .and_then(|host| host.host_player)).flatten());
         let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
             let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
@@ -614,11 +616,9 @@ impl Phone {
         let brief = turn.player.brief();
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
         let next_ms = if self.host.is_some() {
-            // A stop the player has not carried out is tried again on the next turn.
-            let since = self.host.as_ref().and_then(|side| side.fenced).map_or(now_ms, |(_, since)| since);
-            let again = if now_ms.saturating_sub(since) >= STOP_PATIENT_AFTER_MS { STOP_PATIENT_MS } else { STOP_AGAIN_MS };
-            let stopping = self.device.host_stop_due(&|line, act| link_latest_claim(machine, line, act)).map(|_| now_ms.saturating_add(again));
-            [next_ms, self.device.host_deadline(), self.device.next_deadline_ms(), stopping].into_iter().flatten().filter(|at| *at > now_ms).min()
+            // (Core schedules a declined stop's retry in `next_deadline_ms`; a stop still under
+            // way finishes on the turn the player's change wakes.)
+            [next_ms, self.device.host_deadline(), self.device.next_deadline_ms()].into_iter().flatten().filter(|at| *at > now_ms).min()
         } else {
             next_ms
         };
@@ -737,16 +737,17 @@ impl Phone {
         // is fenced first, in memory, once for that activation; the player stops at once; the
         // stop is committed only once the player has stopped (core keeps a refused one due for
         // the next turn); "handed on" is written to disk only after that.
-        let due = self.device.host_stop_due(claim);
+        // (Asked without handing the stop over: core hands it in `host_turn`, on its schedule.)
+        let due = self.device.host_rule().and_then(|rule| rule.stopping().or_else(|| rule.due(claim)));
         if let Some(due) = due
-            && side.fenced.is_none_or(|(fenced, _)| fenced != due.act)
+            && side.fenced != Some(due.act)
         {
-            side.fenced = Some((due.act, now_ms));
+            side.fenced = Some(due.act);
             fence(Some(due.act));
         }
         // A stop that stopped being due without being carried out (a newer word names this
         // phone again): the writer is not held for it any longer.
-        if due.is_none() && let Some((fenced, _)) = side.fenced.take()
+        if due.is_none() && let Some(fenced) = side.fenced.take()
             && !self.device.host_retired(fenced)
         {
             fence(None);
@@ -790,6 +791,13 @@ impl Phone {
         }
         let rule = self.device.host_rule();
         wire["act"] = serde_json::to_value(rule.and_then(|rule| rule.act())).unwrap_or(Value::Null);
+        // The press the trouble words belong to (for the offer), and a take under way here.
+        wire["trouble_press"] = self.device.host_trouble_press().map_or(Value::Null, |press| press.to_hex().into());
+        wire["take_under_way"] = self.device.take_under_way().into();
+        // (The held host's player goes to the screens as the remote view instead.)
+        if let Some(object) = wire.as_object_mut() {
+            object.remove("host_player");
+        }
         // This phone's own row in "Play on": a take is possible from the host shown.
         wire["this_name"] = Here::Phone.this().into();
         wire["may_take"] = rule.and_then(|rule| rule.may_take_from()).is_some().into();
@@ -1672,6 +1680,19 @@ mod tests {
         }
 
         #[test]
+        fn may_be_started_from_elsewhere_is_its_own_fact() {
+            let apply = |_: &Command, _: &Ready, _, _, _| None;
+            let mut refused = state(false);
+            refused.accepts_control = true;
+            refused.can_start = Some(false);
+            assert!(!Player { state: refused, apply: &apply }.can_start());
+            // Without the fact (steer mode never writes it): core's default, as before.
+            let mut unsaid = state(false);
+            unsaid.accepts_control = true;
+            assert!(Player { state: unsaid, apply: &apply }.can_start());
+        }
+
+        #[test]
         fn the_switch_off_builds_todays_steer_device() {
             let phone = Phone::new(None);
             assert!(phone.host.is_none());
@@ -1756,11 +1777,15 @@ mod tests {
             assert!(playing);
             assert!(stopped(&staged).is_empty());
             assert_eq!(*script.fenced.borrow(), vec![act.get()]);
-            let (staged, _, playing) = turn(&mut phone, 1_450, true, None, &claim, &script);
+            // Core tries a declined stop again after its own second (STOP_RETRY_MS), not before.
+            let (staged, _, _) = turn(&mut phone, 1_450, true, None, &claim, &script);
+            assert_eq!(script.moved.get(), 1);
+            assert!(stopped(&staged).is_empty());
+            let (staged, _, playing) = turn(&mut phone, 2_250, true, None, &claim, &script);
             assert!(!playing);
             assert_eq!(script.moved.get(), 2);
             assert_eq!(stopped(&staged), vec![act.get()]);
-            let (staged, _, _) = turn(&mut phone, 1_700, false, None, &claim, &script);
+            let (staged, _, _) = turn(&mut phone, 2_500, false, None, &claim, &script);
             assert!(stopped(&staged).is_empty());
         }
 
@@ -1869,6 +1894,59 @@ mod tests {
             turn(&mut phone, 1_500, true, None, &claim, &script);
             assert_eq!(*script.fenced.borrow(), vec![act.get(), 0]);
             assert!(!phone.device.host_retired(act));
+        }
+
+        /// Media3 stops asynchronously: the stop is handed over, the player takes it, and its
+        /// facts still say it plays for a turn or more. Whatever arrives meanwhile (a new word, a
+        /// press here, the line dropping), the same music never restarts, `Moved` is applied once
+        /// and the stop is committed once, when the player has stopped (C22 third round).
+        #[test]
+        fn a_two_step_stop_is_committed_once_whatever_arrives_meanwhile() {
+            for arrives in ["word", "press", "line dropped"] {
+                let mut phone = phone();
+                let none = |_: LineId, _: Act| None;
+                let script = Script::new(Vec::new());
+                turn(&mut phone, 1_000, true, Some(990), &none, &script);
+                let act = phone.device.host_rule().unwrap().act().unwrap();
+                phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+                let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+                let moved = Cell::new(0);
+                let stopping = |now_ms: u64, phone: &mut Phone, playing: bool, pressed: Option<u64>, empty: bool| {
+                    let apply = |command: &Command, _: &Ready, _, _, _| {
+                        assert_eq!(*command, Command::Moved, "{arrives}: only the stop is applied");
+                        moved.set(moved.get() + 1);
+                        Some(ApplyResult { changed: 1, player: state(true) })
+                    };
+                    let mut player = Player { state: if empty { PlayerState::default() } else { state(playing) }, apply: &apply };
+                    let mut effects = Vec::new();
+                    let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
+                    let before = phone.device.host_rule().and_then(|rule| rule.act());
+                    phone.host_turn(now_ms, pressed, before, &claim, &|_: Option<Act>| {}, &mut live, &mut effects)
+                };
+                // Handed over and taken; the player still plays.
+                let staged = stopping(1_200, &mut phone, true, None, false);
+                assert!(stopped(&staged).is_empty(), "{arrives}");
+                assert_eq!(moved.get(), 1, "{arrives}");
+                // Meanwhile:
+                let staged = match arrives {
+                    "word" => {
+                        phone.device.host_heard(word(3, Some((1, act.get())), 1), 1_250);
+                        stopping(1_300, &mut phone, true, None, false)
+                    }
+                    "press" => stopping(1_300, &mut phone, true, Some(1_290), false),
+                    _ => stopping(1_300, &mut phone, true, None, true),
+                };
+                assert!(stopped(&staged).is_empty(), "{arrives}");
+                assert_eq!(moved.get(), 1, "{arrives}: not sent again while under way");
+                // The player has stopped: committed once, and nothing new is playing.
+                let staged = stopping(1_400, &mut phone, false, None, false);
+                assert_eq!(stopped(&staged), vec![act.get()], "{arrives}");
+                assert!(phone.device.host_retired(act), "{arrives}");
+                assert_eq!(phone.device.host_rule().unwrap().act(), None, "{arrives}: the same music is not started again");
+                let staged = stopping(1_500, &mut phone, false, None, false);
+                assert!(stopped(&staged).is_empty(), "{arrives}: once");
+                assert_eq!(moved.get(), 1, "{arrives}");
+            }
         }
 
         #[test]

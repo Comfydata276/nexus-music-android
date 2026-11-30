@@ -36,7 +36,7 @@ class PhoneLinkOneHostTest {
         "nothing_playing":"","plays_here":"",
         "play_on":[{"peer":{},"name":"Tablet","about":"","tappable":false,"update":"","handle":5,"kind":"phone"}],
         "not_here":[{"peer":{},"name":"Study PC","about":"","tappable":false,"update":"","handle":6,"kind":"pc"}],
-        "trouble":"Den isn't answering.","offer":"Play on this phone","settings":"",
+        "trouble":"Den isn't answering.","offer":"Play on this phone","settings":"","trouble_press":"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "act":null,"this_name":"This phone","may_take":true,"this_about":"","host_kind":"pc"}""")
 
     private fun out(vararg effects: JsonElement) = buildJsonObject {
