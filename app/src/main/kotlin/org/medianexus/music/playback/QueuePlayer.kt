@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.DeviceInfo
 import androidx.media3.common.ForwardingSimpleBasePlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -220,6 +221,25 @@ class QueuePlayer(
 
     // ---- What the session and the car see --------------------------------------------------
 
+    internal var remoteVolume: () -> Int? = { null }
+    internal var setRemoteVolume: (Int) -> Unit = {}
+
+    private val remoteDevice = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)
+        .setMaxVolume(100)
+        .build()
+
+    override fun handleSetDeviceVolume(deviceVolume: Int, flags: Int): ListenableFuture<*> {
+        if (remoteVolume() == null) return super.handleSetDeviceVolume(deviceVolume, flags)
+        setRemoteVolume(deviceVolume.coerceIn(0, remoteDevice.maxVolume))
+        return Futures.immediateVoidFuture()
+    }
+
+    override fun handleIncreaseDeviceVolume(flags: Int): ListenableFuture<*> =
+        remoteVolume()?.let { handleSetDeviceVolume(it + 5, flags) } ?: super.handleIncreaseDeviceVolume(flags)
+
+    override fun handleDecreaseDeviceVolume(flags: Int): ListenableFuture<*> =
+        remoteVolume()?.let { handleSetDeviceVolume(it - 5, flags) } ?: super.handleDecreaseDeviceVolume(flags)
+
     override fun getState(): State {
         val state = super.getState()
         val builder = state.buildUpon()
@@ -230,8 +250,9 @@ class QueuePlayer(
             .setPlaylistMetadata(MediaMetadata.Builder().setTitle(queue.context.ifEmpty { null }).build())
         // Next is always there to press while there is a queue: on the last song ExoPlayer
         // withdraws it, and Windows goes round to the top (see handleSeek).
+        val commands = state.availableCommands.buildUpon()
         if (!queue.isEmpty) {
-            val commands = state.availableCommands.buildUpon().add(COMMAND_SEEK_TO_NEXT).add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            commands.add(COMMAND_SEEK_TO_NEXT).add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
             // A song can be sought in whenever one is there, **made ready or not**. ExoPlayer
             // says a song it has not yet made ready (one put in the player and never played
             // in this run: the last run's queue, another device's taken up) can't be, and a
@@ -250,8 +271,14 @@ class QueuePlayer(
                 // screen shows a button here that nothing answers.
                 commands.remove(COMMAND_SEEK_TO_PREVIOUS).remove(COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
             }
-            builder.setAvailableCommands(commands.build())
         }
+        remoteVolume()?.let { level ->
+            commands.add(COMMAND_GET_DEVICE_VOLUME)
+                .add(COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS)
+                .add(COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS)
+            builder.setDeviceInfo(remoteDevice).setDeviceVolume(level).setIsDeviceMuted(false)
+        }
+        builder.setAvailableCommands(commands.build())
         if (exo.isCommandAvailable(COMMAND_GET_TIMELINE)) {
             // The playlist is already in playing order, whatever shuffle says: nobody should
             // look for a shuffled order underneath it.

@@ -157,14 +157,9 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                             val playHere = stringResource(R.string.link_play_here)
                             val waiting = snapshot.playHereWaiting
                             TextButton(
-                                waiting ?: playHere,
+                                playHere,
                                 onClick = link::playHere,
-                                modifier = if (waiting == null) Modifier else Modifier.semantics {
-                                    contentDescription = "$playHere · $waiting"
-                                    liveRegion = LiveRegionMode.Polite
-                                },
-                                primary = waiting != null,
-                                enabled = waiting == null,
+                                enabled = !waiting,
                             )
                         }
                         TextButton(stringResource(R.string.link_stop_steering), onClick = link::detachLocal)

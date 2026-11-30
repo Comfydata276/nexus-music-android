@@ -215,6 +215,10 @@ class Graph(
         )
     }
 
+    /** Lets the foreground activity address hardware volume to a paused local session
+     * when its volume provider is controlling a steered device. */
+    internal val remoteVolumeSession = kotlinx.coroutines.flow.MutableStateFlow<android.media.session.MediaSession.Token?>(null)
+
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
     @Volatile private var playingWithoutLive = false
 

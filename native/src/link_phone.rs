@@ -12,7 +12,7 @@ use nexus_core::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
         command::Command,
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready},
-        message::{Full, Handed, LiveAsk, Want},
+        message::{Full, Handed, LiveAsk, LiveState, SPEAKS, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
         rule::Waiting,
@@ -240,8 +240,43 @@ fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
     ORIGINS.map(|origin| INPUTS.map(|input| action_code(routing, origin, input)))
 }
 
+struct RemotePreview {
+    peer: LivePeer,
+    order: (u64, u64, u64),
+    until_ms: u64,
+    song: Value,
+}
+
+impl RemotePreview {
+    fn from_push(peer: LivePeer, state: LiveState, previous: &RemoteView, now_ms: u64) -> Option<Self> {
+        let at = state.against.at;
+        let order = (at.generation, state.against.queue_number, at.minute);
+        let before = previous.against;
+        let full = &previous.player.full;
+        let unchanged_song = full.now.as_ref().is_some_and(|song| song.title == state.title && song.artist == state.artist);
+        if state.speaks != SPEAKS || peer != previous.peer || state.title.is_empty()
+            || order <= (before.at.generation, before.queue_number, before.at.minute)
+            || state.against.queue_number == before.queue_number && unchanged_song
+        {
+            return None;
+        }
+        // The push does not identify the song. Only reuse a cached cover when
+        // the title and artist identify one song in the last full queue.
+        let mut matching = full.now.iter().chain(&full.queue)
+            .filter(|song| song.title == state.title && song.artist == state.artist);
+        let entry = matching.next()
+            .filter(|first| matching.all(|other| other.id == first.id));
+        let song = entry.map_or_else(
+            || json!({"title": state.title, "artist": state.artist}),
+            |entry| json!(entry),
+        );
+        Some(Self { peer, order, until_ms: now_ms.saturating_add(5_000), song })
+    }
+}
+
 pub(crate) struct Phone {
     device: LiveDevice,
+    preview: Option<RemotePreview>,
     rows: Slots<LivePeer>,
     views: Slots<RemoteView>,
     work: Slots<AskId>,
@@ -265,6 +300,7 @@ impl Phone {
     pub(crate) fn new() -> Self {
         Self {
             device: LiveDevice::new(Here::Phone),
+            preview: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
             views: Slots { next: 0, values: BTreeMap::new() },
             work: Slots { next: 0, values: BTreeMap::new() },
@@ -320,7 +356,17 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch(marked) => self.device.receive(marked, &mut turn),
+                    Ingress::Dispatch { marked, preview } => {
+                        if let Some((peer, state)) = preview
+                            && self.device.selected_peer() == Some(peer) && authorized(peer, now_ms)
+                            && let Some(before) = self.views.values.values().rev().find(|view| view.peer == peer)
+                            && let Some(next) = RemotePreview::from_push(peer, state, before, now_ms)
+                            && self.preview.as_ref().is_none_or(|old| old.peer != peer || next.order > old.order)
+                        {
+                            self.preview = Some(next);
+                        }
+                        self.device.receive(marked, &mut turn)
+                    },
                     Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
                     Ingress::Cancel { line } => {
                         if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
@@ -372,6 +418,16 @@ impl Phone {
         }
         let routing = self.device.routing(now_ms, false, &authorized);
         let selected = self.device.selected_peer();
+        let view = self.device.view(now_ms, &authorized);
+        if self.preview.as_ref().is_some_and(|preview| {
+            Some(preview.peer) != selected || !authorized(preview.peer, now_ms) || now_ms >= preview.until_ms ||
+                view.as_ref().is_some_and(|view| {
+                    let at = view.against;
+                    (at.at.generation, at.queue_number, at.at.minute) >= preview.order
+                })
+        }) {
+            self.preview = None;
+        }
         let next_ms = self.place_kinds.as_ref().and_then(|_| {
             let look = rows.iter().filter(|row| authorized(row.peer, now_ms)).filter_map(|row| {
                 let every = if selected == Some(row.peer) { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
@@ -385,7 +441,8 @@ impl Phone {
                 }.map(|at| at.max(now_ms.saturating_add(250)))
             });
             let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
-            [look, news, position, self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)]
+            [look, news, position, self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms),
+                self.preview.as_ref().map(|preview| preview.until_ms)]
                 .into_iter().flatten().filter(|at| *at > now_ms).min()
         });
         let rows: Vec<_> = rows.into_iter().map(|row| {
@@ -394,8 +451,9 @@ impl Phone {
             let detail = kind.map(|kind| words::device_detail(kind, row.peer.device.get()));
             json!({"handle": handle, "row": row, "detail": detail, "kind": kind})
         }).collect();
-        let view = self.device.view(now_ms, &authorized);
         let steering_words = self.device.steering_words(view.as_ref(), now_ms, &authorized);
+        let action_waiting = !steering_words.play_here.is_empty() || !steering_words.transport.is_empty() ||
+            view.as_ref().is_some_and(|view| view.pending);
         let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
             let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
@@ -408,12 +466,13 @@ impl Phone {
         let route_target = self.route_peer.map(|peer| self.rows.remember(peer));
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let snapshot = json!({
-            "rows": rows, "remote": view, "routing": routing, "steering": self.device.steering(),
+            "rows": rows, "remote": view, "remote_preview": self.preview.as_ref().map(|preview| &preview.song),
+            "routing": routing, "steering": self.device.steering(),
             "route_handle": routing_handle, "route_target": route_target,
             "route_actions": actions(routing), "stale_route_actions": actions(stale_route),
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
-            "play_here_waiting": steering_words.play_here, "transport_waiting": steering_words.transport,
-            "steering_status": steering_words.status,
+            "play_here_waiting": !steering_words.play_here.is_empty(), "transport_waiting": !steering_words.transport.is_empty(),
+            "steering_status": if action_waiting || steering_words.status == words::WAITING_FOR_DEVICE { "" } else { steering_words.status },
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE,
         });
@@ -711,6 +770,25 @@ mod tests {
         fn release(&mut self, at: u64) -> Vec<LiveEffect> {
             Self::turn(at, |turn| self.phone.device.receive(MarkedPeer::at_ingress(self.line, self.full.clone()), turn))
         }
+    }
+
+    #[test]
+    fn a_track_advance_in_the_same_queue_previews_from_the_last_full() {
+        use nexus_core::link::message::Entry;
+        let mut link = WaitingPhone::new();
+        link.release(3);
+        let mut previous = link.phone.device.view(3, &|_, _| true).unwrap();
+        previous.player.full.now = Some(Entry { id: "first".into(), title: "First".into(),
+            artist: "Fixture artist".into(), album: "".into(), duration: 8, queued: false });
+        previous.player.full.queue = vec![Entry { id: "second".into(), title: "Second".into(),
+            artist: "Fixture artist".into(), album: "".into(), duration: 10, queued: false }];
+        let mut state = LiveState::read(&link.full.payload).unwrap();
+        state.against.at.generation += 1;
+        state.title = "Second".into();
+        state.artist = "Fixture artist".into();
+        let next = RemotePreview::from_push(previous.peer, state, &previous, 4).unwrap();
+        assert_eq!(next.song["id"], "second");
+        assert_eq!(next.order.1, previous.against.queue_number);
     }
 
     #[test]

@@ -59,6 +59,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlin.math.roundToInt
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,6 +69,7 @@ import org.medianexus.music.Graph
 import org.medianexus.music.MainActivity
 import org.medianexus.music.R
 import org.medianexus.music.SessionState
+import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.nexus.DiagnosticFault
 import org.medianexus.music.nexus.DiagnosticNote
 import org.medianexus.music.nexus.DiagnosticPlace
@@ -326,6 +328,15 @@ class PlaybackService : MediaLibraryService() {
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
+            player.remoteVolume = {
+                link.state.value?.remote?.volume?.takeIf { link.target() != null }?.let { (it * 100).roundToInt() }
+            }
+            player.setRemoteVolume = { level ->
+                val remote = link.state.value?.remote
+                if (remote?.volume != null && link.target() != null && !carController(session.controllerForCurrentRequest)) {
+                    link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100f)), remote.handle)
+                }
+            }
             val volume = LinkVolume(getSystemService(android.media.AudioManager::class.java)) { graph.settings.value.linkVolume }
             exo.volume = 1f
             linkSide = LinkSide(
@@ -361,6 +372,14 @@ class PlaybackService : MediaLibraryService() {
             // right, rather than flashing up and going.
             .setLibraryErrorReplicationMode(MediaLibrarySession.LIBRARY_ERROR_REPLICATION_MODE_FATAL)
             .build()
+        graph.phoneLink?.let { link ->
+            scope.launch {
+                link.state.map { player.remoteVolume() }.distinctUntilChanged().collect { volume ->
+                    player.refresh()
+                    graph.remoteVolumeSession.value = session.platformToken.takeIf { volume != null }
+                }
+            }
+        }
         // Media3's notification, its like, shuffle and repeat buttons carrying this app's
         // mark: an intent shaped like one of them, without it, is not carried out (see
         // OwnButtons).
@@ -859,6 +878,7 @@ class PlaybackService : MediaLibraryService() {
         linkSide?.let { graph.phoneLink?.detach(it) }
         if (::graph.isInitialized) {
             graph.playing = false
+            graph.remoteVolumeSession.value = null
             graph.recording.diagnostics.playing(false)
         }
         if (::graph.isInitialized) graph.sleep.player = null
@@ -2633,6 +2653,10 @@ class PlaybackService : MediaLibraryService() {
             if (graph.phoneLink != null) checkedCallers[controller] = caller
             deferredPlay = null
             if (!Access.mayPlayer(caller, playerCommand)) return SessionError.ERROR_PERMISSION_DENIED
+            if (linkRouting?.steering == true && carController(controller) &&
+                (playerCommand == Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS ||
+                    playerCommand == Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS)
+            ) return SessionError.ERROR_NOT_SUPPORTED
             if (playerCommand == Player.COMMAND_PLAY_PAUSE && caller != Caller.OWN_INTERFACE &&
                 Build.VERSION.SDK_INT in 31..32 && linkRouting?.steering == true
             ) {

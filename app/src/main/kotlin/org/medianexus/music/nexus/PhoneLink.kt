@@ -40,14 +40,15 @@ internal class PhoneLink(
         val remote = wire.obj("remote")?.let(Steered::read)?.let {
             if (live) it else it.copy(stale = true, playing = false, playButtonShowsPause = false, volume = null)
         }
+        val previewSong = wire.obj("remote_preview")?.takeIf { live }?.let(Steered::songOf)
         val steering get() = wire.text("steering")
         val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
         val route = LinkRouting.read(wire, live, remote?.handle)
         val away get() = wire.text("away").orEmpty()
         val steeringStatus get() = if (live) wire.text("steering_status").orEmpty() else away
         val awaitingFull get() = controlsRemote && remote == null
-        val playHereWaiting get() = wire.text("play_here_waiting")?.takeIf { controlsRemote && it.isNotEmpty() }
-        val transportWaiting get() = wire.text("transport_waiting")?.takeIf { controlsRemote && it.isNotEmpty() }
+        val playHereWaiting get() = controlsRemote && wire["play_here_waiting"] == JsonPrimitive(true)
+        val transportWaiting get() = controlsRemote && (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true))
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
     }
@@ -343,7 +344,7 @@ internal class PhoneLink(
     }
 
     fun playHere() {
-        if (target() != null && shown.value?.playHereWaiting == null) post(JsonPrimitive("play_here"))
+        if (target() != null && shown.value?.playHereWaiting != true) post(JsonPrimitive("play_here"))
     }
 
     private fun remoteAction(event: JsonElement): Boolean {

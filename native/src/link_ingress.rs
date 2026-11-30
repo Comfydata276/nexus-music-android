@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nexus_core::{
-    link::bind::MarkedPeer,
+    link::{bind::MarkedPeer, device::LivePeer, message::LiveState},
     nexus::{
         client::LineId,
-        line::{PlaceList, Ready, Reply, ServerFrame},
+        line::{PeerKind, PlaceList, Ready, Reply, ServerFrame},
     },
 };
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
-    Dispatch(MarkedPeer),
+    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
 }
@@ -64,7 +64,15 @@ impl WireEffect<'_> {
                 }
             }
             Self::Dispatch { line, peer } => match frame("peer", peer)? {
-                Frame::Peer(peer) => Ingress::Dispatch(MarkedPeer::at_ingress(line, peer)),
+                Frame::Peer(peer) => {
+                    // A push may name the new track before the correlated Full reply.
+                    let preview = (peer.kind == PeerKind::State && peer.number.is_none())
+                        .then(|| LiveState::read(&peer.payload))
+                        .flatten()
+                        .filter(|state| state.queue.is_none())
+                        .map(|state| (LivePeer { line, place: peer.from, device: peer.device }, state));
+                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview }
+                },
                 _ => return Err(()),
             },
             Self::Delivery { line, reply } => match frame("reply", reply)? {

@@ -61,7 +61,7 @@ internal data class Steered(
             )
         }
 
-        private fun songOf(entry: JsonObject): Song {
+        internal fun songOf(entry: JsonObject): Song {
             val id = entry.value("id")?.content.orEmpty()
             return Song(
                 id = id, title = entry.value("title")?.content.orEmpty(),
