@@ -433,11 +433,6 @@ internal class PhoneLink(
         takeOffer()
     }
 
-    /** One-host mode: the line is to close on purpose (the phone's deadline, sign-out, Offline,
-     * the app closed): core's state, saying "leaving", goes to the line first. */
-    fun leaving() {
-        if (oneHost) post(JsonPrimitive("leaving"))
-    }
 
     private fun clearHost() {
         hostUi.value = null

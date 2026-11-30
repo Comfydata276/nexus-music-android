@@ -556,7 +556,9 @@ class LiveDriverTest {
         assertEquals(1, leaving.first)
         uses.set(LiveUse(foreground = false, playing = true, steering = false, oneHost = true))
         driver.liveUseChanged()
-        driver.hostReport(report(79, sounding = true))
+        // What the app's own deadline timer used to hand over afterwards (review MUST 1): a
+        // "leaving" state while the phone plays again. It must not keep the line shut.
+        driver.hostReport(report(79, sounding = true, leaving = true))
         assertEquals("closed", next())
         assertEquals("opened", next())
         val reopened = sound { it.long("act") == 79L }
@@ -565,9 +567,9 @@ class LiveDriverTest {
         assertEquals(JsonPrimitive(false), reopened.second["leaving"])
     }
 
-    private fun report(act: Long, sounding: Boolean) = buildJsonObject {
+    private fun report(act: Long, sounding: Boolean, leaving: Boolean = false) = buildJsonObject {
         put("act", act); put("sounding", sounding); put("holding", false); put("car", false)
-        put("deliberate", false); put("leaving", false); put("started_at_ms", 1)
+        put("deliberate", false); put("leaving", leaving); put("started_at_ms", 1)
     }
 
     private fun sound(match: (JsonObject) -> Boolean): Pair<Int, JsonObject> {

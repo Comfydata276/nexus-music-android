@@ -152,9 +152,6 @@ enum Event {
     TakeOffer,
     /// One-host mode: the words for a press that did not get through were seen.
     ClearTrouble,
-    /// One-host mode: the line is closed on purpose (the phone's deadline, sign-out, Offline,
-    /// the app closed): the state handed over says "leaving".
-    Leaving,
 }
 
 #[derive(Deserialize)]
@@ -377,8 +374,6 @@ pub(crate) struct Phone {
     host: Option<HostSide>,
     /// One-host mode: the offer just taken, for the app to play.
     offer: Option<nexus_core::link::device::OfferTaken>,
-    /// One-host mode: hand the line core's leaving state this turn.
-    leaving: bool,
 }
 
 impl Phone {
@@ -388,7 +383,6 @@ impl Phone {
             device: one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed)),
             host: one_host.map(|_| HostSide::default()),
             offer: None,
-            leaving: false,
             preview: None,
             continuing: None,
             continue_result: None,
@@ -517,11 +511,7 @@ impl Phone {
             if let Some(taken) = self.offer.take() {
                 staged.push(json!({"offer_taken": taken}));
             }
-            // Leave on the app's word and also on Leave (sign-out, Offline): core's state says
-            // `leaving` until the next socket's Ready; asking twice gives the same state.
-            if std::mem::take(&mut self.leaving) && let Some(state) = self.device.host_leave() {
-                staged.push(json!({"host_report": state}));
-            }
+
         }
         let rows = self.device.rows(now_ms, &authorized);
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
@@ -838,20 +828,15 @@ impl Phone {
                 }
                 Vec::new()
             }
-            Event::Leaving => {
-                self.leaving = true;
-                Vec::new()
-            }
+
             Event::ClearTrouble => {
                 self.device.host_clear_trouble();
                 Vec::new()
             }
             Event::QueueViewChanged => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
-            Event::Leave => {
-                self.device.let_go();
-                self.leaving |= self.host.is_some();
-                Vec::new()
-            }
+            // (One-host mode hands the line no "leaving" from here: core's line writes it from the
+            // paused phone's deadline, and the line driver's leave-now for sign-out and closing.)
+            Event::Leave => { self.device.let_go(); Vec::new() }
             Event::Takeover { routing, stale, origin, input } => {
                 if let (Some(route), Some(&origin), Some(&input)) =
                     (self.routes.get(routing), ORIGINS.get(origin), INPUTS.get(input))
@@ -1599,6 +1584,21 @@ mod tests {
             let input: Input = serde_json::from_str(input).unwrap();
             assert_eq!(input.choices[1].at_ms, None);
             assert_eq!(input.choices[0].at_ms, Some(3));
+        }
+
+        #[test]
+        fn leave_hands_the_line_no_leaving_state() {
+            // Sign-out, Offline: the bridge never says "leaving" itself (core's line writes it
+            // from the deadline, the driver's leave-now for sign-out and closing); a "leaving"
+            // state kept by the rule would shut the line for the rest of the run (review MUST 1).
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            WaitingPhone::turn(1_100, |turn| phone.act(Event::Leave, None, turn));
+            let (staged, _, _) = turn(&mut phone, 1_200, false, None, &none, &script);
+            assert!(reports(&staged).iter().all(|report| report["leaving"] == false));
+            assert!(!phone.device.host_rule().unwrap().state().leaving);
         }
 
         #[test]

@@ -563,8 +563,6 @@ class PlaybackService : MediaLibraryService() {
         if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) return
         Choices.take()
         pauseAndStop()
-        // One-host mode: the person closed the app; the line says it is leaving (design D2 4.8).
-        graph.phoneLink?.leaving()
     }
 
     /**

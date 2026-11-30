@@ -74,8 +74,6 @@ internal class LiveDriver(
     private val whenReaderHasRoom: (() -> Unit) -> Unit = { it() },
     /** The app's one switch (design D2 5.6): one-host mode's line, with the header and reports. */
     private val oneHost: Boolean = false,
-    /** One-host mode: the paused phone's deadline is two seconds away: the link says leaving. */
-    private val leaving: () -> Unit = {},
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -85,7 +83,6 @@ internal class LiveDriver(
     private var wasForeground = false
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
-    private var leaveTimer: ScheduledFuture<*>? = null
     private var updateSequence = 0L
     private var timerSequence = 0L
     private var retiredThrough = 0uL
@@ -134,12 +131,6 @@ internal class LiveDriver(
                 hostReport = QUIET_REPORT
             }
             configured = policy
-            // One-host mode: the leaving notice two seconds before the one deadline (4.8), the
-            // same instant core's line offers it.
-            leaveTimer?.cancel(false)
-            leaveTimer = policy?.until?.takeIf { oneHost && it == current.pausedDeadline }?.let { until ->
-                worker.schedule({ if (configured?.until == until) leaving() }, (until - LEAVE_BEFORE_MILLIS - at).coerceAtLeast(0), MILLISECONDS)
-            }
             if (policy == null) {
                 retire()
                 return
@@ -181,11 +172,15 @@ internal class LiveDriver(
      * time it changes; the line client paces and numbers what it writes. */
     fun report(report: JsonObject) {
         if (!oneHost) return
-        hostReport = report
+        // "Leaving" is core's to write from the deadline; never one handed over while the phone
+        // is in front or means to play (it would keep the line shut, review MUST 1).
+        hostReport = if (report["leaving"] == JsonPrimitive(true) && use().eligible) {
+            JsonObject(report + ("leaving" to JsonPrimitive(false)))
+        } else report
         val scope = configured?.scope ?: return
         event(hostEvent("report") {
             put("scope", scope.wire)
-            put("report", report)
+            put("report", hostReport)
         })
     }
 
@@ -477,7 +472,6 @@ internal class LiveDriver(
     fun stop() {
         retire()
         timer?.cancel(false)
-        leaveTimer?.cancel(false)
         status.value = null
         reader.shutdownNow()
         writer.shutdownNow()

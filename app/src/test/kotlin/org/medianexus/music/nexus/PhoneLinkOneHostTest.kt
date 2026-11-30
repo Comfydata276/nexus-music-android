@@ -129,7 +129,6 @@ class PhoneLinkOneHostTest {
         assertNull(link.host.value)
         var started = 0
         link.startHere = { started++ }
-        link.leaving()
         link.choose(5)
         link.takeOffer(1)
         link.clearTrouble()
