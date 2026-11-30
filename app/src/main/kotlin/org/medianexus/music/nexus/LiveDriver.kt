@@ -116,7 +116,12 @@ internal class LiveDriver(
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
-            if (current.eligible) stayAway = false
+            if (current.eligible) {
+                // Back in front, or playing, after closing the app: its leave is over too (the
+                // line reopens rather than waiting out the leave's deadline; review LATER 2).
+                if (oneHost && stayAway) leaveBy = 0
+                stayAway = false
+            }
             val until = when {
                 // A leave-now (sign-out, the app closed) keeps its own deadline while it runs.
                 oneHost && at < leaveBy -> leaveBy

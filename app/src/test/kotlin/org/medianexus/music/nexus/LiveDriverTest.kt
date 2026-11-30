@@ -617,6 +617,32 @@ class LiveDriverTest {
         Unit
     }
 
+    /** Round-two review, later point 2: the person closes the app and opens it again within
+     * the two seconds of its leave: the line is back, not shut until something else changes. */
+    @Test
+    fun openingTheAppAgainDuringItsLeaveBringsTheLineBack() {
+        judging = true
+        uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        driver.hostReport(report(77, sounding = false))
+        sound { it.long("act") == 77L }
+        uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = elapsed(), oneHost = true))
+        driver.liveUseChanged()
+        driver.leaveNow(closing = true)
+        Thread.sleep(300)
+        uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+        val back = elapsed()
+        driver.liveUseChanged()
+        // The leave has closed the line; it opens again at once, not when the leave's own
+        // deadline (two seconds) has passed.
+        assertEquals("closed", next())
+        assertEquals("opened", next())
+        val reopened = elapsed() - back
+        println("REOPENED_MS $reopened")
+        assertTrue("reopened ${reopened} ms after coming back", reopened < 1_500)
+    }
+
     private fun report(act: Long, sounding: Boolean, leaving: Boolean = false) = buildJsonObject {
         put("act", act); put("sounding", sounding); put("holding", false); put("car", false)
         put("deliberate", false); put("leaving", leaving); put("started_at_ms", 1)
