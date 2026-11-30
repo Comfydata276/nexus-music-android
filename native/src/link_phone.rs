@@ -563,7 +563,8 @@ impl Phone {
         } else {
             (actions(routing), actions(stale_route))
         };
-        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized));
+        let brief = turn.player.brief();
+        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
         let next_ms = if self.host.is_some() {
             let stopping = self.host.as_ref().and_then(|side| side.stopping).map(|_| now_ms.saturating_add(STOP_AGAIN_MS));
             [next_ms, self.device.host_deadline(), stopping].into_iter().flatten().filter(|at| *at > now_ms).min()
@@ -585,6 +586,10 @@ impl Phone {
         let mut snapshot = snapshot;
         if let Some(host) = host {
             snapshot["host"] = host;
+            // One-host mode: the player's guard against starts that would take over from a
+            // steered device stands only while core sends this phone's starts to the host. In a
+            // held view a tapped song starts here (design D2 4.6).
+            snapshot["routing"]["steering"] = matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_))).into();
         }
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         self.settle_continue();
@@ -668,7 +673,7 @@ impl Phone {
 
     /// What the screens read in one-host mode: core's `HostView`, with each row's handle for
     /// a tap, and the activation the writer's fence is asked about.
-    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Value {
+    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief) -> Value {
         let Some(view) = self.device.host_view(now_ms, authorized) else { return Value::Null };
         let mut wire = serde_json::to_value(&view).unwrap_or(Value::Null);
         let rows = std::iter::once(&view.playing_on).flatten().chain(&view.play_on).chain(&view.not_here);
@@ -691,7 +696,22 @@ impl Phone {
                 rows.iter_mut().for_each(&mut mark);
             }
         }
-        wire["act"] = serde_json::to_value(self.device.host_rule().and_then(|rule| rule.act())).unwrap_or(Value::Null);
+        let rule = self.device.host_rule();
+        wire["act"] = serde_json::to_value(rule.and_then(|rule| rule.act())).unwrap_or(Value::Null);
+        // This phone's own row in "Play on": a take is possible from the host shown.
+        wire["this_name"] = Here::Phone.this().into();
+        wire["may_take"] = rule.and_then(|rule| rule.may_take_from()).is_some().into();
+        wire["this_about"] = if brief.title.is_empty() { String::new() } else if brief.artist.is_empty() {
+            brief.title.clone()
+        } else {
+            format!("{} \u{2014} {}", brief.title, brief.artist)
+        }.into();
+        let shown_host = match rule.map(|rule| rule.shown()) {
+            Some(nexus_core::link::host::Shown::There { device, .. } | nexus_core::link::host::Shown::Held { device }) => Some(device),
+            _ => None,
+        };
+        wire["host_kind"] = serde_json::to_value(shown_host.and_then(|device|
+            self.place_kinds.as_ref().and_then(|(_, kinds)| kinds.get(&device)).copied())).unwrap_or(Value::Null);
         wire
     }
 
@@ -1683,7 +1703,7 @@ mod tests {
             let mut phone = phone();
             phone.place_kinds = Some((LINE, [(DeviceId::new(2).unwrap(), DeviceKind::Pc)].into_iter().collect()));
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            let view = phone.host_snapshot(200, &|_, _| true);
+            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() });
             assert_eq!(view["host_name"], "Den");
             assert_eq!(view["line"], words::playing_on("Den"));
             let row = &view["playing_on"];
@@ -1691,6 +1711,10 @@ mod tests {
             let handle = row["handle"].as_u64().unwrap();
             assert_eq!(phone.rows.get(handle).map(|peer| peer.device.get()), Some(2));
             assert_eq!(view["act"], Value::Null);
+            assert_eq!(view["host_kind"], "pc");
+            assert_eq!(view["this_name"], "This phone");
+            assert_eq!(view["this_about"], "North Arcade \u{2014} Pine Atlas");
+            assert_eq!(view["may_take"], true);
         }
     }
 }
