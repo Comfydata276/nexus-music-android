@@ -305,12 +305,14 @@ internal class PhoneLink(
                 if (!wanted() || retired.get() == current) return@let
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                authority?.peers?.let(::learnNames)
                 fence.incrementAndGet()
             }
             effect.obj("places")?.let { body ->
                 val previous = authority ?: return@let
                 if (previous.line == body.obj("line")) {
                     authority = previous.copy(peers = (body["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                    authority?.peers?.let(::learnNames)
                     fence.incrementAndGet()
                 }
             }
@@ -335,6 +337,15 @@ internal class PhoneLink(
     /** One-host mode: the car connected or went; a turn hands it to core at once. */
     fun carChanged() {
         if (oneHost) wakeIngress()
+    }
+
+    /** One-host mode: the roster's device names, for the quiet row that names another device. */
+    private fun learnNames(places: List<JsonObject>) {
+        if (!oneHost) return
+        for (place in places) {
+            val device = place.text("device")?.toLongOrNull() ?: continue
+            HostNames.heard(device, place.text("name").orEmpty())
+        }
     }
 
     private fun wakeIngress() {
@@ -435,11 +446,6 @@ internal class PhoneLink(
         takeOffer()
     }
 
-    /** One-host mode: the line is to close on purpose (the phone's deadline, sign-out, Offline,
-     * the app closed): core's state, saying "leaving", goes to the line first. */
-    fun leaving() {
-        if (oneHost) post(JsonPrimitive("leaving"))
-    }
 
     private fun clearHost() {
         hostUi.value = null
@@ -678,6 +684,7 @@ internal class PhoneLink(
         lastChoice = port.appliedChoice ?: choice
         if (this.door !== door) return null
         var said = false
+        var offerStart: (() -> Unit)? = null
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
             if (effect["takeover_fallback"] == JsonPrimitive(true)) {
@@ -696,7 +703,8 @@ internal class PhoneLink(
                         play.text("index")?.toIntOrNull() ?: 0, play.text("context").orEmpty(),
                     )
                 }
-                scope.launch(Dispatchers.Main) { startHere(play) }
+                // Started once this turn's routing (the presses here, for the offer) is shown.
+                offerStart = { scope.launch(Dispatchers.Main) { startHere(play) } }
             }
             effect.obj("host_stopped")?.let { stopped ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "stopped ${stopped["act"]}")
@@ -803,6 +811,7 @@ internal class PhoneLink(
             shown.compareAndSet(before, next)
         }
         if (oneHost) next?.host?.let(::publishHost)
+        offerStart?.invoke()
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }
 
@@ -868,6 +877,12 @@ internal class PhoneLink(
         @Keep
         fun fenceActivation(act: Long) {
             HostFence.retire(act)
+        }
+
+        /** One-host mode: a stop that stopped being due without being carried out. */
+        @Keep
+        fun fenceLifted() {
+            HostFence.chosen()
         }
 
         @Keep

@@ -74,8 +74,6 @@ internal class LiveDriver(
     private val whenReaderHasRoom: (() -> Unit) -> Unit = { it() },
     /** The app's one switch (design D2 5.6): one-host mode's line, with the header and reports. */
     private val oneHost: Boolean = false,
-    /** One-host mode: the paused phone's deadline is two seconds away: the link says leaving. */
-    private val leaving: () -> Unit = {},
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -85,10 +83,13 @@ internal class LiveDriver(
     private var wasForeground = false
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
-    private var leaveTimer: ScheduledFuture<*>? = null
     private var updateSequence = 0L
     private var timerSequence = 0L
     private var retiredThrough = 0uL
+    /** One-host mode: a leave-now in progress lets the line write until then. */
+    @Volatile private var leaveBy = 0L
+    /** One-host mode: the person closed the app: no line until it is in front or plays again. */
+    private var stayAway = false
     /** One-host mode: the latest state the link has handed over, given to the line as it is. */
     private var hostReport: JsonObject = QUIET_REPORT
     @Volatile private var active: Attempt? = null
@@ -115,7 +116,11 @@ internal class LiveDriver(
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
+            if (current.eligible) stayAway = false
             val until = when {
+                // A leave-now (sign-out, the app closed) keeps its own deadline while it runs.
+                oneHost && at < leaveBy -> leaveBy
+                oneHost && stayAway -> null
                 current.eligible -> Long.MAX_VALUE
                 // One-host mode: the line, the check before each send and the leaving notice
                 // all keep this one deadline (design D2 4.8).
@@ -134,12 +139,6 @@ internal class LiveDriver(
                 hostReport = QUIET_REPORT
             }
             configured = policy
-            // One-host mode: the leaving notice two seconds before the one deadline (4.8), the
-            // same instant core's line offers it.
-            leaveTimer?.cancel(false)
-            leaveTimer = policy?.until?.takeIf { oneHost && it == current.pausedDeadline }?.let { until ->
-                worker.schedule({ if (configured?.until == until) leaving() }, (until - LEAVE_BEFORE_MILLIS - at).coerceAtLeast(0), MILLISECONDS)
-            }
             if (policy == null) {
                 retire()
                 return
@@ -181,12 +180,51 @@ internal class LiveDriver(
      * time it changes; the line client paces and numbers what it writes. */
     fun report(report: JsonObject) {
         if (!oneHost) return
-        hostReport = report
+        // "Leaving" is core's to write from the deadline; never one handed over while the phone
+        // is in front or means to play (it would keep the line shut, review MUST 1).
+        hostReport = if (report["leaving"] == JsonPrimitive(true) && use().eligible) {
+            JsonObject(report + ("leaving" to JsonPrimitive(false)))
+        } else report
         val scope = configured?.scope ?: return
         event(hostEvent("report") {
             put("scope", scope.wire)
-            put("report", report)
+            put("report", hostReport)
         })
+    }
+
+    /**
+     * One-host mode, on the worker: leave now (sign-out, the app closed; review MUST 4). The
+     * line's deadline is moved to now, so core writes "leaving" through its own path and then
+     * closes the line; `then` runs once the line has closed, or after `within` milliseconds,
+     * or at once when there is no line (and always in steer mode). Nothing waits on a thread
+     * meanwhile. The next configuration gives the line its ordinary deadline back.
+     */
+    fun leaveNow(within: Long, closing: Boolean = false, then: () -> Unit) {
+        if (oneHost && closing) stayAway = true
+        val policy = configured
+        if (!oneHost || policy == null || active == null) return then()
+        val at = now()
+        // (Core offers "leaving" at the deadline less two seconds, and wakes only for an instant
+        // still to come: just after now.)
+        val until = at + LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS
+        leaveBy = until
+        configured = policy.copy(until = until)
+        event(hostEvent("configure") {
+            put("scope", policy.scope.wire)
+            put("sharing", policy.sharing)
+            put("eligible_until_ms", until)
+            put("report", hostReport)
+        })
+        val give = at + within
+        fun check() {
+            if (active == null || now() >= give) then()
+            else try {
+                worker.schedule({ check() }, LEAVE_CHECK_MILLIS, MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+                then()
+            }
+        }
+        check()
     }
 
     /** An explicit opportunity from the person's permission grant. */
@@ -343,7 +381,7 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         // One-host mode: the check before each send keeps the line's own deadline (4.8).
-        val eligible = current.eligible || oneHost && current.pausedDeadline?.let { now() < it } == true
+        val eligible = current.eligible || oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
             current.route == attempt.route && current.localPermission == attempt.localPermission
     }
@@ -477,7 +515,6 @@ internal class LiveDriver(
     fun stop() {
         retire()
         timer?.cancel(false)
-        leaveTimer?.cancel(false)
         status.value = null
         reader.shutdownNow()
         writer.shutdownNow()
@@ -489,6 +526,7 @@ internal class LiveDriver(
         const val WRITE_REFRESH_MILLIS = 30_000L
         /** Core's line offers "leaving" this long before the deadline (C21's `LEAVE_BEFORE_MS`). */
         const val LEAVE_BEFORE_MILLIS = 2_000L
+        const val LEAVE_CHECK_MILLIS = 25L
         /** Core's `LineReport` for a device with nothing playing, until the link hands one over. */
         val QUIET_REPORT = buildJsonObject {
             put("act", JsonNull)

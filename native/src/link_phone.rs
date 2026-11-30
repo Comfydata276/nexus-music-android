@@ -152,9 +152,6 @@ enum Event {
     TakeOffer,
     /// One-host mode: the words for a press that did not get through were seen.
     ClearTrouble,
-    /// One-host mode: the line is closed on purpose (the phone's deadline, sign-out, Offline,
-    /// the app closed): the state handed over says "leaving".
-    Leaving,
 }
 
 #[derive(Deserialize)]
@@ -273,7 +270,12 @@ fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
 /// or nowhere while the view is held. The notification, the lock screen, a headset and the
 /// other system callers act on the phone's own player, as today. A view the app already
 /// knows is stale disables the controls and starts a tapped song here.
-fn host_actions(device: &LiveDevice, stale: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+fn host_actions(device: &LiveDevice, stale: bool, offer: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+    // The offer taken: until its start here has happened, the app's own presses play here
+    // (review MUST 2: the other device is still the shown host meanwhile).
+    if offer {
+        return [[0; INPUTS.len()]; ORIGINS.len()];
+    }
     // In the car every press acts here: there is no host's view to have gone stale (4.9).
     let stale = stale && !device.host_rule().is_some_and(|rule| rule.in_car());
     let song = device.host_route(HostPressed::Song);
@@ -333,10 +335,14 @@ struct ContinueMove {
     cancelled: bool,
 }
 
-/// How long after "Play on this phone" is taken its local start counts as that choice.
-const OFFER_TAKEN_MS: u64 = 3_000;
-/// How soon a stop the player refused is tried again.
+/// How long after "Play on this phone" is taken its local start counts as that choice (a
+/// tapped list is looked up first).
+const OFFER_TAKEN_MS: u64 = 10_000;
+/// How soon a stop the player refused is tried again; after five seconds of refusals, every
+/// two seconds.
 const STOP_AGAIN_MS: u64 = 250;
+const STOP_PATIENT_AFTER_MS: u64 = 5_000;
+const STOP_PATIENT_MS: u64 = 2_000;
 /// How long a person's start press here waits for the player to start (a tapped song is
 /// looked up first).
 const PRESS_WAITS_MS: u64 = 10_000;
@@ -361,9 +367,9 @@ struct HostSide {
     /// it was seen: the activation is made when the player starts, which for a tapped song is
     /// a turn or more later.
     pressed: Option<(u64, u64)>,
-    /// The activation the writer was last fenced for: once per stop, however often the
-    /// player refuses it.
-    fenced: Option<Act>,
+    /// The activation the writer was last fenced for, and since when: once per stop, however
+    /// often the player refuses it.
+    fenced: Option<(Act, u64)>,
     /// The car as last handed to core: connected, and the app's count of changes then.
     car: Option<(bool, u64)>,
 }
@@ -394,8 +400,6 @@ pub(crate) struct Phone {
     host: Option<HostSide>,
     /// One-host mode: the offer just taken, for the app to play.
     offer: Option<nexus_core::link::device::OfferTaken>,
-    /// One-host mode: hand the line core's leaving state this turn.
-    leaving: bool,
 }
 
 impl Phone {
@@ -405,7 +409,6 @@ impl Phone {
             device: one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed)),
             host: one_host.map(|_| HostSide::default()),
             offer: None,
-            leaving: false,
             preview: None,
             continuing: None,
             continue_result: None,
@@ -429,7 +432,7 @@ impl Phone {
         }
     }
 
-    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act)) -> Output {
+    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Option<Act>)) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car } = input;
         if let Some(car) = car {
             self.car(car, now_ms);
@@ -537,11 +540,7 @@ impl Phone {
             if let Some(taken) = self.offer.take() {
                 staged.push(json!({"offer_taken": taken}));
             }
-            // Leave on the app's word and also on Leave (sign-out, Offline): core's state says
-            // `leaving` until the next socket's Ready; asking twice gives the same state.
-            if std::mem::take(&mut self.leaving) && let Some(state) = self.device.host_leave() {
-                staged.push(json!({"host_report": state}));
-            }
+
         }
         let rows = self.device.rows(now_ms, &authorized);
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
@@ -603,8 +602,9 @@ impl Phone {
         let stale_route = self.device.routing(now_ms, false, &|_, _| false);
         let routing_handle = self.routes.remember(RoutingCapture { shown: routing, stale: stale_route, peer: self.route_peer });
         let route_target = self.route_peer.map(|peer| self.rows.remember(peer));
+        let offer = self.host.as_ref().is_some_and(|side| side.offer_taken.is_some_and(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS)));
         let (route_actions, stale_route_actions) = if self.host.is_some() {
-            (host_actions(&self.device, false), host_actions(&self.device, true))
+            (host_actions(&self.device, false, offer), host_actions(&self.device, true, offer))
         } else {
             (actions(routing), actions(stale_route))
         };
@@ -615,7 +615,9 @@ impl Phone {
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
         let next_ms = if self.host.is_some() {
             // A stop the player has not carried out is tried again on the next turn.
-            let stopping = self.device.host_stop_due(&|line, act| link_latest_claim(machine, line, act)).map(|_| now_ms.saturating_add(STOP_AGAIN_MS));
+            let since = self.host.as_ref().and_then(|side| side.fenced).map_or(now_ms, |(_, since)| since);
+            let again = if now_ms.saturating_sub(since) >= STOP_PATIENT_AFTER_MS { STOP_PATIENT_MS } else { STOP_AGAIN_MS };
+            let stopping = self.device.host_stop_due(&|line, act| link_latest_claim(machine, line, act)).map(|_| now_ms.saturating_add(again));
             [next_ms, self.device.host_deadline(), self.device.next_deadline_ms(), stopping].into_iter().flatten().filter(|at| *at > now_ms).min()
         } else {
             next_ms
@@ -638,7 +640,7 @@ impl Phone {
             // One-host mode: the player's guard against starts that would take over from a
             // steered device stands only while core sends this phone's starts to the host. In a
             // held view a tapped song starts here (design D2 4.6).
-            snapshot["routing"]["steering"] = matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_))).into();
+            snapshot["routing"]["steering"] = (!offer && matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_)))).into();
         }
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         self.settle_continue();
@@ -685,7 +687,7 @@ impl Phone {
     /// the line is handed over.
     fn host_turn(
         &mut self, now_ms: u64, pressed_at: Option<u64>, act_before: Option<Act>, claim: &dyn Fn(LineId, Act) -> Option<u64>,
-        fence: &dyn Fn(Act), turn: &mut LiveTurn<'_>, effects: &mut Vec<LiveEffect>,
+        fence: &dyn Fn(Option<Act>), turn: &mut LiveTurn<'_>, effects: &mut Vec<LiveEffect>,
     ) -> Vec<Value> {
         let mut staged = Vec::new();
         let Some(side) = self.host.as_mut() else { return staged };
@@ -735,11 +737,19 @@ impl Phone {
         // is fenced first, in memory, once for that activation; the player stops at once; the
         // stop is committed only once the player has stopped (core keeps a refused one due for
         // the next turn); "handed on" is written to disk only after that.
-        if let Some(due) = self.device.host_stop_due(claim)
-            && side.fenced != Some(due.act)
+        let due = self.device.host_stop_due(claim);
+        if let Some(due) = due
+            && side.fenced.is_none_or(|(fenced, _)| fenced != due.act)
         {
-            side.fenced = Some(due.act);
-            fence(due.act);
+            side.fenced = Some((due.act, now_ms));
+            fence(Some(due.act));
+        }
+        // A stop that stopped being due without being carried out (a newer word names this
+        // phone again): the writer is not held for it any longer.
+        if due.is_none() && let Some((fenced, _)) = side.fenced.take()
+            && !self.device.host_retired(fenced)
+        {
+            fence(None);
         }
         if let Some((stop, said)) = self.device.host_turn(turn, claim) {
             effects.extend(said);
@@ -885,20 +895,15 @@ impl Phone {
                 }
                 Vec::new()
             }
-            Event::Leaving => {
-                self.leaving = true;
-                Vec::new()
-            }
+
             Event::ClearTrouble => {
                 self.device.host_clear_trouble();
                 Vec::new()
             }
             Event::QueueViewChanged => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
-            Event::Leave => {
-                self.device.let_go();
-                self.leaving |= self.host.is_some();
-                Vec::new()
-            }
+            // (One-host mode hands the line no "leaving" from here: core's line writes it from the
+            // paused phone's deadline, and the line driver's leave-now for sign-out and closing.)
+            Event::Leave => { self.device.let_go(); Vec::new() }
             Event::Takeover { routing, stale, origin, input } => {
                 if let (Some(route), Some(&origin), Some(&input)) =
                     (self.routes.get(routing), ORIGINS.get(origin), INPUTS.get(input))
@@ -1056,11 +1061,14 @@ impl Phone {
     }
 }
 
-/// One-host mode: the writer's fence, set on the app's side before the player is stopped.
-fn fence_player(vm: &JavaVM, port: &GlobalRef, act: Act) {
+/// One-host mode: the writer's fence, set on the app's side before the player is stopped, or
+/// lifted (None) for a stop that stopped being due.
+fn fence_player(vm: &JavaVM, port: &GlobalRef, act: Option<Act>) {
     let Ok(mut env) = vm.get_env() else { return };
-    let number = i64::from_ne_bytes(act.get().to_ne_bytes());
-    let _ = env.call_method(port.as_obj(), "fenceActivation", "(J)V", &[JValue::Long(number)]);
+    let _ = match act {
+        Some(act) => env.call_method(port.as_obj(), "fenceActivation", "(J)V", &[JValue::Long(i64::from_ne_bytes(act.get().to_ne_bytes()))]),
+        None => env.call_method(port.as_obj(), "fenceLifted", "()V", &[]),
+    };
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
@@ -1094,7 +1102,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let phone = link_phone(input.machine).ok_or(UNAVAILABLE)?;
         let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing|
             apply_player(&vm, &port, command, ready, who, revision, claim, continuing);
-        let fence = |act: Act| fence_player(&vm, &port, act);
+        let fence = |act: Option<Act>| fence_player(&vm, &port, act);
         let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply, &fence);
         Ok(output)
     })
@@ -1615,9 +1623,9 @@ mod tests {
                 let changed = script.answers.borrow_mut().remove(0);
                 Some(ApplyResult { changed, player: state(changed != 1) })
             };
-            let fence = |act: Act| {
+            let fence = |act: Option<Act>| {
                 script.order.borrow_mut().push('f');
-                script.fenced.borrow_mut().push(act.get());
+                script.fenced.borrow_mut().push(act.map_or(0, Act::get));
             };
             let mut player = Player { state: state(playing), apply: &apply };
             let mut effects = Vec::new();
@@ -1649,6 +1657,21 @@ mod tests {
         }
 
         #[test]
+        fn leave_hands_the_line_no_leaving_state() {
+            // Sign-out, Offline: the bridge never says "leaving" itself (core's line writes it
+            // from the deadline, the driver's leave-now for sign-out and closing); a "leaving"
+            // state kept by the rule would shut the line for the rest of the run (review MUST 1).
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            WaitingPhone::turn(1_100, |turn| phone.act(Event::Leave, None, turn));
+            let (staged, _, _) = turn(&mut phone, 1_200, false, None, &none, &script);
+            assert!(reports(&staged).iter().all(|report| report["leaving"] == false));
+            assert!(!phone.device.host_rule().unwrap().state().leaving);
+        }
+
+        #[test]
         fn the_switch_off_builds_todays_steer_device() {
             let phone = Phone::new(None);
             assert!(phone.host.is_none());
@@ -1670,7 +1693,7 @@ mod tests {
                 let mut player = Player { state: buffering, apply: &apply };
                 let mut effects = Vec::new();
                 let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
-                (phone.host_turn(1_000, Some(940), None, &none, &|_| {}, &mut turn, &mut effects), effects, ())
+                (phone.host_turn(1_000, Some(940), None, &none, &|_: Option<Act>| {}, &mut turn, &mut effects), effects, ())
             };
             assert!(reports(&staged).is_empty());
             let act = phone.device.host_rule().unwrap().act().unwrap();
@@ -1760,7 +1783,8 @@ mod tests {
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_300, authorized: &|_, _| true, player: &mut player };
             let before = phone.device.host_rule().and_then(|rule| rule.act());
-            let staged = phone.host_turn(1_300, Some(1_290), before, &claim, &|_| panic!("not fenced"), &mut live, &mut effects);
+            // (The old stop is no longer due: its fence may be lifted, never set again.)
+            let staged = phone.host_turn(1_300, Some(1_290), before, &claim, &|act: Option<Act>| assert!(act.is_none(), "not fenced"), &mut live, &mut effects);
             let new = phone.device.host_rule().unwrap().act().unwrap();
             assert_ne!(new, old);
             assert!(stopped(&staged).is_empty());
@@ -1800,7 +1824,7 @@ mod tests {
             let mut player = Player { state: PlayerState::default(), apply: &apply };
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_100, authorized: &|_, _| true, player: &mut player };
-            let staged = phone.host_turn(1_100, None, Some(act), &none, &|_| panic!("not fenced"), &mut live, &mut effects);
+            let staged = phone.host_turn(1_100, None, Some(act), &none, &|_: Option<Act>| panic!("not fenced"), &mut live, &mut effects);
             assert!(reports(&staged).is_empty());
             assert_eq!(phone.device.host_rule().unwrap().state().act, Some(act));
             assert!(phone.device.host_rule().unwrap().state().sounding);
@@ -1829,6 +1853,25 @@ mod tests {
         }
 
         #[test]
+        fn a_stop_that_stops_being_due_lifts_the_fence_once() {
+            let mut phone = phone();
+            let script = Script::new(vec![0]);
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+            turn(&mut phone, 1_200, true, None, &claim, &script);
+            assert_eq!(*script.fenced.borrow(), vec![act.get()]);
+            // A newer word names this phone again: the stop is no longer due.
+            phone.device.host_heard(word(3, Some((1, act.get())), 2), 1_300);
+            turn(&mut phone, 1_400, true, None, &claim, &script);
+            turn(&mut phone, 1_500, true, None, &claim, &script);
+            assert_eq!(*script.fenced.borrow(), vec![act.get(), 0]);
+            assert!(!phone.device.host_retired(act));
+        }
+
+        #[test]
         fn a_new_activation_with_no_gap_in_the_sound_is_reported_sounding_at_once() {
             let mut phone = phone();
             let script = Script::new(Vec::new());
@@ -1841,7 +1884,7 @@ mod tests {
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
             let new = phone.device.activated(false, false, 1_190).unwrap();
-            let staged = phone.host_turn(1_200, None, Some(old), &none, &|_| {}, &mut live, &mut effects);
+            let staged = phone.host_turn(1_200, None, Some(old), &none, &|_: Option<Act>| {}, &mut live, &mut effects);
             let report = reports(&staged)[0];
             assert_eq!(report["act"], new.get());
             assert_eq!(report["sounding"], true);
@@ -1862,7 +1905,7 @@ mod tests {
             let mut player = Player { state: state(true), apply: &apply };
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
-            let staged = phone.host_turn(1_200, None, Some(act), &claim, &|_| {}, &mut live, &mut effects);
+            let staged = phone.host_turn(1_200, None, Some(act), &claim, &|_: Option<Act>| {}, &mut live, &mut effects);
             assert_eq!(moved.get(), 1);
             assert!(stopped(&staged).is_empty());
             assert!(!phone.device.host_retired(act));
@@ -1894,10 +1937,10 @@ mod tests {
             let mut phone = phone();
             let app = |table: [[u8; INPUTS.len()]; ORIGINS.len()], input: usize| table[0][input];
             // No word yet: everything acts here.
-            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+            assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
             // The PC is the host: a tapped song and the app's transport go to it.
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            let table = host_actions(&phone.device, false);
+            let table = host_actions(&phone.device, false, false);
             assert_eq!(app(table, 5), 2, "a tapped song starts there");
             assert_eq!(app(table, 0), 1, "Play works the host");
             assert_eq!(app(table, 3), 1, "Next works the host");
@@ -1905,12 +1948,14 @@ mod tests {
                 assert_eq!(table[origin], [0; INPUTS.len()], "{:?} acts on the phone's own player", ORIGINS[origin]);
             }
             // A view the app knows is stale: the controls are disabled, a song starts here.
-            let stale = host_actions(&phone.device, true);
+            let stale = host_actions(&phone.device, true, false);
             assert_eq!(app(stale, 5), 0);
             assert_eq!(app(stale, 0), 4);
+            // The offer taken: until its start here, the app's presses play here.
+            assert_eq!(host_actions(&phone.device, false, true), [[0; INPUTS.len()]; ORIGINS.len()]);
             // Nobody the host: everything here.
             phone.device.host_heard(word(2, None, 0), 200);
-            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+            assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
         }
 
         fn car(phone: &mut Phone, connected: bool, at_ms: u64, changes: u64, now_ms: u64) {
@@ -2027,11 +2072,11 @@ mod tests {
             let brief = Brief { playing: false, title: String::new(), artist: String::new() };
             // Following Den.
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            assert_eq!(host_actions(&phone.device, false)[0][0], 1);
+            assert_eq!(host_actions(&phone.device, false, false)[0][0], 1);
             car(&mut phone, true, 200, 1, 200);
             phone.quiet_in_car();
-            assert_eq!(host_actions(&phone.device, false), [[0; INPUTS.len()]; ORIGINS.len()]);
-            assert_eq!(host_actions(&phone.device, true)[0][0], 0, "nothing disabled in the car");
+            assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+            assert_eq!(host_actions(&phone.device, true, false)[0][0], 0, "nothing disabled in the car");
             let view = phone.host_snapshot(300, &|_, _| true, &brief);
             assert_eq!(view["shown"], "nobody");
             assert_eq!(view["line"], "");
@@ -2043,7 +2088,7 @@ mod tests {
             // Gone for five seconds: following again by the ordinary rules.
             car(&mut phone, false, 1_000, 2, 1_000);
             phone.device.host_tick(6_000);
-            assert_eq!(host_actions(&phone.device, false)[0][0], 1);
+            assert_eq!(host_actions(&phone.device, false, false)[0][0], 1);
         }
 
         #[test]

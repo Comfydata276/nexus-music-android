@@ -30,6 +30,8 @@ internal class LinkSide(
     private val choice: (PlayerCommand, () -> Int) -> Int,
     /** One-host mode: after the word stopped this phone, write "handed on" to disk. */
     private val handOn: (String) -> Unit = {},
+    /** The app's one switch (design D2 5.6). */
+    private val oneHost: Boolean = org.medianexus.music.BuildConfig.NEXUS_ONE_HOST,
 ) {
     private val queue get() = player.queue
     private var listKey: Triple<Long, Long, Int>? = null
@@ -50,6 +52,14 @@ internal class LinkSide(
         private set
     var applyingFromHere = false
         private set
+    /** One-host mode: a move or a tapped song core has admitted from the host, being carried
+     *  out: its start was allowed by core's fence, not by a press here (review MUST 3). */
+    var applyingAdmittedStart = false
+        private set
+
+    /** The player's guard against a start while this phone follows another device: a start
+     *  passes while not following, for a press here, or for a start core admitted. */
+    fun startPasses(following: Boolean): Boolean = !following || applyingFromHere || applyingAdmittedStart
 
     private fun slot(): Int {
         val uid = (exo.currentMediaItem?.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid
@@ -176,10 +186,12 @@ internal class LinkSide(
         if (expected != gateNumber || gate() != gate || !ready()) return REFUSED
         applying = true
         applyingFromHere = command.who == "here"
+        applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
         return try {
             choice(command) { carryOut(command, songs) }
         } finally {
             applyingFromHere = false
+            applyingAdmittedStart = false
             applying = false
         }
     }
@@ -296,6 +308,8 @@ internal class LinkSide(
         val ticket = player.beginStart(press)
         if (!player.playFor(ticket, next, position, playNow = !paused, press = press)) return REFUSED
         if (paused && exo.playWhenReady) player.pause()
+        // One-host mode: a move to be played that did not start is not done (review MUST 3).
+        if (oneHost && !paused && !exo.playWhenReady) return REFUSED
         return CHANGED
     }
 

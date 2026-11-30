@@ -98,6 +98,10 @@ internal fun NexusAccount(graph: Graph) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
     if (!settings.offline) SharingStatus(graph, status)
+    if (org.medianexus.music.ui.link.oneHost) {
+        val host = org.medianexus.music.ui.link.LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value
+        org.medianexus.music.ui.link.HostSettingsLine(host?.settings.orEmpty())
+    }
     if (graph.phoneLink != null && liveSupported) {
         val volume = stringResource(R.string.link_volume_permission)
         SettingRow(volume, stringResource(R.string.link_volume_permission_detail)) {

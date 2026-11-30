@@ -570,9 +570,14 @@ class PlaybackService : MediaLibraryService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) return
         Choices.take()
-        pauseAndStop()
-        // One-host mode: the person closed the app; the line says it is leaving (design D2 4.8).
-        graph.phoneLink?.leaving()
+        val nexus = graph.nexus
+        if (!BuildConfig.NEXUS_ONE_HOST || nexus == null) return pauseAndStop()
+        // One-host mode: paused at once; the line says this phone is leaving (bounded to two
+        // seconds) before the service stops (review MUST 4).
+        for (each in sessions) each.player.playWhenReady = false
+        val stop = Runnable { stopSelf() }
+        main.postDelayed(stop, 2_500)
+        nexus.leaveNow(closing = true) { main.post(stop) }
     }
 
     /**
@@ -755,7 +760,7 @@ class PlaybackService : MediaLibraryService() {
         val side = linkSide
         if (side?.applying == true && !canStartFromLink()) return false
         val route = linkRouting
-        if (route?.steering == true && side?.applyingFromHere != true) {
+        if (route?.steering == true && side?.startPasses(following = true) != true) {
             // An unattributed internal start, peer and future jam guest cannot take over.
             if (side?.applying == true || callback.takePlayPress() == null) return false
             if (!localRoute(Origin.LOCAL_MAY_PLAY, Input.PLAY)) return false

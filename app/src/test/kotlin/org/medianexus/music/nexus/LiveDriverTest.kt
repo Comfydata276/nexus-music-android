@@ -374,6 +374,38 @@ class LiveDriverTest {
     }
 
     @Test
+    fun anAppThePersonClosedStaysOffTheLineUntilInFrontOrPlaying() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
+        val now = 100_000L
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { now }, whenReadable = { it() }, event = { events.add(it) }, grant = { null }, oneHost = true,
+        )
+        fun until() = events.removeLast().getValue("host").jsonObject.getValue("configure").jsonObject.getValue("eligible_until_ms")
+        try {
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 1_000, oneHost = true))
+            live.configure(session, null)
+            assertEquals(JsonPrimitive(now - 1_000 + LiveUse.PAUSED_LINE_MILLIS), until())
+            // Swiped away: the paused phone's thirty seconds are not used to come back.
+            var done = false
+            live.leaveNow(2_000, closing = true) { done = true }
+            assertTrue(done)
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 500, oneHost = true))
+            live.configure(session, null)
+            assertEquals(JsonNull, until())
+            // Back in front: the line again.
+            uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+            live.configure(session, null)
+            assertEquals("18446744073709551615", until().toString())
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun steerModeIgnoresReportsAndKeepsItsOrdinaryConfiguration() {
         val worker = Executors.newSingleThreadScheduledExecutor()
         val events = mutableListOf<JsonObject>()
@@ -556,7 +588,9 @@ class LiveDriverTest {
         assertEquals(1, leaving.first)
         uses.set(LiveUse(foreground = false, playing = true, steering = false, oneHost = true))
         driver.liveUseChanged()
-        driver.hostReport(report(79, sounding = true))
+        // What the app's own deadline timer used to hand over afterwards (review MUST 1): a
+        // "leaving" state while the phone plays again. It must not keep the line shut.
+        driver.hostReport(report(79, sounding = true, leaving = true))
         assertEquals("closed", next())
         assertEquals("opened", next())
         val reopened = sound { it.long("act") == 79L }
@@ -565,9 +599,27 @@ class LiveDriverTest {
         assertEquals(JsonPrimitive(false), reopened.second["leaving"])
     }
 
-    private fun report(act: Long, sounding: Boolean) = buildJsonObject {
+    /** Review MUST 4: sign-out says "leaving" on the line, written by core's own path, before
+     * the session ends and the line closes; bounded, so the sign-out still finishes. */
+    @Test
+    fun signOutWritesLeavingBeforeTheLineCloses() = runBlocking {
+        judging = true
+        uses.set(LiveUse(foreground = true, playing = true, steering = false, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        driver.hostReport(report(77, sounding = true))
+        sound { it.long("act") == 77L }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        val leaving = sound { it["leaving"] == JsonPrimitive(true) }
+        assertEquals(77L, leaving.second.long("act"))
+        assertEquals("closed", next())
+        withTimeout(8_000) { driver.appSession.first { it == null } }
+        Unit
+    }
+
+    private fun report(act: Long, sounding: Boolean, leaving: Boolean = false) = buildJsonObject {
         put("act", act); put("sounding", sounding); put("holding", false); put("car", false)
-        put("deliberate", false); put("leaving", false); put("started_at_ms", 1)
+        put("deliberate", false); put("leaving", leaving); put("started_at_ms", 1)
     }
 
     private fun sound(match: (JsonObject) -> Boolean): Pair<Int, JsonObject> {

@@ -149,6 +149,9 @@ fun Shell(graph: Graph) {
     androidx.compose.runtime.CompositionLocalProvider(
         LocalUi provides ui,
         org.medianexus.music.ui.parts.LocalCardMenu provides { card -> org.medianexus.music.ui.menu.openCardMenu(ui, card) },
+        // One-host mode: the link the screens read (P23's PhoneLink implements it).
+        org.medianexus.music.ui.link.LocalHostLink provides
+            if (org.medianexus.music.ui.link.oneHost) (graph.phoneLink as Any?) as? org.medianexus.music.ui.link.HostLink else null,
     ) {
       ui.askToDownload = org.medianexus.music.ui.downloads.rememberDownloadAsk()
       WithOfflinePill {

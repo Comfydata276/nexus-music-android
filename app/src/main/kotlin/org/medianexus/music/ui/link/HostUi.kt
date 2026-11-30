@@ -62,7 +62,7 @@ data class HostUi(
 
     @Immutable
     data class Trouble(
-        /** "JEREMY-LAPTOP isn't answering." and the like. */
+        /** "STUDY-LAPTOP isn't answering." and the like. */
         val words: String,
         /** "Play on this phone", or empty while the host holds the car's lease. */
         val offer: String,
