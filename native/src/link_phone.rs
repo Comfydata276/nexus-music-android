@@ -323,8 +323,6 @@ struct ContinueMove {
 const OFFER_TAKEN_MS: u64 = 3_000;
 /// How soon a stop the player refused is tried again.
 const STOP_AGAIN_MS: u64 = 250;
-/// Media3's `Player.COMMAND_PLAY_PAUSE`: the one transport command that can start sound.
-const COMMAND_PLAY_PAUSE: i64 = 1;
 /// How long a person's start press here waits for the player to start (a tapped song is
 /// looked up first).
 const PRESS_WAITS_MS: u64 = 10_000;
@@ -422,11 +420,10 @@ impl Phone {
         let mut pressed_at = None;
         let act_before = self.device.host_rule().and_then(|rule| rule.act());
         for choice in choices {
-            // A press that can start sound or different music (4.1); Next, Previous, a seek, a
-            // pause and a queue edit cannot.
-            let starts = matches!(choice.press.as_deref(), Some("start" | "pickup"))
-                || choice.transport == Some(COMMAND_PLAY_PAUSE);
-            if choice.who == Who::Here && starts {
+            // A person's press here (a tapped song arrives as the app's PLAY queue edit). It
+            // becomes an activation only if the player then starts, or starts different music
+            // (host_turn), so Next, a seek or a pause never does.
+            if choice.who == Who::Here {
                 pressed_at = Some(choice.at_ms.filter(|at| *at <= now_ms).unwrap_or(now_ms));
             }
             self.device.counted(ways.touch(choice.who, choice.what));
@@ -1571,7 +1568,7 @@ mod tests {
                 {"who":"here","what":"playing","origin":"app","queue_edit":"move"},
                 {"who":"nobody","what":"playing"}]}"#;
             let input: Input = serde_json::from_str(input).unwrap();
-            assert_eq!(input.choices[1].transport, Some(COMMAND_PLAY_PAUSE));
+            assert_eq!(input.choices[1].transport, Some(1));
             assert_eq!(input.choices[0].at_ms, Some(3));
         }
 
