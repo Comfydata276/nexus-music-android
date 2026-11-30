@@ -727,6 +727,7 @@ class Graph(
                 offline.on = it
                 watch.manual(it)
                 nexus?.offline(it)
+                phoneLink?.wantedChanged()
             }
         }
     }

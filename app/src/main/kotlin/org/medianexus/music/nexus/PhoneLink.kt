@@ -353,6 +353,20 @@ internal class PhoneLink(
         wakeIngress()
     }
 
+    /** One-host mode: Offline switched on or off. On, the phone is on its own at once: nothing
+     *  shown as the host, every press here, the line left (X6 fault 3); off, the line's next
+     *  Ready brings following back. */
+    fun wantedChanged() {
+        if (!oneHost) return
+        if (wanted()) return wake()
+        val current = door ?: return
+        fence.incrementAndGet()
+        shown.value = null
+        clearHost()
+        settings.value = ""
+        enqueue(Turn(LEAVE, door = current))
+    }
+
     /** One-host mode: the car connected or went; a turn hands it to core at once. */
     fun carChanged() {
         if (oneHost) wakeIngress()

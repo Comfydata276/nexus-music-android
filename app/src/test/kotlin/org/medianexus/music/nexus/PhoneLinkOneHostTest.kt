@@ -126,6 +126,37 @@ class PhoneLinkOneHostTest {
     }
 
     @Test
+    fun offlineLeavesThePhoneOnItsOwnAtOnceAndOffBringsFollowingBack() = runTest {
+        // X6 fault 3: Offline switched on while following. Nothing is shown as the host and
+        // every press is local at once; switched off, the line's view comes back.
+        var offline = false
+        val events = mutableListOf<JsonElement?>()
+        val link = PhoneLink(backgroundScope, { !offline }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ -> events += input["event"]; out() },
+            oneHost = true)
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
+        assertTrue(link.state.value != null)
+
+        offline = true
+        link.wantedChanged()
+        assertNull(link.host.value)
+        assertNull(link.state.value)
+        runCurrent()
+        assertEquals(JsonPrimitive("leave"), events.last())
+        assertNull(link.host.value)
+
+        offline = false
+        link.wantedChanged()
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
+    }
+
+    @Test
     fun theRostersNamesNameTheQuietRowsDeviceOnlyForItsOwnAccount() = runTest {
         val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
             clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
