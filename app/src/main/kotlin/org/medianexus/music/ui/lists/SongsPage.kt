@@ -196,6 +196,7 @@ fun SongsContent() {
                         TrackRow(
                             base.copy(liked = song.id in likedSet, current = current, paused = current && from.paused, selected = t in selection.places),
                             onClick = { if (selection.active) selection.toggle(t) else play(row) },
+                            queueSong = song.takeUnless { selection.active },
                             onMore = { ui.menu = SongMenu(song) },
                             onLongClick = { selection.toggle(t) },
                             showDuration = true,
@@ -326,6 +327,7 @@ fun RecentlyPlayedPage() {
                     base.copy(liked = song.id in likedSet, selected = row in selection.places),
                     // By itself, as if it had been picked on its own (Windows' `play_history`).
                     onClick = { if (selection.active) selection.toggle(row) else ui.play(listOf(song), 0, "") },
+                    queueSong = song.takeUnless { selection.active },
                     onMore = { ui.menu = SongMenu(song) },
                     onLongClick = { selection.toggle(row) },
                     showDuration = true,

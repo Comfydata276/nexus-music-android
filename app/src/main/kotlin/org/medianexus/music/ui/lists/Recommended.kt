@@ -22,6 +22,8 @@ import org.medianexus.music.library.Recommend
 import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
+import org.medianexus.music.ui.downloads.rememberDownloadMarks
+import org.medianexus.music.ui.downloads.rowMark
 import org.medianexus.music.ui.menu.addToPlaylist
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.SectionTitle
@@ -67,6 +69,7 @@ private fun Recommended(playlist: Playlist, busy: Boolean) {
         }
     }
     val shown = picks ?: return
+    val marks = rememberDownloadMarks()
     var added by remember(playlist.id) { mutableStateOf(emptySet<String>()) }
     Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
         SectionTitle(stringResource(R.string.recommended))
@@ -82,8 +85,10 @@ private fun Recommended(playlist: Playlist, busy: Boolean) {
                 TrackRowData(song.id, song.title, detail, song.coverArt, duration = clock(song.duration)),
                 // A suggestion: hear it, by itself (Windows' `play_suggestion`).
                 onClick = { ui.play(listOf(song), 0, song.title) },
+                queueSong = song,
                 onMore = { ui.menu = SongMenu(song) },
                 showDuration = true,
+                mark = marks.rowMark(song),
                 trailing = {
                     IconButton(
                         if (done) R.drawable.ic_check else R.drawable.ic_plus,

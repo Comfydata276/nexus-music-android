@@ -188,6 +188,7 @@ fun DownloadsContent(titled: Boolean) {
                     row.copy(liked = song.id in liked),
                     // Played as it is streamed (it isn't on the phone yet).
                     onClick = { ui.play(state.active.map { it.song }, index, title) },
+                    queueSong = song.takeUnless { marks.offline && !marks.playsNow(it) },
                     onMore = { ui.menu = SongMenu(song) },
                     showDuration = true,
                     mark = RowMark(active.state),
@@ -225,6 +226,7 @@ fun DownloadsContent(titled: Boolean) {
                 TrackRow(
                     row.copy(liked = song.id in liked),
                     onClick = { ui.play(state.failed.map { it.song }, index, title) },
+                    queueSong = song,
                     onMore = { ui.menu = SongMenu(song) },
                     mark = RowMark(SongState.Failed(failed.reason), unavailable = marks.offline && !marks.playsNow(song)),
                     detail = failed.reason,
@@ -252,6 +254,7 @@ fun DownloadsContent(titled: Boolean) {
                         TrackRow(
                             row.copy(liked = song.id in liked, current = current, paused = current && from.paused),
                             onClick = { ui.play(songs, index, title, key) },
+                            queueSong = song,
                             onMore = { ui.menu = SongMenu(song) },
                             showDuration = true,
                             mark = marks.rowMark(song),

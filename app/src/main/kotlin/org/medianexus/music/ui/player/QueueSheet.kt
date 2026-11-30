@@ -429,7 +429,6 @@ internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Mod
     val shift = remember(key) { Animatable(0f) }
     Box(modifier.fillMaxWidth().background(colors.danger.copy(alpha = 0.85f))) {
         Row(Modifier.matchParentSize().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (shift.value > 0) Icon(R.drawable.ic_trash_2, size = 22.dp, tint = colors.base)
             Box(Modifier.weight(1f))
             if (shift.value < 0) Icon(R.drawable.ic_trash_2, size = 22.dp, tint = colors.base)
         }
@@ -438,12 +437,14 @@ internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Mod
                 .graphicsLayer { translationX = shift.value }
                 .alpha(1f - (abs(shift.value) / 1200f).coerceIn(0f, 0.5f))
                 .pointerInput(key) {
+                    var distance = 0f
                     detectHorizontalDragGestures(
+                        onDragStart = { distance = 0f },
                         onDragEnd = {
-                            if (abs(shift.value) > size.width * 0.4f) {
+                            if (shift.value < -size.width * 0.4f) {
                                 scope.launch {
                                     try {
-                                        shift.animateTo(if (shift.value > 0) size.width.toFloat() else -size.width.toFloat(), tween(160))
+                                        shift.animateTo(-size.width.toFloat(), tween(160))
                                         onGone()
                                     } finally {
                                         // Gone from the list now (or, interrupted, never sent):
@@ -458,7 +459,9 @@ internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Mod
                         onDragCancel = { scope.launch { shift.animateTo(0f, tween(180)) } },
                     ) { change, amount ->
                         change.consume()
-                        scope.launch { shift.snapTo(shift.value + amount) }
+                        distance += amount
+                        val revealed = minOf(0f, distance)
+                        scope.launch { shift.snapTo(revealed) }
                     }
                 },
         ) { content() }

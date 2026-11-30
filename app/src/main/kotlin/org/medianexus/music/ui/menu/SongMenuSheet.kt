@@ -91,7 +91,7 @@ fun SongMenuSheet(menu: SongMenu, onClose: () -> Unit) {
                 choose { if (ui.player.playNext(listOf(song))) ui.toast(res.getString(R.string.playing_next)) }
             }
             Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) {
-                choose { if (ui.player.addToQueue(listOf(song))) ui.toast(res.getString(R.string.added_to_queue)) }
+                choose { ui.addSongToQueue(song) }
             }
             Rule()
             val library = song.radioUrl.isEmpty() && song.id.isNotEmpty()

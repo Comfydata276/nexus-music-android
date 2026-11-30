@@ -280,6 +280,7 @@ fun SongListPage(
                                 TrackRow(
                                     base.copy(liked = song.id in likedSet, current = current, paused = current && from.paused, selected = index in selection.places),
                                     onClick = { if (selection.active) selection.toggle(index) else play(index, anyStart = false) },
+                                    queueSong = song.takeUnless { selection.active },
                                     onMore = { ui.menu = SongMenu(song, inPlaylist = editable?.let { org.medianexus.music.ui.shell.InPlaylist(it, index) }) },
                                     onLongClick = { selection.toggle(index) },
                                     modifier = (if (lifted) Modifier.zIndex(1f).graphicsLayer { translationY = drag.offset }.background(Theme.colors.overlay) else Modifier)

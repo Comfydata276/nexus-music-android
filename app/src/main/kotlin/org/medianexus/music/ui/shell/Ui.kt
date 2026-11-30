@@ -67,6 +67,10 @@ class Ui(val graph: Graph, val navigator: Navigator) {
 
     fun toast(text: String) = graph.toasts.show(text)
 
+    internal fun addSongToQueue(song: Song) {
+        if (player.addToQueue(listOf(song))) toast(graph.resources.getString(org.medianexus.music.R.string.added_to_queue))
+    }
+
     /** Plays a list from one of its songs (see `PlayerConnection.play`). */
     fun play(songs: List<Song>, start: Int, context: String, source: String = "", shuffle: Boolean? = null, anyStart: Boolean = false, view: org.medianexus.music.library.ListView? = null, shown: IntArray? = null) {
         if (songs.isEmpty()) return

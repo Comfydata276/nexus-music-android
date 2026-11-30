@@ -134,6 +134,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 TrackRow(
                     base.copy(liked = song.id in liked, current = current, paused = current && from.paused),
                     onClick = { ui.play(songs, index, name, key) },
+                    queueSong = song,
                     onMore = { ui.menu = SongMenu(song) },
                     showCover = !isAlbum,
                     showNumber = isAlbum,

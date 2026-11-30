@@ -38,6 +38,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.medianexus.music.R
+import org.medianexus.music.net.Song
+import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.theme.Theme
 
 /** One song as a list shows it. Screens build these from what the library knows. */
@@ -94,6 +96,8 @@ fun TrackRow(
     /** For screen readers, what can be done to the row besides playing it (Move up, Move
      *  down: the way to do without the drag). */
     actions: List<androidx.compose.ui.semantics.CustomAccessibilityAction> = emptyList(),
+    /** The song's own menu action, available on a rightward swipe and to TalkBack. */
+    queueSong: Song? = null,
 ) {
     val colors = Theme.colors
     val unavailable = mark.unavailable
@@ -116,75 +120,85 @@ fun TrackRow(
     } else {
         Modifier.combinedClickable(onClickLabel = stringResource(R.string.play), onLongClick = { menu() }, onClick = onClick)
     }
-    Row(
-        modifier
-            .fillMaxWidth()
-            .then(if (titleLines > 1) Modifier.heightIn(min = Theme.dimens.rowHeight) else Modifier.height(Theme.dimens.rowHeight))
-            .alpha(if (unavailable) 0.4f else 1f)
-            .background(if (track.selected) colors.press else androidx.compose.ui.graphics.Color.Transparent)
-            .then(press)
-            // Read out as its title, artist and marks; the "…" button stays a button of its own.
-            .semantics(mergeDescendants = true) {
-                selected = track.selected
-                if (status != null) stateDescription = status
-                if (actions.isNotEmpty()) customActions = actions
-            }
-            .padding(start = Theme.dimens.pagePad, end = 4.dp)
-            // A title over two lines is kept clear of the rows above and below.
-            .then(if (titleLines > 1) Modifier.padding(vertical = 6.dp) else Modifier),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        if (showNumber) {
-            Box(Modifier.width(24.dp), contentAlignment = Alignment.CenterEnd) {
-                if (track.current) {
-                    Icon(R.drawable.ic_bars, Modifier.alpha(if (track.paused) 0.55f else 1f), size = 14.dp, tint = colors.accentBright)
-                } else {
-                    BasicText(track.number, style = Theme.type.body.copy(color = colors.muted, textAlign = TextAlign.End), maxLines = 1)
+    val add: (() -> Unit)? = queueSong?.takeIf { !unavailable && it.id.isNotEmpty() && it.radioUrl.isEmpty() }?.let { song ->
+        val ui = LocalUi.current
+        ({ ui.addSongToQueue(song) })
+    }
+    val addLabel = stringResource(R.string.add_to_queue)
+    QueueSwipeRow(modifier, add) { surface ->
+        Row(
+            surface
+                .fillMaxWidth()
+                .then(if (titleLines > 1) Modifier.heightIn(min = Theme.dimens.rowHeight) else Modifier.height(Theme.dimens.rowHeight))
+                .alpha(if (unavailable) 0.4f else 1f)
+                .background(if (track.selected) colors.press else androidx.compose.ui.graphics.Color.Transparent)
+                .then(press)
+                // Read out as its title, artist and marks; the "…" button stays a button of its own.
+                .semantics(mergeDescendants = true) {
+                    selected = track.selected
+                    if (status != null) stateDescription = status
+                    if (add != null) customActions = actions + androidx.compose.ui.semantics.CustomAccessibilityAction(addLabel) {
+                        add()
+                        true
+                    } else if (actions.isNotEmpty()) customActions = actions
+                }
+                .padding(start = Theme.dimens.pagePad, end = 4.dp)
+                // A title over two lines is kept clear of the rows above and below.
+                .then(if (titleLines > 1) Modifier.padding(vertical = 6.dp) else Modifier),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (showNumber) {
+                Box(Modifier.width(24.dp), contentAlignment = Alignment.CenterEnd) {
+                    if (track.current) {
+                        Icon(R.drawable.ic_bars, Modifier.alpha(if (track.paused) 0.55f else 1f), size = 14.dp, tint = colors.accentBright)
+                    } else {
+                        BasicText(track.number, style = Theme.type.body.copy(color = colors.muted, textAlign = TextAlign.End), maxLines = 1)
+                    }
                 }
             }
-        }
-        if (showCover) {
-            Cover(track.cover, Modifier.size(Theme.dimens.rowCover), CoverShape.ROW)
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            BasicText(
-                track.title,
-                style = Theme.type.rowTitle.copy(color = if (track.current) colors.accentBright else colors.text),
-                maxLines = titleLines,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                when (state) {
-                    org.medianexus.music.downloads.SongState.Done ->
-                        Icon(R.drawable.ic_circle_arrow_down, size = 13.dp, tint = colors.accentBright, contentDescription = stringResource(R.string.downloaded))
-                    is org.medianexus.music.downloads.SongState.Failed ->
-                        Icon(R.drawable.ic_circle_alert, size = 13.dp, tint = colors.warm, contentDescription = stringResource(R.string.couldnt_be_downloaded_short))
-                    else -> {}
-                }
-                if (track.liked) {
-                    Icon(R.drawable.ic_heart_fill, size = 13.dp, tint = colors.warm, contentDescription = stringResource(R.string.liked))
-                }
+            if (showCover) {
+                Cover(track.cover, Modifier.size(Theme.dimens.rowCover), CoverShape.ROW)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 BasicText(
-                    detail ?: track.artist,
-                    style = Theme.type.rowDetail.copy(color = if (detail != null) colors.warm else colors.muted),
-                    maxLines = 1,
+                    track.title,
+                    style = Theme.type.rowTitle.copy(color = if (track.current) colors.accentBright else colors.text),
+                    maxLines = titleLines,
                     overflow = TextOverflow.Ellipsis,
                 )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    when (state) {
+                        org.medianexus.music.downloads.SongState.Done ->
+                            Icon(R.drawable.ic_circle_arrow_down, size = 13.dp, tint = colors.accentBright, contentDescription = stringResource(R.string.downloaded))
+                        is org.medianexus.music.downloads.SongState.Failed ->
+                            Icon(R.drawable.ic_circle_alert, size = 13.dp, tint = colors.warm, contentDescription = stringResource(R.string.couldnt_be_downloaded_short))
+                        else -> {}
+                    }
+                    if (track.liked) {
+                        Icon(R.drawable.ic_heart_fill, size = 13.dp, tint = colors.warm, contentDescription = stringResource(R.string.liked))
+                    }
+                    BasicText(
+                        detail ?: track.artist,
+                        style = Theme.type.rowDetail.copy(color = if (detail != null) colors.warm else colors.muted),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
+            val progress = when (state) {
+                org.medianexus.music.downloads.SongState.Waiting -> 0f
+                is org.medianexus.music.downloads.SongState.Fetching -> state.fraction.coerceAtLeast(0f)
+                else -> -1f
+            }
+            if (progress >= 0f) {
+                DownloadBar(progress, stringResource(R.string.downloading_named, track.title))
+            } else if (showDuration && track.duration.isNotEmpty()) {
+                BasicText(track.duration, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1)
+            }
+            if (trailing != null) trailing() else IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more_options_for, track.title), onMore, iconSize = 20.dp)
+            handle?.invoke()
         }
-        val progress = when (state) {
-            org.medianexus.music.downloads.SongState.Waiting -> 0f
-            is org.medianexus.music.downloads.SongState.Fetching -> state.fraction.coerceAtLeast(0f)
-            else -> -1f
-        }
-        if (progress >= 0f) {
-            DownloadBar(progress, stringResource(R.string.downloading_named, track.title))
-        } else if (showDuration && track.duration.isNotEmpty()) {
-            BasicText(track.duration, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1)
-        }
-        if (trailing != null) trailing() else IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more_options_for, track.title), onMore, iconSize = 20.dp)
-        handle?.invoke()
     }
 }
 

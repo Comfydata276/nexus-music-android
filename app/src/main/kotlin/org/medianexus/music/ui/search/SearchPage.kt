@@ -229,6 +229,7 @@ fun SearchPage() {
                             // As on Windows: a song chosen from search starts its radio (that song,
                             // then others like it), rather than playing the results.
                             onClick = { if (selection.active) selection.toggle(index) else results?.takeIf { it.query == box.text.toString().trim() }?.let { ui.startRadio(song) } },
+                            queueSong = song.takeUnless { selection.active },
                             onMore = { ui.menu = SongMenu(song) },
                             mark = marks.rowMark(song),
                         )
