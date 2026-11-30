@@ -135,7 +135,11 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusForm<'l>(env: JN
     call_private(env, input, |form| Ok(match form {
         FormIn::Confirmation { password, again } => {
             let confirmation = words::PasswordConfirmation::compare(&password, &again);
-            json!({"words": confirmation.words(), "can_submit": confirmation.can_submit()})
+            let words = match confirmation {
+                words::PasswordConfirmation::Mismatch => "The new password and its confirmation don't match.",
+                _ => confirmation.words(),
+            };
+            json!({"words": words, "can_submit": confirmation.can_submit()})
         }
         FormIn::Visibility { visible, api_key } => json!({"words": if api_key {
             words::api_key_visibility(visible)

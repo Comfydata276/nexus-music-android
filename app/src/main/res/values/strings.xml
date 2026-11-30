@@ -50,8 +50,8 @@
     <string name="use_code">I have a one-time code</string>
     <string name="use_password">Sign in with my password instead</string>
     <string name="new_password">New password</string>
-    <string name="password_again">Type it again</string>
-    <string name="current_password">Present password</string>
+    <string name="password_again">Confirm new password</string>
+    <string name="current_password">Current password</string>
     <string name="sign_in_in_seconds">Try again in %1$d s</string>
     <string name="password">Password</string>
     <string name="connect">Connect</string>

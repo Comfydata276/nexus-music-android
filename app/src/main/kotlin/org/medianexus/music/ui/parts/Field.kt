@@ -140,8 +140,8 @@ fun Field(
             revealed = false
             secure.hide()
         }
-        LaunchedEffect(focused, enabled, blank) {
-            if (!focused || !enabled || blank) hide()
+        LaunchedEffect(enabled, blank) {
+            if (!enabled || blank) hide()
         }
         DisposableEffect(secure, view, activity, lifecycleOwner) {
             val lifecycles = listOfNotNull(lifecycleOwner.lifecycle, (activity as? LifecycleOwner)?.lifecycle).distinct()
@@ -174,7 +174,7 @@ fun Field(
                 BasicSecureTextField(
                     state = state,
                     modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                    textObfuscationMode = if (uncopyable || revealed && focused && enabled) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    textObfuscationMode = if (uncopyable || revealed && enabled && !blank) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     enabled = enabled,
                     textStyle = style,
                     keyboardOptions = if (secret) keyboardOptions.copy(keyboardType = KeyboardType.Password, autoCorrectEnabled = false) else keyboardOptions,
@@ -196,7 +196,7 @@ fun Field(
                     if (revealed) R.drawable.ic_eye_off else R.drawable.ic_eye,
                     action,
                     onClick = {
-                        if (revealed || !focused || !view.hasWindowFocus()) hide() else revealed = secure.show()
+                        if (revealed || !view.hasWindowFocus()) hide() else revealed = secure.show()
                     },
                     enabled = enabled && !blank,
                 )
