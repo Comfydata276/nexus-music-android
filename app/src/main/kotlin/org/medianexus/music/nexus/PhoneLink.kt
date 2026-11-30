@@ -859,6 +859,12 @@ internal class PhoneLink(
             HostFence.retire(act)
         }
 
+        /** One-host mode: a stop that stopped being due without being carried out. */
+        @Keep
+        fun fenceLifted() {
+            HostFence.chosen()
+        }
+
         @Keep
         fun applyLinkCommand(input: ByteArray): ByteArray {
             return try {
