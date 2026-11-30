@@ -30,6 +30,8 @@ internal class NexusRecent(
     private val knownSongs: (List<String>) -> Map<String, Song>,
     private val lookUp: suspend (String) -> Song?,
     private val person: String,
+    private val historyLife: HistoryLife,
+    private val currentScope: () -> AppScope?,
     private val checkedAllowed: () -> Boolean,
     private val publish: (List<Played>) -> Unit,
 ) {
@@ -37,58 +39,51 @@ internal class NexusRecent(
     private val publishing = Mutex()
     private var checkedScope: AppScope? = null
     private var visibleLife: JournalScope? = null
+    private var fallbackAllowed = false
     private var watermark: JsonPrimitive? = null
     private var resolved = false
     private var checkedRows = emptyList<Played>()
 
     /** An old server projection cannot survive a changed restore or listening life. */
-    suspend fun scopeChanged(scope: AppScope?) {
-        publishing.withLock {
-            // A temporarily unavailable feature session is not a new listening life.
-            if (scope != null && (checkedScope?.let { it != scope } == true ||
-                    visibleLife?.let { it != scope.journalScope() } == true)) {
-                checkedScope = null
-                visibleLife = null
-                watermark = null
-                checkedRows = emptyList()
-                publish(emptyList())
-            }
+    suspend fun scopeChanged(scope: AppScope, confirmed: Boolean = false): Boolean = publishing.withLock {
+        val life = scope.journalScope()?.takeIf { it.person == person } ?: return@withLock false
+        val number = life.life.content.toULongOrNull() ?: return@withLock false
+        if (!confirmed && currentScope() != scope || visibleLife?.life?.content?.toULongOrNull()?.let { it > number } == true) {
+            return@withLock false
         }
-    }
-
-    suspend fun refreshLocal() {
-        val scope = localLife() ?: return
-        // Keep the last checked page if reads fail. The local journal can be empty
-        // once its starts have been sent, even while the server still holds them.
-        if (publishing.withLock { watermark != null && checkedAllowed() }) return
-        val rows = recording.recent(scope) ?: return
-        val starts = starts(rows)
-        val local = project(starts, found(starts)).ifEmpty { history.state.value }
-        publishing.withLock {
-            if (localLife() != scope || watermark != null && checkedAllowed()) return
-            visibleLife = scope
-            val newestChecked = checkedRows.firstOrNull()?.at
-            // While disconnected, add new local starts without dropping the last
-            // checked rows. Only a checked replacement or a new life retires those.
-            publish(local.filter { newestChecked == null || it.at > newestChecked } + checkedRows)
-        }
-    }
-
-    suspend fun cleared(scope: AppScope) {
-        publishing.withLock {
+        if (visibleLife != life || checkedScope?.let { it != scope } == true) {
             checkedScope = null
-            visibleLife = scope.journalScope()
             watermark = null
             resolved = false
             checkedRows = emptyList()
             publish(emptyList())
         }
+        if (visibleLife != life) fallbackAllowed = false
+        visibleLife = life
+        if (!fallbackAllowed) fallbackAllowed = historyLife.accept(number)
+        confirmed || currentScope() == scope
     }
 
-    private fun localLife() = recording.scope()?.takeIf { it.person == person }
+    suspend fun refreshLocal() {
+        val scope = currentScope() ?: return
+        if (!scopeChanged(scope)) return
+        val life = scope.journalScope() ?: return
+        // Keep the checked page if the journal is empty because its starts have been sent.
+        if (publishing.withLock { watermark != null && checkedAllowed() }) return
+        val rows = recording.recent(life)
+        val starts = starts(rows ?: JsonArray(emptyList()))
+        val journal = project(starts, found(starts))
+        publishing.withLock {
+            if (currentScope() != scope || visibleLife != life || watermark != null && checkedAllowed()) return
+            val local = journal.ifEmpty { if (fallbackAllowed) history.state.value else emptyList() }
+            val newestChecked = checkedRows.firstOrNull()?.at
+            publish(local.filter { newestChecked == null || it.at > newestChecked } + checkedRows)
+        }
+    }
 
     suspend fun fetch(scope: AppScope): JsonPrimitive? = fetching.withLock {
         record.working {
+            if (!scopeChanged(scope)) return@working null
             val life = scope.journalScope() ?: return@working null
             val still = record.networkGuard(scope)
             val previous = publishing.withLock { watermark.takeIf { checkedScope == scope && resolved } }
@@ -101,9 +96,8 @@ internal class NexusRecent(
             val found = found(starts)
             val missing = starts.map { it.first }.distinct().filterNot(found::containsKey)
             suspend fun show(final: Boolean): Boolean = publishing.withLock {
-                if (!still()) return@withLock false
+                if (!still() || visibleLife != life) return@withLock false
                 checkedScope = scope
-                visibleLife = life
                 watermark = revision
                 resolved = final
                 val rows = project(starts, found)

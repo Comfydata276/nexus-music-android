@@ -96,7 +96,7 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
     }
 
     /** Clear the local history and fence legacy records read before the server confirmed deletion. */
-    suspend fun erase() {
+    suspend fun erase(): Boolean =
         writing.withLock {
             deletedThrough = maxOf(deletedThrough, now())
             songs.value = emptyList()
@@ -109,12 +109,13 @@ class RecentlyPlayed(private val file: File, private val scope: CoroutineScope, 
                     file.parentFile?.let(::syncDirOrFail)
                     written = cleared
                     damaged = false
+                    true
                 } catch (_: java.io.IOException) {
                     note("recently played: the recording deletion could not be kept on this phone")
+                    false
                 }
             }
         }
-    }
 
     /** Told when a song that started playing here went into the list: worth passing on to
      *  the person's other devices. */

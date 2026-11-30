@@ -235,7 +235,9 @@ class AccountGraph(
     val recentlyPlayed = org.medianexus.music.store.RecentlyPlayed(File(account.dirs.data, "history.json"), scope, io, note = wiring?.note ?: {})
     // The local history keeps its existing player-facing writer. The shared view is combined off the player.
     private val recentProjection = if (wiring?.sharing != null && sharingProfile != null)
-        MutableStateFlow<List<org.medianexus.music.store.Played>?>(null) else null
+        MutableStateFlow<List<org.medianexus.music.store.Played>?>(
+            if (BuildConfig.NEXUS_LIVE && org.medianexus.music.sync.InStepBuild.forTests != true) emptyList() else null,
+        ) else null
     val recent = recentProjection?.let { projection ->
         kotlinx.coroutines.flow.combine(recentlyPlayed.state, projection) { local, checked -> checked ?: local }
             .stateIn(CoroutineScope(scope.coroutineContext + Dispatchers.Default), SharingStarted.Eagerly, recentlyPlayed.state.value)
@@ -474,6 +476,12 @@ class AccountGraph(
         val projection = recentProjection ?: return@let null
         org.medianexus.music.sync.NexusRecent(
             record, side.recording, recentlyPlayed, { knownSharingSongs(it) }, ::sharingSong, account.nexusPerson,
+            historyLife = org.medianexus.music.sync.HistoryLife(
+                File(account.dirs.data, "history.life"),
+                initiallyEmpty = account.dirs.data.list()?.none { it.startsWith("history.json") || it.startsWith("plays.log") } == true,
+                erase = ::eraseLocalHistory,
+            ),
+            currentScope = { side.nexus.appSession.value?.scope },
             checkedAllowed = { side.nexus.sharingSession.value?.scope?.let(record::turn) != null },
             publish = { projection.value = it },
         )
@@ -529,7 +537,9 @@ class AccountGraph(
         val recent = recentSync ?: return
         if (!BuildConfig.NEXUS_LIVE) return
         scope.launch(Dispatchers.IO) {
-            side.nexus.appSession.map { it?.scope }.distinctUntilChanged().collect(recent::scopeChanged)
+            side.nexus.appSession.map { it?.scope }.distinctUntilChanged().collect { scope ->
+                if (scope != null && recent.scopeChanged(scope)) recent.refreshLocal()
+            }
         }
         scope.launch(Dispatchers.IO) {
             var checked: org.medianexus.music.nexus.AppScope? = null
@@ -545,9 +555,14 @@ class AccountGraph(
 
     internal suspend fun clearRecentlyPlayed(now: org.medianexus.music.nexus.AppScope) {
         if (closed || now.person != account.nexusPerson) return
-        recentlyPlayed.erase()
-        playLog.erase()
-        recentSync?.cleared(now)
+        if (BuildConfig.NEXUS_LIVE && recentSync != null) recentSync.scopeChanged(now, confirmed = true)
+        else eraseLocalHistory()
+    }
+
+    private suspend fun eraseLocalHistory(): Boolean {
+        val history = recentlyPlayed.erase()
+        val log = playLog.erase()
+        return history && log
     }
 
     private fun watchSharing() {
@@ -636,6 +651,7 @@ class AccountGraph(
                 (wiring?.note ?: {})("in step: Recently played on this phone couldn't be read, so nothing is exchanged with your other devices for this account until it can be (it is tried again when the app next starts)")
             }
             historyRead.complete(Unit)
+            if (BuildConfig.NEXUS_LIVE) recentSync?.refreshLocal()
             // In step with the person's other devices: now (Windows' `start_sync`); when
             // the app's screens come to the front (unless a look was made a moment ago); and
             // every quarter of a minute from then on while they stay there. **The timer
@@ -675,10 +691,11 @@ class AccountGraph(
                 if (sharingProfile?.capturesDates == true) recordSync?.changed() else step.shareSoon()
             }
             recentlyPlayed.changedHere = {
-                if (sharingProfile?.cutOver == true && recentSync != null) scope.launch(Dispatchers.IO) {
+                if (BuildConfig.NEXUS_LIVE && recentSync != null) scope.launch(Dispatchers.IO) {
                     kotlinx.coroutines.delay(350)
                     recentSync.refreshLocal()
-                } else step.shareSoon()
+                }
+                if (sharingProfile?.cutOver != true) step.shareSoon()
             }
             scope.launch {
                 // (The shared core's choices as the settings hold them: when they are not as

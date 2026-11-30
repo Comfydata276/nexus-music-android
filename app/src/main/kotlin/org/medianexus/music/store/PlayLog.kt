@@ -292,10 +292,10 @@ class PlayLog(
     }
 
     /** Drop local listening history at a confirmed history-life change. */
-    internal suspend fun erase() {
+    internal suspend fun erase(): Boolean {
         open()
         ready.await()
-        writing.withLock {
+        return writing.withLock {
             withContext(io) {
                 synchronized(this@PlayLog) {
                     size = 0
@@ -318,7 +318,14 @@ class PlayLog(
                     newlineWanted = false
                     current.value = Plays.EMPTY
                 }
-                if (!removeCopies(file)) note("The local play history couldn't be removed.")
+                try {
+                    if (!removeCopies(file)) throw java.io.IOException()
+                    file.parentFile?.let(::syncDirOrFail)
+                    true
+                } catch (_: java.io.IOException) {
+                    note("The local play history couldn't be removed.")
+                    false
+                }
             }
         }
     }
