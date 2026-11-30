@@ -96,6 +96,10 @@ class DebugControl : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        intent.getStringExtra("car_controller")?.let { name ->
+            resultData = DebugHosts.setCar(context.applicationContext, name)
+            return
+        }
         intent.getStringExtra("host")?.let { entry ->
             resultData = DebugHosts.set(context.applicationContext, entry)
             return

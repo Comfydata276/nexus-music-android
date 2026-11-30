@@ -12,4 +12,6 @@ object DebugHosts {
     fun load(context: Context) {}
 
     fun listed(): Map<String, Set<String>> = emptyMap()
+
+    fun carStandIn(): String? = null
 }

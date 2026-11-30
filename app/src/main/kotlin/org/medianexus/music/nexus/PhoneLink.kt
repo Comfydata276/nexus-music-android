@@ -671,7 +671,7 @@ internal class PhoneLink(
         if (oneHost && org.medianexus.music.BuildConfig.DEBUG) {
             // What the bridge is given each turn, for the walks (numbers only).
             android.util.Log.d("NexusHost", "turn playing=${snapshot["playing"]} sounding=${snapshot["sounding_queue"]} " +
-                "queue=${snapshot["queue_number"]} choices=${input["choices"]}")
+                "queue=${snapshot["queue_number"]} choices=${input["choices"]} car=${input["car"]}")
         }
         val out = nativeTurn(input, port)
         check(!port.failed && out["ingress_fault"] != JsonPrimitive(true))

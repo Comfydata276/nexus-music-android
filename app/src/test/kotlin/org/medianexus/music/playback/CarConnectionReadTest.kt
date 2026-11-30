@@ -1,0 +1,86 @@
+package org.medianexus.music.playback
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Intent
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+
+/** Android Auto's car connection state, read as the car library reads it (design D2 4.9). */
+@RunWith(RobolectricTestRunner::class)
+class CarConnectionReadTest {
+    class Auto : ContentProvider() {
+        override fun onCreate() = true
+        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, order: String?): Cursor? {
+            asked++
+            return when (val type = answer) {
+                null -> null
+                -1 -> MatrixCursor(arrayOf("Something")).apply { addRow(arrayOf<Any>(2)) }
+                -2 -> MatrixCursor(arrayOf("CarConnectionState"))
+                else -> MatrixCursor(arrayOf("CarConnectionState")).apply { addRow(arrayOf<Any>(type)) }
+            }
+        }
+        override fun getType(uri: Uri): String? = null
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun delete(uri: Uri, selection: String?, args: Array<out String>?) = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) = 0
+
+        companion object {
+            @Volatile var answer: Int? = 0
+            @Volatile var asked = 0
+        }
+    }
+
+    private val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+
+    @Test
+    fun noAndroidAutoIsNotConnected() {
+        assertEquals(CarPresence.NOT_CONNECTED, CarPresence.read(app))
+    }
+
+    @Test
+    fun androidAutosAnswerIsReadAndAnAnswerThatCannotBeReadIsNotConnected() {
+        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        Auto.answer = CarPresence.PROJECTION
+        assertEquals(CarPresence.PROJECTION, CarPresence.read(app))
+        Auto.answer = CarPresence.NOT_CONNECTED
+        assertEquals(CarPresence.NOT_CONNECTED, CarPresence.read(app))
+        for (unreadable in listOf(null, -1, -2)) {
+            Auto.answer = unreadable
+            assertEquals(CarPresence.NOT_CONNECTED, CarPresence.read(app))
+        }
+    }
+
+    @Test
+    fun itAsksAtOnceAndAgainWhenAndroidAutoSaysTheConnectionChanged() {
+        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        Auto.answer = CarPresence.PROJECTION
+        Auto.asked = 0
+        val car = CarPresence { 7 }
+        car.listen(app)
+        org.junit.Assert.assertTrue(waitFor { car.state.value.connected })
+        Auto.answer = CarPresence.NOT_CONNECTED
+        app.sendBroadcast(Intent("androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"))
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        org.junit.Assert.assertTrue(waitFor { !car.state.value.connected })
+        assertEquals(CarPresence.Seen(false, 7, 2), car.state.value)
+        assertEquals(2, Auto.asked)
+    }
+
+    private fun waitFor(condition: () -> Boolean): Boolean {
+        val end = System.currentTimeMillis() + 5_000
+        while (System.currentTimeMillis() < end) {
+            if (condition()) return true
+            Thread.sleep(10)
+        }
+        return condition()
+    }
+}

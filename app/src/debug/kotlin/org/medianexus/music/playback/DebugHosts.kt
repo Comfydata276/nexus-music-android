@@ -19,7 +19,22 @@ object DebugHosts {
 
     private fun file(context: Context) = File(context.filesDir, "debug-hosts.txt")
 
+    /** The package the rig's car stand-in runs as: counted as Android Auto's controller by
+     *  one-host mode's car detection before the car library's first answer (CarPresence).
+     *  The emulator's Android Auto is a stub that holds Android Auto's own name. */
+    @Volatile
+    private var car: String? = null
+
+    fun carStandIn(): String? = car
+
+    fun setCar(context: Context, name: String): String {
+        car = name.trim().takeIf { it.isNotEmpty() }
+        runCatching { File(context.filesDir, "debug-car.txt").writeText(car.orEmpty()) }
+        return "car stand-in: ${car ?: "none"}"
+    }
+
     fun load(context: Context) {
+        car = runCatching { File(context.filesDir, "debug-car.txt").readText().trim().takeIf { it.isNotEmpty() } }.getOrNull()
         hosts = runCatching {
             file(context).readLines().mapNotNull { line ->
                 val (name, key) = line.trim().split(' ', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null

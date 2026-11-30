@@ -2630,7 +2630,7 @@ class PlaybackService : MediaLibraryService() {
         override fun onPostConnect(session: MediaSession, controller: MediaSession.ControllerInfo) {
             // One-host mode: until Android Auto has answered whether the phone is in the car,
             // its controller connected here counts as the car (design D2 4.9).
-            if (carController(controller)) graph.car?.controller(controller, true)
+            if (carController(controller) || controller.packageName == DebugHosts.carStandIn()) graph.car?.controller(controller, true)
             if (told && era == null && session.isMediaNotificationController(controller)) {
                 session.setPlaybackException(null)
                 session.setPlaybackException(signInNeeded())

@@ -133,6 +133,10 @@ class Probe : Instrumentation() {
             if (ms >= 0 && chosen != null) nowPlayingArt()
             return
         }
+        if (mode == "steps") {
+            steps(service)
+            return
+        }
         if (args.getString("cold") != "false") {
             shell("am force-stop $target")
             SystemClock.sleep(500)
@@ -1296,6 +1300,40 @@ class Probe : Instrumentation() {
         val info = context.packageManager.getPackageInfo(context.packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
         val signer = info.signingInfo!!.apkContentsSigners.first().toByteArray()
         return java.security.MessageDigest.getInstance("SHA-256").digest(signer).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * `--mode steps`, for scripted walks: connect warm, as a car that is already plugged in,
+     * then carry out `-e steps` in order, separated by `;`: `play`, `pause`, `next`,
+     * `vol:+` / `vol:-` (the car's volume buttons, through the session), `media:<id>` (a
+     * song chosen in the car's lists), `search:<words>` (a spoken request), `wait:<ms>`.
+     * After each it prints what the session says (`STEP` lines). The connection stays bound
+     * for the whole run: `wait` holds it, as a car that is left connected does.
+     */
+    private fun steps(service: ComponentName) {
+        if (!connect(service, "connect", "Connects")) return
+        fun line(step: String) {
+            val info = onMain { controller?.playbackInfo }
+            val volume = info?.let { "${if (it.playbackType == MediaControllerCompat.PlaybackInfo.PLAYBACK_TYPE_REMOTE) "remote" else "local"} ${it.currentVolume}/${it.maxVolume}" }
+            val music = (context.getSystemService(AudioManager::class.java)).getStreamVolume(AudioManager.STREAM_MUSIC)
+            say("STEP ${SystemClock.elapsedRealtime()} $step playing=${playing()} now=${nowPlaying()} session_volume=$volume music_stream=$music")
+        }
+        line("connected")
+        for (step in (args.getString("steps") ?: "").split(';').map(String::trim).filter(String::isNotEmpty)) {
+            val (verb, rest) = step.split(':', limit = 2).let { it[0] to it.getOrNull(1) }
+            when (verb) {
+                "play" -> onMain { controls.play() }
+                "pause" -> onMain { controls.pause() }
+                "next" -> onMain { controls.skipToNext() }
+                "vol" -> onMain { controller?.adjustVolume(if (rest == "-") AudioManager.ADJUST_LOWER else AudioManager.ADJUST_RAISE, 0) }
+                "media" -> onMain { controls.playFromMediaId(rest, null) }
+                "search" -> onMain { controls.playFromSearch(rest, Bundle()) }
+                "wait" -> SystemClock.sleep(rest?.toLongOrNull() ?: 1000)
+                else -> say("STEP unknown $step")
+            }
+            if (verb != "wait") SystemClock.sleep(1500)
+            line(step)
+        }
     }
 
     private fun <T> onMain(block: () -> T): T {

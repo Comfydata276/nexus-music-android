@@ -9,6 +9,15 @@
     </queries>
 
     <application android:label="Car probe (test tool)">
+        <!-- A stand-in for Android Auto's car connection provider, which the car library's
+             CarConnection asks whether the phone is projecting to a car. The emulator has no
+             real Android Auto; walks set the answer with `adb shell content call`. See
+             CarLink.kt. -->
+        <provider
+            android:name=".CarLink"
+            android:authorities="androidx.car.app.connection"
+            android:exported="true" />
+
         <!-- Does nothing. It is here so the rig can give this app notification access,
              which is what makes a media session treat a caller as trusted, as it treats
              Android Auto. Without it the probe is an unknown app and may only look. -->
