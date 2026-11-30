@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
-import android.os.Build
 import android.os.SystemClock
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,10 +74,8 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) = asking.execute(ask)
         }
-        val filter = IntentFilter(ACTION_UPDATED)
         // Android Auto is another app: its broadcast must be let in.
-        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-        else app.registerReceiver(receiver, filter)
+        androidx.core.content.ContextCompat.registerReceiver(app, receiver, IntentFilter(ACTION_UPDATED), androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
         asking.execute(ask)
     }
 
