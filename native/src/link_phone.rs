@@ -19,7 +19,7 @@ use nexus_core::{
         view::{PhoneAction, PhoneInput, PhoneOrigin, PhoneRouting, Press, RemoteView},
         words::{self, Here},
     },
-    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{ClientFrame, Nonce, PeerKind, PlaceId, PlaceList}},
+    nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{ClientFrame, Delivery, Nonce, PeerKind, PlaceId, PlaceList}},
     requests::{AlbumRef, Library, SongRef},
     ways::{Ways, What, Who},
 };
@@ -140,7 +140,8 @@ enum Event {
     Add { row: u64, songs: Vec<String>, next: bool },
     Play { row: u64, songs: Vec<String>, start: usize, context: String },
     PlayHere,
-    ContinueHere { line: LineId, place: String, device: u64 },
+    ContinueHere { press: u64, line: LineId, place: String, device: u64 },
+    CancelContinue { press: u64 },
     FinishWork { work: u64, found: Vec<String> },
     FinishPull { work: u64, found: Vec<String> },
     LookupBusy { work: u64, pull: bool },
@@ -275,9 +276,28 @@ impl RemotePreview {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContinueStage { Waiting, Asked, Loading }
+
+struct ContinueMove {
+    press: u64,
+    peer: LivePeer,
+    nonce: Nonce,
+    stage: ContinueStage,
+    deadline: u64,
+}
+
+impl ContinueMove {
+    fn matches(&self, id: &AskId) -> bool {
+        self.peer == id.peer && self.nonce == id.nonce
+    }
+}
+
 pub(crate) struct Phone {
     device: LiveDevice,
     preview: Option<RemotePreview>,
+    continuing: Option<ContinueMove>,
+    continue_result: Option<(u64, &'static str)>,
     rows: Slots<LivePeer>,
     views: Slots<RemoteView>,
     work: Slots<AskId>,
@@ -302,6 +322,8 @@ impl Phone {
         Self {
             device: LiveDevice::new(Here::Phone),
             preview: None,
+            continuing: None,
+            continue_result: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
             views: Slots { next: 0, values: BTreeMap::new() },
             work: Slots { next: 0, values: BTreeMap::new() },
@@ -357,7 +379,7 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch { marked, preview } => {
+                    Ingress::Dispatch { marked, preview, paused_answer } => {
                         if let Some((peer, state)) = preview
                             && self.device.selected_peer() == Some(peer) && authorized(peer, now_ms)
                             && let Some(before) = self.views.values.values().rev().find(|view| view.peer == peer)
@@ -366,9 +388,20 @@ impl Phone {
                         {
                             self.preview = Some(next);
                         }
-                        self.device.receive(marked, &mut turn)
+                        let effects = self.device.receive(marked, &mut turn);
+                        self.continue_receive(&effects, paused_answer);
+                        effects
                     },
-                    Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
+                    Ingress::Delivery { line, reply } => {
+                        let unreachable = matches!(reply.delivery, Delivery::NotThere);
+                        let effects = self.device.delivery(line, reply);
+                        if let Some(moving) = &self.continuing
+                            && effects.iter().any(|effect| matches!(effect, LiveEffect::NotDelivered(id) if moving.matches(id)))
+                        {
+                            self.end_continue(if unreachable { "pickup" } else { "declined" });
+                        }
+                        effects
+                    },
                     Ingress::Cancel { line } => {
                         if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
                             self.place_kinds = None;
@@ -398,6 +431,7 @@ impl Phone {
                 effects.extend(self.act(event, nonces.next(), &mut turn));
             }
             effects.extend(self.device.poll(nonces.next(), &mut turn));
+            self.continue_progress(&effects, &turn);
             for (peer, want) in self.device.looks_due(now_ms) {
                 if let Some(nonce) = nonces.next() {
                     effects.extend(self.device.ask(peer, LiveAsk::Look(want), nonce, &turn));
@@ -443,7 +477,8 @@ impl Phone {
             });
             let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
             [look, news, position, self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms),
-                self.preview.as_ref().map(|preview| preview.until_ms)]
+                self.preview.as_ref().map(|preview| preview.until_ms),
+                self.continuing.as_ref().map(|moving| moving.deadline)]
                 .into_iter().flatten().filter(|at| *at > now_ms).min()
         });
         let rows: Vec<_> = rows.into_iter().map(|row| {
@@ -478,6 +513,9 @@ impl Phone {
             "away": words::NOT_HERE,
         });
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
+        if let Some((press, result)) = self.continue_result.take() {
+            staged.push(json!({"continued": {"press": press, "result": result}}));
+        }
         if std::mem::take(&mut self.took_over_at_fallback) {
             staged.push(json!({"takeover_fallback": true}));
         }
@@ -523,6 +561,80 @@ impl Phone {
             return Vec::new();
         }
         nonce.map_or_else(Vec::new, |nonce| self.device.play_here(nonce, turn))
+    }
+
+    fn begin_continue(&mut self, press: u64, peer: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        let row = self.device.rows(turn.now_ms, turn.authorized).into_iter().find(|row| row.peer == peer);
+        if !(turn.authorized)(peer, turn.now_ms)
+            || row.as_ref().is_none_or(|row| row.ready && !row.playing)
+        {
+            self.device.let_go();
+            self.continue_result = Some((press, "pickup"));
+            return Vec::new();
+        }
+        if self.continuing.is_some() || self.device.play_here_pending() || !self.device.steer(peer, turn) {
+            if self.continuing.is_none() {
+                self.device.let_go();
+            }
+            self.continue_result = Some((press, "declined"));
+            return Vec::new();
+        }
+        self.continuing = Some(ContinueMove {
+            press, peer, nonce, stage: ContinueStage::Waiting, deadline: turn.now_ms.saturating_add(24_000),
+        });
+        self.play_here(Some(nonce), turn)
+    }
+
+    fn end_continue(&mut self, result: &'static str) {
+        if let Some(moving) = self.continuing.take() {
+            if self.device.selected_peer().is_none_or(|peer| peer == moving.peer) {
+                self.device.let_go();
+            }
+            self.continue_result = Some((moving.press, result));
+        }
+    }
+
+    fn continue_receive(&mut self, effects: &[LiveEffect], paused: Option<(LivePeer, Nonce)>) {
+        let Some(moving) = &mut self.continuing else { return };
+        if let Some(id) = effects.iter().find_map(|effect| match effect {
+            LiveEffect::Answered { id, .. } if moving.matches(id) => Some(*id),
+            _ => None,
+        }) {
+            if effects.iter().any(|effect| matches!(effect, LiveEffect::LoadPull { id: loaded, .. } if *loaded == id)) {
+                moving.stage = ContinueStage::Loading;
+            } else {
+                self.end_continue(if paused == Some((id.peer, id.nonce)) { "pickup" } else { "declined" });
+            }
+        }
+    }
+
+    fn continue_progress(&mut self, effects: &[LiveEffect], turn: &LiveTurn<'_>) {
+        let Some(moving) = &mut self.continuing else { return };
+        for effect in effects {
+            if let LiveEffect::Send { line, peer } = effect
+                && *line == moving.peer.line && peer.to == moving.peer.place && peer.kind == PeerKind::Ask
+            {
+                match LiveAsk::read(&peer.payload) {
+                    Some((LiveAsk::Look(Want::Queue), _)) if peer.nonce == moving.nonce && moving.stage == ContinueStage::Waiting =>
+                        moving.stage = ContinueStage::Asked,
+                    Some((LiveAsk::Do { command: Command::Moved, .. }, _)) if moving.stage == ContinueStage::Loading => {
+                        self.end_continue("sent");
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let unreachable = !(turn.authorized)(moving.peer, turn.now_ms) ||
+            effects.iter().any(|effect| matches!(effect, LiveEffect::Unknown(id) if moving.matches(id)));
+        if unreachable {
+            let outcome = if moving.stage == ContinueStage::Loading { "declined" } else { "pickup" };
+            self.end_continue(outcome);
+        } else if turn.now_ms >= moving.deadline ||
+            moving.stage == ContinueStage::Waiting && !self.device.play_here_pending()
+        {
+            self.end_continue("declined");
+        }
     }
 
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -596,19 +708,18 @@ impl Phone {
                 }
             }
             Event::PlayHere => self.play_here(nonce, turn),
-            Event::ContinueHere { line, place, device } => {
-                let (Some(place), Some(device)) = (PlaceId::from_hex(&place), DeviceId::new(device)) else {
+            Event::ContinueHere { press, line, place, device } => {
+                let (Some(place), Some(device), Some(nonce)) = (PlaceId::from_hex(&place), DeviceId::new(device), nonce) else {
+                    self.continue_result = Some((press, "declined"));
                     return Vec::new();
                 };
-                let peer = LivePeer { line, place, device };
-                let available = (turn.authorized)(peer, turn.now_ms)
-                    && self.device.rows(turn.now_ms, turn.authorized).iter()
-                        .any(|row| row.peer == peer && (!row.ready || row.playing));
-                if available && (self.device.selected_peer() == Some(peer) || self.device.steer(peer, turn)) {
-                    self.play_here(nonce, turn)
-                } else {
-                    vec![LiveEffect::Say(words::NOT_HERE.into())]
+                self.begin_continue(press, LivePeer { line, place, device }, nonce, turn)
+            }
+            Event::CancelContinue { press } => {
+                if self.continuing.as_ref().is_some_and(|moving| moving.press == press) {
+                    self.end_continue("cancelled");
                 }
+                Vec::new()
             }
             Event::FinishWork { work, found } => self.work.remove(work).map_or_else(Vec::new, |id| {
                 let library = Available(found.iter().cloned().collect());
@@ -806,6 +917,39 @@ mod tests {
         let next = RemotePreview::from_push(previous.peer, state, &previous, 4).unwrap();
         assert_eq!(next.song["id"], "second");
         assert_eq!(next.order.1, previous.against.queue_number);
+    }
+
+    #[test]
+    fn continue_here_keeps_the_offer_until_the_move_and_distinguishes_a_paused_reply() {
+        let mut link = WaitingPhone::new();
+        let peer = link.phone.device.selected_peer().unwrap();
+        let nonce = WaitingPhone::nonce(3);
+        let queued = WaitingPhone::turn(3, |turn| link.phone.begin_continue(41, peer, nonce, turn));
+        assert!(queued.is_empty());
+        assert!(link.phone.continue_result.is_none());
+        let effects = link.release(4);
+        WaitingPhone::turn(4, |turn| link.phone.continue_progress(&effects, turn));
+        assert!(link.phone.continue_result.is_none());
+        assert!(link.phone.device.steering().is_none());
+
+        let id = AskId { peer, nonce, number: WaitingPhone::send(&effects).number.unwrap() };
+        let declined = [LiveEffect::Answered { id, answer: None }];
+        link.phone.continue_receive(&declined, Some((peer, nonce)));
+        assert_eq!(link.phone.continue_result, Some((41, "pickup")));
+        assert!(link.phone.device.steering().is_none());
+    }
+
+    #[test]
+    fn continue_here_other_declines_and_expiry_do_not_leave_a_selection() {
+        let mut link = WaitingPhone::new();
+        let peer = link.phone.device.selected_peer().unwrap();
+        let nonce = WaitingPhone::nonce(3);
+        WaitingPhone::turn(3, |turn| link.phone.begin_continue(41, peer, nonce, turn));
+        let expired = 25_000;
+        let effects = WaitingPhone::turn(expired, |turn| link.phone.device.poll(None, turn));
+        WaitingPhone::turn(expired, |turn| link.phone.continue_progress(&effects, turn));
+        assert_eq!(link.phone.continue_result, Some((41, "declined")));
+        assert!(link.phone.device.steering().is_none());
     }
 
     #[test]

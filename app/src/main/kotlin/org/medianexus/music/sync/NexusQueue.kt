@@ -25,6 +25,7 @@ import org.medianexus.music.net.PlayQueue
 import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.Nexus
+import org.medianexus.music.nexus.PhoneLink.ContinueResult
 import org.medianexus.music.nexus.SharingFetch
 import org.medianexus.music.playback.Choices
 import org.medianexus.music.playback.PlaybackPress
@@ -57,6 +58,7 @@ internal class NexusQueue(
     private val random = SecureRandom()
     private val pulse = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     private val offerLock = Any()
+    private val continuing = java.util.concurrent.atomic.AtomicBoolean()
     private val offered = MutableStateFlow<Elsewhere?>(null)
     val elsewhere = offered.asStateFlow()
     private val pending = MutableStateFlow(false)
@@ -122,7 +124,7 @@ internal class NexusQueue(
     }
 
     private fun dismissOvertakenOffer() = synchronized(offerLock) {
-        if (offer?.let { it.beforeChoice !== localChoice } == true) dismiss()
+        if (!continuing.get() && offer?.let { it.beforeChoice !== localChoice } == true) dismiss()
     }
 
     private fun offerAllowed(scope: AppScope): Boolean =
@@ -130,21 +132,24 @@ internal class NexusQueue(
             nexus.sharingSession.value?.let { it.scope == scope && (!it.app.verified || it.capable) } == true
 
     fun continueHere(expected: Elsewhere) {
-        if (offered.value !== expected || offer?.beforeChoice !== localChoice) return
+        if (offered.value !== expected || offer?.beforeChoice !== localChoice || !continuing.compareAndSet(false, true)) return
         val asked = Choices.take()
         val pickedAt = atPress(PlaybackPress.ContinueHere)
         scope.launch(Dispatchers.Default) {
             val held = synchronized(offerLock) {
                 if (offered.value !== expected || !Choices.stands(asked)) return@launch
-                val current = offer?.takeIf { it.beforeChoice === localChoice && offerAllowed(it.scope) } ?: return@launch
-                dismiss()
-                current
+                offer?.takeIf { it.beforeChoice === localChoice && offerAllowed(it.scope) } ?: return@launch
             }
             val allowed = { offerAllowed(held.scope) && Choices.stands(asked) }
-            // A live source owns the move once it is offered to the link. If it leaves
-            // during the handover, do not start a separate saved queue here.
-            if (held.device != null && nexus.continueFrom(held.device, allowed)) return@launch
-            record.working {
+            fun finished() = synchronized(offerLock) {
+                if (offer?.let { it.scope == held.scope && it.revision == held.revision } == true) dismiss()
+            }
+            when (nexus.continueFrom(held.device, allowed)) {
+                ContinueResult.SENT -> { finished(); return@launch }
+                ContinueResult.PICKUP -> Unit
+                ContinueResult.DECLINED, ContinueResult.CANCELLED -> return@launch
+            }
+            val pickedUp = record.working {
                 if (!allowed()) return@working null
                 val slots = held.slots.map { it?.takeIf(playable) }
                 val picked = pickup(held.queue, slots) ?: return@working null
@@ -157,7 +162,8 @@ internal class NexusQueue(
                 val queued = picked.int("queued") ?: return@working null
                 step.pickUpSharing(songs, index, position, context, queued, asked, allowed) { claimed(pickedAt) }
             }
-        }
+            if (pickedUp == true) finished()
+        }.invokeOnCompletion { continuing.set(false) }
     }
 
     suspend fun fetch(fetch: SharingFetch): JsonPrimitive? = record.working { readQueue(fetch.scope) }
@@ -221,7 +227,8 @@ internal class NexusQueue(
                 it.slots.firstOrNull { song -> song?.id == id }
             }
             synchronized(offerLock) {
-                if (!allowed() || localChoice !== choiceOfQueue || !Choices.stands(choiceThen)) return@synchronized
+                if (!allowed() || localChoice !== choiceOfQueue || !Choices.stands(choiceThen) ||
+                    continuing.get() && offer != null) return@synchronized
                 if (next == null || preview == null || (revision.content.toULongOrNull() ?: 0uL) <= dismissed) {
                     clearOffer()
                 } else {

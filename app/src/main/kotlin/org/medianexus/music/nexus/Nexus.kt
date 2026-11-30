@@ -471,8 +471,9 @@ class Nexus internal constructor(
             waiting = recoverLink || app?.let { sharingWaiting(it.scope) } == true)
     }
 
-    internal fun continueFrom(device: JsonPrimitive, allowed: () -> Boolean): Boolean =
-        phoneLink?.continueFrom(device, allowed) == true
+    internal suspend fun continueFrom(device: JsonPrimitive?, allowed: () -> Boolean): PhoneLink.ContinueResult =
+        if (device == null) PhoneLink.ContinueResult.PICKUP
+        else phoneLink?.continueFrom(device, allowed) ?: PhoneLink.ContinueResult.PICKUP
 
     internal fun sharingWaitingChanged() = onWorker { configureLive() }
 

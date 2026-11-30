@@ -6,6 +6,7 @@ import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import org.medianexus.music.core.Core
 import org.medianexus.music.net.Song
@@ -67,7 +69,17 @@ internal class PhoneLink(
         val stamp: WrittenMark? = null,
         val takeover: LinkRouting.Decision? = null,
         val allowed: () -> Boolean = { true },
+        val continuation: ContinuePress? = null,
     )
+
+    internal enum class ContinueResult { SENT, PICKUP, DECLINED, CANCELLED }
+
+    private class ContinuePress(val number: Long, val allowed: () -> Boolean) {
+        val result = CompletableDeferred<ContinueResult>()
+    }
+
+    private val continueNumbers = AtomicLong()
+    private val continuing = AtomicReference<ContinuePress?>()
 
     private class Mark(val plan: LinkSide.MarkPlan, val valid: AtomicBoolean) {
         var previous: QueuePlace? = null
@@ -111,6 +123,7 @@ internal class PhoneLink(
                 if (turn.lookupFinished) lookup = false
                 val current = door
                 if (current == null || turn.door != null && turn.door !== current) {
+                    turn.continuation?.result?.complete(ContinueResult.CANCELLED)
                     turn.stamp?.let { stamp ->
                         stamp.mark.previous = stamp.previous
                         rollback(stamp.mark)
@@ -181,6 +194,7 @@ internal class PhoneLink(
 
     fun retireAccount() {
         val active = authority != null || shown.value != null
+        continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         authority = null
         fence.incrementAndGet()
         clearNote.set(true)
@@ -190,6 +204,7 @@ internal class PhoneLink(
     }
 
     fun shut() {
+        continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         door = null
         detaching.set(null)
         authority = null
@@ -349,19 +364,47 @@ internal class PhoneLink(
     }
 
     /** The saved queue's server device ID is the same ID carried in the live roster. */
-    fun continueFrom(device: JsonPrimitive, allowed: () -> Boolean): Boolean {
-        val current = door ?: return false
-        val roster = authority ?: return false
-        val place = roster.peers.singleOrNull { it["device"] == device } ?: return false
+    suspend fun continueFrom(device: JsonPrimitive, allowed: () -> Boolean): ContinueResult {
+        if (!allowed()) return ContinueResult.CANCELLED
+        val current = door
+        val peer = continuePeer(device)
+        if (current == null || peer == null) {
+            detachLocal()
+            return ContinueResult.PICKUP
+        }
+        val press = ContinuePress(continueNumbers.incrementAndGet(), allowed)
+        if (!continuing.compareAndSet(null, press)) return ContinueResult.CANCELLED
+        try {
+            val event = effect("continue_here") {
+                put("press", press.number)
+                peer.forEach { (key, value) -> put(key, value) }
+            }
+            if (!enqueue(Turn(event, door = current, allowed = allowed, continuation = press))) {
+                return ContinueResult.CANCELLED
+            }
+            val answer = withTimeoutOrNull(25_000) { press.result.await() }
+            if (answer != null) return answer
+            detachLocal()
+            speak(CONTINUE_DECLINED)
+            return ContinueResult.DECLINED
+        } finally {
+            continuing.compareAndSet(press, null)
+            if (!press.result.isCompleted) {
+                enqueue(Turn(effect("cancel_continue") { put("press", press.number) }, door = current))
+            }
+        }
+    }
+
+    private fun continuePeer(device: JsonPrimitive): JsonObject? {
+        val roster = authority ?: return null
+        val place = roster.peers.singleOrNull { it["device"] == device } ?: return null
         val peer = JsonObject(mapOf("line" to roster.line, "place" to place.getValue("place"), "device" to device))
-        if (!wanted() || !live(peer) || !allowed()) return false
+        if (!wanted() || !live(peer)) return null
         val row = shown.value?.rows.orEmpty().filterIsInstance<JsonObject>()
             .firstOrNull { it.obj("row")?.obj("peer") == peer }?.obj("row")
-        if (row?.get("ready") == JsonPrimitive(true) && row["playing"] == JsonPrimitive(false)) return false
-        val event = effect("continue_here") { peer.forEach { (key, value) -> put(key, value) } }
-        // Even if the source has not answered its first look, the live path can
-        // ask for the running queue and decline safely when it is unavailable.
-        return enqueue(Turn(event, door = current, allowed = allowed))
+        return peer.takeUnless {
+            row?.get("ready") == JsonPrimitive(true) && row["playing"] == JsonPrimitive(false)
+        }
     }
 
     private fun remoteAction(event: JsonElement): Boolean {
@@ -422,7 +465,7 @@ internal class PhoneLink(
             oldSide.takeIf { it === player && ready() }?.capture()
         } else null
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
-        val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot)
+        val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot, continuing.get())
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
             effect("takeover") {
@@ -436,6 +479,9 @@ internal class PhoneLink(
             turn.allowed() -> turn.event
             else -> INGRESS
         }
+        if (event != turn.event) turn.continuation?.result?.complete(
+            if (turn.allowed()) ContinueResult.PICKUP else ContinueResult.CANCELLED,
+        )
         if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
@@ -466,6 +512,7 @@ internal class PhoneLink(
         check(!port.failed && out["ingress_fault"] != JsonPrimitive(true))
         lastChoice = port.appliedChoice ?: choice
         if (this.door !== door) return null
+        var said = false
         for (value in (out["effects"] as? JsonArray).orEmpty()) {
             val effect = value as? JsonObject ?: continue
             if (effect["takeover_fallback"] == JsonPrimitive(true)) {
@@ -476,6 +523,18 @@ internal class PhoneLink(
             effect.text("say")?.let {
                 note = it
                 speak(it)
+                said = true
+            }
+            effect.obj("continued")?.let { body ->
+                val press = continuing.get()?.takeIf { it.number == body.text("press")?.toLongOrNull() } ?: return@let
+                val result = when (body.text("result")) {
+                    "sent" -> ContinueResult.SENT
+                    "pickup" -> ContinueResult.PICKUP
+                    "cancelled" -> ContinueResult.CANCELLED
+                    else -> ContinueResult.DECLINED
+                }
+                if (result == ContinueResult.DECLINED && !said && press.allowed()) speak(CONTINUE_DECLINED)
+                press.result.complete(result)
             }
             effect.obj("work")?.let { work ->
                 val command = work.obj("command") ?: return@let
@@ -605,6 +664,7 @@ internal class PhoneLink(
         private val expectedFence: Long,
         private val songs: Map<String, Song>,
         private val original: JsonObject,
+        private val continuing: ContinuePress?,
     ) {
         var appliedChoice: LinkSide.ChoiceState? = null
             private set
@@ -631,6 +691,9 @@ internal class PhoneLink(
                     if (side == null || side !== player || fence.get() != expectedFence || reduction.get() || !wanted()) {
                         return@withContext null
                     }
+                    if (request.command.text("do") == "adopt" && continuing?.allowed?.invoke() == false) {
+                        return@withContext null
+                    }
                     val result = side.apply(request, request.revision, songs)
                     if (result == LinkSide.REFUSED) null else result to side.capture()
                 }
@@ -650,6 +713,7 @@ internal class PhoneLink(
     }
 
     companion object {
+        private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."
         private const val HEX = "0123456789abcdef"
         private val INGRESS = JsonPrimitive("ingress")
         private val TICK = JsonPrimitive("tick")
