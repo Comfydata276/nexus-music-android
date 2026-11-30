@@ -752,7 +752,7 @@ class PlaybackService : MediaLibraryService() {
         val side = linkSide
         if (side?.applying == true && !canStartFromLink()) return false
         val route = linkRouting
-        if (route?.steering == true && side?.applyingFromHere != true) {
+        if (route?.steering == true && side?.startPasses(following = true) != true) {
             // An unattributed internal start, peer and future jam guest cannot take over.
             if (side?.applying == true || callback.takePlayPress() == null) return false
             if (!localRoute(Origin.LOCAL_MAY_PLAY, Input.PLAY)) return false
