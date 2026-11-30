@@ -240,7 +240,9 @@ internal class NexusQueue(
                 } else {
                     offer = next
                     // One-host mode: the quiet row names the device by its roster name (empty otherwise).
-                    val by = org.medianexus.music.nexus.HostNames.of(device?.content?.toLongOrNull()).orEmpty()
+                    val by = org.medianexus.music.nexus.HostNames.of(
+                        (scope.wire["generation"] as? JsonPrimitive)?.contentOrNull, device?.content?.toLongOrNull(),
+                    ).orEmpty()
                     offered.value = Elsewhere(PlayQueue(current = preview.id, changed = revision.content, changedBy = by), preview.title, preview.artistLabel)
                 }
             }
