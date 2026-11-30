@@ -224,6 +224,7 @@ internal class PhoneLink(
         detaching.set(null)
         shown.value = null
         clearHost()
+        HostNames.forget()
         if (active) door?.let { enqueue(Turn(LEAVE, door = it)) }
     }
 
@@ -235,6 +236,7 @@ internal class PhoneLink(
         fence.incrementAndGet()
         shown.value = null
         clearHost()
+        HostNames.forget()
         drained()
     }
 
@@ -305,14 +307,14 @@ internal class PhoneLink(
                 if (!wanted() || retired.get() == current) return@let
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
-                authority?.peers?.let(::learnNames)
+                authority?.let { learnNames(it.line, it.peers) }
                 fence.incrementAndGet()
             }
             effect.obj("places")?.let { body ->
                 val previous = authority ?: return@let
                 if (previous.line == body.obj("line")) {
                     authority = previous.copy(peers = (body["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
-                    authority?.peers?.let(::learnNames)
+                    authority?.let { learnNames(it.line, it.peers) }
                     fence.incrementAndGet()
                 }
             }
@@ -340,11 +342,12 @@ internal class PhoneLink(
     }
 
     /** One-host mode: the roster's device names, for the quiet row that names another device. */
-    private fun learnNames(places: List<JsonObject>) {
+    private fun learnNames(line: JsonObject, places: List<JsonObject>) {
         if (!oneHost) return
+        val account = line.text("account_generation") ?: return
         for (place in places) {
             val device = place.text("device")?.toLongOrNull() ?: continue
-            HostNames.heard(device, place.text("name").orEmpty())
+            HostNames.heard(account, device, place.text("name").orEmpty())
         }
     }
 
@@ -809,7 +812,10 @@ internal class PhoneLink(
         if (fence.get() == oldFence && wanted() && detaching.get() == null) {
             shown.compareAndSet(before, next)
         }
-        if (oneHost) next?.host?.let(::publishHost)
+        // (Under the same check as the rest of the screen, and only with a current line: a turn
+        // in flight across sign-out, or the leave it queues, does not bring the old account's
+        // host view back.)
+        if (oneHost && ready() && fence.get() == oldFence && wanted() && detaching.get() == null) next?.host?.let(::publishHost)
         offerStart?.invoke()
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }
@@ -880,8 +886,8 @@ internal class PhoneLink(
 
         /** One-host mode: a stop that stopped being due without being carried out. */
         @Keep
-        fun fenceLifted() {
-            HostFence.chosen()
+        fun fenceLifted(act: Long) {
+            HostFence.unretire(act)
         }
 
         @Keep

@@ -100,17 +100,44 @@ class PhoneLinkOneHostTest {
     }
 
     @Test
-    fun theRostersNamesNameTheQuietRowsDeviceEvenAfterItLeaves() = runTest {
+    fun theRostersNamesNameTheQuietRowsDeviceOnlyForItsOwnAccount() = runTest {
         val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
             clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
             nativeTurn = { _, _ -> out() }, oneHost = true)
         link.open(1, {}, {})
         link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[{"device":81,"place":"aa","name":"Study PC"}]}}}"""))
         link.ingress(wire("""{"places":{"line":$line,"places":[]}}"""))
-        assertEquals("Study PC", HostNames.of(81))
-        assertNull(HostNames.of(82))
+        // Kept after the device leaves the roster, for this account.
+        assertEquals("Study PC", HostNames.of("1", 81))
         assertEquals("Study PC", org.medianexus.music.sync.Elsewhere(
-            org.medianexus.music.net.PlayQueue(changedBy = HostNames.of(81).orEmpty()), "", "").by)
+            org.medianexus.music.net.PlayQueue(changedBy = HostNames.of("1", 81).orEmpty()), "", "").by)
+        // Signed out, then another account (another server's device 81 is another device).
+        link.retireAccount()
+        assertNull(HostNames.of("1", 81))
+        val second = """{"account_generation":2,"line_generation":1}"""
+        link.ingress(wire("""{"ready":{"line":$second,"ready":{"places":[{"device":82,"place":"bb","name":"Hall PC"}]}}}"""))
+        assertNull(HostNames.of("2", 81))
+        assertEquals("Hall PC", HostNames.of("2", 82))
+        link.retireAccount()
+    }
+
+    @Test
+    fun aTurnInFlightAcrossSignOutDoesNotBringTheOldHostViewBack() = runTest {
+        lateinit var link: PhoneLink
+        var signedOut = false
+        link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                // Sign-out lands while the bridge is working on this turn.
+                if (!signedOut) { signedOut = true; link.retireAccount() }
+                out()
+            },
+            oneHost = true)
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertTrue(signedOut)
+        assertNull(link.host.value)
     }
 
     @Test
@@ -138,7 +165,7 @@ class PhoneLinkOneHostTest {
         assertTrue(reports.isEmpty())
         // Steer mode learns no names for the quiet row.
         link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[{"device":91,"place":"bb","name":"Den"}]}}}"""))
-        assertNull(HostNames.of(91))
+        assertNull(HostNames.of("1", 91))
     }
 
     @Test

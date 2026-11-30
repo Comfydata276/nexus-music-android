@@ -29,6 +29,13 @@ internal object HostFence {
     /** A newer choice here (a press, or a command's claim of the queue): saves are allowed again. */
     fun chosen() = synchronized(lock) { lifted = retirements }
 
+    /** A stop that stopped being due without being carried out: as if this activation had
+     * never been retired, for both writers (the choices made before it save again). */
+    fun unretire(act: Long) = synchronized(lock) {
+        if (retired.remove(act)) retirements--
+        lifted = retirements
+    }
+
     /** No activation has been retired since the newest choice here. */
     fun open(): Boolean = synchronized(lock) { lifted == retirements }
 
@@ -42,17 +49,22 @@ internal object HostFence {
 }
 
 /**
- * One-host mode: the names of the account's devices as the live line's roster gave them this
- * run, by the server's device number, for the queue's quiet "Last played on …" row (the shared
- * queue's offer names its device by number only). Kept after a device leaves the roster: the
- * device whose queue is offered is often the one no longer there. Empty in steer mode.
+ * One-host mode: the names of the signed-in account's devices as the live line's roster gave
+ * them, by the account's session (the line's `account_generation`, the same number as the app
+ * scope's `generation`) and the server's device number, for the queue's quiet "Last played on …"
+ * row (the shared queue's offer names its device by number only). Kept after a device leaves the
+ * roster (the device whose queue is offered is often the one no longer there); forgotten when
+ * the account is retired (sign-out, a switch, the session ended). Empty in steer mode.
  */
 internal object HostNames {
-    private val names = java.util.concurrent.ConcurrentHashMap<Long, String>()
+    private val names = java.util.concurrent.ConcurrentHashMap<Pair<String, Long>, String>()
 
-    fun heard(device: Long, name: String) {
-        if (name.isNotBlank()) names[device] = name
+    fun heard(account: String, device: Long, name: String) {
+        if (name.isNotBlank()) names[account to device] = name
     }
 
-    fun of(device: Long?): String? = device?.let(names::get)
+    fun of(account: String?, device: Long?): String? =
+        if (account == null || device == null) null else names[account to device]
+
+    fun forget() = names.clear()
 }

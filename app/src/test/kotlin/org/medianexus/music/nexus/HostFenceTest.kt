@@ -28,6 +28,19 @@ class HostFenceTest {
     }
 
     @Test
+    fun aStopThatNeverHappenedReopensBothWriters() {
+        val before = HostFence.mark()
+        HostFence.retire(5_151)
+        assertFalse(HostFence.allows(before))
+        assertFalse(HostFence.open())
+        // The stop stopped being due without being carried out.
+        HostFence.unretire(5_151)
+        assertTrue("the shared queue saves the choice made before", HostFence.allows(before))
+        assertTrue("the music server's saved queue too", HostFence.open())
+        assertFalse(HostFence.retired(5_151))
+    }
+
+    @Test
     fun thePausedPhonesDeadlineIsOneHostsOnly() {
         val quiet = LiveUse(foreground = false, playing = false, steering = true, quietSince = 1_000, oneHost = true)
         assertEquals(1_000 + LiveUse.PAUSED_LINE_MILLIS, quiet.pausedDeadline)
