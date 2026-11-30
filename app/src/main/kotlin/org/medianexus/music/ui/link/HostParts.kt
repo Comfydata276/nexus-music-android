@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -277,6 +278,8 @@ private fun HostDeviceRow(row: HostUi.Row, current: Boolean, moving: Boolean, di
                 if (row.about.isNotEmpty()) BasicText(row.about, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             when {
+                // (Still in previews and tests: an endless one never lets Robolectric settle.)
+                moving && LocalInspectionMode.current -> CircularProgressIndicator({ 0.7f }, Modifier.size(18.dp), color = colors.accentBright, strokeWidth = 2.dp)
                 moving -> CircularProgressIndicator(Modifier.size(18.dp), color = colors.accentBright, strokeWidth = 2.dp)
                 current -> Icon(R.drawable.ic_check, size = 20.dp, tint = if (accent) colors.accentBright else colors.muted)
                 else -> Spacer(Modifier.size(0.dp))
