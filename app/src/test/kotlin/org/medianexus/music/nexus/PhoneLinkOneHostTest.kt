@@ -166,6 +166,33 @@ class PhoneLinkOneHostTest {
         assertEquals(listOf<JsonElement?>(null), cars)
     }
 
+    @Test
+    fun inTheCarThePhoneFollowsNobodyFromTheMomentItIsKnownBeforeCoresTurn() = runTest {
+        var seen = org.medianexus.music.playback.CarPresence.Seen(false, 0, 0)
+        val place = """{"place":"0101","device":2}"""
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                // Following Den: the app's starts and transport go to it.
+                Json.parseToJsonElement("""{"effects":[],"snapshot":{
+                    "routing":{"steering":true,"displayed_playing":true},"route_handle":3,"route_target":4,
+                    "route_actions":[[1,1,1,1,1,2,2,1,1,1,1,1,1,1,1]],"stale_route_actions":[[4,4,4,4,4,0,0,4,4,4,4,4,4,4,4]],
+                    "controls_remote":true,"selected":{"line":$line,"place":"0101","device":2},"selected_row":4}}""") as JsonObject
+            },
+            oneHost = true, car = { seen })
+        link.open(1, {}, {}, report = {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[$place]}}}"""))
+        runCurrent()
+        assertEquals(4L, link.target())
+        assertEquals(4L, link.startTarget())
+        assertFalse(link.inCar)
+        // The car is known: no turn has run yet, and the phone already follows nobody.
+        seen = org.medianexus.music.playback.CarPresence.Seen(true, 10, 1)
+        assertTrue(link.inCar)
+        assertNull(link.target())
+        assertNull(link.startTarget())
+    }
+
     private fun wire(effect: String) = Json.decodeFromString(
         JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true}""",
     )

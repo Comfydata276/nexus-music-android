@@ -373,7 +373,12 @@ internal class PhoneLink(
         door?.let { enqueue(Turn(JsonPrimitive("queue_view_changed"), door = it)) }
     }
 
+    /** One-host mode: the phone is in the car. It follows nobody from that moment, before core's
+     *  next turn says so: every press and the volume act on its own player (design D2 4.9). */
+    val inCar: Boolean get() = oneHost && car()?.connected == true
+
     fun startTarget(): Long? {
+        if (inCar) return null
         val route = shown.value?.route ?: return null
         if (route.decide(LinkRouting.Origin.APP, LinkRouting.Input.START).action != LinkRouting.Action.REMOTE_START) return null
         // One-host mode: a start core sends to the host never falls through to this phone's
@@ -387,6 +392,7 @@ internal class PhoneLink(
     }
 
     fun target(): Long? {
+        if (inCar) return null
         val captured = shown.value ?: return null
         if (!wanted() || !captured.controlsRemote || !live(captured.selected)) return null
         return captured.selectedRow

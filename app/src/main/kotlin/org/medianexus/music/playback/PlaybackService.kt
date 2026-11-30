@@ -240,7 +240,9 @@ class PlaybackService : MediaLibraryService() {
     private var linkSide: LinkSide? = null
 
     // One-host mode does not consult the removed "Link my devices" preference (design D2 5.6).
-    internal val linkRouting get() = graph.phoneLink?.takeIf { BuildConfig.NEXUS_ONE_HOST || graph.settings.value.linkMyDevices }?.state?.value?.route
+    // In the car the phone follows nobody: every press, the car's included, takes today's
+    // path with no link at all, from the moment the car is known (design D2 4.9).
+    internal val linkRouting get() = graph.phoneLink?.takeIf { (BuildConfig.NEXUS_ONE_HOST || graph.settings.value.linkMyDevices) && !it.inCar }?.state?.value?.route
     internal val linkTakeoverFallbacks get() = graph.phoneLink?.takeoverFallbacks
 
     internal fun detachLocalSteering(decision: LinkRouting.Decision): Boolean =
@@ -384,7 +386,9 @@ class PlaybackService : MediaLibraryService() {
             .build()
         graph.phoneLink?.let { link ->
             scope.launch {
-                link.state.map { player.remoteVolume() }.distinctUntilChanged().collect { volume ->
+                // (The car too: in it the volume is the phone's own at once.)
+                link.state.combine(graph.car?.state ?: kotlinx.coroutines.flow.flowOf(null)) { _, _ -> player.remoteVolume() }
+                    .distinctUntilChanged().collect { volume ->
                     player.refresh()
                     graph.remoteVolumeSession.value = session.platformToken.takeIf { volume != null }
                 }
