@@ -76,10 +76,8 @@
     <string name="account">Account</string>
     <string name="ok">OK</string>
     <string name="signed_in_as">Signed in as %1$s</string>
-    <string name="keep_in_step">Keep my devices in step</string>
     <string name="keep_in_step_clock">This phone\'s clock is wrong, so its changes aren\'t being shared.</string>
     <string name="playlist_name_reserved">Nexus Music keeps that name for itself, for keeping your devices in step. Choose another.</string>
-    <string name="keep_in_step_detail">Your queue, Recently played, pinned playlists, each list\'s shuffle and sort, the dates songs were added and the theme follow you to Nexus Music on other devices. Kept on your server in a playlist named “Nexus Music sync”, which other apps will show; leave it be.</string>
     <string name="playing_elsewhere">Playing on another device</string>
     <string name="continue_here">Continue here</string>
     <string name="continue_from_another">Continue from another device</string>
@@ -820,11 +818,6 @@
     <string name="sharing_held_future">This phone kept your choice. Its date is ahead of your Nexus server’s clock.</string>
     <string name="sharing_held_full">This phone kept your choice. Your Nexus account’s shared record is full.</string>
     <string name="sharing_held_older">This phone kept your choice. It is older than the changes your Nexus server can still check.</string>
-    <string name="keep_in_step_nexus_detail">Your queue, Recently played, pinned playlists, each list\'s shuffle and sort, the dates songs were added to playlists and the theme follow you to Nexus Music on other devices. Kept in your Nexus account.</string>
-    <string name="sharing_offline">Device linking is paused while Offline is on.</string>
-    <string name="sharing_build">Sharing with your other devices is paused in this build.</string>
-    <string name="sharing_hello">Sharing is paused until your Nexus server can be checked.</string>
-    <string name="sharing_unavailable">Sharing is waiting for your Nexus server. Your changes are kept on this phone.</string>
     <string name="link_connect">Connect</string>
     <string name="link_this_phone">This phone</string>
     <string name="link_steering">Steering %1$s</string>
@@ -835,8 +828,6 @@
     <string name="link_phone_number">Phone %1$s</string>
     <string name="link_pc_number">PC %1$s</string>
     <string name="link_volume">Volume</string>
-    <string name="link_my_devices">Link my devices</string>
-    <string name="link_my_devices_detail">See and control your other devices signed in to this Nexus account.</string>
     <string name="link_volume_permission">Let other devices change volume</string>
     <string name="link_volume_permission_detail">Allow your linked devices to change the volume on this phone.</string>
 </resources>

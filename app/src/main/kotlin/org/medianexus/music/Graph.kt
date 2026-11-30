@@ -78,7 +78,13 @@ class Graph(
     }
 
     /** Read here, at start-up, because the first frame needs the theme. The file is small. */
-    val settings: SettingsStore = SettingsStore.open(File(context.filesDir, "settings.json"), scope, Dispatchers.IO, folders::test1ClearedLegacySignIn)
+    val settings: SettingsStore = SettingsStore.open(
+        File(context.filesDir, "settings.json"), scope, Dispatchers.IO, folders::test1ClearedLegacySignIn,
+    ).also { store ->
+        // Apply the new default before either sharing worker can observe these settings.
+        // The cutover still needs a verified capable server and its durable checkpoint.
+        if (BuildConfig.NEXUS_LIVE) store.update { it.copy(linkMyDevices = true, sync = true) }
+    }
 
     /** The apps the person has been asked about, and has allowed, to control playback
      *  (see [org.medianexus.music.playback.ControlApps]). Made when first asked. */

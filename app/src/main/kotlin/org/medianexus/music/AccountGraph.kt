@@ -250,7 +250,17 @@ class AccountGraph(
     private val historyRead = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /** Sharing between devices is switched on, and the server may be asked now. */
-    private fun mayShare(): Boolean = (sharingProfile?.mayScheduleLegacy != false) && settings.value.sync && account.ownsSharedRecord && !reach.value.offline && !closed
+    private fun mayShare(): Boolean {
+        if (sharingProfile?.mayScheduleLegacy == false || !settings.value.sync ||
+            !account.ownsSharedRecord || reach.value.offline || closed) return false
+        // Turning sharing on for an old profile must not start its legacy workers
+        // against a Nexus server that has not offered sharing for this account.
+        val nexus = wiring?.sharing?.nexus ?: return true
+        if (!BuildConfig.NEXUS_LIVE || org.medianexus.music.sync.InStepBuild.forTests == true) return true
+        return nexus.sharingSession.value?.let {
+            it.person == account.nexusPerson && it.app.verified && it.capable && !it.app.offline
+        } == true
+    }
 
     /** The account has gone ([close]): nothing more is exchanged for it. */
     @Volatile private var closed = false

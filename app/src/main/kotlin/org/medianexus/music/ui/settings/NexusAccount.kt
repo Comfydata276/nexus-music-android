@@ -35,7 +35,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.medianexus.music.AccountGraph.SharingMode
-import org.medianexus.music.BuildConfig
 import org.medianexus.music.Graph
 import org.medianexus.music.R
 import org.medianexus.music.nexus.NexusShown
@@ -98,23 +97,13 @@ internal fun NexusAccount(graph: Graph) {
     if (graph.phoneLink != null && liveSupported) {
         val settings by graph.settings.state.collectAsStateWithLifecycle()
         val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
-        val link = stringResource(R.string.link_my_devices)
-        val help = stringResource(R.string.link_my_devices_detail)
-        SettingRow(link, listOfNotNull(help, status?.words).joinToString(" ")) {
-            Toggle(settings.linkMyDevices, { on ->
-                if (!on) graph.phoneLink.detachLocal()
-                graph.settings.update { it.copy(linkMyDevices = on) }
-            }, link)
-        }
-        if (settings.linkMyDevices) {
-            val volume = stringResource(R.string.link_volume_permission)
-            SettingRow(volume, stringResource(R.string.link_volume_permission_detail), nested = true) {
-                Toggle(settings.linkVolume, { on -> graph.settings.update { it.copy(linkVolume = on) } }, volume)
-            }
+        if (!settings.offline) SharingStatus(graph, status)
+        val volume = stringResource(R.string.link_volume_permission)
+        SettingRow(volume, stringResource(R.string.link_volume_permission_detail)) {
+            Toggle(settings.linkVolume, { on -> graph.settings.update { it.copy(linkVolume = on) } }, volume)
         }
     }
 
-    KeepInStep(graph)
     HistorySetting(graph)
     DeviceNameSetting(graph, shown.devices.rows.firstOrNull { it.thisOne }?.name)
 
@@ -179,49 +168,27 @@ private fun DeviceNameSetting(graph: Graph, registeredName: String?) {
 }
 
 @Composable
-private fun KeepInStep(graph: Graph) {
-    if (!org.medianexus.music.sync.InStepBuild.on) return
-    val settings by graph.settings.state.collectAsStateWithLifecycle()
-    val inStep = stringResource(R.string.keep_in_step)
-    // Said under it while this phone's clock disagrees with the server's: what changes here
-    // is kept, and shared once the clock is right.
+private fun SharingStatus(graph: Graph, status: org.medianexus.music.nexus.LiveDriver.Status?) {
     val account by graph.accounts.state.collectAsStateWithLifecycle()
-    val clockWrong by (account?.step?.clockWrong ?: androidx.compose.runtime.remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
-    val route by (account?.sharingMode ?: androidx.compose.runtime.remember {
-        kotlinx.coroutines.flow.MutableStateFlow(SharingMode.LEGACY)
-    }).collectAsStateWithLifecycle()
-    val refusal by (account?.sharingProfile?.seedRefusal ?: androidx.compose.runtime.remember {
-        kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
-    }).collectAsStateWithLifecycle()
-    val blocked by (account?.sharingProfile?.blocked ?: androidx.compose.runtime.remember {
-        kotlinx.coroutines.flow.MutableStateFlow(false)
-    }).collectAsStateWithLifecycle()
-    val mode = if (blocked) SharingMode.BLOCKED else route
-    val words = when (mode) {
-        SharingMode.BLOCKED -> stringResource(R.string.sharing_blocked)
-        SharingMode.OFFLINE -> stringResource(R.string.sharing_offline)
-        SharingMode.BUILD -> stringResource(R.string.sharing_build)
-        SharingMode.HELLO -> stringResource(R.string.sharing_hello)
-        SharingMode.UNAVAILABLE -> stringResource(R.string.sharing_unavailable)
-        SharingMode.LEGACY -> if (settings.sync) {
-            if (BuildConfig.NEXUS_LIVE && refusal != null) refusal.orEmpty()
-            else if (clockWrong) stringResource(R.string.keep_in_step_clock) else ""
-        } else ""
-        SharingMode.NEXUS -> ""
+    val mode = account?.sharingMode?.collectAsStateWithLifecycle()?.value
+    val refusal = account?.sharingProfile?.seedRefusal?.collectAsStateWithLifecycle()?.value
+    val blocked = account?.sharingProfile?.blocked?.collectAsStateWithLifecycle()?.value == true
+    val recordNotice = account?.sharingRecordNotice?.collectAsStateWithLifecycle()?.value
+    val clockWrong = account?.step?.clockWrong?.collectAsStateWithLifecycle()?.value == true
+    val words = when {
+        blocked || mode == SharingMode.BLOCKED -> stringResource(R.string.sharing_blocked)
+        !refusal.isNullOrBlank() -> refusal
+        clockWrong || recordNotice == "clock" -> stringResource(R.string.keep_in_step_clock)
+        recordNotice == "future_edit" -> stringResource(R.string.sharing_held_future)
+        recordNotice == "account_full" -> stringResource(R.string.sharing_held_full)
+        recordNotice == "before_horizon" -> stringResource(R.string.sharing_held_older)
+        status?.state == "unsupported" || status?.state == "unavailable" ||
+            status?.state == "reopening" -> status.words
+        else -> null
     }
-    val recordNotice by (account?.sharingRecordNotice ?: androidx.compose.runtime.remember {
-        kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
-    }).collectAsStateWithLifecycle()
-    val waiting = when (recordNotice) {
-        "clock" -> stringResource(R.string.keep_in_step_clock)
-        "future_edit" -> stringResource(R.string.sharing_held_future)
-        "account_full" -> stringResource(R.string.sharing_held_full)
-        "before_horizon" -> stringResource(R.string.sharing_held_older)
-        else -> ""
-    }
-    val detail = if (mode == SharingMode.LEGACY) R.string.keep_in_step_detail else R.string.keep_in_step_nexus_detail
-    SettingRow(inStep, listOf(stringResource(detail), words, waiting).filter { it.isNotBlank() }.joinToString(" ")) {
-        Toggle(settings.sync, { on -> graph.settings.update { it.copy(sync = on) } }, inStep)
+    words?.let {
+        BasicText(it, Modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
     }
 }
 
