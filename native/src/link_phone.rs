@@ -722,6 +722,10 @@ impl Phone {
             side.pressed = None;
         } else if started && let Some((at, _)) = side.pressed.take() {
             self.device.activated(false, false, at);
+        } else if started && self.device.host_rule().is_some_and(|rule| rule.act().is_none() && rule.stopping().is_none()) {
+            // A start whose press was never told (X6 fault 1): still this phone's sound, so
+            // claimed from now; never left sounding while another device is shown the host.
+            self.device.activated(false, false, now_ms);
         }
         if before.is_some_and(|before| before.playing) && !now.playing {
             self.device.host_paused();
@@ -1726,6 +1730,42 @@ mod tests {
             let (staged, _, _) = turn(&mut phone, 1_500, true, Some(1_450), &none, &script);
             assert!(reports(&staged).is_empty());
             assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn a_start_with_no_press_told_is_still_this_phones_and_claimed() {
+            // X6 fault 1: whatever lost the press (a line away, a start the app did not see),
+            // a phone that starts playing while it has no activation claims from that moment,
+            // never sounding on while showing another device as the host.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            phone.device.host_heard(word(2, Some((2, 77)), 0), 900);
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+            let (staged, _, _) = turn(&mut phone, 1_200, true, None, &none, &script);
+            let act = phone.device.host_rule().unwrap().act().expect("an activation");
+            let report = reports(&staged)[0];
+            assert_eq!(report["act"], act.get());
+            assert_eq!(report["sounding"], true);
+            assert_eq!(report["started_at_ms"], 1_200);
+            // Playing on: the same activation, not a new one each turn.
+            turn(&mut phone, 1_400, true, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn a_stopped_phone_is_not_claimed_again_while_it_stays_stopped() {
+            let mut phone = phone();
+            let script = Script::new(vec![1]);
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+            turn(&mut phone, 1_200, true, None, &claim, &script);
+            turn(&mut phone, 1_300, false, None, &claim, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
         }
 
         #[test]

@@ -656,7 +656,9 @@ internal class PhoneLink(
             }
             put("nonces", buildJsonArray { repeat(14) { add(JsonPrimitive(nonce())) } })
             put("choices", buildJsonArray {
-                val previous = lastChoice
+                // One-host mode: a press made before the first turn with a player (the line
+                // away, or not up yet) is news too (X6 fault 1).
+                val previous = lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
                 if (choice != null && previous != null && previous != choice) add(buildJsonObject {
                     val observed = choice.press?.takeIf { it != previous.press }
                     val press = observed?.value
@@ -683,7 +685,9 @@ internal class PhoneLink(
         }
         val out = nativeTurn(input, port)
         check(!port.failed && out["ingress_fault"] != JsonPrimitive(true))
-        lastChoice = port.appliedChoice ?: choice
+        // One-host mode: a turn without the player (the line away) has seen no choice; the last
+        // one stands, so a press made meanwhile is told on the first turn with the player.
+        lastChoice = port.appliedChoice ?: choice ?: lastChoice?.takeIf { oneHost }
         if (this.door !== door) return null
         var said = false
         var offerStart: (() -> Unit)? = null
