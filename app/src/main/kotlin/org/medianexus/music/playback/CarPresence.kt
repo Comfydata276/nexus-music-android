@@ -135,9 +135,22 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         private const val IN_CAR_BEAT_MILLIS = 5_000L
         private const val CONTROLLER_BEAT_MILLIS = 30_000L
 
-        /** Android Auto's answer now, or null when it could not be read: no Android Auto, no
-         *  provider, an error, a null cursor, no such column, no row. */
-        fun read(context: Context): Int? {
+        /** Android Auto's own package. */
+        const val ANDROID_AUTO = "com.google.android.projection.gearhead"
+
+        /** Who may answer: Android Auto, and in a debug build the rig's stand-in. */
+        fun owners(): Set<String> = setOfNotNull(ANDROID_AUTO, DebugHosts.carStandIn())
+
+        /** Android Auto's answer now, or null when it could not be read: no Android Auto, a
+         *  provider of that name that is not Android Auto's (any app can declare the authority),
+         *  an error, a null cursor, no such column, no row. */
+        fun read(context: Context, owners: Set<String> = owners()): Int? {
+            val owner = try {
+                context.packageManager.resolveContentProvider(AUTHORITY, 0)?.packageName
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (owner == null || owner !in owners) return null
             val client = try {
                 context.contentResolver.acquireUnstableContentProviderClient(AUTHORITY)
             } catch (_: RuntimeException) {

@@ -41,6 +41,23 @@ class CarConnectionReadTest {
 
     private val app = ApplicationProvider.getApplicationContext<android.app.Application>()
 
+    /** The stand-in provider, and the package manager saying which app it belongs to. */
+    private fun auto(owner: String = "com.google.android.projection.gearhead") {
+        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        shadowOf(app.packageManager).addOrUpdateProvider(android.content.pm.ProviderInfo().apply {
+            authority = "androidx.car.app.connection"
+            packageName = owner
+            name = Auto::class.java.name
+        })
+    }
+
+    @Test
+    fun aProviderThatIsNotAndroidAutosIsNotRead() {
+        auto(owner = "org.example.impostor")
+        Auto.answer = CarPresence.PROJECTION
+        org.junit.Assert.assertNull(CarPresence.read(app))
+    }
+
     @Test
     fun noAndroidAutoIsNoAnswer() {
         org.junit.Assert.assertNull(CarPresence.read(app))
@@ -48,7 +65,7 @@ class CarConnectionReadTest {
 
     @Test
     fun androidAutosAnswerIsReadAndAReadThatFailsIsNoAnswer() {
-        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        auto()
         Auto.answer = CarPresence.PROJECTION
         assertEquals(CarPresence.PROJECTION, CarPresence.read(app))
         Auto.answer = CarPresence.NOT_CONNECTED
@@ -63,7 +80,7 @@ class CarConnectionReadTest {
 
     @Test
     fun aReadThatFailsLeavesAndroidAutosControllerDecidingAndAControllerAsksAgain() {
-        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        auto()
         Auto.answer = -2
         Auto.asked = 0
         val car = CarPresence { 7 }
@@ -89,7 +106,7 @@ class CarConnectionReadTest {
 
     @Test
     fun itAsksAtOnceAndAgainWhenAndroidAutoSaysTheConnectionChanged() {
-        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        auto()
         Auto.answer = CarPresence.PROJECTION
         Auto.asked = 0
         val car = CarPresence { 7 }
@@ -105,7 +122,7 @@ class CarConnectionReadTest {
 
     @Test
     fun inTheCarAndroidAutoIsAskedAgainEveryFiveSecondsAndAFailedReadChangesNothing() {
-        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        auto()
         Auto.answer = CarPresence.PROJECTION
         Auto.asked = 0
         var now = 1_000L
@@ -127,7 +144,7 @@ class CarConnectionReadTest {
 
     @Test
     fun outOfTheCarWithNoControllerNothingIsAskedOnABeat() {
-        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        auto()
         Auto.answer = CarPresence.NOT_CONNECTED
         Auto.asked = 0
         val car = CarPresence { 1 }
