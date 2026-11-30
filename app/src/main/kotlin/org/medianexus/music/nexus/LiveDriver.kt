@@ -88,6 +88,8 @@ internal class LiveDriver(
     private var retiredThrough = 0uL
     /** One-host mode: a leave-now in progress lets the line write until then. */
     @Volatile private var leaveBy = 0L
+    /** One-host mode: the person closed the app: no line until it is in front or plays again. */
+    private var stayAway = false
     /** One-host mode: the latest state the link has handed over, given to the line as it is. */
     private var hostReport: JsonObject = QUIET_REPORT
     @Volatile private var active: Attempt? = null
@@ -114,9 +116,11 @@ internal class LiveDriver(
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
+            if (current.eligible) stayAway = false
             val until = when {
                 // A leave-now (sign-out, the app closed) keeps its own deadline while it runs.
                 oneHost && at < leaveBy -> leaveBy
+                oneHost && stayAway -> null
                 current.eligible -> Long.MAX_VALUE
                 // One-host mode: the line, the check before each send and the leaving notice
                 // all keep this one deadline (design D2 4.8).
@@ -195,7 +199,8 @@ internal class LiveDriver(
      * or at once when there is no line (and always in steer mode). Nothing waits on a thread
      * meanwhile. The next configuration gives the line its ordinary deadline back.
      */
-    fun leaveNow(within: Long, then: () -> Unit) {
+    fun leaveNow(within: Long, closing: Boolean = false, then: () -> Unit) {
+        if (oneHost && closing) stayAway = true
         val policy = configured
         if (!oneHost || policy == null || active == null) return then()
         val at = now()

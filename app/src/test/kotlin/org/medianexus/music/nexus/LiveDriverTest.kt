@@ -374,6 +374,38 @@ class LiveDriverTest {
     }
 
     @Test
+    fun anAppThePersonClosedStaysOffTheLineUntilInFrontOrPlaying() {
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
+        val now = 100_000L
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { now }, whenReadable = { it() }, event = { events.add(it) }, grant = { null }, oneHost = true,
+        )
+        fun until() = events.removeLast().getValue("host").jsonObject.getValue("configure").jsonObject.getValue("eligible_until_ms")
+        try {
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 1_000, oneHost = true))
+            live.configure(session, null)
+            assertEquals(JsonPrimitive(now - 1_000 + LiveUse.PAUSED_LINE_MILLIS), until())
+            // Swiped away: the paused phone's thirty seconds are not used to come back.
+            var done = false
+            live.leaveNow(2_000, closing = true) { done = true }
+            assertTrue(done)
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 500, oneHost = true))
+            live.configure(session, null)
+            assertEquals(JsonNull, until())
+            // Back in front: the line again.
+            uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+            live.configure(session, null)
+            assertEquals("18446744073709551615", until().toString())
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun steerModeIgnoresReportsAndKeepsItsOrdinaryConfiguration() {
         val worker = Executors.newSingleThreadScheduledExecutor()
         val events = mutableListOf<JsonObject>()

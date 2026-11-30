@@ -456,9 +456,9 @@ class Nexus internal constructor(
 
     /** One-host mode: leave now and then, on the machine's thread, `then` (at once without a
      * line): sign-out, and the app closed. */
-    internal fun leaveNow(then: () -> Unit = {}) = onWorker {
+    internal fun leaveNow(closing: Boolean = false, then: () -> Unit = {}) = onWorker {
         val line = live
-        if (line == null || machine == 0L) then() else line.leaveNow(LEAVE_WITHIN_MS) { if (machine != 0L) then() }
+        if (line == null || machine == 0L) then() else line.leaveNow(LEAVE_WITHIN_MS, closing) { if (machine != 0L) then() }
     }
 
     /** One-host mode: the link's state for the line, handed over on the line's thread. */

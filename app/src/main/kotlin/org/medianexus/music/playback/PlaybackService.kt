@@ -569,7 +569,7 @@ class PlaybackService : MediaLibraryService() {
         for (each in sessions) each.player.playWhenReady = false
         val stop = Runnable { stopSelf() }
         main.postDelayed(stop, 2_500)
-        nexus.leaveNow { main.post(stop) }
+        nexus.leaveNow(closing = true) { main.post(stop) }
     }
 
     /**
