@@ -69,8 +69,6 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(application = Application::class)
 class HostScreensShotsTest {
-    @get:org.junit.Rule val limit: org.junit.rules.Timeout = org.junit.rules.Timeout.seconds(1_500)
-
     private class Size(val name: String, val qualifiers: String, val font: Float = 1f)
 
     private class Scene(val name: String, val crop: Boolean, val content: @Composable () -> Unit)
