@@ -20,7 +20,8 @@ import android.os.SystemClock
  *     adb shell content call --uri content://androidx.car.app.connection --method hold --arg 8000
  *
  * `set` announces the change with the broadcast Android Auto sends; `hold` makes the answers
- * asked for in the next N ms wait that long first (a car library that has not answered yet).
+ * asked for in the next N ms wait that long first (a car library that has not answered yet);
+ * `flap` N connects and N disconnects, half a second apart, ending disconnected.
  */
 class CarLink : ContentProvider() {
     private val kept get() = context!!.getSharedPreferences("car", Context.MODE_PRIVATE)
@@ -40,6 +41,14 @@ class CarLink : ContentProvider() {
                 context!!.sendBroadcast(Intent("androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"))
             }
             "hold" -> kept.edit().putLong("hold_until", SystemClock.elapsedRealtime() + (arg?.toLongOrNull() ?: 0)).commit()
+            // N connects and N disconnects, one every half second, ending disconnected.
+            "flap" -> Thread {
+                repeat(2 * (arg?.toIntOrNull() ?: 10)) { i ->
+                    kept.edit().putInt("type", if (i % 2 == 0) 2 else 0).commit()
+                    context!!.sendBroadcast(Intent("androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"))
+                    if (i < 2 * (arg?.toIntOrNull() ?: 10) - 1) SystemClock.sleep(500)
+                }
+            }.start()
         }
         return Bundle().apply { putInt("type", kept.getInt("type", 0)) }
     }
