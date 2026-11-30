@@ -1782,6 +1782,51 @@ mod tests {
         }
 
         #[test]
+        fn a_new_activation_with_no_gap_in_the_sound_is_reported_sounding_at_once() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let old = phone.device.host_rule().unwrap().act().unwrap();
+            // A Jump carried out for another device (or the offer taken) while the player plays
+            // on: core makes a new activation during the turn; the sound never paused.
+            let mut player = Player { state: state(true), apply: &|_, _, _, _, _| None };
+            let mut effects = Vec::new();
+            let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
+            let new = phone.device.activated(false, false, 1_190).unwrap();
+            let staged = phone.host_turn(1_200, None, Some(old), &none, &|_| {}, &mut live, &mut effects);
+            let report = reports(&staged)[0];
+            assert_eq!(report["act"], new.get());
+            assert_eq!(report["sounding"], true);
+        }
+
+        #[test]
+        fn a_stop_whose_player_has_not_stopped_yet_is_neither_committed_nor_undone() {
+            let mut phone = phone();
+            let none = |_: LineId, _: Act| None;
+            let script = Script::new(vec![1]);
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+            // Media3 takes the stop, but the player still says it plays (it stops asynchronously).
+            let moved = Cell::new(0);
+            let apply = |_: &Command, _: &Ready, _, _, _| { moved.set(moved.get() + 1); Some(ApplyResult { changed: 1, player: state(true) }) };
+            let mut player = Player { state: state(true), apply: &apply };
+            let mut effects = Vec::new();
+            let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
+            let staged = phone.host_turn(1_200, None, Some(act), &claim, &|_| {}, &mut live, &mut effects);
+            assert_eq!(moved.get(), 1);
+            assert!(stopped(&staged).is_empty());
+            assert!(!phone.device.host_retired(act));
+            // A press arriving meanwhile does not start that music again: nothing new is made,
+            // and once the player has stopped the stop is committed.
+            let (staged, _, _) = turn(&mut phone, 1_300, false, Some(1_290), &claim, &script);
+            assert_eq!(stopped(&staged), vec![act.get()]);
+            assert!(phone.device.host_retired(act));
+        }
+
+        #[test]
         fn with_no_offer_shown_taking_it_does_nothing_and_the_offers_own_start_is_not_a_second_one() {
             let mut phone = phone();
             let script = Script::new(Vec::new());
