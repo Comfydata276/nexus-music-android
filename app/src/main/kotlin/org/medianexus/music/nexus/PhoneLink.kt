@@ -130,7 +130,7 @@ internal class PhoneLink(
     private data class Moving(val row: Long, val since: Long)
     @Volatile private var moving: Moving? = null
     @Volatile private var listNote = ""
-    private var troubleWords = ""
+    private val troublePresses = LinkedHashMap<String, Long>()
     private var troublePress = 0L
     private var lookup = false
     private var note: String? = null
@@ -438,7 +438,7 @@ internal class PhoneLink(
         hostUi.value = null
         moving = null
         listNote = ""
-        troubleWords = ""
+        troublePresses.clear()
     }
 
     /** Core's HostView as the screens' HostUi. Nothing is decided here. */
@@ -465,16 +465,15 @@ internal class PhoneLink(
         val playOn = (view["play_on"] as? JsonArray).orEmpty().mapNotNull(::row)
         val notHere = (view["not_here"] as? JsonArray).orEmpty().mapNotNull(::row)
         val words = view.text("trouble").orEmpty()
-        if (words != troubleWords) {
-            troubleWords = words
-            if (words.isNotEmpty()) troublePress++
-        }
+        // The press the words belong to, as core keys them, numbered here for the screens.
+        val press = view.text("trouble_press")?.let { hex -> troublePresses.getOrPut(hex) { ++troublePress } } ?: 0L
+        if (troublePresses.size > 32) troublePresses.keys.firstOrNull()?.let(troublePresses::remove)
         // Core says which row the music is moving to (until it has moved, been refused, or
-        // 30 s); a take to this phone is followed here until this phone is shown the host.
-        val going = moving?.takeIf { going ->
-            going.row == HostUi.HERE && clock() - going.since < MOVE_SHOWN_MS && shownKind != HostUi.Shown.HERE
-        }
+        // 30 s) and whether a take to this phone is under way; the tap's own moment shows
+        // the spinner until core's view arrives.
+        val going = moving?.takeIf { going -> clock() - going.since < TAP_SHOWN_MS }
         if (going == null) moving = null
+        val taking = (view["take_under_way"] == JsonPrimitive(true)).takeIf { it }?.let { HostUi.HERE }
         val before = hostUi.value
         hostUi.value = HostUi(
             shown = shownKind,
@@ -491,9 +490,9 @@ internal class PhoneLink(
             ),
             playOn = playOn,
             notHere = notHere,
-            moving = coreMoving ?: going?.row,
+            moving = coreMoving ?: taking ?: going?.row,
             note = listNote,
-            trouble = words.takeIf { it.isNotEmpty() }?.let { HostUi.Trouble(it, view.text("offer").orEmpty(), troublePress) },
+            trouble = words.takeIf { it.isNotEmpty() }?.let { HostUi.Trouble(it, view.text("offer").orEmpty(), press) },
             settings = view.text("settings").orEmpty(),
         )
         // Debug builds say what the screens are given, for the walks (no names or songs).
@@ -907,8 +906,8 @@ internal class PhoneLink(
     }
 
     companion object {
-        /** How long a tapped row shows that the music is moving, at most. */
-        private const val MOVE_SHOWN_MS = 20_000L
+        /** How long a tapped row shows it is moving before core's own view says. */
+        private const val TAP_SHOWN_MS = 1_500L
         /** A row handle that is no row: a start for a host whose place has gone. */
         private const val NO_ROW = -2L
         private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."

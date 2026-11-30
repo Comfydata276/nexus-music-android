@@ -73,6 +73,13 @@ class LinkSideOneHostTest {
     }
 
     @Test
+    fun mayBeStartedFromElsewhereIsWrittenOnlyInOneHostMode() {
+        val oneHost = side(oneHost = true) { true }
+        assertEquals("true", oneHost.capture().wire()["can_start"].toString())
+        assertEquals(null, side(oneHost = false) { true }.capture().wire()["can_start"])
+    }
+
+    @Test
     fun steerModeKeepsTodaysAnswerAndGuard() {
         val side = side(oneHost = false) { it.startPasses(following = true) }
         assertFalse(side.startPasses(following = true))
