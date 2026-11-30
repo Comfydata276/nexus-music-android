@@ -60,6 +60,10 @@ import org.medianexus.music.ui.theme.Theme
  */
 @Composable
 fun MiniPlayer(modifier: Modifier = Modifier) {
+    if (org.medianexus.music.ui.link.oneHost) {
+        HostMiniPlayer(modifier)
+        return
+    }
     val ui = LocalUi.current
     val player = ui.player
     val song by player.song.collectAsStateWithLifecycle()
@@ -205,7 +209,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
 
 /** A thin line along the foot: how far through the song. Drawn from the position as it is
  *  when drawing, so the position changing redraws this and nothing else. */
-private fun Modifier.progressLine(position: State<Long>, duration: State<Long>, fill: androidx.compose.ui.graphics.Color, track: androidx.compose.ui.graphics.Color) =
+internal fun Modifier.progressLine(position: State<Long>, duration: State<Long>, fill: androidx.compose.ui.graphics.Color, track: androidx.compose.ui.graphics.Color) =
     drawWithContent {
         drawContent()
         val total = duration.value

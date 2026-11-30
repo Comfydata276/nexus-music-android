@@ -70,6 +70,10 @@ import org.medianexus.music.playback.Steered
 import org.medianexus.music.ui.link.ConnectSheet
 import org.medianexus.music.ui.link.SteeringLine
 import org.medianexus.music.ui.link.linkSnapshot
+import org.medianexus.music.ui.link.LastPlayedRow
+import org.medianexus.music.ui.link.LocalHostLink
+import org.medianexus.music.ui.link.another
+import org.medianexus.music.ui.link.oneHost
 import org.medianexus.music.net.Song
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
@@ -127,8 +131,10 @@ private fun QueueList() {
     val player = ui.player
     val colors = Theme.colors
     val snapshot = linkSnapshot()
-    val remote = snapshot?.remote
-    val steering = snapshot?.steering != null
+    // One-host mode: the host's queue while another device is the host.
+    val host = if (oneHost) LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value else null
+    val steering = if (oneHost) host?.another == true else snapshot?.steering != null
+    val remote = snapshot?.remote?.takeIf { !oneHost || steering }
     val localQueue by player.queue.collectAsStateWithLifecycle()
     val localSong by player.song.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
@@ -229,7 +235,7 @@ private fun QueueList() {
         }
         // Another device has been playing since this one did anything: offer to pick it up
         // where it had got to (Windows' queue panel has the same card, in the same words).
-        if (steering) item(key = "steering") {
+        if (steering && !oneHost) item(key = "steering") {
             SteeringLine(snapshot) { connectOpen = true }
             snapshot?.note?.let { note ->
                 BasicText(
@@ -241,9 +247,10 @@ private fun QueueList() {
         }
         (sharedElsewhere ?: elsewhere)?.takeUnless { steering }?.let { there ->
             item(key = "elsewhere", contentType = "elsewhere") {
-                ElsewhereCard(there, shared = sharedElsewhere != null) {
-                    if (sharedElsewhere != null) ui.account?.sharingQueue?.continueHere(there) else ui.account?.queueStep?.continueHere()
-                }
+                val take = { if (sharedElsewhere != null) ui.account?.sharingQueue?.continueHere(there) else ui.account?.queueStep?.continueHere() }
+                // One-host mode: one quiet row, today's offer reworded (design D2 3.1).
+                if (oneHost) LastPlayedRow(there.by, there.title, there.artist, { take() })
+                else ElsewhereCard(there, shared = sharedElsewhere != null) { take() }
             }
         }
         val now = song

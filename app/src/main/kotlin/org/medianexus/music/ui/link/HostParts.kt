@@ -1,0 +1,290 @@
+package org.medianexus.music.ui.link
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.medianexus.music.R
+import org.medianexus.music.ui.parts.Icon
+import org.medianexus.music.ui.parts.IconButton
+import org.medianexus.music.ui.parts.LinkText
+import org.medianexus.music.ui.theme.Theme
+
+/** Another device is the host, reachable or held. */
+val HostUi.another: Boolean get() = shown == HostUi.Shown.THERE || shown == HostUi.Shown.HELD
+
+/** Another device of this person's is connected: the devices icon is worth showing. */
+val HostUi.others: Boolean get() = another || playingOn != null || playOn.isNotEmpty()
+
+/** How much a held view is dimmed. */
+private const val DIMMED = 0.38f
+
+private fun deviceIcon(phone: Boolean) = if (phone) R.drawable.ic_smartphone else R.drawable.ic_monitor_speaker
+
+/** The plain devices icon: opens the list. Accent while another device is the host. */
+@Composable
+fun DevicesButton(host: HostUi?, onOpen: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = Theme.colors
+    IconButton(
+        R.drawable.ic_monitor_speaker, stringResource(R.string.host_devices), onOpen, modifier,
+        tint = if (host?.another == true) colors.accentBright else colors.text,
+        enabled = host?.dim != true,
+    )
+}
+
+/**
+ * The player's device line, bottom left under the controls: the host's name in the accent
+ * while another device is the host, else the plain devices icon. Dimmed and not pressable
+ * while the view is held.
+ */
+@Composable
+fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modifier) {
+    if (!host.another) {
+        DevicesButton(host, onOpen, modifier)
+        return
+    }
+    val colors = Theme.colors
+    val choose = stringResource(R.string.host_choose_device)
+    Row(
+        modifier
+            .heightIn(min = Theme.dimens.touch)
+            .alpha(if (host.dim) DIMMED else 1f)
+            .clip(RoundedCornerShape(Theme.dimens.radius))
+            .clickable(enabled = !host.dim, role = Role.Button, onClickLabel = choose, onClick = onOpen)
+            .padding(horizontal = 8.dp)
+            .clearAndSetSemantics { contentDescription = host.line.ifEmpty { host.hostName } },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(deviceIcon(host.hostPhone), size = 18.dp, tint = colors.accentBright)
+        BasicText(host.hostName, style = Theme.type.label.copy(color = colors.accentBright), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The mini player's second line while another device is the host: its name, in the accent. */
+@Composable
+fun MiniHostLine(host: HostUi, modifier: Modifier = Modifier) {
+    val colors = Theme.colors
+    Row(
+        modifier.alpha(if (host.dim) DIMMED else 1f).semantics(mergeDescendants = true) { contentDescription = host.line.ifEmpty { host.hostName } },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(deviceIcon(host.hostPhone), size = 14.dp, tint = colors.accentBright)
+        BasicText(host.hostName, style = Theme.type.rowDetail.copy(color = colors.accentBright), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The line under the controls for a press that did not get through, and its one action. */
+@Composable
+fun HostTroubleLine(trouble: HostUi.Trouble, onTake: (Long) -> Unit, modifier: Modifier = Modifier) {
+    val colors = Theme.colors
+    Row(
+        modifier.fillMaxWidth().heightIn(min = Theme.dimens.touch),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicText(
+            trouble.words,
+            Modifier.weight(1f).padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            style = Theme.type.label.copy(color = colors.text), maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
+        if (trouble.offer.isNotEmpty()) LinkText(trouble.offer, { onTake(trouble.press) }, color = colors.accentBright)
+    }
+}
+
+/** The muted Settings line when the server cannot link devices. */
+@Composable
+fun HostSettingsLine(words: String, modifier: Modifier = Modifier) {
+    if (words.isEmpty()) return
+    BasicText(
+        words, modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        style = Theme.type.rowDetail.copy(color = Theme.colors.muted),
+    )
+}
+
+/**
+ * The queue's one quiet row with nobody the host: what another device played last, and
+ * "Play here" (today's Continue here, reworded).
+ */
+@Composable
+fun LastPlayedRow(by: String?, title: String, artist: String, onPlayHere: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = Theme.colors
+    Row(
+        modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp).heightIn(min = Theme.dimens.touch).padding(start = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
+            BasicText(
+                by?.let { stringResource(R.string.host_last_played_on, it) } ?: stringResource(R.string.host_last_played_elsewhere),
+                style = Theme.type.caption.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            BasicText(
+                if (artist.isEmpty()) title else stringResource(R.string.elsewhere_song, title, artist),
+                style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        LinkText(stringResource(R.string.link_play_here), onPlayHere, color = colors.accentBright)
+    }
+}
+
+/** The list of devices in a sheet from the bottom. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HostDevicesSheet(link: HostLink, onClose: () -> Unit) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val colors = Theme.colors
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
+        HostDevicesPane(link, onClose)
+    }
+}
+
+/** The list as the link has it; closes when the chosen row has the music, or the link has nothing to show. */
+@Composable
+fun HostDevicesPane(link: HostLink, onClose: () -> Unit) {
+    val state by link.host.collectAsStateWithLifecycle()
+    var chosen by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(link) { link.devicesOpened() }
+    val host = state
+    LaunchedEffect(host, chosen) {
+        if (host == null) onClose()
+        else if (chosen?.let { host.hasMusic(it) } == true) onClose()
+    }
+    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row) })
+}
+
+/** The row has the music and nothing is moving: a choice of it is done. */
+internal fun HostUi.hasMusic(row: Long): Boolean =
+    moving == null && if (row == HostUi.HERE) shown == HostUi.Shown.HERE else playingOn?.key == row
+
+/** The list's content: "Playing on", "Play on" and "Not here just now" (design D2 3.1). */
+@Composable
+fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier = Modifier) {
+    val colors = Theme.colors
+    val thisPhone = host.thisPhone.copy(name = stringResource(R.string.link_this_phone), phone = true)
+    LazyColumn(
+        modifier.fillMaxWidth().heightIn(max = 620.dp),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
+    ) {
+        val top = host.playingOn ?: thisPhone.takeIf { host.shown == HostUi.Shown.HERE }
+        if (top != null) {
+            item(key = "h-playing") { GroupHeading(stringResource(R.string.host_playing_on)) }
+            item(key = "playing") { HostDeviceRow(top, current = true, moving = false, dim = host.dim, onChoose = {}) }
+        } else if (host.nothingPlaying.isNotEmpty()) {
+            item(key = "nothing") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    BasicText(host.nothingPlaying, Modifier.semantics { heading() }, style = Theme.type.heading.copy(color = colors.text))
+                    if (host.playsHere.isNotEmpty()) BasicText(host.playsHere, style = Theme.type.body.copy(color = colors.muted))
+                }
+            }
+        }
+        val playOn = listOfNotNull(thisPhone.takeIf { host.shown != HostUi.Shown.HERE }) + host.playOn
+        item(key = "h-play-on") { GroupHeading(stringResource(R.string.host_play_on), rule = top != null || host.nothingPlaying.isNotEmpty()) }
+        items(playOn, key = { "p${it.key}" }) { row ->
+            HostDeviceRow(row, current = false, moving = host.moving == row.key, dim = false, onChoose = { onChoose(row.key) })
+        }
+        if (host.notHere.isNotEmpty()) {
+            item(key = "h-not-here") { GroupHeading(stringResource(R.string.host_not_here), rule = true) }
+            items(host.notHere, key = { "n${it.key}" }) { row ->
+                HostDeviceRow(row.copy(tappable = false), current = false, moving = false, dim = true, onChoose = {})
+            }
+        }
+        if (host.note.isNotEmpty()) item(key = "note") {
+            BasicText(
+                host.note, Modifier.padding(horizontal = 8.dp, vertical = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                style = Theme.type.body.copy(color = colors.muted),
+            )
+        }
+    }
+}
+
+@Composable
+private fun GroupHeading(text: String, rule: Boolean = false) {
+    val colors = Theme.colors
+    Column(Modifier.fillMaxWidth()) {
+        if (rule) Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp).height(1.dp).background(colors.line))
+        BasicText(
+            text, Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp).semantics { heading() },
+            style = Theme.type.label.copy(color = colors.muted),
+        )
+    }
+}
+
+@Composable
+private fun HostDeviceRow(row: HostUi.Row, current: Boolean, moving: Boolean, dim: Boolean, onChoose: () -> Unit) {
+    val colors = Theme.colors
+    val accent = current && !dim
+    val movingLabel = stringResource(R.string.host_moving, row.name)
+    val said = when {
+        current -> stringResource(R.string.host_playing_now, row.name)
+        else -> row.name
+    }
+    Column(
+        Modifier.fillMaxWidth()
+            .alpha(if (dim) 0.58f else 1f)
+            .clip(RoundedCornerShape(Theme.dimens.radius))
+            .then(if (row.tappable && !moving) Modifier.clickable(role = Role.Button, onClick = onChoose) else Modifier)
+            .semantics(mergeDescendants = true) {
+                contentDescription = listOf(said, row.about, row.update).filter { it.isNotEmpty() }.joinToString(". ")
+                if (moving) stateDescription = movingLabel
+            }
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(deviceIcon(row.phone), size = 22.dp, tint = if (accent) colors.accentBright else colors.muted)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                BasicText(row.name, style = Theme.type.rowTitle.copy(color = if (accent) colors.accentBright else colors.text), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (row.about.isNotEmpty()) BasicText(row.about, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            when {
+                moving -> CircularProgressIndicator(Modifier.size(18.dp), color = colors.accentBright, strokeWidth = 2.dp)
+                current -> Icon(R.drawable.ic_check, size = 20.dp, tint = if (accent) colors.accentBright else colors.muted)
+                else -> Spacer(Modifier.size(0.dp))
+            }
+        }
+        if (row.update.isNotEmpty()) BasicText(
+            row.update, Modifier.padding(start = 34.dp, top = 4.dp),
+            style = Theme.type.caption.copy(color = colors.muted),
+        )
+    }
+}

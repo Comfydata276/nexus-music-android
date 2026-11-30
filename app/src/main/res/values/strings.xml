@@ -829,4 +829,15 @@
     <string name="link_volume">Volume</string>
     <string name="link_volume_permission">Let other devices change volume</string>
     <string name="link_volume_permission_detail">Allow your linked devices to change the volume on this phone.</string>
+    <!-- One-host linking (design D2 3.1). -->
+    <string name="host_devices">Devices</string>
+    <string name="host_choose_device">Choose where the music plays</string>
+    <string name="host_playing_on">Playing on</string>
+    <string name="host_play_on">Play on</string>
+    <string name="host_not_here">Not here just now</string>
+    <string name="host_playing_now">%1$s, playing now</string>
+    <string name="host_moving">Moving the music to %1$s</string>
+    <string name="host_song_by">%1$s • %2$s</string>
+    <string name="host_last_played_on">Last played on %1$s</string>
+    <string name="host_last_played_elsewhere">Last played on another device</string>
 </resources>

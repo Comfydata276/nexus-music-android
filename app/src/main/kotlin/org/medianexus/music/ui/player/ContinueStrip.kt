@@ -36,6 +36,8 @@ import org.medianexus.music.ui.theme.Theme
  */
 @Composable
 fun ContinueStrip(modifier: Modifier = Modifier) {
+    // One-host mode: gone; the offer is the queue's one quiet row (design D2 3.1).
+    if (org.medianexus.music.ui.link.oneHost) return
     val ui = LocalUi.current
     val step = ui.account?.queueStep
     val offered by (step?.elsewhere ?: remember { MutableStateFlow(null) }).collectAsStateWithLifecycle()
