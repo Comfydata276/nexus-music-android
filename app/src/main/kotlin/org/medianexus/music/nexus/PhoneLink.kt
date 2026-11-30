@@ -678,7 +678,7 @@ internal class PhoneLink(
                     if (side == null || side !== player || fence.get() != expectedFence || reduction.get() || !wanted()) {
                         return@withContext null
                     }
-                    if (request.command.text("do") == "adopt" && continuing?.allowed?.invoke() == false) {
+                    if (request.continuing && continuing?.allowed?.invoke() != true) {
                         return@withContext null
                     }
                     val result = side.apply(request, request.revision, songs)

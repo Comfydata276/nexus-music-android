@@ -1549,7 +1549,7 @@ class PlaybackService : MediaLibraryService() {
         if (result != LinkSide.CHANGED) {
             queueSharingClaim = previousClaim
         } else if (command.who == "here") {
-            claimQueue(PlaybackPress.ContinueHere)
+            claimQueue(PlaybackPress.ContinueHere, keepOffer = command.continuing)
             save()
         }
         return result
@@ -1598,7 +1598,7 @@ class PlaybackService : MediaLibraryService() {
      * sleep timer, the sound taken away, similar songs arriving, another device's queue put
      * in the player, the last run's queue put back.
      */
-    private fun claimQueue(action: PlaybackPress) {
+    private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
         if (!action.origin.local) return
         linkSide?.localPress(action)
         queueTaken = null
@@ -1609,11 +1609,11 @@ class PlaybackService : MediaLibraryService() {
         queueRevision++
         val account = era?.account ?: return
         queueSharingClaim = null
-        account.sharingQueue?.let { sharingClaimed(it, it.atPress(action)) }
+        account.sharingQueue?.let { it.claimed(it.atPress(action), keepOffer) }
         val step = account.queueStep ?: return
         // What another device was playing was offered as the newer of the two, which it has
         // just stopped being: the person has acted past that offer.
-        step.actedPast()
+        if (!keepOffer) step.actedPast()
         step.changedHere()
     }
 

@@ -95,8 +95,11 @@ internal class NexusQueue(
         return Press(action, now(), elapsed(), revision)
     }
 
-    fun claimed(choice: Press?) {
-        localChoice = LocalChoice(choice)
+    fun claimed(choice: Press?, keepOffer: Boolean = false) {
+        synchronized(offerLock) {
+            localChoice = LocalChoice(choice)
+            if (keepOffer && continuing.get()) offer = offer?.copy(beforeChoice = localChoice)
+        }
         changed()
     }
 

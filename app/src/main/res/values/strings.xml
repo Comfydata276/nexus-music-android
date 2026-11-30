@@ -805,9 +805,6 @@
     <string name="nexus_batch_send">Request</string>
     <string name="nexus_records_title">What this server records</string>
     <string name="nexus_records_read">Read</string>
-    <string name="nexus_records_songs">Your Nexus server records the songs you start, with their titles, artists and albums. It records when you played them, what you played them from, which device played them, how long you listened, and when you skipped, paused or moved within a song.</string>
-    <string name="nexus_records_search">It also records the words you type into search, including searches that find nothing, when you open the app, and kinds of errors.</string>
-    <string name="nexus_records_diagnostics">This phone also sends Diagnostics unless you turn them off in About. The separate Diagnostics report contains counts and kinds of app activity and errors.</string>
     <string name="nexus_listening_done">Done</string>
     <string name="diagnostics_recording_notice">What your Nexus server records</string>
     <string name="diagnostics_what_sent">What is sent</string>

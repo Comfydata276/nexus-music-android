@@ -366,6 +366,7 @@ internal class LinkSide(
         val who: String,
         val revision: Long,
         val claim: Boolean,
+        val continuing: Boolean = false,
     )
 
     companion object {

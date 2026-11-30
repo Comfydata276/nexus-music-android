@@ -333,9 +333,13 @@ impl Phone {
         }
     }
 
-    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool) -> Option<ApplyResult>) -> Output {
+    fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices } = input;
-        let mut player = Player { state: player, apply };
+        let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
+        let apply = |command: &Command, ready: &Ready, who, revision, claim| {
+            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)))
+        };
+        let mut player = Player { state: player, apply: &apply };
         let authorized = |peer, at| link_authorized(machine, peer, at);
         let mut nonces = nonces.iter().filter_map(|text| Nonce::from_hex(text));
         let mut ways = Ways::default();
@@ -558,6 +562,11 @@ impl Phone {
         effects
     }
 
+    fn continuing_pull(&self, work: u64) -> bool {
+        self.pulls.get(work).zip(self.continuing.as_ref())
+            .is_some_and(|(id, moving)| moving.nonce == id.nonce && !moving.cancelled)
+    }
+
     fn finish_continue(&mut self, nonce: Nonce, result: &'static str) {
         if let Some(moving) = self.continuing.take_if(|moving| moving.nonce == nonce && !moving.cancelled) {
             self.continue_result = Some((moving.press, result));
@@ -734,9 +743,9 @@ impl Phone {
     }
 }
 
-fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool) -> Option<ApplyResult> {
+fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool) -> Option<ApplyResult> {
     let input = serde_json::to_vec(&json!({
-        "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim,
+        "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing,
     })).ok()?;
     let mut env = vm.get_env().ok()?;
     let outcome = env.with_local_frame(8, |env| {
@@ -760,8 +769,8 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let vm = vm.map_err(|_| UNAVAILABLE)?;
         let port = port.map_err(|_| UNAVAILABLE)?;
         let phone = link_phone(input.machine).ok_or(UNAVAILABLE)?;
-        let apply = |command: &Command, ready: &Ready, who, revision, claim|
-            apply_player(&vm, &port, command, ready, who, revision, claim);
+        let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing|
+            apply_player(&vm, &port, command, ready, who, revision, claim, continuing);
         let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply);
         Ok(output)
     })
@@ -885,6 +894,22 @@ mod tests {
             assert!(link.phone.effect(effect).is_none());
             assert_eq!(link.phone.continue_result, Some((41, result)));
         }
+    }
+
+    #[test]
+    fn only_the_continuation_adoption_keeps_the_offer_during_a_claim() {
+        let mut link = WaitingPhone::new();
+        let peer = link.phone.device.selected_peer().unwrap();
+        let nonce = WaitingPhone::nonce(3);
+        let effects = WaitingPhone::turn(3, |turn| link.phone.begin_continue(41, peer.device, Some(nonce), turn));
+        let id = AskId { peer, nonce, number: WaitingPhone::send(&effects).number.unwrap() };
+        let pull = link.phone.pulls.remember(id);
+        let other = link.phone.pulls.remember(AskId { nonce: WaitingPhone::nonce(4), ..id });
+        assert!(link.phone.continuing_pull(pull));
+        assert!(!link.phone.continuing_pull(other));
+
+        link.act(Event::CancelContinue { press: 41 }, 5);
+        assert!(!link.phone.continuing_pull(pull));
     }
 
     #[test]
