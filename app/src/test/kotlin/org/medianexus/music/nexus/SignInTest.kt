@@ -844,6 +844,65 @@ class SignInTest {
     }
 
     @Test
+    fun versionThreeKeepsTheAcknowledgedGenreScopeAcrossOfflineRestart() {
+        val original = plainGraph()
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/hello") standIn.feature("hello_recording_2")
+            else standIn.there(request)
+        }
+        standIn.signIn(app)
+        val before = original.nexus!!
+        shown(before) { it.notice != null }
+        before.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(before) { it.screen == "signed_in" && it.notice == null }
+        assertFalse(before.recordingWords.value.orEmpty().contains("When your account is removed"))
+
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/hello") standIn.feature("hello_recording_3")
+            else standIn.there(request)
+        }
+        val upgraded = plainGraph()
+        val during = nexus(upgraded)
+        val newWords = shown(during) { it.notice?.contains("When your account is removed") == true }.notice
+        assertEquals(newWords, during.recordingWords.value)
+        assertEquals(JsonPrimitive(2), upgraded.nexusKept.load()?.saved?.get("prior_notice_version"))
+        assertNotNull(upgraded.recording.capture(noticePlay()))
+
+        val restarted = plainGraph()
+        restarted.settings.update { it.copy(offline = true) }
+        val offline = nexus(restarted)
+        assertEquals(newWords, shown(offline) { it.notice != null }.notice)
+        assertEquals(newWords, offline.recordingWords.value)
+        assertNotNull(restarted.recording.capture(noticePlay()))
+
+        offline.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(offline) { it.screen == "signed_in" && it.notice == null }
+        assertNotNull(restarted.recording.capture(noticePlay()))
+        assertEquals(setOf(JsonPrimitive(2), JsonPrimitive(3)),
+            restarted.nexusKept.noticesSeen().map { it.jsonObject["version"] }.toSet())
+
+        val reopening = nexus(plainGraph())
+        assertNull(shown(reopening) { it.screen == "signed_in" }.notice)
+        assertEquals(newWords, reopening.recordingWords.value)
+    }
+
+    @Test
+    fun firstVersionThreeNoticeRecordsNothingBeforeOk() {
+        val graph = plainGraph()
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/hello") standIn.feature("hello_recording_3")
+            else standIn.there(request)
+        }
+        standIn.signIn(app)
+        val driver = graph.nexus!!
+        shown(driver) { it.notice?.contains("When your account is removed") == true }
+        assertNull(graph.recording.capture(noticePlay()))
+        driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(driver) { it.screen == "signed_in" && it.notice == null }
+        assertNotNull(graph.recording.capture(noticePlay()))
+    }
+
+    @Test
     fun statsProjectsGenreRanksWhenTheServerHasThem() {
         val graph = plainGraph()
         standIn.signIn(app)

@@ -119,6 +119,44 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
 }
 
 #[derive(Deserialize)]
+struct KeptRecording {
+    backend_id: String,
+    account: u64,
+    notice: Option<String>,
+    #[serde(default = "nexus_core::nexus::client::initial_notice_version")]
+    notice_version: u32,
+    #[serde(default)]
+    prior_notice_version: u32,
+    session: Option<Box<RawValue>>,
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusRecordingNotice<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
+    use nexus_core::nexus::{
+        account::{AccountId, Notice, Session},
+        client::{RecordingScope, Saved},
+    };
+    use serde_json::json;
+    call_private(env, input, |kept: KeptRecording| {
+        let session = kept.session.as_ref().and_then(|raw| serde_json::from_str::<&str>(raw.get()).ok())
+            .and_then(Session::from_hex);
+        let Some(account) = AccountId::new(kept.account).filter(|_| session.is_some()) else { return Ok(json!({})); };
+        let saved = Saved {
+            backend_id: kept.backend_id, account, notice: kept.notice, notice_version: kept.notice_version,
+            prior_notice_version: kept.prior_notice_version, session,
+            nexus: String::new(), email: String::new(), name: String::new(), device: 0,
+            restore: 0, life: 0, change: 0, sign_out: None, music: None,
+        };
+        let scope = match saved.recording_scope() {
+            RecordingScope::None => "none",
+            RecordingScope::Listening => "listening",
+            RecordingScope::ListeningWithGenres => "listening_with_genres",
+        };
+        Ok(json!({"scope": scope, "words": Notice::recording_at(saved.notice_version).as_str()}))
+    })
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FormIn {
     Confirmation { password: String, again: String },
@@ -135,11 +173,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusForm<'l>(env: JN
     call_private(env, input, |form| Ok(match form {
         FormIn::Confirmation { password, again } => {
             let confirmation = words::PasswordConfirmation::compare(&password, &again);
-            let words = match confirmation {
-                words::PasswordConfirmation::Mismatch => "The new password and its confirmation don't match.",
-                _ => confirmation.words(),
-            };
-            json!({"words": words, "can_submit": confirmation.can_submit()})
+            json!({"words": confirmation.words(), "can_submit": confirmation.can_submit()})
         }
         FormIn::Visibility { visible, api_key } => json!({"words": if api_key {
             words::api_key_visibility(visible)

@@ -25,7 +25,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Call
@@ -339,22 +338,20 @@ class Nexus internal constructor(
         }
     }
 
-    /** Tells the journal and Diagnostics who is signed in, from what is kept on the disk now:
-     *  on this thread, before anything after the write that made it so. The first acknowledgement
-     *  permits recording. Acknowledging version 2 also permits genres. */
+    private val keptRecordingWords = MutableStateFlow<String?>(null)
+    internal val recordingWords: StateFlow<String?> = keptRecordingWords
+
+    /** Publish consent only after the account state is durable. */
     private fun publish() {
-        val recording = recording ?: return
         val saved = parts.saved
-        val hasNewNotice = (saved?.get("notice_version") as? JsonPrimitive)?.intOrNull?.let { it >= 2 } == true
-        val waitingForOk = saved?.get("notice").let { it != null && it != JsonNull }
-        val alreadyAcknowledged = waitingForOk && hasNewNotice && noticesSeen.any { seen ->
-            seen.jsonObject["backend_id"] == saved?.get("backend_id") &&
-                seen.jsonObject["account"] == saved?.get("account")
+        val notice = saved?.let { safe { Core.nexusRecordingNotice(it) } }
+        keptRecordingWords.value = (notice?.get("words") as? JsonPrimitive)?.contentOrNull
+        val scope = when ((notice?.get("scope") as? JsonPrimitive)?.contentOrNull) {
+            "listening" -> RecordingConsent.LISTENING
+            "listening_with_genres" -> RecordingConsent.LISTENING_WITH_GENRES
+            else -> RecordingConsent.NONE
         }
-        safe {
-            recording.publish(saved, noticeOutstanding = waitingForOk && !alreadyAcknowledged, sink,
-                genresAcknowledged = hasNewNotice && !waitingForOk)
-        }
+        safe { recording?.publish(saved, scope, sink) }
         tellDiagnostics(toldOffline)
     }
 

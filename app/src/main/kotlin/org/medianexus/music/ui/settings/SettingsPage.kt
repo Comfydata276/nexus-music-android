@@ -270,7 +270,7 @@ private fun About(graph: Graph, onDiagnostics: () -> Unit, onLicences: () -> Uni
     SettingRow(stringResource(R.string.diagnostics), "", stacked = true) {
         TextButton(stringResource(R.string.diagnostics_what_sent), onClick = onDiagnostics)
     }
-    RecordingSetting()
+    RecordingSetting(graph)
     SettingRow(stringResource(R.string.licences), stringResource(R.string.licences_detail), stacked = true) {
         TextButton(stringResource(R.string.show_licences), onClick = onLicences)
     }

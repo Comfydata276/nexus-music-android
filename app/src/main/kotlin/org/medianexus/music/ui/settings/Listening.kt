@@ -49,7 +49,10 @@ import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.theme.Theme
 
 @Composable
-internal fun RecordingSetting() {
+internal fun RecordingSetting(graph: Graph) {
+    val nexus = graph.nexus ?: return
+    val words by nexus.recordingWords.collectAsStateWithLifecycle()
+    val notice = words ?: return
     var open by remember { mutableStateOf(false) }
     SettingRow(stringResource(R.string.nexus_records_title), "") {
         TextButton(stringResource(R.string.nexus_records_read), onClick = { open = true })
@@ -59,10 +62,9 @@ internal fun RecordingSetting() {
         ListeningDialogFrame(stringResource(R.string.nexus_records_title), close, actions = {
             TextButton(stringResource(R.string.nexus_listening_done), onClick = close, primary = true)
         }) {
-            ListeningText(stringResource(R.string.nexus_records_songs))
-            ListeningText(stringResource(R.string.nexus_records_search))
-            ListeningText(org.medianexus.music.nexus.StatsWords["recording_copies"])
-            ListeningText(stringResource(R.string.nexus_records_diagnostics))
+            notice.substringAfter("\n\n").split("\n\n").forEach { paragraph ->
+                ListeningText(paragraph)
+            }
         }
     }
 }

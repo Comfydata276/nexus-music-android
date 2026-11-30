@@ -407,6 +407,9 @@ object Core {
     fun nexusCall(input: JsonObject): JsonObject = acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusCall)
 
     /** Shared feedback for password and sign-in forms. The comparison can hold typed secrets. */
+    internal fun nexusRecordingNotice(saved: JsonObject): JsonObject =
+        acrossPrivately(saved, JsonObject.serializer(), JsonObject.serializer(), ::nexusRecordingNotice)
+
     internal fun nexusForm(input: JsonObject): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusForm)
 
@@ -849,6 +852,7 @@ object Core {
     @JvmStatic private external fun nexusHello(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusMachine(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCall(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusRecordingNotice(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusForm(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?

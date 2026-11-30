@@ -54,7 +54,7 @@ class RecordingTest {
 
     private fun publish(recording: NexusRecording, account: Int, life: Int = 1, backendId: String = backend): JournalScope {
         val saved = saved(account, life, backendId)
-        recording.publish(saved, false, events::add)
+        recording.publish(saved, RecordingConsent.LISTENING, events::add)
         return JournalScope.saved(saved)!!
     }
 
@@ -179,16 +179,34 @@ class RecordingTest {
         }
     }
 
+    @Test fun coreUsesTheHighestAcknowledgedScopeAndTheKnownNoticeWords() {
+        fun state(offered: Int, acknowledged: Int, waiting: Boolean) = Core.nexusRecordingNotice(buildJsonObject {
+            put("backend_id", backend)
+            put("account", 1)
+            put("session", "05".repeat(32))
+            put("notice_version", offered)
+            put("prior_notice_version", acknowledged)
+            put("notice", if (waiting) JsonPrimitive("Waiting for OK") else JsonNull)
+        })
+
+        assertEquals(JsonPrimitive("none"), state(3, 0, true)["scope"])
+        assertEquals(JsonPrimitive("listening"), state(2, 1, true)["scope"])
+        assertEquals(JsonPrimitive("listening_with_genres"), state(3, 2, true)["scope"])
+        assertEquals(JsonPrimitive("listening_with_genres"), state(3, 2, false)["scope"])
+        assertFalse(state(2, 0, false).getValue("words").jsonPrimitive.content.contains("When your account is removed"))
+        assertTrue(state(3, 2, true).getValue("words").jsonPrimitive.content.contains("When your account is removed"))
+    }
+
     @Test fun downloadedStartKeepsGenresOnlyAfterAcknowledgementAndResumeHasNone() {
         val service = recording()
         val saved = saved(1)
         val scope = JournalScope.saved(saved)!!
-        service.publish(saved, false, events::add)
+        service.publish(saved, RecordingConsent.LISTENING, events::add)
         val song = Song(id = "media", title = "Fixture",
             genre = "Unused legacy", genres = listOf(ItemGenre(" Rock "), ItemGenre("Rock"), ItemGenre("rock")))
         val start = Listening.Start(song, PlayOrigin.from("queue"), PlayBegan.CAR, PlaySound.DOWNLOAD, 0)
         val first = checkNotNull(service.capture(start, scope))
-        service.publish(saved, false, events::add, genresAcknowledged = true)
+        service.publish(saved, RecordingConsent.LISTENING_WITH_GENRES, events::add)
         assertNotNull(service.capture(Listening.Resume(first, 0), scope))
         assertNotNull(service.capture(start, scope))
         assertNotNull(service.capture(start.copy(genreNames = listOf(" "), legacyGenre = "Jazz; Pop"), scope))
@@ -204,7 +222,7 @@ class RecordingTest {
 
     @Test fun unsignedAndOutstandingNoticeRecordNothing() {
         val service = recording()
-        service.publish(saved(1), true, events::add)
+        service.publish(saved(1), RecordingConsent.NONE, events::add)
         assertNull(service.capture(Listening.Search("unsigned", 0, false)))
         assertFalse(File(folder.root, "nexus-listening").exists())
         val account = publish(service, 1)

@@ -26,6 +26,8 @@ internal typealias RecordingEvent = (JsonObject) -> Unit
 
 internal fun recordingEvent(name: String, value: JsonElement) = buildJsonObject { put(name, value) }
 
+internal enum class RecordingConsent { NONE, LISTENING, LISTENING_WITH_GENRES }
+
 internal class NexusRecording(
     root: File,
     private val version: String = BuildConfig.VERSION_NAME,
@@ -37,11 +39,10 @@ internal class NexusRecording(
     private var opened = false
     @Volatile private var genreScope: JournalScope? = null
 
-    fun publish(saved: JsonObject?, noticeOutstanding: Boolean, emit: RecordingEvent, genresAcknowledged: Boolean = false) {
+    fun publish(saved: JsonObject?, consent: RecordingConsent, emit: RecordingEvent) {
         diagnostics.attach(emit)
-        val next = saved?.takeUnless { noticeOutstanding || it["session"] == null || it["session"] == JsonNull }
-            ?.let(JournalScope::saved)
-        genreScope = next?.takeIf { genresAcknowledged }
+        val next = saved?.takeUnless { consent == RecordingConsent.NONE }?.let(JournalScope::saved)
+        genreScope = next?.takeIf { consent == RecordingConsent.LISTENING_WITH_GENRES }
         journal.publish(next, emit)
         if (next != null && !opened) {
             opened = true

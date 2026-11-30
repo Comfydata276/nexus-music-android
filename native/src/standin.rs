@@ -99,12 +99,13 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
     call_private(env, input, |given: StandInIn| {
         let count = given.music.as_ref().map(|music| music.count).unwrap_or(given.count);
         match given.kind.as_str() {
-            "hello" | "hello_overview" | "hello_recording_2" => {
+            "hello" | "hello_overview" | "hello_recording_2" | "hello_recording_3" => {
                 let version = Version::parse("0.2.0").ok_or(BAD)?;
                 let backend = BackendId::from_hex(&given.backend).ok_or(BAD)?;
                 let hello = match given.kind.as_str() {
                     "hello_overview" => Hello::new(version, backend, SPEAKS, &["accounts", events::stats::CAPABILITY]).ok_or(BAD)?,
-                    "hello_recording_2" => Hello::new(version, backend, SPEAKS, &["accounts", Notice::RECORDING_CAPABILITY]).ok_or(BAD)?,
+                    "hello_recording_2" => Hello::new(version, backend, SPEAKS, &["accounts", Notice::GENRES_CAPABILITY]).ok_or(BAD)?,
+                    "hello_recording_3" => Hello::new(version, backend, SPEAKS, &["accounts", Notice::GENRES_CAPABILITY, Notice::RECORDING_CAPABILITY]).ok_or(BAD)?,
                     _ => Hello::for_accounts(version, backend, SPEAKS),
                 };
                 Ok(StandInOut { status: 200, body: hello.to_json().into_bytes() })
