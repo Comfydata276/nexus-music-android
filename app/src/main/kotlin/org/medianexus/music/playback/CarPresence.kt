@@ -7,6 +7,9 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.SystemClock
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,16 +45,40 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         settle()
     }
 
-    /** An Android Auto controller connected to, or gone from, the media session. */
-    fun controller(key: Any, connected: Boolean) = synchronized(lock) {
-        if (connected) controllers += key else controllers -= key
-        settle()
+    /** An Android Auto controller connected to, or gone from, the media session. Android Auto
+     *  is asked again: a controller coming or going is a sign its state may have changed. */
+    fun controller(key: Any, connected: Boolean) {
+        synchronized(lock) {
+            if (connected) controllers += key else controllers -= key
+            settle()
+        }
+        ask?.invoke()
     }
 
     /** The media session is gone, and every controller with it. */
     fun controllersGone() = synchronized(lock) {
         controllers.clear()
         settle()
+    }
+
+    /** Asks Android Auto now, off the caller's thread, once [listen] has started. */
+    @Volatile private var ask: (() -> Unit)? = null
+    private var failures = 0
+    private var retry: ScheduledFuture<*>? = null
+
+    /** One read's outcome. Only a row actually read is an answer: a read that fails (no
+     *  provider, an error, no row) is not "not connected", and leaves the controllers deciding
+     *  (review of P24, MUST). It is tried again a few seconds later, at most twice. */
+    private fun asked(value: Int?, later: (Long, Runnable) -> ScheduledFuture<*>, again: Runnable) = synchronized(lock) {
+        retry?.cancel(false)
+        retry = null
+        if (value != null) {
+            failures = 0
+            answer = value
+            settle()
+        } else if (++failures <= RETRIES) {
+            retry = later(RETRY_MILLIS, again)
+        }
     }
 
     private fun settle() {
@@ -69,14 +96,17 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
      */
     fun listen(context: Context) {
         val app = context.applicationContext
-        val asking = Executors.newSingleThreadExecutor { Thread(it, "car-connection").apply { isDaemon = true } }
-        val ask = Runnable { answered(read(app)) }
+        val asking: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { Thread(it, "car-connection").apply { isDaemon = true } }
+        val later = { delay: Long, task: Runnable -> asking.schedule(task, delay, TimeUnit.MILLISECONDS) }
+        lateinit var once: Runnable
+        once = Runnable { asked(read(app), later, once) }
+        ask = { asking.execute(once) }
         val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) = asking.execute(ask)
+            override fun onReceive(context: Context, intent: Intent) = asking.execute(once)
         }
         // Android Auto is another app: its broadcast must be let in.
         androidx.core.content.ContextCompat.registerReceiver(app, receiver, IntentFilter(ACTION_UPDATED), androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
-        asking.execute(ask)
+        asking.execute(once)
     }
 
     companion object {
@@ -88,22 +118,24 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         private const val AUTHORITY = "androidx.car.app.connection"
         private const val COLUMN = "CarConnectionState"
         private const val ACTION_UPDATED = "androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"
+        private const val RETRIES = 2
+        private const val RETRY_MILLIS = 3_000L
 
-        /** Android Auto's answer now. No Android Auto, no answer, or an answer that can't be
-         *  read: not connected, as the car library takes it. */
-        fun read(context: Context): Int {
+        /** Android Auto's answer now, or null when it could not be read: no Android Auto, no
+         *  provider, an error, a null cursor, no such column, no row. */
+        fun read(context: Context): Int? {
             val client = try {
                 context.contentResolver.acquireUnstableContentProviderClient(AUTHORITY)
             } catch (_: RuntimeException) {
                 null
-            } ?: return NOT_CONNECTED
+            } ?: return null
             return try {
                 client.query(Uri.Builder().scheme("content").authority(AUTHORITY).build(), arrayOf(COLUMN), null, null, null)?.use { row ->
                     val column = row.getColumnIndex(COLUMN)
-                    if (column < 0 || !row.moveToNext()) NOT_CONNECTED else row.getInt(column)
-                } ?: NOT_CONNECTED
+                    if (column < 0 || !row.moveToNext()) null else row.getInt(column)
+                }
             } catch (_: Exception) {
-                NOT_CONNECTED
+                null
             } finally {
                 client.close()
             }

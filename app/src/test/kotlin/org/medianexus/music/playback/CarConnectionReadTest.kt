@@ -42,21 +42,49 @@ class CarConnectionReadTest {
     private val app = ApplicationProvider.getApplicationContext<android.app.Application>()
 
     @Test
-    fun noAndroidAutoIsNotConnected() {
-        assertEquals(CarPresence.NOT_CONNECTED, CarPresence.read(app))
+    fun noAndroidAutoIsNoAnswer() {
+        org.junit.Assert.assertNull(CarPresence.read(app))
     }
 
     @Test
-    fun androidAutosAnswerIsReadAndAnAnswerThatCannotBeReadIsNotConnected() {
+    fun androidAutosAnswerIsReadAndAReadThatFailsIsNoAnswer() {
         Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
         Auto.answer = CarPresence.PROJECTION
         assertEquals(CarPresence.PROJECTION, CarPresence.read(app))
         Auto.answer = CarPresence.NOT_CONNECTED
         assertEquals(CarPresence.NOT_CONNECTED, CarPresence.read(app))
+        // A null cursor, no such column, no row: the question could not be answered. That is
+        // not "not connected" (review of P24, MUST).
         for (unreadable in listOf(null, -1, -2)) {
             Auto.answer = unreadable
-            assertEquals(CarPresence.NOT_CONNECTED, CarPresence.read(app))
+            org.junit.Assert.assertNull("$unreadable", CarPresence.read(app))
         }
+    }
+
+    @Test
+    fun aReadThatFailsLeavesAndroidAutosControllerDecidingAndAControllerAsksAgain() {
+        Robolectric.setupContentProvider(Auto::class.java, "androidx.car.app.connection")
+        Auto.answer = -2
+        Auto.asked = 0
+        val car = CarPresence { 7 }
+        car.controller("auto", connected = true)
+        car.listen(app)
+        org.junit.Assert.assertTrue(waitFor { Auto.asked >= 1 })
+        Thread.sleep(200)
+        // The read failed: the bound Android Auto controller still decides.
+        org.junit.Assert.assertTrue(car.state.value.connected)
+        // Another controller connecting asks again; now Android Auto answers.
+        Auto.answer = CarPresence.PROJECTION
+        val asked = Auto.asked
+        car.controller("auto-2", connected = true)
+        org.junit.Assert.assertTrue(waitFor { Auto.asked > asked })
+        Thread.sleep(200)
+        org.junit.Assert.assertTrue(car.state.value.connected)
+        // An answer "not connected" now decides, controllers or not.
+        Auto.answer = CarPresence.NOT_CONNECTED
+        app.sendBroadcast(Intent("androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"))
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        org.junit.Assert.assertTrue(waitFor { !car.state.value.connected })
     }
 
     @Test
