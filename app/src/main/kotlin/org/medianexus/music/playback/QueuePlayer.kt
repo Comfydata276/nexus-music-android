@@ -223,6 +223,7 @@ class QueuePlayer(
 
     internal var remoteVolume: () -> Int? = { null }
     internal var setRemoteVolume: (Int) -> Unit = {}
+    internal var adjustRemoteVolume: (Int) -> Unit = {}
 
     private val remoteDevice = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)
         .setMaxVolume(100)
@@ -234,11 +235,17 @@ class QueuePlayer(
         return Futures.immediateVoidFuture()
     }
 
-    override fun handleIncreaseDeviceVolume(flags: Int): ListenableFuture<*> =
-        remoteVolume()?.let { handleSetDeviceVolume(it + 5, flags) } ?: super.handleIncreaseDeviceVolume(flags)
+    override fun handleIncreaseDeviceVolume(flags: Int): ListenableFuture<*> {
+        if (remoteVolume() == null) return super.handleIncreaseDeviceVolume(flags)
+        adjustRemoteVolume(5)
+        return Futures.immediateVoidFuture()
+    }
 
-    override fun handleDecreaseDeviceVolume(flags: Int): ListenableFuture<*> =
-        remoteVolume()?.let { handleSetDeviceVolume(it - 5, flags) } ?: super.handleDecreaseDeviceVolume(flags)
+    override fun handleDecreaseDeviceVolume(flags: Int): ListenableFuture<*> {
+        if (remoteVolume() == null) return super.handleDecreaseDeviceVolume(flags)
+        adjustRemoteVolume(-5)
+        return Futures.immediateVoidFuture()
+    }
 
     override fun getState(): State {
         val state = super.getState()

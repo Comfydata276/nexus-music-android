@@ -328,14 +328,22 @@ class PlaybackService : MediaLibraryService() {
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
-            player.remoteVolume = {
-                link.state.value?.remote?.volume?.takeIf { link.target() != null }?.let { (it * 100).roundToInt() }
+            fun target(): RemoteVolumeKeys.Target? {
+                val row = link.target() ?: return null
+                val level = link.state.value?.remote?.volume ?: return null
+                return RemoteVolumeKeys.Target(row, (level * 100).roundToInt())
             }
-            player.setRemoteVolume = { level ->
+            val volumeKeys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level ->
                 val remote = link.state.value?.remote
-                if (remote?.volume != null && link.target() != null && !carController(session.controllerForCurrentRequest)) {
+                remote?.volume != null && link.target() == row &&
                     link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100f)), remote.handle)
-                }
+            }
+            player.remoteVolume = { target()?.level }
+            player.setRemoteVolume = { level ->
+                if (!carController(session.controllerForCurrentRequest)) volumeKeys.set(level)
+            }
+            player.adjustRemoteVolume = { by ->
+                if (!carController(session.controllerForCurrentRequest)) volumeKeys.adjust(by)
             }
             val volume = LinkVolume(getSystemService(android.media.AudioManager::class.java)) { graph.settings.value.linkVolume }
             exo.volume = 1f
