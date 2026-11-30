@@ -347,14 +347,13 @@ class CoverStore(
         /** Covers kept at most, on disk, per account. */
         const val DISK_BUDGET = 300L * 1024 * 1024
 
-        /**
-         * The file name for a cover id, or null if the id is not one a server gives: only
-         * letters, digits, '-' and '_', as Navidrome's are ("al-…_…"). Anything else is refused
-         * rather than tidied, so nothing handed to [CoverProvider] can name a file outside the
-         * folder.
-         */
+        private val plainId = Regex("[A-Za-z0-9_-]+")
+        private val discId = Regex("dc-[A-Za-z0-9-]+:[0-9]+(?:_[A-Za-z0-9]+)?")
+
+        /** Navidrome disc artwork includes a colon before the disc number. Only that form
+         * is allowed to use it. Both forms stay within this account's cover directory. */
         fun fileName(id: String, size: Int = SIZE): String? =
-            if (id.isNotEmpty() && id.length <= 160 && id.all { it.isLetterOrDigit() && it.code < 128 || it == '-' || it == '_' } && size in sizes) {
+            if (id.length in 1..160 && size in sizes && (plainId.matches(id) || discId.matches(id))) {
                 "$id.$size"
             } else {
                 null

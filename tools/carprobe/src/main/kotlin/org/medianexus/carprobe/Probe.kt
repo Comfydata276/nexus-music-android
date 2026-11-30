@@ -130,6 +130,7 @@ class Probe : Instrumentation() {
             val ms = waitFor { playing() }
             check("play", if (chosen != null) "Choosing an item starts playback" else "Play with nothing chosen starts playback", ms >= 0, whyNotPlaying(),
                 "now ${nowPlaying()}; the car is shown a queue of ${queue?.size}", ms)
+            if (ms >= 0 && chosen != null) nowPlayingArt()
             return
         }
         if (args.getString("cold") != "false") {

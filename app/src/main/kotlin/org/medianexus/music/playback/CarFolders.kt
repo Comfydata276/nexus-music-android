@@ -179,7 +179,8 @@ object CarFolders {
 
     private fun artChars(entry: CarEntry): Int = when {
         // (With the account's artwork id in it: see CoverProvider.uriFor.)
-        CoverStore.fileName(entry.cover) != null -> "content://".length + CoverProvider.AUTHORITY.length + 1 + CoverProvider.KEY_CHARS + 1 + entry.cover.length
+        CoverStore.fileName(entry.cover) != null -> "content://".length + CoverProvider.AUTHORITY.length + 1 + CoverProvider.KEY_CHARS + 1 + entry.cover.length +
+            if (':' in entry.cover) 2 else 0
         entry.icon != 0 -> "android.resource://".length + BuildConfig.APPLICATION_ID.length + 1 + 10
         else -> 0
     }

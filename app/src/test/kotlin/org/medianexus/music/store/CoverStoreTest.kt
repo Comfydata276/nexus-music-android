@@ -244,6 +244,18 @@ class CoverStoreTest {
     }
 
     @Test
+    fun discArtworkUsesTheServerIdForBothTheScreenAndTheCar() = runBlocking {
+        val disc = "dc-aBC12:2_49ab"
+        val asked = mutableListOf<String>()
+        val covers = store { id, _ -> asked += id; jpeg }
+        assertNotNull(covers.forScreen(disc, CoverStore.SIZE))
+        assertNotNull(covers.forOutside(disc, 1_000))
+        assertEquals(listOf(disc), asked)
+        assertNull(CoverStore.fileName("dc-../album:2"))
+        assertNull(CoverStore.fileName("al-album:2"))
+    }
+
+    @Test
     fun theOldestCoversGoWhenThereAreTooMany() = runBlocking {
         val covers = store { _, _ -> jpeg }
         for (i in 1..10) {
