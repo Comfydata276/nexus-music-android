@@ -21,7 +21,8 @@ import android.os.SystemClock
  *
  * `set` announces the change with the broadcast Android Auto sends; `hold` makes the answers
  * asked for in the next N ms wait that long first (a car library that has not answered yet);
- * `flap` N connects and N disconnects, half a second apart, ending disconnected.
+ * `flap` N connects and N disconnects, half a second apart, ending disconnected; `silent` sets
+ * the answer with no broadcast; `unreadable 1` makes every answer an empty cursor.
  */
 class CarLink : ContentProvider() {
     private val kept get() = context!!.getSharedPreferences("car", Context.MODE_PRIVATE)
@@ -31,6 +32,7 @@ class CarLink : ContentProvider() {
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
         val wait = kept.getLong("hold_until", 0) - SystemClock.elapsedRealtime()
         if (wait > 0) SystemClock.sleep(wait)
+        if (kept.getBoolean("unreadable", false)) return MatrixCursor(arrayOf("CarConnectionState"))
         return MatrixCursor(arrayOf("CarConnectionState")).apply { addRow(arrayOf<Any>(kept.getInt("type", 0))) }
     }
 
@@ -40,6 +42,10 @@ class CarLink : ContentProvider() {
                 kept.edit().putInt("type", arg?.toIntOrNull() ?: 0).commit()
                 context!!.sendBroadcast(Intent("androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"))
             }
+            // Changed with no broadcast, as when Android Auto dies or its broadcast is held back.
+            "silent" -> kept.edit().putInt("type", arg?.toIntOrNull() ?: 0).commit()
+            // 1: every answer is an empty cursor (a read that fails); 0: answers again.
+            "unreadable" -> kept.edit().putBoolean("unreadable", arg == "1").commit()
             "hold" -> kept.edit().putLong("hold_until", SystemClock.elapsedRealtime() + (arg?.toLongOrNull() ?: 0)).commit()
             // N connects and N disconnects, one every half second, ending disconnected.
             "flap" -> Thread {
