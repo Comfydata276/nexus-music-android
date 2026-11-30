@@ -104,10 +104,12 @@ class HostScreensTest {
     @Test
     fun theMiniPlayerNamesTheHostAndItsPlayIsHeldWithIt() {
         val host = mutableStateOf(F.there)
+        val position = mutableStateOf(0L)
+        val duration = mutableStateOf(1L)
         val activity = show {
             MiniPlayerFace(
                 "", "What Lovers Do", "Maroon 5", host.value, null, false, null, {}, true, true, {}, {},
-                mutableStateOf(0L), mutableStateOf(1L), {}, {}, {},
+                position, duration, {}, {}, {},
             )
         }
         var all = nodes(activity.window.decorView)
