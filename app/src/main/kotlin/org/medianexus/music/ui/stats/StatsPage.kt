@@ -23,10 +23,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -39,102 +37,57 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.launch
 import org.medianexus.music.net.Song
-import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.ListeningOverview
-import org.medianexus.music.nexus.ListeningResult
 import org.medianexus.music.nexus.StatsCalendar
 import org.medianexus.music.nexus.StatsWords
 import org.medianexus.music.ui.parts.Chip
 import org.medianexus.music.ui.parts.ChipRow
 import org.medianexus.music.ui.parts.SectionTitle
-import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.TitleBar
-import org.medianexus.music.ui.parts.retryCountdown
-import org.medianexus.music.ui.settings.DeleteHistory
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.rememberPageFeed
 import org.medianexus.music.ui.theme.Theme
 
-private data class HistoryMessage(val scope: AppScope, val words: String, val until: Long = 0)
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun StatsPage(route: Route.Stats) {
     val ui = LocalUi.current
     val nexus = ui.graph.nexus
     val session = nexus?.appSession?.collectAsStateWithLifecycle()?.value
     val scope = session?.scope
-    val work = rememberCoroutineScope()
     val front by ui.graph.resumed.collectAsStateWithLifecycle()
     val visible = front && ui.navigator.visible.lastOrNull()?.route === route && !ui.nowPlaying
     var period by rememberSaveable { mutableIntStateOf(route.period) }
-    var refresh by remember { mutableIntStateOf(0) }
-    var busy by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<HistoryMessage?>(null) }
-    var deleteOpen by remember { mutableStateOf<AppScope?>(null) }
-    var deleting by remember { mutableStateOf(false) }
     val pages = nexus?.listening?.pages?.collectAsStateWithLifecycle()?.value.orEmpty()
     val page = pages[period]?.takeIf { it.scope == scope }
     val online = session?.verified == true && !session.offline
     val capable = session?.statsOverview == true
-    val overview = page?.stats?.takeIf { online && capable && nexus?.listening?.recent(page) == true }
+    val overview = page?.stats?.takeIf { online && capable }
     val all = StatsWords.all
     val first = pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs ?: overview?.firstMs
     val filters = remember(first) { StatsCalendar().filters(first) }
 
-    LaunchedEffect(session, visible, period, refresh, deleteOpen, deleting) {
-        if (!deleting && deleteOpen != scope) deleteOpen = null
-        if (nexus == null || scope == null || !capable || !online || !visible || deleteOpen != null || deleting) return@LaunchedEffect
-        if (!nexus.listening.recent(page) || page?.words != null || refresh != 0) {
-            busy = true
-            try { nexus.listening.read(scope, period) } finally { busy = false }
+    LaunchedEffect(session, visible, period) {
+        if (nexus == null || scope == null || !capable || !online || !visible) return@LaunchedEffect
+        val timer = flow {
+            while (true) {
+                delay(20_000)
+                emit(Unit)
+            }
         }
-        while (true) {
-            delay(20_000)
-            if (ui.graph.interactive()) nexus.listening.read(scope, period)
+        // The upload flow also gives the initial read when the page is opened.
+        merge(nexus.listening.uploads.map { Unit }, timer).conflate().collect {
+            if (ui.graph.interactive()) nexus.listening.read(scope, period, checkRevision = true)
         }
     }
 
-    val currentMessage = message?.takeIf { it.scope == scope }
-    val waitUntil = currentMessage?.until ?: 0L
-    val waiting = retryCountdown(waitUntil)
-    val deletion = deleteOpen
-    if (nexus != null && deletion != null && (deleting || deletion == scope)) {
-        DeleteHistory(deleting, currentMessage?.words.orEmpty(), waiting, waitUntil,
-            close = { if (!deleting) { deleteOpen = null; if (waiting == 0L) message = null } },
-            delete = { password ->
-                if (!deleting && nexus.appSession.value?.scope == deletion) {
-                    deleting = true
-                    message = null
-                    work.launch {
-                        val outcome = nexus.listening.delete(deletion, password)
-                        val now = nexus.appSession.value?.scope
-                        when {
-                            outcome is ListeningResult.Done && now == outcome.value -> {
-                                message = HistoryMessage(outcome.value, StatsWords["deleted"])
-                                deleteOpen = null
-                            }
-                            outcome is ListeningResult.Error && now != null && now == outcome.owner -> {
-                                message = HistoryMessage(now, outcome.words)
-                                deleteOpen = null
-                            }
-                            outcome is ListeningResult.Error && now == deletion -> {
-                                val until = outcome.waitS?.let { android.os.SystemClock.elapsedRealtime() + it * 1_000 } ?: 0L
-                                message = HistoryMessage(deletion, outcome.words, until)
-                            }
-                            else -> deleteOpen = null
-                        }
-                        deleting = false
-                    }
-                }
-            },
-        )
-    }
     val status = when {
         session == null -> StatsWords["sign_in"]
         session.offline -> StatsWords["offline"]
@@ -175,15 +128,6 @@ fun StatsPage(route: Route.Stats) {
                 ChipRow(filters.map { it.first }, filters.indexOfFirst { it.second == period }.coerceAtLeast(0),
                     onChoose = { period = filters[it].second })
             }
-            item(key = "actions") {
-                FlowRow(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(StatsWords["refresh"], onClick = { refresh++ }, enabled = online && capable && !busy)
-                    TextButton(StatsWords["delete_history"], onClick = { message = null; deleteOpen = scope },
-                        enabled = online && !deleting && waiting == 0L)
-                }
-            }
-            if (deleteOpen == null) currentMessage?.let { item(key = "history") { Note(it.words) } }
             if (status != null) item(key = "status") { Note(status) }
             if (overview != null && overview.starts > 0L) {
                 item(key = "figures") { Figures(overview.figures) }

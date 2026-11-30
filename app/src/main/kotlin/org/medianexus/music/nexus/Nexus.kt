@@ -921,6 +921,7 @@ class Nexus internal constructor(
                 }
                 "hand" -> (value as? JsonObject)?.let { hand(it, batch.atStart) }
                 "journal" -> (value as? JsonObject)?.let { change ->
+                    if ("taken" in change) listening.eventsSent()
                     // A change to the journal: what follows waits for the writer to have made it.
                     if (journal(change, batch.copy(items = does.subList(index + 1, does.size)))) return
                 }

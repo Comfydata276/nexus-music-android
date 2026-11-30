@@ -792,6 +792,10 @@
     <string name="nexus_history_delete_copies">Nightly backups can retain this history for seven nights. Your server\'s admin may also have an earlier copy.</string>
     <string name="nexus_history_delete_password">Enter your Nexus password to confirm.</string>
     <string name="nexus_history_password">Nexus password</string>
+    <string name="device_name">Device name</string>
+    <string name="device_name_detail">The name in your list of devices. It is sent when you start the app again and sign in.</string>
+    <string name="nexus_history_title">Listening history</string>
+    <string name="nexus_history_setting_detail">Delete the listening history your Nexus server recorded for this account.</string>
     <string name="nexus_history_delete">Delete history</string>
     <string name="nexus_history_deleting">Deleting…</string>
     <string name="nexus_batch_open">Request a batch…</string>

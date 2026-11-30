@@ -57,6 +57,7 @@ enum Step {
     Stats,
     Overview { span: OverviewSpan },
     ReadOverview { answer: Answer },
+    ReadRevision { answer: Answer },
     Grant { delete: Delete, password: String },
     Spend { delete: Delete, answer: Answer },
     Confirm { delete: Delete, answer: Answer },
@@ -91,7 +92,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
             "checking": stats::CHECKING, "unreachable": stats::UNREACHABLE, "offline": stats::OFFLINE,
             "sign_in": stats::SIGN_IN, "unavailable": stats::UNAVAILABLE, "refresh": stats::REFRESH,
             "delete_history": stats::DELETE_HISTORY, "deleted": stats::DELETED,
-            "about": stats::ABOUT, "recording_copies": stats::RECORDING_COPIES
+            "about": stats::ABOUT, "recording_copies": stats::RECORDING_COPIES.replace("from Your stats", "in Settings under Account")
         }),
         Span { period, local_ms } => {
             let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
@@ -148,6 +149,10 @@ fn step(Input { scope, step }: Input) -> Result<Value, HistoryDeleteError> {
             let body = account::encode(&stats::Request { head: scope.head(), span })?;
             post(stats::PATH, body.bytes())
         }
+        Step::ReadRevision { answer } => {
+            let (stamp, _) = answer.stats(&scope)?;
+            Ok(json!({"change": stamp.change}))
+        }
         Step::ReadOverview { answer } => {
             match stats::read_reply(answer.status, answer.body.as_bytes())? {
                 Reply::Done { result, receipt } if scope.owns(&receipt.stamp) => {
@@ -156,7 +161,7 @@ fn step(Input { scope, step }: Input) -> Result<Value, HistoryDeleteError> {
                         "starts": stats::starts(row.starts),
                     })).collect::<Vec<_>>();
                     let mut overview = json!({
-                        "first_ms": result.first_ms, "starts": result.starts, "figures": result.figures().into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>(),
+                        "change": receipt.stamp.change, "first_ms": result.first_ms, "starts": result.starts, "figures": result.figures().into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>(),
                         "partial": result.partial.then(stats::partial),
                         "songs": rank(&result.songs), "artists": rank(&result.artists),
                         "albums": rank(&result.albums), "playlists": rank(&result.playlists),

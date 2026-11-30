@@ -2,6 +2,7 @@ package org.medianexus.music.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -10,6 +11,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -113,6 +115,8 @@ internal fun NexusAccount(graph: Graph) {
     }
 
     KeepInStep(graph)
+    HistorySetting(graph)
+    DeviceNameSetting(graph, shown.devices.rows.firstOrNull { it.thisOne }?.name)
 
     // ---- Your devices -------------------------------------------------------------------
     SettingHeading(stringResource(R.string.your_devices))
@@ -148,6 +152,30 @@ internal fun NexusAccount(graph: Graph) {
     // ---- Change password ----------------------------------------------------------------
     SettingHeading(stringResource(R.string.change_password))
     ChangePassword(graph, shown.password)
+}
+
+@Composable
+private fun DeviceNameSetting(graph: Graph, registeredName: String?) {
+    val settings by graph.settings.state.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val defaultName = remember(context) { Graph.deviceName(context) }
+    val name = settings.deviceName.ifBlank { registeredName ?: defaultName }
+    val field = remember(name) { TextFieldState(name) }
+    val title = stringResource(R.string.device_name)
+    val typed = field.text.toString()
+    fun save() {
+        val chosen = typed.trim().take(64).ifEmpty { defaultName }
+        graph.settings.update { it.copy(deviceName = chosen) }
+        field.setTextAndPlaceCursorAtEnd(chosen)
+    }
+    SettingRow(title, stringResource(R.string.device_name_detail), stacked = true) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Field(field, title, modifier = Modifier.weight(1f),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), onKeyboardAction = { save() })
+            TextButton(stringResource(R.string.save), onClick = ::save, enabled = typed != name)
+        }
+    }
 }
 
 @Composable

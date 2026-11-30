@@ -17,9 +17,11 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -32,7 +34,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import org.medianexus.music.Graph
 import org.medianexus.music.R
+import org.medianexus.music.nexus.AppScope
+import org.medianexus.music.nexus.ListeningResult
+import org.medianexus.music.nexus.StatsWords
+import org.medianexus.music.ui.parts.retryCountdown
 import org.medianexus.music.ui.parts.retryButtonWords
 import org.medianexus.music.ui.parts.retryRemaining
 import org.medianexus.music.ui.parts.Field
@@ -58,8 +67,68 @@ internal fun RecordingSetting() {
     }
 }
 
+private data class HistoryMessage(val scope: AppScope, val words: String, val until: Long = 0)
+
 @Composable
-internal fun DeleteHistory(
+internal fun HistorySetting(graph: Graph) {
+    val nexus = graph.nexus ?: return
+    val session by nexus.appSession.collectAsStateWithLifecycle()
+    val scope = session?.scope
+    val work = rememberCoroutineScope()
+    var message by remember { mutableStateOf<HistoryMessage?>(null) }
+    var deleteOpen by remember { mutableStateOf<AppScope?>(null) }
+    var deleting by remember { mutableStateOf(false) }
+    LaunchedEffect(scope, deleting) {
+        if (!deleting && deleteOpen != scope) deleteOpen = null
+    }
+
+    val currentMessage = message?.takeIf { it.scope == scope }
+    val waitUntil = currentMessage?.until ?: 0L
+    val waiting = retryCountdown(waitUntil)
+    SettingRow(stringResource(R.string.nexus_history_title), stringResource(R.string.nexus_history_setting_detail)) {
+        TextButton(StatsWords["delete_history"], onClick = { message = null; deleteOpen = scope },
+            enabled = session?.verified == true && session?.offline == false && !deleting && waiting == 0L,
+            danger = true)
+    }
+    val deletion = deleteOpen
+    if (deletion == null) {
+        currentMessage?.let { ListeningText(it.words, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+        return
+    }
+    if (!deleting && deletion != scope) return
+    DeleteHistory(deleting, currentMessage?.words.orEmpty(), waiting, waitUntil,
+        close = { if (!deleting) { deleteOpen = null; if (waiting == 0L) message = null } },
+        delete = { password ->
+            if (!deleting && nexus.appSession.value?.scope == deletion) {
+                deleting = true
+                message = null
+                work.launch {
+                    val outcome = nexus.listening.delete(deletion, password)
+                    val now = nexus.appSession.value?.scope
+                    when {
+                        outcome is ListeningResult.Done && now == outcome.value -> {
+                            message = HistoryMessage(outcome.value, StatsWords["deleted"])
+                            deleteOpen = null
+                        }
+                        outcome is ListeningResult.Error && now != null && now == outcome.owner -> {
+                            message = HistoryMessage(now, outcome.words)
+                            deleteOpen = null
+                        }
+                        outcome is ListeningResult.Error && now == deletion -> {
+                            val until = outcome.waitS?.let { android.os.SystemClock.elapsedRealtime() + it * 1_000 } ?: 0L
+                            message = HistoryMessage(deletion, outcome.words, until)
+                        }
+                        else -> deleteOpen = null
+                    }
+                    deleting = false
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun DeleteHistory(
     working: Boolean, words: String, wait: Long, waitUntil: Long, close: () -> Unit, delete: (String) -> Unit,
 ) {
     val password = remember { TextFieldState() }

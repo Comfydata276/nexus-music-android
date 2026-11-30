@@ -10,6 +10,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -107,13 +109,15 @@ internal class AccountListening(
 
     data class Page(
         val scope: AppScope, val period: Int, val stats: ListeningOverview?, val words: String? = null,
-        val checkedAt: Long = android.os.SystemClock.elapsedRealtime(),
+        val change: ULong? = null, val span: JsonObject? = null,
     )
-
-    fun recent(page: Page?) = page != null && android.os.SystemClock.elapsedRealtime() - page.checkedAt < 20_000L
 
     private val kept = MutableStateFlow<Map<Int, Page>>(emptyMap())
     val pages: StateFlow<Map<Int, Page>> = kept
+    private val sent = MutableStateFlow(0L)
+    val uploads = sent.asStateFlow()
+
+    fun eventsSent() { sent.update { it + 1 } }
     private val reading = Mutex()
     private val random by lazy { SecureRandom() }
 
@@ -125,7 +129,7 @@ internal class AccountListening(
     @Synchronized
     private fun save(page: Page) {
         if (currentScope() != page.scope) return
-        kept.value = if (page.words == null) kept.value + (page.period to page) else mapOf(page.period to page)
+        kept.value = kept.value + (page.period to page)
     }
 
     @Synchronized
@@ -139,13 +143,27 @@ internal class AccountListening(
         if (kept.value[0]?.scope != scope) read(scope, 0)
     }
 
-    suspend fun read(scope: AppScope, period: Int): ListeningResult<ListeningOverview> = reading.withLock {
+    suspend fun read(
+        scope: AppScope, period: Int, checkRevision: Boolean = false,
+    ): ListeningResult<ListeningOverview> = reading.withLock {
+        val span = StatsCalendar().span(period)
+        val cached = kept.value[period]?.takeIf { it.scope == scope && it.span == span }
         suspend fun fetch() = inBackground {
-            val command = step(scope, "overview") { put("span", StatsCalendar().span(period)) }
+            if (checkRevision && cached?.change != null && cached.stats != null) {
+                val reply = fetchStats(scope)
+                val revision = step(scope, "read_revision") { put("answer", reply) }
+                val observed = revision["change"]?.jsonPrimitive?.content?.toULongOrNull()
+                if (observed != null && observed <= cached.change) {
+                    if (cached.words != null) save(cached.copy(words = null))
+                    return@inBackground ListeningResult.Done(cached.stats)
+                }
+            }
+            val command = step(scope, "overview") { put("span", span) }
             val answer = send(scope, command, invalid = StatsWords["unavailable"])
-            ListeningResult.Done(Json.decodeFromJsonElement<ListeningOverview>(
-                step(scope, "read_overview") { put("answer", answer) },
-            ))
+            val replied = step(scope, "read_overview") { put("answer", answer) }
+            val stats = Json.decodeFromJsonElement<ListeningOverview>(JsonObject(replied - "change"))
+            save(Page(scope, period, stats, change = replied["change"]?.jsonPrimitive?.content?.toULongOrNull(), span = span))
+            ListeningResult.Done(stats)
         }
         var outcome = fetch()
         val wait = (outcome as? ListeningResult.Error)?.waitS
@@ -153,10 +171,9 @@ internal class AccountListening(
             delay(maxOf(300, wait * 1_000))
             if (currentScope() == scope) outcome = fetch()
         }
-        when (val reply = outcome) {
-            is ListeningResult.Done -> save(Page(scope, period, reply.value))
-            is ListeningResult.Error -> save(Page(scope, period, null, reply.words))
-        }
+        if (outcome is ListeningResult.Error) save(
+            cached?.copy(words = outcome.words) ?: Page(scope, period, null, outcome.words),
+        )
         outcome
     }
 

@@ -341,7 +341,7 @@ class Graph(
             },
             userAgent = "NexusMusic/${BuildConfig.VERSION_NAME} (Android)",
             appVersion = BuildConfig.VERSION_NAME.substringBefore('-'),
-            deviceName = settings.value.deviceName.takeIf { BuildConfig.NEXUS_LIVE && it.isNotBlank() } ?: deviceName(app),
+            deviceName = settings.value.deviceName.ifBlank { deviceName(app) },
             phoneLink = phoneLink,
             offlineNow = { settings.value.offline },
             recording = recording,

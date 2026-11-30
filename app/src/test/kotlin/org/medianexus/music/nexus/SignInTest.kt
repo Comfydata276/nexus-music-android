@@ -497,7 +497,7 @@ class SignInTest {
     }
 
     @Test
-    fun overviewClearsOnFailureAndDeletionWaitsForTheJournal() {
+    fun overviewStaysInPlaceOnFailureAndDeletionWaitsForTheJournal() {
         val graph = plainGraph()
         standIn.signIn(app)
         val nexus = graph.nexus!!
@@ -529,8 +529,9 @@ class SignInTest {
             assertNotNull(nexus.listening.pages.value[1]?.stats)
             failing.set(true)
             assertTrue(nexus.listening.read(scope, 0) is ListeningResult.Error)
-            assertNull(nexus.listening.pages.value[0]?.stats)
-            assertNull(nexus.listening.pages.value[1])
+            assertEquals(read.value, nexus.listening.pages.value[0]?.stats)
+            assertNotNull(nexus.listening.pages.value[0]?.words)
+            assertNotNull(nexus.listening.pages.value[1]?.stats)
             failing.set(false)
             graph.settings.update { it.copy(offline = true) }
             withTimeout(30_000) { nexus.appSession.first { it?.offline == true } }
