@@ -33,6 +33,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class MenuLookupTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     private val app = RuntimeEnvironment.getApplication()
     private lateinit var service: PlaybackService
     private lateinit var controller: MediaController
