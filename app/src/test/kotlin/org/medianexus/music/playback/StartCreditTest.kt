@@ -55,10 +55,15 @@ class StartCreditTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     /** What the bridge said after each turn: its view holds core's activation and its start. */
     private val views = mutableListOf<JsonObject>()
+    /** What the app told the bridge, turn by turn (round 4: the port's events). */
+    private val inputs = mutableListOf<JsonObject>()
     private val link = PhoneLink(
         app.graph.scope, { true }, {}, { emptyMap() },
         clock = SystemClock::elapsedRealtime, dispatcher = StandardTestDispatcher(scheduler),
-        nativeTurn = { input, port -> Core.nexusLink(input, port).also { synchronized(views) { views += it } } },
+        nativeTurn = { input, port ->
+            synchronized(views) { inputs += input }
+            Core.nexusLink(input, port).also { synchronized(views) { views += it } }
+        },
         oneHost = true,
     )
     private var originalLink: PhoneLink? = null
@@ -149,8 +154,65 @@ class StartCreditTest {
         settle()
     }
 
+    /** The port's events the app sent, in order, by kind ("asked", "loaded", "dropped", ...). */
+    private fun sent(): List<Pair<String, JsonObject>> = synchronized(views) {
+        inputs.flatMap { (it["events"] as? kotlinx.serialization.json.JsonArray).orEmpty() }
+            .map { event -> (event as JsonObject).entries.single().let { (kind, body) -> kind to (body as JsonObject) } }
+    }
+
+    private fun ticketOf(body: JsonObject) = (body["ticket"] as? JsonPrimitive)?.longOrNull
+
+    private val side get() = ReflectionHelpers.getField<LinkSide>(service, "linkSide")
+
+    @Test
+    fun aCarListHeldThreeSecondsIsTimedFromTheCarsTapAndEndsLoadedNotDropped() {
+        // Round 4, MUST 1: the car chooses a list whose songs take three seconds; nothing
+        // overtakes it. Its request ends `loaded` when Media3 hands its queue over, never
+        // `dropped` first, and the music is the car's tap.
+        val carGate = CountDownLatch(1)
+        server.holdOnce["getPlaylist p1"] = carGate
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(5))
+        val tapped = SystemClock.elapsedRealtime()
+        car("play/playlist/p1")
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(3))
+        carGate.countDown()
+        until("the car's list played") { inside.player.queue.current()?.id == "a0" && inside.exo.playWhenReady }
+        turns()
+        assertEquals(tapped, started())
+        val asked = sent().filter { it.first == "asked" }.map { ticketOf(it.second) }
+        assertEquals(1, asked.size)
+        assertEquals(listOf("loaded"), sent().filter { ticketOf(it.second) == asked.single() && it.first != "asked" }.map { it.first })
+    }
+
+    @Test
+    fun anInAppPlaySetsNoChoosingAndOneThatPlaysNothingEndsItsTicket() {
+        // Round 4, MUST 2: a page's PLAY being read does not make other devices hear "Busy"
+        // (no `choosing`, with the switch on or off), and a PLAY that plays nothing (the
+        // phone keeps no copy of the list) ends its ticket.
+        val pageGate = CompletableDeferred<Unit>()
+        service.beforeNamedStart = { pageGate.await() }
+        app.graph.player.play(PlayerConnection.pageArgs("playlist:nothing-kept", 0, null, "Nothing kept"))
+        settle()
+        assertEquals(null, ReflectionHelpers.getField<Long?>(side, "choosing"))
+        pageGate.complete(Unit)
+        until("the PLAY came to nothing") { ReflectionHelpers.getField<Map<Long, Any>>(side, "open").isEmpty() }
+        turns()
+        assertEquals(null, ReflectionHelpers.getField<Long?>(side, "choosing"))
+        val asked = sent().filter { it.first == "asked" }.map { ticketOf(it.second) }
+        val ended = sent().filter { it.first == "loaded" || it.first == "dropped" }
+        if (org.medianexus.music.BuildConfig.NEXUS_ONE_HOST) {
+            assertEquals(1, asked.size)
+            assertEquals(listOf("dropped" to asked.single()), ended.map { it.first to ticketOf(it.second) })
+        } else {
+            // (Switch off: an in-app PLAY opens no ticket at all, C6.)
+            assertEquals(emptyList<Long?>(), asked)
+        }
+    }
+
     @Test
     fun aMenusPlayIsTimedFromItsTapNotFromWhenItsSongsCameBack() {
+        // (An in-app PLAY carries a ticket in one-host mode only.)
+        org.junit.Assume.assumeTrue(org.medianexus.music.BuildConfig.NEXUS_ONE_HOST)
         // A menu's Play on an album: its songs take three seconds to come. The music is the tap's.
         val gate = CompletableDeferred<Unit>()
         val album = List(3) { Song(id = "m$it", title = "M $it") }

@@ -167,10 +167,15 @@ class OneHostRuleTest {
         assertEquals(at, report().long("started_at_ms"))
     }
 
+    /** The fixture's starts, by number: each its own place in the order of choices, as the
+     *  service's tickets are (round 4: a ticket whose place no longer stands is dropped). */
+    private val places = mutableMapOf<Long, Long>()
+
     /** A start asked for here and looked up: its press now, its music when [load] runs. */
     private fun asked(ticket: Long): Long {
         ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
-        side.startAsked(ticket, PlaybackPress(PlaybackPress.Kind.Start, PlaybackPress.Origin.CAR))
+        val place = Choices.take().also { places[ticket] = it }
+        side.startAsked(place, PlaybackPress(PlaybackPress.Kind.Start, PlaybackPress.Origin.CAR))
         val at = SystemClock.elapsedRealtime()
         link.wake()
         settle()
@@ -179,7 +184,7 @@ class OneHostRuleTest {
 
     private fun load(ticket: Long, list: List<Song>) {
         ShadowSystemClock.advanceBy(Duration.ofMillis(500))
-        side.startLoaded(ticket)
+        side.startLoaded(places.getValue(ticket))
         player.play(list, 0, "Fixture list")
         ShadowSystemClock.advanceBy(Duration.ofMillis(300))
         link.wake()

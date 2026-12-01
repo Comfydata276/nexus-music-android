@@ -658,9 +658,11 @@ class PlaybackService : MediaLibraryService() {
     /** A request has been handed over, or has failed. If the time allowed for the start ran
      *  out while it was being looked up, what to do about the foreground is decided now,
      *  once Media3 has done with what was handed over. */
-    private fun requestEnded(request: PlayRequests.Request<MediaSession.ControllerInfo>) {
+    private fun requestEnded(request: PlayRequests.Request<MediaSession.ControllerInfo>, failed: Boolean = false) {
         requests.end(request)
-        request.start?.let { linkSide?.startEnded(it) }
+        // (Carried out, its queue is handed to the player after this, by Media3: the start's
+        // ticket ends there, `loaded`; failed or overtaken, it ends here, `dropped`.)
+        request.start?.let { linkSide?.startEnded(it, failed) }
         if (overdue && requests.waiting == 0) main.post(deadline)
     }
 
@@ -1794,6 +1796,7 @@ class PlaybackService : MediaLibraryService() {
             val before = queueStamp
             queueStamp = stamp
             var done = false
+            if (choice != null) linkSide?.continuedHere()
             quietly {
                 val press = if (choice != null) PlaybackPress.ContinueHere
                 else PlaybackPress(PlaybackPress.Kind.Pickup, PlaybackPress.Origin.HANDOFF)
@@ -3035,10 +3038,13 @@ class PlaybackService : MediaLibraryService() {
             // takes a later one while the saved queue is waited for (a Stop, a choice), it is
             // dropped (order of choices).
             val place = if (isForPlayback) Choices.take() else null
+            // One-host mode: its own ticket, from this press to the saved queue going back in.
+            place?.let { linkSide?.resumeAsked(it) }
             return scope.future {
                 try {
-                    resumption(controller, isForPlayback, place)
+                    resumption(controller, isForPlayback, place).also { place?.let { linkSide?.startLoaded(it) } }
                 } finally {
+                    place?.let { linkSide?.ticketEnded(it) }
                     request?.let(::requestEnded)
                 }
             }
@@ -3112,13 +3118,14 @@ class PlaybackService : MediaLibraryService() {
                     val place = AppCommands.placeOf(args) { player.beginStart() }
                     // A start asked for at the tap (P34 round 3): its ticket is its place, its
                     // time the tap's, which for a menu's Play came before its lookup.
-                    linkSide?.startAsked(place, PlaybackPress(PlaybackPress.Kind.QueueEdit(AppActions.PLAY), pressOrigin(controller, caller)), AppCommands.tappedAtOf(args))
+                    // (One-host mode only, and only a report: see LinkSide.playAsked.)
+                    linkSide?.playAsked(place, AppCommands.tappedAtOf(args))
                     if (AppCommands.byPage(args)) {
-                        playPage(place, args, drawn)
+                        playPage(place, args, drawn).also { if (!it) linkSide?.ticketEnded(place) }
                     } else {
                         // A short list, sent whole: the same arrangement and song as by page.
-                        started(AppCommands.queueFor(player, args, drawn?.songs ?: AppCommands.songsOf(args), AppCommands.shuffleOf(args, ::shuffleFor), playsOffline(), ::addedDates, drawn), args.getString("source").orEmpty())
-                            ?.let { player.playFor(place, it) } ?: false
+                        (started(AppCommands.queueFor(player, args, drawn?.songs ?: AppCommands.songsOf(args), AppCommands.shuffleOf(args, ::shuffleFor), playsOffline(), ::addedDates, drawn), args.getString("source").orEmpty())
+                            ?.let { player.playFor(place, it) } ?: false).also { linkSide?.ticketEnded(place) }
                     }
                 }
                 else -> AppCommands.handle(player, customCommand, args, ::shuffleFor)
@@ -3158,6 +3165,18 @@ class PlaybackService : MediaLibraryService() {
         val era = era ?: return false
         val source = args.getString("source").orEmpty()
         era.scope.launch {
+            // (The PLAY's ticket ends whatever comes of it: `loaded` if it played, else dropped.)
+            try {
+                pagePlay(mine, args, drawn, era, source)
+            } finally {
+                linkSide?.ticketEnded(mine)
+            }
+        }
+        return true
+    }
+
+    private suspend fun pagePlay(mine: Long, args: Bundle, drawn: DrawnList?, era: Era, source: String) {
+        run {
             beforeNamedStart()
             val shuffle = AppCommands.shuffleOf(args, ::shuffleFor)
             // Read, and made into a queue, off the main thread: it is thousands of songs.
@@ -3172,11 +3191,10 @@ class PlaybackService : MediaLibraryService() {
             }
             // Something else has been chosen while this was being read (or the account has
             // gone, which overtakes every start): that stands.
-            if (!player.stands(mine) || era !== this@PlaybackService.era) return@launch
+            if (!player.stands(mine) || era !== this@PlaybackService.era) return
             // (Asks once more, at the moment of playing.)
             started(result, source)?.let { player.playFor(mine, it) }
         }
-        return true
     }
 
     /**
@@ -3299,6 +3317,7 @@ class PlaybackService : MediaLibraryService() {
      *  until this has its answer, whatever the answer is. */
     private fun <T> answer(request: PlayRequests.Request<MediaSession.ControllerInfo>, signedOut: () -> T, work: suspend (Era) -> T): ListenableFuture<T> = scope.future {
         val superseded: () -> T = { throw UnsupportedOperationException("Overtaken by a change of account") }
+        var failed = false
         try {
             ForAccount.answer(
                 now = ::eraOrNull,
@@ -3314,9 +3333,10 @@ class PlaybackService : MediaLibraryService() {
             // and would start whatever is in the player. They are this request's, and do
             // nothing.
             if (request.from.controllerVersion != MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION) requests.drop(request.from)
+            failed = true
             throw e
         } finally {
-            requestEnded(request)
+            requestEnded(request, failed)
         }
     }
 

@@ -38,6 +38,9 @@ internal class PhoneLink(
     private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
     private val noteFallback: () -> Unit = {},
+    /** A clause of the port's contract the bridge found broken (release builds: counted in
+     *  Diagnostics' local lines). */
+    private val noteContract: (String) -> Unit = {},
     /** The app's one switch (design D2 5.6): one-host mode. Off is today's steering. */
     val oneHost: Boolean = false,
     /** One-host mode: the car as last seen (design D2 4.9); handed to core raw each turn. */
@@ -694,11 +697,11 @@ internal class PhoneLink(
             oldSide.takeIf { it === player && playerTurns() }?.let { side ->
                 // The retired account's music stops before the bridge looks (brief P34, R4), and
                 // no start made under it is told.
-                if (forgetting) {
-                    side.stopHere()
-                    pendingEvents.clear()
-                }
+                if (forgetting) side.stopHere()
                 pendingEvents += side.takeEvents()
+                // A report that broke the port's contract fails the turn, the clause named
+                // (debug builds; see LinkSide.check).
+                side.takeBroken()?.let { clause -> error("port contract broken: $clause") }
                 side.capture()
             }
         } else null
@@ -734,7 +737,9 @@ internal class PhoneLink(
             if (forgetting) put("forget_host", true)
             // One-host mode: what happened here since the last turn the bridge ran, in order
             // (P34 round 3: the bridge decides which press a start belongs to).
-            if (oneHost && pendingEvents.isNotEmpty()) put("events", JsonArray(pendingEvents.toList()))
+            // (Only with a player captured: a turn with none would take the events and lose the
+            // start they make. Review of round 3, 6a.)
+            if (oneHost && capture != null && pendingEvents.isNotEmpty()) put("events", JsonArray(pendingEvents.toList()))
             if (oneHost) car()?.let { seen ->
                 put("car", buildJsonObject {
                     put("connected", seen.connected)
@@ -772,7 +777,16 @@ internal class PhoneLink(
         val out = nativeTurn(input, port)
         // The bridge ran (no ingress fault): it has taken the events, whatever follows.
         val ran = out["ingress_fault"] != JsonPrimitive(true)
-        if (ran) pendingEvents.clear()
+        if (ran && capture != null) pendingEvents.clear()
+        // (A retirement the bridge did not take is told again on the next turn, the player
+        // stopped again then: what was done in between is the retired account's too.)
+        if (forgetting && !ran) forgetHost.set(true)
+        // The bridge's own check of the port's contract: a debug build fails the turn on it, a
+        // release build counts it in Diagnostics (the bridge took the safe reading).
+        (out["contract_broken"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.forEach { clause ->
+            android.util.Log.e("NexusHost", "port contract broken (bridge): $clause")
+            if (org.medianexus.music.BuildConfig.DEBUG) error("port contract broken: $clause") else noteContract(clause)
+        }
         check(!port.failed && ran)
         // One-host mode: a turn without the player (the line away) has seen no choice; the last
         // one stands, so a press made meanwhile is told on the first turn with the player.

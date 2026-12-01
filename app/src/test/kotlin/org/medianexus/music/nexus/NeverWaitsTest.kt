@@ -379,6 +379,9 @@ class NeverWaitsTest(private val broken: Broken) {
         val inside = (services.last() as PlaybackService).inside()
         assertEquals("s2", inside.player.queue.current()?.id)
         timed("cold_start_puts_the_queue_back_and_plays", "play") {
+            // (As Media3 carries out a controller's Play: the command asked first. Round 4: a
+            // start with no press of the person's is no start of theirs, C4.)
+            inside.callback.onPlayerCommandRequest(inside.session, car, androidx.media3.common.Player.COMMAND_PLAY_PAUSE)
             inside.player.play()
             until("playing, in the foreground") { inside.exo.playWhenReady && android.inIt }
         }
@@ -681,6 +684,7 @@ class NeverWaitsTest(private val broken: Broken) {
             app.graph.watch.noNetwork()
             until("offline") { app.graph.watch.state.value.offline }
             answer(inside.callback.onGetChildren(inside.session, car, "home", 0, Int.MAX_VALUE, null))
+            inside.callback.onPlayerCommandRequest(inside.session, car, androidx.media3.common.Player.COMMAND_PLAY_PAUSE)
             inside.player.play()
             until("told to play") { inside.exo.playWhenReady }
         }

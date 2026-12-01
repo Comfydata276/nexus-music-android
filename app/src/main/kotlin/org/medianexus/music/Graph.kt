@@ -225,6 +225,7 @@ class Graph(
             speak = { words -> toasts.show(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
+            noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
             car = { car?.state?.value },
         )
     }
