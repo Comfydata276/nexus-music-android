@@ -3537,11 +3537,12 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** A song fetched ahead: its cover kept with it, so it shows in a dead spot (in the
-     *  player, the notification and the car). On fetching ahead's thread. */
+     *  player, the notification and the car). Asked on fetching ahead's thread and fetched on
+     *  the account's own scope: the next song is never held up by it (review of P28, 6). */
     private fun keepCoverAhead(songId: String) {
         val era = current ?: return
         val cover = player.songFor(songId)?.coverArt?.ifEmpty { null } ?: return
-        kotlinx.coroutines.runBlocking { era.account.covers.keepAhead(cover) }
+        era.scope.launch { era.account.covers.keepAhead(cover) }
     }
 
     private fun aheadNow() {
