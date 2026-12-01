@@ -136,6 +136,8 @@ class RecordingTest {
 
     @Test fun anUnwritableOffChoiceIsShownAndRetriedOnTheWorker() {
         val service = recording()
+        val retryClock = AtomicLong(0)
+        service.retryAfter(retryClock::get)
         val diag = service.diagnostics
         val blocked = File(folder.root, "nexus-diagnostics/choice")
         assertTrue(blocked.mkdirs())
@@ -145,6 +147,9 @@ class RecordingTest {
         waitForSetting(diag) { it.choiceWrite == ChoiceWrite.FAILED }
         assertFalse(diag.settings.value.switchedOn)
         assertTrue(blocked.deleteRecursively())
+        // The retry's five seconds, on its own clock.
+        retryClock.addAndGet(6_000_000_000L)
+        service.wake()
         waitForSetting(diag) { it.choiceWrite == ChoiceWrite.SAVED }
         assertEquals(false, recording().diagnostics.choice())
     }
@@ -305,6 +310,9 @@ class RecordingTest {
     @Test fun unavailableStorageAndFailedAppendAreCounted() {
         File(folder.root, "nexus-listening").writeText("blocks a directory")
         val service = recording()
+        // (The retry's own clock, moved on below rather than waited for: P36.)
+        val retryClock = AtomicLong(0)
+        service.retryAfter(retryClock::get)
         val scope = publish(service, 1)
         assertNotNull(service.capture(Listening.Search("fixture", 2, false)))
         runBlocking {
@@ -314,6 +322,8 @@ class RecordingTest {
         }
         File(folder.root, "nexus-listening").delete()
         now.addAndGet(6_000)
+        retryClock.addAndGet(6_000_000_000L)
+        service.wake()
         waitForPending(scope, 0)
         assertEquals(2uL, service.losses().line)
     }

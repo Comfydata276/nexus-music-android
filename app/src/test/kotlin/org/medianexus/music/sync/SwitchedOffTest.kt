@@ -79,7 +79,7 @@ class SwitchedOffTest {
     }
 
     /** Everything that would start an exchange or a save of the queue, one after another. */
-    private suspend fun everyTrigger(account: AccountGraph, settings: SettingsStore, reach: MutableStateFlow<Reach>, front: MutableStateFlow<Boolean>) {
+    private suspend fun everyTrigger(account: AccountGraph, settings: SettingsStore, reach: MutableStateFlow<Reach>, front: MutableStateFlow<Boolean>, after: Boolean = true) {
         // Start-up has had its moment; the screens come to the front.
         delay(300)
         front.value = true
@@ -103,7 +103,8 @@ class SwitchedOffTest {
         account.played("s1", 1_000_000_000L, "", report = false)
         // And it is asked outright.
         account.look()
-        delay(1_000)
+        // (A second for anything still to come; a test that waits for what does come says so.)
+        if (after) delay(1_000)
     }
 
     @Test
@@ -174,7 +175,9 @@ class SwitchedOffTest {
         val dirs = AccountDirs(folder.newFolder("data"), folder.newFolder("cache"))
         val account = account(settings, reach, front, dirs)
         try {
-            everyTrigger(account, settings, reach, front)
+            everyTrigger(account, settings, reach, front, after = false)
+            // What comes, waited for as it comes (P36).
+            kotlinx.coroutines.withTimeoutOrNull(30_000) { while (!("getPlaylists" in asked && "getPlayQueue" in asked)) delay(10) }
             assertTrue("asked of the server: $asked", "getPlaylists" in asked)
             assertTrue("asked of the server: $asked", "getPlayQueue" in asked)
         } finally {

@@ -86,16 +86,15 @@ class CarConnectionReadTest {
         val car = CarPresence { 7 }
         car.controller("auto", connected = true)
         car.listen(app)
-        org.junit.Assert.assertTrue(waitFor { Auto.asked >= 1 })
-        Thread.sleep(200)
+        // (The read taken, not only asked: P36.)
+        org.junit.Assert.assertTrue(waitFor { car.reads >= 1 })
         // The read failed: the bound Android Auto controller still decides.
         org.junit.Assert.assertTrue(car.state.value.connected)
         // Another controller connecting asks again; now Android Auto answers.
         Auto.answer = CarPresence.PROJECTION
-        val asked = Auto.asked
+        val reads = car.reads
         car.controller("auto-2", connected = true)
-        org.junit.Assert.assertTrue(waitFor { Auto.asked > asked })
-        Thread.sleep(200)
+        org.junit.Assert.assertTrue(waitFor { car.reads > reads })
         org.junit.Assert.assertTrue(car.state.value.connected)
         // An answer "not connected" now decides, controllers or not.
         Auto.answer = CarPresence.NOT_CONNECTED
@@ -120,6 +119,16 @@ class CarConnectionReadTest {
         assertEquals(2, Auto.asked)
     }
 
+    /** The later asks [CarPresence] planned (the beat, a retry), with their delays: the test
+     *  sees each delay and runs the ask itself, rather than wait it out (P36). */
+    private class Plan {
+        class Ask(val delay: Long, val task: Runnable, val future: java.util.concurrent.CompletableFuture<Unit> = java.util.concurrent.CompletableFuture())
+        val asks = java.util.concurrent.LinkedBlockingQueue<Ask>()
+        fun later(delay: Long, task: Runnable): java.util.concurrent.Future<*> = Ask(delay, task).also { asks += it }.future
+        /** The next ask planned; it must come within ten seconds. */
+        fun next(): Ask = checkNotNull(asks.poll(10, java.util.concurrent.TimeUnit.SECONDS)) { "no later ask was planned" }
+    }
+
     @Test
     fun inTheCarAndroidAutoIsAskedAgainEveryFiveSecondsAndAFailedReadChangesNothing() {
         auto()
@@ -127,18 +136,27 @@ class CarConnectionReadTest {
         Auto.asked = 0
         var now = 1_000L
         val car = CarPresence { now }
-        car.listen(app)
+        val plan = Plan()
+        car.listen(app, plan::later)
         org.junit.Assert.assertTrue(waitFor { car.state.value.connected })
-        // Android Auto stops answering (its process died): nothing changes.
+        // In the car: asked again five seconds on.
+        var beat = plan.next()
+        assertEquals(5_000L, beat.delay)
+        // Android Auto stops answering (its process died): the ask on the beat changes nothing,
+        // and the beat goes on.
         Auto.answer = -2
         val asked = Auto.asked
-        org.junit.Assert.assertTrue(waitFor(8_000) { Auto.asked > asked })
+        beat.task.run()
+        org.junit.Assert.assertTrue(Auto.asked > asked)
         org.junit.Assert.assertTrue(car.state.value.connected)
+        beat = plan.next()
+        assertEquals(5_000L, beat.delay)
         // It says "not connected", with no broadcast (it died, or the broadcast is held back):
         // read on the beat, a disconnect at the read's own time.
         Auto.answer = CarPresence.NOT_CONNECTED
         now = 9_000
-        org.junit.Assert.assertTrue(waitFor(8_000) { !car.state.value.connected })
+        beat.task.run()
+        org.junit.Assert.assertFalse(car.state.value.connected)
         assertEquals(9_000L, car.state.value.atMs)
     }
 
@@ -148,10 +166,12 @@ class CarConnectionReadTest {
         Auto.answer = CarPresence.NOT_CONNECTED
         Auto.asked = 0
         val car = CarPresence { 1 }
-        car.listen(app)
-        org.junit.Assert.assertTrue(waitFor { Auto.asked == 1 })
-        Thread.sleep(6_000)
+        val plan = Plan()
+        car.listen(app, plan::later)
+        // The first read taken, and what follows it planned: nothing at all.
+        org.junit.Assert.assertTrue(waitFor { car.reads == 1 })
         assertEquals(1, Auto.asked)
+        org.junit.Assert.assertTrue("a later ask was planned: ${plan.asks.map { it.delay }}", plan.asks.isEmpty())
     }
 
     private fun waitFor(ms: Long = 5_000, condition: () -> Boolean): Boolean {

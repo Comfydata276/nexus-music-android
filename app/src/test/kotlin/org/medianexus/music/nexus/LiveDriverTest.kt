@@ -455,12 +455,12 @@ class LiveDriverTest {
                 }))
             }.get(5, TimeUnit.SECONDS)
             assertEquals("opened", next())
-            assertEquals(setOf("configure"), delivered.poll(5, TimeUnit.SECONDS)?.keys)
-            val upgraded = deferred.poll(5, TimeUnit.SECONDS)!!
+            assertEquals(setOf("configure"), delivered.poll(EVENT_SECONDS, TimeUnit.SECONDS)?.keys)
+            val upgraded = deferred.poll(EVENT_SECONDS, TimeUnit.SECONDS)!!
             assertNull(delivered.poll(100, TimeUnit.MILLISECONDS))
             worker.submit(upgraded).get(5, TimeUnit.SECONDS)
-            assertEquals(setOf("upgraded"), delivered.poll(5, TimeUnit.SECONDS)?.keys)
-            val ready = deferred.poll(5, TimeUnit.SECONDS)!!
+            assertEquals(setOf("upgraded"), delivered.poll(EVENT_SECONDS, TimeUnit.SECONDS)?.keys)
+            val ready = deferred.poll(EVENT_SECONDS, TimeUnit.SECONDS)!!
             worker.submit {
                 live.receive(buildJsonObject {
                     put("effects", buildJsonArray {
@@ -657,7 +657,7 @@ class LiveDriverTest {
         }.get(5, TimeUnit.SECONDS)
         fun handedBack(): Pair<String, JsonObject>? {
             while (true) {
-                val event = delivered.poll(5, TimeUnit.SECONDS) ?: return null
+                val event = delivered.poll(EVENT_SECONDS, TimeUnit.SECONDS) ?: return null
                 val host = event["host"]?.jsonObject ?: continue
                 val (kind, body) = host.entries.single()
                 if (kind == "written" || kind == "not_written") return kind to body.jsonObject
@@ -677,7 +677,7 @@ class LiveDriverTest {
             val sound = """{"sound":{"seq":1,"act":77,"sounding":true,"age_ms":5,"car":false,"deliberate":false,"holding":false,"leaving":false}}"""
             grants.add(report(2, sound, by = now + 2_000, terminal = false))
             send(2)
-            assertEquals(sound, heard.poll(5, TimeUnit.SECONDS))
+            assertEquals(sound, heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
 
             // A grant whose deadline has passed is handed back unwritten.
             grants.add(report(3, sound.replace("\"seq\":1", "\"seq\":2"), by = now, terminal = false))
@@ -689,7 +689,7 @@ class LiveDriverTest {
             val leaving = sound.replace("\"seq\":1", "\"seq\":3").replace("\"leaving\":false", "\"leaving\":true")
             grants.add(report(4, leaving, by = now + 2_000, terminal = true))
             send(4)
-            assertEquals(leaving, heard.poll(5, TimeUnit.SECONDS))
+            assertEquals(leaving, heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
             assertEquals("written" to permit(4), handedBack()?.let { (kind, body) -> kind to body.getValue("permit").jsonObject })
         } finally {
             worker.submit(live::stop).get(5, TimeUnit.SECONDS)
@@ -845,7 +845,7 @@ class LiveDriverTest {
         withTimeout(8_000) { driver.liveStatus!!.first { it?.state == value } }
     }
 
-    private fun next() = wire.poll(5, TimeUnit.SECONDS)
+    private fun next() = wire.poll(EVENT_SECONDS, TimeUnit.SECONDS)
 
     private fun begin(enabled: Boolean, oneHost: Boolean = false) {
         make(enabled, oneHost)
@@ -893,6 +893,10 @@ class LiveDriverTest {
     }
 
     private companion object {
+        /** The longest a wait for something that must come may last: a hang detector, not a
+         *  measure. Five seconds ran out once with the machine loaded (P36). */
+        const val EVENT_SECONDS = 30L
+
         fun word(n: Int, seen: Long) = """{"host":{"n":$n,"device":null,"act":null,"away":false,"car":false,"seen":$seen}}"""
         const val READY = """{"ready":{"place":"01010101010101010101010101010101","places":[{"place":"01010101010101010101010101010101","device":1,"name":"Test phone","kind":"phone","speaks":[1,1]}],"revisions":{"record":0,"queue":0,"recent":0}}}"""
     }
