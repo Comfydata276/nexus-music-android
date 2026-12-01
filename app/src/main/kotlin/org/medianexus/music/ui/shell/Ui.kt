@@ -67,6 +67,12 @@ class Ui(val graph: Graph, val navigator: Navigator) {
 
     fun toast(text: String) = graph.toasts.show(text)
 
+    /** A copy of the song played next (a swipe in the queue); on the device steered or
+     *  followed when there is one. */
+    internal fun playSongNext(song: Song) {
+        if (player.playNext(listOf(song))) toast(graph.resources.getString(org.medianexus.music.R.string.playing_next))
+    }
+
     internal fun addSongToQueue(song: Song) {
         if (player.addToQueue(listOf(song))) toast(graph.resources.getString(org.medianexus.music.R.string.added_to_queue))
     }
