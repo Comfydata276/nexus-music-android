@@ -7,6 +7,8 @@ rig_image=nexus-music-android-rig
 base_image=nexus-music-android
 
 die() { echo "error: $*" >&2; exit 1; }
+# This script, as typed from the repository's top (scripts/dx, tools/instep/run).
+me="$(realpath --relative-to="$root" "$0" 2>/dev/null || basename "$0")"
 say() { echo "$*" >&2; }
 
 command -v docker >/dev/null || die "docker is not installed or not on PATH"
@@ -18,27 +20,79 @@ need_slice() {
   slice="${NEXUS_SLICE:-}"
   [ -n "$slice" ] || die "NEXUS_SLICE is not set. Every container the rig starts is named for the slice it
 belongs to (nexus-<slice>-<role>), so another engineer can tell whose it is. Say yours, e.g.:
-  NEXUS_SLICE=p36 scripts/$(basename "$0") ..."
+  NEXUS_SLICE=p36 $me ..."
   [[ "$slice" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "NEXUS_SLICE='$slice': use lower-case letters, digits and dashes (e.g. p36)"
+}
+
+# A container's name and memory, for `docker run`: nexus-<slice>-<role> and NEXUS_MEMORY (6g
+# unless told), or what DX_DOCKER_ARGS gives (a --name there must be this slice's). Sets
+# `named` and `memory`. A container of that name already there is refused, in our words, with
+# what to do: one fixed name per slice and role means a second run at once, or one a killed
+# client left behind (the container goes on without it), would otherwise meet Docker's
+# "remove that container", which can lead to killing a build that is still wanted.
+container_args() {
+  local role="$1" name="nexus-$slice-$1" given n i
+  memory=(--memory "${NEXUS_MEMORY:-6g}")
+  # shellcheck disable=SC2206
+  given=(${DX_DOCKER_ARGS:-})
+  for i in "${!given[@]}"; do
+    case "${given[$i]}" in
+      --name|--name=*)
+        n="${given[$i]#--name}"; n="${n#=}"; [ -n "$n" ] || n="${given[$((i + 1))]:-}"
+        case "$n" in "nexus-$slice-"?*) name="$n" ;; *) die "DX_DOCKER_ARGS names the container '$n', which is not this slice's (nexus-$slice-<role>); give the role with NEXUS_ROLE instead" ;; esac
+        named=() ;;
+      --memory|--memory=*|-m) memory=() ;;
+    esac
+  done
+  case " ${DX_DOCKER_ARGS:-} " in *" --name"*) ;; *) named=(--name "$name") ;; esac
+  local state
+  state="$(docker inspect -f '{{.State.Status}}, started {{.State.StartedAt}}' "$name" 2>/dev/null || true)"
+  if [ -n "$state" ]; then
+    case "$state" in
+      running*) die "a container named $name is already running ($state).
+Either another $me of slice $slice is running now, or one whose client was killed
+(a timeout, a closed terminal) is still working on without it.
+  - It is a leftover you no longer want:  docker stop $name   (it is removed as it stops)
+  - You want a second one at the same time:  NEXUS_ROLE=<another name> $me ...   (e.g. NEXUS_ROLE=${role}2)" ;;
+      *) die "a stopped container named $name is in the way ($state). Remove it:  docker rm $name" ;;
+    esac
+  fi
 }
 
 # The one Android SDK on this machine. The rig never downloads one of its own: a missing
 # link once cost 4.4 GB of disk for a private copy.
 shared_sdk="${NEXUS_SHARED_SDK:-$HOME/.cache/nexus-music-android/sdk}"
+
+# Points a cache of one's own at the shared SDK (`scripts/emu link-sdk`). Never inside the
+# shared cache itself (its sdk folder IS the shared SDK: a link there would be a loop inside
+# everyone's SDK), and never over a folder of its own (that is for its owner to remove).
+link_sdk() {
+  [ -d "$shared_sdk" ] || die "the shared Android SDK is missing: $shared_sdk"
+  if [ "$(readlink -f "$cache/sdk" 2>/dev/null)" = "$(readlink -f "$shared_sdk")" ]; then
+    say "$cache/sdk is the shared SDK already: nothing to do"; return
+  fi
+  [ "$(readlink -f "$cache")" != "$(readlink -f "$(dirname "$shared_sdk")")" ] \
+    || die "$cache is the shared cache itself: its sdk folder is the shared SDK, nothing is linked there"
+  [ ! -e "$cache/sdk" ] || [ -L "$cache/sdk" ] || die "$cache/sdk is an SDK of its own (a folder, not a link). Remove it first (rm -rf '$cache/sdk'), then run this again"
+  mkdir -p "$cache"
+  ln -sfn "$shared_sdk" "$cache/sdk"
+  say "linked $cache/sdk to the shared SDK ($shared_sdk)"
+}
+
 need_shared_sdk() {
   [ -d "$shared_sdk" ] || die "the shared Android SDK is missing: $shared_sdk
 The rig never downloads an SDK by itself. Make the shared one once, on purpose:
   mkdir -p '$shared_sdk' && NEXUS_ANDROID_CACHE='$(dirname "$shared_sdk")' scripts/dx android sdk install <package>"
   if [ ! -e "$cache/sdk" ]; then
     [ -L "$cache/sdk" ] && die "$cache/sdk is a link to nothing ($(readlink "$cache/sdk")). Link the shared SDK:
-  ln -sfn '$shared_sdk' '$cache/sdk'"
+  NEXUS_ANDROID_CACHE='$cache' scripts/emu link-sdk"
     die "there is no Android SDK at $cache/sdk. The rig never downloads a copy of its own (4 GB or more);
 link the shared one:
-  ln -sfn '$shared_sdk' '$cache/sdk'"
+  NEXUS_ANDROID_CACHE='$cache' scripts/emu link-sdk"
   fi
   [ "$(readlink -f "$cache/sdk")" = "$(readlink -f "$shared_sdk")" ] || die "$cache/sdk is an SDK of its own, not the shared one ($shared_sdk).
-Remove it and link the shared one:
-  rm -rf '$cache/sdk' && ln -sfn '$shared_sdk' '$cache/sdk'"
+Remove it, and link the shared one:
+  rm -rf '$cache/sdk' && NEXUS_ANDROID_CACHE='$cache' scripts/emu link-sdk"
 }
 
 # Build the images the first time they are needed.

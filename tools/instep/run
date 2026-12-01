@@ -13,6 +13,10 @@
 # (docker build -f ../nexus-music/docker/dev.Dockerfile -t nexus-music-dev ../nexus-music/docker).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+# Named for the slice, with a memory limit, as every container the rig starts (scripts/lib.sh).
+. "$root/scripts/lib.sh"
+need_slice
+container_args "${NEXUS_ROLE:-instep-$$}"
 windows="${NEXUS_WINDOWS_SRC:-$root/../nexus-music/src}"
 [ -f "$windows/sync.rs" ] || { echo "error: the Windows app's source isn't at $windows (set NEXUS_WINDOWS_SRC)" >&2; exit 1; }
 windows="$(cd "$windows" && pwd)"
@@ -42,7 +46,7 @@ if [ "${1:-}" = "build" ]; then
   trap 'echo "$built/release/instep"' EXIT
 fi
 # shellcheck disable=SC2086
-docker run --rm ${DX_DOCKER_ARGS:-} \
+docker run --rm "${named[@]}" "${memory[@]}" ${DX_DOCKER_ARGS:-} \
   -u "$(id -u):$(id -g)" --network host \
   -e HOME=/home/dev -e CARGO_TARGET_DIR=/target -e NEXUS_WINDOWS_SRC=/win/src \
   -v "$root":/work -v "$windows":/win/src:ro -v "$core":/win/core:ro \

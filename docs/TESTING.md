@@ -15,20 +15,32 @@ repository in `~/.cache/nexus-music-android/` (set `NEXUS_ANDROID_CACHE` to move
 Several engineers' rigs run on this machine at once. Three lines are all you need:
 
 ```sh
-export NEXUS_SLICE=p36                                   # your slice: every container is nexus-<slice>-<role>, or nexus-emu-<slice>-<device>
-ln -sfn ~/.cache/nexus-music-android/sdk "$NEXUS_ANDROID_CACHE/sdk"   # a rig of your own uses the ONE shared SDK
-scripts/emu reverse 4533 5351                            # before each case of a walk: set the forwardings, and check them
+export NEXUS_SLICE=p36                     # your slice: every container is nexus-<slice>-<role> (emulators nexus-emu-<slice>-<device>)
+export NEXUS_ANDROID_CACHE=~/.cache/nexus-music-android/experiments/nexus-p36/emulator && scripts/emu link-sdk
+                                           # a cache of your own for your emulator (its AVD), on the ONE shared SDK
+scripts/emu reverse 4533 5351              # before each case of a walk: set the forwardings, and check them
 ```
 
+- **The second line is for running an emulator.** Two slices on the shared cache would start the
+  same emulator files (AVD). With no emulator, leave `NEXUS_ANDROID_CACHE` unset: the shared
+  cache is used, and its `sdk` folder is the shared SDK itself.
+- **`scripts/emu link-sdk`** links the cache's `sdk` to the shared SDK. It refuses the shared
+  cache itself (a link there would be a loop inside everyone's SDK) and a folder of its own,
+  and it does nothing if the link is there already. Don't `ln` by hand.
+- **A second container of the same name** (a second `scripts/dx` at the same time, or one a
+  killed client left running) is refused, with the exact `docker stop nexus-<slice>-dx` for a
+  leftover, or `NEXUS_ROLE=<another name>` for a second one on purpose.
+- **`scripts/check` refuses at once without `NEXUS_SLICE`,** before any build.
+
 - **A missing slice name is refused**, by every script that starts a container (`dx`,
-  `emu`, `server`, `slowlink`, and anything that runs `dx`). Each of those containers
-  has a memory limit: `dx` 6g (`NEXUS_MEMORY`), the emulator its RAM plus 2 GB
+  `emu`, `server`, `slowlink`, `tools/instep/run`, and anything that runs `dx`). Each of those containers
+  has a memory limit: `dx` and the in-step tool's build 6g (`NEXUS_MEMORY`), the emulator its RAM plus 2 GB
   (`NEXUS_EMU_MEMORY`), the server 512m (`NEXUS_SERVER_MEMORY`), a throwaway rig container
   1g (`NEXUS_RIG_MEMORY`), the slow link 128m. A `--name` in `DX_DOCKER_ARGS` must be the
   slice's own (`nexus-<slice>-...`). Otherwise give the role with `NEXUS_ROLE` (`dx` unless
   told).
 - **The SDK is never downloaded.** If `$NEXUS_ANDROID_CACHE/sdk` is missing, is a link to
-  nothing, or is a copy of its own, every script stops and prints the `ln -sfn` above. A
+  nothing, or is a copy of its own, every script stops and says to run `scripts/emu link-sdk`. A
   system image or emulator that the shared SDK lacks is named, with the command that adds
   it to the shared SDK on purpose. A missing link once made a private 4.4 GB copy.
 - **Each emulator has its own adb server**, in its own container, on its own port (the

@@ -5,24 +5,14 @@
 #
 # Needs NEXUS_SLICE (your slice, e.g. p36): the container is nexus-<slice>-<role>, the role
 # being NEXUS_ROLE or "dx", with NEXUS_MEMORY of memory (6g unless told). A --name or
-# --memory in DX_DOCKER_ARGS is kept, if the name is this slice's.
+# --memory in DX_DOCKER_ARGS is kept, if the name is this slice's. A container of that name
+# already there is refused, with what to do (lib.sh, container_args).
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 need_slice
 need_shared_sdk
 mkdir -p "$cache/home"
-name="nexus-$slice-${NEXUS_ROLE:-dx}"; memory=(--memory "${NEXUS_MEMORY:-6g}")
-# shellcheck disable=SC2206
-given=(${DX_DOCKER_ARGS:-})
-for i in "${!given[@]}"; do
-  case "${given[$i]}" in
-    --name|--name=*)
-      n="${given[$i]#--name}"; n="${n#=}"; [ -n "$n" ] || n="${given[$((i + 1))]:-}"
-      case "$n" in "nexus-$slice-"?*) name="" ;; *) die "DX_DOCKER_ARGS names the container '$n', which is not this slice's (nexus-$slice-<role>); give the role with NEXUS_ROLE instead" ;; esac ;;
-    --memory|--memory=*|-m) memory=() ;;
-  esac
-done
-named=(); [ -z "$name" ] || named=(--name "$name")
+container_args "${NEXUS_ROLE:-dx}"
 kvm=()
 if [ -e /dev/kvm ]; then
   kvm=(--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)")

@@ -19,6 +19,8 @@ Running it
   start [--wipe]            create if needed, start, wait until it is ready to use
                             (--wipe: factory reset). Never downloads: the SDK must be the
                             shared one (a link at $NEXUS_ANDROID_CACHE/sdk)
+  link-sdk                  point NEXUS_ANDROID_CACHE's sdk at the shared SDK (a cache of your
+                            own only; refuses the shared cache itself and a folder of its own)
   reverse <port>...         forward the device's 127.0.0.1:<port> to this machine, and check
                             it is there (fails loudly if not): before each case of a walk
   stop                      shut it down
@@ -67,6 +69,9 @@ Anything else
 EOF
   exit "${1:-2}"
 }
+
+# (Needs no slice and no emulator: before either is looked at.)
+if [ "${1:-}" = "link-sdk" ]; then link_sdk; exit 0; fi
 
 dev=""
 if [ "${1:-}" = "-d" ]; then dev="${2:-}"; shift 2 || usage; fi
@@ -185,7 +190,9 @@ start() {
   local p
   for p in "$port" "$((port + 1))" "$adb_port"; do
     ! ss -ltn 2>/dev/null | grep -q -E "[:.]$p\s" \
-      || die "port $p is taken (another slice's emulator?). Choose another even port for this one: NEXUS_EMU_PORT=<5554 to 5584>"
+      || die "port $p is taken (another slice's emulator?). Choose another even port for this one,
+NEXUS_EMU_PORT=<5554 to 5584>, AND a cache of your own (NEXUS_ANDROID_CACHE=<a folder of yours>,
+then scripts/emu link-sdk): on the same cache two slices would start the same emulator files (AVD)"
   done
   need_rig_image
   # Leave room for the others on this machine: refuse to start into too little memory.

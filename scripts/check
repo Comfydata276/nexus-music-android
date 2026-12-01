@@ -7,6 +7,8 @@
 #   scripts/check            the three checks
 #   scripts/check --release  also the shrunk release build, and its size
 set -euo pipefail
+# First of all: every container is named for its slice (docs/TESTING.md, "Sharing the machine").
+[ -n "${NEXUS_SLICE:-}" ] || { echo "scripts/check: NEXUS_SLICE is not set. Say your slice first, e.g.: NEXUS_SLICE=p36 scripts/check" >&2; exit 2; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
