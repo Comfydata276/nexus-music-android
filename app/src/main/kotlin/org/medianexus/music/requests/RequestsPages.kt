@@ -143,6 +143,9 @@ class RequestsPages internal constructor(
 
     suspend fun search(query: String, soFar: (Outside) -> Unit = {}): Found<Outside> = searchShowing(query) { soFar(it.value) }
 
+    /** Requests are to be checked again now: a search was told they are switched off. */
+    fun recheck() = router.refresh()
+
     suspend fun searchShowing(query: String, soFar: (Found.Got<Outside>) -> Unit): Found<Outside> =
         page { at, place -> Core.pageSearch(at, place, query) { if (current(at)) soFar(Found.Got(it, at.connection)) } }
 

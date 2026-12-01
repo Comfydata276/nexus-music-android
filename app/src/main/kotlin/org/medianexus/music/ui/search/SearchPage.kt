@@ -268,7 +268,7 @@ fun SearchPage() {
                             style = Theme.type.body.copy(color = Theme.colors.muted),
                         )
                     }
-                    notInYourLibrary(beyond, chosen, columns, ruled = !view.isEmpty, asker = asker, onShowAllSongs = { kind = SearchKind.SONGS.ordinal })
+                    notInYourLibrary(beyond, chosen, columns, ruled = !view.isEmpty, asker = asker, onShowAllSongs = { kind = SearchKind.SONGS.ordinal }, onTryAgain = { outside?.again() })
                 }
             }
         }

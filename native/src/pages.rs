@@ -156,22 +156,31 @@ impl<'a> Asking<'a> {
     fn of(connection: &'a Connection, operation: u64) -> Result<Self, String> {
         // (The public services too are asked as this account's doing: nothing they answer
         // can send a request on to its music server.)
-        let home = connection.home.as_deref();
-        let listenbrainz = || ListenBrainz::new(Host::new(Whose::Operation(operation), Line::ListenBrainz).at_home(home));
-        Ok(Asking {
-            lidarr: connection.request_lidarr(operation)?,
-            musicbrainz: musicbrainz().over(Host::new(Whose::Operation(operation), Line::MusicBrainz).at_home(home), listenbrainz()),
-            listenbrainz: listenbrainz(),
-        })
+        let (musicbrainz, listenbrainz) = Self::public(connection, operation);
+        Ok(Asking { lidarr: connection.request_lidarr(operation)?, musicbrainz, listenbrainz })
     }
 
     fn services(&self) -> Services<'_> {
         Services { lidarr: self.lidarr.as_ref(), musicbrainz: &self.musicbrainz, listenbrainz: &self.listenbrainz }
     }
+
+    /// MusicBrainz and ListenBrainz as an operation asks them, without its Lidarr.
+    fn public(connection: &Connection, operation: u64) -> (MusicBrainz, ListenBrainz) {
+        let home = connection.home.as_deref();
+        let listenbrainz = || ListenBrainz::new(Host::new(Whose::Operation(operation), Line::ListenBrainz).at_home(home));
+        (musicbrainz().over(Host::new(Whose::Operation(operation), Line::MusicBrainz).at_home(home), listenbrainz()), listenbrainz())
+    }
 }
 
 fn asked_for(connection: &Connection, operation: u64, place: &Place) -> Vec<Asked> {
     crate::nexus_requests::asked_history(
+        &crate::nexus_requests::backend(&connection.nexus, operation), place.library().as_ref(),
+    ).unwrap_or_default()
+}
+
+/// The same for a search: one try, not a wait for the server's turn.
+fn asked_for_search(connection: &Connection, operation: u64, place: &Place) -> Vec<Asked> {
+    crate::nexus_requests::asked_history_once(
         &crate::nexus_requests::backend(&connection.nexus, operation), place.library().as_ref(),
     ).unwrap_or_default()
 }
@@ -198,27 +207,63 @@ struct PageIn {
 }
 
 /// `requests::search`: songs, artists and albums beyond the library. What has been found so
-/// far is handed up each time more of it is known (`CoreHttp.published`); all of it is the
-/// answer.
+/// far is handed up each time more of it is known (`CoreHttp.published`); all of it, with
+/// what to offer if a lookup failed ([`Searched`]), is the answer.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_pageSearch<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
     call_private(env, input, |given: PageIn| {
         let _during = During::new(given.operation);
         let place = place(given.place)?;
-        let asking = match Asking::of(&given.lidarr, given.operation) {
-            Ok(asking) => asking,
-            Err(why) => return Ok(outcome(Err(why))),
-        };
         let operation = given.operation;
+        // The search's own client, kept as itself: after the search, its last lasting
+        // refusal says whether trying again could help.
+        let lidarr = crate::nexus_requests::backend(&given.lidarr.nexus, operation);
+        let (musicbrainz, listenbrainz) = Asking::public(&given.lidarr, operation);
+        let services = Services { lidarr: &lidarr, musicbrainz: &musicbrainz, listenbrainz: &listenbrainz };
         let mut publish = |so_far: requests::Outside| {
             if let Ok(bytes) = serde_json::to_vec(&so_far) {
                 wire::publish(operation, &bytes);
             }
         };
         let asked = std::sync::OnceLock::new();
-        let asked = || asked.get_or_init(|| asked_for(&given.lidarr, operation, &place)).clone();
-        Ok(found(requests::search(asking.services(), &|| place.library(), &place.offers(given.lidarr.connection), &|| place.singles(), &asked, &given.what, &mut publish)))
+        let asked = || asked.get_or_init(|| asked_for_search(&given.lidarr, operation, &place)).clone();
+        let found = requests::search(services, &|| place.library(), &place.offers(given.lidarr.connection), &|| place.singles(), &asked, &given.what, &mut publish);
+        Ok(self::found(found.map(|found| Searched::of(found, lidarr.last_refusal()))))
     })
+}
+
+/// A finished search as the page shows it (Windows' `search_extras`): what was found, and,
+/// when a lookup failed, whether "Try again" could help. A lasting refusal is said for what
+/// it is, with nothing to try again; requests switched off or Lidarr not set up say what the
+/// Requests page says (`off`), and the page checks requests again.
+#[derive(Serialize)]
+struct Searched {
+    #[serde(flatten)]
+    found: requests::Outside,
+    retry: bool,
+    off: bool,
+}
+
+impl Searched {
+    fn of(mut found: requests::Outside, refusal: Option<nexus_core::nexus::requests::Refusal>) -> Self {
+        use nexus_core::nexus::requests::{self as nexus, Refusal};
+        match refusal.filter(|_| found.failed) {
+            Some(Refusal::SwitchedOff | Refusal::LidarrNotSetUp) => {
+                found.note = nexus::APP_DISABLED.into();
+                Searched { found, retry: false, off: true }
+            }
+            Some(reason @ (Refusal::LidarrNoProfiles | Refusal::LidarrSinglesProfileNoNumber | Refusal::LidarrSoundtracksProfileNoNumber
+                | Refusal::LidarrBehindSignIn | Refusal::LidarrSignInRejected | Refusal::LidarrKeyRefused | Refusal::LidarrUnrecognized
+                | Refusal::Incompatible | Refusal::NotAllowed | Refusal::NotSignedIn | Refusal::StartAgain)) => {
+                found.note = reason.app_sentence().into_owned();
+                Searched { found, retry: false, off: false }
+            }
+            _ => {
+                let retry = found.failed;
+                Searched { found, retry, off: false }
+            }
+        }
+    }
 }
 
 /// `requests::artist`: an artist as the wider world knows them.
@@ -442,4 +487,55 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_discoverKept<'l>(env:
         let have = place(given.place)?.library().artist_names();
         Ok(Suggested { fresh: kept.fresh(given.now), shown: kept.clone().shown(&have), kept, changed })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Searched;
+    use nexus_core::nexus::requests::{self as nexus, Refusal};
+    use nexus_core::requests::{COULD_NOT_LOOK, Outside, PARTLY_LOOKED};
+
+    fn failed(note: &str) -> Outside {
+        Outside { note: note.into(), failed: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_failed_search_offers_to_try_again_unless_the_refusal_lasts() {
+        // Failed or ran out of time (busy, Lidarr slow or down): try again.
+        for refusal in [None, Some(Refusal::LidarrUnavailable)] {
+            let searched = Searched::of(failed(COULD_NOT_LOOK), refusal);
+            assert!(searched.retry && !searched.off);
+            assert_eq!(searched.found.note, COULD_NOT_LOOK);
+        }
+        let partly = Searched::of(failed(PARTLY_LOOKED), None);
+        assert!(partly.retry);
+        assert_eq!(partly.found.note, PARTLY_LOOKED);
+        // Switched off, or Lidarr not set up: the Requests page's words, nothing to try again.
+        for refusal in [Refusal::SwitchedOff, Refusal::LidarrNotSetUp] {
+            let searched = Searched::of(failed(COULD_NOT_LOOK), Some(refusal));
+            assert!(!searched.retry && searched.off);
+            assert_eq!(searched.found.note, nexus::APP_DISABLED);
+        }
+        // A refusal that trying again won't change: said in core's words, nothing to try again.
+        let key = Searched::of(failed(COULD_NOT_LOOK), Some(Refusal::LidarrKeyRefused));
+        assert!(!key.retry && !key.off);
+        assert_eq!(key.found.note, Refusal::LidarrKeyRefused.app_sentence());
+        // Words the server turns down are said as they are, with nothing to try again.
+        let words = Searched::of(Outside { note: nexus::SEARCH_WORDS_REFUSED.into(), ..Default::default() }, None);
+        assert!(!words.retry && !words.off);
+        assert_eq!(words.found.note, nexus::SEARCH_WORDS_REFUSED);
+        // A search that ran its course is as it was, whatever was refused earlier.
+        let whole = Searched::of(Outside { note: "Nothing else was found beyond your library.".into(), ..Default::default() }, Some(Refusal::SwitchedOff));
+        assert!(!whole.retry && !whole.off);
+        assert_eq!(whole.found.note, "Nothing else was found beyond your library.");
+    }
+
+    #[test]
+    fn the_answer_carries_what_was_found_and_whether_to_try_again() {
+        let value = serde_json::to_value(Searched::of(failed(PARTLY_LOOKED), None)).unwrap();
+        assert_eq!(value["note"], PARTLY_LOOKED);
+        assert_eq!(value["failed"], true);
+        assert_eq!(value["retry"], true);
+        assert_eq!(value["off"], false);
+    }
 }

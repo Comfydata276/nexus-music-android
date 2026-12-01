@@ -233,7 +233,21 @@ pub(crate) fn cancel(
 pub(crate) fn asked_history(
     client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library,
 ) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
-    client.asked_history().map(|rows| rows.into_iter().map(|row| {
+    asked_rows(client.asked_history(), library)
+}
+
+/// The same with one try: for a search, whose "requested" marks are not worth waiting for
+/// the server's turn (Windows' `asked_history_once`).
+pub(crate) fn asked_history_once(
+    client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library,
+) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
+    asked_rows(client.asked_history_once(), library)
+}
+
+fn asked_rows(
+    rows: Result<Vec<requests::AskedRelease>, RequestError>, library: &dyn nexus_core::requests::Library,
+) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
+    rows.map(|rows| rows.into_iter().map(|row| {
         let at = i64::try_from(row.asked_ms / 1_000).unwrap_or(i64::MAX);
         let (arrived, library_album, cover) = library.same_album(&row.title, &row.artist)
             .map_or((0, String::new(), row.cover), |(album, cover)| (at.max(1), album, cover));

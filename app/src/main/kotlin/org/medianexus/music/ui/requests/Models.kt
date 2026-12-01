@@ -39,13 +39,16 @@ class OutsideSearch(
      *  back with anything pressed in it. */
     data class State(val query: String = "", val found: Outside? = null, val done: Boolean = false, val why: String? = null, val connection: Long = 0) {
         val looking: Boolean get() = query.isNotEmpty() && !done
+
+        /** Finished, and every lookup worked: the only look kept and shown again as it is. */
+        val whole: Boolean get() = done && why == null && found?.failed != true
     }
 
     /** The words to look for, and which ask of them this is ([again] asks once more). */
     private data class Ask(val query: String, val serial: Int = 0)
 
     private val typed = MutableStateFlow(Ask(kept?.query.orEmpty()))
-    private val now = MutableStateFlow(kept?.takeIf { it.done } ?: State())
+    private val now = MutableStateFlow(kept?.takeIf { it.whole } ?: State())
     val state: StateFlow<State> = now.asStateFlow()
 
     /** Which look is the current one: a number of its own each time. */
@@ -60,7 +63,7 @@ class OutsideSearch(
     }
 
     /** Looks again for the same words, what was found staying on show meanwhile: something
-     *  has been asked for, and the page is to say so ("Requested"). */
+     *  has been asked for, and the page is to say so ("Requested"); or "Try again". */
     fun again() {
         val ask = typed.value
         if (ask.query.isEmpty()) return
@@ -77,8 +80,9 @@ class OutsideSearch(
                 now.value = State()
                 return@collectLatest
             }
-            // (Back on the page, with the same words: what was found stands.)
-            if (now.value.query == query && now.value.done) return@collectLatest
+            // (Back on the page, with the same words: what was found stands, if all of it
+            // could be looked up.)
+            if (now.value.query == query && now.value.whole) return@collectLatest
             if (ask.serial == 0) delay(waitMillis)
             look(query)
         }
@@ -86,8 +90,9 @@ class OutsideSearch(
 
     private suspend fun look(query: String) {
         val mine = looks.incrementAndGet()
-        // (Looked for again: what is on show stays until more is known.)
-        now.update { if (it.query == query) it.copy(done = false, why = null) else State(query) }
+        // (Looked for again: what is on show stays until more is known; a failed look's
+        // words don't.)
+        now.update { if (it.query == query) it.copy(done = false, why = null, found = it.found?.takeUnless { found -> found.failed }) else State(query) }
         try {
             val found = find(query) { soFar ->
                 if (looks.get() == mine) now.update { if (it.query == query && !it.done) it.copy(found = soFar.value, connection = soFar.connection) else it }
