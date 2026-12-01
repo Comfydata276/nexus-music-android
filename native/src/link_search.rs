@@ -230,7 +230,8 @@ impl World {
     }
 
     fn press(&mut self, press: Press) {
-        if !self.sim.has_song {
+        // Signed out (Sign out tapped, no account named yet): the app starts nothing (R4).
+        if !self.sim.has_song || self.mode == Mode::Rule && self.account.is_none() {
             return;
         }
         let at = self.now;
@@ -384,7 +385,8 @@ impl World {
                 }
             }
             Step::CallEnd => {
-                if self.sim.paused_by_call && self.sim.has_song {
+                // (Signed out, the app starts nothing, a call's end included: R4.)
+                if self.sim.paused_by_call && self.sim.has_song && !(self.mode == Mode::Rule && self.account.is_none()) {
                     self.sim.paused_by_call = false;
                     self.by_itself(true);
                 }
@@ -516,6 +518,8 @@ impl World {
                 if report["sounding"].as_bool() != Some(self.sim.sounding) {
                     return Some("R2: the report's sounding is not the player's");
                 }
+            } else if report["sounding"].as_bool() == Some(true) {
+                return Some("R2: the report says sounding with the player stopped");
             }
         }
         None
@@ -586,14 +590,14 @@ fn print(mode: Mode, ran: u64, found: &Found) {
 #[test]
 #[ignore = "P34: run by hand to show what the search finds with the app as it was at d4e5bae"]
 fn the_search_on_the_app_as_it_was() {
-    let (ran, found) = search(Mode::Head, 4_000, 30, std::time::Duration::from_secs(60));
+    let (ran, found) = search(Mode::Head, 20_000, 40, std::time::Duration::from_secs(60));
     print(Mode::Head, ran, &found);
     assert!(!found.is_empty());
 }
 
 #[test]
 fn the_search_finds_nothing_with_the_rule() {
-    let (ran, found) = search(Mode::Rule, 4_000, 30, std::time::Duration::from_secs(60));
+    let (ran, found) = search(Mode::Rule, 20_000, 40, std::time::Duration::from_secs(60));
     print(Mode::Rule, ran, &found);
     assert!(found.is_empty(), "the rule is broken: see the shortest sequences above");
 }
