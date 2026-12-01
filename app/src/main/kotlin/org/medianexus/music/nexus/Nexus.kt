@@ -171,7 +171,7 @@ class Nexus internal constructor(
     private val features = mutableMapOf<Long, FeatureFlight>()
     private val featureResults = mutableMapOf<Long, String>()
     private val featureNumbers = java.util.concurrent.atomic.AtomicLong()
-    private val requestsDoor = RequestsDoor()
+    internal val requestsDoor = RequestsDoor()
     private val clock = liveUse?.let { SharingClock(elapsed) }
     private data class ScopedClock(val scope: AppScope, val sample: SharingClock.Sample)
     @Volatile private var sharingClock: ScopedClock? = null
@@ -535,8 +535,8 @@ class Nexus internal constructor(
     internal fun featureOnline(scope: AppScope): Boolean =
         !stopped.get() && !offlineNow() && appSession.value?.let { it.scope == scope && it.verified && !it.offline } == true
 
-    /** A requests call, through [RequestsDoor]: a search's two lookups go together; what
-     *  doesn't go to Lidarr is never held behind them. */
+    /** A requests call, through [RequestsDoor]: two at once, a change ahead of waiting
+     *  reads, so requests never crowd core's app calls (sharing keeps its own). */
     internal suspend fun postRequest(endpoint: FeatureEndpoint, body: String): FeatureResult =
         requestsDoor.through(body) {
             postFeature(endpoint.scope, FeaturePost("/nexus/api/requests", body), endpoint::active)

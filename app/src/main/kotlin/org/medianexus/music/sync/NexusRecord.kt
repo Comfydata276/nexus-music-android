@@ -32,6 +32,10 @@ import org.medianexus.music.store.Account
 import org.medianexus.music.store.Added
 import org.medianexus.music.store.SettingsStore
 
+/** Sharing posts (the shared record and the saved queue) in flight at once: of core's app
+ *  calls in flight, what requests leave them (see `RequestsDoor`). */
+internal const val SHARING_POSTS = 2
+
 /** Runs the local record turns and the authenticated record traffic for one account. */
 internal class NexusRecord(
     private val account: Account,
@@ -49,7 +53,7 @@ internal class NexusRecord(
     // overtaking the checked pages of a read, which would force storage to reopen
     // and replay the journal. The HTTP write itself can still proceed.
     private val replicaRead = Mutex()
-    private val sharingPosts = Semaphore(2)
+    private val sharingPosts = Semaphore(SHARING_POSTS)
     private val send = Channel<Unit>(Channel.CONFLATED)
     private var shown: Shown? = null
     private val waiting = MutableStateFlow<String?>(null)

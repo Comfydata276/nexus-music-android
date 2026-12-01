@@ -157,11 +157,13 @@ class RequestsPages internal constructor(
     suspend fun searchShowing(query: String, soFar: (Found.Got<Outside>) -> Unit): Found<Outside> =
         page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageSearch(at, place, query) { if (current(at)) soFar(Found.Got(it, at.connection)) } }
 
-    suspend fun artist(id: String): Found<OutsideArtist> = page { at, place -> Core.pageArtist(at, place, id) }
+    // (These pages don't ask again by themselves, so a failure says "couldn't look", with
+    // Try again, never "…will retry". The list of what's on its way does: every 30 s.)
+    suspend fun artist(id: String): Found<OutsideArtist> = page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtist(at, place, id) }
 
-    suspend fun popular(id: String, name: String): Found<Popular> = page { at, place -> Core.pageArtistPopular(at, place, id, name) }
+    suspend fun popular(id: String, name: String): Found<Popular> = page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtistPopular(at, place, id, name) }
 
-    suspend fun album(id: String): Found<AlbumPage> = page { at, place -> Core.pageAlbum(at, place, id) }
+    suspend fun album(id: String): Found<AlbumPage> = page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageAlbum(at, place, id) }
 
     suspend fun onTheirWay(): Found<Waiting> {
         var asked: LidarrAt? = null

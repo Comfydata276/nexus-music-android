@@ -3,15 +3,21 @@ package org.medianexus.music.nexus
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import mockwebserver3.MockResponse
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import mockwebserver3.RecordedRequest
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
@@ -25,9 +31,10 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
- * A search's two Lidarr lookups go to the Nexus server together, as Windows' do, and the
- * reads that go to Lidarr go two at a time from this device (the server's `READS_AT_LIDARR`);
- * what does not go to Lidarr is never held behind them (P33).
+ * Requests through the real bridge and driver, against the stand-in backend: a search's two
+ * lookups go to the server together; requests never hold more than two of core's app calls
+ * in flight, so with two lookups held and two other app calls out (as sharing's posts), a
+ * Request waits at the door and goes, never refused on the phone (P33, review MUST).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
@@ -71,14 +78,18 @@ class RequestsSideBySideTest {
         Regex("\"ask\"\\s*:\\s*\"([a-z_]+)\"").find(request.body?.utf8().orEmpty())?.groupValues?.get(1)
 
     @Test
-    fun aSearchsTwoLookupsGoTogetherAndOnlyLidarrReadsWaitTheirTurn() {
+    fun aSearchsTwoLookupsGoTogetherARequestWaitsItsTurnAndNothingIsRefusedOnThePhone() {
         val graph = app.graph
         standIn.signIn(app)
         val person = until { graph.nexus?.appSession?.value?.takeIf { it.verified }?.scope?.person }
         val lookups = CopyOnWriteArrayList<String>()
-        val others = CopyOnWriteArrayList<String>()
+        val begins = CopyOnWriteArrayList<String>()
+        val statusBody = AtomicReference<String>()
+        val holdStatus = AtomicBoolean()
+        val heldStatus = CountDownLatch(2)
         val bothIn = CountDownLatch(2)
-        val letGo = CountDownLatch(1)
+        val letLookupsGo = CountDownLatch(1)
+        val letOthersGo = CountDownLatch(1)
         standIn.answer = { request ->
             if (request.url.encodedPath == "/nexus/api/requests") {
                 when (val ask = ask(request)) {
@@ -86,34 +97,64 @@ class RequestsSideBySideTest {
                         lookups += ask
                         bothIn.countDown()
                         // (Held: as Lidarr holds a term it has not looked up before.)
-                        letGo.await(20, TimeUnit.SECONDS)
+                        letLookupsGo.await(20, TimeUnit.SECONDS)
                         standIn.feature("requests_ready")
                     }
-                    else -> {
-                        others += ask.orEmpty()
+                    "status" -> {
+                        statusBody.compareAndSet(null, request.body?.utf8())
+                        if (holdStatus.get()) {
+                            heldStatus.countDown()
+                            letOthersGo.await(20, TimeUnit.SECONDS)
+                        }
                         standIn.feature("requests_ready")
                     }
+                    "begin" -> {
+                        begins += ask
+                        standIn.feature("batch_begun")
+                    }
+                    else -> standIn.feature("requests_ready")
                 }
             } else standIn.there(request)
         }
         graph.resumed.value = true
-        until { graph.requestsRouter.forPerson(person) }
+        val endpoint = until { graph.requestsRouter.forPerson(person) }
         val pages = until { graph.accounts.state.value?.requestsPages }
+        val nexus = graph.nexus!!
+        val door = nexus.requestsDoor
+        // A requests call as the phone writes it, to hold two of core's app calls with (they go
+        // past the door, as sharing's posts do).
+        runBlocking { Core.nexusRequestsStatus(endpoint, "server") }
+        val body = until { statusBody.get() }
         runBlocking {
             val first = async(Dispatchers.IO) { pages.search("iron kite") }
-            // Both of the first search's lookups reach the server while the other is held.
-            val both = bothIn.await(10, TimeUnit.SECONDS)
-            assertTrue("the second lookup waited for the first: $lookups; others $others; " +
-                "the search ${if (first.isCompleted) "ended: " + first.getCompleted() else "still going"}; asked ${standIn.asked.toList()}", both)
-            // A second search's lookups wait: two at Lidarr is this device's share.
+            // Both of the search's lookups reach the server while the other is held.
+            assertTrue("the second lookup waited for the first: $lookups", bothIn.await(10, TimeUnit.SECONDS))
+            // Two more app calls out, past the door: all four of core's places taken.
+            holdStatus.set(true)
+            val others = List(2) { async(Dispatchers.IO) { nexus.postFeature(endpoint.scope, FeaturePost("/nexus/api/requests", body), endpoint::active) } }
+            assertTrue("the two other calls are out", heldStatus.await(10, TimeUnit.SECONDS))
+            // A Request now waits at the door: it is not sent as a fifth, which core refuses.
+            val request = async(Dispatchers.IO) {
+                Core.nexusRequest(endpoint, "batch_begin") {
+                    put("request", 5L)
+                    put("singles", false)
+                    put("lines", JsonArray(listOf(buildJsonObject { put("artist", "Marrow Lake"); put("album", "Iron Kite"); put("song", "Tin Lantern") })))
+                }
+            }
+            until { door.waiting().takeIf { it == 1 } }
+            // A second search's lookups wait behind it.
             val second = async(Dispatchers.IO) { pages.search("saltwater hours") }
-            Thread.sleep(1_000)
-            assertEquals("a third Lidarr read went out beside two held: $lookups", 2, lookups.size)
-            // What doesn't go to Lidarr is not held behind them.
-            val status = async(Dispatchers.IO) { Core.nexusRequestsStatus(graph.requestsRouter.forPerson(person)!!, "server") }
-            withTimeout(10_000) { status.await() }
-            assertTrue("the status check went out: $others", "status" in others)
-            letGo.countDown()
+            until { door.waiting().takeIf { it == 3 } }
+            assertEquals("no third lookup went out beside two held: $lookups", 2, lookups.size)
+            assertTrue("the Request waits, unsent: $begins", begins.isEmpty())
+            assertFalse(request.isCompleted)
+            // A lookup ends: the Request goes first, and is begun.
+            letLookupsGo.countDown()
+            val answer = withTimeout(30_000) { request.await() }
+            assertEquals("the Request was begun, not refused on the phone: $answer", JsonPrimitive(9), answer["job"])
+            assertEquals(1, begins.size)
+            letOthersGo.countDown()
+            others.forEach { assertTrue("an app call out beside them went through: ${it.await()}", withTimeout(30_000) { it.await() } is FeatureResult.Checked) }
             withTimeout(60_000) { first.await(); second.await() }
             assertTrue("the second search's lookups went out once there was room: $lookups", lookups.size >= 4)
         }

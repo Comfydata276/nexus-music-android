@@ -68,6 +68,16 @@ pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_>
     )
 }
 
+/// Every call core's requests client sends, by the name it goes by on the wire ("ask"). The
+/// phone's door (`RequestsDoor`) holds each as a change or a read; its test checks that every
+/// one of these is named there. Kept true by `every_call_core_sends_is_named` (an exhaustive
+/// match: a call core adds does not build until it is named here).
+pub(crate) const ASK_NAMES: [&str; 17] = [
+    "status", "find_releases", "find_any", "find_artists", "tracked", "artist_numbers", "known_artist",
+    "albums_of", "releases_of", "listed", "busy", "pending", "asked_history", "batch_lines",
+    "resolve_batch_line", "begin", "after",
+];
+
 /// What a pause says once the operation's sends have ended: `Some(failure)` for a transport
 /// failure (that failure: never "stopped" unless the app stopped it), `Some(None)` for an
 /// expired offer (no wait: the next send says it). `None` while nothing has ended.
@@ -223,6 +233,71 @@ fn run(given: In) -> Result<Value, RequestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No wildcard: a call core adds does not build here until it is named (and the door's
+    /// test then fails until the door names it too).
+    fn ask_of(call: &requests::Call) -> &'static str {
+        use requests::Call;
+        match call {
+            Call::Status => "status",
+            Call::FindReleases { .. } => "find_releases",
+            Call::FindAny { .. } => "find_any",
+            Call::FindArtists { .. } => "find_artists",
+            Call::Tracked { .. } => "tracked",
+            Call::ArtistNumbers { .. } => "artist_numbers",
+            Call::KnownArtist { .. } => "known_artist",
+            Call::AlbumsOf { .. } => "albums_of",
+            Call::ReleasesOf { .. } => "releases_of",
+            Call::Listed { .. } => "listed",
+            Call::Busy { .. } => "busy",
+            Call::Pending { .. } => "pending",
+            Call::AskedHistory { .. } => "asked_history",
+            Call::BatchLines { .. } => "batch_lines",
+            Call::ResolveBatchLine { .. } => "resolve_batch_line",
+            Call::Begin { .. } => "begin",
+            Call::After { .. } => "after",
+        }
+    }
+
+    #[test]
+    fn every_call_core_sends_is_named() {
+        use requests::{Call, Change, LidarrNumber, MusicBrainzId, OfferName, Search};
+        let id = || MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000101").unwrap();
+        let search = || Search::new("iron kite").unwrap();
+        let number = || LidarrNumber::new(7).unwrap();
+        let job = || JobId(std::num::NonZeroU64::new(9).unwrap());
+        let calls = [
+            Call::Status,
+            Call::FindReleases { search: search(), after: None },
+            Call::FindAny { search: search(), after: None },
+            Call::FindArtists { search: search(), after: None },
+            Call::Tracked { after: None },
+            Call::ArtistNumbers { after: None },
+            Call::KnownArtist { artist: id() },
+            Call::AlbumsOf { artist: number(), after: None },
+            Call::ReleasesOf { artist: number(), after: None },
+            Call::Listed { artist: number(), after: None },
+            Call::Busy { artists: vec![number()] },
+            Call::Pending { after: None },
+            Call::AskedHistory { after: None },
+            Call::BatchLines { job: job(), after: None },
+            Call::ResolveBatchLine { job: job(), index: 0, release: None },
+            Call::Begin { request_id: RequestId::new(1).unwrap(), change: Change::Request { offer: OfferName(id()) } },
+            Call::After { job: job() },
+        ];
+        let mut named = Vec::new();
+        for call in calls {
+            let name = ask_of(&call);
+            // The name is the one core writes on the wire for it, and reads back.
+            let head = nexus_core::nexus::account::RequestHead { speaks: nexus_core::nexus::account::SPEAKS, restore: 1 };
+            let body = requests::write_call(&requests::Message { head, call }).unwrap();
+            let wire: Value = serde_json::from_slice(body.bytes()).unwrap();
+            assert_eq!(wire["call"]["ask"], name);
+            assert!(requests::read_call(body.bytes()).is_ok(), "{name}");
+            named.push(name);
+        }
+        assert_eq!(named, ASK_NAMES);
+    }
 
     #[test]
     fn a_pause_after_a_failure_says_that_failure_not_stopped() {

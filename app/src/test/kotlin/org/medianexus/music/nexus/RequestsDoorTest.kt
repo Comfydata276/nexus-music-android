@@ -6,46 +6,91 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.medianexus.music.core.Core
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RequestsDoorTest {
     private fun call(ask: String) = """{"head":{"speaks":[1,1],"restore":1},"call":{"ask":"$ask","search":"iron kite","after":null}}"""
 
     @Test
-    fun theCallsAnsweredFromLidarrAreTheServersReadsAndNothingElse() {
-        for (ask in listOf("find_releases", "find_any", "find_artists", "tracked", "artist_numbers", "known_artist", "albums_of", "releases_of", "listed", "busy", "pending")) {
-            assertTrue(ask, RequestsDoor.goesToLidarr(call(ask)))
-        }
-        for (ask in listOf("status", "asked_history", "batch_lines", "resolve_batch_line", "begin", "after")) {
-            assertFalse(ask, RequestsDoor.goesToLidarr(call(ask)))
-        }
-        // One that can't be read waits its turn rather than crowd the server's line.
-        assertTrue(RequestsDoor.goesToLidarr("not json"))
-        assertTrue(RequestsDoor.goesToLidarr("""{"call":{}}"""))
+    fun everyCallCoreSendsIsAChangeOrAReadOnPurpose() {
+        // Core's own list of what it sends (native: an exhaustive match over its `Call`).
+        val core = Core.say("requests.calls").split(',').toSet()
+        assertEquals(17, core.size)
+        assertEquals("every call core sends is named in the door, and nothing else", core, RequestsDoor.CHANGES + RequestsDoor.READS)
+        assertTrue(RequestsDoor.CHANGES.intersect(RequestsDoor.READS).isEmpty())
+        for (ask in RequestsDoor.CHANGES) assertEquals(ask, RequestsDoor.Kind.CHANGE, RequestsDoor.kindOf(call(ask)))
+        for (ask in RequestsDoor.READS) assertEquals(ask, RequestsDoor.Kind.READ, RequestsDoor.kindOf(call(ask)))
+        // One it can't read, or doesn't know, takes its turn as a read.
+        assertEquals(RequestsDoor.Kind.READ, RequestsDoor.kindOf("not json"))
+        assertEquals(RequestsDoor.Kind.READ, RequestsDoor.kindOf(call("something_new")))
     }
 
     @Test
-    fun twoLidarrReadsGoTogetherAThirdWaitsAndNothingElseWaits() = runTest {
+    fun requestsAndSharingTogetherStayWithinCoresAppCalls() {
+        assertTrue(
+            "requests ${RequestsDoor.PLACES} + sharing ${org.medianexus.music.sync.SHARING_POSTS} > core's ${RequestsDoor.CORE_APP_FLIGHT_MAX}",
+            RequestsDoor.PLACES + org.medianexus.music.sync.SHARING_POSTS <= RequestsDoor.CORE_APP_FLIGHT_MAX,
+        )
+    }
+
+    @Test
+    fun twoAtOnceInAllAChangeGoesAheadOfWaitingReadsAndEachKindKeepsItsOrder() = runTest {
+        val door = RequestsDoor()
+        val gates = mutableMapOf<String, CompletableDeferred<Unit>>()
+        val out = mutableListOf<String>()
+        fun send(name: String, ask: String) = launch {
+            door.through(call(ask)) { out += name; gates.getOrPut(name) { CompletableDeferred() }.await() }
+        }
+        send("artists", "find_artists")
+        send("releases", "find_releases")
+        send("history", "asked_history")
+        send("status", "status")
+        send("request", "begin")
+        send("poll", "after")
+        runCurrent()
+        assertEquals("two out; everything else waits, a Request too", listOf("artists", "releases"), out)
+        assertEquals(4, door.waiting())
+        gates.getValue("artists").complete(Unit)
+        runCurrent()
+        assertEquals("a place freed goes to the change first", listOf("artists", "releases", "request"), out)
+        gates.getValue("releases").complete(Unit)
+        runCurrent()
+        assertEquals("then its poll, ahead of the reads", "poll", out.last())
+        gates.getValue("request").complete(Unit)
+        runCurrent()
+        assertEquals("then the reads in the order they came", "history", out.last())
+        gates.getValue("poll").complete(Unit)
+        runCurrent()
+        assertEquals("status", out.last())
+    }
+
+    @Test
+    fun aWaiterCancelledGivesUpItsTurnAndAPlaceIsNeverLost() = runTest {
         val door = RequestsDoor()
         val held = CompletableDeferred<Unit>()
         val out = mutableListOf<String>()
-        fun send(name: String, ask: String) = launch { door.through(call(ask)) { out += name; held.await() } }
-        send("artists", "find_artists")
-        send("releases", "find_releases")
-        send("pictures", "find_artists")
+        launch { door.through(call("find_artists")) { out += "a"; held.await() } }
+        launch { door.through(call("find_releases")) { out += "b"; held.await() } }
+        val gone = launch { door.through(call("find_any")) { out += "gone" } }
+        launch { door.through(call("status")) { out += "status" } }
         runCurrent()
-        assertEquals("a search's two lookups go together; a third waits", listOf("artists", "releases"), out)
-        send("request", "begin")
-        send("poll", "after")
-        send("status", "status")
-        send("history", "asked_history")
+        gone.cancel()
         runCurrent()
-        assertEquals("nothing that doesn't go to Lidarr waits behind them", listOf("artists", "releases", "request", "poll", "status", "history"), out)
+        assertEquals(1, door.waiting())
         held.complete(Unit)
         runCurrent()
-        assertEquals("pictures", out.last())
+        assertEquals(listOf("a", "b", "status"), out)
+        assertEquals(0, door.waiting())
+        // Both places are free again.
+        val again = mutableListOf<String>()
+        val last = CompletableDeferred<Unit>()
+        launch { door.through(call("find_artists")) { again += "x"; last.await() } }
+        launch { door.through(call("find_artists")) { again += "y"; last.await() } }
+        runCurrent()
+        assertEquals(listOf("x", "y"), again)
+        last.complete(Unit)
     }
 }

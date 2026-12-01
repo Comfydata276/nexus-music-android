@@ -85,6 +85,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_say<'l>(env: JNIEnv<'
             "requests.added" => requests::added(with(0)),
             "requests.off_the_list" => requests::off_the_list(with(0)),
             "requests.could_not_look" => requests::COULD_NOT_LOOK.to_string(),
+            "requests.calls" => crate::nexus_requests::ASK_NAMES.join(","),
             other => return Err(format!("The shared library has no sentence called {other}.")),
         })
     })
