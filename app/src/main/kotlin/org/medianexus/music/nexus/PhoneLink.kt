@@ -206,6 +206,10 @@ internal class PhoneLink(
      *  press time, and core's latest report is sent after the next Ready (review of P28, MUST 1).
      *  Not in Offline, and not once the account is retired (until a line is ready again). */
     @Volatile private var accountRetired = false
+    /** The account was retired: the bridge forgets what it kept of the player and its presses,
+     *  and the press already seen here is not news under the next account (review of P28, 4). */
+    private val forgetHost = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var baselineChoice = false
     private fun playerTurns() = ready() || oneHost && wanted() && door != null && !accountRetired
 
     fun attach(side: LinkSide) {
@@ -242,7 +246,8 @@ internal class PhoneLink(
         shown.value = null
         clearHost()
         HostNames.forget()
-        if (active) door?.let { enqueue(Turn(LEAVE, door = it)) }
+        if (oneHost) forgetHost.set(true)
+        door?.let { enqueue(Turn(if (active) LEAVE else INGRESS, door = it)) }
     }
 
     fun shut() {
@@ -676,6 +681,8 @@ internal class PhoneLink(
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
         if (clearNote.getAndSet(false)) note = null
+        val forgetting = forgetHost.getAndSet(false)
+        if (forgetting) baselineChoice = true
         val oldSide = player
         val before = shown.value
         val oldFence = fence.get()
@@ -709,6 +716,7 @@ internal class PhoneLink(
             put("event", event)
             put("player", snapshot)
             if (oneHost) shownStatus?.let { put("line_status", it) }
+            if (forgetting) put("forget_host", true)
             if (oneHost) car()?.let { seen ->
                 put("car", buildJsonObject {
                     put("connected", seen.connected)
@@ -720,7 +728,8 @@ internal class PhoneLink(
             put("choices", buildJsonArray {
                 // One-host mode: a press made before the first turn with a player (the line
                 // away, or not up yet) is news too (X6 fault 1).
-                val previous = lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
+                val previous = if (baselineChoice && choice != null) choice.also { baselineChoice = false }
+                    else lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
                 if (choice != null && previous != null && previous != choice) add(buildJsonObject {
                     val observed = choice.press?.takeIf { it != previous.press }
                     val press = observed?.value

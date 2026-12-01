@@ -143,5 +143,28 @@ class PressWhileAwayTest {
         assertTrue(inputs.size > told)
         assertTrue("told once", inputs.drop(told).all { (it["choices"] as JsonArray).isEmpty() })
     }
+
+    @Test
+    fun aRetiredAccountsPressIsNotClaimedUnderTheNext() {
+        // Review of P28, 4: sign-out or another account. The bridge is told to forget what it
+        // kept, and a press made before the next account's line is Ready is not news then.
+        val side = side()
+        link.open(1, {}, {})
+        link.attach(side)
+        link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(1)},"ready":{"places":[]}}}]},"link_ready":true}"""))
+        settle()
+        link.retireAccount()
+        settle()
+        assertEquals(JsonPrimitive(true), inputs.last()["forget_host"])
+        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
+        link.wake()
+        settle()
+        val retired = inputs.size
+        link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(2)},"ready":{"places":[]}}}]},"link_ready":true}"""))
+        settle()
+        assertTrue(inputs.size > retired)
+        assertTrue("nothing kept is claimed", inputs.drop(retired).all { (it["choices"] as JsonArray).isEmpty() })
+        assertTrue(inputs.drop(retired).none { it["forget_host"] != null })
+    }
 }
 

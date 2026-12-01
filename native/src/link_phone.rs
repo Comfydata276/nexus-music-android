@@ -174,6 +174,10 @@ struct Input {
     /// One-host mode: the line client's status as last shown (C25), for Settings' line.
     #[serde(default)]
     line_status: Option<String>,
+    /// One-host mode: the account was retired (sign-out, another account): what the bridge
+    /// kept of the player and its presses is forgotten (review of P28, 4).
+    #[serde(default)]
+    forget_host: bool,
 }
 
 /// The time of the newest press here that can set the music going: only such a press carries
@@ -396,6 +400,9 @@ struct HostSide {
     fenced: Option<Act>,
     /// The car as last handed to core: connected, and the app's count of changes then.
     car: Option<(bool, u64)>,
+    /// The account was retired: the next turn with the player is where changes are measured
+    /// from, not a change (music still sounding then is not a new start under the new account).
+    forgotten: bool,
 }
 
 pub(crate) struct Phone {
@@ -457,7 +464,10 @@ impl Phone {
     }
 
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car, line_status } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host } = input;
+        if forget_host {
+            self.forget_host();
+        }
         if let Some(car) = car {
             self.car(car, now_ms);
         }
@@ -703,6 +713,16 @@ impl Phone {
         self.device.host_car(seen.connected, at);
     }
 
+    /// The account was retired (review of P28, 4): the kept press and offer go, and the next
+    /// turn with the player only records it.
+    fn forget_host(&mut self) {
+        if let Some(side) = self.host.as_mut() {
+            side.pressed = None;
+            side.offer_taken = None;
+            side.forgotten = true;
+        }
+    }
+
     fn quiet_in_car(&self) {
         if self.device.host_rule().is_some_and(|rule| rule.in_car()) {
             self.device.host_clear_trouble();
@@ -736,7 +756,8 @@ impl Phone {
             return staged;
         }
         let now = HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() };
-        let before = side.last;
+        // After the account was retired the first turn with the player is the baseline.
+        let before = if std::mem::take(&mut side.forgotten) { Some(now) } else { side.last };
         // A person's press here that set the player going, or started different music while it
         // played (4.1), once the player has started. Next, Previous, a seek and a song ending
         // are not activations. Core makes the activation itself for a command carried out here,
@@ -1937,6 +1958,30 @@ mod tests {
             assert!(playing);
             assert!(stopped(&staged).is_empty());
             assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn after_the_account_is_retired_music_still_sounding_is_no_new_start() {
+            // Review of P28, 4: a press kept from account A, and A's music still sounding at the
+            // first turn under B, claim nothing.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, false, Some(990), &none, &script);
+            phone.forget_host();
+            let (staged, _, _) = turn(&mut phone, 2_000, true, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+            assert!(reports(&staged).iter().all(|report| report["act"] == Value::Null));
+            // A start after that is a start as ever.
+            turn(&mut phone, 3_000, false, None, &none, &script);
+            turn(&mut phone, 4_050, true, Some(4_000), &none, &script);
+            assert!(phone.device.host_rule().unwrap().act().is_some());
+        }
+
+        #[test]
+        fn the_turns_input_reads_forget_host() {
+            let input: Input = serde_json::from_str(r#"{"machine":1,"now_ms":5,"event":"tick","player":{},"nonces":[],"forget_host":true}"#).unwrap();
+            assert!(input.forget_host);
         }
 
         #[test]
