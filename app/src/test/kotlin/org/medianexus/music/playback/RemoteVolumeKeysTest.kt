@@ -51,20 +51,28 @@ class RemoteVolumeKeysTest {
     fun aLevelBrieflyUnknownWhileAPressIsOutKeepsTheTargetSoNoPressIsLost() {
         // X6: the phone's volume buttons lost presses on a followed PC. While a press is out the
         // remote's level reads as unknown; the keys then lost their session for that moment and
-        // a press landing in it moved the phone's own volume. The same device's last level holds.
+        // a press landing in it moved the phone's own volume. The same device's last level holds,
+        // only while a press is out, and is read again when the hold runs out (review of P28, 5).
         var now = 0L
-        val steady = RemoteVolumeKeys.Steady { now }
+        var sent: Long? = null
+        val expiries = mutableListOf<Long>()
+        val steady = RemoteVolumeKeys.Steady({ now }, sentAt = { sent }, expires = { expiries += it })
         assertEquals(RemoteVolumeKeys.Target(1, 80), steady.read(1, 80))
-        now = 1_000
+        // Unknown with no press out: not held.
+        now = 500
+        assertNull(steady.read(1, null))
+        // A press out: held, with a read asked for when the hold runs out.
+        sent = 1_000
+        now = 1_200
         assertEquals(RemoteVolumeKeys.Target(1, 80), steady.read(1, null))
+        assertEquals(listOf(RemoteVolumeKeys.HELD_MILLIS - 200 + 1), expiries)
+        // Known again, then another device, or no device: nothing held.
         now = 2_000
         assertEquals(RemoteVolumeKeys.Target(1, 75), steady.read(1, 75))
-        // Another device, or no device: nothing held.
         assertNull(steady.read(2, null))
         assertNull(steady.read(null, 75))
-        // Unknown for longer than a press can be out: not held.
-        steady.read(1, 75)
-        now = 2_000 + RemoteVolumeKeys.HELD_MILLIS + 1
+        // Past the hold: not held.
+        now = 1_000 + RemoteVolumeKeys.HELD_MILLIS + 1
         assertNull(steady.read(1, null))
     }
 }

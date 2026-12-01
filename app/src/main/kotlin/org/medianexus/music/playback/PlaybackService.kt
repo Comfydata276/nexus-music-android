@@ -107,6 +107,8 @@ class PlaybackService : MediaLibraryService() {
     private val sound by lazy { org.medianexus.music.sound.PlayerSound(scope) }
     private lateinit var session: MediaLibrarySession
     private val scope = MainScope()
+    /** Counted up when a held volume level runs out, so the session is read again then. */
+    private val volumeHeld = kotlinx.coroutines.flow.MutableStateFlow(0)
     private val main = Handler(Looper.getMainLooper())
 
     /**
@@ -332,7 +334,12 @@ class PlaybackService : MediaLibraryService() {
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
-            val steady = RemoteVolumeKeys.Steady(android.os.SystemClock::elapsedRealtime)
+            var keys: RemoteVolumeKeys? = null
+            val steady = RemoteVolumeKeys.Steady(
+                android.os.SystemClock::elapsedRealtime,
+                sentAt = { row -> keys?.sentAt(row) },
+                expires = { after -> main.postDelayed({ volumeHeld.value++ }, after) },
+            )
             fun target(): RemoteVolumeKeys.Target? =
                 steady.read(link.target(), link.state.value?.remote?.volume?.let { (it * 100).roundToInt() })
             val volumeKeys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level ->
@@ -340,6 +347,7 @@ class PlaybackService : MediaLibraryService() {
                 remote != null && target()?.row == row && link.target() == row &&
                     link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100f)), remote.handle)
             }
+            keys = volumeKeys
             player.remoteVolume = { target()?.level }
             player.setRemoteVolume = { level ->
                 if (!carController(session.controllerForCurrentRequest)) volumeKeys.set(level)
@@ -386,7 +394,7 @@ class PlaybackService : MediaLibraryService() {
         graph.phoneLink?.let { link ->
             scope.launch {
                 // (The car too: in it the volume is the phone's own at once.)
-                link.state.combine(graph.car?.state ?: kotlinx.coroutines.flow.flowOf(null)) { _, _ -> player.remoteVolume() }
+                kotlinx.coroutines.flow.combine(link.state, graph.car?.state ?: kotlinx.coroutines.flow.flowOf(null), volumeHeld) { _, _, _ -> player.remoteVolume() }
                     .distinctUntilChanged().collect { volume ->
                     player.refresh()
                     graph.remoteVolumeSession.value = session.platformToken.takeIf { volume != null }
