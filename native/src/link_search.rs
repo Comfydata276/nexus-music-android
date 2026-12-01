@@ -42,9 +42,28 @@ struct Faults {
     keep_after_run: bool,
     /// (The model's own, for the word check's bite: every stop the word asks is refused.)
     refuse_stops: bool,
+    /// `86bf82f`: a car's request ends (`dropped`) before Media3 hands its queue over (`loaded`).
+    car_dropped_first: bool,
+    /// `86bf82f`: an in-app PLAY that comes to nothing never ends its ticket.
+    play_never_closed: bool,
+    /// `86bf82f`: a queue loaded for a place never asked for here (taken up from another device)
+    /// is reported `loaded`.
+    loaded_unknown: bool,
+    /// `86bf82f`: playback resumption has no ticket of its own.
+    resume_unticketed: bool,
 }
 
-const AT_68B7EE2: Faults = Faults { no_inapp_tickets: true, dropped_as_loaded: true, quiet_on_life: true, keep_after_run: true, refuse_stops: false };
+const AT_68B7EE2: Faults = Faults {
+    no_inapp_tickets: true, dropped_as_loaded: true, quiet_on_life: true, keep_after_run: true, refuse_stops: false,
+    car_dropped_first: false, play_never_closed: false, loaded_unknown: false, resume_unticketed: true,
+};
+
+/// The app's reports as at `86bf82f` (round 3); the bridge's own fault then, MUST 3, is
+/// `Mutation::PressKeepsLoading`.
+const AT_86BF82F: Faults = Faults {
+    no_inapp_tickets: false, dropped_as_loaded: false, quiet_on_life: false, keep_after_run: false, refuse_stops: false,
+    car_dropped_first: true, play_never_closed: true, loaded_unknown: true, resume_unticketed: true,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Press {
@@ -105,6 +124,15 @@ enum Step {
     /// The lookup out finishes: its music starts (and buffers before it sounds).
     LookupDone,
     LookupRefused,
+    /// The lookup's queue is handed to the player, but it is not let start (Android refusing
+    /// the foreground: "open the app to play"); a press may start it later.
+    LoadRefused,
+    /// The lookup out comes to nothing while it still stands (offline, an empty list).
+    LookupNothing,
+    /// An older request, overtaken, ends now (its `dropped` comes when its own lookup does).
+    StaleEnds,
+    /// Core hands this phone a queue to hold, paused (one taken up from another device).
+    PickupPaused,
     /// Music that was buffering now sounds.
     Sounds,
     NextByItself,
@@ -167,7 +195,7 @@ fn step_at(rng: &mut Rng) -> Step {
         18..=24 => Step::Press(PRESSES[rng.below(PRESSES.len() as u64) as usize]),
         25 => Step::Press([Press::Lookup, Press::InApp, Press::Page][rng.below(3) as usize]),
         26 | 27 => Step::LookupDone,
-        28 => Step::LookupRefused,
+        28 => [Step::LookupRefused, Step::LoadRefused, Step::LookupNothing, Step::StaleEnds, Step::PickupPaused][rng.below(5) as usize],
         29 => Step::Sounds,
         30 => Step::NextByItself,
         31 => Step::Stall,
@@ -251,6 +279,10 @@ struct World {
     started_queue: u64,
     /// The latest ticket asked for (`68b7ee2`'s `asked`).
     latest_asked: Option<u64>,
+    /// Tickets overtaken whose request has not ended yet, with when they were asked.
+    stale: Vec<(u64, u64)>,
+    /// Tickets never asked here (for `loaded_unknown`).
+    unknown: u64,
     forget: bool,
     tickets: u64,
     /// Turns withheld for the coming steps, a turn that fails before the bridge runs, and one
@@ -327,6 +359,8 @@ impl World {
             events: Vec::new(),
             started_queue: 0,
             latest_asked: None,
+            stale: Vec::new(),
+            unknown: 1_000_000,
             forget: false,
             tickets: 0,
             skip: 0,
@@ -370,12 +404,12 @@ impl World {
         if self.going() && (!was || new_music) {
             self.truth = Some(truth);
             self.truth_from = self.act();
-            self.events.push(HostEvent::Went { going: true, new_queue: self.sim.queue_number != self.started_queue, by_core });
+            self.events.push(HostEvent::Went { going: true, new_queue: self.sim.queue_number != self.started_queue, by_core, at_ms: Some(self.now) });
             self.started_queue = self.sim.queue_number;
         } else if !self.going() {
             self.truth = None;
             if was {
-                self.events.push(HostEvent::Went { going: false, new_queue: false, by_core });
+                self.events.push(HostEvent::Went { going: false, new_queue: false, by_core, at_ms: Some(self.now) });
             }
         }
     }
@@ -385,27 +419,58 @@ impl World {
         self.den_won = None;
     }
 
-    fn asked(&mut self, ticket: u64, at: u64) {
-        self.events.push(HostEvent::Asked { ticket, at_ms: at });
+    fn asked(&mut self, ticket: u64, at: u64, play: bool) {
+        self.events.push(HostEvent::Asked { ticket, at_ms: at, play });
         self.latest_asked = Some(ticket);
     }
 
     /// A lookup out comes to nothing (overtaken, refused): the app says so; at `68b7ee2` the
     /// latest one asked handed its press on as though loaded.
-    fn dropped(&mut self) {
-        let Some((ticket, _, how)) = self.sim.lookup.take() else { return };
-        let ticketed = match how {
+    fn ticketed(&self, how: Lookup) -> bool {
+        match how {
             Lookup::Car => true,
             Lookup::Page => !self.faults.no_inapp_tickets,
-            Lookup::InApp | Lookup::Resume => false,
-        };
-        if !ticketed {
+            Lookup::Resume => !self.faults.resume_unticketed,
+            Lookup::InApp => false,
+        }
+    }
+
+    /// The lookup out comes to nothing now (refused, or it was a PLAY that plays nothing).
+    fn dropped(&mut self) {
+        let Some((ticket, _, how)) = self.sim.lookup.take() else { return };
+        if !self.ticketed(how) {
             return;
         }
         if self.faults.dropped_as_loaded && self.latest_asked == Some(ticket) {
             self.events.push(HostEvent::Loaded { ticket });
         } else {
             self.events.push(HostEvent::Dropped { ticket });
+        }
+    }
+
+    /// The lookup out is overtaken by a newer choice: its request ends later, dropped.
+    fn overtaken(&mut self) {
+        let Some((ticket, at, how)) = self.sim.lookup.take() else { return };
+        if self.ticketed(how) {
+            self.stale.push((ticket, at));
+        }
+    }
+
+    /// An overtaken request's end (the oldest first), or all of them that have waited a minute.
+    fn stale_ends(&mut self, all_old: bool) {
+        let now = self.now;
+        let ending: Vec<u64> = if all_old {
+            self.stale.iter().filter(|(_, at)| now.saturating_sub(*at) > 60_000).map(|(t, _)| *t).collect()
+        } else {
+            self.stale.first().map(|(t, _)| *t).into_iter().collect()
+        };
+        for ticket in ending {
+            self.stale.retain(|(t, _)| *t != ticket);
+            if self.faults.dropped_as_loaded && self.latest_asked == Some(ticket) {
+                self.events.push(HostEvent::Loaded { ticket });
+            } else {
+                self.events.push(HostEvent::Dropped { ticket });
+            }
         }
     }
 
@@ -423,7 +488,7 @@ impl World {
         let was = self.going();
         if lookup {
             // A newer start asked for overtakes the one out.
-            self.dropped();
+            self.overtaken();
             self.tickets += 1;
             let ticket = self.tickets;
             let how = match press {
@@ -434,18 +499,24 @@ impl World {
             };
             match how {
                 // The car's request: its ticket at the tap.
-                Lookup::Car => self.asked(ticket, at),
+                Lookup::Car => self.asked(ticket, at, false),
                 // The PLAY reaches the service at the tap (`claimQueue`'s press), with its ticket.
                 Lookup::Page => {
                     self.pressed(at);
                     if !self.faults.no_inapp_tickets {
-                        self.asked(ticket, at);
+                        self.asked(ticket, at, true);
                     }
                 }
                 // Nothing reaches the service until the songs come back.
                 Lookup::InApp => self.den_won = None,
-                // Media3 asks the command first (`claimQueue`'s press), then resumes.
-                Lookup::Resume => self.pressed(at),
+                // Media3 asks the command first (`claimQueue`'s press), then resumes, with a
+                // ticket of its own (round 4).
+                Lookup::Resume => {
+                    self.pressed(at);
+                    if !self.faults.resume_unticketed {
+                        self.asked(ticket, at, false);
+                    }
+                }
             }
             self.sim.lookup = Some((ticket, at, how));
             return;
@@ -547,7 +618,7 @@ impl World {
                 let paused = step == Step::MoveHerePaused;
                 // (A move takes a later place in the order of choices: a start being looked up
                 // here is overtaken.)
-                self.dropped();
+                self.overtaken();
                 let was = self.going();
                 self.sim.queue_number += 1;
                 self.sim.has_song = true;
@@ -557,10 +628,6 @@ impl World {
                 self.phone.test_adopt = Some(paused);
                 self.den_won = None;
                 self.changed(was, true, Truth::Core);
-                if paused {
-                    // (A paused move loads a queue of core's: the app reports it as core's.)
-                    self.events.push(HostEvent::Went { going: false, new_queue: false, by_core: true });
-                }
             }
             Step::OfflineOn => {
                 if !self.offline {
@@ -592,11 +659,7 @@ impl World {
                 self.phone.test_adopt = None;
                 self.forget = true;
                 self.den_won = None;
-                // R4: the player stops when the account is retired; the lookup out is dropped.
-                self.sim.playing = false;
-                self.sim.sounding = false;
-                self.sim.lookup = None;
-                self.truth = None;
+                // (The player stops on the turn that tells the bridge: `stop_here`.)
             }
             Step::LifeChange => {
                 if self.account.is_none() {
@@ -615,6 +678,7 @@ impl World {
             }
             Step::Emptied => {
                 if self.account.is_none() {
+                    self.signed_out_reset();
                     self.sim = Sim { queue_number: self.sim.queue_number + 1, playing: false, sounding: false, has_song: false, paused_by_call: false, lookup: None };
                 }
             }
@@ -622,41 +686,91 @@ impl World {
                 if self.account.is_some() {
                     return;
                 }
+                self.signed_out_reset();
                 self.accounts += 1;
                 self.account = Some(self.accounts);
                 let has_song = step == Step::Name;
                 self.sim = Sim { queue_number: self.sim.queue_number + 1, playing: false, sounding: false, has_song, paused_by_call: false, lookup: None };
             }
             Step::Press(press) => self.press(press),
-            Step::LookupDone => {
-                let Some((ticket, at, how)) = self.sim.lookup.take() else { return };
+            Step::LookupDone | Step::LoadRefused => {
+                let Some((ticket, at, how)) = self.sim.lookup else { return };
+                // (Signed out: the lookup fails, its request ends dropped.)
                 if self.account.is_none() {
+                    self.dropped();
                     return;
                 }
+                self.sim.lookup = None;
                 match how {
+                    Lookup::Car if self.faults.car_dropped_first => {
+                        self.events.push(HostEvent::Dropped { ticket });
+                        self.events.push(HostEvent::Loaded { ticket });
+                    }
                     Lookup::Car => self.events.push(HostEvent::Loaded { ticket }),
+                    Lookup::Resume if !self.faults.resume_unticketed => self.events.push(HostEvent::Loaded { ticket }),
                     Lookup::Page if !self.faults.no_inapp_tickets => self.events.push(HostEvent::Loaded { ticket }),
                     // The menu's PLAY reaches the service now (`claimQueue`'s press), carrying
                     // its tap and its ticket (round 3), which is handed straight to the player.
                     Lookup::InApp => {
                         self.pressed(self.now);
                         if !self.faults.no_inapp_tickets {
-                            self.asked(ticket, at);
+                            self.asked(ticket, at, true);
                             self.events.push(HostEvent::Loaded { ticket });
                         }
                     }
                     Lookup::Page | Lookup::Resume => {}
                 }
                 let was = self.going();
-                self.sim.queue_number += 1;
+                // (A resumption puts back the saved queue: the queue last started, carried on
+                // (odd tickets), or read back from disk as another (even).)
+                if how != Lookup::Resume || ticket % 2 == 0 {
+                    self.sim.queue_number += 1;
+                }
                 self.sim.has_song = true;
-                self.sim.playing = true;
-                self.sim.sounding = false;
                 self.sim.paused_by_call = false;
                 self.den_won = None;
-                self.changed(was, true, Truth::Pressed(at));
+                if step == Step::LoadRefused {
+                    // Loaded, held: the start is refused (a press may start it later).
+                    let going = self.going();
+                    self.sim.playing = false;
+                    self.sim.sounding = false;
+                    if going {
+                        self.changed(true, false, Truth::Pressed(at));
+                    }
+                } else {
+                    self.sim.playing = true;
+                    self.sim.sounding = false;
+                    self.changed(was, true, Truth::Pressed(at));
+                }
             }
             Step::LookupRefused => self.dropped(),
+            Step::LookupNothing => {
+                if self.faults.play_never_closed && matches!(self.sim.lookup, Some((_, _, Lookup::Page))) {
+                    self.sim.lookup = None;
+                } else {
+                    self.dropped();
+                }
+            }
+            Step::StaleEnds => self.stale_ends(false),
+            Step::PickupPaused => {
+                if self.account.is_none() || !self.sim.has_song || self.skip > 0 || self.fail_in > 0 || self.fail_after_in > 0 {
+                    return;
+                }
+                let going = self.going();
+                self.sim.queue_number += 1;
+                self.sim.playing = false;
+                self.sim.sounding = false;
+                // (It takes a later place: a call's waiting Play is let go.)
+                self.sim.paused_by_call = false;
+                if going {
+                    self.events.push(HostEvent::Went { going: false, new_queue: false, by_core: true, at_ms: Some(self.now) });
+                }
+                self.truth = None;
+                if self.faults.loaded_unknown {
+                    self.unknown += 1;
+                    self.events.push(HostEvent::Loaded { ticket: self.unknown });
+                }
+            }
             Step::Sounds => {
                 if self.going() {
                     self.sim.sounding = true;
@@ -728,6 +842,40 @@ impl World {
         self.turned = !failed_after;
     }
 
+    /// Signed out, the player is emptied or given the next account's queue before the turn
+    /// that stops it: a lookup still out fails (its request ends dropped), and music going
+    /// stops, told as the app's own stop.
+    fn signed_out_reset(&mut self) {
+        self.dropped();
+        if self.going() {
+            self.events.push(HostEvent::Went { going: false, new_queue: false, by_core: false, at_ms: Some(self.now) });
+        }
+        self.truth = None;
+    }
+
+    /// R4: the account was retired: on the turn that tells the bridge, before it looks, the app
+    /// stops the player (`LinkSide.stopHere`): a start still being looked up is overtaken and
+    /// will not play, every ticket ends, and the stop is told. What was done before it, even
+    /// after the retirement, is the retired account's: the bridge credits none of it.
+    fn stop_here(&mut self) {
+        if let Some((ticket, _, how)) = self.sim.lookup.take()
+            && self.ticketed(how)
+        {
+            self.events.push(HostEvent::Dropped { ticket });
+        }
+        for (ticket, _) in std::mem::take(&mut self.stale) {
+            self.events.push(HostEvent::Dropped { ticket });
+        }
+        let was = self.going();
+        self.sim.playing = false;
+        self.sim.sounding = false;
+        self.sim.paused_by_call = false;
+        if was {
+            self.events.push(HostEvent::Went { going: false, new_queue: false, by_core: false, at_ms: Some(self.now) });
+        }
+        self.truth = None;
+    }
+
     /// A report the line client sends on the current line: it names only that account's
     /// activations, and a sounding one carries its true start.
     fn sent(&mut self, account: u64, report: &Value) {
@@ -751,6 +899,11 @@ impl World {
     /// One turn of the app's; `failed_after`: the bridge runs, then the app's turn fails (its
     /// reports are lost; its events were taken, unless the app keeps them).
     fn turn(&mut self, failed_after: bool) {
+        if self.forget {
+            self.stop_here();
+        }
+        // (An overtaken request ends within a minute: its lookup's own end.)
+        self.stale_ends(true);
         if let Some(Truth::Unpressed(None)) = self.truth
             && self.going()
         {
@@ -801,6 +954,11 @@ impl World {
         };
         let output = self.phone.turn(input, &apply, &|_: Act, _: bool| {});
         self.other_words_seen = std::mem::take(&mut self.other_words);
+        // The port's contract: a stream the app may not send is a fault of the app's (or of this
+        // search's generator).
+        if let Some(clause) = output.contract_broken.first() {
+            self.sent_fault.get_or_insert(clause);
+        }
         self.refuse_stop |= refuse.get() && !refuse_all;
         if refused.get() && !refuse_all {
             self.refused_at = Some(self.now);
@@ -813,7 +971,7 @@ impl World {
             self.truth = None;
             // (The word's stop is core's: the app reports it as such.)
             if was {
-                self.events.push(HostEvent::Went { going: false, new_queue: false, by_core: true });
+                self.events.push(HostEvent::Went { going: false, new_queue: false, by_core: true, at_ms: Some(self.now) });
             }
         }
         if let Some(den) = self.den_won.as_mut() {
@@ -930,6 +1088,19 @@ fn run(faults: Faults, mutation: Option<Mutation>, seed: u64, length: usize) -> 
             return Some((steps, why));
         }
     }
+    // Round 4: the world comes to rest. The turns come again, the lookup still out comes to
+    // nothing, and two minutes pass: a ticket the app opened and never ended is found (C1).
+    world.skip = 0;
+    world.fail_in = 0;
+    world.fail_after_in = 0;
+    for step in [Step::LookupNothing, Step::Wait(crate::link_contract::OPEN_MOST_MS + 1_000)] {
+        steps.push(step);
+        world.apply_step(step);
+        world.take_turn();
+        if let Some(why) = world.check(step) {
+            return Some((steps, why));
+        }
+    }
     None
 }
 
@@ -997,6 +1168,16 @@ fn the_search_finds_nothing_with_the_rule() {
 }
 
 #[test]
+#[ignore = "P34 round 4: run by hand to show what the search finds with the app and bridge as at 86bf82f"]
+fn the_search_on_the_app_as_at_86bf82f() {
+    let started = std::time::Instant::now();
+    let (ran, found) = search(AT_86BF82F, Some(Mutation::PressKeepsLoading), SEQUENCES, LENGTH, false);
+    print("the app reporting, and the bridge, as at 86bf82f", ran, &found, started.elapsed());
+    assert_eq!(ran, SEQUENCES);
+    assert!(!found.is_empty());
+}
+
+#[test]
 #[ignore = "P34 round 3: run by hand to show what the search finds with the app reporting as at 68b7ee2"]
 fn the_search_on_the_app_as_at_68b7ee2() {
     let started = std::time::Instant::now();
@@ -1016,14 +1197,18 @@ fn each_check_bites_when_its_cure_is_taken_away() {
     };
     let cases: Vec<(&str, Faults, Option<Mutation>)> = vec![
         ("app: in-app and page starts with no ticket (MUST 1a)", one(|f| f.no_inapp_tickets = true), None),
-        ("app: a dropped start handed on as loaded (MUST 1b)", one(|f| f.dropped_as_loaded = true), None),
         ("app: the quiet report on a life change (MUST 2)", one(|f| f.quiet_on_life = true), None),
+        ("app: a dropped start handed on as loaded (round 3, MUST 1b)", one(|f| f.dropped_as_loaded = true), None),
         ("app: events kept after a turn the bridge ran (LATER 5)", one(|f| f.keep_after_run = true), None),
         ("model: every stop the word asks refused (the word check)", one(|f| f.refuse_stops = true), None),
         ("bridge: a looked-up start not credited to its tap", Faults::default(), Some(Mutation::NoTicketCredit)),
         ("bridge: a dropped start leaves its press", Faults::default(), Some(Mutation::DroppedLeavesPress)),
         ("bridge: a press survives the player stopping", Faults::default(), Some(Mutation::StopKeepsPress)),
         ("bridge: the retired account's activation not ended", Faults::default(), Some(Mutation::NoForget)),
+        ("app: a car's request ended before its queue is handed over (round 4, MUST 1)", one(|f| f.car_dropped_first = true), None),
+        ("app: an in-app PLAY that plays nothing never ends its ticket (round 4, MUST 2)", one(|f| f.play_never_closed = true), None),
+        ("app: a queue taken up unasked reported loaded (round 4, MUST 3)", one(|f| f.loaded_unknown = true), None),
+        ("bridge: a press does not take a loaded queue's claim (round 4, MUST 3)", Faults::default(), Some(Mutation::PressKeepsLoading)),
     ];
     let mut missed = Vec::new();
     for (name, faults, mutation) in cases {
@@ -1189,7 +1374,8 @@ mod fixed {
     fn round_3_must_1b_a_dropped_car_start_leaves_nothing_for_the_next_list() {
         // The car's list A, slow; a long list B tapped on the phone overtakes it (A's request
         // ends, dropped); B plays: B is B's tap, not A's.
-        let steps = [Step::Ready, press(Press::Lookup), Step::Wait(6_000), press(Press::Page), Step::Wait(500), Step::LookupDone];
+        // (A's own lookup comes back, overtaken, while B's list is still being read.)
+        let steps = [Step::Ready, press(Press::Lookup), Step::Wait(6_000), press(Press::Page), Step::Wait(500), Step::StaleEnds, Step::LookupDone];
         let world = clean(&steps);
         assert!(world.going());
         assert_eq!(world.started_at(), world.truth_at());

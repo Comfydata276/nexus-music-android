@@ -185,28 +185,7 @@ struct Input {
     events: Vec<HostEvent>,
 }
 
-/// One thing that happened on the phone, as the app reports it (P34 round 3).
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum HostEvent {
-    /// A press of the person's here, of any kind, on the bridge's clock.
-    Press { at_ms: u64 },
-    /// A start asked for here that is looked up before it plays (a ticket), taken at the tap.
-    Asked { ticket: u64, at_ms: u64 },
-    /// That start's queue was handed to the player.
-    Loaded { ticket: u64 },
-    /// That start came to nothing (overtaken, failed, refused).
-    Dropped { ticket: u64 },
-    /// The player started (`going`, from stopped or with a new queue) or stopped; `by_core`:
-    /// carrying out a command of core's (a move here, the word's stop), not a press's doing.
-    Went {
-        going: bool,
-        #[serde(default)]
-        new_queue: bool,
-        #[serde(default)]
-        by_core: bool,
-    },
-}
+pub(crate) use crate::link_contract::HostEvent;
 
 /// Tests (the search): one of the bridge's cures taken away, to show a check bites. (Never
 /// made outside tests.)
@@ -223,6 +202,8 @@ pub(crate) enum Mutation {
     CoreKeepsPress,
     /// The retired account's activation is not ended.
     NoForget,
+    /// A press after a queue was loaded does not take its claim from the loaded tap.
+    PressKeepsLoading,
 }
 
 /// The time of the first press of the person's here among these (brief P34, R3): a later Next,
@@ -273,6 +254,16 @@ struct Output {
     snapshot: Value,
     next_ms: Option<u64>,
     ingress_fault: bool,
+    /// The port's contract (`link_contract`): the clauses this turn's events broke (debug builds
+    /// fail the turn on them), and how many breaks so far (release: counted).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    contract_broken: Vec<&'static str>,
+    #[serde(skip_serializing_if = "is_zero")]
+    contract_count: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Default)]
@@ -444,6 +435,8 @@ struct HostSide {
     last_press: Option<u64>,
     asked: VecDeque<(u64, u64)>,
     loading: Option<u64>,
+    /// The port's contract, as the bridge has been told the events (round 4).
+    contract: crate::link_contract::Contract,
 }
 
 /// How many looked-up starts are remembered at once (each is soon loaded or dropped).
@@ -464,8 +457,15 @@ impl HostSide {
         let mut start = None;
         for event in events {
             match *event {
-                HostEvent::Press { at_ms } => self.last_press = Some(at_ms),
-                HostEvent::Asked { ticket, at_ms } => {
+                // A press after a looked-up queue was handed over is newer than its tap: the
+                // queue, if it starts now, is this press's (round 2 had it; review of round 3, 3).
+                HostEvent::Press { at_ms } => {
+                    self.last_press = Some(at_ms);
+                    if mutation != Some(Mutation::PressKeepsLoading) {
+                        self.loading = None;
+                    }
+                }
+                HostEvent::Asked { ticket, at_ms, .. } => {
                     // The press that asked for it is credited through its ticket only: the
                     // old queue going on meanwhile (a call ending) is not that tap's doing.
                     self.last_press = None;
@@ -494,8 +494,11 @@ impl HostSide {
                         self.loading = None;
                     }
                 }
-                HostEvent::Went { going: true, new_queue, .. } => {
-                    let credit = if new_queue { self.loading.take().or(self.last_press) } else { self.last_press };
+                // (A queue handed over and not yet started is the start's whether or not it is
+                // another queue: the saved queue a resumption puts back is the same one. A press
+                // since, or core's change, has cleared it.)
+                HostEvent::Went { going: true, .. } => {
+                    let credit = self.loading.take().or(self.last_press);
                     self.last_press = None;
                     self.loading = None;
                     start = Some(credit);
@@ -588,7 +591,13 @@ impl Phone {
     }
 
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, events } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
+        let mut contract_broken = Vec::new();
+        // C6: with the switch off nothing of the port's events is sent.
+        if self.host.is_none() && !events.is_empty() {
+            contract_broken.push("C6: events sent with the switch off");
+            events.clear();
+        }
         if forget_host {
             self.forget_host();
         }
@@ -714,6 +723,27 @@ impl Phone {
             let mutation = self.test_mutation;
             #[cfg(not(test))]
             let mutation: Option<Mutation> = None;
+            if let Some(side) = self.host.as_mut() {
+                // The port's contract: an event that breaks it is not taken (the safe reading).
+                let mut taken = Vec::with_capacity(events.len());
+                for event in &events {
+                    match side.contract.check(event, now_ms, true) {
+                        Some(clause) => contract_broken.push(clause),
+                        None => {
+                            if let HostEvent::Asked { ticket, .. } = event {
+                                side.contract.opened(*ticket, now_ms);
+                            }
+                            taken.push(*event);
+                        }
+                    }
+                }
+                contract_broken.extend(side.contract.overdue(now_ms));
+                events = taken;
+            }
+            // (The account was retired this turn: its events are checked, and none is credited.)
+            if forget_host {
+                events.clear();
+            }
             if let Some(side) = self.host.as_mut()
                 && let Some(credit) = side.credit(&events, mutation)
             {
@@ -839,7 +869,8 @@ impl Phone {
             staged.push(json!({"settled_mark": mark}));
         }
         let effects = staged;
-        Output { effects, snapshot, next_ms, ingress_fault }
+        let contract_count = self.host.as_ref().map_or(0, |side| side.contract.broken);
+        Output { effects, snapshot, next_ms, ingress_fault, contract_broken, contract_count }
     }
 
     /// One-host mode: the car's connection, handed to core as it changed (design D2 4.9).

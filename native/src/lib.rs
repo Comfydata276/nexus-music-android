@@ -23,6 +23,7 @@
 
 mod client;
 mod link_ingress;
+mod link_contract;
 mod link_phone;
 mod sharing;
 mod listening;
