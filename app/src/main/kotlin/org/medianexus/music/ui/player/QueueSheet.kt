@@ -224,6 +224,7 @@ private fun QueueList() {
     val moveUp = stringResource(R.string.move_up)
     val moveDown = stringResource(R.string.move_down)
     val removeWord = stringResource(R.string.remove_from_queue)
+    val playNextWord = stringResource(R.string.play_next)
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "title", contentType = "title") {
             androidx.compose.foundation.layout.Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -294,6 +295,7 @@ private fun QueueList() {
                         if (index > 0) add(CustomAccessibilityAction(moveUp) { send(drag.step(row.key, -1)); true })
                         if (index < rows.lastIndex) add(CustomAccessibilityAction(moveDown) { send(drag.step(row.key, 1)); true })
                         add(CustomAccessibilityAction(removeWord) { removeRow(row); true })
+                        add(CustomAccessibilityAction(playNextWord) { ui.playSongNext(row.song); true })
                     }
                     SwipeAway(row.key, onGone = { removeRow(row) }, modifier = place, onNext = { ui.playSongNext(row.song) }) {
                         SongLine(
@@ -459,9 +461,13 @@ internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Mod
                 while (true) {
                     val event = awaitPointerEvent()
                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    // (The lift comes first: its place is where the row was let go.)
+                    // (The lift comes first: its place is where the row was let go. A gesture
+                    // taken away arrives as a lift too, with no finger lifted: it does nothing.)
                     if (change.changedToUpIgnoreConsumed()) {
-                        if (swipe.way == QueueRowSwipe.Way.NEXT || swipe.way == QueueRowSwipe.Way.REMOVE) {
+                        val action = event.motionEvent?.actionMasked
+                        if (action != android.view.MotionEvent.ACTION_UP && action != android.view.MotionEvent.ACTION_POINTER_UP) {
+                            swipe.cancel()
+                        } else if (swipe.way == QueueRowSwipe.Way.NEXT || swipe.way == QueueRowSwipe.Way.REMOVE) {
                             val moved = change.position - down.position
                             swipe.move(moved.x, moved.y)
                             change.consume()

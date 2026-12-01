@@ -37,6 +37,13 @@ internal class QueueRowSwipe(start: Float, edge: Float, private val slop: Float,
         return way
     }
 
+    /** The gesture was taken away (the sheet dismissed, a system gesture): nothing happens,
+     *  however far it had gone (review of P28, 7). */
+    fun cancel() {
+        way = Way.IGNORED
+        distance = 0f
+    }
+
     fun finish(): Outcome {
         val outcome = when {
             ready -> Outcome.PLAY_NEXT

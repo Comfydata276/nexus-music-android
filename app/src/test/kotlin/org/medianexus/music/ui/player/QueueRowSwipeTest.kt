@@ -42,4 +42,19 @@ class QueueRowSwipeTest {
         assertEquals(QueueRowSwipe.Way.IGNORED, scroll.move(4f, 30f))
         assertEquals(QueueRowSwipe.Outcome.NONE, scroll.finish())
     }
+
+    @Test
+    fun aSwipeTakenAwayPastTheThresholdDoesNothing() {
+        // Review of P28, 7: the sheet dismissed, or a system gesture taking over.
+        val next = swipe()
+        next.move(20f, 0f)
+        next.move(300f, 0f)
+        next.cancel()
+        assertEquals(QueueRowSwipe.Outcome.NONE, next.finish())
+        val away = swipe()
+        away.move(-20f, 0f)
+        away.move(-500f, 0f)
+        away.cancel()
+        assertEquals(QueueRowSwipe.Outcome.NONE, away.finish())
+    }
 }
