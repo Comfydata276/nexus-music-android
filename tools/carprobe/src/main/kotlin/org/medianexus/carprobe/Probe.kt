@@ -1329,10 +1329,25 @@ class Probe : Instrumentation() {
                 "media" -> onMain { controls.playFromMediaId(rest, null) }
                 "search" -> onMain { controls.playFromSearch(rest, Bundle()) }
                 "wait" -> SystemClock.sleep(rest?.toLongOrNull() ?: 1000)
+                // A folder as the car is given it, in one go (no paging, as a car asks).
+                "list" -> {
+                    val got = CompletableFuture<List<MediaItem>>()
+                    onMain {
+                        browser!!.subscribe(rest!!, object : MediaBrowserCompat.SubscriptionCallback() {
+                            override fun onChildrenLoaded(parentId: String, children: MutableList<MediaItem>) { got.complete(children) }
+                            override fun onError(parentId: String) { got.complete(emptyList()) }
+                        })
+                    }
+                    val items = runCatching { got.get(limitMs, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+                    onMain { browser!!.unsubscribe(rest!!) }
+                    fun name(item: MediaItem) = "${item.description.title}${if (item.isPlayable) " [plays]" else ""}${if (item.isBrowsable) " [opens: ${item.mediaId}]" else ""}"
+                    say("STEP list $rest count=${items.size} first=${items.take(4).map(::name)} last=${items.lastOrNull()?.let(::name)}")
+                }
+                "queue" -> say("STEP queue size=${queue?.size} now=${nowPlaying()} at=${queue?.indexOfFirst { it.queueId == state?.activeQueueItemId }}")
                 else -> say("STEP unknown $step")
             }
-            if (verb != "wait") SystemClock.sleep(1500)
-            line(step)
+            if (verb != "wait" && verb != "list" && verb != "queue") SystemClock.sleep(1500)
+            if (verb != "list" && verb != "queue") line(step)
         }
     }
 
