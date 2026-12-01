@@ -66,11 +66,13 @@ class KeptIndex(private val file: File, private val scope: CoroutineScope, priva
         return whole.values.distinctBy { it.id }
     }
 
-    /** The song under `key` is kept whole now. */
-    fun kept(key: String, song: Song) {
+    /** The song under `key` is kept whole now. True if it wasn't before: it has just come
+     *  over the network (see [KeptCovers]). */
+    fun kept(key: String, song: Song): Boolean {
         load()
         val before = whole.put(key, song.copy(queued = false))
         if (before == null || before != song) changed()
+        return before == null
     }
 
     /** The song under `key` is no longer kept whole. */

@@ -620,6 +620,9 @@ class AccountGraph(
     /** Which kept songs are kept whole (see [KeptIndex]): beside them, not inside. */
     val keptIndex = KeptIndex(File(account.dirs.cache, "kept.json"), scope, io)
 
+    /** Each kept song's cover, kept with it (P36). */
+    val keptCovers = org.medianexus.music.store.KeptCovers(keptIndex, covers, scope)
+
     /** What is downloaded: the songs, the lists downloaded whole, the failures. */
     val catalogue = Catalogue(downloadsDir, note = wiring?.note ?: {})
 

@@ -1270,7 +1270,8 @@ class PlaybackService : MediaLibraryService() {
                     val cache = cache ?: return
                     val whole = if (org.medianexus.music.store.WholeMark.isConversion(key)) org.medianexus.music.store.WholeMark.length(cache, key) >= 0 else org.medianexus.music.store.WholeMark.cached(cache, key) >= 0
                     val id = songIdOfKey(key)
-                    if (whole) era.account.keptIndex.kept(key, player.songFor(id) ?: Song(id = id)) else era.account.keptIndex.gone(key)
+                    // (Its cover kept with it, if it has just been kept: see KeptCovers.)
+                    era.account.keptCovers.closed(key, player.songFor(id) ?: Song(id = id), whole, offline = graph.offline.on || graph.watch.offline)
                 }
                 override fun dropped(key: String) = era.account.keptIndex.gone(key)
                 override fun release() {
