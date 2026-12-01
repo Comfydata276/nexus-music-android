@@ -43,6 +43,9 @@ class LiveDriverTest {
     @Volatile private var refuseOpening = false
     @Volatile private var advertiseLinking = true
     @Volatile private var sendReady = true
+    /** The upgrade is accepted, then closed before Ready. */
+    @Volatile private var dropBeforeReady = false
+    private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
     /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
     @Volatile private var judging = false
     private val frames = LinkedBlockingQueue<Pair<Int, JsonObject>>()
@@ -68,6 +71,7 @@ class LiveDriverTest {
                     MockResponse.Builder().code(hello.status).body(capable.toString()).build()
                 }
                 "/nexus/api/live" -> if (refuseOpening) {
+                    refusedAt.add(elapsed())
                     wire.add("refused")
                     MockResponse.Builder().code(503).body("{}").build()
                 } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
@@ -76,6 +80,10 @@ class LiveDriverTest {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         socket.set(webSocket)
                         wire.add("opened")
+                        if (dropBeforeReady) {
+                            webSocket.close(1001, "going away")
+                            return
+                        }
                         if (sendReady) webSocket.send(READY)
                         if (judging && request.headers["X-Nexus-Host"] == "1") webSocket.send(word(++words, 0))
                     }
@@ -171,6 +179,48 @@ class LiveDriverTest {
         refuseOpening = false
         val reopened = wire.poll(75, TimeUnit.SECONDS)
         assertEquals("the line was never tried again after its first attempt was refused (asked ${backend.asked.count { it == "GET /nexus/api/live" }} times)", "opened", reopened)
+    }
+
+    /** P35: the first attempt accepted and then closed before Ready: tried again. */
+    @Test
+    fun aFirstAttemptDroppedBeforeReadyIsTriedAgain() {
+        dropBeforeReady = true
+        begin(enabled = true)
+        assertEquals("opened", next())
+        assertEquals("closed", next())
+        dropBeforeReady = false
+        assertEquals("opened", wire.poll(10, TimeUnit.SECONDS))
+        state("ready")
+    }
+
+    /** P35: the first attempt never said Ready (core gives up on it at its deadline): tried again. */
+    @Test
+    fun aFirstAttemptWithNoReadyIsTriedAgain() {
+        sendReady = false
+        begin(enabled = true)
+        assertEquals("opened", next())
+        sendReady = true
+        assertEquals("closed", wire.poll(30, TimeUnit.SECONDS))
+        assertEquals("opened", wire.poll(10, TimeUnit.SECONDS))
+        state("ready")
+    }
+
+    /** P35: while the server keeps refusing, the tries come on core's back-off (1, 2, 4 s, up to a
+     *  quarter early), never in a loop; signed out, nothing more is tried. */
+    @Test
+    fun triesComeOnTheBackOffAndStopWhenSignedOut() = runBlocking {
+        refuseOpening = true
+        begin(enabled = true)
+        withTimeout(20_000) { while (refusedAt.size < 4) kotlinx.coroutines.delay(20) }
+        val gaps = refusedAt.zipWithNext { a, b -> b - a }.take(3)
+        for ((i, wanted) in listOf(1_000L, 2_000L, 4_000L).withIndex()) {
+            assertTrue("gap ${i + 1} was ${gaps[i]} ms, wanted ${wanted * 3 / 4}..${wanted + 1_500}: $gaps", gaps[i] in (wanted * 3 / 4)..(wanted + 1_500))
+        }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        withTimeout(8_000) { driver.appSession.first { it == null } }
+        val asked = backend.asked.count { it == "GET /nexus/api/live" }
+        kotlinx.coroutines.delay(10_000)
+        assertEquals("nothing tried once signed out", asked, backend.asked.count { it == "GET /nexus/api/live" })
     }
 
     @Test
