@@ -46,6 +46,8 @@ class LiveDriverTest {
     @Volatile private var sendReady = true
     /** The upgrade is accepted, then closed before Ready. */
     @Volatile private var dropBeforeReady = false
+    /** The whole server out: every call answered 503, the hello too. */
+    @Volatile private var serverDown = false
     private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
     /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
     @Volatile private var judging = false
@@ -58,7 +60,10 @@ class LiveDriverTest {
     fun start() {
         BackendStandIn.trust()
         backend.answer = { request ->
-            when (request.url.encodedPath) {
+            if (serverDown) {
+                if (request.url.encodedPath == "/nexus/api/live") wire.add("refused")
+                MockResponse.Builder().code(503).body("{}").build()
+            } else when (request.url.encodedPath) {
                 "/nexus/api/hello" -> {
                     val hello = Core.nexusStandIn(buildJsonObject {
                         put("kind", "hello")
@@ -246,6 +251,23 @@ class LiveDriverTest {
         assertEquals("refused", seen)
         refuseOpening = false
         assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
+    }
+
+    /** The app started with a saved sign-in while the whole server is out (its hello too); the
+     *  server back. */
+    @Test
+    fun anAppStartWithTheWholeServerOutOpensOnceItIsBack() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        make(enabled = true)
+        Thread.sleep(5_000)
+        val triedWhileOut = wire.count { it == "refused" }
+        wire.clear()
+        serverDown = false
+        assertEquals("the line opened once the server was back (tried while out: $triedWhileOut)", "opened", wire.poll(75, TimeUnit.SECONDS))
     }
 
     /** The control: a line that was Ready and drops (the server restarting) is tried again by
