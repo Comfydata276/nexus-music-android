@@ -45,9 +45,26 @@ internal class LinkSide(
     private var heardAt = Long.MIN_VALUE
     private var soundNotBefore = 0L
     private var press: ObservedPress? = null
-    /** One-host mode: when the first press here since the bridge last saw the player was made
-     *  (brief P34, R3: an activation is timed from it, whatever the press). */
-    private var firstPressAt: Long? = null
+
+    // One-host mode (P34 round 2): each start of the player as it happens, credited to the press
+    // that made it (R3). Windows takes the press on every step; here the turns can come late (a
+    // busy worker, a cold start before the machine's door opens, a failed turn), so the start is
+    // attributed when it happens and handed to the next turn.
+    /** The latest press here since the player last started or stopped. */
+    private var lastPressAt: Long? = null
+    /** A start asked for here and being looked up: its ticket and when it was pressed. */
+    private var asked: Pair<Long, Long>? = null
+    /** That start's press, once its queue is being loaded: the time of the music it loads. */
+    private var loadingAt: Long? = null
+    private var wasGoing = false
+    private var lastWhole = 0L
+    /** The queue the player last started with: music loaded paused and then played is new. */
+    private var startedWhole = 0L
+    private var started: StartSeen? = null
+
+    /** The player started (or started different music), made by the press at [at] (null: no
+     *  press of the person's here). */
+    data class StartSeen(val at: Long?)
 
     /** True only inside an already judged command. The ordinary mayPlay path still checks
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
@@ -98,31 +115,82 @@ internal class LinkSide(
     fun startAsked(ticket: Long, press: PlaybackPress) {
         if (press.origin.local) {
             choosing = ticket
-            localPress(press)
+            // Its press times the music it loads, and nothing else (a call ending meanwhile is
+            // not this press's start).
+            observe(press)?.let {
+                asked = ticket to it
+                loadingAt = null
+            }
         }
     }
 
     fun localPress(value: PlaybackPress) {
-        if (!applying && value.origin.local) {
-            val at = android.os.SystemClock.elapsedRealtime()
-            press = ObservedPress(numbers.incrementAndGet(), value, at)
-            if (firstPressAt == null) firstPressAt = at
-            changed()
+        observe(value)?.let {
+            lastPressAt = it
+            // A press after a looked-up start was handed over is newer than its press.
+            loadingAt = null
         }
     }
 
-    /** The first press here since the last time this was asked (the bridge's last look at the
-     *  player), or null: asked once on each turn that hands the bridge the player. */
-    fun takeFirstPress(): Long? = firstPressAt.also { firstPressAt = null }
+    private fun observe(value: PlaybackPress): Long? {
+        if (applying || !value.origin.local) return null
+        val at = android.os.SystemClock.elapsedRealtime()
+        press = ObservedPress(numbers.incrementAndGet(), value, at)
+        changed()
+        return at
+    }
+
+    private fun going() = exo.playWhenReady && !queue.isEmpty
+
+    /** The player changed (Media3's per-change callbacks, which come as each change is made,
+     *  on the player's thread): a start as it happens. A command core carried out here is
+     *  core's own start, not a press's. */
+    fun playerChanged() {
+        val now = going()
+        val whole = player.whole
+        if (oneHost && !applying) {
+            if (now && (!wasGoing || whole != lastWhole)) {
+                // A looked-up start's queue, now playing, is timed from that start's press.
+                started = StartSeen(loadingAt.takeIf { whole != startedWhole } ?: lastPressAt)
+                startedWhole = whole
+                lastPressAt = null
+                loadingAt = null
+                changed()
+            } else if (!now && wasGoing) {
+                // (A looked-up start's press stands through the stop its own load makes.)
+                lastPressAt = null
+            }
+        }
+        wasGoing = now
+        lastWhole = whole
+    }
+
+    /** The newest start since the last time this was asked, or null: asked on each turn that
+     *  hands the bridge the player (and kept by the link until a turn has taken it). */
+    fun takeStart(): StartSeen? {
+        // (`whole` moves when the new queue's items come back, after Media3's callbacks for
+        // the load: looked at again here, as the turn sees the player.)
+        playerChanged()
+        return started.also { started = null }
+    }
 
     /** One-host mode: the account is retired: its music stops here and now, and no press made
      *  under it times anything after (brief P34, R4). */
     fun stopHere() {
-        firstPressAt = null
         if (exo.playWhenReady) player.pause()
+        playerChanged()
+        lastPressAt = null
+        loadingAt = null
+        asked = null
+        started = null
     }
 
     fun startEnded(ticket: Long) {
+        // (Called as the asked start's queue is handed to the player, or when it fails.)
+        if (asked?.first == ticket) {
+            loadingAt = asked?.second
+            asked = null
+        }
         if (choosing != ticket) return
         choosing = null
         changed()
@@ -211,6 +279,10 @@ internal class LinkSide(
         return try {
             choice(command) { carryOut(command, songs) }
         } finally {
+            // What the command did is core's: a late event about it is not a start here.
+            wasGoing = going()
+            lastWhole = player.whole
+            if (wasGoing) startedWhole = lastWhole
             applyingFromHere = false
             applyingAdmittedStart = false
             applying = false

@@ -764,8 +764,9 @@ class PlaybackService : MediaLibraryService() {
      * said, and on Android 17 it runs on in silence.
      */
     private fun mayPlay(): Boolean {
-        // Sign out was tapped: nothing plays until the next account (brief P34, R5).
-        if (signingOut) return false
+        // Sign out was tapped: nothing plays until the account has gone (brief P34, R5; read
+        // from the graph, so a tap made while this service was not running counts too).
+        if (graph.signingOut()) return false
         // The Play that Media3 sends after a request that was overtaken, or failed: not a
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
@@ -962,6 +963,7 @@ class PlaybackService : MediaLibraryService() {
      *  the sleep timer done. */
     private val sleepWatch = object : Player.Listener {
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            linkSide?.playerChanged()
             if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && graph.sleep.songEnded()) {
                 graph.toasts.show(getString(R.string.sleep_paused))
             }
@@ -1008,13 +1010,9 @@ class PlaybackService : MediaLibraryService() {
 
     // ---- Who is signed in ---------------------------------------------------------------------
 
-    /** Sign out was tapped and the account it ends has not yet gone. */
-    private var signingOut = false
-
     /** Sign out was tapped: the music stops now, not when the account has gone, whether or not
      *  "Link my devices" is on, and a Play asked for during a call is let go (brief P34, R5). */
     private fun signOutTapped() {
-        signingOut = true
         waitingForCall = null
         if (exo.playWhenReady) player.pause()
     }
@@ -1026,8 +1024,6 @@ class PlaybackService : MediaLibraryService() {
         // with nobody signed in is "no change" from the start, and must still be said.
         if (now === era?.account && told) return
         told = true
-        // The account has changed: what Sign out stopped is over (the player is emptied below).
-        signingOut = false
         // Levelling values the phone found for one account's songs are not another's.
         sound.account(now)
         // (That playing could not be started was said of the queue that was there.)
@@ -1950,6 +1946,13 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private inner class Watcher : Player.Listener {
+        // One-host mode: each start of the player as it happens, for the link (P34 round 2):
+        // the per-change callbacks, made as each change is made (`onEvents` comes later, and
+        // folds a pause and a play together). Each override below hands it on too.
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            linkSide?.playerChanged()
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) graph.phoneLink?.wake() else linkSide?.interrupted()
             era?.account?.sharingQueue?.changed()
@@ -1980,6 +1983,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            linkSide?.playerChanged()
             // Another song: a try at the server put off for the last one is no longer wanted.
             if (waitingFor?.uid != player.queue.currentUid()) stopWaiting()
             gaveUp = false
@@ -3008,6 +3012,9 @@ class PlaybackService : MediaLibraryService() {
          * its "resume" card: it is told, and nothing is loaded or started.
          */
         override fun onPlaybackResumption(mediaSession: MediaSession, controller: MediaSession.ControllerInfo, isForPlayback: Boolean): ListenableFuture<MediaItemsWithStartPosition> {
+            // Sign out was tapped (perhaps before this service was running): nothing of the
+            // account being signed out is started (review of P34, 7).
+            if (isForPlayback && graph.signingOut()) return deniedStart()
             // Play: in the foreground at once, before the saved sign-in and the saved queue
             // are waited for (three seconds each at most). Not a start: it carries on, and
             // gives way to any.

@@ -30,7 +30,12 @@ import org.robolectric.Shadows.shadowOf
 @RunWith(RobolectricTestRunner::class)
 @OptIn(ExperimentalCoroutinesApi::class)
 class PressWhileAwayTest {
-    private val exo = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
+    // (Media3's made-up songs, so a Play really starts the player.)
+    private val exo = madeUpClockPlayer(
+        RuntimeEnvironment.getApplication(), androidx.media3.test.utils.FakeMediaSourceFactory(),
+        androidx.media3.test.utils.FakeRenderer(androidx.media3.common.C.TRACK_TYPE_VIDEO),
+    )
+    private val songs = List(3) { org.medianexus.music.net.Song(id = "away$it", title = "Away $it") }
     private val scheduler = TestCoroutineScheduler()
     private val scope = CoroutineScope(SupervisorJob())
     private val inputs = mutableListOf<JsonObject>()
@@ -50,14 +55,37 @@ class PressWhileAwayTest {
 
     private var canStart = true
 
+    private lateinit var queuePlayer: QueuePlayer
+
     private fun side(): LinkSide {
         val player = QueuePlayer(exo, Queue(), { MediaMetadata.EMPTY }, changed = {}, mayPlay = { true })
-        return LinkSide(
+        queuePlayer = player
+        val side = LinkSide(
             player, exo, revision = { 0 }, ready = { true }, canStart = { canStart }, canSetVolume = { false },
             volume = { 1.0 }, setVolume = { false }, changed = {}, markQueue = { _, _ -> null }, acceptedMark = {},
             choice = { _, run -> run() }, oneHost = true,
         )
+        exo.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = side.playerChanged()
+            override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) = side.playerChanged()
+            override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) = side.playerChanged()
+        })
+        player.play(songs, 0, "Fixture list", playNow = false)
+        settle()
+        return side
     }
+
+    /** A media key's Play here: the press, then the player starting; its time. */
+    private fun play(side: LinkSide): Long {
+        scheduler.advanceTimeBy(300)
+        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
+        val pressed = android.os.SystemClock.elapsedRealtime()
+        exo.play()
+        shadowOf(Looper.getMainLooper()).idle()
+        return pressed
+    }
+
+    private fun startOf(input: JsonObject) = (input["start"] as? JsonObject)?.get("at_ms")
 
     private fun line(n: Int) = """{"account_generation":1,"line_generation":$n}"""
 
@@ -84,18 +112,16 @@ class PressWhileAwayTest {
         val dropped = inputs.size
 
         // A media key's Play, while the line is away.
-        scheduler.advanceTimeBy(300)
-        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
-        val pressed = android.os.SystemClock.elapsedRealtime()
+        val pressed = play(side)
 
-        // The line is back: the press has been named, once, with its time.
+        // The line is back: the start has been told, once, with its press's time.
         link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(2)},"ready":{"places":[]}}}]},"link_ready":true}"""))
         settle()
-        val choices = inputs.drop(dropped).flatMap { (it["choices"] as JsonArray).map { c -> c.jsonObject } }
-        val choice = choices.single()
+        val starts = inputs.drop(dropped).mapNotNull(::startOf)
+        assertEquals(listOf(JsonPrimitive(pressed)), starts)
+        val choice = inputs.drop(dropped).flatMap { (it["choices"] as JsonArray).map { c -> c.jsonObject } }.single()
         assertEquals(JsonPrimitive("here"), choice["who"])
         assertEquals(JsonPrimitive("media_key"), choice["origin"])
-        assertEquals(JsonPrimitive(pressed), choice["at_ms"])
     }
 
     @Test
@@ -129,20 +155,18 @@ class PressWhileAwayTest {
         settle()
         assertTrue("the turn on the drop has the player", inputs.last()["player"]!!.jsonObject.isNotEmpty())
 
-        scheduler.advanceTimeBy(300)
-        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
-        val pressed = android.os.SystemClock.elapsedRealtime()
+        val pressed = play(side)
         link.wake()
         settle()
         val away = inputs.last()
         assertTrue("handed the player while away", away["player"]!!.jsonObject.isNotEmpty())
-        assertEquals(JsonPrimitive(pressed), (away["choices"] as JsonArray).single().jsonObject["at_ms"])
+        assertEquals(JsonPrimitive(pressed), startOf(away))
 
         val told = inputs.size
         link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(2)},"ready":{"places":[]}}}]},"link_ready":true}"""))
         settle()
         assertTrue(inputs.size > told)
-        assertTrue("told once", inputs.drop(told).all { (it["choices"] as JsonArray).isEmpty() })
+        assertTrue("told once", inputs.drop(told).all { startOf(it) == null })
     }
 
     @Test
@@ -160,17 +184,15 @@ class PressWhileAwayTest {
         settle()
         assertEquals(JsonPrimitive(true), inputs.last()["forget_host"])
         assertTrue("the retired turn has the player", inputs.last()["player"]!!.jsonObject.isNotEmpty())
-        scheduler.advanceTimeBy(300)
-        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
-        val pressed = android.os.SystemClock.elapsedRealtime()
+        val pressed = play(side)
         link.wake()
         settle()
-        assertEquals(JsonPrimitive(pressed), (inputs.last()["choices"] as JsonArray).single().jsonObject["at_ms"])
+        assertEquals(JsonPrimitive(pressed), startOf(inputs.last()))
         val told = inputs.size
         link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(2)},"ready":{"places":[]}}}]},"link_ready":true}"""))
         settle()
         assertTrue(inputs.size > told)
-        assertTrue("told once", inputs.drop(told).all { (it["choices"] as JsonArray).isEmpty() })
+        assertTrue("told once", inputs.drop(told).all { startOf(it) == null })
         assertTrue(inputs.drop(told).none { it["forget_host"] != null })
     }
 
@@ -187,15 +209,13 @@ class PressWhileAwayTest {
         wanted = false
         link.wantedChanged()
         settle()
-        scheduler.advanceTimeBy(300)
-        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.APP))
-        val pressed = android.os.SystemClock.elapsedRealtime()
+        val pressed = play(side)
         link.wake()
         settle()
         val offline = inputs.drop(before)
         assertEquals(1, offline.count { it["event"] == JsonPrimitive("leave") })
         assertTrue(offline.all { it["player"]!!.jsonObject.isNotEmpty() })
-        assertEquals(JsonPrimitive(pressed), (offline.last()["choices"] as JsonArray).single().jsonObject["at_ms"])
+        assertEquals(JsonPrimitive(pressed), startOf(offline.last()))
     }
 
     @Test
