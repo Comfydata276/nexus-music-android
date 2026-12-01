@@ -37,6 +37,8 @@ import org.robolectric.util.ReflectionHelpers
 @Config(application = App::class)
 @OptIn(ExperimentalCoroutinesApi::class)
 class SystemTakeoverTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     private val app = RuntimeEnvironment.getApplication()
     private val scheduler = TestCoroutineScheduler()
     private val events = mutableListOf<JsonObject>()
@@ -145,7 +147,6 @@ class SystemTakeoverTest {
     @Test
     @Config(sdk = [31])
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.LEGACY)
-    @org.robolectric.annotation.SQLiteMode(org.robolectric.annotation.SQLiteMode.Mode.LEGACY)
     fun deferredPlayUsesTheCheckedPressOnce() {
         val server = StandInServer().also { it.start() }
         try {

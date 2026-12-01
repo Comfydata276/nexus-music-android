@@ -50,7 +50,6 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
-import org.robolectric.annotation.SQLiteMode
 import org.robolectric.shadows.ShadowBinder
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
@@ -66,9 +65,10 @@ class LegacyMediaCallerShadow {
 @RunWith(ParameterizedRobolectricTestRunner::class)
 @Config(application = App::class, sdk = [31, 35], shadows = [LegacyMediaCallerShadow::class])
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
-@SQLiteMode(SQLiteMode.Mode.LEGACY)
 @OptIn(ExperimentalCoroutinesApi::class)
 class SystemEntryPointTest(private val case: Case) {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     enum class Case(
         internal val start: LinkRouting.Input? = null,
         internal val origin: LinkRouting.Origin = LinkRouting.Origin.AUTHORIZED_CONTROLLER,
