@@ -107,6 +107,8 @@ class PlaybackService : MediaLibraryService() {
     private val sound by lazy { org.medianexus.music.sound.PlayerSound(scope) }
     private lateinit var session: MediaLibrarySession
     private val scope = MainScope()
+    /** Counted up when a held volume level runs out, so the session is read again then. */
+    private val volumeHeld = kotlinx.coroutines.flow.MutableStateFlow(0)
     private val main = Handler(Looper.getMainLooper())
 
     /**
@@ -298,7 +300,7 @@ class PlaybackService : MediaLibraryService() {
         // with a shorter limit on a read that has stalled.
         val http = OkHttpDataSource.Factory(Http.forStreams(graph.http))
         val sources = SongDataSource.Factory(Leases(), http)
-        ahead = FetchAhead(sources, ::formNow)
+        ahead = FetchAhead(sources, ::formNow, ::keepCoverAhead)
         val extractors = songExtractors()
         val mediaSources = DefaultMediaSourceFactory(sources, extractors).setLoadErrorHandlingPolicy(RideOut())
         exo = ExoPlayer.Builder(this, renderers(), mediaSources)
@@ -332,16 +334,20 @@ class PlaybackService : MediaLibraryService() {
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
-            fun target(): RemoteVolumeKeys.Target? {
-                val row = link.target() ?: return null
-                val level = link.state.value?.remote?.volume ?: return null
-                return RemoteVolumeKeys.Target(row, (level * 100).roundToInt())
-            }
+            var keys: RemoteVolumeKeys? = null
+            val steady = RemoteVolumeKeys.Steady(
+                android.os.SystemClock::elapsedRealtime,
+                sentAt = { row -> keys?.sentAt(row) },
+                expires = { after -> main.postDelayed({ volumeHeld.value++ }, after) },
+            )
+            fun target(): RemoteVolumeKeys.Target? =
+                steady.read(link.target(), link.state.value?.remote?.volume?.let { (it * 100).roundToInt() })
             val volumeKeys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level ->
                 val remote = link.state.value?.remote
-                remote?.volume != null && link.target() == row &&
+                remote != null && target()?.row == row && link.target() == row &&
                     link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100f)), remote.handle)
             }
+            keys = volumeKeys
             player.remoteVolume = { target()?.level }
             player.setRemoteVolume = { level ->
                 if (!carController(session.controllerForCurrentRequest)) volumeKeys.set(level)
@@ -388,7 +394,7 @@ class PlaybackService : MediaLibraryService() {
         graph.phoneLink?.let { link ->
             scope.launch {
                 // (The car too: in it the volume is the phone's own at once.)
-                link.state.combine(graph.car?.state ?: kotlinx.coroutines.flow.flowOf(null)) { _, _ -> player.remoteVolume() }
+                kotlinx.coroutines.flow.combine(link.state, graph.car?.state ?: kotlinx.coroutines.flow.flowOf(null), volumeHeld) { _, _, _ -> player.remoteVolume() }
                     .distinctUntilChanged().collect { volume ->
                     player.refresh()
                     graph.remoteVolumeSession.value = session.platformToken.takeIf { volume != null }
@@ -3530,6 +3536,22 @@ class PlaybackService : MediaLibraryService() {
         return graph.quality.formOf(native, suffix, song.bitRate)
     }
 
+    /** A song fetched ahead: its cover kept with it, so it shows in a dead spot (in the
+     *  player, the notification and the car). On fetching ahead's thread, waited for at most
+     *  [COVER_AHEAD_MILLIS]: the next song is never held up longer (review of P28, 6). */
+    private fun keepCoverAhead(songId: String) {
+        val era = current ?: return
+        val cover = player.songFor(songId)?.coverArt?.ifEmpty { null }
+        if (cover == null) {
+            if (BuildConfig.DEBUG) android.util.Log.d("NexusAhead", "fetched ahead; no cover to keep (song known: ${player.songFor(songId) != null})")
+            return
+        }
+        val kept = kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.withTimeoutOrNull(COVER_AHEAD_MILLIS) { era.account.covers.keepAhead(cover) }
+        }
+        if (BuildConfig.DEBUG) android.util.Log.d("NexusAhead", "fetched ahead; its cover kept: $kept")
+    }
+
     private fun aheadNow() {
         if (!::ahead.isInitialized) return
         val era = era
@@ -3548,6 +3570,17 @@ class PlaybackService : MediaLibraryService() {
         }
         val availability = era?.account?.availability
         ahead.want(if (availability == null) emptyList() else FetchAhead.upcoming(player.queue, count) { availability.isDownloaded(it.id) || availability.isKept(it) })
+        // The covers of songs in the window that are on the phone already (the player loaded
+        // the next one itself, or it was played before), under the same rule: a song that
+        // plays in a dead spot shows its cover whatever brought it (walked, P28 round 2).
+        if (era != null && availability != null) {
+            for (song in FetchAhead.window(player.queue, count)) {
+                val cover = song.coverArt.ifEmpty { null } ?: continue
+                if (era.account.covers.kept(cover) == null && (availability.isDownloaded(song.id) || availability.isKept(song))) {
+                    era.scope.launch { era.account.covers.keepAhead(cover) }
+                }
+            }
+        }
     }
 
     /** The songs the player holds, for the sound processor's fallback levelling values. */
@@ -3623,6 +3656,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     companion object {
+        /** The most fetching ahead waits for a song's cover. */
+        const val COVER_AHEAD_MILLIS = 5_000L
         /** What the device linking of earlier builds marked a saved queue with when it handed it
          *  to another device. */
         private const val HANDED_BY_LINKING = "handed to another device"

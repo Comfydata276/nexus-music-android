@@ -822,6 +822,8 @@
     <string name="sharing_held_full">This phone kept your choice. Your Nexus account’s shared record is full.</string>
     <string name="sharing_held_older">This phone kept your choice. It is older than the changes your Nexus server can still check.</string>
     <string name="link_connect">Connect</string>
+    <!-- The device list's first line: whose devices these are (the account's email, or its name with no email). -->
+    <string name="link_signed_in_as">Signed in as %1$s</string>
     <string name="link_this_phone">This phone</string>
     <string name="link_steering">Steering %1$s</string>
     <string name="link_play_here">Play here</string>

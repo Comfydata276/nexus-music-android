@@ -3,6 +3,7 @@ package org.medianexus.music.nexus
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -11,6 +12,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -97,6 +99,97 @@ class PhoneLinkOneHostTest {
         link.takeOffer(1)
         runCurrent()
         assertEquals(JsonPrimitive("take_offer"), events.last())
+    }
+
+    @Test
+    fun settingsLineComesFromCoreEvenWithNoLine() = runTest {
+        // X6 fault 6: linking switched off at the server, so no line ever opens; the status the
+        // driver shows still reaches core, and Settings shows core's words.
+        val inputs = mutableListOf<JsonObject>()
+        val off = "Your Nexus server has device linking switched off. Each device plays by itself."
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                inputs += input
+                buildJsonObject { put("snapshot", buildJsonObject {
+                    put("host", buildJsonObject { put("settings", if (input["line_status"] == JsonPrimitive("unsupported")) off else "") })
+                }) }
+            },
+            oneHost = true)
+        link.open(1, {}, {})
+        link.lineStatus("unsupported")
+        runCurrent()
+        assertEquals(JsonPrimitive("unsupported"), inputs.last()["line_status"])
+        assertEquals(off, link.settingsLine.value)
+        assertNull(link.host.value)
+        link.lineStatus("ready")
+        runCurrent()
+        assertEquals("", link.settingsLine.value)
+    }
+
+    @Test
+    fun withItsLineAwayThePhoneShowsTheHeldHostThenNobody() = runTest {
+        // X6 fault 1, a tap while the line is away: core holds the last host for the server's
+        // ten seconds and then shows nobody, so a Play pressed here then plays here. The view
+        // goes on being published, and core's deadlines kept, while the line is away.
+        var shown: JsonElement = Json.parseToJsonElement("""{"there":{"device":2,"car":false}}""")
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                buildJsonObject {
+                    put("effects", JsonArray(emptyList()))
+                    put("snapshot", buildJsonObject {
+                        put("host", JsonObject(view.jsonObject + ("shown" to shown)))
+                    })
+                    put("next_ms", testScheduler.currentTime + 10_000)
+                }
+            },
+            oneHost = true)
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
+
+        shown = Json.parseToJsonElement("""{"held":{"device":2}}""")
+        link.transportLost(Json.parseToJsonElement(line).jsonObject)
+        runCurrent()
+        assertEquals(HostUi.Shown.HELD, link.host.value?.shown)
+
+        shown = JsonPrimitive("nobody")
+        advanceTimeBy(10_001)
+        runCurrent()
+        assertEquals(HostUi.Shown.NOBODY, link.host.value?.shown)
+    }
+
+    @Test
+    fun offlineLeavesThePhoneOnItsOwnAtOnceAndOffBringsFollowingBack() = runTest {
+        // X6 fault 3: Offline switched on while following. Nothing is shown as the host and
+        // every press is local at once; switched off, the line's view comes back.
+        var offline = false
+        val events = mutableListOf<JsonElement?>()
+        val link = PhoneLink(backgroundScope, { !offline }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ -> events += input["event"]; out() },
+            oneHost = true)
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
+        assertTrue(link.state.value != null)
+
+        offline = true
+        link.wantedChanged()
+        assertNull(link.host.value)
+        assertNull(link.state.value)
+        runCurrent()
+        assertEquals(JsonPrimitive("leave"), events.last())
+        assertNull(link.host.value)
+
+        offline = false
+        link.wantedChanged()
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
     }
 
     @Test

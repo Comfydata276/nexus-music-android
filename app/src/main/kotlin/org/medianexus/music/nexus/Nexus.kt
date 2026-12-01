@@ -199,6 +199,7 @@ class Nexus internal constructor(
             transportLost = { phoneLink?.transportLost(it) },
             whenReaderHasRoom = { resume -> phoneLink?.whenReaderHasRoom(resume) ?: resume() },
             oneHost = oneHostLine,
+            shown = { phoneLink?.lineStatus(it) },
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)

@@ -28,6 +28,9 @@ class FetchAhead(
     /** The form a song would be fetched in now (as `StreamQuality` chooses it for the network
      *  now); null if it isn't known. */
     private val formNow: (String) -> StreamForm? = { null },
+    /** A song has been fetched ahead: its cover is kept with it (see `CoverStore.keepAhead`).
+     *  On this worker's thread, under the same network rule: only after the song came. */
+    private val keepCover: (String) -> Unit = {},
 ) {
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "Nexus:FetchAhead").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
 
@@ -70,6 +73,7 @@ class FetchAhead(
             while (true) {
                 val next = synchronized(lock) { wanted.firstOrNull { !blocked(it) } } ?: break
                 val outcome = fetch(next)
+                if (outcome is Outcome.Fetched) runCatching { keepCover(next) }
                 // Let go (the network changed under a form it may no longer be fetched in):
                 // still wanted, and fetched again at once in the form for the network now.
                 if (outcome is Outcome.LetGo) continue
@@ -137,17 +141,22 @@ class FetchAhead(
          *  plan doesn't fetch three songs for every skip. */
         const val ON_MOBILE_DATA = 1
 
-        /** The songs to fetch ahead: those of the `count` places after the one playing, in
-         *  playing order, that aren't on the phone already (`have`), as Windows counts them. */
-        fun upcoming(queue: Queue, count: Int, have: (org.medianexus.music.net.Song) -> Boolean): List<String> {
+        /** The songs of the `count` places after the one playing, in playing order (not radio,
+         *  each once): the window fetching ahead looks after, songs and covers. */
+        fun window(queue: Queue, count: Int): List<org.medianexus.music.net.Song> {
             if (count <= 0 || queue.isEmpty) return emptyList()
-            val out = ArrayList<String>()
+            val out = ArrayList<org.medianexus.music.net.Song>()
             val last = minOf(queue.cursor + count, queue.order.size - 1)
             for (place in queue.cursor + 1..last) {
                 val song = queue.songs[queue.order[place]]
-                if (song.id.isNotEmpty() && song.radioUrl.isEmpty() && !have(song) && song.id !in out) out += song.id
+                if (song.id.isNotEmpty() && song.radioUrl.isEmpty() && out.none { it.id == song.id }) out += song
             }
             return out
         }
+
+        /** The songs to fetch ahead: those of the `count` places after the one playing, in
+         *  playing order, that aren't on the phone already (`have`), as Windows counts them. */
+        fun upcoming(queue: Queue, count: Int, have: (org.medianexus.music.net.Song) -> Boolean): List<String> =
+            window(queue, count).filterNot(have).map { it.id }
     }
 }

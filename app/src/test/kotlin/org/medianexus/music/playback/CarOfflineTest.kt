@@ -202,4 +202,16 @@ class CarOfflineTest {
         assertEquals(listOf("s2"), FetchAhead.upcoming(queue, 1) { false })
         assertEquals(emptyList<String>(), FetchAhead.upcoming(queue, 0) { false })
     }
+
+    @Test
+    fun theCoversToKeepAheadAreThoseOfEverySongInTheWindowFetchedOrAlreadyHere() {
+        // Walked (P28 round 2): the next song, already on the phone because the player had
+        // loaded it ahead, was never fetched ahead, so its cover was never kept: offline it
+        // played with no cover. The covers of the whole window are kept, whatever brought
+        // the songs.
+        val queue = Queue().apply { replace(album.songs, 0, "First Light", "album:al-1", null, emptyList(), false, false, kotlin.random.Random(1)) }
+        assertEquals(listOf("s2", "s3", "s4"), FetchAhead.window(queue, 3).map { it.id })
+        assertEquals(emptyList<String>(), FetchAhead.window(queue, 0).map { it.id })
+    }
 }
+

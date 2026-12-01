@@ -171,6 +171,35 @@ struct Input {
     /// five seconds of a disconnect; nothing here does.
     #[serde(default)]
     car: Option<CarSeen>,
+    /// One-host mode: the line client's status as last shown (C25), for Settings' line.
+    #[serde(default)]
+    line_status: Option<String>,
+    /// One-host mode: the account was retired (sign-out, another account): what the bridge
+    /// kept of the player and its presses is forgotten (review of P28, 4).
+    #[serde(default)]
+    forget_host: bool,
+}
+
+/// The time of the newest press here that can set the music going: only such a press carries
+/// one (the app's `PlaybackPress.mayStart`); Next, a seek or a queue edit times nothing.
+fn press_time(choices: &[Choice], now_ms: u64) -> Option<u64> {
+    choices.iter().rev().filter(|choice| choice.who == Who::Here).find_map(|choice| choice.at_ms).map(|at| at.min(now_ms))
+}
+
+/// The line client's status as the app's driver shows it (its `show` effect, snake case).
+fn line_status_of(text: &str) -> Option<nexus_core::nexus::client::LineStatus> {
+    use nexus_core::nexus::client::LineStatus::*;
+    Some(match text {
+        "disabled" => Disabled,
+        "unsupported" => Unsupported,
+        "offline" => Offline,
+        "away" => Away,
+        "opening" => Opening,
+        "ready" => Ready,
+        "unavailable" => Unavailable,
+        "reopening" => Reopening,
+        _ => return None,
+    })
 }
 
 /// The car's connection as the app last saw it change. `changes` counts every change since
@@ -371,6 +400,9 @@ struct HostSide {
     fenced: Option<Act>,
     /// The car as last handed to core: connected, and the app's count of changes then.
     car: Option<(bool, u64)>,
+    /// The account was retired: the next turn with the player is where changes are measured
+    /// from, not a change (music still sounding then is not a new start under the new account).
+    forgotten: bool,
 }
 
 pub(crate) struct Phone {
@@ -432,9 +464,15 @@ impl Phone {
     }
 
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host } = input;
+        if forget_host {
+            self.forget_host();
+        }
         if let Some(car) = car {
             self.car(car, now_ms);
+        }
+        if let Some(status) = line_status.as_deref().and_then(line_status_of) {
+            self.device.host_line_status(status);
         }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
@@ -446,13 +484,13 @@ impl Phone {
         let mut ways = Ways::default();
         let mut pressed_at = None;
         let act_before = self.device.host_rule().and_then(|rule| rule.act());
+        // A person's press here (a tapped song arrives as the app's PLAY queue edit). It
+        // becomes an activation only if the player then starts, or starts different music
+        // (host_turn), so Next, a seek or a pause never does.
+        if let Some(at) = press_time(&choices, now_ms) {
+            pressed_at = Some(at);
+        }
         for choice in choices {
-            // A person's press here (a tapped song arrives as the app's PLAY queue edit). It
-            // becomes an activation only if the player then starts, or starts different music
-            // (host_turn), so Next, a seek or a pause never does.
-            if choice.who == Who::Here {
-                pressed_at = Some(choice.at_ms.filter(|at| *at <= now_ms).unwrap_or(now_ms));
-            }
             self.device.counted(ways.touch(choice.who, choice.what));
         }
         if self.choosing.as_ref().map(|(id, _)| *id) != player.state.choosing {
@@ -675,6 +713,16 @@ impl Phone {
         self.device.host_car(seen.connected, at);
     }
 
+    /// The account was retired (review of P28, 4): the kept press and offer go, and the next
+    /// turn with the player only records it.
+    fn forget_host(&mut self) {
+        if let Some(side) = self.host.as_mut() {
+            side.pressed = None;
+            side.offer_taken = None;
+            side.forgotten = true;
+        }
+    }
+
     fn quiet_in_car(&self) {
         if self.device.host_rule().is_some_and(|rule| rule.in_car()) {
             self.device.host_clear_trouble();
@@ -708,7 +756,14 @@ impl Phone {
             return staged;
         }
         let now = HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() };
-        let before = side.last;
+        // After the account was retired the first turn with the player is the baseline; the
+        // old account's activation ends there unless its music still plays (core keeps it
+        // across a sign-in; the lead's ruling is asked for that case).
+        let retired = std::mem::take(&mut side.forgotten);
+        if retired && !now.playing {
+            self.device.host_ended();
+        }
+        let before = if retired { Some(now) } else { side.last };
         // A person's press here that set the player going, or started different music while it
         // played (4.1), once the player has started. Next, Previous, a seek and a song ending
         // are not activations. Core makes the activation itself for a command carried out here,
@@ -722,6 +777,10 @@ impl Phone {
             side.pressed = None;
         } else if started && let Some((at, _)) = side.pressed.take() {
             self.device.activated(false, false, at);
+        } else if started && self.device.host_rule().is_some_and(|rule| rule.act().is_none() && rule.stopping().is_none()) {
+            // A start whose press was never told (X6 fault 1): still this phone's sound, so
+            // claimed from now; never left sounding while another device is shown the host.
+            self.device.activated(false, false, now_ms);
         }
         if before.is_some_and(|before| before.playing) && !now.playing {
             self.device.host_paused();
@@ -1729,6 +1788,223 @@ mod tests {
         }
 
         #[test]
+        fn a_start_with_no_press_told_is_still_this_phones_and_claimed() {
+            // X6 fault 1: whatever lost the press (a line away, a start the app did not see),
+            // a phone that starts playing while it has no activation claims from that moment,
+            // never sounding on while showing another device as the host.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            phone.device.host_heard(word(2, Some((2, 77)), 0), 900);
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+            let (staged, _, _) = turn(&mut phone, 1_200, true, None, &none, &script);
+            let act = phone.device.host_rule().unwrap().act().expect("an activation");
+            let report = reports(&staged)[0];
+            assert_eq!(report["act"], act.get());
+            assert_eq!(report["sounding"], true);
+            assert_eq!(report["started_at_ms"], 1_200);
+            // Playing on: the same activation, not a new one each turn.
+            turn(&mut phone, 1_400, true, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn a_stopped_phone_is_not_claimed_again_while_it_stays_stopped() {
+            let mut phone = phone();
+            let script = Script::new(vec![1]);
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            phone.device.host_heard(word(2, Some((2, 77)), 1), 1_100);
+            let claim = |_: LineId, asked: Act| (asked == act).then_some(1);
+            turn(&mut phone, 1_200, true, None, &claim, &script);
+            turn(&mut phone, 1_300, false, None, &claim, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+        }
+
+        const LINE2: LineId = LineId { account_generation: 3, line_generation: 10 };
+
+        fn away(phone: &mut Phone, now_ms: u64) {
+            phone.device.close(LINE, now_ms);
+        }
+
+        fn back(phone: &mut Phone, now_ms: u64) {
+            let own = place(1, "Phone", DeviceKind::Phone);
+            let pc = place(2, "Den", DeviceKind::Pc);
+            phone.device.ready(LINE2, line::Ready {
+                place: own.place,
+                places: PlaceList::new(vec![own, pc]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            }, now_ms);
+        }
+
+        /// What the line client holds to send after the next Ready: core's report as it stands,
+        /// after a turn on the new line.
+        fn last_report(phone: &mut Phone, now_ms: u64, playing: bool, script: &Script) -> Option<Value> {
+            let none = |_: LineId, _: Act| None;
+            turn(phone, now_ms, playing, None, &none, script);
+            serde_json::to_value(phone.device.host_rule()?.state()).ok()
+        }
+
+        #[test]
+        fn only_a_press_that_can_start_music_times_a_start() {
+            // Review of P28, MUST 1 (b): Play at 100, then Next at 200: the start is the Play's.
+            let choices: Vec<Choice> = serde_json::from_str(r#"[
+                {"who":"here","what":"playing","origin":"media_key","transport":1,"at_ms":100},
+                {"who":"here","what":"playing","origin":"media_key","transport":9}]"#).unwrap();
+            assert_eq!(press_time(&choices, 500), Some(100));
+            let later: Vec<Choice> = serde_json::from_str(r#"[{"who":"here","what":"playing","at_ms":900}]"#).unwrap();
+            assert_eq!(press_time(&later, 500), Some(500));
+            let none: Vec<Choice> = serde_json::from_str(r#"[{"who":"nobody","what":"playing"}]"#).unwrap();
+            assert_eq!(press_time(&none, 500), None);
+        }
+
+        #[test]
+        fn away_a_pause_and_a_play_again_is_a_new_start_from_its_press() {
+            // (a): host and sounding from 1,000; the line goes; paused, then played at 9,000.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(1_000), &none, &script);
+            let first = phone.device.host_rule().unwrap().act().unwrap();
+            away(&mut phone, 2_000);
+            turn(&mut phone, 5_000, false, None, &none, &script);
+            turn(&mut phone, 9_050, true, Some(9_000), &none, &script);
+            let second = phone.device.host_rule().unwrap().act().unwrap();
+            assert_ne!(second, first);
+            back(&mut phone, 12_000);
+            let report = last_report(&mut phone, 12_100, true, &script).expect("a report after Ready");
+            assert_eq!(report["act"], second.get());
+            assert_eq!(report["started_at_ms"], 9_000);
+            assert_eq!(report["sounding"], true);
+        }
+
+        #[test]
+        fn away_a_play_then_next_is_timed_from_the_play() {
+            // (b): stopped; away; Play at 3,000 (its turn), Next at 6,000 (not a start).
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            away(&mut phone, 2_000);
+            turn(&mut phone, 3_050, true, Some(3_000), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            // Next: the player plays on; no press time comes with it (press_time).
+            turn(&mut phone, 6_050, true, None, &none, &script);
+            back(&mut phone, 9_000);
+            let report = last_report(&mut phone, 9_100, true, &script).expect("a report after Ready");
+            assert_eq!(report["act"], act.get());
+            assert_eq!(report["started_at_ms"], 3_000);
+        }
+
+        #[test]
+        fn away_a_start_with_no_press_is_timed_from_when_it_began() {
+            // The call case: Play pressed in a call, carried out when it ends (no press told),
+            // while the line is away; the line comes back a minute later.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            away(&mut phone, 2_000);
+            turn(&mut phone, 20_000, true, None, &none, &script);
+            turn(&mut phone, 50_000, true, None, &none, &script);
+            back(&mut phone, 80_000);
+            let report = last_report(&mut phone, 80_100, true, &script).expect("a report after Ready");
+            assert_eq!(report["started_at_ms"], 20_000);
+        }
+
+        #[test]
+        fn away_a_pause_before_the_return_claims_no_sound() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            away(&mut phone, 2_000);
+            turn(&mut phone, 3_050, true, Some(3_000), &none, &script);
+            turn(&mut phone, 4_000, false, None, &none, &script);
+            back(&mut phone, 6_000);
+            let report = last_report(&mut phone, 6_100, false, &script).unwrap();
+            assert_eq!(report["sounding"], false);
+        }
+
+        #[test]
+        fn away_two_starts_the_later_is_claimed_once() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            away(&mut phone, 2_000);
+            turn(&mut phone, 3_050, true, Some(3_000), &none, &script);
+            turn(&mut phone, 4_000, false, None, &none, &script);
+            turn(&mut phone, 7_050, true, Some(7_000), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            back(&mut phone, 9_000);
+            let report = last_report(&mut phone, 9_100, true, &script).expect("a report after Ready");
+            assert_eq!(report["act"], act.get());
+            assert_eq!(report["started_at_ms"], 7_000);
+            // Nothing new on the turns after: the same activation, not another.
+            turn(&mut phone, 9_500, true, None, &none, &script);
+            turn(&mut phone, 10_000, true, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn back_on_a_server_that_does_not_judge_nothing_is_stopped_and_the_start_is_kept() {
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, false, None, &none, &script);
+            away(&mut phone, 2_000);
+            turn(&mut phone, 3_050, true, Some(3_000), &none, &script);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            back(&mut phone, 6_000);
+            phone.device.host_heard(Heard::NotJudging(LINE2), 11_500);
+            let (staged, _, playing) = turn(&mut phone, 11_600, true, None, &none, &script);
+            assert!(playing);
+            assert!(stopped(&staged).is_empty());
+            assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
+        }
+
+        #[test]
+        fn after_the_account_is_retired_music_still_sounding_is_no_new_start() {
+            // Review of P28, 4: a press kept from account A, and A's music still sounding at the
+            // first turn under B, claim nothing.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, false, Some(990), &none, &script);
+            phone.forget_host();
+            let (staged, _, _) = turn(&mut phone, 2_000, true, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+            assert!(reports(&staged).iter().all(|report| report["act"] == Value::Null));
+            // A start after that is a start as ever.
+            turn(&mut phone, 3_000, false, None, &none, &script);
+            turn(&mut phone, 4_050, true, Some(4_000), &none, &script);
+            assert!(phone.device.host_rule().unwrap().act().is_some());
+        }
+
+        #[test]
+        fn after_the_account_is_retired_the_old_activation_ends_with_the_player_stopped() {
+            // The walk: wren's start was still reported on gannet's line (not sounding), as core
+            // keeps the activation across a sign-in. The player emptied at the change ends it.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            assert!(phone.device.host_rule().unwrap().act().is_some());
+            phone.forget_host();
+            turn(&mut phone, 2_000, false, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
+        }
+
+        #[test]
+        fn the_turns_input_reads_forget_host() {
+            let input: Input = serde_json::from_str(r#"{"machine":1,"now_ms":5,"event":"tick","player":{},"nonces":[],"forget_host":true}"#).unwrap();
+            assert!(input.forget_host);
+        }
+
+        #[test]
         fn a_word_that_has_seen_the_claim_fences_the_writer_then_stops_the_player() {
             let mut phone = phone();
             let script = Script::new(vec![1]);
@@ -2095,6 +2371,18 @@ mod tests {
 
         fn in_car(phone: &Phone) -> bool {
             phone.device.host_rule().unwrap().in_car()
+        }
+
+        #[test]
+        fn settings_say_the_server_has_linking_off_from_the_lines_status() {
+            // X6 fault 6: the status the driver shows reaches core, and the view says it.
+            let mut phone = phone();
+            let input = r#"{"machine":1,"now_ms":5,"event":"tick","player":{},"nonces":[],"line_status":"unsupported"}"#;
+            let input: Input = serde_json::from_str(input).unwrap();
+            let apply = |_: &Command, _: &Ready, _, _, _, _| None;
+            let out = phone.turn(input, &apply, &|_: Act, _: bool| {});
+            assert_eq!(out.snapshot["host"]["settings"],
+                "Your Nexus server has device linking switched off. Each device plays by itself.");
         }
 
         #[test]

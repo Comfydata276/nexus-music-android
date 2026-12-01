@@ -106,6 +106,7 @@ class HostScreensShotsTest {
         Scene("sheet-could-not-move", crop = false) { Sheet(F.couldNotMove) },
         Scene("sheet-nothing-to-play", crop = false) { Sheet(F.emptyThere) },
         Scene("sheet-alone", crop = false) { Sheet(F.alone) },
+        Scene("sheet-signed-in", crop = false) { Sheet(F.there, "Ashwini Ramaswamy-Okonkwo (ashwini.ramaswamy-okonkwo@example.org)") },
         Scene("queue-last-played", crop = true) { Queue("STUDY-LAPTOP") },
         Scene("queue-last-played-unnamed", crop = true) { Queue(null) },
         Scene("settings-server-off", crop = true) { Settings(F.SERVER_OFF) },
@@ -239,7 +240,7 @@ private fun Player(host: HostUi, local: Boolean = false) {
 
 /** The list in a sheet from the bottom, over a dimmed player. */
 @Composable
-private fun Sheet(host: HostUi) {
+private fun Sheet(host: HostUi, signedInAs: String = "") {
     val colors = Theme.colors
     Box(Modifier.fillMaxSize()) {
         Player(host)
@@ -250,7 +251,7 @@ private fun Sheet(host: HostUi) {
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Box(Modifier.padding(vertical = 22.dp).width(32.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(colors.muted))
-            HostDevicesList(host, onChoose = {})
+            HostDevicesList(host, onChoose = {}, signedInAs = signedInAs)
         }
     }
 }

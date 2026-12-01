@@ -576,6 +576,7 @@ class Graph(
             scope.launch { car.state.collect { phoneLink?.carChanged() } }
         }
         scope.launch { front.collect { recording.diagnostics.visible(it) } }
+        liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
         scope.launch { toasts.all.collect { recording.diagnostics.note(org.medianexus.music.nexus.DiagnosticNote.APP_MESSAGE) } }
         scope.launch(Dispatchers.IO) {
             accounts.state.collect {
@@ -727,6 +728,7 @@ class Graph(
                 offline.on = it
                 watch.manual(it)
                 nexus?.offline(it)
+                phoneLink?.wantedChanged()
             }
         }
     }
