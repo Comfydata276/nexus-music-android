@@ -20,7 +20,7 @@ use super::*;
 use crate::client::{test_link_machine, test_push_ingress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+enum Mode {
     Head,
     Rule,
 }
@@ -561,7 +561,7 @@ fn trigger(steps: &[Step]) -> &'static str {
 
 type Found = BTreeMap<(&'static str, &'static str), Vec<Step>>;
 
-pub(super) fn search(mode: Mode, sequences: u64, length: usize, limit: std::time::Duration) -> (u64, Found) {
+fn search(mode: Mode, sequences: u64, length: usize, limit: std::time::Duration) -> (u64, Found) {
     let started = std::time::Instant::now();
     let mut shortest = Found::new();
     let mut ran = 0;
@@ -600,4 +600,165 @@ fn the_search_finds_nothing_with_the_rule() {
     let (ran, found) = search(Mode::Rule, 20_000, 40, std::time::Duration::from_secs(60));
     print(Mode::Rule, ran, &found);
     assert!(found.is_empty(), "the rule is broken: see the shortest sequences above");
+}
+
+// ---- Fixed sequences, through the full `Phone::turn` -----------------------------------------
+//
+// Review of P28 round 2, item 5: the round-2 tests drove `host_turn` alone, with the line closed
+// and opened by hand, and would pass without the cure. These replay sequences through the whole
+// turn (ingress Ready and Cancel, the choices with their times, `forget_host`), the app modelled
+// as P34 has it (`Mode::Rule`), checked after every step as the search is; the re-check's three
+// findings and LATER 7 also fail with the app as it was (`Mode::Head`).
+
+/// A sequence, step by step: the first step that breaks the rule, if any, and the world after.
+fn replay(mode: Mode, steps: &[Step]) -> (World, Option<(usize, &'static str)>) {
+    let mut world = World::new(mode, 7);
+    for (n, step) in steps.iter().enumerate() {
+        world.apply_step(*step);
+        world.turn();
+        if let Some(why) = world.check(*step) {
+            return (world, Some((n, why)));
+        }
+    }
+    (world, None)
+}
+
+fn clean(steps: &[Step]) -> World {
+    let (world, broken) = replay(Mode::Rule, steps);
+    assert_eq!(broken, None, "{steps:?}");
+    world
+}
+
+impl World {
+    fn act(&self) -> Option<u64> {
+        self.phone.device.host_rule().and_then(|rule| rule.act()).map(|act| act.get())
+    }
+
+    fn report(&self) -> serde_json::Value {
+        serde_json::to_value(self.phone.device.host_rule().unwrap().state()).unwrap()
+    }
+
+    /// The report's start, which must be the last start the person made (or the player began).
+    fn started(&self) -> Option<u64> {
+        self.report()["started_at_ms"].as_u64()
+    }
+
+    /// A start with no press is timed from the turn that first saw it going (R3), the turn
+    /// after the step that began it.
+    fn began_unpressed(&self) {
+        let (started, start) = (self.started().unwrap(), self.start.unwrap());
+        assert!((start..=start + 200).contains(&started), "{started} for a start at {start}");
+    }
+}
+
+mod fixed {
+    use super::*;
+
+    #[test]
+    fn finding_1_a_row_tapped_in_the_queue_is_a_new_start_from_its_tap() {
+        // (Found by the search on d4e5bae, `[PlayPause, Ready, MediaKey, QueueRow]`: the bridge
+        // there timed a start from the newest press. Cured in the bridge, so `Mode::Head`, which
+        // models only the app as it was, no longer shows it.)
+        let mut world = clean(&[Step::Ready, Step::Press(Press::Start), Step::Wait(4_000), Step::Press(Press::PlayPause)]);
+        let first = world.act();
+        for step in [Step::Wait(4_000), Step::Press(Press::QueueRow)] {
+            world.apply_step(step);
+            world.turn();
+            assert_eq!(world.check(step), None);
+        }
+        assert_ne!(world.act(), first);
+        assert_eq!(world.started(), world.start);
+    }
+
+    #[test]
+    fn finding_2_a_start_in_offline_is_an_activation_with_its_time_and_offline_off_changes_nothing() {
+        let (_, broken) = replay(Mode::Head, &[Step::OfflineOn, Step::Press(Press::MediaKey)]);
+        assert!(broken.is_some());
+        let world = clean(&[
+            Step::Ready, Step::Press(Press::Start), Step::Press(Press::PlayPause), Step::OfflineOn, Step::Wait(4_000), Step::Press(Press::MediaKey),
+            Step::Wait(4_000), Step::OfflineOff, Step::Ready, Step::Wait(1_000),
+        ]);
+        assert!(world.going());
+        assert_eq!(world.started(), world.start);
+    }
+
+    #[test]
+    fn finding_3_a_start_before_the_next_accounts_ready_is_its_own_with_its_time() {
+        let (_, broken) = replay(Mode::Head, &[Step::Press(Press::Start), Step::Retire]);
+        assert!(broken.is_some());
+        for left in [true, false] {
+            let mut steps = vec![Step::Ready];
+            if left {
+                steps.push(Step::Press(Press::Start));
+            }
+            steps.extend([Step::Retire, Step::Name, Step::Wait(4_000), Step::Press(Press::PlayPause), Step::Wait(4_000), Step::Ready, Step::Wait(1_000)]);
+            let world = clean(&steps);
+            assert!(world.going() && world.act().is_some(), "{steps:?}");
+            assert_eq!(world.made[&world.act().unwrap()], Some(2));
+            assert_eq!(world.started(), world.start);
+        }
+    }
+
+    #[test]
+    fn later_7_a_start_with_no_press_is_not_the_old_paused_activation_resumed() {
+        // A Play during a call, carried out when the call ends (no press then): the start is when
+        // the music began again, not the old activation's.
+        let steps = [
+            Step::WordElsewhere, Step::Press(Press::QueueEdit), Step::Press(Press::MediaKey), Step::Press(Press::Next), Step::CallStart, Step::Ready,
+            Step::CallEnd,
+        ];
+        // (Found by the search on d4e5bae, these steps; cured in the bridge, as finding 1.)
+        let world = clean(&steps);
+        world.began_unpressed();
+    }
+
+    #[test]
+    fn away_a_pause_and_a_play_again_is_a_new_start_from_its_press() {
+        let mut world = clean(&[Step::Ready, Step::Press(Press::Start), Step::Lost, Step::Wait(3_000), Step::Press(Press::PlayPause)]);
+        let first = world.act();
+        for step in [Step::Wait(3_000), Step::Press(Press::PlayPause), Step::Wait(3_000), Step::Ready, Step::Wait(1_000)] {
+            world.apply_step(step);
+            world.turn();
+            assert_eq!(world.check(step), None);
+        }
+        assert_ne!(world.act(), first);
+        assert_eq!(world.started(), world.start);
+        assert_eq!(world.report()["sounding"], true);
+    }
+
+    #[test]
+    fn away_a_play_then_next_is_timed_from_the_play() {
+        let world = clean(&[Step::Ready, Step::Lost, Step::Wait(1_000), Step::Press(Press::MediaKey), Step::Wait(3_000), Step::Press(Press::Next), Step::Wait(3_000), Step::Ready]);
+        assert_eq!(world.started(), world.start);
+    }
+
+    #[test]
+    fn away_a_start_with_no_press_is_timed_from_when_it_began() {
+        let world = clean(&[
+            Step::Ready, Step::Press(Press::Start), Step::CallStart, Step::Lost, Step::Wait(20_000), Step::CallEnd, Step::Wait(30_000), Step::Ready, Step::Wait(1_000),
+        ]);
+        assert!(world.going());
+        world.began_unpressed();
+    }
+
+    #[test]
+    fn away_a_pause_before_the_return_claims_no_sound() {
+        let world = clean(&[Step::Ready, Step::Lost, Step::Press(Press::MediaKey), Step::Wait(1_000), Step::Press(Press::MediaKey), Step::Ready, Step::Wait(1_000)]);
+        assert_eq!(world.report()["sounding"], false);
+    }
+
+    #[test]
+    fn away_two_starts_the_later_is_claimed_once() {
+        let mut world = clean(&[
+            Step::Ready, Step::Lost, Step::Press(Press::MediaKey), Step::Wait(1_000), Step::Press(Press::MediaKey), Step::Wait(3_000), Step::Press(Press::MediaKey),
+        ]);
+        let act = world.act();
+        for step in [Step::Ready, Step::Wait(500), Step::Wait(500)] {
+            world.apply_step(step);
+            world.turn();
+            assert_eq!(world.check(step), None);
+        }
+        assert_eq!(world.act(), act);
+        assert_eq!(world.started(), world.start);
+    }
 }

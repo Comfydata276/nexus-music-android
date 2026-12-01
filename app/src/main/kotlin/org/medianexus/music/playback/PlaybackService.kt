@@ -378,6 +378,9 @@ class PlaybackService : MediaLibraryService() {
         // at the end of each song while it waits; a song that fails is passed over to the
         // next, paused: see passTo).
         graph.sleep.player = SleepTimer.Sleeper(::sleepNow)
+        graph.stopForSignOut = {
+            if (android.os.Looper.myLooper() == main.looper) signOutTapped() else main.post(::signOutTapped)
+        }
         scope.launch { graph.sleep.state.collect { exo.pauseAtEndOfMediaItems = it == SleepTimer.State.EndOfSong } }
         // Debug builds log what the player does (track joins, underruns, errors): how
         // gapless joins and seeking are checked on the emulator, which can't record sound.
@@ -761,6 +764,8 @@ class PlaybackService : MediaLibraryService() {
      * said, and on Android 17 it runs on in silence.
      */
     private fun mayPlay(): Boolean {
+        // Sign out was tapped: nothing plays until the next account (brief P34, R5).
+        if (signingOut) return false
         // The Play that Media3 sends after a request that was overtaken, or failed: not a
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
@@ -914,6 +919,7 @@ class PlaybackService : MediaLibraryService() {
             graph.recording.diagnostics.playing(false)
         }
         if (::graph.isInitialized) graph.sleep.player = null
+        if (::graph.isInitialized) graph.stopForSignOut = null
         main.removeCallbacksAndMessages(null)
         if (::ahead.isInitialized) ahead.release()
         // Handed to the app's writer, which finishes it whatever becomes of this service.
@@ -1002,6 +1008,17 @@ class PlaybackService : MediaLibraryService() {
 
     // ---- Who is signed in ---------------------------------------------------------------------
 
+    /** Sign out was tapped and the account it ends has not yet gone. */
+    private var signingOut = false
+
+    /** Sign out was tapped: the music stops now, not when the account has gone, whether or not
+     *  "Link my devices" is on, and a Play asked for during a call is let go (brief P34, R5). */
+    private fun signOutTapped() {
+        signingOut = true
+        waitingForCall = null
+        if (exo.playWhenReady) player.pause()
+    }
+
     private fun signedIn(state: SessionState, now: AccountGraph?) {
         if (state == SessionState.Restoring) return
         if (now == null && state is SessionState.SignedIn) return // its objects are on their way
@@ -1009,6 +1026,8 @@ class PlaybackService : MediaLibraryService() {
         // with nobody signed in is "no change" from the start, and must still be said.
         if (now === era?.account && told) return
         told = true
+        // The account has changed: what Sign out stopped is over (the player is emptied below).
+        signingOut = false
         // Levelling values the phone found for one account's songs are not another's.
         sound.account(now)
         // (That playing could not be started was said of the queue that was there.)

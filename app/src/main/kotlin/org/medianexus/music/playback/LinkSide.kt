@@ -45,6 +45,9 @@ internal class LinkSide(
     private var heardAt = Long.MIN_VALUE
     private var soundNotBefore = 0L
     private var press: ObservedPress? = null
+    /** One-host mode: when the first press here since the bridge last saw the player was made
+     *  (brief P34, R3: an activation is timed from it, whatever the press). */
+    private var firstPressAt: Long? = null
 
     /** True only inside an already judged command. The ordinary mayPlay path still checks
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
@@ -101,9 +104,22 @@ internal class LinkSide(
 
     fun localPress(value: PlaybackPress) {
         if (!applying && value.origin.local) {
-            press = ObservedPress(numbers.incrementAndGet(), value, android.os.SystemClock.elapsedRealtime())
+            val at = android.os.SystemClock.elapsedRealtime()
+            press = ObservedPress(numbers.incrementAndGet(), value, at)
+            if (firstPressAt == null) firstPressAt = at
             changed()
         }
+    }
+
+    /** The first press here since the last time this was asked (the bridge's last look at the
+     *  player), or null: asked once on each turn that hands the bridge the player. */
+    fun takeFirstPress(): Long? = firstPressAt.also { firstPressAt = null }
+
+    /** One-host mode: the account is retired: its music stops here and now, and no press made
+     *  under it times anything after (brief P34, R4). */
+    fun stopHere() {
+        firstPressAt = null
+        if (exo.playWhenReady) player.pause()
     }
 
     fun startEnded(ticket: Long) {

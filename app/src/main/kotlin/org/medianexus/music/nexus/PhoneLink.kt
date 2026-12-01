@@ -201,16 +201,14 @@ internal class PhoneLink(
     @Volatile private var lineAway = false
     private fun showing() = ready() || oneHost && lineAway && wanted()
 
-    /** One-host mode: the player goes to the bridge at every change whether the line is up or
-     *  not, as Windows does: a start becomes core's activation when it happens, with its own
-     *  press time, and core's latest report is sent after the next Ready (review of P28, MUST 1).
-     *  Not in Offline, and not once the account is retired (until a line is ready again). */
-    @Volatile private var accountRetired = false
-    /** The account was retired: the bridge forgets what it kept of the player and its presses,
-     *  and the press already seen here is not news under the next account (review of P28, 4). */
+    /** One-host mode: the bridge is handed the player on every turn, always: the line up, away
+     *  or never there, in Offline, with the car, and after an account is retired, as Windows
+     *  does. A start becomes core's activation when it happens, with its own press time, and
+     *  core's latest report is sent after the next Ready (brief P34, R1). */
+    private fun playerTurns() = ready() || oneHost && door != null
+    /** The account was retired: the bridge ends its activation and forgets its presses, and
+     *  the player here is stopped on that turn (brief P34, R4). */
     private val forgetHost = java.util.concurrent.atomic.AtomicBoolean(false)
-    @Volatile private var baselineChoice = false
-    private fun playerTurns() = ready() || oneHost && wanted() && door != null && !accountRetired
 
     fun attach(side: LinkSide) {
         player = side
@@ -230,7 +228,6 @@ internal class PhoneLink(
         detaching.set(null)
         authority = null
         lineAway = false
-        accountRetired = false
         fence.incrementAndGet()
     }
 
@@ -239,7 +236,6 @@ internal class PhoneLink(
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         authority = null
         lineAway = false
-        accountRetired = true
         fence.incrementAndGet()
         clearNote.set(true)
         detaching.set(null)
@@ -247,7 +243,9 @@ internal class PhoneLink(
         clearHost()
         HostNames.forget()
         if (oneHost) forgetHost.set(true)
-        door?.let { enqueue(Turn(if (active) LEAVE else INGRESS, door = it)) }
+        // One-host mode: the bridge is told on a turn of its own even with no line to leave;
+        // with the switch off a turn is needed only to leave the line (P28 LATER 4).
+        door?.let { if (active) enqueue(Turn(LEAVE, door = it)) else if (oneHost) enqueue(Turn(INGRESS, door = it)) }
     }
 
     fun shut() {
@@ -336,7 +334,6 @@ internal class PhoneLink(
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
                 lineAway = false
-                accountRetired = false
                 authority?.let { learnNames(it.line, it.peers) }
                 fence.incrementAndGet()
             }
@@ -682,12 +679,17 @@ internal class PhoneLink(
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
         if (clearNote.getAndSet(false)) note = null
         val forgetting = forgetHost.getAndSet(false)
-        if (forgetting) baselineChoice = true
         val oldSide = player
         val before = shown.value
         val oldFence = fence.get()
+        var firstPressAt: Long? = null
         val capture = if (oldSide != null && playerTurns()) withContext(Dispatchers.Main.immediate) {
-            oldSide.takeIf { it === player && playerTurns() }?.capture()
+            oldSide.takeIf { it === player && playerTurns() }?.let { side ->
+                // The retired account's music stops before the bridge looks (brief P34, R4).
+                if (forgetting) side.stopHere()
+                firstPressAt = side.takeFirstPress()
+                side.capture()
+            }
         } else null
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot, continuing.get())
@@ -700,7 +702,9 @@ internal class PhoneLink(
                 put("input", decision.input.ordinal)
             }
         } ?: when {
-            !wanted() && !markTurn -> LEAVE
+            // One-host mode: Offline leaves the line once (its own turn); the turns after it
+            // still hand the bridge the player, and leave nothing (brief P34, R1).
+            !wanted() && !markTurn -> if (oneHost && turn.event != LEAVE) INGRESS else LEAVE
             turn.allowed() -> turn.event
             else -> INGRESS
         }
@@ -728,15 +732,15 @@ internal class PhoneLink(
             put("choices", buildJsonArray {
                 // One-host mode: a press made before the first turn with a player (the line
                 // away, or not up yet) is news too (X6 fault 1).
-                val previous = if (baselineChoice && choice != null) choice.also { baselineChoice = false }
-                    else lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
+                val previous = lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
                 if (choice != null && previous != null && previous != choice) add(buildJsonObject {
                     val observed = choice.press?.takeIf { it != previous.press }
                     val press = observed?.value
                     put("who", if (press != null) "here" else "nobody")
                     put("what", "playing")
-                    // One-host mode times an activation from the press itself (design D2 4.1).
-                    if (oneHost && observed != null && observed.value.mayStart) put("at_ms", observed.at)
+                    // One-host mode times an activation from the first press here since the
+                    // bridge last saw the player, whatever the press (brief P34, R3).
+                    if (oneHost && observed != null) firstPressAt?.let { put("at_ms", it) }
                     press?.let {
                         put("origin", it.origin.name.lowercase())
                         when (val kind = it.kind) {

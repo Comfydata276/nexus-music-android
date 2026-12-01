@@ -34,8 +34,9 @@ class PressWhileAwayTest {
     private val scheduler = TestCoroutineScheduler()
     private val scope = CoroutineScope(SupervisorJob())
     private val inputs = mutableListOf<JsonObject>()
+    private var wanted = true
     private val link = PhoneLink(
-        scope, { true }, {}, { emptyMap() },
+        scope, { wanted }, {}, { emptyMap() },
         clock = { scheduler.currentTime }, dispatcher = StandardTestDispatcher(scheduler),
         nativeTurn = { input, _ -> inputs += input; JsonObject(emptyMap()) },
         oneHost = true,
@@ -145,9 +146,11 @@ class PressWhileAwayTest {
     }
 
     @Test
-    fun aRetiredAccountsPressIsNotClaimedUnderTheNext() {
-        // Review of P28, 4: sign-out or another account. The bridge is told to forget what it
-        // kept, and a press made before the next account's line is Ready is not news then.
+    fun aPressAfterTheAccountIsRetiredIsToldAtOnceWithItsTime() {
+        // Brief P34, R1 and R4 (in place of round 2's test, which checked that such a press was
+        // held back: the re-check's finding 3). The retired account's turn tells the bridge to
+        // forget, with the player; a press before the next account's Ready is told on its own
+        // turn, with its time, and not again after the Ready.
         val side = side()
         link.open(1, {}, {})
         link.attach(side)
@@ -156,15 +159,60 @@ class PressWhileAwayTest {
         link.retireAccount()
         settle()
         assertEquals(JsonPrimitive(true), inputs.last()["forget_host"])
+        assertTrue("the retired turn has the player", inputs.last()["player"]!!.jsonObject.isNotEmpty())
+        scheduler.advanceTimeBy(300)
         side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
+        val pressed = android.os.SystemClock.elapsedRealtime()
         link.wake()
         settle()
-        val retired = inputs.size
+        assertEquals(JsonPrimitive(pressed), (inputs.last()["choices"] as JsonArray).single().jsonObject["at_ms"])
+        val told = inputs.size
         link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(2)},"ready":{"places":[]}}}]},"link_ready":true}"""))
         settle()
-        assertTrue(inputs.size > retired)
-        assertTrue("nothing kept is claimed", inputs.drop(retired).all { (it["choices"] as JsonArray).isEmpty() })
-        assertTrue(inputs.drop(retired).none { it["forget_host"] != null })
+        assertTrue(inputs.size > told)
+        assertTrue("told once", inputs.drop(told).all { (it["choices"] as JsonArray).isEmpty() })
+        assertTrue(inputs.drop(told).none { it["forget_host"] != null })
+    }
+
+    @Test
+    fun inOfflineTheLineIsLeftOnceAndEveryTurnStillHasThePlayer() {
+        // Brief P34, R1: Offline leaves the line on one turn; the turns after it hand the bridge
+        // the player, and a press then is told with its time.
+        val side = side()
+        link.open(1, {}, {})
+        link.attach(side)
+        link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(1)},"ready":{"places":[]}}}]},"link_ready":true}"""))
+        settle()
+        val before = inputs.size
+        wanted = false
+        link.wantedChanged()
+        settle()
+        scheduler.advanceTimeBy(300)
+        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.APP))
+        val pressed = android.os.SystemClock.elapsedRealtime()
+        link.wake()
+        settle()
+        val offline = inputs.drop(before)
+        assertEquals(1, offline.count { it["event"] == JsonPrimitive("leave") })
+        assertTrue(offline.all { it["player"]!!.jsonObject.isNotEmpty() })
+        assertEquals(JsonPrimitive(pressed), (offline.last()["choices"] as JsonArray).single().jsonObject["at_ms"])
+    }
+
+    @Test
+    fun withTheSwitchOffRetiringAnAccountWithNoLineTakesNoTurn() {
+        // P28 LATER 4: with "Link my devices" off, no turn is taken at sign-out unless there is a
+        // line to leave.
+        val off = mutableListOf<JsonObject>()
+        val plain = PhoneLink(
+            scope, { true }, {}, { emptyMap() },
+            clock = { scheduler.currentTime }, dispatcher = StandardTestDispatcher(scheduler),
+            nativeTurn = { input, _ -> off += input; JsonObject(emptyMap()) },
+        )
+        plain.open(1, {}, {})
+        settle()
+        val before = off.size
+        plain.retireAccount()
+        settle()
+        assertEquals(before, off.size)
     }
 }
-

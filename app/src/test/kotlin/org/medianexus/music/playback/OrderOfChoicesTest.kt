@@ -197,6 +197,26 @@ class OrderOfChoicesTest {
     }
 
     @Test
+    fun signOutStopsTheMusicTheMomentItIsTappedAndNothingStartsAfter() {
+        // Brief P34, R4 and R5 (here with "Link my devices" off, as by default): the music stops
+        // when Sign out is tapped, not when the account has gone, and a Play meanwhile, or one
+        // waiting for a call to end, plays nothing.
+        val inside = service.inside()
+        val songs = List(3) { Song(id = "s$it", title = "S $it") }
+        app.graph.player.play(songs, 0, "A list")
+        until("the list played") { inside.player.queue.current()?.id == "s0" && inside.exo.playWhenReady }
+        service.waitForCall()
+        settle()
+        app.graph.stopForSignOut!!.invoke()
+        assertFalse("still playing after Sign out was tapped", inside.exo.playWhenReady)
+        controller.play()
+        settle()
+        service.callEnded()
+        settle()
+        assertFalse("started after Sign out was tapped", inside.exo.playWhenReady)
+    }
+
+    @Test
     fun aRetryOfAFailedSongIsDroppedByAStopMeanwhile() {
         val inside = service.inside()
         val songs = List(3) { Song(id = "r$it", title = "R $it") }

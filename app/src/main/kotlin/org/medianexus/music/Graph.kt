@@ -344,7 +344,10 @@ class Graph(
                 override fun started() = session.started()
                 override fun notKept() = session.notKept()
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
-                override fun signOutPressed() = session.fenceMusicForSignOut()
+                override fun signOutPressed() {
+                    session.fenceMusicForSignOut()
+                    stopForSignOut?.invoke()
+                }
                 override fun musicForgotten(account: org.medianexus.music.nexus.KeptAccount?, leaveOffline: Boolean) {
                     session.forgotten(leaveOffline, account) { accounts.state.first { it == null } }
                 }
@@ -425,6 +428,11 @@ class Graph(
     /** The sleep timer: the app's, not a screen's, so it carries on with the screens closed
      *  (see SleepTimer); the playback service pauses the music when it says. */
     val sleep = org.medianexus.music.playback.SleepTimer(scope)
+
+    /** The player's part in Sign out: the music here stops the moment Sign out is tapped, and
+     *  nothing starts again until the next account (brief P34, R4 and R5). Set by the player's
+     *  service while it is running; called on any thread. */
+    @Volatile var stopForSignOut: (() -> Unit)? = null
 
     /** Whether a server on the home network can be reached (Android 17's permission). */
     val localAccess: LocalAccess = LocalAccess(context.applicationContext, session, settings, scope, network.state.map { it.vpn })

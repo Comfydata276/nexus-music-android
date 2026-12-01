@@ -13,15 +13,6 @@ data class PlaybackPress(val kind: Kind, val origin: Origin) {
         APP, NOTIFICATION, MEDIA_KEY, CAR, CONTROLLER, STEERED(false), HANDOFF(false),
     }
 
-    /** A press that can set the music going (a start, a pickup, Play/Pause, a song chosen):
-     *  one-host mode times an activation only from one of these, never from Next, a seek or
-     *  a queue edit (design D2 4.1; review of P28, MUST 1). */
-    val mayStart: Boolean get() = when (val kind = kind) {
-        Kind.Start, Kind.Pickup -> true
-        is Kind.Transport -> kind.command == androidx.media3.common.Player.COMMAND_PLAY_PAUSE
-        is Kind.QueueEdit -> kind.action == AppActions.PLAY
-    }
-
     companion object {
         val AppStart = PlaybackPress(Kind.Start, Origin.APP)
         val ContinueHere = PlaybackPress(Kind.Pickup, Origin.APP)
