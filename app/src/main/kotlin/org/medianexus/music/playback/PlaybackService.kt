@@ -283,6 +283,7 @@ class PlaybackService : MediaLibraryService() {
             songs = getString(R.string.songs),
             others = getString(R.string.others),
             shuffle = getString(R.string.shuffle),
+            playAll = getString(R.string.car_play_all),
             mostPlayed = getString(R.string.most_played),
             aToZ = getString(R.string.sort_a_to_z),
             downloads = getString(R.string.downloads),
@@ -2941,7 +2942,11 @@ class PlaybackService : MediaLibraryService() {
                         is CarNode.Track -> fromTree(era) { it.play(chosen) }
                         // "Shuffle", at the top of a list: the whole list, shuffled.
                         is CarNode.Shuffle -> fromTree(era) { it.shuffled(chosen.list) }
-                        else -> throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.nothing_to_play)))
+                        // "Play all": the whole list, in order; and so a list's own Play, if a
+                        // car sends one for the folder itself.
+                        is CarNode.PlayAll -> fromTree(era) { it.inOrder(chosen.list) }
+                        else -> chosen?.let(CarTree::folderList)?.let { list -> fromTree(era) { it.inOrder(list) } }
+                            ?: throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.nothing_to_play)))
                     } ?: throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.couldnt_play_song)))
                     staged(mine, era, list, carController(controller))
                 } catch (e: ApiError) {

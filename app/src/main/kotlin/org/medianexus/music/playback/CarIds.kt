@@ -29,6 +29,9 @@ sealed interface CarNode {
     data class Track(val songId: String, val list: ListRef, val index: Int) : CarNode
     /** "Shuffle", at the top of a list of songs: plays the whole list shuffled. */
     data class Shuffle(val list: ListRef) : CarNode
+    /** "Play all", at the top of a list of songs: plays the whole list in its order, however
+     *  long it is and however it is shown in ranges. */
+    data class PlayAll(val list: ListRef) : CarNode
     /** Albums in one of the orders the server gives in a single answer: "newest" (recently
      *  added), "recent" (recently played) or "frequent" (most played). */
     data class AlbumsBy(val kind: String) : CarNode
@@ -94,6 +97,7 @@ object CarIds {
         is CarNode.Genre -> "genre/${escape(node.name)}"
         is CarNode.Track -> "track/${node.index}/${escape(node.songId)}/" + list(node.list)
         is CarNode.Shuffle -> "shuffle/" + list(node.list)
+        is CarNode.PlayAll -> "play/" + list(node.list)
         is CarNode.AlbumsBy -> "albums-by/${escape(node.kind)}"
         // The folder it is part of comes last, as it is written on its own.
         is CarNode.Part -> "part/${node.from}/${node.to}/${format(node.parent)}"
@@ -144,10 +148,11 @@ object CarIds {
                 val to = parts[2].toIntOrNull()?.takeIf { it > from } ?: return null
                 // Only a folder has parts, and a part is not itself split by name.
                 val parent = parse(raw.drop(3).joinToString("/")) ?: return null
-                if (parent is CarNode.Part || parent is CarNode.Track || parent is CarNode.Shuffle || parent == CarNode.Root) return null
+                if (parent is CarNode.Part || parent is CarNode.Track || parent is CarNode.Shuffle || parent is CarNode.PlayAll || parent == CarNode.Root) return null
                 CarNode.Part(parent, from, to)
             }
             parts[0] == "shuffle" && parts.size >= 2 -> CarNode.Shuffle(listOf(parts.drop(1)) ?: return null)
+            parts[0] == "play" && parts.size >= 2 -> CarNode.PlayAll(listOf(parts.drop(1)) ?: return null)
             parts.size == 1 -> when (parts[0]) {
                 "home" -> CarNode.Home
                 "playlists" -> CarNode.Playlists

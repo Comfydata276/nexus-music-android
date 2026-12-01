@@ -155,6 +155,8 @@
     <string name="add_to_liked">Add to Liked songs</string>
     <string name="remove_from_liked">Remove from Liked songs</string>
     <string name="shuffle">Shuffle</string>
+    <!-- At the top of every list of songs in the car: plays all of it, in order. -->
+    <string name="car_play_all">Play all</string>
     <string name="shuffled">Shuffled</string>
     <string name="repeat">Repeat</string>
     <string name="repeat_all">Repeat all</string>

@@ -11,34 +11,33 @@ import org.medianexus.music.store.CoverStore
  * for everything and then keeping only as many items as fit in 256 KiB once written out for
  * the journey to another app (`MediaUtils.truncateListBySize`). What doesn't fit is dropped
  * without a word: a long playlist shows a plausible first few hundred songs and no way to
- * the rest. So nothing longer than fits is ever handed over. A list that is too long is
- * shown as numbered ranges ("1–200", "201–400"), each a folder that does fit, and when
- * there are too many ranges for one folder, as ranges of ranges.
+ * the rest (a 3,000-song playlist showed its first 417 on the emulator). So nothing longer
+ * than fits is ever handed over. A list that is too long is shown as numbered ranges
+ * ("1–260", "261–500"), each a folder that does fit, and when there are too many ranges for
+ * one folder, as ranges of ranges. That is the only limit: there is no count of items of its
+ * own (it was 200 until P29, a choice, not Android Auto's), and "Play all" and "Shuffle" at
+ * the top of every list of songs play the whole of it, however it is shown.
  *
  * How big an item is on that journey is worked out here ([bytes]), from how Android writes a
- * media item into a parcel, erring on the large side; and the budget leaves a quarter of the
- * limit spare on top of that.
+ * media item into a parcel, erring on the large side (by about two fifths for the test
+ * library's songs: its estimate of about 900 bytes against the emulator's 417 in 256 KiB,
+ * about 630 each); and the budget leaves a tenth of the limit spare on top of that.
  */
 object CarFolders {
     /** Media3's limit for a list of items sent to a MediaBrowserService client. */
     const val LIMIT = 256 * 1024
 
-    /** What a folder's items may come to by this file's reckoning: the limit, less a quarter
-     *  of it for whatever the reckoning has missed. (190,000 until a cover's address began
-     *  to carry its account's key, 33 characters more for every item with a cover: two
-     *  hundred ordinary songs must still make one folder.) */
-    const val BUDGET = 196_000
-
-    /** Items in one folder at most, however small: a list much longer than this is no use on
-     *  a car's screen anyway. */
-    const val MOST = 200
+    /** What a folder's items may come to by this file's reckoning: the limit, less a tenth for
+     *  whatever the reckoning has missed (on top of its own overcount). Two hundred and
+     *  twenty-three ordinary songs, with "Play all" and "Shuffle" over them, make one folder.
+     *  (196,000, a quarter spare, with a cap of 200 items, until P29.) */
+    const val BUDGET = 235_000
 
     /** One stretch of a list too long for a folder: the entries from `from` up to `to`. */
     data class Range(val from: Int, val to: Int)
 
     /** Whether these can all be handed over in one folder. */
     fun fits(entries: List<CarEntry>, budget: Int = BUDGET): Boolean {
-        if (entries.size > MOST) return false
         var total = 0
         for (entry in entries) {
             total += bytes(entry)
@@ -54,7 +53,7 @@ object CarFolders {
         var count = 0
         for (entry in entries) {
             total += bytes(entry)
-            if (count == MOST || total > budget) break
+            if (total > budget) break
             count++
         }
         if (count == 0 && entries.isNotEmpty()) return listOf(shortened(entries[0], budget))
@@ -77,7 +76,7 @@ object CarFolders {
         while (at < end) {
             var total = 0
             var next = at
-            while (next < end && next - at < MOST) {
+            while (next < end) {
                 total += bytes(entries[next])
                 // Always at least one, however large it is.
                 if (total > budget && next > at) break
