@@ -29,7 +29,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Test
 import org.medianexus.music.core.Core
 import org.medianexus.music.store.SecretBox
@@ -178,12 +177,10 @@ class LiveDriverTest {
 
     // ---- P35: a line whose first attempt fails before any Ready ---------------------------------
     // Core `cef1e09` (test8's) reopens a lost line by itself only once it has been Ready (its
-    // retry series starts there: `live_line.rs` `lost`); C27 (Windows repository) cures that in
-    // core. These pin the cure; they fail on `cef1e09` (seen 1 Dec, P35 report) and are set aside
-    // until the phone pins C27's core.
+    // retry series starts there: `live_line.rs` `lost`); C27 (`f47c1f0`) cures that in core.
+    // These pin the cure on the phone: each failed on `cef1e09` (1 Dec, P35 report).
 
     /** After a sign-in: the first attempt refused (503); the server healthy again. */
-    @Ignore("P35: fails on core cef1e09 (never tried again); enable with C27's core pin")
     @Test
     fun aFirstAttemptRefusedIsTriedAgainOnceTheServerIsBack() {
         refuseOpening = true
@@ -194,7 +191,6 @@ class LiveDriverTest {
     }
 
     /** After a sign-in: accepted, then closed before Ready. */
-    @Ignore("P35: fails on core cef1e09 (never tried again); enable with C27's core pin")
     @Test
     fun aFirstAttemptDroppedBeforeReadyIsTriedAgain() {
         dropBeforeReady = true
@@ -207,7 +203,6 @@ class LiveDriverTest {
     }
 
     /** After a sign-in: accepted, and no Ready (core gives up at its deadline). */
-    @Ignore("P35: fails on core cef1e09 (never tried again); enable with C27's core pin")
     @Test
     fun aFirstAttemptWithNoReadyIsTriedAgain() {
         sendReady = false
@@ -220,7 +215,6 @@ class LiveDriverTest {
     }
 
     /** The app started with a saved sign-in while the server refuses the line. */
-    @Ignore("P35: fails on core cef1e09 (never tried again); enable with C27's core pin")
     @Test
     fun anAppStartWithTheServerRefusingTriesAgainOnceItIsBack() {
         begin(enabled = true)
@@ -235,7 +229,6 @@ class LiveDriverTest {
     }
 
     /** Signed out and in again (the account had a line before) while the server refuses it. */
-    @Ignore("P35: fails on core cef1e09 (never tried again); enable with C27's core pin")
     @Test
     fun aSignInAgainWithTheServerRefusingTriesAgainOnceItIsBack() = runBlocking {
         begin(enabled = true)
@@ -313,7 +306,8 @@ class LiveDriverTest {
         uses.updateAndGet { it.copy(route = 1) }
         begin(enabled = true)
         assertEquals("refused", next())
-        state("unavailable")
+        // (C27: a refused first attempt is asked for again on the back-off: "reopening".)
+        state("reopening")
 
         uses.updateAndGet { it.copy(route = 2) }
         driver.liveRouteChanged()
