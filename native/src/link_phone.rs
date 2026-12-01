@@ -756,8 +756,14 @@ impl Phone {
             return staged;
         }
         let now = HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() };
-        // After the account was retired the first turn with the player is the baseline.
-        let before = if std::mem::take(&mut side.forgotten) { Some(now) } else { side.last };
+        // After the account was retired the first turn with the player is the baseline; the
+        // old account's activation ends there unless its music still plays (core keeps it
+        // across a sign-in; the lead's ruling is asked for that case).
+        let retired = std::mem::take(&mut side.forgotten);
+        if retired && !now.playing {
+            self.device.host_ended();
+        }
+        let before = if retired { Some(now) } else { side.last };
         // A person's press here that set the player going, or started different music while it
         // played (4.1), once the player has started. Next, Previous, a seek and a song ending
         // are not activations. Core makes the activation itself for a command carried out here,
@@ -1976,6 +1982,20 @@ mod tests {
             turn(&mut phone, 3_000, false, None, &none, &script);
             turn(&mut phone, 4_050, true, Some(4_000), &none, &script);
             assert!(phone.device.host_rule().unwrap().act().is_some());
+        }
+
+        #[test]
+        fn after_the_account_is_retired_the_old_activation_ends_with_the_player_stopped() {
+            // The walk: wren's start was still reported on gannet's line (not sounding), as core
+            // keeps the activation across a sign-in. The player emptied at the change ends it.
+            let mut phone = phone();
+            let script = Script::new(Vec::new());
+            let none = |_: LineId, _: Act| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            assert!(phone.device.host_rule().unwrap().act().is_some());
+            phone.forget_host();
+            turn(&mut phone, 2_000, false, None, &none, &script);
+            assert_eq!(phone.device.host_rule().unwrap().act(), None);
         }
 
         #[test]
