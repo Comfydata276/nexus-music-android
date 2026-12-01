@@ -161,6 +161,18 @@ class LiveDriverTest {
         assertTrue(backend.asked.none { it.substringAfter(' ') in sharingPaths })
     }
 
+    /** P35: a new account's first attempt refused; the server healthy again: the line opens
+     *  again within core's back-off (capped at a minute), not never. */
+    @Test
+    fun aFirstAttemptRefusedIsTriedAgainOnceTheServerIsBack() {
+        refuseOpening = true
+        begin(enabled = true)
+        assertEquals("refused", next())
+        refuseOpening = false
+        val reopened = wire.poll(75, TimeUnit.SECONDS)
+        assertEquals("the line was never tried again after its first attempt was refused (asked ${backend.asked.count { it == "GET /nexus/api/live" }} times)", "opened", reopened)
+    }
+
     @Test
     fun replacingAnAvailableRouteAfterARefusalDoesNotRequestAnotherTicket() {
         refuseOpening = true
