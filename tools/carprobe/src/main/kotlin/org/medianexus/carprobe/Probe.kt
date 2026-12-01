@@ -1306,7 +1306,8 @@ class Probe : Instrumentation() {
      * `--mode steps`, for scripted walks: connect warm, as a car that is already plugged in,
      * then carry out `-e steps` in order, separated by `;`: `play`, `pause`, `next`,
      * `vol:+` / `vol:-` (the car's volume buttons, through the session), `media:<id>` (a
-     * song chosen in the car's lists), `search:<words>` (a spoken request), `wait:<ms>`.
+     * song chosen in the car's lists), `search:<words>` (a spoken request), `wait:<ms>`,
+     * `art` (whether the now-playing artwork opens, as the car would open it).
      * After each it prints what the session says (`STEP` lines). The connection stays bound
      * for the whole run: `wait` holds it, as a car that is left connected does.
      */
@@ -1329,6 +1330,17 @@ class Probe : Instrumentation() {
                 "media" -> onMain { controls.playFromMediaId(rest, null) }
                 "search" -> onMain { controls.playFromSearch(rest, Bundle()) }
                 "wait" -> SystemClock.sleep(rest?.toLongOrNull() ?: 1000)
+                // The now-playing artwork, as the car would open it: whether it can be shown.
+                "art" -> {
+                    val m = onMain { metadata }
+                    val bitmap = m?.let { listOf(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, MediaMetadataCompat.METADATA_KEY_ART).firstNotNullOfOrNull(it::getBitmap) }
+                    val uri = m?.let { listOf(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, MediaMetadataCompat.METADATA_KEY_ART_URI).firstNotNullOfOrNull(it::getString) }?.let(Uri::parse)
+                    say("STEP art ${when {
+                        bitmap != null -> "shown (a ${bitmap.width}x${bitmap.height} picture)"
+                        uri == null -> "none (no picture, no address)"
+                        else -> unreadable(uri)?.let { "not shown ($it)" } ?: "shown ($uri)"
+                    }}")
+                }
                 else -> say("STEP unknown $step")
             }
             if (verb != "wait") SystemClock.sleep(1500)
