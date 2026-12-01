@@ -267,7 +267,9 @@ class LiveDriverTest {
         val triedWhileOut = wire.count { it == "refused" }
         wire.clear()
         serverDown = false
-        assertEquals("the line opened once the server was back (tried while out: $triedWhileOut)", "opened", wire.poll(75, TimeUnit.SECONDS))
+        val opened = wire.poll(75, TimeUnit.SECONDS)
+        assertEquals("the line opened once the server was back (tried while out: $triedWhileOut; session ${driver.appSession.value}; " +
+            "line ${driver.liveStatus?.value}; asked since: ${backend.asked.takeLast(6)})", "opened", opened)
     }
 
     /** The control: a line that was Ready and drops (the server restarting) is tried again by
