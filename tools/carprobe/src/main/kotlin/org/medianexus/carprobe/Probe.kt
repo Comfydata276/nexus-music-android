@@ -724,6 +724,17 @@ class Probe : Instrumentation() {
                 // Leave the list as it was found: not shuffled.
                 onMain { controls.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                 waitFor(3000) { controller!!.shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_NONE }
+                // "Play all", where the list has it beside Shuffle: all of it, in its order.
+                now.take(2).firstOrNull { it.isPlayable && it.description.title?.toString() == PLAY_ALL }?.let { all ->
+                    onMain { controls.playFromMediaId(all.mediaId, null) }
+                    val began = waitFor { playing() && queue?.firstOrNull()?.description?.title?.toString() == titles.firstOrNull() }
+                    waitFor(3000) { (queue?.size ?: 0) == titles.size }
+                    val order = queue.orEmpty().map { it.description.title.toString() }
+                    check("play.all", "Choosing \"$PLAY_ALL\" plays the whole list, in its order", began >= 0 && order == titles &&
+                        controller!!.shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_NONE,
+                        "${whyNotPlaying()}, shuffle mode ${controller!!.shuffleMode}, queue of ${queue?.size} for a list of ${titles.size}",
+                        "\"${list.path}\": ${titles.size} songs in order; now ${nowPlaying()}", began)
+                }
             }
         }
     }
@@ -1386,6 +1397,8 @@ class Probe : Instrumentation() {
     }
 
     private companion object {
+        /** What the app calls the row that plays a list in its order (P29). */
+        const val PLAY_ALL = "Play all"
         const val BROWSER_SERVICE = "android.media.browse.MediaBrowserService"
         const val CAR_APPLICATION = "com.google.android.gms.car.application"
         const val CAR_NOTIFICATION_ICON = "com.google.android.gms.car.notification.SmallIcon"
