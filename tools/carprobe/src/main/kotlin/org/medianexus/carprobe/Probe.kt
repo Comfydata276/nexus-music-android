@@ -489,7 +489,8 @@ class Probe : Instrumentation() {
      * a song by its title heading three or more folders.
      */
     private fun songs(tree: List<Node>, node: Node): List<MediaItem> {
-        val heads = tree.mapNotNull { n -> n.children.orEmpty().firstOrNull()?.takeIf { it.isPlayable }?.description?.title?.toString() }
+        // (The first two: "Play all" and "Shuffle" both head a list since P29.)
+        val heads = tree.flatMap { n -> n.children.orEmpty().take(2).filter { it.isPlayable }.mapNotNull { it.description.title?.toString() } }
             .groupingBy { it }.eachCount().filterValues { it >= 3 }.keys
         return node.children.orEmpty().filter { it.isPlayable && it.description.title?.toString() !in heads }
     }
@@ -694,7 +695,8 @@ class Probe : Instrumentation() {
         // "Shuffle" at the head of a list of songs, where the design promises one.
         args.getString("expect_shuffle")?.let { name ->
             val lists = tree.filter { n -> songs(tree, n).size >= 2 }
-            fun headed(n: Node) = n.children.orEmpty().firstOrNull()?.let { it.isPlayable && it.description.title?.toString() == name } == true
+            // Among the first two ("Play all" may come before it).
+            fun headed(n: Node) = n.children.orEmpty().take(2).any { it.isPlayable && it.description.title?.toString() == name }
             // A list too long for one folder is shown in parts: the head is on the list, not
             // on each part of it.
             fun partOfHeaded(n: Node) = tree.any { p -> p.depth == n.depth - 1 && n.path.startsWith(p.path + "/") && headed(p) }
