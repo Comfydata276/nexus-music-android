@@ -76,7 +76,8 @@ fun rememberOutsideSearch(here: RequestsHere?, typed: String): OutsideSearch? {
             } finally {
                 recording.found(search, count)
             }
-        }, kept = AskedChanges.of(here.account).outsideKept?.takeIf { it.first == key }?.second)
+        }, kept = AskedChanges.of(here.account).outsideKept?.takeIf { it.first == key }?.second,
+            couldNotLook = org.medianexus.music.core.Core.say("requests.could_not_look"))
     }
     LaunchedEffect(model, typed) { model.type(typed) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -85,8 +86,11 @@ fun rememberOutsideSearch(here: RequestsHere?, typed: String): OutsideSearch? {
     val askedBefore = remember(model) { asked }
     LaunchedEffect(model, asked) { if (asked != askedBefore) model.again() }
     val state by model.state.collectAsStateWithLifecycle()
-    // (A look that finished is kept for when the search comes back with the same words.)
-    LaunchedEffect(model, state) { if (state.done && state.why == null) AskedChanges.of(here.account).outsideKept = key to state }
+    // (A look that finished whole is kept for when the search comes back with the same words;
+    // one whose lookups failed never is.)
+    LaunchedEffect(model, state) { if (state.whole) AskedChanges.of(here.account).outsideKept = key to state }
+    // (Told requests are switched off: they are checked again, as the Requests page would.)
+    LaunchedEffect(model, state) { if (state.done && state.found?.off == true) pages.recheck() }
     return model
 }
 
@@ -105,6 +109,7 @@ fun LazyListScope.notInYourLibrary(
     ruled: Boolean,
     asker: Asker?,
     onShowAllSongs: () -> Unit,
+    onTryAgain: () -> Unit,
 ) {
     if (kind == SearchKind.PLAYLISTS || look.query.isEmpty()) return
     val found = look.found
@@ -115,9 +120,15 @@ fun LazyListScope.notInYourLibrary(
     }
     val artists = if (kind == SearchKind.ALL || kind == SearchKind.ARTISTS) found?.artists.orEmpty() else emptyList()
     val albums = if (kind == SearchKind.ALL || kind == SearchKind.ALBUMS) found?.albums.orEmpty() else emptyList()
-    // Under a chip, with nothing of that kind found beyond the library, nothing is said of it.
-    if (kind != SearchKind.ALL && look.done && songs.isEmpty() && artists.isEmpty() && albums.isEmpty()) return
-    item(key = "outside-title", contentType = "outside-title") { OutsideHeading(found?.note ?: look.why.orEmpty(), ruled) }
+    // Under a chip, with nothing of that kind found beyond the library, nothing is said of it;
+    // unless a lookup failed, which every chip says.
+    if (!look.shownUnder(kind)) return
+    // (Waiting for the first of it: the page says it is looking, as Windows' does. A failure
+    // says why, before anything found earlier, and offers to try again.)
+    val retry = if (look.retry) onTryAgain else null
+    item(key = "outside-title", contentType = "outside-title") {
+        OutsideHeading(look.note ?: if (look.looking) stringResource(R.string.search_looking_beyond) else "", ruled, retry)
+    }
     if (found == null) {
         // Nothing known yet: a quiet stand-in, no words (the library gives none for this
         // moment). A look that couldn't be had says why in the heading's line.
@@ -195,9 +206,9 @@ private fun <T> LazyListScope.outsideGrid(name: String, all: List<T>, columns: I
 /** How many songs "All" shows before "Show all", as Windows' `TOP_SONGS`. */
 private const val TOP_SONGS = 4
 
-/** "Not in your library", and the library's line under it. */
+/** "Not in your library", the library's line under it, and "Try again" when a lookup failed. */
 @Composable
-private fun OutsideHeading(note: String, ruled: Boolean) {
+private fun OutsideHeading(note: String, ruled: Boolean, onTryAgain: (() -> Unit)? = null) {
     val colors = Theme.colors
     Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad).padding(top = if (ruled) 20.dp else 8.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (ruled) {
@@ -206,6 +217,7 @@ private fun OutsideHeading(note: String, ruled: Boolean) {
         }
         BasicText(stringResource(R.string.not_in_your_library), Modifier.semantics { heading() }, style = Theme.type.title.copy(color = colors.text))
         if (note.isNotEmpty()) BasicText(note, style = Theme.type.rowDetail.copy(color = colors.muted))
+        if (onTryAgain != null) org.medianexus.music.ui.parts.LinkText(stringResource(R.string.try_again), onTryAgain, color = colors.text)
     }
 }
 

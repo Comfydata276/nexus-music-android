@@ -2,6 +2,7 @@ package org.medianexus.music.ui.requests
 
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +33,9 @@ class OutsideSearch(
     private val find: suspend (String, (Found.Got<Outside>) -> Unit) -> Found<Outside>,
     private val waitMillis: Long = WAIT_MILLIS,
     kept: State? = null,
+    /** What a look says when it ended without an answer nobody stopped (core's
+     *  `COULD_NOT_LOOK`). */
+    private val couldNotLook: String = "",
 ) {
     /** Where the look for `query` stands: what has been found so far (null before anything
      *  is), whether it has finished, and why not, in the library's sentence, if it failed.
@@ -39,13 +43,37 @@ class OutsideSearch(
      *  back with anything pressed in it. */
     data class State(val query: String = "", val found: Outside? = null, val done: Boolean = false, val why: String? = null, val connection: Long = 0) {
         val looking: Boolean get() = query.isNotEmpty() && !done
+
+        /** Finished, and every lookup worked: the only look kept and shown again as it is. */
+        val whole: Boolean get() = done && why == null && found?.failed != true
+
+        /** Finished without all of it: "Try again" is offered (not for a lasting refusal). */
+        val retry: Boolean get() = done && (why != null || found?.retry == true)
+
+        /** What is said under "Not in your library": why it failed, before what was found. */
+        val note: String? get() = (if (done) why else null) ?: found?.note?.takeIf { it.isNotEmpty() }
+
+        /** Whether it is shown under a chip: still looking, something of that kind found, or a
+         *  failure, which every chip says (never "No albums found" for a failed look). */
+        fun shownUnder(kind: org.medianexus.music.ui.search.SearchKind): Boolean {
+            if (kind == org.medianexus.music.ui.search.SearchKind.PLAYLISTS || query.isEmpty()) return false
+            if (looking || kind == org.medianexus.music.ui.search.SearchKind.ALL || retry || found?.failed == true) return true
+            val found = found ?: return false
+            return when (kind) {
+                org.medianexus.music.ui.search.SearchKind.SONGS -> found.songs.isNotEmpty()
+                org.medianexus.music.ui.search.SearchKind.ARTISTS -> found.artists.isNotEmpty()
+                org.medianexus.music.ui.search.SearchKind.ALBUMS -> found.albums.isNotEmpty()
+                else -> false
+            }
+        }
     }
 
-    /** The words to look for, and which ask of them this is ([again] asks once more). */
-    private data class Ask(val query: String, val serial: Int = 0)
+    /** The words to look for, which ask of them this is ([again] asks once more), and whether
+     *  it is "Try again" (what failed goes) or a look again for "Requested" (all stays). */
+    private data class Ask(val query: String, val serial: Int = 0, val fresh: Boolean = false)
 
     private val typed = MutableStateFlow(Ask(kept?.query.orEmpty()))
-    private val now = MutableStateFlow(kept?.takeIf { it.done } ?: State())
+    private val now = MutableStateFlow(kept?.takeIf { it.whole } ?: State())
     val state: StateFlow<State> = now.asStateFlow()
 
     /** Which look is the current one: a number of its own each time. */
@@ -59,13 +87,17 @@ class OutsideSearch(
         now.update { if (it.query == query) it else State(query) }
     }
 
-    /** Looks again for the same words, what was found staying on show meanwhile: something
-     *  has been asked for, and the page is to say so ("Requested"). */
-    fun again() {
+    /** Looks again for the same words. For "Requested" (`tryAgain` false) everything shown
+     *  stays meanwhile, a partly-looked result too; for "Try again" what failed goes, and the
+     *  page says it is looking. */
+    fun again(tryAgain: Boolean = false) {
         val ask = typed.value
         if (ask.query.isEmpty()) return
-        now.update { if (it.query == ask.query) it.copy(done = false, why = null) else it }
-        typed.value = ask.copy(serial = ask.serial + 1)
+        now.update {
+            if (it.query != ask.query) it
+            else it.copy(done = false, why = null, found = if (tryAgain) it.found?.takeUnless { found -> found.failed } else it.found)
+        }
+        typed.value = ask.copy(serial = ask.serial + 1, fresh = tryAgain)
     }
 
     /** Looks, as the words change, for as long as this runs. A change of words stops the
@@ -77,20 +109,32 @@ class OutsideSearch(
                 now.value = State()
                 return@collectLatest
             }
-            // (Back on the page, with the same words: what was found stands.)
-            if (now.value.query == query && now.value.done) return@collectLatest
+            // (Back on the page, with the same words: what was found stands, if all of it
+            // could be looked up.)
+            if (now.value.query == query && now.value.whole) return@collectLatest
             if (ask.serial == 0) delay(waitMillis)
-            look(query)
+            look(query, dropFailed = ask.serial == 0 || ask.fresh)
         }
     }
 
-    private suspend fun look(query: String) {
+    private suspend fun look(query: String, dropFailed: Boolean) {
         val mine = looks.incrementAndGet()
-        // (Looked for again: what is on show stays until more is known.)
-        now.update { if (it.query == query) it.copy(done = false, why = null) else State(query) }
+        // (Looked for again: what is on show stays until more is known; a failed look's
+        // words don't, unless it is looked for again for "Requested".)
+        now.update {
+            if (it.query == query) it.copy(done = false, why = null, found = if (dropFailed) it.found?.takeUnless { found -> found.failed } else it.found)
+            else State(query)
+        }
         try {
-            val found = find(query) { soFar ->
-                if (looks.get() == mine) now.update { if (it.query == query && !it.done) it.copy(found = soFar.value, connection = soFar.connection) else it }
+            val found = try {
+                find(query) { soFar ->
+                    if (looks.get() == mine) now.update { if (it.query == query && !it.done) it.copy(found = soFar.value, connection = soFar.connection) else it }
+                }
+            } catch (stopped: kotlinx.coroutines.CancellationException) {
+                // A stop nobody asked for (the library said "stopped" while this look is still
+                // wanted): a failed look, with Try again, never "Looking…" with nothing in flight.
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw stopped
+                Found.Not(couldNotLook)
             }
             if (looks.get() != mine) return
             now.update {

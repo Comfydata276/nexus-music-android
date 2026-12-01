@@ -188,8 +188,7 @@ fun SearchPage() {
         // What is found beyond the library is shown only for the words in the box, and under
         // a chip only if there is something of that kind (or it is still being looked for).
         val chosen = SearchKind.entries[kind]
-        val beyond = look.takeIf { outside != null && it.query.isNotEmpty() && it.query == typed.trim() && chosen != SearchKind.PLAYLISTS }
-            ?.takeIf { it.looking || chosen == SearchKind.ALL || it.found?.let { found -> found.songs.isNotEmpty() && chosen == SearchKind.SONGS || found.artists.isNotEmpty() && chosen == SearchKind.ARTISTS || found.albums.isNotEmpty() && chosen == SearchKind.ALBUMS } == true }
+        val beyond = look.takeIf { outside != null && it.query == typed.trim() && it.shownUnder(chosen) }
         when {
             view == null && error != null -> PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
             view == null -> SkeletonRows()
@@ -268,7 +267,7 @@ fun SearchPage() {
                             style = Theme.type.body.copy(color = Theme.colors.muted),
                         )
                     }
-                    notInYourLibrary(beyond, chosen, columns, ruled = !view.isEmpty, asker = asker, onShowAllSongs = { kind = SearchKind.SONGS.ordinal })
+                    notInYourLibrary(beyond, chosen, columns, ruled = !view.isEmpty, asker = asker, onShowAllSongs = { kind = SearchKind.SONGS.ordinal }, onTryAgain = { outside?.again(tryAgain = true) })
                 }
             }
         }

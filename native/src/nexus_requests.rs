@@ -53,13 +53,39 @@ pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_>
         },
         |receipt| scope.owns(&receipt.stamp).then_some(()).ok_or(RequestError::UnexpectedAnswer),
         move |wait, _| {
-            if paused.lock().unwrap_or_else(|err| err.into_inner()).is_some() {
-                return Err(TransportError::Stopped);
+            // (After a failure ended this operation's sends, a pause says that failure, not
+            // "stopped": "stopped" is only the app's, and a search ended so would be left
+            // looking. The next send would say it anyway.)
+            if let Some(said) = latched(paused.lock().unwrap_or_else(|err| err.into_inner()).as_ref().map(|ended| match ended {
+                Ended::Transport(error) => Some(*error),
+                Ended::ExpiredOffer { .. } => None,
+            })) {
+                return said;
             }
             wire::nexus_pause(operation, wait)
         },
         move || wire::nexus_id(operation).and_then(|id| RequestId::new(id).ok_or(TransportError::Stopped)),
     )
+}
+
+/// Every call core's requests client sends, by the name it goes by on the wire ("ask"). The
+/// phone's door (`RequestsDoor`) holds each as a change or a read; its test checks that every
+/// one of these is named there. Kept true by `every_call_core_sends_is_named` (an exhaustive
+/// match: a call core adds does not build until it is named here).
+pub(crate) const ASK_NAMES: [&str; 17] = [
+    "status", "find_releases", "find_any", "find_artists", "tracked", "artist_numbers", "known_artist",
+    "albums_of", "releases_of", "listed", "busy", "pending", "asked_history", "batch_lines",
+    "resolve_batch_line", "begin", "after",
+];
+
+/// What a pause says once the operation's sends have ended: `Some(failure)` for a transport
+/// failure (that failure: never "stopped" unless the app stopped it), `Some(None)` for an
+/// expired offer (no wait: the next send says it). `None` while nothing has ended.
+fn latched(ended: Option<Option<TransportError>>) -> Option<Result<(), TransportError>> {
+    ended.map(|failure| match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    })
 }
 
 #[derive(Deserialize)]
@@ -208,6 +234,84 @@ fn run(given: In) -> Result<Value, RequestError> {
 mod tests {
     use super::*;
 
+    /// No wildcard: a call core adds does not build here until it is named (and the door's
+    /// test then fails until the door names it too).
+    fn ask_of(call: &requests::Call) -> &'static str {
+        use requests::Call;
+        match call {
+            Call::Status => "status",
+            Call::FindReleases { .. } => "find_releases",
+            Call::FindAny { .. } => "find_any",
+            Call::FindArtists { .. } => "find_artists",
+            Call::Tracked { .. } => "tracked",
+            Call::ArtistNumbers { .. } => "artist_numbers",
+            Call::KnownArtist { .. } => "known_artist",
+            Call::AlbumsOf { .. } => "albums_of",
+            Call::ReleasesOf { .. } => "releases_of",
+            Call::Listed { .. } => "listed",
+            Call::Busy { .. } => "busy",
+            Call::Pending { .. } => "pending",
+            Call::AskedHistory { .. } => "asked_history",
+            Call::BatchLines { .. } => "batch_lines",
+            Call::ResolveBatchLine { .. } => "resolve_batch_line",
+            Call::Begin { .. } => "begin",
+            Call::After { .. } => "after",
+        }
+    }
+
+    #[test]
+    fn every_call_core_sends_is_named() {
+        use requests::{Call, Change, LidarrNumber, MusicBrainzId, OfferName, Search};
+        let id = || MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000101").unwrap();
+        let search = || Search::new("iron kite").unwrap();
+        let number = || LidarrNumber::new(7).unwrap();
+        let job = || JobId(std::num::NonZeroU64::new(9).unwrap());
+        let calls = [
+            Call::Status,
+            Call::FindReleases { search: search(), after: None },
+            Call::FindAny { search: search(), after: None },
+            Call::FindArtists { search: search(), after: None },
+            Call::Tracked { after: None },
+            Call::ArtistNumbers { after: None },
+            Call::KnownArtist { artist: id() },
+            Call::AlbumsOf { artist: number(), after: None },
+            Call::ReleasesOf { artist: number(), after: None },
+            Call::Listed { artist: number(), after: None },
+            Call::Busy { artists: vec![number()] },
+            Call::Pending { after: None },
+            Call::AskedHistory { after: None },
+            Call::BatchLines { job: job(), after: None },
+            Call::ResolveBatchLine { job: job(), index: 0, release: None },
+            Call::Begin { request_id: RequestId::new(1).unwrap(), change: Change::Request { offer: OfferName(id()) } },
+            Call::After { job: job() },
+        ];
+        let mut named = Vec::new();
+        for call in calls {
+            let name = ask_of(&call);
+            // The name is the one core writes on the wire for it, and reads back.
+            let head = nexus_core::nexus::account::RequestHead { speaks: nexus_core::nexus::proto::SPEAKS, restore: 1 };
+            let body = requests::write_call(&requests::Message { head, call }).unwrap();
+            let wire: Value = serde_json::from_slice(body.bytes()).unwrap();
+            assert_eq!(wire["call"]["ask"], name);
+            assert!(requests::read_call(body.bytes()).is_ok(), "{name}");
+            named.push(name);
+        }
+        assert_eq!(named, ASK_NAMES);
+    }
+
+    #[test]
+    fn a_pause_after_a_failure_says_that_failure_not_stopped() {
+        // One lookup's line failed while the other waited its turn: the other's next pause
+        // says the line failed (a failed lookup, "Couldn't look…"), not "stopped".
+        assert_eq!(latched(Some(Some(TransportError::Unreachable))), Some(Err(TransportError::Unreachable)));
+        // The app stopped the operation: that is "stopped".
+        assert_eq!(latched(Some(Some(TransportError::Stopped))), Some(Err(TransportError::Stopped)));
+        // An expired offer: no wait, the next send says it.
+        assert_eq!(latched(Some(None)), Some(Ok(())));
+        // Nothing has ended: a real pause.
+        assert_eq!(latched(None), None);
+    }
+
     #[test]
     fn checked_outage_keeps_only_a_known_account_decision() {
         use requests::Availability;
@@ -233,7 +337,21 @@ pub(crate) fn cancel(
 pub(crate) fn asked_history(
     client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library,
 ) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
-    client.asked_history().map(|rows| rows.into_iter().map(|row| {
+    asked_rows(client.asked_history(), library)
+}
+
+/// The same with one try: for a search, whose "requested" marks are not worth waiting for
+/// the server's turn (Windows' `asked_history_once`).
+pub(crate) fn asked_history_once(
+    client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library,
+) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
+    asked_rows(client.asked_history_once(), library)
+}
+
+fn asked_rows(
+    rows: Result<Vec<requests::AskedRelease>, RequestError>, library: &dyn nexus_core::requests::Library,
+) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
+    rows.map(|rows| rows.into_iter().map(|row| {
         let at = i64::try_from(row.asked_ms / 1_000).unwrap_or(i64::MAX);
         let (arrived, library_album, cover) = library.same_album(&row.title, &row.artist)
             .map_or((0, String::new(), row.cover), |(album, cover)| (at.max(1), album, cover));

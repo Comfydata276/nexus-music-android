@@ -65,6 +65,13 @@ data class Outside(
     val songs: List<@Serializable(with = SongAndAsked::class) Pair<SongOffer, Boolean>> = emptyList(),
     val artists: List<ArtistOffer> = emptyList(),
     val albums: List<Offer> = emptyList(),
+    /** A lookup failed or ran out of time: never "nothing was found". */
+    val failed: Boolean = false,
+    /** Finished and failed, and "Try again" could help (not a lasting refusal). */
+    val retry: Boolean = false,
+    /** Finished, and requests are switched off or Lidarr isn't set up: the note is the
+     *  Requests page's, and requests are checked again. */
+    val off: Boolean = false,
 )
 
 /** One of the library's own albums (`requests::LibraryAlbum`): the music server's id for it. */

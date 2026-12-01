@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.medianexus.music.core.AlbumPage
 import org.medianexus.music.core.Asking
@@ -119,7 +120,14 @@ class RequestsPages internal constructor(
 
     private val changed get() = Said(false, RequestsWords["changed"], stale = true)
 
-    private suspend fun <T> page(shown: (T) -> Unit = {}, ask: suspend (LidarrAt, Long) -> Outcome<T>): Found<T> =
+    /** `failed`: what a failure says (a search says core's `COULD_NOT_LOOK`). A stop the
+     *  caller didn't ask for (the library said "stopped" while the caller still waits) is a
+     *  failure too, never left unanswered. */
+    private suspend fun <T> page(
+        shown: (T) -> Unit = {},
+        failed: String = RequestsWords["unavailable"],
+        ask: suspend (LidarrAt, Long) -> Outcome<T>,
+    ): Found<T> =
         withContext(Dispatchers.IO) {
             val (at, place, why) = connected()
             if (at == null) return@withContext Found.Not(why)
@@ -128,7 +136,7 @@ class RequestsPages internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                Outcome.Failed(RequestsWords["unavailable"])
+                Outcome.Failed(failed)
             }
             if (!current(at)) throw CancellationException("Requests endpoint changed")
             when (outcome) {
@@ -137,20 +145,25 @@ class RequestsPages internal constructor(
                     Found.Got(outcome.value, at.connection)
                 }
                 is Outcome.Failed -> Found.Not(outcome.why)
-                Outcome.Stopped -> throw CancellationException("Requests stopped")
+                Outcome.Stopped -> if (coroutineContext.isActive) Found.Not(failed) else throw CancellationException("Requests stopped")
             }
         }
 
     suspend fun search(query: String, soFar: (Outside) -> Unit = {}): Found<Outside> = searchShowing(query) { soFar(it.value) }
 
+    /** Requests are to be checked again now: a search was told they are switched off. */
+    fun recheck() = router.refresh()
+
     suspend fun searchShowing(query: String, soFar: (Found.Got<Outside>) -> Unit): Found<Outside> =
-        page { at, place -> Core.pageSearch(at, place, query) { if (current(at)) soFar(Found.Got(it, at.connection)) } }
+        page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageSearch(at, place, query) { if (current(at)) soFar(Found.Got(it, at.connection)) } }
 
-    suspend fun artist(id: String): Found<OutsideArtist> = page { at, place -> Core.pageArtist(at, place, id) }
+    // (These pages don't ask again by themselves, so a failure says "couldn't look", with
+    // Try again, never "…will retry". The list of what's on its way does: every 30 s.)
+    suspend fun artist(id: String): Found<OutsideArtist> = page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtist(at, place, id) }
 
-    suspend fun popular(id: String, name: String): Found<Popular> = page { at, place -> Core.pageArtistPopular(at, place, id, name) }
+    suspend fun popular(id: String, name: String): Found<Popular> = page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtistPopular(at, place, id, name) }
 
-    suspend fun album(id: String): Found<AlbumPage> = page { at, place -> Core.pageAlbum(at, place, id) }
+    suspend fun album(id: String): Found<AlbumPage> = page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageAlbum(at, place, id) }
 
     suspend fun onTheirWay(): Found<Waiting> {
         var asked: LidarrAt? = null
