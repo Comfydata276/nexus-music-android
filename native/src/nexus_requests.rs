@@ -53,13 +53,29 @@ pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_>
         },
         |receipt| scope.owns(&receipt.stamp).then_some(()).ok_or(RequestError::UnexpectedAnswer),
         move |wait, _| {
-            if paused.lock().unwrap_or_else(|err| err.into_inner()).is_some() {
-                return Err(TransportError::Stopped);
+            // (After a failure ended this operation's sends, a pause says that failure, not
+            // "stopped": "stopped" is only the app's, and a search ended so would be left
+            // looking. The next send would say it anyway.)
+            if let Some(said) = latched(paused.lock().unwrap_or_else(|err| err.into_inner()).as_ref().map(|ended| match ended {
+                Ended::Transport(error) => Some(*error),
+                Ended::ExpiredOffer { .. } => None,
+            })) {
+                return said;
             }
             wire::nexus_pause(operation, wait)
         },
         move || wire::nexus_id(operation).and_then(|id| RequestId::new(id).ok_or(TransportError::Stopped)),
     )
+}
+
+/// What a pause says once the operation's sends have ended: `Some(failure)` for a transport
+/// failure (that failure: never "stopped" unless the app stopped it), `Some(None)` for an
+/// expired offer (no wait: the next send says it). `None` while nothing has ended.
+fn latched(ended: Option<Option<TransportError>>) -> Option<Result<(), TransportError>> {
+    ended.map(|failure| match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    })
 }
 
 #[derive(Deserialize)]
@@ -207,6 +223,19 @@ fn run(given: In) -> Result<Value, RequestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_after_a_failure_says_that_failure_not_stopped() {
+        // One lookup's line failed while the other waited its turn: the other's next pause
+        // says the line failed (a failed lookup, "Couldn't look…"), not "stopped".
+        assert_eq!(latched(Some(Some(TransportError::Unreachable))), Some(Err(TransportError::Unreachable)));
+        // The app stopped the operation: that is "stopped".
+        assert_eq!(latched(Some(Some(TransportError::Stopped))), Some(Err(TransportError::Stopped)));
+        // An expired offer: no wait, the next send says it.
+        assert_eq!(latched(Some(None)), Some(Ok(())));
+        // Nothing has ended: a real pause.
+        assert_eq!(latched(None), None);
+    }
 
     #[test]
     fn checked_outage_keeps_only_a_known_account_decision() {

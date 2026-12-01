@@ -76,7 +76,8 @@ fun rememberOutsideSearch(here: RequestsHere?, typed: String): OutsideSearch? {
             } finally {
                 recording.found(search, count)
             }
-        }, kept = AskedChanges.of(here.account).outsideKept?.takeIf { it.first == key }?.second)
+        }, kept = AskedChanges.of(here.account).outsideKept?.takeIf { it.first == key }?.second,
+            couldNotLook = org.medianexus.music.core.Core.say("requests.could_not_look"))
     }
     LaunchedEffect(model, typed) { model.type(typed) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -121,11 +122,12 @@ fun LazyListScope.notInYourLibrary(
     val albums = if (kind == SearchKind.ALL || kind == SearchKind.ALBUMS) found?.albums.orEmpty() else emptyList()
     // Under a chip, with nothing of that kind found beyond the library, nothing is said of it;
     // unless a lookup failed, which every chip says.
-    if (kind != SearchKind.ALL && look.done && found?.failed != true && songs.isEmpty() && artists.isEmpty() && albums.isEmpty()) return
-    // (Waiting for the first of it: the page says it is looking, as Windows' does.)
-    val retry = if (look.done && found?.retry == true) onTryAgain else null
+    if (!look.shownUnder(kind)) return
+    // (Waiting for the first of it: the page says it is looking, as Windows' does. A failure
+    // says why, before anything found earlier, and offers to try again.)
+    val retry = if (look.retry) onTryAgain else null
     item(key = "outside-title", contentType = "outside-title") {
-        OutsideHeading(found?.note?.takeIf { it.isNotEmpty() } ?: look.why ?: if (look.looking) stringResource(R.string.search_looking_beyond) else "", ruled, retry)
+        OutsideHeading(look.note ?: if (look.looking) stringResource(R.string.search_looking_beyond) else "", ruled, retry)
     }
     if (found == null) {
         // Nothing known yet: a quiet stand-in, no words (the library gives none for this

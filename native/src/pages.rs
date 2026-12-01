@@ -254,8 +254,12 @@ impl Searched {
             }
             Some(reason @ (Refusal::LidarrNoProfiles | Refusal::LidarrSinglesProfileNoNumber | Refusal::LidarrSoundtracksProfileNoNumber
                 | Refusal::LidarrBehindSignIn | Refusal::LidarrSignInRejected | Refusal::LidarrKeyRefused | Refusal::LidarrUnrecognized
-                | Refusal::Incompatible | Refusal::NotAllowed | Refusal::NotSignedIn | Refusal::StartAgain)) => {
-                found.note = reason.app_sentence().into_owned();
+                | Refusal::Incompatible | Refusal::NotAllowed | Refusal::NotSignedIn | Refusal::StartAgain | Refusal::TooLarge)) => {
+                // (Something was found all the same, MusicBrainz's songs say: it keeps the
+                // partly-looked words. Trying again won't help either way.)
+                if found.songs.is_empty() && found.artists.is_empty() && found.albums.is_empty() {
+                    found.note = reason.app_sentence().into_owned();
+                }
                 Searched { found, retry: false, off: false }
             }
             _ => {
@@ -524,6 +528,17 @@ mod tests {
         let words = Searched::of(Outside { note: nexus::SEARCH_WORDS_REFUSED.into(), ..Default::default() }, None);
         assert!(!words.retry && !words.off);
         assert_eq!(words.found.note, nexus::SEARCH_WORDS_REFUSED);
+        // A lasting refusal with something found all the same: the partly-looked words stay
+        // over what was found; nothing to try again.
+        let mut some = failed(PARTLY_LOOKED);
+        some.albums.push(Default::default());
+        let some = Searched::of(some, Some(Refusal::LidarrKeyRefused));
+        assert!(!some.retry);
+        assert_eq!(some.found.note, PARTLY_LOOKED);
+        // Too much to show: said so; trying again won't change it.
+        let large = Searched::of(failed(COULD_NOT_LOOK), Some(Refusal::TooLarge));
+        assert!(!large.retry);
+        assert_eq!(large.found.note, Refusal::TooLarge.app_sentence());
         // A search that ran its course is as it was, whatever was refused earlier.
         let whole = Searched::of(Outside { note: "Nothing else was found beyond your library.".into(), ..Default::default() }, Some(Refusal::SwitchedOff));
         assert!(!whole.retry && !whole.off);

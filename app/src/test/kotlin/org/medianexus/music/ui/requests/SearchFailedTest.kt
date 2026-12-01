@@ -29,12 +29,12 @@ import org.medianexus.music.requests.Found
 class SearchFailedTest {
     @get:Rule val limit: Timeout = Timeout.seconds(60)
 
-    private val couldNotLook = Outside(note = "Couldn't look beyond your library just now.", failed = true, retry = true)
+    private val couldNotLookFound = Outside(note = "Couldn't look beyond your library just now.", failed = true, retry = true)
     private fun found(vararg artists: String) = Outside(note = "Ask Lidarr for any of these.", artists = artists.map { ArtistOffer(id = it, name = it) })
 
     @Test
     fun aFailedLookIsNeitherKeptNorShownAgainAndTryAgainLooksOnceMore() = runTest {
-        val answers = ArrayDeque(listOf(couldNotLook, found("Iron Kite")))
+        val answers = ArrayDeque(listOf(couldNotLookFound, found("Iron Kite")))
         val asked = mutableListOf<String>()
         val model = OutsideSearch({ query, _ -> asked += query; Found.Got(answers.removeFirst()) })
         val shown = launch { model.run() }
@@ -65,14 +65,14 @@ class SearchFailedTest {
         val model = OutsideSearch({ _, _ ->
             round++
             if (round == 2) gate.await()
-            Found.Got(if (round == 1) couldNotLook else found("Saltwater Hours"))
+            Found.Got(if (round == 1) couldNotLookFound else found("Saltwater Hours"))
         })
         backgroundScope.launch { model.run() }
         model.type("saltwater hours")
         advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
         runCurrent()
         assertTrue(model.state.value.found!!.failed)
-        model.again()
+        model.again(tryAgain = true)
         runCurrent()
         // Looking again: the page says it is looking, not that it couldn't look.
         assertTrue(model.state.value.looking)
@@ -94,7 +94,73 @@ class SearchFailedTest {
         runCurrent()
         assertFalse("not left looking", model.state.value.looking)
         assertTrue(model.state.value.done)
-        assertTrue("it says why", model.state.value.why != null || model.state.value.found?.retry == true)
+        assertTrue("Try again is offered", model.state.value.retry)
+    }
+
+    /** Every chip says a failed look, with Try again, never "No albums found" (review of P32,
+     *  MUST 1); a whole look with nothing of that kind is not shown under that chip. */
+    @Test
+    fun everyChipShowsAFailedLookAndOnlyAFailedOneWhenNothingOfThatKindWasFound() {
+        val kinds = org.medianexus.music.ui.search.SearchKind.entries
+        val chips = kinds.filter { it != org.medianexus.music.ui.search.SearchKind.PLAYLISTS }
+        val failed = OutsideSearch.State("iron kite", couldNotLookFound, done = true)
+        val partly = OutsideSearch.State("iron kite", Outside(note = "Some of what's beyond your library couldn't be looked up just now.", songs = listOf(org.medianexus.music.core.SongOffer(title = "Iron Kite") to false), failed = true, retry = true), done = true)
+        val notAnswered = OutsideSearch.State("iron kite", done = true, why = "Requests are busy. Try again in a moment.")
+        val whole = OutsideSearch.State("iron kite", Outside(note = "Nothing else was found beyond your library."), done = true)
+        for (chip in chips) {
+            for (look in listOf(failed, partly, notAnswered)) {
+                assertTrue("$chip shows $look", look.shownUnder(chip))
+                assertTrue("$chip offers Try again", look.retry)
+            }
+            assertEquals("$chip: ${whole.found?.note}", chip == org.medianexus.music.ui.search.SearchKind.ALL, whole.shownUnder(chip))
+        }
+        assertFalse(failed.shownUnder(org.medianexus.music.ui.search.SearchKind.PLAYLISTS))
+        assertFalse(whole.retry)
+    }
+
+    /** A failure the library says in its own words (the look threads full, say) offers Try
+     *  again, and its words come before what an earlier look found. */
+    @Test
+    fun aLookNotAnsweredSaysWhyBeforeAStaleNoteAndOffersTryAgain() = runTest {
+        var round = 0
+        val model = OutsideSearch({ _, _ ->
+            round++
+            if (round == 1) Found.Got(found("Iron Kite")) else Found.Not("Requests are busy. Try again in a moment.")
+        })
+        backgroundScope.launch { model.run() }
+        model.type("iron kite")
+        advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
+        runCurrent()
+        model.again()
+        runCurrent()
+        assertEquals("Requests are busy. Try again in a moment.", model.state.value.note)
+        assertTrue(model.state.value.retry)
+    }
+
+    /** Asking for an album from a partly-looked result looks again for "Requested" with what
+     *  was found still on show; only Try again clears it (review of P32, LATER 4). */
+    @Test
+    fun aRequestFromAPartlyLookedResultKeepsItOnShowWhileItLooksAgain() = runTest {
+        val partly = Outside(note = "Some of what's beyond your library couldn't be looked up just now.", artists = listOf(ArtistOffer(id = "a", name = "Iron Kite")), failed = true, retry = true)
+        var round = 0
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val model = OutsideSearch({ _, _ ->
+            round++
+            if (round > 1) gate.await()
+            Found.Got(partly)
+        })
+        backgroundScope.launch { model.run() }
+        model.type("iron kite")
+        advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
+        runCurrent()
+        model.again()
+        runCurrent()
+        assertTrue(model.state.value.looking)
+        assertEquals("what was found stays while it looks again", partly, model.state.value.found)
+        gate.complete(Unit)
+        runCurrent()
+        model.again(tryAgain = true)
+        assertNull("Try again clears what failed", model.state.value.found)
     }
 
     /**
