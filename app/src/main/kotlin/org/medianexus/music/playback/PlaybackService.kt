@@ -3537,12 +3537,19 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** A song fetched ahead: its cover kept with it, so it shows in a dead spot (in the
-     *  player, the notification and the car). Asked on fetching ahead's thread and fetched on
-     *  the account's own scope: the next song is never held up by it (review of P28, 6). */
+     *  player, the notification and the car). On fetching ahead's thread, waited for at most
+     *  [COVER_AHEAD_MILLIS]: the next song is never held up longer (review of P28, 6). */
     private fun keepCoverAhead(songId: String) {
         val era = current ?: return
-        val cover = player.songFor(songId)?.coverArt?.ifEmpty { null } ?: return
-        era.scope.launch { era.account.covers.keepAhead(cover) }
+        val cover = player.songFor(songId)?.coverArt?.ifEmpty { null }
+        if (cover == null) {
+            if (BuildConfig.DEBUG) android.util.Log.d("NexusAhead", "fetched ahead; no cover to keep (song known: ${player.songFor(songId) != null})")
+            return
+        }
+        val kept = kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.withTimeoutOrNull(COVER_AHEAD_MILLIS) { era.account.covers.keepAhead(cover) }
+        }
+        if (BuildConfig.DEBUG) android.util.Log.d("NexusAhead", "fetched ahead; its cover kept: $kept")
     }
 
     private fun aheadNow() {
@@ -3563,6 +3570,17 @@ class PlaybackService : MediaLibraryService() {
         }
         val availability = era?.account?.availability
         ahead.want(if (availability == null) emptyList() else FetchAhead.upcoming(player.queue, count) { availability.isDownloaded(it.id) || availability.isKept(it) })
+        // The covers of songs in the window that are on the phone already (the player loaded
+        // the next one itself, or it was played before), under the same rule: a song that
+        // plays in a dead spot shows its cover whatever brought it (walked, P28 round 2).
+        if (era != null && availability != null) {
+            for (song in FetchAhead.window(player.queue, count)) {
+                val cover = song.coverArt.ifEmpty { null } ?: continue
+                if (era.account.covers.kept(cover) == null && (availability.isDownloaded(song.id) || availability.isKept(song))) {
+                    era.scope.launch { era.account.covers.keepAhead(cover) }
+                }
+            }
+        }
     }
 
     /** The songs the player holds, for the sound processor's fallback levelling values. */
@@ -3638,6 +3656,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     companion object {
+        /** The most fetching ahead waits for a song's cover. */
+        const val COVER_AHEAD_MILLIS = 5_000L
         /** What the device linking of earlier builds marked a saved queue with when it handed it
          *  to another device. */
         private const val HANDED_BY_LINKING = "handed to another device"
