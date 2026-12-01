@@ -489,7 +489,8 @@ class Probe : Instrumentation() {
      * a song by its title heading three or more folders.
      */
     private fun songs(tree: List<Node>, node: Node): List<MediaItem> {
-        val heads = tree.mapNotNull { n -> n.children.orEmpty().firstOrNull()?.takeIf { it.isPlayable }?.description?.title?.toString() }
+        // (The first two: "Play all" and "Shuffle" both head a list since P29.)
+        val heads = tree.flatMap { n -> n.children.orEmpty().take(2).filter { it.isPlayable }.mapNotNull { it.description.title?.toString() } }
             .groupingBy { it }.eachCount().filterValues { it >= 3 }.keys
         return node.children.orEmpty().filter { it.isPlayable && it.description.title?.toString() !in heads }
     }
@@ -694,7 +695,8 @@ class Probe : Instrumentation() {
         // "Shuffle" at the head of a list of songs, where the design promises one.
         args.getString("expect_shuffle")?.let { name ->
             val lists = tree.filter { n -> songs(tree, n).size >= 2 }
-            fun headed(n: Node) = n.children.orEmpty().firstOrNull()?.let { it.isPlayable && it.description.title?.toString() == name } == true
+            // Among the first two ("Play all" may come before it).
+            fun headed(n: Node) = n.children.orEmpty().take(2).any { it.isPlayable && it.description.title?.toString() == name }
             // A list too long for one folder is shown in parts: the head is on the list, not
             // on each part of it.
             fun partOfHeaded(n: Node) = tree.any { p -> p.depth == n.depth - 1 && n.path.startsWith(p.path + "/") && headed(p) }
@@ -709,8 +711,10 @@ class Probe : Instrumentation() {
                 // As the list is now: something done earlier in this run (pressing "like")
                 // may have changed it since it was first read.
                 val now = children(list.id).first.orEmpty()
-                val titles = now.drop(1).filter { it.isPlayable }.map { it.description.title.toString() }
-                onMain { controls.playFromMediaId(now.first().mediaId, null) }
+                // The songs are what follows it ("Play all" may come before it).
+                val head = now.take(2).first { it.isPlayable && it.description.title?.toString() == name }
+                val titles = now.drop(now.indexOf(head) + 1).filter { it.isPlayable }.map { it.description.title.toString() }
+                onMain { controls.playFromMediaId(head.mediaId, null) }
                 val started = waitFor { playing() && controller!!.shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_ALL }
                 waitFor(3000) { (queue?.size ?: 0) == titles.size }
                 check("play.shuffle", "Choosing \"$name\" plays the whole list, shuffled", started >= 0 && queue.orEmpty().size == titles.size &&
@@ -720,6 +724,17 @@ class Probe : Instrumentation() {
                 // Leave the list as it was found: not shuffled.
                 onMain { controls.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                 waitFor(3000) { controller!!.shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_NONE }
+                // "Play all", where the list has it beside Shuffle: all of it, in its order.
+                now.take(2).firstOrNull { it.isPlayable && it.description.title?.toString() == PLAY_ALL }?.let { all ->
+                    onMain { controls.playFromMediaId(all.mediaId, null) }
+                    val began = waitFor { playing() && queue?.firstOrNull()?.description?.title?.toString() == titles.firstOrNull() }
+                    waitFor(3000) { (queue?.size ?: 0) == titles.size }
+                    val order = queue.orEmpty().map { it.description.title.toString() }
+                    check("play.all", "Choosing \"$PLAY_ALL\" plays the whole list, in its order", began >= 0 && order == titles &&
+                        controller!!.shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_NONE,
+                        "${whyNotPlaying()}, shuffle mode ${controller!!.shuffleMode}, queue of ${queue?.size} for a list of ${titles.size}",
+                        "\"${list.path}\": ${titles.size} songs in order; now ${nowPlaying()}", began)
+                }
             }
         }
     }
@@ -1341,10 +1356,25 @@ class Probe : Instrumentation() {
                         else -> unreadable(uri)?.let { "not shown ($it)" } ?: "shown ($uri)"
                     }}")
                 }
+                // A folder as the car is given it, in one go (no paging, as a car asks).
+                "list" -> {
+                    val got = CompletableFuture<List<MediaItem>>()
+                    onMain {
+                        browser!!.subscribe(rest!!, object : MediaBrowserCompat.SubscriptionCallback() {
+                            override fun onChildrenLoaded(parentId: String, children: MutableList<MediaItem>) { got.complete(children) }
+                            override fun onError(parentId: String) { got.complete(emptyList()) }
+                        })
+                    }
+                    val items = runCatching { got.get(limitMs, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+                    onMain { browser!!.unsubscribe(rest!!) }
+                    fun name(item: MediaItem) = "${item.description.title}${if (item.isPlayable) " [plays]" else ""}${if (item.isBrowsable) " [opens: ${item.mediaId}]" else ""}"
+                    say("STEP list $rest count=${items.size} first=${items.take(4).map(::name)} last=${items.lastOrNull()?.let(::name)}")
+                }
+                "queue" -> say("STEP queue size=${queue?.size} now=${nowPlaying()} at=${queue?.indexOfFirst { it.queueId == state?.activeQueueItemId }}")
                 else -> say("STEP unknown $step")
             }
-            if (verb != "wait") SystemClock.sleep(1500)
-            line(step)
+            if (verb != "wait" && verb != "list" && verb != "queue") SystemClock.sleep(1500)
+            if (verb != "list" && verb != "queue") line(step)
         }
     }
 
@@ -1379,6 +1409,8 @@ class Probe : Instrumentation() {
     }
 
     private companion object {
+        /** What the app calls the row that plays a list in its order (P29). */
+        const val PLAY_ALL = "Play all"
         const val BROWSER_SERVICE = "android.media.browse.MediaBrowserService"
         const val CAR_APPLICATION = "com.google.android.gms.car.application"
         const val CAR_NOTIFICATION_ICON = "com.google.android.gms.car.notification.SmallIcon"

@@ -6,3 +6,11 @@
 *.jks
 *.keystore
 __pycache__/
+
+# A JVM that crashed during a test run leaves these behind; they name the machine.
+hs_err_pid*.log
+replay_pid*.log
+# (Anchored: a bare "core" would hide the app's own core/ source folders.)
+/core
+/app/core
+core.[0-9]*

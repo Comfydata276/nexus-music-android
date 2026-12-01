@@ -283,6 +283,7 @@ class PlaybackService : MediaLibraryService() {
             songs = getString(R.string.songs),
             others = getString(R.string.others),
             shuffle = getString(R.string.shuffle),
+            playAll = getString(R.string.car_play_all),
             mostPlayed = getString(R.string.most_played),
             aToZ = getString(R.string.sort_a_to_z),
             downloads = getString(R.string.downloads),
@@ -2939,7 +2940,13 @@ class PlaybackService : MediaLibraryService() {
                         is CarNode.Track -> fromTree(era) { it.play(chosen) }
                         // "Shuffle", at the top of a list: the whole list, shuffled.
                         is CarNode.Shuffle -> fromTree(era) { it.shuffled(chosen.list) }
-                        else -> throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.nothing_to_play)))
+                        // "Play all": the whole list, in order.
+                        is CarNode.PlayAll -> fromTree(era) { it.inOrder(chosen.list) }
+                        // A list's own Play, from whoever sends the folder's id (a car, an
+                        // assistant): the whole list as it is set to play, saving nothing, as the
+                        // phone's own Play does.
+                        else -> chosen?.let(CarTree::folderList)?.let { list -> fromTree(era) { it.whole(list) } }
+                            ?: throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.nothing_to_play)))
                     } ?: throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.couldnt_play_song)))
                     staged(mine, era, list, carController(controller))
                 } catch (e: ApiError) {
@@ -3390,9 +3397,6 @@ class PlaybackService : MediaLibraryService() {
      */
     private suspend fun staged(mine: Long, era: Era, list: PlayList, car: Boolean = false): MediaItemsWithStartPosition {
         val shuffle = list.shuffle ?: shuffleFor(list.source)
-        // "Shuffle" at the top of a list is the person saying how that list plays: the list
-        // remembers, as on Windows (with the time, so other devices take it as the newer).
-        if (list.shuffleChosen && list.shuffle != null) rememberShuffle(list.source, list.shuffle)
         val plays = playsOffline()
         // Made into a queue off the main thread: a list can be thousands of songs.
         val next = withContext(Dispatchers.Default) {
@@ -3408,6 +3412,11 @@ class PlaybackService : MediaLibraryService() {
         }
         val (items, start) = (if (era === this.era) player.stage(next, mine) else null)
             ?: throw UnsupportedOperationException("Overtaken by a newer choice")
+        // "Shuffle" or "Play all" at the top of a list is the person saying how that list plays:
+        // the list remembers, as on Windows (with the time, so other devices take it as the
+        // newer). Only once this start is the one that plays: not for a start that could not
+        // play offline, nor for one a newer start overtook (P29 review 3).
+        if (list.shuffleChosen && list.shuffle != null) rememberShuffle(list.source, list.shuffle)
         if (car) journalCarEntry = entryOf(items.getOrNull(start))
         return MediaItemsWithStartPosition(items, start, 0)
     }

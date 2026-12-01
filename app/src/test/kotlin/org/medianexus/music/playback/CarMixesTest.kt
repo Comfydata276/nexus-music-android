@@ -80,11 +80,12 @@ class CarMixesTest {
         assertEquals(listOf("mix/rule:7", "mix/top"), made.map { it.id })
         assertTrue(made.all { it.browsable && !it.playable && it.inside == CarStyle.LIST })
         assertEquals("c1", made[1].cover)
-        // Inside: Shuffle, then the songs in the mix's order, each playing the mix from itself.
+        // Inside: Play all and Shuffle, then the songs in the mix's order, each playing the mix
+        // from itself.
         val inside = tree().children(CarNode.Mix("top"))!!
-        assertEquals("Shuffle", inside[0].title)
-        assertEquals(songs.map { it.id }, inside.drop(1).map { it.song!!.id })
-        val chosen = tree().play(CarIds.parse(inside[3].id) as CarNode.Track)!!
+        assertEquals(listOf("Play all", "Shuffle"), inside.take(2).map { it.title })
+        assertEquals(songs.map { it.id }, inside.drop(2).map { it.song!!.id })
+        val chosen = tree().play(CarIds.parse(inside[4].id) as CarNode.Track)!!
         assertEquals(2, chosen.start)
         assertEquals("mix:top", chosen.source)
         assertEquals(20, chosen.songs.size)
@@ -106,8 +107,8 @@ class CarMixesTest {
         assertEquals(listOf("mix/rule:7", "mix/top"), home.filter { it.group == "Made for you" }.map { it.id })
         val inside = tree().children(CarNode.Mix("top"))!!
         // The four on the phone, each still named by its place in the whole mix.
-        assertEquals(listOf("s1", "s2", "s3", "s4"), inside.drop(1).map { it.song!!.id })
-        assertEquals(CarNode.Track("s4", ListRef.Mix("top"), 3), CarIds.parse(inside[4].id))
+        assertEquals(listOf("s1", "s2", "s3", "s4"), inside.drop(2).map { it.song!!.id })
+        assertEquals(CarNode.Track("s4", ListRef.Mix("top"), 3), CarIds.parse(inside[5].id))
         // A mix with nothing on the phone isn't shown.
         rules = listOf(MixRules(id = 7, name = "Never played", played = 1))
         assertEquals(listOf("mix/top"), tree().children(CarNode.Home)!!.filter { it.group == "Made for you" }.map { it.id })

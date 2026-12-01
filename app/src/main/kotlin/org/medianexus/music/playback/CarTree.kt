@@ -59,6 +59,7 @@ data class CarWords(
     val songs: String = "Songs",
     val others: String = "Others",
     val shuffle: String = "Shuffle",
+    val playAll: String = "Play all",
     val mostPlayed: String = "Most played",
     val aToZ: String = "A to Z",
     val downloads: String = "Downloads",
@@ -535,7 +536,7 @@ class CarTree(
             is CarNode.DownloadedList -> songs(DownloadedViews.playlist(downloadsNow(), node.key)?.songs.orEmpty(), ListRef.DownloadedList(node.key), offlineOnly = false)
             // (Offline, the songs that play, each named by its place in the whole mix.)
             is CarNode.Mix -> songs(mixOf(node.id)?.songs.orEmpty(), ListRef.Mix(node.id))
-            is CarNode.Track, is CarNode.Shuffle, is CarNode.Part -> null
+            is CarNode.Track, is CarNode.Shuffle, is CarNode.PlayAll, is CarNode.Part -> null
         }
     }
 
@@ -572,23 +573,28 @@ class CarTree(
         return page?.let { it.songs to it.name } ?: albumSongsOffline(id)
     }
 
-    /** A list of songs as a folder: "Shuffle" first (unless there is nothing to shuffle),
-     *  then the songs, each of which plays the list from itself. Offline, only the songs that
+    /** What heads every list of songs: "Play all" and "Shuffle", each the whole list however it
+     *  is shown (nothing, for a list with nothing in it). */
+    private fun heads(list: ListRef, count: Int): List<CarEntry> =
+        if (count == 0) emptyList() else listOf(playAllEntry(list, count), shuffleEntry(list, count))
+
+    /** A list of songs as a folder: "Play all" and "Shuffle" first (unless there is nothing to
+     *  play), then the songs, each of which plays the whole list from itself. Offline, only the songs that
      *  play (each still named by its place in the whole list). */
     private fun songs(songs: List<Song>, list: ListRef, offlineOnly: Boolean = true): Listing {
         if (offlineOnly && isOffline) {
             val body = songs.withIndex().filter { plays(it.value) }.map { (i, song) -> songEntry(song, list, i) }
-            return Listing(body, head = if (body.isEmpty()) emptyList() else listOf(shuffleEntry(list, body.size)))
+            return Listing(body, head = heads(list, body.size))
         }
         // The same kept list as last time (the very same one, not one that reads the same):
         // it is laid out already.
         laidOut?.let { (was, from, listing) -> if (was == list && from === songs) return listing }
         val listing = Listing(
             body = songs.mapIndexed { i, song -> songEntry(song, list, i) },
-            head = if (songs.isEmpty()) emptyList() else listOf(shuffleEntry(list, songs.size)),
+            head = heads(list, songs.size),
         )
         // Only worth holding on to when it is long enough to be opened in ranges.
-        laidOut = if (songs.size > CarFolders.MOST) Triple(list, songs, listing) else null
+        laidOut = if (songs.size > LONG_LIST) Triple(list, songs, listing) else null
         return listing
     }
 
@@ -639,6 +645,7 @@ class CarTree(
         )
         is CarNode.Part -> CarEntry(CarIds.format(node), "${node.from + 1}–${node.to}", browsable = true)
         is CarNode.Shuffle -> shuffled(node.list)?.let { shuffleEntry(node.list, it.songs.size) }
+        is CarNode.PlayAll -> inOrder(node.list)?.let { playAllEntry(node.list, it.songs.size) }
         is CarNode.Mix -> mixOf(node.id)?.let { mix -> CarEntry(CarIds.format(node), words.mixTitle(mix), subtitle = words.mixAbout(mix), cover = mix.cardCover, icon = R.drawable.ic_list_music, browsable = true, inside = CarStyle.LIST) }
         // Offline, each from what is on the phone (and null if it isn't): never the server.
         // Not yet known whether the server is there: from the phone if the phone has it.
@@ -831,6 +838,15 @@ class CarTree(
         song = song,
     )
 
+    /** "Play all", at the top of a list of songs. */
+    fun playAllEntry(list: ListRef, count: Int) = CarEntry(
+        id = CarIds.format(CarNode.PlayAll(list)),
+        title = words.playAll,
+        subtitle = words.songCount(count),
+        icon = R.drawable.ic_play_fill,
+        playable = true,
+    )
+
     /** "Shuffle", at the top of a list of songs. */
     fun shuffleEntry(list: ListRef, count: Int) = CarEntry(
         id = CarIds.format(CarNode.Shuffle(list)),
@@ -879,6 +895,21 @@ class CarTree(
     suspend fun shuffled(list: ListRef): PlayList? {
         val (songs, context, source) = songsOf(list) ?: return null
         return if (songs.isEmpty()) null else PlayList(songs, 0, context, source, shuffle = true, anyStart = true, shuffleChosen = true)
+    }
+
+    /** What "Play all" at the top of a list plays: the whole list, in its order, from its
+     *  first song (offline, from its first that plays). The list then remembers that it plays
+     *  in order, as "Shuffle" makes it remember the other. Null if the list is empty. */
+    suspend fun inOrder(list: ListRef): PlayList? {
+        val (songs, context, source) = songsOf(list) ?: return null
+        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source, shuffle = false, shuffleChosen = true)
+    }
+
+    /** What a list's own Play plays: the whole list from its first song, as the list is set
+     *  to play (shuffled or not), choosing nothing. Null if the list is empty. */
+    suspend fun whole(list: ListRef): PlayList? {
+        val (songs, context, source) = songsOf(list) ?: return null
+        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source)
     }
 
     /** What choosing a song plays: its list, from it. Null if the song can't be found. */
@@ -1033,6 +1064,22 @@ class CarTree(
     }
 
     companion object {
+        /** A list of songs this long is laid out once and kept while its ranges are opened. */
+        private const val LONG_LIST = 200
+
+        /** The list of songs a folder is, for a car's Play of the folder itself: an album, a
+         *  playlist, the liked songs, a mix, a downloaded list. Null for any other folder. */
+        fun folderList(node: CarNode): ListRef? = when (node) {
+            is CarNode.Album -> ListRef.Album(node.id)
+            is CarNode.Playlist -> ListRef.Playlist(node.id)
+            CarNode.Liked -> ListRef.Liked
+            is CarNode.Mix -> ListRef.Mix(node.id)
+            CarNode.DownloadedSongs -> ListRef.DownloadedSongs
+            is CarNode.DownloadedAlbum -> ListRef.DownloadedAlbum(node.id)
+            is CarNode.DownloadedList -> ListRef.DownloadedList(node.key)
+            else -> null
+        }
+
         /** The id of the machine's line at the head of a tab: neither played nor opened. */
         const val NOTICE_ID = "notice:"
         /** A list longer than this is split into letters. */

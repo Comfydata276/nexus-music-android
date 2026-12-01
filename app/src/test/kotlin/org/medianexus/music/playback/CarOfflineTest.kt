@@ -87,13 +87,13 @@ class CarOfflineTest {
         assertEquals(listOf("", "Playlists", "Albums"), tab.map { it.group })
         // The album, as the downloads have it: Shuffle, then what is downloaded, in its order.
         val songs = tree().children(CarNode.DownloadedAlbum("al-1"))!!
-        assertEquals(listOf("Shuffle", "Song 2", "Song 4"), songs.map { it.title })
+        assertEquals(listOf("Play all", "Shuffle", "Song 2", "Song 4"), songs.map { it.title })
         // The playlist downloaded whole, in its own order, only what arrived.
-        assertEquals(listOf("Shuffle", "Song 4"), tree().children(CarNode.DownloadedList("playlist:p1"))!!.map { it.title })
+        assertEquals(listOf("Play all", "Shuffle", "Song 4"), tree().children(CarNode.DownloadedList("playlist:p1"))!!.map { it.title })
         // Every song, the most lately downloaded first.
-        assertEquals(listOf("Shuffle", "Song 4", "Song 2"), tree().children(CarNode.DownloadedSongs)!!.map { it.title })
+        assertEquals(listOf("Play all", "Shuffle", "Song 4", "Song 2"), tree().children(CarNode.DownloadedSongs)!!.map { it.title })
         // A song chosen there plays that list, from it, under a name of its own.
-        val chosen = CarIds.parse(songs[2].id) as CarNode.Track
+        val chosen = CarIds.parse(songs[3].id) as CarNode.Track
         val list = tree().play(chosen)!!
         assertEquals(listOf("s2", "s4"), list.songs.map { it.id })
         assertEquals(1, list.start)
@@ -105,8 +105,8 @@ class CarOfflineTest {
         val tree = tree()
         // The album page: songs 2, 3 (kept) and 4, each still named by its place in the album.
         val songs = tree.children(CarNode.Album("al-1"))!!
-        assertEquals(listOf("Shuffle", "Song 2", "Song 3", "Song 4"), songs.map { it.title })
-        assertEquals(listOf(1, 2, 3), songs.drop(1).map { (CarIds.parse(it.id) as CarNode.Track).index })
+        assertEquals(listOf("Play all", "Shuffle", "Song 2", "Song 3", "Song 4"), songs.map { it.title })
+        assertEquals(listOf(1, 2, 3), songs.drop(2).map { (CarIds.parse(it.id) as CarNode.Track).index })
         // Playlists: the one with something that plays, not the one without.
         assertEquals(listOf("Mix"), tree.children(CarNode.Playlists)!!.map { it.title })
         // Albums, artists and genres: from what plays.
@@ -115,7 +115,7 @@ class CarOfflineTest {
         assertEquals(listOf("Folk"), tree.children(CarNode.Genres)!!.map { it.title })
         // Online again, the album is all of it.
         offline = false
-        assertEquals(5, tree.children(CarNode.Album("al-1"))!!.size)
+        assertEquals(6, tree.children(CarNode.Album("al-1"))!!.size)
     }
 
     /** **The music login set aside** (refused, its renewal awaited): the online tabs show only
@@ -131,10 +131,10 @@ class CarOfflineTest {
         val playlists = tree.children(CarNode.Playlists)!!
         assertEquals(listOf(line, "Mix"), playlists.map { it.title })
         assertTrue("the line is neither played nor opened", !playlists[0].playable && !playlists[0].browsable)
-        assertEquals(listOf("Shuffle", "Song 2", "Song 3", "Song 4"), tree.children(CarNode.Album("al-1"))!!.map { it.title })
+        assertEquals(listOf("Play all", "Shuffle", "Song 2", "Song 3", "Song 4"), tree.children(CarNode.Album("al-1"))!!.map { it.title })
         assertTrue(tree.children(CarNode.Downloads)!!.none { it.title == line })
         refused = false
-        assertEquals(5, tree.children(CarNode.Album("al-1"))!!.size)
+        assertEquals(6, tree.children(CarNode.Album("al-1"))!!.size)
         assertTrue(tree.children(CarNode.Playlists)!!.none { it.title == line })
     }
 

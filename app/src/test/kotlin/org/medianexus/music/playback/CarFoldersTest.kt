@@ -48,18 +48,23 @@ class CarFoldersTest {
         // this number moves, the reckoning has changed and the bound below with it.
         // (With the account's key in the cover's address: 924 before that.)
         assertEquals(959, CarFolders.bytes(song(1)))
-        // A folder is at most 200 items and at most 196,000 of those bytes, which leaves a
-        // quarter of Media3's 256 KiB for whatever the reckoning has missed.
-        assertEquals(200, CarFolders.MOST)
-        assertTrue(CarFolders.BUDGET <= CarFolders.LIMIT * 3 / 4)
-        // A full folder of ordinary songs is inside the budget with room to spare...
-        assertTrue(CarFolders.fits(List(200) { song(it) }))
-        // ...and one more item is one too many, however small.
-        assertFalse(CarFolders.fits(List(201) { song(it) }))
+        // A folder is at most 235,000 of those bytes, which leaves a tenth of Media3's 256 KiB
+        // for whatever the reckoning has missed (on top of its own overcount). No count of
+        // items of its own (P29: it was 200, a choice, not Android Auto's).
+        assertTrue(CarFolders.BUDGET <= CarFolders.LIMIT * 9 / 10)
+        // About 240 ordinary songs fit, by size alone.
+        assertTrue(CarFolders.fits(List(235) { song(it) }))
+        assertFalse(CarFolders.fits(List(250) { song(it) }))
+        // The owner's 223-song playlist, with "Play all" and "Shuffle" over it, is one folder.
+        val heads = listOf(
+            CarEntry(CarIds.format(CarNode.PlayAll(ListRef.Playlist("0a1b2c3d4e5f60718293a4b5c6d7e8f9"))), "Play all", subtitle = "223 songs", icon = 1, playable = true),
+            CarEntry(CarIds.format(CarNode.Shuffle(ListRef.Playlist("0a1b2c3d4e5f60718293a4b5c6d7e8f9"))), "Shuffle", subtitle = "223 songs", icon = 1, playable = true),
+        )
+        assertTrue(CarFolders.fits(heads + List(223) { song(it) }))
         // Long titles count: a folder of them closes early, by size.
         val long = List(200) { song(it, "A Very Long Title Indeed, ".repeat(12) + it) }
         assertFalse(CarFolders.fits(long))
-        assertTrue(CarFolders.first(long).size in 50..150)
+        assertTrue(CarFolders.first(long).size in 50..199)
         // Text outside ASCII is counted at its longer encoding.
         assertTrue(CarFolders.bytes(song(1, "夜の散歩".repeat(10))) > CarFolders.bytes(song(1, "a".repeat(40))))
     }
@@ -112,6 +117,7 @@ class CarFoldersTest {
     fun rangesAndShuffleSurviveARoundTripThroughTheirIds() {
         val places = listOf(
             CarNode.Shuffle(ListRef.Liked), CarNode.Shuffle(ListRef.Album("al/1")), CarNode.Shuffle(ListRef.Playlist("p~1")),
+            CarNode.PlayAll(ListRef.Liked), CarNode.PlayAll(ListRef.Playlist("p~1/2")), CarNode.PlayAll(ListRef.Mix("genre:Drum/Bass")),
             CarNode.AlbumsBy("newest"), CarNode.AlbumsBy("recent"), CarNode.AlbumsBy("frequent"),
             CarNode.Part(CarNode.Playlist("pl/3"), 200, 400), CarNode.Part(CarNode.Liked, 0, 200),
             CarNode.Part(CarNode.AlbumLetter("S"), 150, 300), CarNode.Part(CarNode.Genre("Drum/Bass ~ 100%"), 0, 5),
@@ -119,7 +125,7 @@ class CarFoldersTest {
         )
         for (place in places) assertEquals(place, CarIds.parse(CarIds.format(place)))
         for (id in listOf("part/0/200/root", "part/5/5/liked", "part/-1/3/liked", "part/0/200/part/0/100/liked", "part/0/9/track/1/s/liked",
-            "albums-by/whatever", "shuffle/nothing", "shuffle", "part/0/200")) {
+            "albums-by/whatever", "shuffle/nothing", "shuffle", "part/0/200", "play", "play/nothing", "part/0/9/play/liked")) {
             assertNull(id, CarIds.parse(id))
         }
     }
@@ -191,19 +197,21 @@ class CarFoldersTest {
     }
 
     @Test
-    fun aLongPlaylistIsShuffleThenNumberedRangesAndEverySongIsReachable() = runBlocking {
+    fun aLongPlaylistIsPlayAllShuffleThenNumberedRangesAndEverySongIsReachable() = runBlocking {
         val tree = tree()
         val list = ListRef.Playlist("pl3000")
         val top = tree.children(CarNode.Playlist("pl3000"))!!
-        // "Shuffle" first: in a car that is what a long list is for.
-        assertEquals(CarNode.Shuffle(list), CarIds.parse(top.first().id))
-        assertEquals("Shuffle", top.first().title)
-        assertEquals("3000 songs", top.first().subtitle)
-        assertTrue(top.first().playable)
-        val ranges = top.drop(1)
-        assertEquals("1–200", ranges.first().title)
-        assertEquals("Song 0 – Song 199", ranges.first().subtitle)
-        assertTrue(ranges.all { it.browsable && !it.playable })
+        // "Play all" and "Shuffle" first: in a car that is what a long list is for.
+        assertEquals(CarNode.PlayAll(list), CarIds.parse(top[0].id))
+        assertEquals("Play all", top[0].title)
+        assertEquals("3000 songs", top[0].subtitle)
+        assertEquals(CarNode.Shuffle(list), CarIds.parse(top[1].id))
+        assertEquals("Shuffle", top[1].title)
+        assertTrue(top[0].playable && top[1].playable)
+        val ranges = top.drop(2)
+        assertTrue(ranges.first().title.startsWith("1–"))
+        assertTrue(ranges.first().subtitle.startsWith("Song 0 – Song "))
+        assertTrue(ranges.all { it.browsable && !it.playable && CarIds.parse(it.id) is CarNode.Part })
         assertTrue(CarFolders.fits(top))
         // Every song is in exactly one range, with its place in the whole list.
         val seen = mutableListOf<Int>()
@@ -222,24 +230,78 @@ class CarFoldersTest {
         assertEquals(3000, chosen.songs.size)
         assertEquals(2345, chosen.start)
         assertEquals("playlist:pl3000", chosen.source)
-        // And Shuffle plays all of it, shuffled, starting anywhere.
+        // Shuffle plays all of it, shuffled, starting anywhere; Play all, all of it in order.
         val shuffled = tree.shuffled(list)!!
         assertEquals(3000, shuffled.songs.size)
         assertEquals(true, shuffled.shuffle)
         assertTrue(shuffled.anyStart)
         assertEquals("playlist:pl3000", shuffled.source)
+        val all = tree.inOrder(list)!!
+        assertEquals(3000, all.songs.size)
+        assertEquals(0, all.start)
+        assertEquals(false, all.shuffle)
+        assertTrue(all.shuffleChosen)
+        assertEquals("playlist:pl3000", all.source)
     }
 
     @Test
-    fun aShortListIsShuffleThenItsSongsAndAnEmptyOneIsEmpty() = runBlocking {
+    fun theOwners223SongPlaylistIsOneFolderAndPlaysWhole() = runBlocking {
+        val tree = tree()
+        val list = ListRef.Playlist("pl223")
+        val top = tree.children(CarNode.Playlist("pl223"))!!
+        assertEquals(225, top.size)
+        assertEquals(listOf("Play all", "Shuffle"), top.take(2).map { it.title })
+        assertEquals((0 until 223).toList(), top.drop(2).map { (CarIds.parse(it.id) as CarNode.Track).index })
+        assertTrue(CarFolders.fits(top))
+        assertEquals(223, tree.inOrder(list)!!.songs.size)
+        assertEquals(223, tree.shuffled(list)!!.songs.size)
+        // The last song, tapped: the whole list, from it.
+        val last = tree.play(CarNode.Track("s222", list, 222))!!
+        assertEquals(223, last.songs.size)
+        assertEquals(222, last.start)
+        // The folder's own Play, if a car sends one, is Play all.
+        assertEquals(list, CarTree.folderList(CarNode.Playlist("pl223")))
+        assertEquals(ListRef.Liked, CarTree.folderList(CarNode.Liked))
+        assertEquals(ListRef.Album("al1"), CarTree.folderList(CarNode.Album("al1")))
+        assertEquals(ListRef.Mix("on-repeat"), CarTree.folderList(CarNode.Mix("on-repeat")))
+        assertNull(CarTree.folderList(CarNode.Playlists))
+        assertNull(CarTree.folderList(CarNode.Artist("ar1")))
+    }
+
+    @Test
+    fun fiveHundredAndTwoThousandSongPlaylistsPlayWholeFromEveryRange() = runBlocking {
+        val tree = tree()
+        for (count in listOf(500, 2_000)) {
+            val list = ListRef.Playlist("pl$count")
+            val top = tree.children(CarNode.Playlist("pl$count"))!!
+            assertEquals(listOf("Play all", "Shuffle"), top.take(2).map { it.title })
+            val ranges = top.drop(2)
+            assertTrue("$count: ${ranges.size} ranges", ranges.size >= 2 && ranges.all { CarIds.parse(it.id) is CarNode.Part })
+            assertTrue(CarFolders.fits(top))
+            assertEquals(count, tree.inOrder(list)!!.songs.size)
+            assertEquals(count, tree.shuffled(list)!!.songs.size)
+            // A song in the last range plays the whole list from it, not only its range.
+            val lastRange = tree.children(CarIds.parse(ranges.last().id)!!)!!
+            val track = CarIds.parse(lastRange.last().id) as CarNode.Track
+            assertEquals(count - 1, track.index)
+            val played = tree.play(track)!!
+            assertEquals(count, played.songs.size)
+            assertEquals(count - 1, played.start)
+        }
+    }
+
+    @Test
+    fun aShortListIsPlayAllShuffleThenItsSongsAndAnEmptyOneIsEmpty() = runBlocking {
         val tree = tree()
         val album = tree.children(CarNode.Album("al1"))!!
-        assertEquals(10, album.size)
-        assertEquals(CarNode.Shuffle(ListRef.Album("al1")), CarIds.parse(album.first().id))
-        assertTrue(album.drop(1).all { CarIds.parse(it.id) is CarNode.Track })
-        // Nothing to shuffle: no entry that would play nothing.
+        assertEquals(11, album.size)
+        assertEquals(CarNode.PlayAll(ListRef.Album("al1")), CarIds.parse(album[0].id))
+        assertEquals(CarNode.Shuffle(ListRef.Album("al1")), CarIds.parse(album[1].id))
+        assertTrue(album.drop(2).all { CarIds.parse(it.id) is CarNode.Track })
+        // Nothing to play: no entry that would play nothing.
         assertEquals(emptyList<CarEntry>(), tree.children(CarNode.Playlist("pl0")))
         assertNull(tree.shuffled(ListRef.Playlist("pl0")))
+        assertNull(tree.inOrder(ListRef.Playlist("pl0")))
     }
 
     @Test
@@ -271,7 +333,7 @@ class CarFoldersTest {
         // album under S is in exactly one part.
         val s = tree.children(CarNode.AlbumLetter("S"))!!
         assertTrue(s.all { CarIds.parse(it.id) is CarNode.Part })
-        assertEquals("1–200", s.first().title)
+        assertTrue(s.first().title.startsWith("1–"))
         val under = s.flatMap { tree.children(CarIds.parse(it.id)!!)!! }
         assertEquals(650, under.size)
         assertEquals(650, under.map { it.id }.toSet().size)
@@ -287,20 +349,26 @@ class CarFoldersTest {
     @Test
     fun whatHeadsAFolderCountsTowardsWhatFits() = runBlocking {
         val tree = tree()
-        // Exactly as many songs as a folder holds, and "Shuffle" at their head: one more
-        // than a folder holds. It used to be handed over like that, 201 entries.
-        val top = tree.children(CarNode.Playlist("pl200"))!!
-        assertTrue("${top.size} entries in one folder", top.size <= CarFolders.MOST)
-        assertTrue(CarFolders.fits(top))
-        assertEquals("Shuffle", top.first().title)
-        // Still every song, once, in its place.
-        val songs = top.drop(1).flatMap { range -> tree.children(CarIds.parse(range.id)!!)!!.also { assertTrue(CarFolders.fits(it)) } }
-        assertEquals((0 until 200).toList(), songs.map { (CarIds.parse(it.id) as CarNode.Track).index })
-        // One fewer, and it is the songs themselves again.
-        val under = tree.children(CarNode.Playlist("pl199"))!!
-        assertEquals(200, under.size)
-        assertTrue(under.drop(1).all { CarIds.parse(it.id) is CarNode.Track })
-        assertTrue(CarFolders.fits(under))
+        // The longest list shown whole, and the shortest shown in ranges: "Play all" and
+        // "Shuffle" are weighed with the songs, so the folder always fits.
+        var whole = 0
+        for (count in 230..400) {
+            val top = tree.children(CarNode.Playlist("pl$count"))!!
+            assertTrue("$count", CarFolders.fits(top))
+            assertEquals(listOf("Play all", "Shuffle"), top.take(2).map { it.title })
+            if (top.drop(2).all { CarIds.parse(it.id) is CarNode.Track }) {
+                assertEquals(count + 2, top.size)
+                whole = count
+            } else {
+                // The first that does not fit: in ranges, every song still there once.
+                val songs = top.drop(2).flatMap { range -> tree.children(CarIds.parse(range.id)!!)!!.also { assertTrue(CarFolders.fits(it)) } }
+                assertEquals((0 until count).toList(), songs.map { (CarIds.parse(it.id) as CarNode.Track).index })
+                // The songs alone would have fitted with one fewer head.
+                assertEquals(count - 1, whole)
+                return@runBlocking
+            }
+        }
+        throw AssertionError("no list from 230 to 400 songs was split")
     }
 
     @Test
@@ -327,15 +395,15 @@ class CarFoldersTest {
         val tree = tree()
         val list = CarNode.Playlist("pl3000")
         val top = tree.children(list)!!
-        val second = top[2].id
+        val second = top[3].id
         assertTrue(CarIds.parse(second) is CarNode.Part)
         // What the car has asked for lately: the list, two of its ranges, and other things.
-        val asked = listOf("home", CarIds.format(list), top[1].id, second, CarIds.format(CarNode.Album("al1")), CarIds.format(CarNode.Playlist("pl200")), "playlists")
+        val asked = listOf("home", CarIds.format(list), top[2].id, second, CarIds.format(CarNode.Album("al1")), CarIds.format(CarNode.Playlist("pl200")), "playlists")
         // The list changes (a song was added at its top: every range now means other songs).
         // The list and every range it was shown as are to be told, those the car has not
         // opened too (it holds them all the same, in the list's own folder); nothing else
         // is. It used to be only the folder that happened to be asked for at that moment.
-        assertEquals((listOf(CarIds.format(list)) + top.drop(1).map { it.id }).toSet(), tree.stale(asked, "playlist:pl3000").toSet())
+        assertEquals((listOf(CarIds.format(list)) + top.drop(2).map { it.id }).toSet(), tree.stale(asked, "playlist:pl3000").toSet())
         assertEquals(listOf(CarIds.format(CarNode.Album("al1"))), tree.stale(asked, "album:al1"))
         assertEquals(listOf("playlists"), tree.stale(asked, "playlists"))
         assertEquals(emptyList<String>(), tree.stale(asked, "playlist:another"))
@@ -398,10 +466,11 @@ class CarFoldersTest {
     @Test
     fun whenALongListChangesEveryRangeOfItEverHandedOutIsToldNotOnlyTheLastFewAskedFor() = runBlocking {
         val tree = tree()
-        val list = CarNode.Playlist("pl9000")
+        val list = CarNode.Playlist("pl15000")
         val top = tree.children(list)!!
-        val ranges = top.drop(1).map { it.id }
-        assertEquals(45, ranges.size)
+        val ranges = top.drop(2).map { it.id }
+        // More ranges than the 32 folders the service remembers.
+        assertTrue("${ranges.size} ranges", ranges.size > 32)
         // The car opens the list and then each range in turn, and may keep any of them.
         val askedFor = mutableListOf(CarIds.format(list))
         for (range in ranges) {
@@ -413,7 +482,7 @@ class CarFoldersTest {
         // list itself, were never told, and went on showing the songs that used to be at
         // those places.
         val remembered = askedFor.takeLast(32)
-        val told = tree.stale(remembered, "playlist:pl9000")
+        val told = tree.stale(remembered, "playlist:pl15000")
         assertEquals((ranges + CarIds.format(list)).toSet(), told.toSet())
         // Another list's change is not theirs.
         assertEquals(emptyList<String>(), tree.stale(remembered.filter { it.startsWith("album") }, "playlist:pl3000"))
