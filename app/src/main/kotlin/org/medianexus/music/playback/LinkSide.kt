@@ -46,25 +46,21 @@ internal class LinkSide(
     private var soundNotBefore = 0L
     private var press: ObservedPress? = null
 
-    // One-host mode (P34 round 2): each start of the player as it happens, credited to the press
-    // that made it (R3). Windows takes the press on every step; here the turns can come late (a
-    // busy worker, a cold start before the machine's door opens, a failed turn), so the start is
-    // attributed when it happens and handed to the next turn.
-    /** The latest press here since the player last started or stopped. */
-    private var lastPressAt: Long? = null
-    /** A start asked for here and being looked up: its ticket and when it was pressed. */
-    private var asked: Pair<Long, Long>? = null
-    /** That start's press, once its queue is being loaded: the time of the music it loads. */
-    private var loadingAt: Long? = null
+    // One-host mode (P34 round 3): what happens here, reported to the bridge as it happened,
+    // with times; which press a start belongs to is the bridge's rule, not decided here.
+    // (Recorded with the switch off too, bounded, and never sent then.)
+    private val events = ArrayDeque<JsonObject>()
     private var wasGoing = false
     private var lastWhole = 0L
     /** The queue the player last started with: music loaded paused and then played is new. */
     private var startedWhole = 0L
-    private var started: StartSeen? = null
+    /** The tickets whose queue was handed to the player: their end is not a drop. */
+    private val loaded = ArrayDeque<Long>()
 
-    /** The player started (or started different music), made by the press at [at] (null: no
-     *  press of the person's here). */
-    data class StartSeen(val at: Long?)
+    private fun report(event: JsonObject) {
+        events.addLast(event)
+        while (events.size > EVENTS_KEPT) events.removeFirst()
+    }
 
     /** True only inside an already judged command. The ordinary mayPlay path still checks
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
@@ -112,24 +108,20 @@ internal class LinkSide(
         changed()
     }
 
-    fun startAsked(ticket: Long, press: PlaybackPress) {
+    /** A start asked for here that is looked up before it plays: its ticket, and the time of
+     *  the tap that asked for it (`at`: an in-app PLAY carries its tap, made before its
+     *  lookup). */
+    fun startAsked(ticket: Long, press: PlaybackPress, at: Long? = null) {
         if (press.origin.local) {
             choosing = ticket
-            // Its press times the music it loads, and nothing else (a call ending meanwhile is
-            // not this press's start).
-            observe(press)?.let {
-                asked = ticket to it
-                loadingAt = null
+            observe(press)?.let { now ->
+                report(buildJsonObject { put("asked", buildJsonObject { put("ticket", ticket); put("at_ms", at ?: now) }) })
             }
         }
     }
 
     fun localPress(value: PlaybackPress) {
-        observe(value)?.let {
-            lastPressAt = it
-            // A press after a looked-up start was handed over is newer than its press.
-            loadingAt = null
-        }
+        observe(value)?.let { at -> report(buildJsonObject { put("press", buildJsonObject { put("at_ms", at) }) }) }
     }
 
     private fun observe(value: PlaybackPress): Long? {
@@ -143,54 +135,54 @@ internal class LinkSide(
     private fun going() = exo.playWhenReady && !queue.isEmpty
 
     /** The player changed (Media3's per-change callbacks, which come as each change is made,
-     *  on the player's thread): a start as it happens. A command core carried out here is
-     *  core's own start, not a press's. */
+     *  on the player's thread): a start or stop as it happens, and whether core's command
+     *  made it. */
     fun playerChanged() {
         val now = going()
         val whole = player.whole
-        if (oneHost && !applying) {
-            if (now && (!wasGoing || whole != lastWhole)) {
-                // A looked-up start's queue, now playing, is timed from that start's press.
-                started = StartSeen(loadingAt.takeIf { whole != startedWhole } ?: lastPressAt)
-                startedWhole = whole
-                lastPressAt = null
-                loadingAt = null
-                changed()
-            } else if (!now && wasGoing) {
-                // (A looked-up start's press stands through the stop its own load makes.)
-                lastPressAt = null
-            }
+        if (now && (!wasGoing || whole != lastWhole)) {
+            report(went(true, whole != startedWhole, applying))
+            startedWhole = whole
+        } else if (!now && wasGoing) {
+            report(went(false, false, applying))
         }
         wasGoing = now
         lastWhole = whole
     }
 
-    /** The newest start since the last time this was asked, or null: asked on each turn that
-     *  hands the bridge the player (and kept by the link until a turn has taken it). */
-    fun takeStart(): StartSeen? {
+    private fun went(going: Boolean, newQueue: Boolean, byCore: Boolean) = buildJsonObject {
+        put("went", buildJsonObject { put("going", going); put("new_queue", newQueue); put("by_core", byCore) })
+    }
+
+    /** What happened since the last time this was asked, in order: asked on each turn that
+     *  hands the bridge the player (and kept by the link until a turn the bridge ran). */
+    fun takeEvents(): List<JsonObject> {
         // (`whole` moves when the new queue's items come back, after Media3's callbacks for
         // the load: looked at again here, as the turn sees the player.)
         playerChanged()
-        return started.also { started = null }
+        return events.toList().also { events.clear() }
     }
 
-    /** One-host mode: the account is retired: its music stops here and now, and no press made
-     *  under it times anything after (brief P34, R4). */
+    /** One-host mode: the account is retired: its music stops here and now, and nothing it
+     *  did is told after (brief P34, R4). */
     fun stopHere() {
         if (exo.playWhenReady) player.pause()
         playerChanged()
-        lastPressAt = null
-        loadingAt = null
-        asked = null
-        started = null
+        events.clear()
     }
 
+    /** The queue of a start asked for here was handed to the player. */
+    fun startLoaded(ticket: Long) {
+        loaded.addLast(ticket)
+        while (loaded.size > EVENTS_KEPT) loaded.removeFirst()
+        report(buildJsonObject { put("loaded", buildJsonObject { put("ticket", ticket) }) })
+        startEnded(ticket)
+    }
+
+    /** A start asked for here has ended: loaded (see [startLoaded]), or come to nothing
+     *  (overtaken, failed, refused), which leaves nothing behind. */
     fun startEnded(ticket: Long) {
-        // (Called as the asked start's queue is handed to the player, or when it fails.)
-        if (asked?.first == ticket) {
-            loadingAt = asked?.second
-            asked = null
-        }
+        if (ticket !in loaded) report(buildJsonObject { put("dropped", buildJsonObject { put("ticket", ticket) }) })
         if (choosing != ticket) return
         choosing = null
         changed()
@@ -279,10 +271,8 @@ internal class LinkSide(
         return try {
             choice(command) { carryOut(command, songs) }
         } finally {
-            // What the command did is core's: a late event about it is not a start here.
-            wasGoing = going()
-            lastWhole = player.whole
-            if (wasGoing) startedWhole = lastWhole
+            // What the command did is core's, a late event about it included.
+            playerChanged()
             applyingFromHere = false
             applyingAdmittedStart = false
             applying = false
@@ -490,6 +480,9 @@ internal class LinkSide(
     )
 
     companion object {
+        /** The most events kept for the bridge (a turn takes them within a moment). */
+        const val EVENTS_KEPT = 64
+
         private val numbers = AtomicLong()
         const val REFUSED = 0
         const val CHANGED = 1

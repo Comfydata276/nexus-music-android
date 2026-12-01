@@ -209,9 +209,10 @@ internal class PhoneLink(
     /** The account was retired: the bridge ends its activation and forgets its presses, and
      *  the player here is stopped on that turn (brief P34, R4). */
     private val forgetHost = java.util.concurrent.atomic.AtomicBoolean(false)
-    /** One-host mode: the start the app saw that no turn has told the bridge of yet (a failed
-     *  turn keeps it). The link's worker only. */
-    private var pendingStart: LinkSide.StartSeen? = null
+    /** One-host mode: what happened here that no turn the bridge ran has been told yet (a turn
+     *  that fails before the bridge runs keeps it; one that fails after does not). The link's
+     *  worker only. */
+    private val pendingEvents = mutableListOf<JsonObject>()
 
     fun attach(side: LinkSide) {
         player = side
@@ -695,9 +696,9 @@ internal class PhoneLink(
                 // no start made under it is told.
                 if (forgetting) {
                     side.stopHere()
-                    pendingStart = null
+                    pendingEvents.clear()
                 }
-                side.takeStart()?.let { pendingStart = it }
+                pendingEvents += side.takeEvents()
                 side.capture()
             }
         } else null
@@ -731,9 +732,9 @@ internal class PhoneLink(
             put("player", snapshot)
             if (oneHost) shownStatus?.let { put("line_status", it) }
             if (forgetting) put("forget_host", true)
-            // One-host mode: the newest start since the last turn the bridge ran, and the press
-            // that made it (P34 round 2; kept if this turn fails).
-            if (oneHost) pendingStart?.let { seen -> put("start", buildJsonObject { put("at_ms", seen.at?.let(::JsonPrimitive) ?: JsonNull) }) }
+            // One-host mode: what happened here since the last turn the bridge ran, in order
+            // (P34 round 3: the bridge decides which press a start belongs to).
+            if (oneHost && pendingEvents.isNotEmpty()) put("events", JsonArray(pendingEvents.toList()))
             if (oneHost) car()?.let { seen ->
                 put("car", buildJsonObject {
                     put("connected", seen.connected)
@@ -769,8 +770,10 @@ internal class PhoneLink(
                 "queue=${snapshot["queue_number"]} choices=${input["choices"]} car=${input["car"]}")
         }
         val out = nativeTurn(input, port)
-        check(!port.failed && out["ingress_fault"] != JsonPrimitive(true))
-        pendingStart = null
+        // The bridge ran (no ingress fault): it has taken the events, whatever follows.
+        val ran = out["ingress_fault"] != JsonPrimitive(true)
+        if (ran) pendingEvents.clear()
+        check(!port.failed && ran)
         // One-host mode: a turn without the player (the line away) has seen no choice; the last
         // one stands, so a press made meanwhile is told on the first turn with the player.
         lastChoice = port.appliedChoice ?: choice ?: lastChoice?.takeIf { oneHost }

@@ -1631,7 +1631,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun queueStartChosen(ticket: Long, action: PlaybackPress) {
-        linkSide?.startEnded(ticket)
+        // Its queue is handed to the player now (`playFor`): its press times the music.
+        linkSide?.startLoaded(ticket)
         if (queueQuiet || !action.origin.local) return
         queueSharingClaim = null
         val shared = era?.account?.sharingQueue ?: return
@@ -3109,6 +3110,9 @@ class PlaybackService : MediaLibraryService() {
                     // anything has taken a later place since (the sound taken away, a choice
                     // in the car, offline mode switched on), it is dropped (order of choices).
                     val place = AppCommands.placeOf(args) { player.beginStart() }
+                    // A start asked for at the tap (P34 round 3): its ticket is its place, its
+                    // time the tap's, which for a menu's Play came before its lookup.
+                    linkSide?.startAsked(place, PlaybackPress(PlaybackPress.Kind.QueueEdit(AppActions.PLAY), pressOrigin(controller, caller)), AppCommands.tappedAtOf(args))
                     if (AppCommands.byPage(args)) {
                         playPage(place, args, drawn)
                     } else {

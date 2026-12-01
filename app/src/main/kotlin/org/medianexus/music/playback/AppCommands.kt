@@ -54,6 +54,13 @@ object AppCommands {
      *  screens in this same process: none now), a new one. */
     fun placeOf(args: Bundle, take: () -> Long): Long = args.getLong(PLACE, 0L).takeIf { it > 0 } ?: take()
 
+    /** When a PLAY was tapped (`SystemClock.elapsedRealtime`): for a menu's Play, before its
+     *  lookup, not when its songs came back (P34 round 3). */
+    const val TAPPED_AT = "tappedAt"
+
+    /** The tap a PLAY carries; for one that carries none, null. */
+    fun tappedAtOf(args: Bundle): Long? = args.getLong(TAPPED_AT, 0L).takeIf { it > 0 }
+
     /** Whether a PLAY names its list ("byPage") instead of carrying the songs. */
     fun byPage(args: Bundle): Boolean = args.getBoolean("byPage")
 

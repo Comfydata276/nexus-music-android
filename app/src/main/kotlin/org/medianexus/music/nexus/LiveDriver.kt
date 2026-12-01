@@ -142,8 +142,11 @@ internal class LiveDriver(
         if (before != policy) {
             if (before?.scope != policy?.scope) {
                 sharingWaiting = false
-                // Another account's line never carries this one's activation.
-                hostReport = QUIET_REPORT
+                // Another account's line never carries this one's activation. Only its life
+                // moving (a history deletion anywhere) is the same account: its report stands,
+                // so nothing new is owed on its line (review of P34 round 2, MUST 2; as
+                // Windows' `Driver::set_scope`).
+                if (before == null || policy == null || !before.scope.sameSession(policy.scope)) hostReport = QUIET_REPORT
             }
             configured = policy
             if (policy == null) {

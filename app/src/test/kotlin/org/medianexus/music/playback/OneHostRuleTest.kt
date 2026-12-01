@@ -179,7 +179,7 @@ class OneHostRuleTest {
 
     private fun load(ticket: Long, list: List<Song>) {
         ShadowSystemClock.advanceBy(Duration.ofMillis(500))
-        side.startEnded(ticket)
+        side.startLoaded(ticket)
         player.play(list, 0, "Fixture list")
         ShadowSystemClock.advanceBy(Duration.ofMillis(300))
         link.wake()

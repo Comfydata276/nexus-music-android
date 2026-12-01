@@ -85,7 +85,13 @@ class PressWhileAwayTest {
         return pressed
     }
 
-    private fun startOf(input: JsonObject) = (input["start"] as? JsonObject)?.get("at_ms")
+    /** The press a turn tells the bridge of, when the player went with it (P34 round 3: raw
+     *  events, the bridge credits): the press's time. */
+    private fun startOf(input: JsonObject): JsonPrimitive? {
+        val events = (input["events"] as? JsonArray)?.map { it.jsonObject } ?: return null
+        if (events.none { (it["went"] as? JsonObject)?.get("going") == JsonPrimitive(true) }) return null
+        return events.lastOrNull { "press" in it }?.get("press")?.jsonObject?.get("at_ms") as? JsonPrimitive
+    }
 
     private fun line(n: Int) = """{"account_generation":1,"line_generation":$n}"""
 
