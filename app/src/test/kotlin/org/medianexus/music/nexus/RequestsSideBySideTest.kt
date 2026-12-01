@@ -102,7 +102,9 @@ class RequestsSideBySideTest {
         runBlocking {
             val first = async(Dispatchers.IO) { pages.search("iron kite") }
             // Both of the first search's lookups reach the server while the other is held.
-            assertTrue("the second lookup waited for the first: $lookups", bothIn.await(10, TimeUnit.SECONDS))
+            val both = bothIn.await(10, TimeUnit.SECONDS)
+            assertTrue("the second lookup waited for the first: $lookups; others $others; " +
+                "the search ${if (first.isCompleted) "ended: " + first.getCompleted() else "still going"}; asked ${standIn.asked.toList()}", both)
             // A second search's lookups wait: two at Lidarr is this device's share.
             val second = async(Dispatchers.IO) { pages.search("saltwater hours") }
             Thread.sleep(1_000)
