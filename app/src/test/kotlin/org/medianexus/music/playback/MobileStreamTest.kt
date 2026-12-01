@@ -66,6 +66,8 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
  */
 @RunWith(RobolectricTestRunner::class)
 class MobileStreamTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     private lateinit var dir: File
     private lateinit var database: StandaloneDatabaseProvider
     private lateinit var kept: KeptSongs

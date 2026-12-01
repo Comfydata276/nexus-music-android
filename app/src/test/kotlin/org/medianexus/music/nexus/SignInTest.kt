@@ -63,6 +63,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class SignInTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     companion object {
         @JvmStatic @BeforeClass fun trust() = BackendStandIn.trust()
         @JvmStatic @AfterClass fun untrust() = BackendStandIn.untrust()

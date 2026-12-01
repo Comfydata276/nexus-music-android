@@ -36,6 +36,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class ColdStartTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     private val app = RuntimeEnvironment.getApplication()
 
     private fun playButton() = Intent(Intent.ACTION_MEDIA_BUTTON)

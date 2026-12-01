@@ -36,6 +36,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class GraphHandoffTest {
+    @get:org.junit.Rule val databasesClosed = DatabasesClosed()
+
     private val app = RuntimeEnvironment.getApplication()
     private val server = StandInServer()
     private val graphs = ArrayList<Graph>()

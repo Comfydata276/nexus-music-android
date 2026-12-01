@@ -49,6 +49,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class SeekBeforeReadyTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     // (No JUnit time limit: see ContinueHereTest. Everything that waits has its own.)
 
     private val app = RuntimeEnvironment.getApplication()

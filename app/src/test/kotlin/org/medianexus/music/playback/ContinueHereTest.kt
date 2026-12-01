@@ -33,6 +33,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class ContinueHereTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     // (No JUnit time limit here: it would run the test off the main thread, where the
     // service can't be made. Everything that waits has a limit of its own: see [wait], and
     // the stand-in server's sign-in.)

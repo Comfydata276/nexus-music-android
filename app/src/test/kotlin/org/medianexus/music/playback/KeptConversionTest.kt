@@ -33,6 +33,8 @@ import org.robolectric.RuntimeEnvironment
  */
 @RunWith(RobolectricTestRunner::class)
 class KeptConversionTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     private lateinit var dir: File
     private lateinit var database: StandaloneDatabaseProvider
     private lateinit var kept: KeptSongs

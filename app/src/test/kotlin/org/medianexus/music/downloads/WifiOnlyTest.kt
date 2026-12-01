@@ -58,6 +58,8 @@ import org.robolectric.shadows.ShadowNetworkInfo
  */
 @RunWith(RobolectricTestRunner::class)
 class WifiOnlyTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     @get:Rule val folder = TemporaryFolder()
     private val server = GatedServer()
     private lateinit var context: Context
@@ -155,6 +157,8 @@ class WifiOnlyTest {
         idle()
         scope.cancel()
         server.close()
+        // Media3's database is closed by whoever opened it (P31).
+        database.close()
     }
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()

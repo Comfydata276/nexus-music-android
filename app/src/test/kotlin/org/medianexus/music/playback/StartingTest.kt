@@ -44,6 +44,8 @@ import org.robolectric.util.ReflectionHelpers
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class StartingTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     private val app = RuntimeEnvironment.getApplication()
     private lateinit var service: PlaybackService
     private lateinit var inside: PlaybackService.Inside

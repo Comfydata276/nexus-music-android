@@ -78,6 +78,8 @@ import org.robolectric.shadows.ShadowNetworkInfo
  */
 @RunWith(RobolectricTestRunner::class)
 class DoneMeansDoneTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     @get:Rule val folder = TemporaryFolder()
 
     /** (The check asks the system for a decoder: a phone has these.) */
@@ -135,6 +137,8 @@ class DoneMeansDoneTest {
         idle()
         scope.cancel()
         server.close()
+        // Media3's database is closed by whoever opened it (P31).
+        database.close()
     }
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()

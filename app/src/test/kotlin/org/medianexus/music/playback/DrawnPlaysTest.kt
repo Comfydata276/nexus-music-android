@@ -43,6 +43,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class DrawnPlaysTest {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     private val app = RuntimeEnvironment.getApplication()
     private val server = StandInServer()
     private lateinit var service: PlaybackService
