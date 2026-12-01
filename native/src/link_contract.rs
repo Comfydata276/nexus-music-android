@@ -61,6 +61,10 @@ pub(crate) enum HostEvent {
     Loaded { ticket: u64 },
     /// That start came to nothing (overtaken, failed, refused).
     Dropped { ticket: u64 },
+    /// A new reporter (round 5, LATER 3b): the service was made again, and its `LinkSide`
+    /// with it. The old one's tickets end here, unread (its requests died with it), and the
+    /// player's last change is not known to the new one.
+    Attached {},
     /// The player started (`going`, from stopped or with a new queue) or stopped; `by_core`:
     /// carrying out a command of core's, not a press's doing; `at_ms`: when.
     Went {
@@ -170,6 +174,7 @@ impl Contract {
                     return Some("C4: a person's start of a new queue with no press and no ticket loaded since the last change");
                 }
             }
+            HostEvent::Attached {} => {}
         }
         None
     }
@@ -202,7 +207,18 @@ impl Contract {
                 self.pressed_since = false;
                 self.loaded_since = false;
             }
+            HostEvent::Attached {} => {
+                self.open.clear();
+                self.going = None;
+                self.loaded_since = false;
+            }
         }
+    }
+
+    /// The account was retired (round 5, LATER 3a): its tickets end with it, unread.
+    pub(crate) fn forget_open(&mut self) {
+        self.open.clear();
+        self.loaded_since = false;
     }
 
     /// When a ticket was opened, on the contract's clock (for C1's lasting half).
@@ -283,6 +299,23 @@ mod tests {
         assert_eq!(contract.check(&Asked { ticket: 3, at_ms: 10, play: false }, 1_000, true), None);
         contract.opened(3, 1_000);
         assert_eq!(contract.overdue(1_000 + OPEN_MOST_MS + 1), Some("C1: a ticket was never ended"));
+        // Round 5, LATER 3b: a new reporter ends the old one's tickets unread; its first change
+        // is not judged against the old player's.
+        let mut contract = Contract::default();
+        assert_eq!(contract.check(&Asked { ticket: 4, at_ms: 10, play: false }, 1_000, true), None);
+        assert_eq!(contract.check(&Press { at_ms: 20 }, 1_000, true), None);
+        assert_eq!(contract.check(&went(false, false, false), 1_000, true), None);
+        assert_eq!(contract.check(&Attached {}, 1_000, true), None);
+        assert_eq!(contract.overdue(1_000 + OPEN_MOST_MS + 1), None);
+        assert_eq!(contract.check(&went(false, false, false), 1_000, true), None);
+        assert_eq!(contract.check(&Loaded { ticket: 4 }, 1_000, true), Some("C1: a ticket ended that was never opened"));
+        // LATER 3a: a retired account's tickets end with it.
+        let mut contract = Contract::default();
+        assert_eq!(contract.check(&Asked { ticket: 5, at_ms: 10, play: false }, 1_000, true), None);
+        contract.forget_open();
+        assert_eq!(contract.overdue(1_000 + OPEN_MOST_MS + 1), None);
+        // The event as the app writes it.
+        assert_eq!(serde_json::from_str::<HostEvent>(r#"{"attached":{}}"#).unwrap(), Attached {});
     }
 }
 

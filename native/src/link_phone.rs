@@ -488,6 +488,12 @@ impl HostSide {
                     }
                     self.asked.retain(|(asked, _)| *asked != ticket);
                 }
+                // A new reporter: the old one's requests died with its service; their taps
+                // time nothing (round 5, LATER 3b).
+                HostEvent::Attached {} => {
+                    self.asked.clear();
+                    self.loading = None;
+                }
                 HostEvent::Went { by_core: true, .. } => {
                     if mutation != Some(Mutation::CoreKeepsPress) {
                         self.last_press = None;
@@ -740,9 +746,13 @@ impl Phone {
                 contract_broken.extend(side.contract.overdue(now_ms));
                 events = taken;
             }
-            // (The account was retired this turn: its events are checked, and none is credited.)
+            // (The account was retired this turn: its events are checked, and none is credited;
+            // its tickets still open end with it, unread: round 5, LATER 3a.)
             if forget_host {
                 events.clear();
+                if let Some(side) = self.host.as_mut() {
+                    side.contract.forget_open();
+                }
             }
             if let Some(side) = self.host.as_mut()
                 && let Some(credit) = side.credit(&events, mutation)

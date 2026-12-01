@@ -51,11 +51,17 @@ struct Faults {
     loaded_unknown: bool,
     /// `86bf82f`: playback resumption has no ticket of its own.
     resume_unticketed: bool,
+    /// `ef954a2` (round 5, LATER 2): an unnamed voice request carrying on with the current
+    /// queue never ends its ticket `loaded` (answered, swept later).
+    carry_unloaded: bool,
+    /// Round 5, LATER 3b: a service made again does not say so (`attached`).
+    no_attached: bool,
 }
 
 const AT_68B7EE2: Faults = Faults {
     no_inapp_tickets: true, dropped_as_loaded: true, quiet_on_life: true, keep_after_run: true, refuse_stops: false,
     car_dropped_first: false, play_never_closed: false, loaded_unknown: false, resume_unticketed: true,
+    carry_unloaded: true, no_attached: true,
 };
 
 /// The app's reports as at `86bf82f` (round 3); the bridge's own fault then, MUST 3, is
@@ -63,6 +69,7 @@ const AT_68B7EE2: Faults = Faults {
 const AT_86BF82F: Faults = Faults {
     no_inapp_tickets: false, dropped_as_loaded: false, quiet_on_life: false, keep_after_run: false, refuse_stops: false,
     car_dropped_first: true, play_never_closed: true, loaded_unknown: true, resume_unticketed: true,
+    carry_unloaded: true, no_attached: true,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +92,9 @@ enum Press {
     MediaKey,
     /// The car's browse or a voice request: looked up (a ticket at the tap, `onSetMediaItems`).
     Lookup,
+    /// An unnamed voice request ("play music"): the current queue carried on with, handed
+    /// over by the session and back (a ticket at the request; round 5, LATER 2).
+    Carry,
     /// A menu's Play on an album, artist or playlist (`afterLookup`): looked up in the app,
     /// the PLAY reaching the player when the songs come back.
     InApp,
@@ -133,6 +143,9 @@ enum Step {
     StaleEnds,
     /// Core hands this phone a queue to hold, paused (one taken up from another device).
     PickupPaused,
+    /// The service is made again (the system killed it, or it was swept away and started
+    /// again): its requests out die with it, the player is new and stopped (round 5, LATER 3b).
+    ServiceRestart,
     /// Music that was buffering now sounds.
     Sounds,
     NextByItself,
@@ -154,10 +167,10 @@ enum Step {
     Wait(u64),
 }
 
-const PRESSES: [Press; 14] = [
+const PRESSES: [Press; 15] = [
     Press::Start, Press::QueueRow, Press::PlayPause, Press::Next, Press::Previous, Press::Seek,
     Press::QueueEdit, Press::Pickup, Press::SongChosen, Press::MediaKey, Press::Lookup, Press::InApp,
-    Press::Page, Press::Resume,
+    Press::Page, Press::Resume, Press::Carry,
 ];
 
 struct Rng(u64);
@@ -206,6 +219,7 @@ fn step_at(rng: &mut Rng) -> Step {
         37 => Step::FailTurn,
         38 => Step::FailAfterRun,
         39 => Step::RefuseStop,
+        40 => Step::ServiceRestart,
         _ => Step::Wait(500 + rng.below(14_000)),
     }
 }
@@ -217,6 +231,7 @@ enum Lookup {
     InApp,
     Page,
     Resume,
+    Carry,
 }
 
 /// The made-up player, as the app would capture it.
@@ -241,7 +256,7 @@ fn state_of(sim: &Sim) -> PlayerState {
         playing: sim.playing && sim.has_song,
         sounding_queue: (sim.playing && sim.sounding && sim.has_song).then_some(sim.queue_number),
         accepts_control: true,
-        choosing: sim.lookup.filter(|(_, _, how)| matches!(how, Lookup::Car | Lookup::Page)).map(|(ticket, _, _)| ticket),
+        choosing: sim.lookup.filter(|(_, _, how)| matches!(how, Lookup::Car | Lookup::Carry)).map(|(ticket, _, _)| ticket),
         full,
         ..Default::default()
     }
@@ -428,7 +443,7 @@ impl World {
     /// latest one asked handed its press on as though loaded.
     fn ticketed(&self, how: Lookup) -> bool {
         match how {
-            Lookup::Car => true,
+            Lookup::Car | Lookup::Carry => true,
             Lookup::Page => !self.faults.no_inapp_tickets,
             Lookup::Resume => !self.faults.resume_unticketed,
             Lookup::InApp => false,
@@ -480,7 +495,9 @@ impl World {
             return;
         }
         let press = if press == Press::Resume && self.sim.has_song { Press::MediaKey } else { press };
-        let lookup = matches!(press, Press::Lookup | Press::InApp | Press::Page | Press::Resume);
+        // ("Play music" with nothing to carry on with chooses from Liked songs: a lookup.)
+        let press = if press == Press::Carry && !self.sim.has_song { Press::Lookup } else { press };
+        let lookup = matches!(press, Press::Lookup | Press::InApp | Press::Page | Press::Resume | Press::Carry);
         if !self.sim.has_song && !lookup {
             return;
         }
@@ -495,11 +512,12 @@ impl World {
                 Press::Lookup => Lookup::Car,
                 Press::InApp => Lookup::InApp,
                 Press::Page => Lookup::Page,
+                Press::Carry => Lookup::Carry,
                 _ => Lookup::Resume,
             };
             match how {
                 // The car's request: its ticket at the tap.
-                Lookup::Car => self.asked(ticket, at, false),
+                Lookup::Car | Lookup::Carry => self.asked(ticket, at, false),
                 // The PLAY reaches the service at the tap (`claimQueue`'s press), with its ticket.
                 Lookup::Page => {
                     self.pressed(at);
@@ -520,6 +538,10 @@ impl World {
             }
             self.sim.lookup = Some((ticket, at, how));
             return;
+        }
+        // (A start takes a newer place than a request still out: that request is overtaken.)
+        if matches!(press, Press::Start | Press::Pickup | Press::SongChosen | Press::QueueRow) {
+            self.overtaken();
         }
         self.pressed(at);
         match press {
@@ -707,6 +729,13 @@ impl World {
                         self.events.push(HostEvent::Loaded { ticket });
                     }
                     Lookup::Car => self.events.push(HostEvent::Loaded { ticket }),
+                    // The current queue comes back from the session and is carried on with:
+                    // `loaded` there (`carried`); at `ef954a2` answered, and swept later.
+                    Lookup::Carry if self.faults.carry_unloaded => self.stale.push((ticket, self.now)),
+                    // (Already going with the queue it carries on with: nothing starts, and the
+                    // request ends `dropped`.)
+                    Lookup::Carry if self.going() => self.events.push(HostEvent::Dropped { ticket }),
+                    Lookup::Carry => self.events.push(HostEvent::Loaded { ticket }),
                     Lookup::Resume if !self.faults.resume_unticketed => self.events.push(HostEvent::Loaded { ticket }),
                     Lookup::Page if !self.faults.no_inapp_tickets => self.events.push(HostEvent::Loaded { ticket }),
                     // The menu's PLAY reaches the service now (`claimQueue`'s press), carrying
@@ -723,7 +752,7 @@ impl World {
                 let was = self.going();
                 // (A resumption puts back the saved queue: the queue last started, carried on
                 // (odd tickets), or read back from disk as another (even).)
-                if how != Lookup::Resume || ticket % 2 == 0 {
+                if !(how == Lookup::Resume && ticket % 2 == 1 || how == Lookup::Carry) {
                     self.sim.queue_number += 1;
                 }
                 self.sim.has_song = true;
@@ -737,10 +766,13 @@ impl World {
                     if going {
                         self.changed(true, false, Truth::Pressed(at));
                     }
+                } else if how == Lookup::Carry && was {
+                    // ("Play music" while the queue it carries on with is already going: no
+                    // change, and its music's start is still the earlier one.)
                 } else {
                     self.sim.playing = true;
                     self.sim.sounding = false;
-                    self.changed(was, true, Truth::Pressed(at));
+                    self.changed(was, how != Lookup::Carry, Truth::Pressed(at));
                 }
             }
             Step::LookupRefused => self.dropped(),
@@ -752,6 +784,20 @@ impl World {
                 }
             }
             Step::StaleEnds => self.stale_ends(false),
+            Step::ServiceRestart => {
+                // The old service's requests die with it, unended; what it had not yet told is
+                // lost; the new one says it is new (`attached`), and its player is stopped.
+                self.sim.lookup = None;
+                self.stale.clear();
+                self.events.clear();
+                if !self.faults.no_attached {
+                    self.events.push(HostEvent::Attached {});
+                }
+                self.sim.playing = false;
+                self.sim.sounding = false;
+                self.sim.paused_by_call = false;
+                self.truth = None;
+            }
             Step::PickupPaused => {
                 if self.account.is_none() || !self.sim.has_song || self.skip > 0 || self.fail_in > 0 || self.fail_after_in > 0 {
                     return;
@@ -1208,6 +1254,8 @@ fn each_check_bites_when_its_cure_is_taken_away() {
         ("app: a car's request ended before its queue is handed over (round 4, MUST 1)", one(|f| f.car_dropped_first = true), None),
         ("app: an in-app PLAY that plays nothing never ends its ticket (round 4, MUST 2)", one(|f| f.play_never_closed = true), None),
         ("app: a queue taken up unasked reported loaded (round 4, MUST 3)", one(|f| f.loaded_unknown = true), None),
+        ("app: \"play music\" carrying on never ends its ticket loaded (round 5, LATER 2)", one(|f| f.carry_unloaded = true), None),
+        ("app: a service made again does not say so (round 5, LATER 3b)", one(|f| f.no_attached = true), None),
         ("bridge: a press does not take a loaded queue's claim (round 4, MUST 3)", Faults::default(), Some(Mutation::PressKeepsLoading)),
     ];
     let mut missed = Vec::new();
@@ -1246,8 +1294,10 @@ fn replay_a_seed() {
     for n in 0..LENGTH {
         let step = step_at(&mut rng);
         world.apply_step(step);
+        let sent = format!("{:?}", world.events);
         world.take_turn();
         let why = world.check(step);
+        eprintln!("   events {sent}");
         eprintln!("{n:2} {step:?} now {} turned {} going {} act {:?} truth {:?} report {}", world.now, world.turned, world.going(), world.act(),
             world.truth, world.phone.device.host_rule().map(|rule| serde_json::to_string(&rule.state()).unwrap()).unwrap_or_default());
         if let Some(why) = why {
