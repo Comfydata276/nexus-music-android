@@ -28,6 +28,9 @@ class FetchAhead(
     /** The form a song would be fetched in now (as `StreamQuality` chooses it for the network
      *  now); null if it isn't known. */
     private val formNow: (String) -> StreamForm? = { null },
+    /** A song has been fetched ahead: its cover is kept with it (see `CoverStore.keepAhead`).
+     *  On this worker's thread, under the same network rule: only after the song came. */
+    private val keepCover: (String) -> Unit = {},
 ) {
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "Nexus:FetchAhead").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
 
@@ -70,6 +73,7 @@ class FetchAhead(
             while (true) {
                 val next = synchronized(lock) { wanted.firstOrNull { !blocked(it) } } ?: break
                 val outcome = fetch(next)
+                if (outcome is Outcome.Fetched) runCatching { keepCover(next) }
                 // Let go (the network changed under a form it may no longer be fetched in):
                 // still wanted, and fetched again at once in the form for the network now.
                 if (outcome is Outcome.LetGo) continue

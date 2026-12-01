@@ -351,6 +351,24 @@ class MobileStreamTest {
     }
 
     @Test
+    fun aSongFetchedAheadHasItsCoverKeptOnceTheSongHasCome() {
+        // The owner: covers were not fetched ahead with their songs. Each song fetched ahead
+        // has its cover kept, under the same rule as the song: only once the song has come.
+        val covers = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val ahead = FetchAhead(sources, ::formNow) { id ->
+            assertTrue(index.isWhole("song:$id:0"))
+            covers += id
+        }
+        try {
+            ahead.want(listOf("one", "two"))
+            waitFor { covers.size == 2 }
+            assertEquals(listOf("one", "two"), covers.toList())
+        } finally {
+            ahead.release()
+        }
+    }
+
+    @Test
     fun whatWasFetchedAheadOnTheOtherNetworkPlaysAsItWasFetched() {
         val ahead = FetchAhead(sources, ::formNow)
         try {

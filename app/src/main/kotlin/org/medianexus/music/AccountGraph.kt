@@ -118,6 +118,8 @@ class AccountGraph(
         },
         // Covers of downloaded music, kept with the downloads.
         pinned = File(downloadsDir, "covers"),
+        // Covers of the songs kept (fetched ahead or played) stay as long as the songs do.
+        keep = { keptIndex.songs().mapNotNullTo(HashSet()) { it.coverArt.ifEmpty { null } } },
     )
 
     /** The copy of the whole library kept on the phone (see [LibraryCopy]): search and the

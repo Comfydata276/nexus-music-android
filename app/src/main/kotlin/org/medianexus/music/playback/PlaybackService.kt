@@ -297,7 +297,7 @@ class PlaybackService : MediaLibraryService() {
         // with a shorter limit on a read that has stalled.
         val http = OkHttpDataSource.Factory(Http.forStreams(graph.http))
         val sources = SongDataSource.Factory(Leases(), http)
-        ahead = FetchAhead(sources, ::formNow)
+        ahead = FetchAhead(sources, ::formNow, ::keepCoverAhead)
         val extractors = songExtractors()
         val mediaSources = DefaultMediaSourceFactory(sources, extractors).setLoadErrorHandlingPolicy(RideOut())
         exo = ExoPlayer.Builder(this, renderers(), mediaSources)
@@ -3519,6 +3519,14 @@ class PlaybackService : MediaLibraryService() {
         val suffix = song.suffix.lowercase()
         val native = (suffix.isEmpty() || suffix in NATIVE_SUFFIXES) && songId !in era.needsConverting && !era.account.catalogue.convertsFor(songId, song.size)
         return graph.quality.formOf(native, suffix, song.bitRate)
+    }
+
+    /** A song fetched ahead: its cover kept with it, so it shows in a dead spot (in the
+     *  player, the notification and the car). On fetching ahead's thread. */
+    private fun keepCoverAhead(songId: String) {
+        val era = current ?: return
+        val cover = player.songFor(songId)?.coverArt?.ifEmpty { null } ?: return
+        kotlinx.coroutines.runBlocking { era.account.covers.keepAhead(cover) }
     }
 
     private fun aheadNow() {
