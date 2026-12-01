@@ -58,6 +58,26 @@ class CoverStoreTest {
     }
 
     @Test
+    fun keptSongsCoversDoNotCountAgainstTheBrowsingBudget() = runBlocking {
+        // (Review of P36, 7.) At the kept songs' larger limits their covers alone can be more
+        // than the budget. They are not counted: the browsing covers keep the budget to
+        // themselves, and are not all thrown away at each write.
+        val songsKept = (1..6).map { "kept$it" }.toSet()
+        val covers = CoverStore(folder.root, scope, Dispatchers.IO, { _, _ -> jpeg + ByteArray(1000) },
+            clock = { now }, budget = 3_000, keep = { songsKept })
+        for (id in songsKept) assertTrue(covers.keepAhead(id))
+        for (id in listOf("a", "b")) assertNotNull(covers.file(id))
+        covers.trim()
+        for (id in songsKept + listOf("a", "b")) assertNotNull(id, covers.kept(id))
+        // The browsing covers over their own budget: the oldest of them go, and no kept one.
+        folder.root.resolve("a.640").setLastModified(1_000)
+        for (id in listOf("c", "d")) covers.file(id)
+        covers.trim()
+        assertNull("the oldest browsing cover went", covers.kept("a"))
+        for (id in songsKept + listOf("c", "d")) assertNotNull(id, covers.kept(id))
+    }
+
+    @Test
     fun displaySizesRoundUpToACoverTier() {
         val widths = listOf(113, 160, 161, 320, 321, 512, 513, 640, 641, 2000)
         assertEquals(listOf(160, 160, 320, 320, 512, 512, 640, 640, 640, 640),

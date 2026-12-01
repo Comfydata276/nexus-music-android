@@ -47,8 +47,8 @@ class KeptCoversTest {
     @After
     fun stop() = scope.cancel()
 
-    private fun closed(song: Song, whole: Boolean = true, offline: Boolean = false, key: String = "song:${song.id}:0") =
-        kept.closed(key, song, whole, offline)?.let { runBlocking { withTimeout(10_000) { it.join() } } }
+    private fun closed(song: Song, whole: Boolean = true, offline: Boolean = false, dataSaver: Boolean = false, key: String = "song:${song.id}:0") =
+        kept.closed(key, song, whole, offline, dataSaver)?.let { runBlocking { withTimeout(10_000) { it.join() } } }
 
     @Test
     fun aSongJustKeptByBeingPlayedKeepsItsCoverAtTheSizeThePlayerTheLockScreenAndTheCarAskFor() {
@@ -72,6 +72,14 @@ class KeptCoversTest {
     @Test
     fun offlineNothingIsFetched() {
         closed(played, offline = true)
+        assertEquals(emptyList<Pair<String, Int>>(), asked)
+        assertTrue("the song is still kept", index.isWhole("song:s1:0"))
+    }
+
+    @Test
+    fun withDataSaverOnNothingIsFetched() {
+        // (As fetching ahead fetches nothing then: review of P36, 6.)
+        closed(played, dataSaver = true)
         assertEquals(emptyList<Pair<String, Int>>(), asked)
         assertTrue("the song is still kept", index.isWhole("song:s1:0"))
     }

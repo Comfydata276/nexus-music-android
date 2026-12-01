@@ -1271,7 +1271,8 @@ class PlaybackService : MediaLibraryService() {
                     val whole = if (org.medianexus.music.store.WholeMark.isConversion(key)) org.medianexus.music.store.WholeMark.length(cache, key) >= 0 else org.medianexus.music.store.WholeMark.cached(cache, key) >= 0
                     val id = songIdOfKey(key)
                     // (Its cover kept with it, if it has just been kept: see KeptCovers.)
-                    era.account.keptCovers.closed(key, player.songFor(id) ?: Song(id = id), whole, offline = graph.offline.on || graph.watch.offline)
+                    val saver = getSystemService(android.net.ConnectivityManager::class.java)?.restrictBackgroundStatus == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+                    era.account.keptCovers.closed(key, player.songFor(id) ?: Song(id = id), whole, offline = graph.offline.on || graph.watch.offline, dataSaver = saver)
                 }
                 override fun dropped(key: String) = era.account.keptIndex.gone(key)
                 override fun release() {
