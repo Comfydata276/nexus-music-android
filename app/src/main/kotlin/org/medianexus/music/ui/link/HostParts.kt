@@ -179,14 +179,24 @@ fun HostDevicesSheet(link: HostLink, signedInAs: String = "", onClose: () -> Uni
     }
 }
 
-/** The muted first line of a device list: which account's devices these are. */
+/** The muted first line of a device list: which account's devices these are, by its email
+ *  (what tells two accounts apart), or its name when there is no email; one line, cut at
+ *  the end. */
 @Composable
 internal fun SignedInAs(who: String) {
     BasicText(
-        stringResource(R.string.link_signed_in_as, who),
+        stringResource(R.string.link_signed_in_as, accountShown(who)),
         Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
         style = Theme.type.rowDetail.copy(color = Theme.colors.muted),
+        maxLines = 1,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
     )
+}
+
+/** The account as Settings shows it ("Name (email)"): the email, or the name with none. */
+internal fun accountShown(who: String): String {
+    val match = Regex("^(.*) \\(([^()]*)\\)$").find(who.trim()) ?: return who.trim()
+    return match.groupValues[2].trim().ifEmpty { match.groupValues[1].trim() }
 }
 
 /** The list as the link has it; closes when the chosen row has the music, or the link has nothing to show. */
