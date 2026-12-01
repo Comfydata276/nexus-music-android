@@ -78,6 +78,8 @@ import org.robolectric.annotation.Config
 @RunWith(ParameterizedRobolectricTestRunner::class)
 @Config(application = App::class)
 class NeverWaitsTest(private val broken: Broken) {
+    @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+
     companion object {
         @JvmStatic
         @ParameterizedRobolectricTestRunner.Parameters(name = "{0}")
@@ -90,6 +92,11 @@ class NeverWaitsTest(private val broken: Broken) {
         @JvmStatic
         @AfterClass
         fun untrust() = BackendStandIn.untrust()
+
+        /** How long a wait for another thread's work may last before the test fails: a hang
+         *  detector, not a measure (each step is timed apart, see [Times]). The steps take well
+         *  under a second; thirty seconds ran out once while the machine was swapping (P31). */
+        const val LIMIT_SECONDS = 120L
 
         /** Android's limit for a service started in the foreground to say so. */
         const val ANDROID_FOREGROUND_LIMIT_MILLIS = 5_000.0
@@ -117,7 +124,7 @@ class NeverWaitsTest(private val broken: Broken) {
         override fun seal(plain: ByteArray) = plain
         override fun open(sealed: ByteArray): ByteArray {
             opening.countDown()
-            open.await(30, TimeUnit.SECONDS)
+            open.await(LIMIT_SECONDS, TimeUnit.SECONDS)
             return sealed
         }
     }
@@ -175,14 +182,14 @@ class NeverWaitsTest(private val broken: Broken) {
 
     private fun settle() = shadowOf(Looper.getMainLooper()).idle()
 
-    /** Lets the main thread run until `done`, with its clock standing still. Fails after thirty
-     *  seconds of the wall clock. */
+    /** Lets the main thread run until `done`, with its clock standing still. Fails after
+     *  [LIMIT_SECONDS] of the wall clock. */
     private fun until(what: String, done: () -> Boolean) {
-        val end = System.nanoTime() + 30_000_000_000L
+        val end = System.nanoTime() + LIMIT_SECONDS * 1_000_000_000L
         while (true) {
             settle()
             if (done()) return
-            check(System.nanoTime() < end) { "not so within thirty seconds: $what. Lately noted: ${app.graph.diagnostics.entries().takeLast(8).map { it.text }}" }
+            check(System.nanoTime() < end) { "not so within $LIMIT_SECONDS seconds: $what. Lately noted: ${app.graph.diagnostics.entries().takeLast(8).map { it.text }}" }
             Thread.sleep(2)
         }
     }
@@ -192,7 +199,7 @@ class NeverWaitsTest(private val broken: Broken) {
      *  stand-in is given up on at its own limit first). */
     private fun nudging(what: String, done: () -> Boolean) {
         var next = 0L
-        val end = System.nanoTime() + 45_000_000_000L
+        val end = System.nanoTime() + (LIMIT_SECONDS + 15) * 1_000_000_000L
         while (true) {
             settle()
             if (done()) return
@@ -200,7 +207,7 @@ class NeverWaitsTest(private val broken: Broken) {
                 next = System.nanoTime() + 500_000_000
                 app.graph.nexus?.network(true)
             }
-            check(System.nanoTime() < end) { "not so within 45 seconds: $what" }
+            check(System.nanoTime() < end) { "not so within ${LIMIT_SECONDS + 15} seconds: $what" }
             Thread.sleep(2)
         }
     }
@@ -314,7 +321,7 @@ class NeverWaitsTest(private val broken: Broken) {
         becomeTheApp(graph)
         holds.appStarted(graph)
         holds.inUse(graph)
-        assertTrue("the saved sign-in is not being read", box.opening.await(30, TimeUnit.SECONDS))
+        assertTrue("the saved sign-in is not being read", box.opening.await(LIMIT_SECONDS, TimeUnit.SECONDS))
         assertNull("published before the test let it be", graph.accounts.state.value)
         return graph to box
     }
@@ -352,7 +359,7 @@ class NeverWaitsTest(private val broken: Broken) {
             val graph = Graph(app, PlainBox).also { graphs += it; made = it }
             holds.appStarted(graph)
             holds.inUse(graph)
-            runBlocking { withTimeout(30_000) { graph.accounts.restored() } }
+            runBlocking { withTimeout(LIMIT_SECONDS * 1_000) { graph.accounts.restored() } }
         }
         assertNotNull("the saved account was not published", restored)
         assertEquals("tester", restored!!.account.username)
