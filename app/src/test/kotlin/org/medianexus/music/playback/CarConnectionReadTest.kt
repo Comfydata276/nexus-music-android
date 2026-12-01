@@ -146,6 +146,10 @@ class CarConnectionReadTest {
     fun outOfTheCarWithNoControllerNothingIsAskedOnABeat() {
         auto()
         Auto.answer = CarPresence.NOT_CONNECTED
+        // (Listeners left by earlier tests in this process, in the car when they ended, read the
+        // stand-in on their own five-second beat until they hear "not connected": let them hear
+        // it and stop before counting, so only this test's reads are counted.)
+        Thread.sleep(6_000)
         Auto.asked = 0
         val car = CarPresence { 1 }
         car.listen(app)
