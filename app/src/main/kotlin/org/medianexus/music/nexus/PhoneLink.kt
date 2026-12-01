@@ -162,7 +162,7 @@ internal class PhoneLink(
                     }
                 }
                 timer?.cancel()
-                if (turn.event == TICK && !ready()) continue
+                if (turn.event == TICK && !showing() && !playerTurns()) continue
                 val line = authority?.line
                 val epoch = synchronized(room) { roomEpoch }
                 val next = try {
@@ -178,7 +178,7 @@ internal class PhoneLink(
                 } finally {
                     drained(epoch)
                 }
-                if (next != null && ready()) {
+                if (next != null && (showing() || playerTurns())) {
                     timer = launch {
                         delay((next - clock()).coerceAtLeast(1))
                         mailbox.send(Turn(TICK, door = current))
@@ -194,6 +194,23 @@ internal class PhoneLink(
     }
 
     private fun ready() = wanted() && authority != null
+
+    /** One-host mode: the line was lost, not left (a server restart, a dropped socket). Core
+     *  holds the last host for the server's ten seconds and then shows nobody, so its view and
+     *  deadlines carry on until the next Ready (X6 fault 1: a tap while the line is away). */
+    @Volatile private var lineAway = false
+    private fun showing() = ready() || oneHost && lineAway && wanted()
+
+    /** One-host mode: the player goes to the bridge at every change whether the line is up or
+     *  not, as Windows does: a start becomes core's activation when it happens, with its own
+     *  press time, and core's latest report is sent after the next Ready (review of P28, MUST 1).
+     *  Not in Offline, and not once the account is retired (until a line is ready again). */
+    @Volatile private var accountRetired = false
+    /** The account was retired: the bridge forgets what it kept of the player and its presses,
+     *  and the press already seen here is not news under the next account (review of P28, 4). */
+    private val forgetHost = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var baselineChoice = false
+    private fun playerTurns() = ready() || oneHost && wanted() && door != null && !accountRetired
 
     fun attach(side: LinkSide) {
         player = side
@@ -212,6 +229,8 @@ internal class PhoneLink(
         door = Door(machine, send, fault, report)
         detaching.set(null)
         authority = null
+        lineAway = false
+        accountRetired = false
         fence.incrementAndGet()
     }
 
@@ -219,13 +238,16 @@ internal class PhoneLink(
         val active = authority != null || shown.value != null
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         authority = null
+        lineAway = false
+        accountRetired = true
         fence.incrementAndGet()
         clearNote.set(true)
         detaching.set(null)
         shown.value = null
         clearHost()
         HostNames.forget()
-        if (active) door?.let { enqueue(Turn(LEAVE, door = it)) }
+        if (oneHost) forgetHost.set(true)
+        door?.let { enqueue(Turn(if (active) LEAVE else INGRESS, door = it)) }
     }
 
     fun shut() {
@@ -233,10 +255,13 @@ internal class PhoneLink(
         door = null
         detaching.set(null)
         authority = null
+        lineAway = false
         fence.incrementAndGet()
         shown.value = null
         clearHost()
         HostNames.forget()
+        settings.value = ""
+        shownStatus = null
         drained()
     }
 
@@ -250,9 +275,11 @@ internal class PhoneLink(
         retired.set(line)
         if (authority?.line == line) {
             authority = null
+            lineAway = oneHost
             fence.incrementAndGet()
             fadeDepartedView()
             drained()
+            if (oneHost) wakeIngress()
         }
     }
 
@@ -297,6 +324,7 @@ internal class PhoneLink(
             val effect = entry as? JsonObject ?: continue
             effect.obj("cancel")?.obj("line")?.let { closed ->
                 if (authority?.line == closed || authority == null && retired.get() == closed) {
+                    if (authority?.line == closed) lineAway = oneHost
                     authority = null
                     closedActiveLine = true
                 }
@@ -307,6 +335,8 @@ internal class PhoneLink(
                 if (!wanted() || retired.get() == current) return@let
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                lineAway = false
+                accountRetired = false
                 authority?.let { learnNames(it.line, it.peers) }
                 fence.incrementAndGet()
             }
@@ -333,7 +363,43 @@ internal class PhoneLink(
     }
 
     fun wake() {
-        if (ready()) wakeIngress()
+        if (playerTurns()) wakeIngress()
+    }
+
+    /** One-host mode: Settings' muted line, from core's view (linking off, a server that
+     *  cannot judge), kept even while there is no line. */
+    private val settings = kotlinx.coroutines.flow.MutableStateFlow("")
+    override val settingsLine = settings.asStateFlow()
+
+    @Volatile private var shownStatus: String? = null
+
+    /** One-host mode: the line client's status as the driver shows it; core words Settings'
+     *  line from it, so a change takes a turn at once, line or none. */
+    fun lineStatus(state: String?) {
+        if (!oneHost || shownStatus == state) return
+        shownStatus = state
+        wakeIngress()
+    }
+
+    /** One-host mode: Offline switched on or off. On, the phone is on its own at once: nothing
+     *  shown as the host, every press here, the line left (X6 fault 3); off, the line's next
+     *  Ready brings following back. */
+    fun wantedChanged() {
+        if (!oneHost) return
+        if (wanted()) return wake()
+        val current = door ?: return
+        lineAway = false
+        fence.incrementAndGet()
+        shown.value = null
+        clearHost()
+        settings.value = ""
+        enqueue(Turn(LEAVE, door = current))
+    }
+
+    /** One-host mode: the app came to the front or left it, which changes whether this phone
+     *  may be started from elsewhere; the others are told at once (X6 fault 4). */
+    fun frontChanged() {
+        if (oneHost) wake()
     }
 
     /** One-host mode: the car connected or went; a turn hands it to core at once. */
@@ -615,11 +681,13 @@ internal class PhoneLink(
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
         if (clearNote.getAndSet(false)) note = null
+        val forgetting = forgetHost.getAndSet(false)
+        if (forgetting) baselineChoice = true
         val oldSide = player
         val before = shown.value
         val oldFence = fence.get()
-        val capture = if (oldSide != null && ready()) withContext(Dispatchers.Main.immediate) {
-            oldSide.takeIf { it === player && ready() }?.capture()
+        val capture = if (oldSide != null && playerTurns()) withContext(Dispatchers.Main.immediate) {
+            oldSide.takeIf { it === player && playerTurns() }?.capture()
         } else null
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot, continuing.get())
@@ -647,6 +715,8 @@ internal class PhoneLink(
             put("now_ms", clock())
             put("event", event)
             put("player", snapshot)
+            if (oneHost) shownStatus?.let { put("line_status", it) }
+            if (forgetting) put("forget_host", true)
             if (oneHost) car()?.let { seen ->
                 put("car", buildJsonObject {
                     put("connected", seen.connected)
@@ -656,14 +726,17 @@ internal class PhoneLink(
             }
             put("nonces", buildJsonArray { repeat(14) { add(JsonPrimitive(nonce())) } })
             put("choices", buildJsonArray {
-                val previous = lastChoice
+                // One-host mode: a press made before the first turn with a player (the line
+                // away, or not up yet) is news too (X6 fault 1).
+                val previous = if (baselineChoice && choice != null) choice.also { baselineChoice = false }
+                    else lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
                 if (choice != null && previous != null && previous != choice) add(buildJsonObject {
                     val observed = choice.press?.takeIf { it != previous.press }
                     val press = observed?.value
                     put("who", if (press != null) "here" else "nobody")
                     put("what", "playing")
                     // One-host mode times an activation from the press itself (design D2 4.1).
-                    if (oneHost && observed != null) put("at_ms", observed.at)
+                    if (oneHost && observed != null && observed.value.mayStart) put("at_ms", observed.at)
                     press?.let {
                         put("origin", it.origin.name.lowercase())
                         when (val kind = it.kind) {
@@ -683,7 +756,9 @@ internal class PhoneLink(
         }
         val out = nativeTurn(input, port)
         check(!port.failed && out["ingress_fault"] != JsonPrimitive(true))
-        lastChoice = port.appliedChoice ?: choice
+        // One-host mode: a turn without the player (the line away) has seen no choice; the last
+        // one stands, so a press made meanwhile is told on the first turn with the player.
+        lastChoice = port.appliedChoice ?: choice ?: lastChoice?.takeIf { oneHost }
         if (this.door !== door) return null
         var said = false
         var offerStart: (() -> Unit)? = null
@@ -815,7 +890,12 @@ internal class PhoneLink(
         // (Under the same check as the rest of the screen, and only with a current line: a turn
         // in flight across sign-out, or the leave it queues, does not bring the old account's
         // host view back.)
-        if (oneHost && ready() && fence.get() == oldFence && wanted() && detaching.get() == null) next?.host?.let(::publishHost)
+        if (oneHost && showing() && fence.get() == oldFence && wanted() && detaching.get() == null) next?.host?.let(::publishHost)
+        // Settings' line needs no line: with linking off at the server none ever opens.
+        if (oneHost && fence.get() == oldFence) {
+            if (!wanted()) settings.value = ""
+            else out.obj("snapshot")?.let { settings.value = it.obj("host")?.text("settings").orEmpty() }
+        }
         offerStart?.invoke()
         return out["next_ms"]?.jsonPrimitive?.longOrNull
     }

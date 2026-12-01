@@ -74,6 +74,8 @@ internal class LiveDriver(
     private val whenReaderHasRoom: (() -> Unit) -> Unit = { it() },
     /** The app's one switch (design D2 5.6): one-host mode's line, with the header and reports. */
     private val oneHost: Boolean = false,
+    /** The line client's status as shown, each time it is shown (one-host Settings' line). */
+    private val shown: (String) -> Unit = {},
 ) {
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
@@ -267,6 +269,7 @@ internal class LiveDriver(
                     val state = body.text("status") ?: continue
                     val words = body.text("words") ?: continue
                     status.value = Status(state, words)
+                    shown(state)
                 }
                 "fetch" -> fetch(body)
                 "ready" -> {

@@ -35,6 +35,29 @@ class CoverStoreTest {
     private fun store(fetch: suspend (String, Int) -> ByteArray) = CoverStore(folder.root, scope, Dispatchers.IO, fetch, clock = { now })
 
     @Test
+    fun aCoverKeptAheadIsFetchedAtTheCarsSizeAndOutlastsATrimWhileItsSongIsKept() = runBlocking {
+        // The owner's report: a song fetched ahead from an album never opened played in a dead
+        // spot with no cover. Its cover is kept with it, at the size the player's preview, the
+        // notification and the car ask for, and the budget does not trim it while its song is
+        // kept, however long ago it was written.
+        val asked = mutableListOf<Pair<String, Int>>()
+        var songsKept = setOf("ahead")
+        val covers = CoverStore(folder.root, scope, Dispatchers.IO, { id, size -> asked += id to size; jpeg + ByteArray(1000) },
+            clock = { now }, budget = 3_000, keep = { songsKept })
+        assertTrue(covers.keepAhead("ahead"))
+        assertEquals(listOf("ahead" to CoverStore.SIZE), asked)
+        assertNotNull(covers.kept("ahead"))
+        folder.root.resolve("ahead.640").setLastModified(1_000)
+        for (other in listOf("b", "c", "d", "e")) covers.file(other)
+        covers.trim()
+        assertNotNull(covers.kept("ahead"))
+        // Its song gone from the kept songs: an ordinary cover again, trimmed as any other.
+        songsKept = emptySet()
+        covers.trim(budget = 1)
+        assertNull(covers.kept("ahead"))
+    }
+
+    @Test
     fun displaySizesRoundUpToACoverTier() {
         val widths = listOf(113, 160, 161, 320, 321, 512, 513, 640, 641, 2000)
         assertEquals(listOf(160, 160, 320, 320, 512, 512, 640, 640, 640, 640),

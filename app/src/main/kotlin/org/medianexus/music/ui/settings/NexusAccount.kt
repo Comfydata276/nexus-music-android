@@ -97,10 +97,13 @@ internal fun NexusAccount(graph: Graph) {
     val liveSupported by nexus.liveSupported.collectAsStateWithLifecycle()
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val status = nexus.liveStatus?.collectAsStateWithLifecycle()?.value
-    if (!settings.offline) SharingStatus(graph, status)
+    // (One-host mode: linking off at the server is said by core's line below, not twice.)
+    val linkingOff = org.medianexus.music.ui.link.oneHost && status?.state == "unsupported"
+    if (!settings.offline) SharingStatus(graph, status?.takeUnless { linkingOff }, linkingOff)
     if (org.medianexus.music.ui.link.oneHost) {
-        val host = org.medianexus.music.ui.link.LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value
-        org.medianexus.music.ui.link.HostSettingsLine(host?.settings.orEmpty())
+        // Core's words, kept with no line too: linking off at the server opens none (X6 fault 6).
+        val line = org.medianexus.music.ui.link.LocalHostLink.current?.settingsLine?.collectAsStateWithLifecycle()?.value
+        org.medianexus.music.ui.link.HostSettingsLine(line.orEmpty())
     }
     if (graph.phoneLink != null && liveSupported) {
         val volume = stringResource(R.string.link_volume_permission)
@@ -173,7 +176,7 @@ private fun DeviceNameSetting(graph: Graph, registeredName: String?) {
 }
 
 @Composable
-private fun SharingStatus(graph: Graph, status: LiveDriver.Status?) {
+private fun SharingStatus(graph: Graph, status: LiveDriver.Status?, linkingOff: Boolean = false) {
     val account by graph.accounts.state.collectAsStateWithLifecycle()
     val mode = account?.sharingMode?.collectAsStateWithLifecycle()?.value
     val refusal = account?.sharingProfile?.seedRefusal?.collectAsStateWithLifecycle()?.value
@@ -181,7 +184,7 @@ private fun SharingStatus(graph: Graph, status: LiveDriver.Status?) {
     val recordNotice = account?.sharingRecordNotice?.collectAsStateWithLifecycle()?.value
     val clockWrong = account?.step?.clockWrong?.collectAsStateWithLifecycle()?.value == true
     val context = androidx.compose.ui.platform.LocalContext.current
-    val words = sharingIssue(mode, refusal, blocked, recordNotice, clockWrong, status, context::getString)
+    val words = sharingIssue(mode, refusal, blocked, recordNotice, clockWrong, status, context::getString, linkingOff)
     words?.let {
         BasicText(it, Modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
@@ -197,6 +200,9 @@ internal fun sharingIssue(
     clockWrong: Boolean,
     status: LiveDriver.Status?,
     words: (Int) -> String,
+    /** One-host mode with linking off at the server: core's own line says it, and only that
+     *  (the lead's ruling on P28's question 3), not also that sharing waits. */
+    linkingOff: Boolean = false,
 ): String? = when {
     blocked || mode == SharingMode.BLOCKED -> words(R.string.sharing_blocked)
     !refusal.isNullOrBlank() -> refusal
@@ -204,7 +210,8 @@ internal fun sharingIssue(
     recordNotice == "future_edit" -> words(R.string.sharing_held_future)
     recordNotice == "account_full" -> words(R.string.sharing_held_full)
     recordNotice == "before_horizon" -> words(R.string.sharing_held_older)
-    mode == SharingMode.UNAVAILABLE -> words(R.string.sharing_unavailable)
+    mode == SharingMode.UNAVAILABLE && !linkingOff -> words(R.string.sharing_unavailable)
+    linkingOff -> null
     mode == SharingMode.HELLO -> words(R.string.sharing_hello)
     status?.state == "unsupported" || status?.state == "unavailable" ||
         status?.state == "reopening" -> status.words

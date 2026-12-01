@@ -76,7 +76,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val song by player.song.collectAsStateWithLifecycle()
     val now = if (follows) preview ?: remote?.song else song
     var openDevices by rememberSaveable { mutableStateOf(false) }
-    if (openDevices && link != null) HostDevicesSheet(link) { openDevices = false }
+    if (openDevices && link != null) HostDevicesSheet(link, org.medianexus.music.ui.link.signedInAs()) { openDevices = false }
     if (now == null && !awaitingFull) return
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()

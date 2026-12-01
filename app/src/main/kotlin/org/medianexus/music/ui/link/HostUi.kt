@@ -88,7 +88,13 @@ interface HostLink {
 
     /** The list was opened (a chance to ask the others how they stand). */
     fun devicesOpened() {}
+
+    /** Settings' muted line (linking off at the server, or a server that cannot judge), kept
+     *  while there is no line too; empty otherwise. */
+    val settingsLine: StateFlow<String> get() = NO_SETTINGS_LINE
 }
+
+private val NO_SETTINGS_LINE: StateFlow<String> = kotlinx.coroutines.flow.MutableStateFlow("")
 
 /** The link the screens use; provided by the shell, null with the switch off. */
 val LocalHostLink = staticCompositionLocalOf<HostLink?> { null }

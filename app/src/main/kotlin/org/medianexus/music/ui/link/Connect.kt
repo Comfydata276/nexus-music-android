@@ -128,6 +128,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
         LazyColumn(
             Modifier.fillMaxWidth().heightIn(max = 620.dp), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
         ) {
+            account?.who?.takeIf { it.isNotEmpty() }?.let { who -> item { SignedInAs(who) } }
             item {
                 BasicText(
                     stringResource(R.string.link_connect),
@@ -234,3 +235,10 @@ private fun DeviceRow(
 }
 
 private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+/** The account as Settings shows it ("Name (email)"), for the head of a device list. */
+@Composable
+internal fun signedInAs(): String {
+    val nexus = LocalUi.current.graph.nexus ?: return ""
+    return nexus.shown.collectAsStateWithLifecycle().value?.who.orEmpty()
+}

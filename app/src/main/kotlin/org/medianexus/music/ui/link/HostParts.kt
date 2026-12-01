@@ -167,20 +167,41 @@ fun LastPlayedRow(by: String?, title: String, artist: String, onPlayHere: () -> 
     }
 }
 
-/** The list of devices in a sheet from the bottom. */
+/** The list of devices in a sheet from the bottom; `signedInAs`, the account as Settings
+ *  shows it, heads it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HostDevicesSheet(link: HostLink, onClose: () -> Unit) {
+fun HostDevicesSheet(link: HostLink, signedInAs: String = "", onClose: () -> Unit) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = Theme.colors
     ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
-        HostDevicesPane(link, onClose)
+        HostDevicesPane(link, signedInAs, onClose)
     }
+}
+
+/** The muted first line of a device list: which account's devices these are, by its email
+ *  (what tells two accounts apart), or its name when there is no email; one line, cut at
+ *  the end. */
+@Composable
+internal fun SignedInAs(who: String) {
+    BasicText(
+        stringResource(R.string.link_signed_in_as, accountShown(who)),
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+        style = Theme.type.rowDetail.copy(color = Theme.colors.muted),
+        maxLines = 1,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+    )
+}
+
+/** The account as Settings shows it ("Name (email)"): the email, or the name with none. */
+internal fun accountShown(who: String): String {
+    val match = Regex("^(.*) \\(([^()]*)\\)$").find(who.trim()) ?: return who.trim()
+    return match.groupValues[2].trim().ifEmpty { match.groupValues[1].trim() }
 }
 
 /** The list as the link has it; closes when the chosen row has the music, or the link has nothing to show. */
 @Composable
-fun HostDevicesPane(link: HostLink, onClose: () -> Unit) {
+fun HostDevicesPane(link: HostLink, signedInAs: String = "", onClose: () -> Unit) {
     val state by link.host.collectAsStateWithLifecycle()
     var chosen by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(link) { link.devicesOpened() }
@@ -189,7 +210,7 @@ fun HostDevicesPane(link: HostLink, onClose: () -> Unit) {
         if (host == null) onClose()
         else if (chosen?.let { host.hasMusic(it) } == true) onClose()
     }
-    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row) })
+    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row) }, signedInAs = signedInAs)
 }
 
 /** The row has the music and nothing is moving: a choice of it is done. */
@@ -198,13 +219,14 @@ internal fun HostUi.hasMusic(row: Long): Boolean =
 
 /** The list's content: "Playing on", "Play on" and "Not here just now" (design D2 3.1). */
 @Composable
-fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier = Modifier) {
+fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier = Modifier, signedInAs: String = "") {
     val colors = Theme.colors
     val thisPhone = host.thisPhone.copy(name = stringResource(R.string.link_this_phone), phone = true)
     LazyColumn(
         modifier.fillMaxWidth().heightIn(max = 620.dp),
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
     ) {
+        if (signedInAs.isNotEmpty()) item(key = "account") { SignedInAs(signedInAs) }
         val top = host.playingOn ?: thisPhone.takeIf { host.shown == HostUi.Shown.HERE }
         if (top != null) {
             item(key = "h-playing") { GroupHeading(stringResource(R.string.host_playing_on)) }

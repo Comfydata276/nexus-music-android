@@ -43,7 +43,17 @@ class CoverStore(
     /** Where the covers of downloaded music are kept, outside the cache the system may clear
      *  and the budget trims (see [pin]). Null: none are. */
     private val pinned: File? = null,
+    /** The covers of the songs kept on the phone (fetched ahead, or played): not trimmed while
+     *  their songs are kept. */
+    private val keep: () -> Set<String> = { emptySet() },
 ) {
+    /**
+     * A song fetched ahead (see `FetchAhead`): its cover kept with it at [SIZE], the size the
+     * player's preview, the notification and the car ask for, fetched now if it isn't on the
+     * phone, so the song shows its cover in a dead spot. Returns whether it is kept.
+     */
+    suspend fun keepAhead(id: String): Boolean = file(id) != null
+
     /** When each cover that couldn't be fetched last failed, oldest first. Never more than
      *  [MOST_FAILURES]: a car asking for covers that don't exist can't make it grow. */
     private val failedAt = object : LinkedHashMap<String, Long>() {
@@ -301,7 +311,9 @@ class CoverStore(
             val files = dir.listFiles()?.filter { it.isFile } ?: return@withLock
             var kept = files.sumOf { it.length() }
             if (kept > budget) {
-                for (file in files.sortedBy { it.lastModified() }) {
+                // (The covers of kept songs stay while their songs do.)
+                val songs = keep().mapNotNullTo(HashSet()) { fileName(it, SIZE) }
+                for (file in files.filter { it.name !in songs }.sortedBy { it.lastModified() }) {
                     if (kept <= budget * 3 / 4) break
                     val size = file.length()
                     if (file.delete()) kept -= size

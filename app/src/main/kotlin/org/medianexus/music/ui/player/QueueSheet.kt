@@ -1,12 +1,17 @@
 package org.medianexus.music.ui.player
 
+import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitEachGesture
 import org.medianexus.music.ui.menu.saveQueueAsPlaylist
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -219,6 +224,7 @@ private fun QueueList() {
     val moveUp = stringResource(R.string.move_up)
     val moveDown = stringResource(R.string.move_down)
     val removeWord = stringResource(R.string.remove_from_queue)
+    val playNextWord = stringResource(R.string.play_next)
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "title", contentType = "title") {
             androidx.compose.foundation.layout.Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -289,8 +295,9 @@ private fun QueueList() {
                         if (index > 0) add(CustomAccessibilityAction(moveUp) { send(drag.step(row.key, -1)); true })
                         if (index < rows.lastIndex) add(CustomAccessibilityAction(moveDown) { send(drag.step(row.key, 1)); true })
                         add(CustomAccessibilityAction(removeWord) { removeRow(row); true })
+                        add(CustomAccessibilityAction(playNextWord) { ui.playSongNext(row.song); true })
                     }
-                    SwipeAway(row.key, onGone = { removeRow(row) }, modifier = place) {
+                    SwipeAway(row.key, onGone = { removeRow(row) }, modifier = place, onNext = { ui.playSongNext(row.song) }) {
                         SongLine(
                             row.song,
                             current = false,
@@ -428,14 +435,81 @@ private fun SongLine(
     }
 }
 
-/** A song that can be swiped sideways out of the queue. */
+/** A song that can be swiped sideways in the queue: right to left out of it, left to right
+ *  played next as a copy, the row springing back where it was (see [QueueRowSwipe]). */
 @Composable
-internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Modifier, onNext: (() -> Unit)? = null, content: @Composable () -> Unit) {
     val colors = Theme.colors
     val scope = rememberCoroutineScope()
     val shift = remember(key) { Animatable(0f) }
-    Box(modifier.fillMaxWidth().background(colors.danger.copy(alpha = 0.85f))) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val edge = maxOf(androidx.compose.foundation.layout.WindowInsets.systemGestures.getLeft(density, direction).toFloat(), with(density) { 24.dp.toPx() })
+    val trigger = with(density) { 112.dp.toPx() }
+    val next by androidx.compose.runtime.rememberUpdatedState(onNext)
+    val gone by androidx.compose.runtime.rememberUpdatedState(onGone)
+    var left by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    Box(modifier.fillMaxWidth().background(if (shift.value > 0) colors.accentBright else colors.danger.copy(alpha = 0.85f))
+        .onGloballyPositioned { left = it.positionInWindow().x }
+        .pointerInput(key, edge, trigger) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val swipe = QueueRowSwipe(left + down.position.x, edge, viewConfiguration.touchSlop,
+                    minOf(trigger, size.width * .4f), size.width * .4f)
+                var buzzed = false
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    // (The lift comes first: its place is where the row was let go. A gesture
+                    // taken away arrives as a lift too, with no finger lifted: it does nothing.)
+                    if (change.changedToUpIgnoreConsumed()) {
+                        val action = event.motionEvent?.actionMasked
+                        if (action != android.view.MotionEvent.ACTION_UP && action != android.view.MotionEvent.ACTION_POINTER_UP) {
+                            swipe.cancel()
+                        } else if (swipe.way == QueueRowSwipe.Way.NEXT || swipe.way == QueueRowSwipe.Way.REMOVE) {
+                            val moved = change.position - down.position
+                            swipe.move(moved.x, moved.y)
+                            change.consume()
+                        }
+                        break
+                    }
+                    if (change.isConsumed || event.changes.any { it.id != down.id && it.pressed }) break
+                    val moved = change.position - down.position
+                    val way = swipe.move(moved.x, moved.y)
+                    if (way == QueueRowSwipe.Way.IGNORED) break
+                    if (way == QueueRowSwipe.Way.NEXT && next == null) break
+                    if (way == QueueRowSwipe.Way.WAITING) continue
+                    change.consume()
+                    val to = if (way == QueueRowSwipe.Way.NEXT) swipe.distance.coerceAtMost(size.width.toFloat()) else swipe.distance
+                    scope.launch { shift.snapTo(to) }
+                    if (swipe.ready && !buzzed) {
+                        buzzed = true
+                        haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                    }
+                }
+                when (swipe.finish()) {
+                    QueueRowSwipe.Outcome.REMOVE -> scope.launch {
+                        try {
+                            shift.animateTo(-size.width.toFloat(), tween(160))
+                            gone()
+                        } finally {
+                            // Gone from the list now (or, interrupted, never sent):
+                            // either way, if this row is shown again it is whole.
+                            withContext(NonCancellable) { shift.snapTo(0f) }
+                        }
+                    }
+                    QueueRowSwipe.Outcome.PLAY_NEXT -> {
+                        next?.invoke()
+                        scope.launch { shift.animateTo(0f, androidx.compose.animation.core.spring(stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow)) }
+                    }
+                    QueueRowSwipe.Outcome.NONE -> if (shift.value != 0f) scope.launch { shift.animateTo(0f, tween(180)) }
+                }
+            }
+        },
+    ) {
         Row(Modifier.matchParentSize().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (shift.value > 0) Icon(R.drawable.ic_list_start, size = 22.dp, tint = colors.base)
             Box(Modifier.weight(1f))
             if (shift.value < 0) Icon(R.drawable.ic_trash_2, size = 22.dp, tint = colors.base)
         }
@@ -443,34 +517,6 @@ internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Mod
             Modifier
                 .graphicsLayer { translationX = shift.value }
                 .alpha(1f - (abs(shift.value) / 1200f).coerceIn(0f, 0.5f))
-                .pointerInput(key) {
-                    var distance = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { distance = 0f },
-                        onDragEnd = {
-                            if (shift.value < -size.width * 0.4f) {
-                                scope.launch {
-                                    try {
-                                        shift.animateTo(-size.width.toFloat(), tween(160))
-                                        onGone()
-                                    } finally {
-                                        // Gone from the list now (or, interrupted, never sent):
-                                        // either way, if this row is shown again it is whole.
-                                        withContext(NonCancellable) { shift.snapTo(0f) }
-                                    }
-                                }
-                            } else {
-                                scope.launch { shift.animateTo(0f, tween(180)) }
-                            }
-                        },
-                        onDragCancel = { scope.launch { shift.animateTo(0f, tween(180)) } },
-                    ) { change, amount ->
-                        change.consume()
-                        distance += amount
-                        val revealed = minOf(0f, distance)
-                        scope.launch { shift.snapTo(revealed) }
-                    }
-                },
         ) { content() }
     }
 }

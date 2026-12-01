@@ -25,4 +25,15 @@ class SharingIssueTest {
         assertEquals(R.string.sharing_held_full.toString(), issue(SharingMode.UNAVAILABLE, notice = "account_full"))
         assertNull(issue(SharingMode.NEXUS, status = LiveDriver.Status("connected", "Connected")))
     }
+
+    @Test
+    fun withLinkingOffAtTheServerOnlyCoresLineIsSaidNotThatSharingWaits() {
+        // The lead's ruling on P28's question 3 (one-host mode): problems that need the
+        // person still show.
+        fun issue(mode: SharingMode, clockWrong: Boolean = false) =
+            sharingIssue(mode, null, false, null, clockWrong, null, Int::toString, linkingOff = true)
+        assertNull(issue(SharingMode.UNAVAILABLE))
+        assertNull(issue(SharingMode.HELLO))
+        assertEquals(R.string.keep_in_step_clock.toString(), issue(SharingMode.UNAVAILABLE, clockWrong = true))
+    }
 }
