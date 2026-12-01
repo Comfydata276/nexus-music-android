@@ -160,6 +160,14 @@ class HostScreensTest {
     }
 
     @Test
+    fun theListSaysWhichAccountItIsFor() {
+        // The owner's two devices were on different accounts and nothing on screen said so.
+        val activity = show { HostDevicesList(F.there, onChoose = {}, signedInAs = "Wren (wren@example.org)") }
+        val all = nodes(activity.window.decorView)
+        assertTrue(all.saying("Devices signed in as Wren (wren@example.org)") != null)
+    }
+
+    @Test
     fun theHostRowIsThisPhoneWhileItIsTheHost() {
         val activity = show { HostDevicesList(F.here, onChoose = {}) }
         val all = nodes(activity.window.decorView)

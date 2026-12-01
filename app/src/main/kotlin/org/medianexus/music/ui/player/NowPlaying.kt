@@ -119,7 +119,7 @@ fun NowPlaying(onClose: () -> Unit) {
     val connect = !oneHost && canConnect()
     var connectOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     if (connectOpen && connect) ConnectSheet { connectOpen = false }
-    if (connectOpen && hostLink != null) HostDevicesSheet(hostLink) { connectOpen = false }
+    if (connectOpen && hostLink != null) HostDevicesSheet(hostLink, org.medianexus.music.ui.link.signedInAs()) { connectOpen = false }
     val colors = Theme.colors
     val scope = rememberCoroutineScope()
     val drag = remember { Animatable(0f) }
