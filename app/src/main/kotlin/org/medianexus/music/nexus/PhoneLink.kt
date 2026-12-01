@@ -777,7 +777,9 @@ internal class PhoneLink(
         val out = nativeTurn(input, port)
         // The bridge ran (no ingress fault): it has taken the events, whatever follows.
         val ran = out["ingress_fault"] != JsonPrimitive(true)
-        if (ran && capture != null) pendingEvents.clear()
+        // (And on a retirement the bridge ran, with or without the player: what is kept is the
+        // retired account's, and is never told under the next. Round 5, LATER 3a.)
+        if (ran && (capture != null || forgetting)) pendingEvents.clear()
         // (A retirement the bridge did not take is told again on the next turn, the player
         // stopped again then: what was done in between is the retired account's too.)
         if (forgetting && !ran) forgetHost.set(true)

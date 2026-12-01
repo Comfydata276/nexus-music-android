@@ -78,6 +78,10 @@ class QueuePlayer(
     private val mayPrepare: () -> Boolean = { true },
     private val choosing: (Long, PlaybackPress) -> Unit = { _, _ -> },
     private val chosen: (Long, PlaybackPress) -> Unit = { _, _ -> },
+    /** The current queue, handed over for a request to carry on with it (an unnamed voice
+     *  request, Play with nothing loaded), has come back and is carried on with: that
+     *  request's ticket. */
+    private val carried: (Long) -> Unit = {},
 ) : ForwardingSimpleBasePlayer(exo) {
     /** The media items of the entries the player holds, by entry number. */
     private val items = HashMap<Long, MediaItem>()
@@ -139,7 +143,7 @@ class QueuePlayer(
      *  of the items handed over, which start it was for (null: not a start, but the queue as
      *  it stood, handed over to be carried on with), the queue's revision then, and the entry
      *  at its cursor then (whose place in the song goes with a "carry on"). */
-    private class Staged(val queue: Queue, val uids: List<Long>, val ticket: Long?, val revision: Long, val current: Long?)
+    private class Staged(val queue: Queue, val uids: List<Long>, val ticket: Long?, val revision: Long, val current: Long?, val carry: Long? = null)
 
     /** Those still on their way, oldest first. Each is told from the others by its items;
      *  none can spoil another by being handed over after it. */
@@ -413,6 +417,9 @@ class QueuePlayer(
                 // and starting that at the old one's place is nobody's wish: nor is starting
                 // it at all, which the "play" that follows this would do.)
                 if (ready.queue !== queue || ready.revision != queue.revision) return dropped()
+                // The request that asked for it is carried out: the queue it carries on with
+                // is in the player (P34 round 5: its ticket ends `loaded` here, as a start's).
+                ready.carry?.let(carried)
                 // The same queue, but another song is at its cursor now (Next was pressed on
                 // the way): the place that came with this was taken for the song before.
                 // Nothing is loaded again; the queue carries on from where it is.
@@ -711,11 +718,13 @@ class QueuePlayer(
 
     /** The queue as it stands, for the session to start again where it is. Not a start: it
      *  overtakes nothing, and gives way to any start. */
-    fun stageCurrent(): Pair<List<MediaItem>, Int>? = if (queue.isEmpty) null else hand(queue, null)
+    /** The current queue, handed to the session to be carried on with; `carry`: the ticket of
+     *  the request that asked for it, told [carried] when it comes back and is carried on. */
+    fun stageCurrent(carry: Long? = null): Pair<List<MediaItem>, Int>? = if (queue.isEmpty) null else hand(queue, null, carry)
 
-    private fun hand(next: Queue, ticket: Long?): Pair<List<MediaItem>, Int> {
+    private fun hand(next: Queue, ticket: Long?, carry: Long? = null): Pair<List<MediaItem>, Int> {
         val slots = QueueSync.slots(next)
-        staged += Staged(next, slots.map { it.uid }, ticket, next.revision, next.currentUid())
+        staged += Staged(next, slots.map { it.uid }, ticket, next.revision, next.currentUid(), carry)
         // Never many: each is used, overtaken or forgotten within a moment.
         while (staged.size > MOST_STAGED) staged.removeAt(0)
         return slots.map { itemOf(next.songs[it.entry], it.uid) } to next.cursor - QueueSync.window(next.cursor, next.order.size).first

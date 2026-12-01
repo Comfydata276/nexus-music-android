@@ -330,6 +330,9 @@ class PlaybackService : MediaLibraryService() {
             mayPrepare = { !requests.isDropped(session.controllerForCurrentRequest) },
             choosing = ::queueStartAsked,
             chosen = ::queueStartChosen,
+            // (Carried on with while it is already playing, nothing starts: the request ends
+            // `dropped`, its tap timing nothing; otherwise `loaded`, as a start's.)
+            carried = { ticket -> if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else linkSide?.startLoaded(ticket) },
         )
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
@@ -3041,10 +3044,13 @@ class PlaybackService : MediaLibraryService() {
             // One-host mode: its own ticket, from this press to the saved queue going back in.
             place?.let { linkSide?.resumeAsked(it) }
             return scope.future {
+                // (Answered, its ticket ends `loaded` when Media3 hands the saved queue back to
+                // the player (`carried`); failed or overtaken, it ends here, `dropped`.)
+                var failed = true
                 try {
-                    resumption(controller, isForPlayback, place).also { place?.let { linkSide?.startLoaded(it) } }
+                    resumption(controller, isForPlayback, place).also { failed = false }
                 } finally {
-                    place?.let { linkSide?.ticketEnded(it) }
+                    place?.let { linkSide?.startEnded(it, failed) }
                     request?.let(::requestEnded)
                 }
             }
@@ -3065,7 +3071,7 @@ class PlaybackService : MediaLibraryService() {
                 val item = (if (ready) player.currentItem() else null) ?: throw UnsupportedOperationException("Nothing to resume")
                 return MediaItemsWithStartPosition(listOf(item), 0, exo.currentPosition)
             }
-            val (items, start) = (if (ready) player.stageCurrent() else null) ?: run {
+            val (items, start) = (if (ready) player.stageCurrent(carry = place) else null) ?: run {
                 // Said in words to whoever asked, unless what's wrong is that nobody is
                 // signed in, which the car is already being told.
                 if (era != null) session.sendError(controller, SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.nothing_to_play)))
@@ -3487,7 +3493,7 @@ class PlaybackService : MediaLibraryService() {
         if (this.era !== era) throw UnsupportedOperationException("The account this was for has gone")
         // ("Carry on" from a request that something newer has overtaken carries nothing on.)
         if (!player.stands(mine)) throw UnsupportedOperationException("Overtaken by a newer choice")
-        player.stageCurrent()?.let { (items, start) ->
+        player.stageCurrent(carry = mine)?.let { (items, start) ->
             if (carController(controller)) journalCarEntry = entryOf(items.getOrNull(start))
             return MediaItemsWithStartPosition(items, start, exo.currentPosition)
         }

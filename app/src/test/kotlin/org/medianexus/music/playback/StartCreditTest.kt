@@ -184,6 +184,38 @@ class StartCreditTest {
         assertEquals(listOf("loaded"), sent().filter { ticketOf(it.second) == asked.single() && it.first != "asked" }.map { it.first })
     }
 
+    /** The car's voice, as Android Auto sends "play music" (the platform session's
+     *  playFromSearch with no words). */
+    private fun carVoice(words: String) {
+        val implementation = ReflectionHelpers.getField<Any>(inside.session, "impl")
+        val stub = ReflectionHelpers.getField<Any>(implementation, "sessionLegacyStub")
+        ReflectionHelpers.callInstanceMethod<Any?>(stub, "onPlayFromSearch", ClassParameter.from(String::class.java, words), ClassParameter.from(Bundle::class.java, Bundle.EMPTY))
+        settle()
+    }
+
+    @Test
+    fun playMusicCarryingOnIsTimedFromItsRequestAndEndsLoaded() {
+        // Round 5 (the fourth look's LATER 2): "play music" in the car, the queue paused; it is
+        // carried on with. Its ticket ends `loaded` when the queue comes back from the session,
+        // and the music is timed from the request, not from the turn that sees it (here 3 s on).
+        org.junit.Assume.assumeTrue(org.medianexus.music.BuildConfig.NEXUS_ONE_HOST)
+        val list = List(3) { Song(id = "v$it", title = "V $it") }
+        app.graph.player.play(list, 0, "A list")
+        until("the list played") { inside.player.queue.current()?.id == "v0" && inside.exo.playWhenReady }
+        controller.pause()
+        settle()
+        turns()
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(5))
+        val asked = SystemClock.elapsedRealtime()
+        carVoice("")
+        until("it plays again") { inside.exo.playWhenReady }
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(3))
+        turns()
+        assertEquals(asked, started())
+        val ticket = sent().last { it.first == "asked" }.second.let(::ticketOf)
+        assertEquals(listOf("loaded"), sent().filter { ticketOf(it.second) == ticket && it.first != "asked" }.map { it.first })
+    }
+
     @Test
     fun anInAppPlaySetsNoChoosingAndOneThatPlaysNothingEndsItsTicket() {
         // Round 4, MUST 2: a page's PLAY being read does not make other devices hear "Busy"

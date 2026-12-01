@@ -71,6 +71,12 @@ internal class LinkSide(
     private var contract: JsonElement = JsonNull
     private var broken: String? = null
 
+    init {
+        // A new reporter (round 5, LATER 3b): this service's first word to the bridge. The
+        // tickets a service before it left open died with it; the bridge ends them, unread.
+        report(buildJsonObject { put("attached", buildJsonObject {}) })
+    }
+
     private fun check(event: JsonObject) {
         if (!org.medianexus.music.BuildConfig.DEBUG) return
         val out = try {
