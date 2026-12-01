@@ -178,18 +178,51 @@ struct Input {
     /// kept of the player and its presses is forgotten (review of P28, 4).
     #[serde(default)]
     forget_host: bool,
-    /// One-host mode: the player started (or started different music) since the app's last
-    /// turn, as the app saw it happen, with the time of the press that made it, if a press of
-    /// the person's here did (P34 round 2). The newest such start; carried until a turn
-    /// takes it.
+    /// One-host mode: what happened here since the last turn the bridge ran, in order, as
+    /// the app saw it (P34 round 3). Raw facts with times; which press a start belongs to is
+    /// decided here (`HostSide::credit`), not in the app.
     #[serde(default)]
-    start: Option<StartSeen>,
+    events: Vec<HostEvent>,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, Default)]
-struct StartSeen {
-    #[serde(default)]
-    at_ms: Option<u64>,
+/// One thing that happened on the phone, as the app reports it (P34 round 3).
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum HostEvent {
+    /// A press of the person's here, of any kind, on the bridge's clock.
+    Press { at_ms: u64 },
+    /// A start asked for here that is looked up before it plays (a ticket), taken at the tap.
+    Asked { ticket: u64, at_ms: u64 },
+    /// That start's queue was handed to the player.
+    Loaded { ticket: u64 },
+    /// That start came to nothing (overtaken, failed, refused).
+    Dropped { ticket: u64 },
+    /// The player started (`going`, from stopped or with a new queue) or stopped; `by_core`:
+    /// carrying out a command of core's (a move here, the word's stop), not a press's doing.
+    Went {
+        going: bool,
+        #[serde(default)]
+        new_queue: bool,
+        #[serde(default)]
+        by_core: bool,
+    },
+}
+
+/// Tests (the search): one of the bridge's cures taken away, to show a check bites. (Never
+/// made outside tests.)
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mutation {
+    /// A looked-up start's music is not credited to its own press.
+    NoTicketCredit,
+    /// A dropped start leaves its press for the next queue.
+    DroppedLeavesPress,
+    /// A press that started nothing survives the player stopping.
+    StopKeepsPress,
+    /// A press survives a start or stop core made.
+    CoreKeepsPress,
+    /// The retired account's activation is not ended.
+    NoForget,
 }
 
 /// The time of the first press of the person's here among these (brief P34, R3): a later Next,
@@ -405,6 +438,78 @@ struct HostSide {
     fenced: Option<Act>,
     /// The car as last handed to core: connected, and the app's count of changes then.
     car: Option<(bool, u64)>,
+    /// R3's bookkeeping (round 3): the latest press here since the player last started or
+    /// stopped; the starts asked for and being looked up (ticket, tap); the press of the one
+    /// whose queue was just handed to the player.
+    last_press: Option<u64>,
+    asked: VecDeque<(u64, u64)>,
+    loading: Option<u64>,
+}
+
+/// How many looked-up starts are remembered at once (each is soon loaded or dropped).
+const ASKED_KEPT: usize = 8;
+
+impl HostSide {
+    /// The events since the last turn, in order: the newest start among them, credited to the
+    /// press that made it (None inside: no press of the person's explains it), or None if the
+    /// player did not start.
+    ///
+    /// - A looked-up start's music is timed from its own tap, when its queue is handed over and
+    ///   then plays; a start that came to nothing leaves nothing behind, and the tap that asked
+    ///   for it is not "the latest press" for anything else.
+    /// - Any other start is the latest press since the player last started or stopped (the
+    ///   press that set it going: a Next or a seek before it, while stopped, is overtaken by it).
+    /// - A start or stop of core's, and the player stopping, leave no press to credit later.
+    fn credit(&mut self, events: &[HostEvent], mutation: Option<Mutation>) -> Option<Option<u64>> {
+        let mut start = None;
+        for event in events {
+            match *event {
+                HostEvent::Press { at_ms } => self.last_press = Some(at_ms),
+                HostEvent::Asked { ticket, at_ms } => {
+                    // The press that asked for it is credited through its ticket only: the
+                    // old queue going on meanwhile (a call ending) is not that tap's doing.
+                    self.last_press = None;
+                    self.asked.retain(|(asked, _)| *asked != ticket);
+                    self.asked.push_back((ticket, at_ms));
+                    if self.asked.len() > ASKED_KEPT {
+                        self.asked.pop_front();
+                    }
+                }
+                HostEvent::Loaded { ticket } => {
+                    let at = self.asked.iter().find(|(asked, _)| *asked == ticket).map(|(_, at)| *at);
+                    self.asked.retain(|(asked, _)| *asked != ticket);
+                    if mutation != Some(Mutation::NoTicketCredit) {
+                        self.loading = at;
+                    }
+                }
+                HostEvent::Dropped { ticket } => {
+                    if mutation == Some(Mutation::DroppedLeavesPress) {
+                        self.loading = self.asked.iter().find(|(asked, _)| *asked == ticket).map(|(_, at)| *at);
+                    }
+                    self.asked.retain(|(asked, _)| *asked != ticket);
+                }
+                HostEvent::Went { by_core: true, .. } => {
+                    if mutation != Some(Mutation::CoreKeepsPress) {
+                        self.last_press = None;
+                        self.loading = None;
+                    }
+                }
+                HostEvent::Went { going: true, new_queue, .. } => {
+                    let credit = if new_queue { self.loading.take().or(self.last_press) } else { self.last_press };
+                    self.last_press = None;
+                    self.loading = None;
+                    start = Some(credit);
+                }
+                // (A looked-up start's press stands through the stop its own load makes.)
+                HostEvent::Went { going: false, .. } => {
+                    if mutation != Some(Mutation::StopKeepsPress) {
+                        self.last_press = None;
+                    }
+                }
+            }
+        }
+        start
+    }
 }
 
 pub(crate) struct Phone {
@@ -441,6 +546,9 @@ pub(crate) struct Phone {
     /// generation, activation) of the reports sent; None reads the machine's own.
     #[cfg(test)]
     test_claims: Option<BTreeMap<(u64, u64, u64), u64>>,
+    /// Tests (the search): a cure taken away.
+    #[cfg(test)]
+    pub(crate) test_mutation: Option<Mutation>,
 }
 
 impl Phone {
@@ -454,6 +562,8 @@ impl Phone {
             test_adopt: None,
             #[cfg(test)]
             test_claims: None,
+            #[cfg(test)]
+            test_mutation: None,
             preview: None,
             continuing: None,
             continue_result: None,
@@ -478,7 +588,7 @@ impl Phone {
     }
 
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, start } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, events } = input;
         if forget_host {
             self.forget_host();
         }
@@ -498,12 +608,9 @@ impl Phone {
         let mut ways = Ways::default();
         let mut pressed_at = None;
         let act_before = self.device.host_rule().and_then(|rule| rule.act());
-        // The start the app saw, timed from the press that made it; an app that does not say
-        // gives the first press of the person's here among this turn's choices. Either becomes
-        // an activation only if the player has started (host_turn).
-        if let Some(seen) = start {
-            pressed_at = seen.at_ms.map(|at| at.min(now_ms));
-        } else if let Some(at) = press_time(&choices, now_ms) {
+        // (An app that sends no events: the first press of the person's here among this
+        // turn's choices. It becomes an activation only if the player has started.)
+        if events.is_empty() && let Some(at) = press_time(&choices, now_ms) {
             pressed_at = Some(at);
         }
         for choice in choices {
@@ -601,7 +708,19 @@ impl Phone {
                 }
                 link_latest_claim(machine, line, act)
             };
-            staged.extend(self.host_turn(now_ms, pressed_at, start.is_some(), act_before, &claim, fence, &mut turn, &mut effects));
+            // R3 (round 3): the events, in order, decide which press the newest start belongs to.
+            let mut start_seen = false;
+            #[cfg(test)]
+            let mutation = self.test_mutation;
+            #[cfg(not(test))]
+            let mutation: Option<Mutation> = None;
+            if let Some(side) = self.host.as_mut()
+                && let Some(credit) = side.credit(&events, mutation)
+            {
+                start_seen = true;
+                pressed_at = credit.map(|at| at.min(now_ms));
+            }
+            staged.extend(self.host_turn(now_ms, pressed_at, start_seen, act_before, &claim, fence, &mut turn, &mut effects));
             if let Some(taken) = self.offer.take() {
                 staged.push(json!({"offer_taken": taken}));
             }
@@ -747,6 +866,13 @@ impl Phone {
     fn forget_host(&mut self) {
         if let Some(side) = self.host.as_mut() {
             side.offer_taken = None;
+            side.last_press = None;
+            side.asked.clear();
+            side.loading = None;
+            #[cfg(test)]
+            if self.test_mutation == Some(Mutation::NoForget) {
+                return;
+            }
             self.device.host_ended();
         }
     }
