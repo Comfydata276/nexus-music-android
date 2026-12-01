@@ -162,7 +162,7 @@ internal class PhoneLink(
                     }
                 }
                 timer?.cancel()
-                if (turn.event == TICK && !showing()) continue
+                if (turn.event == TICK && !showing() && !playerTurns()) continue
                 val line = authority?.line
                 val epoch = synchronized(room) { roomEpoch }
                 val next = try {
@@ -178,7 +178,7 @@ internal class PhoneLink(
                 } finally {
                     drained(epoch)
                 }
-                if (next != null && showing()) {
+                if (next != null && (showing() || playerTurns())) {
                     timer = launch {
                         delay((next - clock()).coerceAtLeast(1))
                         mailbox.send(Turn(TICK, door = current))
@@ -201,6 +201,13 @@ internal class PhoneLink(
     @Volatile private var lineAway = false
     private fun showing() = ready() || oneHost && lineAway && wanted()
 
+    /** One-host mode: the player goes to the bridge at every change whether the line is up or
+     *  not, as Windows does: a start becomes core's activation when it happens, with its own
+     *  press time, and core's latest report is sent after the next Ready (review of P28, MUST 1).
+     *  Not in Offline, and not once the account is retired (until a line is ready again). */
+    @Volatile private var accountRetired = false
+    private fun playerTurns() = ready() || oneHost && wanted() && door != null && !accountRetired
+
     fun attach(side: LinkSide) {
         player = side
         wake()
@@ -219,6 +226,7 @@ internal class PhoneLink(
         detaching.set(null)
         authority = null
         lineAway = false
+        accountRetired = false
         fence.incrementAndGet()
     }
 
@@ -227,6 +235,7 @@ internal class PhoneLink(
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         authority = null
         lineAway = false
+        accountRetired = true
         fence.incrementAndGet()
         clearNote.set(true)
         detaching.set(null)
@@ -322,6 +331,7 @@ internal class PhoneLink(
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
                 lineAway = false
+                accountRetired = false
                 authority?.let { learnNames(it.line, it.peers) }
                 fence.incrementAndGet()
             }
@@ -348,7 +358,7 @@ internal class PhoneLink(
     }
 
     fun wake() {
-        if (ready()) wakeIngress()
+        if (playerTurns()) wakeIngress()
     }
 
     /** One-host mode: Settings' muted line, from core's view (linking off, a server that
@@ -669,8 +679,8 @@ internal class PhoneLink(
         val oldSide = player
         val before = shown.value
         val oldFence = fence.get()
-        val capture = if (oldSide != null && ready()) withContext(Dispatchers.Main.immediate) {
-            oldSide.takeIf { it === player && ready() }?.capture()
+        val capture = if (oldSide != null && playerTurns()) withContext(Dispatchers.Main.immediate) {
+            oldSide.takeIf { it === player && playerTurns() }?.capture()
         } else null
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot, continuing.get())
@@ -717,7 +727,7 @@ internal class PhoneLink(
                     put("who", if (press != null) "here" else "nobody")
                     put("what", "playing")
                     // One-host mode times an activation from the press itself (design D2 4.1).
-                    if (oneHost && observed != null) put("at_ms", observed.at)
+                    if (oneHost && observed != null && observed.value.mayStart) put("at_ms", observed.at)
                     press?.let {
                         put("origin", it.origin.name.lowercase())
                         when (val kind = it.kind) {

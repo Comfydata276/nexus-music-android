@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.nexus.PhoneLink
@@ -76,20 +77,21 @@ class PressWhileAwayTest {
         settle()
         assertEquals(JsonArray(emptyList()), inputs.last()["choices"])
 
-        // The line drops (a server restart): a turn runs with no player handed over.
+        // The line drops (a server restart).
         link.ingress(read("""{"line":{"effects":[{"cancel":{"line":${line(1)}}}]},"link_ready":true}"""))
         settle()
-        assertEquals(JsonObject(emptyMap()), inputs.last()["player"])
+        val dropped = inputs.size
 
         // A media key's Play, while the line is away.
         scheduler.advanceTimeBy(300)
         side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
         val pressed = android.os.SystemClock.elapsedRealtime()
 
-        // The line is back: the first turn with the player names the press, and when.
+        // The line is back: the press has been named, once, with its time.
         link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(2)},"ready":{"places":[]}}}]},"link_ready":true}"""))
         settle()
-        val choice = (inputs.last()["choices"] as JsonArray).single().jsonObject
+        val choices = inputs.drop(dropped).flatMap { (it["choices"] as JsonArray).map { c -> c.jsonObject } }
+        val choice = choices.single()
         assertEquals(JsonPrimitive("here"), choice["who"])
         assertEquals(JsonPrimitive("media_key"), choice["origin"])
         assertEquals(JsonPrimitive(pressed), choice["at_ms"])
@@ -111,4 +113,35 @@ class PressWhileAwayTest {
         settle()
         assertEquals(JsonPrimitive(false), inputs.last()["player"]!!.jsonObject["can_start"])
     }
+
+    @Test
+    fun whileTheLineIsAwayEachChangeIsHandedOverWithThePlayerAtOnceAndOnlyOnce() {
+        // Review of P28, MUST 1 (as Windows does): the bridge is given the player's facts at each
+        // change while the line is away, so a start becomes core's activation when it happens,
+        // with its own press time; nothing is put together afterwards, and it is told once.
+        val side = side()
+        link.open(1, {}, {})
+        link.attach(side)
+        link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(1)},"ready":{"places":[]}}}]},"link_ready":true}"""))
+        settle()
+        link.ingress(read("""{"line":{"effects":[{"cancel":{"line":${line(1)}}}]},"link_ready":true}"""))
+        settle()
+        assertTrue("the turn on the drop has the player", inputs.last()["player"]!!.jsonObject.isNotEmpty())
+
+        scheduler.advanceTimeBy(300)
+        side.localPress(PlaybackPress(PlaybackPress.Kind.Transport(1), PlaybackPress.Origin.MEDIA_KEY))
+        val pressed = android.os.SystemClock.elapsedRealtime()
+        link.wake()
+        settle()
+        val away = inputs.last()
+        assertTrue("handed the player while away", away["player"]!!.jsonObject.isNotEmpty())
+        assertEquals(JsonPrimitive(pressed), (away["choices"] as JsonArray).single().jsonObject["at_ms"])
+
+        val told = inputs.size
+        link.ingress(read("""{"line":{"effects":[{"ready":{"line":${line(2)},"ready":{"places":[]}}}]},"link_ready":true}"""))
+        settle()
+        assertTrue(inputs.size > told)
+        assertTrue("told once", inputs.drop(told).all { (it["choices"] as JsonArray).isEmpty() })
+    }
 }
+
