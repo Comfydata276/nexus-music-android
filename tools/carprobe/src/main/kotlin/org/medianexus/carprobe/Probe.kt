@@ -711,8 +711,10 @@ class Probe : Instrumentation() {
                 // As the list is now: something done earlier in this run (pressing "like")
                 // may have changed it since it was first read.
                 val now = children(list.id).first.orEmpty()
-                val titles = now.drop(1).filter { it.isPlayable }.map { it.description.title.toString() }
-                onMain { controls.playFromMediaId(now.first().mediaId, null) }
+                // The songs are what follows it ("Play all" may come before it).
+                val head = now.take(2).first { it.isPlayable && it.description.title?.toString() == name }
+                val titles = now.drop(now.indexOf(head) + 1).filter { it.isPlayable }.map { it.description.title.toString() }
+                onMain { controls.playFromMediaId(head.mediaId, null) }
                 val started = waitFor { playing() && controller!!.shuffleMode == PlaybackStateCompat.SHUFFLE_MODE_ALL }
                 waitFor(3000) { (queue?.size ?: 0) == titles.size }
                 check("play.shuffle", "Choosing \"$name\" plays the whole list, shuffled", started >= 0 && queue.orEmpty().size == titles.size &&
