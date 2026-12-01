@@ -11,6 +11,36 @@ say() { echo "$*" >&2; }
 
 command -v docker >/dev/null || die "docker is not installed or not on PATH"
 
+# --- sharing the machine (docs/TESTING.md, "Sharing the machine") ---------------------
+# Every container the rig starts carries the name of the slice it belongs to,
+# nexus-<slice>-<role>, and a memory limit. A missing slice name is refused.
+need_slice() {
+  slice="${NEXUS_SLICE:-}"
+  [ -n "$slice" ] || die "NEXUS_SLICE is not set. Every container the rig starts is named for the slice it
+belongs to (nexus-<slice>-<role>), so another engineer can tell whose it is. Say yours, e.g.:
+  NEXUS_SLICE=p36 scripts/$(basename "$0") ..."
+  [[ "$slice" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "NEXUS_SLICE='$slice': use lower-case letters, digits and dashes (e.g. p36)"
+}
+
+# The one Android SDK on this machine. The rig never downloads one of its own: a missing
+# link once cost 4.4 GB of disk for a private copy.
+shared_sdk="${NEXUS_SHARED_SDK:-$HOME/.cache/nexus-music-android/sdk}"
+need_shared_sdk() {
+  [ -d "$shared_sdk" ] || die "the shared Android SDK is missing: $shared_sdk
+The rig never downloads an SDK by itself. Make the shared one once, on purpose:
+  mkdir -p '$shared_sdk' && NEXUS_ANDROID_CACHE='$(dirname "$shared_sdk")' scripts/dx android sdk install <package>"
+  if [ ! -e "$cache/sdk" ]; then
+    [ -L "$cache/sdk" ] && die "$cache/sdk is a link to nothing ($(readlink "$cache/sdk")). Link the shared SDK:
+  ln -sfn '$shared_sdk' '$cache/sdk'"
+    die "there is no Android SDK at $cache/sdk. The rig never downloads a copy of its own (4 GB or more);
+link the shared one:
+  ln -sfn '$shared_sdk' '$cache/sdk'"
+  fi
+  [ "$(readlink -f "$cache/sdk")" = "$(readlink -f "$shared_sdk")" ] || die "$cache/sdk is an SDK of its own, not the shared one ($shared_sdk).
+Remove it and link the shared one:
+  rm -rf '$cache/sdk' && ln -sfn '$shared_sdk' '$cache/sdk'"
+}
+
 # Build the images the first time they are needed.
 need_rig_image() {
   if ! docker image inspect "$base_image" >/dev/null 2>&1; then
@@ -28,12 +58,12 @@ need_rig_image() {
 # Run one command in a throwaway rig container, as the current user, with the repository
 # at /work and the cache at /cache. Extra docker arguments go in RIG_DOCKER_ARGS.
 rig_run() {
-  need_rig_image
-  mkdir -p "$cache/sdk" "$cache/home"
+  need_slice; need_shared_sdk; need_rig_image
+  mkdir -p "$cache/home"
   local tty=()
   [ -t 0 ] && [ -t 1 ] && tty=(-t)
   # shellcheck disable=SC2086
-  docker run --rm -i "${tty[@]}" ${RIG_DOCKER_ARGS:-} \
+  docker run --rm -i "${tty[@]}" --name "nexus-$slice-rig-$$" --memory "${NEXUS_RIG_MEMORY:-1g}" ${RIG_DOCKER_ARGS:-} \
     -u "$(id -u):$(id -g)" --network host \
     -e HOME=/home/dev -e GRADLE_USER_HOME=/home/dev/.gradle \
     -v "$root":/work -v "$cache":/cache -v "$cache/home":/home/dev -v "$cache/sdk":/sdk \
@@ -49,6 +79,7 @@ container_running() {
 # Android 12 (phone31), and the car (Android Automotive OS).
 # Choose with `-d car` on scripts/emu, or NEXUS_DEVICE=car for the other scripts.
 device_setup() {
+  need_slice
   device="${1:-${NEXUS_DEVICE:-phone}}"
   case "$device" in
     phone)
@@ -81,8 +112,15 @@ device_setup() {
       ;;
     *) die "unknown device '$device' (use phone, phone36, phone31 or car)" ;;
   esac
-  container="nexus-emu-$device"
+  # Another slice's emulator of the same kind needs a port of its own (even, 5554 to 5584).
+  port="${NEXUS_EMU_PORT:-$port}"
+  [[ "$port" =~ ^55(5[4-9]|[67][0-9]|8[0-4])$ ]] && [ $((port % 2)) = 0 ] \
+    || die "NEXUS_EMU_PORT=$port: an even port from 5554 to 5584"
+  container="nexus-emu-$slice-$device"
   serial="emulator-$port"
+  # This emulator's own adb server, in its container, on a port of its own: no other rig's
+  # client can kill it (or take its forwardings with it), and it looks at no other emulator.
+  adb_port=$((port + 10000))
 }
 
 need_emulator() {
@@ -90,7 +128,9 @@ need_emulator() {
     || die "the $device emulator is not running. Start it with: scripts/emu${device:+ -d $device} start"
 }
 
-# adb against the chosen emulator, run inside its container (where the adb server lives).
+# adb against the chosen emulator, run inside its container, where its own adb server lives
+# (the container's environment carries the server's port, so a plain `docker exec <container>
+# adb ...` from a rig's own script uses it too).
 adb_() {
   docker exec -i "$container" adb -s "$serial" "$@"
 }
@@ -101,6 +141,19 @@ adb_sh() {
 # The person at the wheel. A phone has one user, 0. A car's system runs its screens as a
 # second user (10 on the emulator) and keeps user 0 for the system with no screen at all,
 # so anything started without saying which user would start where nobody can see it.
+# Forwardings from the device back to this machine (`adb reverse`), set and then checked:
+# fails loudly, naming the port, if one is not there afterwards. Call it before each case of
+# a walk; it costs a fraction of a second.
+reverse_ports() {
+  local p listed
+  for p in "$@"; do adb_ reverse "tcp:$p" "tcp:$p" >/dev/null 2>&1 || true; done
+  listed="$(adb_ reverse --list 2>/dev/null | tr -d '\r')"
+  for p in "$@"; do
+    grep -q -E "tcp:$p tcp:$p\$" <<<"$listed" \
+      || die "the forwarding of port $p to the $device emulator could not be set (adb reverse --list: ${listed:-nothing}). Is the emulator still running? scripts/emu${device:+ -d $device} status"
+  done
+}
+
 current_user() {
   adb_sh am get-current-user | tr -d '\r\n'
 }

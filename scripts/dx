@@ -2,10 +2,27 @@
 # Run a command inside the nexus-music-android container as the current user.
 # Build the image first:  docker build -f docker/build.Dockerfile -t nexus-music-android docker
 # The Android SDK, Gradle's downloads and the emulator's files are kept in a cache folder.
+#
+# Needs NEXUS_SLICE (your slice, e.g. p36): the container is nexus-<slice>-<role>, the role
+# being NEXUS_ROLE or "dx", with NEXUS_MEMORY of memory (6g unless told). A --name or
+# --memory in DX_DOCKER_ARGS is kept, if the name is this slice's.
 set -euo pipefail
-root="$(cd "$(dirname "$0")/.." && pwd)"
-cache="${NEXUS_ANDROID_CACHE:-$HOME/.cache/nexus-music-android}"
-mkdir -p "$cache/sdk" "$cache/home"
+. "$(dirname "$0")/lib.sh"
+need_slice
+need_shared_sdk
+mkdir -p "$cache/home"
+name="nexus-$slice-${NEXUS_ROLE:-dx}"; memory=(--memory "${NEXUS_MEMORY:-6g}")
+# shellcheck disable=SC2206
+given=(${DX_DOCKER_ARGS:-})
+for i in "${!given[@]}"; do
+  case "${given[$i]}" in
+    --name|--name=*)
+      n="${given[$i]#--name}"; n="${n#=}"; [ -n "$n" ] || n="${given[$((i + 1))]:-}"
+      case "$n" in "nexus-$slice-"?*) name="" ;; *) die "DX_DOCKER_ARGS names the container '$n', which is not this slice's (nexus-$slice-<role>); give the role with NEXUS_ROLE instead" ;; esac ;;
+    --memory|--memory=*|-m) memory=() ;;
+  esac
+done
+named=(); [ -z "$name" ] || named=(--name "$name")
 kvm=()
 if [ -e /dev/kvm ]; then
   kvm=(--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)")
@@ -33,7 +50,7 @@ if [ -n "${NEXUS_CORE_LOCAL:-}" ]; then
   local_core=(-v "$(cd "$from" && pwd)":/core-local:ro -e NEXUS_CORE_LOCAL=/core-local)
 fi
 # shellcheck disable=SC2086
-exec "${turn[@]}" docker run --rm ${DX_DOCKER_ARGS:-} "${kvm[@]}" \
+exec "${turn[@]}" docker run --rm "${named[@]}" "${memory[@]}" ${DX_DOCKER_ARGS:-} "${kvm[@]}" \
   -u "$(id -u):$(id -g)" --network host \
   -e HOME=/home/dev -e GRADLE_USER_HOME=/home/dev/.gradle \
   -v "$root":/work -v "$cache/home":/home/dev -v "$cache/sdk":/sdk "${sign[@]}" "${local_core[@]}" \

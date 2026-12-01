@@ -10,9 +10,44 @@ Everything runs in Docker. The host needs Docker and `/dev/kvm`; nothing is inst
 it. Large files (emulator images, the music, reports, pictures) live outside the
 repository in `~/.cache/nexus-music-android/` (set `NEXUS_ANDROID_CACHE` to move it).
 
+## Sharing the machine
+
+Several engineers' rigs run on this machine at once. Three lines are all you need:
+
+```sh
+export NEXUS_SLICE=p36                                   # your slice: every container is nexus-<slice>-<role>, or nexus-emu-<slice>-<device>
+ln -sfn ~/.cache/nexus-music-android/sdk "$NEXUS_ANDROID_CACHE/sdk"   # a rig of your own uses the ONE shared SDK
+scripts/emu reverse 4533 5351                            # before each case of a walk: set the forwardings, and check them
+```
+
+- **A missing slice name is refused**, by every script that starts a container (`dx`,
+  `emu`, `server`, `slowlink`, and anything that runs `dx`). Each of those containers
+  has a memory limit: `dx` 6g (`NEXUS_MEMORY`), the emulator its RAM plus 2 GB
+  (`NEXUS_EMU_MEMORY`), the server 512m (`NEXUS_SERVER_MEMORY`), a throwaway rig container
+  1g (`NEXUS_RIG_MEMORY`), the slow link 128m. A `--name` in `DX_DOCKER_ARGS` must be the
+  slice's own (`nexus-<slice>-...`). Otherwise give the role with `NEXUS_ROLE` (`dx` unless
+  told).
+- **The SDK is never downloaded.** If `$NEXUS_ANDROID_CACHE/sdk` is missing, is a link to
+  nothing, or is a copy of its own, every script stops and prints the `ln -sfn` above. A
+  system image or emulator that the shared SDK lacks is named, with the command that adds
+  it to the shared SDK on purpose. A missing link once made a private 4.4 GB copy.
+- **Each emulator has its own adb server**, in its own container, on its own port (the
+  emulator's port plus 10,000; `NEXUS_EMU_PORT` moves both). The server's port is set
+  for everything run in that container, so a rig's own `docker exec <container> adb ...`
+  uses it too.
+  - It does not look for other emulators (`ADB_EMU=0`), and it refuses `kill-server` from
+    a client of another version (`ADB_REJECT_KILL_SERVER`).
+  - Before this, all emulators shared one server on port 5037, started by whichever
+    container came first. When that server went, every rig's `adb reverse` forwardings
+    went with it, and walks were cut off (twice in P35).
+  - `scripts/emu reverse` still checks the forwardings before each case. It fails loudly,
+    naming the port, if one cannot be set: a walk stops rather than reading a phone that
+    can't reach its server.
+
 ## The short version
 
 ```sh
+export NEXUS_SLICE=p36               # your slice (see "Sharing the machine")
 scripts/server start                 # the test music server (tester / tester-pass-1)
 scripts/emu start                    # the phone, Android 17, about 20 seconds
 scripts/emu install app/build/outputs/apk/release/app-release.apk
@@ -168,7 +203,7 @@ for changing the library while a phone is fetching its copy.
 
 **A second server, for the large library.** The ordinary server must keep its 100 songs (other
 checks rely on them). `scripts/server --instance big <command>` runs a second Navidrome of its
-own: container `nexus-test-navidrome-big`, port 4534 (another name needs `NEXUS_TEST_PORT`),
+own: container `nexus-<slice>-navidrome-big`, port 4534 (another name needs `NEXUS_TEST_PORT`),
 its own database and its own music folder (`library-big`, which starts as the ordinary
 library hard-linked, so it costs nothing and has the same songs, playlists and likes). Every
 command works on it (`start`, `stop`, `api`, `biglibrary`, `manyalbums`, ...). The phone
