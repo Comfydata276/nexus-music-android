@@ -2942,10 +2942,12 @@ class PlaybackService : MediaLibraryService() {
                         is CarNode.Track -> fromTree(era) { it.play(chosen) }
                         // "Shuffle", at the top of a list: the whole list, shuffled.
                         is CarNode.Shuffle -> fromTree(era) { it.shuffled(chosen.list) }
-                        // "Play all": the whole list, in order; and so a list's own Play, if a
-                        // car sends one for the folder itself.
+                        // "Play all": the whole list, in order.
                         is CarNode.PlayAll -> fromTree(era) { it.inOrder(chosen.list) }
-                        else -> chosen?.let(CarTree::folderList)?.let { list -> fromTree(era) { it.inOrder(list) } }
+                        // A list's own Play, from whoever sends the folder's id (a car, an
+                        // assistant): the whole list as it is set to play, saving nothing, as the
+                        // phone's own Play does.
+                        else -> chosen?.let(CarTree::folderList)?.let { list -> fromTree(era) { it.whole(list) } }
                             ?: throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.nothing_to_play)))
                     } ?: throw refuse(controller, SessionError(SessionError.ERROR_BAD_VALUE, getString(R.string.couldnt_play_song)))
                     staged(mine, era, list, carController(controller))
@@ -3397,9 +3399,6 @@ class PlaybackService : MediaLibraryService() {
      */
     private suspend fun staged(mine: Long, era: Era, list: PlayList, car: Boolean = false): MediaItemsWithStartPosition {
         val shuffle = list.shuffle ?: shuffleFor(list.source)
-        // "Shuffle" at the top of a list is the person saying how that list plays: the list
-        // remembers, as on Windows (with the time, so other devices take it as the newer).
-        if (list.shuffleChosen && list.shuffle != null) rememberShuffle(list.source, list.shuffle)
         val plays = playsOffline()
         // Made into a queue off the main thread: a list can be thousands of songs.
         val next = withContext(Dispatchers.Default) {
@@ -3415,6 +3414,11 @@ class PlaybackService : MediaLibraryService() {
         }
         val (items, start) = (if (era === this.era) player.stage(next, mine) else null)
             ?: throw UnsupportedOperationException("Overtaken by a newer choice")
+        // "Shuffle" or "Play all" at the top of a list is the person saying how that list plays:
+        // the list remembers, as on Windows (with the time, so other devices take it as the
+        // newer). Only once this start is the one that plays: not for a start that could not
+        // play offline, nor for one a newer start overtook (P29 review 3).
+        if (list.shuffleChosen && list.shuffle != null) rememberShuffle(list.source, list.shuffle)
         if (car) journalCarEntry = entryOf(items.getOrNull(start))
         return MediaItemsWithStartPosition(items, start, 0)
     }

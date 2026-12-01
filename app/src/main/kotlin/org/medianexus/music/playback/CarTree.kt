@@ -905,6 +905,13 @@ class CarTree(
         return if (songs.isEmpty()) null else PlayList(songs, 0, context, source, shuffle = false, shuffleChosen = true)
     }
 
+    /** What a list's own Play plays: the whole list from its first song, as the list is set
+     *  to play (shuffled or not), choosing nothing. Null if the list is empty. */
+    suspend fun whole(list: ListRef): PlayList? {
+        val (songs, context, source) = songsOf(list) ?: return null
+        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source)
+    }
+
     /** What choosing a song plays: its list, from it. Null if the song can't be found. */
     suspend fun play(track: CarNode.Track): PlayList? {
         val known = if (track.list is ListRef.Album) runCatching { songsOf(track.list, track.songId) }.getOrNull() else songsOf(track.list, track.songId)

@@ -34,17 +34,26 @@ class StandInServer {
     /** What an endpoint answers with, inside the response, when it has something to say. */
     val answers = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    /** The same for one id of an endpoint ("getPlaylist p1"), ahead of [answers]. */
+    val answersById = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** The next request for one id of an endpoint ("getPlaylist p1") waits until its latch is
+     *  let go (once; ten seconds at most). */
+    val holdOnce = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+
     fun start() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val endpoint = request.url.encodedPath.substringAfterLast('/').removeSuffix(".view")
-                asked += listOfNotNull(endpoint, request.url.queryParameter("id")).joinToString(" ")
+                val named = listOfNotNull(endpoint, request.url.queryParameter("id")).joinToString(" ")
+                asked += named
+                holdOnce.remove(named)?.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 if (endpoint == "stream" && holdStreams) streamsHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 val refusal = refuses[endpoint]
                 val body = if (refusal != null) {
                     """{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":0,"message":"$refusal"}}}"""
                 } else {
-                    val more = answers[endpoint]?.let { ",$it" }.orEmpty()
+                    val more = (answersById[named] ?: answers[endpoint])?.let { ",$it" }.orEmpty()
                     """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.58.0"$more}}"""
                 }
                 return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(body).build()
