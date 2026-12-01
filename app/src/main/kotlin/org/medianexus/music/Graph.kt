@@ -448,7 +448,11 @@ class Graph(
      * While the server couldn't be reached last time it was asked, asks it again (a ping).
      * The watch does so every 15 seconds by itself; this is the screens coming to the front.
      */
-    fun checkIfDown() = watch.nudge()
+    fun checkIfDown() {
+        watch.nudge()
+        // (The Nexus server too: an unverified session asks at once, P35.)
+        nexus?.cameToFront()
+    }
 
     /**
      * The server answers again after being out of reach (`back`), or offline mode has been

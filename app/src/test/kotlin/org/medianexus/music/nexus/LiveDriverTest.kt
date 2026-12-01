@@ -269,6 +269,10 @@ class LiveDriverTest {
         val opened = wire.poll(75, TimeUnit.SECONDS)
         assertEquals("the line opened once the server was back (tried while out: $triedWhileOut; session ${driver.appSession.value}; " +
             "line ${driver.liveStatus?.value}; asked since: ${backend.asked.takeLast(6)})", "opened", opened)
+        // Verified: the re-checks stop.
+        val told = driver.rechecksTold.get()
+        Thread.sleep(12_000)
+        assertEquals("no re-check once verified", told, driver.rechecksTold.get())
     }
 
     /** Started with the server out and Offline on: nothing is asked of the server, however
@@ -285,6 +289,43 @@ class LiveDriverTest {
         val asked = backend.asked.size
         Thread.sleep(12_000)
         assertEquals("nothing asked in Offline: ${backend.asked.drop(asked)}", asked, backend.asked.size)
+        assertEquals("core never told to look again in Offline", 0, driver.rechecksTold.get())
+    }
+
+    /** Unverified (started with the server out): a sign-out stops the re-checks. */
+    @Test
+    fun aSignOutStopsTheRechecks() = runBlocking {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        make(enabled = true)
+        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        withTimeout(10_000) { driver.appSession.first { it == null } }
+        val told = driver.rechecksTold.get()
+        kotlinx.coroutines.delay(16_000)
+        assertEquals("no re-check after the sign-out", told, driver.rechecksTold.get())
+    }
+
+    /** Unverified, its back-off grown: coming to the front asks at once, and starts it again. */
+    @Test
+    fun comingToTheFrontAsksAtOnce() = runBlocking {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        make(enabled = true)
+        // (The first at 5 s; the next not before 10 s more.)
+        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
+        val before = driver.rechecksTold.get()
+        driver.cameToFront()
+        withTimeout(1_000) { while (driver.rechecksTold.get() <= before) kotlinx.coroutines.delay(20) }
+        // Started again: the next comes 5 s on, not 10.
+        val atFront = driver.rechecksTold.get()
+        withTimeout(7_500) { while (driver.rechecksTold.get() <= atFront) kotlinx.coroutines.delay(50) }
     }
 
     /** The control: a line that was Ready and drops (the server restarting) is tried again by

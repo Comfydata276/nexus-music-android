@@ -542,6 +542,20 @@ class Nexus internal constructor(
      */
     private var recheck: java.util.concurrent.ScheduledFuture<*>? = null
     private var recheckDelay = RECHECK_FIRST_MILLIS
+    /** How many times core has been told to look again (for the tests). */
+    internal val rechecksTold = java.util.concurrent.atomic.AtomicInteger()
+
+    /** The app has come to the front: an unverified session asks at once, and its back-off
+     *  starts again from five seconds (review of P35, LATER 1). */
+    fun cameToFront() = onWorker {
+        val app = liveApp
+        if (app == null || app.verified || app.offline || offlineNow() || stopped.get()) return@onWorker
+        recheck?.cancel(false)
+        recheck = null
+        recheckDelay = RECHECK_FIRST_MILLIS
+        rechecksTold.incrementAndGet()
+        tell(networkEvent(true))
+    }
 
     private fun recheckWhileUnverified(app: AppSession?) {
         if (app == null || app.verified || app.offline) {
@@ -557,6 +571,7 @@ class Nexus internal constructor(
             recheck = null
             val now = liveApp
             if (now != null && now.scope == app.scope && !now.verified && !now.offline && !offlineNow() && !stopped.get()) {
+                rechecksTold.incrementAndGet()
                 tell(networkEvent(true))
             }
         }, delay, TimeUnit.MILLISECONDS)
