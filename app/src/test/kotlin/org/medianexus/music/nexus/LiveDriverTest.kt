@@ -43,6 +43,12 @@ class LiveDriverTest {
     @Volatile private var refuseOpening = false
     @Volatile private var advertiseLinking = true
     @Volatile private var sendReady = true
+    /** The upgrade is accepted, then closed before Ready. */
+    @Volatile private var dropBeforeReady = false
+    /** The whole server out: every call answered 503, the hello too. */
+    @Volatile private var serverDown = false
+    @Volatile private var offlineMode = false
+    private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
     /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
     @Volatile private var judging = false
     private val frames = LinkedBlockingQueue<Pair<Int, JsonObject>>()
@@ -54,7 +60,10 @@ class LiveDriverTest {
     fun start() {
         BackendStandIn.trust()
         backend.answer = { request ->
-            when (request.url.encodedPath) {
+            if (serverDown) {
+                if (request.url.encodedPath == "/nexus/api/live") wire.add("refused")
+                MockResponse.Builder().code(503).body("{}").build()
+            } else when (request.url.encodedPath) {
                 "/nexus/api/hello" -> {
                     val hello = Core.nexusStandIn(buildJsonObject {
                         put("kind", "hello")
@@ -68,6 +77,7 @@ class LiveDriverTest {
                     MockResponse.Builder().code(hello.status).body(capable.toString()).build()
                 }
                 "/nexus/api/live" -> if (refuseOpening) {
+                    refusedAt.add(elapsed())
                     wire.add("refused")
                     MockResponse.Builder().code(503).body("{}").build()
                 } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
@@ -76,6 +86,10 @@ class LiveDriverTest {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         socket.set(webSocket)
                         wire.add("opened")
+                        if (dropBeforeReady) {
+                            webSocket.close(1001, "going away")
+                            return
+                        }
                         if (sendReady) webSocket.send(READY)
                         if (judging && request.headers["X-Nexus-Host"] == "1") webSocket.send(word(++words, 0))
                     }
@@ -161,13 +175,180 @@ class LiveDriverTest {
         assertTrue(backend.asked.none { it.substringAfter(' ') in sharingPaths })
     }
 
+    // ---- P35: a line whose first attempt fails before any Ready ---------------------------------
+    // Core `cef1e09` (test8's) reopens a lost line by itself only once it has been Ready (its
+    // retry series starts there: `live_line.rs` `lost`); C27 (`f47c1f0`) cures that in core.
+    // These pin the cure on the phone: each failed on `cef1e09` (1 Dec, P35 report).
+
+    /** After a sign-in: the first attempt refused (503); the server healthy again. */
+    @Test
+    fun aFirstAttemptRefusedIsTriedAgainOnceTheServerIsBack() {
+        refuseOpening = true
+        begin(enabled = true)
+        assertEquals("refused", next())
+        refuseOpening = false
+        assertEquals("the line was never tried again (asked ${backend.asked.count { it == "GET /nexus/api/live" }} times)", "opened", wire.poll(75, TimeUnit.SECONDS))
+    }
+
+    /** After a sign-in: accepted, then closed before Ready. */
+    @Test
+    fun aFirstAttemptDroppedBeforeReadyIsTriedAgain() {
+        dropBeforeReady = true
+        begin(enabled = true)
+        assertEquals("opened", next())
+        assertEquals("closed", next())
+        dropBeforeReady = false
+        assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
+        state("ready")
+    }
+
+    /** After a sign-in: accepted, and no Ready (core gives up at its deadline). */
+    @Test
+    fun aFirstAttemptWithNoReadyIsTriedAgain() {
+        sendReady = false
+        begin(enabled = true)
+        assertEquals("opened", next())
+        sendReady = true
+        assertEquals("closed", wire.poll(30, TimeUnit.SECONDS))
+        assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
+        state("ready")
+    }
+
+    /** The app started with a saved sign-in while the server refuses the line. */
+    @Test
+    fun anAppStartWithTheServerRefusingTriesAgainOnceItIsBack() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        refuseOpening = true
+        restart()
+        assertEquals("closed", wire.poll(10, TimeUnit.SECONDS))
+        assertEquals("refused", wire.poll(10, TimeUnit.SECONDS))
+        refuseOpening = false
+        assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
+    }
+
+    /** Signed out and in again (the account had a line before) while the server refuses it. */
+    @Test
+    fun aSignInAgainWithTheServerRefusingTriesAgainOnceItIsBack() = runBlocking {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        withTimeout(8_000) { driver.appSession.first { it == null } }
+        refuseOpening = true
+        driver.press(buildJsonObject {
+            put("sign_in", buildJsonObject {
+                put("address", backend.address)
+                put("email", "tester@example.org")
+                put("password", "a made-up test password")
+            })
+        })
+        withTimeout(8_000) { driver.appSession.first { it?.verified == true } }
+        var seen = wire.poll(15, TimeUnit.SECONDS)
+        while (seen == "closed") seen = wire.poll(15, TimeUnit.SECONDS)
+        assertEquals("refused", seen)
+        refuseOpening = false
+        assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
+    }
+
+    /** The app started with a saved sign-in while the whole server is out (its hello too); the
+     *  server back. */
+    @Test
+    fun anAppStartWithTheWholeServerOutOpensOnceItIsBack() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        make(enabled = true)
+        Thread.sleep(5_000)
+        val triedWhileOut = wire.count { it == "refused" }
+        wire.clear()
+        serverDown = false
+        val opened = wire.poll(75, TimeUnit.SECONDS)
+        assertEquals("the line opened once the server was back (tried while out: $triedWhileOut; session ${driver.appSession.value}; " +
+            "line ${driver.liveStatus?.value}; asked since: ${backend.asked.takeLast(6)})", "opened", opened)
+        // Verified: the re-checks stop.
+        val told = driver.rechecksTold.get()
+        Thread.sleep(12_000)
+        assertEquals("no re-check once verified", told, driver.rechecksTold.get())
+    }
+
+    /** Started with the server out and Offline on: nothing is asked of the server, however
+     *  long; the session waits. */
+    @Test
+    fun anUnverifiedStartInOfflineAsksNothing() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        offlineMode = true
+        driver.stop()
+        make(enabled = true)
+        val asked = backend.asked.size
+        Thread.sleep(12_000)
+        assertEquals("nothing asked in Offline: ${backend.asked.drop(asked)}", asked, backend.asked.size)
+        assertEquals("core never told to look again in Offline", 0, driver.rechecksTold.get())
+    }
+
+    /** Unverified (started with the server out): a sign-out stops the re-checks. */
+    @Test
+    fun aSignOutStopsTheRechecks() = runBlocking {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        make(enabled = true)
+        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
+        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        withTimeout(10_000) { driver.appSession.first { it == null } }
+        val told = driver.rechecksTold.get()
+        kotlinx.coroutines.delay(16_000)
+        assertEquals("no re-check after the sign-out", told, driver.rechecksTold.get())
+    }
+
+    /** Unverified, its back-off grown: coming to the front asks at once, and starts it again. */
+    @Test
+    fun comingToTheFrontAsksAtOnce() = runBlocking {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        make(enabled = true)
+        // (The first at 5 s; the next not before 10 s more.)
+        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
+        val before = driver.rechecksTold.get()
+        driver.cameToFront()
+        withTimeout(1_000) { while (driver.rechecksTold.get() <= before) kotlinx.coroutines.delay(20) }
+        // Started again: the next comes 5 s on, not 10.
+        val atFront = driver.rechecksTold.get()
+        withTimeout(7_500) { while (driver.rechecksTold.get() <= atFront) kotlinx.coroutines.delay(50) }
+    }
+
+    /** The control: a line that was Ready and drops (the server restarting) is tried again by
+     *  core's own back-off today (C25), within a few seconds. */
+    @Test
+    fun aLineThatWasReadyAndDropsIsTriedAgainWithinSeconds() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        Thread.sleep(6_000)
+        checkNotNull(socket.get()).close(1012, "restarting")
+        assertEquals("closed", next())
+        assertEquals("opened", wire.poll(15, TimeUnit.SECONDS))
+    }
+
     @Test
     fun replacingAnAvailableRouteAfterARefusalDoesNotRequestAnotherTicket() {
         refuseOpening = true
         uses.updateAndGet { it.copy(route = 1) }
         begin(enabled = true)
         assertEquals("refused", next())
-        state("unavailable")
+        // (C27: a refused first attempt is asked for again on the back-off: "reopening".)
+        state("reopening")
 
         uses.updateAndGet { it.copy(route = 2) }
         driver.liveRouteChanged()
@@ -700,6 +881,25 @@ class LiveDriverTest {
     private fun next() = wire.poll(5, TimeUnit.SECONDS)
 
     private fun begin(enabled: Boolean, oneHost: Boolean = false) {
+        make(enabled, oneHost)
+        driver.press(buildJsonObject {
+            put("sign_in", buildJsonObject {
+                put("address", backend.address)
+                put("email", "tester@example.org")
+                put("password", "a made-up test password")
+            })
+        })
+        runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
+    }
+
+    /** The app started again over the same saved sign-in (no sign-in pressed). */
+    private fun restart(enabled: Boolean = true) {
+        driver.stop()
+        make(enabled)
+        runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
+    }
+
+    private fun make(enabled: Boolean, oneHost: Boolean = false) {
         val box = object : SecretBox {
             override fun seal(plain: ByteArray) = plain
             override fun open(sealed: ByteArray) = sealed
@@ -717,20 +917,12 @@ class LiveDriverTest {
             userAgent = "nexus-live-test",
             appVersion = "0.8.0",
             deviceName = "Test phone",
-            offlineNow = { false },
+            offlineNow = { offlineMode },
             liveUse = if (enabled) uses::get else null,
             elapsed = ::elapsed,
             oneHostLine = oneHost,
         )
         driver.start()
-        driver.press(buildJsonObject {
-            put("sign_in", buildJsonObject {
-                put("address", backend.address)
-                put("email", "tester@example.org")
-                put("password", "a made-up test password")
-            })
-        })
-        runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
     }
 
     private companion object {
