@@ -3,6 +3,7 @@ package org.medianexus.music.nexus
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -11,6 +12,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -123,6 +125,40 @@ class PhoneLinkOneHostTest {
         link.lineStatus("ready")
         runCurrent()
         assertEquals("", link.settingsLine.value)
+    }
+
+    @Test
+    fun withItsLineAwayThePhoneShowsTheHeldHostThenNobody() = runTest {
+        // X6 fault 1, a tap while the line is away: core holds the last host for the server's
+        // ten seconds and then shows nobody, so a Play pressed here then plays here. The view
+        // goes on being published, and core's deadlines kept, while the line is away.
+        var shown: JsonElement = Json.parseToJsonElement("""{"there":{"device":2,"car":false}}""")
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                buildJsonObject {
+                    put("effects", JsonArray(emptyList()))
+                    put("snapshot", buildJsonObject {
+                        put("host", JsonObject(view.jsonObject + ("shown" to shown)))
+                    })
+                    put("next_ms", testScheduler.currentTime + 10_000)
+                }
+            },
+            oneHost = true)
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
+
+        shown = Json.parseToJsonElement("""{"held":{"device":2}}""")
+        link.transportLost(Json.parseToJsonElement(line).jsonObject)
+        runCurrent()
+        assertEquals(HostUi.Shown.HELD, link.host.value?.shown)
+
+        shown = JsonPrimitive("nobody")
+        advanceTimeBy(10_001)
+        runCurrent()
+        assertEquals(HostUi.Shown.NOBODY, link.host.value?.shown)
     }
 
     @Test

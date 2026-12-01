@@ -162,7 +162,7 @@ internal class PhoneLink(
                     }
                 }
                 timer?.cancel()
-                if (turn.event == TICK && !ready()) continue
+                if (turn.event == TICK && !showing()) continue
                 val line = authority?.line
                 val epoch = synchronized(room) { roomEpoch }
                 val next = try {
@@ -178,7 +178,7 @@ internal class PhoneLink(
                 } finally {
                     drained(epoch)
                 }
-                if (next != null && ready()) {
+                if (next != null && showing()) {
                     timer = launch {
                         delay((next - clock()).coerceAtLeast(1))
                         mailbox.send(Turn(TICK, door = current))
@@ -194,6 +194,12 @@ internal class PhoneLink(
     }
 
     private fun ready() = wanted() && authority != null
+
+    /** One-host mode: the line was lost, not left (a server restart, a dropped socket). Core
+     *  holds the last host for the server's ten seconds and then shows nobody, so its view and
+     *  deadlines carry on until the next Ready (X6 fault 1: a tap while the line is away). */
+    @Volatile private var lineAway = false
+    private fun showing() = ready() || oneHost && lineAway && wanted()
 
     fun attach(side: LinkSide) {
         player = side
@@ -212,6 +218,7 @@ internal class PhoneLink(
         door = Door(machine, send, fault, report)
         detaching.set(null)
         authority = null
+        lineAway = false
         fence.incrementAndGet()
     }
 
@@ -219,6 +226,7 @@ internal class PhoneLink(
         val active = authority != null || shown.value != null
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         authority = null
+        lineAway = false
         fence.incrementAndGet()
         clearNote.set(true)
         detaching.set(null)
@@ -233,6 +241,7 @@ internal class PhoneLink(
         door = null
         detaching.set(null)
         authority = null
+        lineAway = false
         fence.incrementAndGet()
         shown.value = null
         clearHost()
@@ -252,9 +261,11 @@ internal class PhoneLink(
         retired.set(line)
         if (authority?.line == line) {
             authority = null
+            lineAway = oneHost
             fence.incrementAndGet()
             fadeDepartedView()
             drained()
+            if (oneHost) wakeIngress()
         }
     }
 
@@ -299,6 +310,7 @@ internal class PhoneLink(
             val effect = entry as? JsonObject ?: continue
             effect.obj("cancel")?.obj("line")?.let { closed ->
                 if (authority?.line == closed || authority == null && retired.get() == closed) {
+                    if (authority?.line == closed) lineAway = oneHost
                     authority = null
                     closedActiveLine = true
                 }
@@ -309,6 +321,7 @@ internal class PhoneLink(
                 if (!wanted() || retired.get() == current) return@let
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                lineAway = false
                 authority?.let { learnNames(it.line, it.peers) }
                 fence.incrementAndGet()
             }
@@ -360,6 +373,7 @@ internal class PhoneLink(
         if (!oneHost) return
         if (wanted()) return wake()
         val current = door ?: return
+        lineAway = false
         fence.incrementAndGet()
         shown.value = null
         clearHost()
@@ -857,7 +871,7 @@ internal class PhoneLink(
         // (Under the same check as the rest of the screen, and only with a current line: a turn
         // in flight across sign-out, or the leave it queues, does not bring the old account's
         // host view back.)
-        if (oneHost && ready() && fence.get() == oldFence && wanted() && detaching.get() == null) next?.host?.let(::publishHost)
+        if (oneHost && showing() && fence.get() == oldFence && wanted() && detaching.get() == null) next?.host?.let(::publishHost)
         // Settings' line needs no line: with linking off at the server none ever opens.
         if (oneHost && fence.get() == oldFence) {
             if (!wanted()) settings.value = ""
