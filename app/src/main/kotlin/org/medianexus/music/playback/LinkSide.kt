@@ -78,9 +78,9 @@ internal class LinkSide(
         ) return
         val item = event.timeline.getWindow(event.windowIndex, Timeline.Window()).mediaItem
         val uid = (item.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid ?: return
-        // A start in a song's last moment is first heard as the next song, before the place
-        // has moved; Media3 says so once per start (X6 fault 1).
-        if (uid != uidAt(slot()) && uid != queue.following()?.let(::uidAt)) return
+        // One-host mode: a start in a song's last moment is first heard as the next song,
+        // before the place has moved; Media3 says so once per start (X6 fault 1).
+        if (uid != uidAt(slot()) && !(oneHost && uid == queue.following()?.let(::uidAt))) return
         heardQueue = player.whole
         heardAt = event.realtimeMs
         changed()

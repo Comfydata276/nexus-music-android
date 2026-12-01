@@ -28,12 +28,12 @@ class SoundEvidenceTest {
     @After
     fun release() = exo.release()
 
-    private fun side(): Pair<LinkSide, QueuePlayer> {
+    private fun side(oneHost: Boolean = true): Pair<LinkSide, QueuePlayer> {
         val player = QueuePlayer(exo, Queue(), { MediaMetadata.EMPTY }, changed = {}, mayPlay = { true })
         val side = LinkSide(
             player, exo, revision = { 0 }, ready = { true }, canStart = { true }, canSetVolume = { false },
             volume = { 1.0 }, setVolume = { false }, changed = { changes++ }, markQueue = { _, _ -> null },
-            acceptedMark = {}, choice = { _, run -> run() },
+            acceptedMark = {}, choice = { _, run -> run() }, oneHost = oneHost,
         )
         return side to player
     }
@@ -68,4 +68,18 @@ class SoundEvidenceTest {
         side.audioAdvanced(heard(1))
         assertEquals(1, changes)
     }
+
+    @Test
+    fun withTheSwitchOffOnlyTheSongInPlaceCountsAsToday() {
+        // Review of P28, MUST 2(a): today's linking reads this; nothing changes with the switch off.
+        val (side, player) = side(oneHost = false)
+        player.play(songs, 1, "Fixture list", playNow = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        changes = 0
+        side.audioAdvanced(heard(2))
+        assertEquals(0, changes)
+        side.audioAdvanced(heard(1))
+        assertEquals(1, changes)
+    }
 }
+
