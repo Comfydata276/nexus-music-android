@@ -65,6 +65,8 @@ class RequestsDoorTest {
         gates.getValue("poll").complete(Unit)
         runCurrent()
         assertEquals("status", out.last())
+        gates.getValue("history").complete(Unit)
+        gates.getValue("status").complete(Unit)
     }
 
     @Test

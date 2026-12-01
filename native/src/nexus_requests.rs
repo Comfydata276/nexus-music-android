@@ -289,7 +289,7 @@ mod tests {
         for call in calls {
             let name = ask_of(&call);
             // The name is the one core writes on the wire for it, and reads back.
-            let head = nexus_core::nexus::account::RequestHead { speaks: nexus_core::nexus::account::SPEAKS, restore: 1 };
+            let head = nexus_core::nexus::account::RequestHead { speaks: nexus_core::nexus::proto::SPEAKS, restore: 1 };
             let body = requests::write_call(&requests::Message { head, call }).unwrap();
             let wire: Value = serde_json::from_slice(body.bytes()).unwrap();
             assert_eq!(wire["call"]["ask"], name);
