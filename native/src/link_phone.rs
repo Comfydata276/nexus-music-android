@@ -1173,6 +1173,11 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
     })
 }
 
+/// P34: a search over sequences through the full `Phone::turn` (see that file).
+#[cfg(test)]
+#[path = "link_search.rs"]
+mod search;
+
 #[cfg(test)]
 mod tests {
     use super::*;

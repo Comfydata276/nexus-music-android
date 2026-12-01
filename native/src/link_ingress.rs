@@ -194,6 +194,12 @@ impl Inbox {
         Ok(changed)
     }
 
+    /// Tests: a line effect put straight in, as a C12 turn would have marked it.
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, ingress: Ingress) {
+        self.marked.push_back(ingress);
+    }
+
     pub(crate) fn take(&mut self) -> Result<VecDeque<Ingress>, ()> {
         let marked = std::mem::take(&mut self.marked);
         if std::mem::take(&mut self.fault) {
