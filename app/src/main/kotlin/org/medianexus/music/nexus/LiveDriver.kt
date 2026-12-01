@@ -85,13 +85,6 @@ internal class LiveDriver(
     private var wasForeground = false
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
-    /** P35: core opens a line that never reached Ready again only when the app says
-     *  `reconnect` (its retry series starts at the first Ready). So while core shows the line
-     *  "unavailable", the app says so on core's own back-off: 1 s, doubling to a minute, with
-     *  up to a quarter off; "ready" starts it again from a second. */
-    private var reconnect: ScheduledFuture<*>? = null
-    private var reconnectDelay = RECONNECT_FIRST_MILLIS
-    private val jitter = java.util.Random()
     private var updateSequence = 0L
     private var timerSequence = 0L
     private var retiredThrough = 0uL
@@ -148,9 +141,6 @@ internal class LiveDriver(
         }
         if (before != policy) {
             if (before?.scope != policy?.scope) {
-                reconnect?.cancel(false)
-                reconnect = null
-                reconnectDelay = RECONNECT_FIRST_MILLIS
                 sharingWaiting = false
                 // Another account's line never carries this one's activation.
                 hostReport = QUIET_REPORT
@@ -186,12 +176,6 @@ internal class LiveDriver(
         }
         // Eligibility starting already prompts a read in core. On foreground entry
         // during playback, the policy was already eligible and needs an explicit read.
-        // (In front again with no line and none coming: an explicit opportunity, at once.)
-        if (comingForward && policy != null && status.value?.state == "unavailable") {
-            reconnect?.cancel(false)
-            reconnect = null
-            askAgain(now = true)
-        }
         if ((refresh || comingForward) && policy?.sharing == true && policy.until != null &&
             before?.scope == policy.scope && before.sharing && before.until?.let { it > at } == true
         ) {
@@ -286,7 +270,6 @@ internal class LiveDriver(
                     val words = body.text("words") ?: continue
                     status.value = Status(state, words)
                     shown(state)
-                    lineShown(state)
                 }
                 "fetch" -> fetch(body)
                 "ready" -> {
@@ -305,39 +288,6 @@ internal class LiveDriver(
         timer = if (deadline == null || scope == null) null else worker.schedule({
             event(lineEvent("tick") { put("scope", scope.wire) })
         }, (deadline - now()).coerceAtLeast(0), MILLISECONDS)
-    }
-
-    /** What core shows the line as: "unavailable" (no line, and none to come by itself) asks
-     *  again on the back-off; "ready" resets it; anything else (opening, reopening on core's own
-     *  timer, offline, away, signed out) waits. */
-    private fun lineShown(state: String) {
-        when (state) {
-            "unavailable" -> askAgain()
-            "ready" -> {
-                reconnectDelay = RECONNECT_FIRST_MILLIS
-                reconnect?.cancel(false)
-                reconnect = null
-            }
-            else -> {
-                reconnect?.cancel(false)
-                reconnect = null
-            }
-        }
-    }
-
-    private fun askAgain(now: Boolean = false) {
-        if (reconnect?.isDone == false) return
-        val scope = configured?.scope ?: return
-        val delay = if (now) 0L else reconnectDelay
-        if (!now) reconnectDelay = (reconnectDelay * 2).coerceAtMost(RECONNECT_MAX_MILLIS)
-        val after = delay - if (delay > 0) (jitter.nextLong() and Long.MAX_VALUE) % (delay / 4 + 1) else 0
-        reconnect = worker.schedule({
-            reconnect = null
-            // (Still this account's, still not coming by itself, and the network may be used.)
-            if (configured?.scope == scope && status.value?.state == "unavailable" && online()) {
-                event(lineEvent("reconnect") { put("scope", scope.wire) })
-            }
-        }, after, MILLISECONDS)
     }
 
     private fun open(effect: JsonObject) {
@@ -573,7 +523,6 @@ internal class LiveDriver(
     fun stop() {
         retire()
         timer?.cancel(false)
-        reconnect?.cancel(false)
         status.value = null
         reader.shutdownNow()
         writer.shutdownNow()
@@ -582,9 +531,6 @@ internal class LiveDriver(
     private fun effects(line: JsonObject) = (line["effects"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
 
     private companion object {
-        /** Core's `REOPEN_FIRST_MS` and `REOPEN_MAX_MS` (`core/src/nexus/line.rs`). */
-        const val RECONNECT_FIRST_MILLIS = 1_000L
-        const val RECONNECT_MAX_MILLIS = 60_000L
         const val WRITE_REFRESH_MILLIS = 30_000L
         /** Core's line offers "leaving" this long before the deadline (C21's `LEAVE_BEFORE_MS`). */
         const val LEAVE_BEFORE_MILLIS = 2_000L
