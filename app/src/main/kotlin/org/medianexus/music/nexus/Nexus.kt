@@ -532,6 +532,36 @@ class Nexus internal constructor(
         return out["line_send"] as? JsonObject
     }
 
+    /**
+     * P35: core reads the server's hello once a run, and again only when told the network is
+     * back or when a call needs it. Started while the server was out, the session stays
+     * unverified (no line, no requests, no sharing) until the network changes. So while it is
+     * signed in, unverified and not offline, core is told so on a back-off (5 s, doubling to
+     * five minutes), and asks the hello again; verified, it stops. (Windows looks at the
+     * server itself: 5 s after start, then hourly.)
+     */
+    private var recheck: java.util.concurrent.ScheduledFuture<*>? = null
+    private var recheckDelay = RECHECK_FIRST_MILLIS
+
+    private fun recheckWhileUnverified(app: AppSession?) {
+        if (app == null || app.verified || app.offline) {
+            recheck?.cancel(false)
+            recheck = null
+            recheckDelay = RECHECK_FIRST_MILLIS
+            return
+        }
+        if (recheck?.isDone == false) return
+        val delay = recheckDelay
+        recheckDelay = (recheckDelay * 2).coerceAtMost(RECHECK_MAX_MILLIS)
+        recheck = worker.schedule({
+            recheck = null
+            val now = liveApp
+            if (now != null && now.scope == app.scope && !now.verified && !now.offline && !offlineNow() && !stopped.get()) {
+                tell(networkEvent(true))
+            }
+        }, delay, TimeUnit.MILLISECONDS)
+    }
+
     internal fun featureOnline(scope: AppScope): Boolean =
         !stopped.get() && !offlineNow() && appSession.value?.let { it.scope == scope && it.verified && !it.offline } == true
 
@@ -724,6 +754,7 @@ class Nexus internal constructor(
         if (wasSigningIn && !signingIn && nextApp?.scope != liveApp?.scope) statsSignIn = nextApp?.scope
         if (statsSignIn != nextApp?.scope) statsSignIn = null
         liveApp = nextApp
+        recheckWhileUnverified(nextApp)
         // Requests can keep its navigation decision while the new life is being kept.
         // The transport still requires a fully published feature session.
         featureOwner.value = nextApp?.scope
@@ -1164,6 +1195,9 @@ class Nexus internal constructor(
 
         /** How often the machine is told a minute has passed (`client::TICK_MS`). */
         const val TICK_MILLIS = 60_000L
+        /** An unverified session's back-off before core is told to look again (P35). */
+        const val RECHECK_FIRST_MILLIS = 5_000L
+        const val RECHECK_MAX_MILLIS = 300_000L
 
         /** Where a backend answers `hello` (`proto::HELLO`). */
         const val HELLO_PATH = "/nexus/api/hello"
