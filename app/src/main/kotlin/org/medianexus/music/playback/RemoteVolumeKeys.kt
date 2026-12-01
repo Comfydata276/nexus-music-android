@@ -14,6 +14,20 @@ internal class RemoteVolumeKeys(
     private val send: (row: Long, level: Int) -> Boolean,
 ) {
     data class Target(val row: Long, val level: Int)
+
+    /** The device the keys move and its level, held through the moment a press is out: the
+     *  remote's level reads as unknown then, and the keys losing their target for it made
+     *  Android give a press landing in it to the phone's own volume (X6). */
+    class Steady(private val now: () -> Long) {
+        @Volatile private var last: Pair<Target, Long>? = null
+
+        fun read(row: Long?, level: Int?): Target? {
+            if (row == null) return null
+            if (level != null) return Target(row, level).also { last = it to now() }
+            val (held, at) = last ?: return null
+            return held.takeIf { it.row == row && now() - at <= HELD_MILLIS }
+        }
+    }
     private data class Asked(val target: Target, val at: Long)
     private var last: Asked? = null
     private var pending: Target? = null
@@ -57,8 +71,9 @@ internal class RemoteVolumeKeys(
         if (press.level != level(here) && send(press.row, press.level)) last = Asked(press, now())
     }
 
-    private companion object {
+    companion object {
         const val SEND_EVERY_MILLIS = 250L
+        const val HELD_MILLIS = 5_000L
         const val FEEDBACK_MILLIS = 2_000L
     }
 }

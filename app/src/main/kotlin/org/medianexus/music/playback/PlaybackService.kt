@@ -331,14 +331,12 @@ class PlaybackService : MediaLibraryService() {
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
-            fun target(): RemoteVolumeKeys.Target? {
-                val row = link.target() ?: return null
-                val level = link.state.value?.remote?.volume ?: return null
-                return RemoteVolumeKeys.Target(row, (level * 100).roundToInt())
-            }
+            val steady = RemoteVolumeKeys.Steady(android.os.SystemClock::elapsedRealtime)
+            fun target(): RemoteVolumeKeys.Target? =
+                steady.read(link.target(), link.state.value?.remote?.volume?.let { (it * 100).roundToInt() })
             val volumeKeys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level ->
                 val remote = link.state.value?.remote
-                remote?.volume != null && link.target() == row &&
+                remote != null && target()?.row == row && link.target() == row &&
                     link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100f)), remote.handle)
             }
             player.remoteVolume = { target()?.level }
