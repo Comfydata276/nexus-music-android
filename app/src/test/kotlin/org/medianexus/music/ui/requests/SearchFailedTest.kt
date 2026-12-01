@@ -83,6 +83,20 @@ class SearchFailedTest {
         assertTrue(model.state.value.whole)
     }
 
+    /** The search ended "stopped" though nobody stopped it (one lookup's line failed while the
+     *  other waited its turn): it ends as a failed look with Try again, never on "Looking…". */
+    @Test
+    fun aStopNobodyAskedForEndsAsAFailedLookNotLooking() = runTest {
+        val model = OutsideSearch({ _, _ -> throw kotlinx.coroutines.CancellationException("Requests stopped") })
+        backgroundScope.launch { model.run() }
+        model.type("iron kite")
+        advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
+        runCurrent()
+        assertFalse("not left looking", model.state.value.looking)
+        assertTrue(model.state.value.done)
+        assertTrue("it says why", model.state.value.why != null || model.state.value.found?.retry == true)
+    }
+
     /**
      * Four quick searches while the server keeps saying "busy": each waits its turn as core
      * does (a pause of a second, then asks again), through the phone's own operations. Only
