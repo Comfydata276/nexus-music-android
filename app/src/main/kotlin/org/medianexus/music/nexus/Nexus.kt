@@ -215,6 +215,13 @@ class Nexus internal constructor(
     private val liveCapability = MutableStateFlow(false)
     internal val liveSupported: StateFlow<Boolean> = liveCapability
 
+    private val connectShown = MutableStateFlow<ConnectShows?>(null)
+
+    /** What Connect shows (core's `Client::connect_shows`, W28), from the latest answer: hidden
+     *  (nobody signed in, or a different server answers), today's panel, or why it can't link
+     *  just now, in core's words. Nothing of it is decided here (P40 item 2). */
+    internal val connectShows: StateFlow<ConnectShows?> = connectShown
+
     private val showing = MutableStateFlow<NexusShown?>(null)
 
     /** What the machine shows now; null before it has started. */
@@ -737,7 +744,7 @@ class Nexus internal constructor(
         val signOut = press?.containsKey("sign_out") == true
         if (criticalKeepFailed && !signOut) return
         val out = linkReduction {
-            Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope) })
+            Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope); put("offline_here", offlineNow()) })
         }
         applyOut(out, atStart, signOut)
     }
@@ -762,6 +769,7 @@ class Nexus internal constructor(
         if (live != null) {
             liveCapability.value = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }
+        (out["connect_shows"] as? JsonObject)?.let { connectShown.value = ConnectShows.read(it) }
         val wasSigningIn = signingIn
         signingIn = (out["is_signing_in"] as? JsonPrimitive)?.booleanOrNull == true
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)?.copy(
@@ -1348,5 +1356,19 @@ internal fun namedNexusThread(name: String) = java.util.concurrent.ThreadFactory
         // (Should anything slip past every catch on one of its threads, it ends that thread,
         // not the app.)
         uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, _ -> Nexus.escaped.incrementAndGet() }
+    }
+}
+
+/** What Connect shows, as core said it (see [Nexus.connectShows]). */
+internal data class ConnectShows(val shows: String, val reason: String?, val words: String?) {
+    val hidden: Boolean get() = shows == "hidden"
+    val linking: Boolean get() = shows == "linking"
+    val offline: Boolean get() = reason == "offline"
+
+    companion object {
+        fun read(json: JsonObject): ConnectShows? {
+            val shows = (json["shows"] as? JsonPrimitive)?.contentOrNull ?: return null
+            return ConnectShows(shows, (json["reason"] as? JsonPrimitive)?.contentOrNull, (json["words"] as? JsonPrimitive)?.contentOrNull)
+        }
     }
 }

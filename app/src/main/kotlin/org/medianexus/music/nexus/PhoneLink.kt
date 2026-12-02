@@ -429,7 +429,14 @@ internal class PhoneLink(
      *  shown as the host, every press here, the line left (X6 fault 3); off, the line's next
      *  Ready brings following back. */
     fun wantedChanged() {
-        if (!oneHost) return
+        if (!oneHost) {
+            // Steer mode: Offline switched on while this phone steers another device lets go
+            // of it at once, as Stop steering does (W28, P40 item 2). Read from the choice this
+            // phone holds, not the line: Offline takes the line away first, and a let-go that
+            // waited for the next press, or read the line, never happened.
+            if (!wanted()) detachLocal()
+            return
+        }
         if (wanted()) return wake()
         val current = door ?: return
         lineAway = false
