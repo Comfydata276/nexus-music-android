@@ -40,6 +40,14 @@ internal data class LiveUse(
      */
     val quietSince: Long? = null,
     val oneHost: Boolean = false,
+    /**
+     * Steer mode: a command steered here from another device keeps the line until this instant
+     * (the same clock), even when what it did leaves the phone neither in front nor playing: a
+     * Pause from the PC while the phone is locked. Its answer, and the state after it, reach the
+     * PC before the line closes, and a second press in that time still lands (P40: the answer
+     * was lost, and the PC said "Waiting for the device…" and then "didn't answer").
+     */
+    val answerUntil: Long? = null,
 ) {
     /** May hold a line without a deadline: in front, or the player means to play (as today). */
     val eligible get() = foreground || playing
@@ -50,10 +58,21 @@ internal data class LiveUse(
 
     fun recoverLink(liveSupported: Boolean): Boolean = !liveSupported && steering && eligible
 
+    /** Steer mode, not eligible, but still answering what was steered here (see [answerUntil]). */
+    fun answering(at: Long): Boolean = !oneHost && !eligible && answerUntil?.let { at < it } == true
+
     companion object {
         /** The one deadline (design D2 4.8): how long a paused phone not in front keeps its line.
          * A guess at Android's freezer until it is measured on the owner's phone. */
         const val PAUSED_LINE_MILLIS = 30_000L
+
+        /**
+         * Steer mode: how long the line stays after a command steered here, whatever it did
+         * (see [answerUntil]). Long enough for its answer and the state after it on a slow
+         * mobile line, and for a second press (Pause, then Play), and no longer: a phone paused
+         * and put away is otherwise not kept on the line in steer mode (P40).
+         */
+        const val STEERED_ANSWER_MILLIS = 10_000L
     }
 }
 
@@ -118,6 +137,7 @@ internal class LiveDriver(
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
+            val answering = current.answerUntil?.takeIf { current.answering(at) }
             if (current.eligible) {
                 // Back in front, or playing, after closing the app: its leave is over too (the
                 // line reopens rather than waiting out the leave's deadline; review LATER 2).
@@ -132,11 +152,12 @@ internal class LiveDriver(
                 // One-host mode: the line, the check before each send and the leaving notice
                 // all keep this one deadline (design D2 4.8).
                 paused != null -> paused
+                answering != null -> answering
                 sharing && refresh -> at + WRITE_REFRESH_MILLIS
                 sharing && before?.scope == it.scope -> before.until?.takeIf { end -> end > at && end != Long.MAX_VALUE }
                 else -> null
             }
-            val steer = oneHost || current.steering && (current.eligible || until == null)
+            val steer = oneHost || current.steering && (current.eligible || answering != null || until == null)
             Policy(it.scope, steer, until, sharing)
         }
         if (before != policy) {
@@ -393,7 +414,8 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         // One-host mode: the check before each send keeps the line's own deadline (4.8).
-        val eligible = current.eligible || oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
+        val eligible = current.eligible || current.answering(now()) ||
+            oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
             current.route == attempt.route && current.localPermission == attempt.localPermission
     }

@@ -384,6 +384,7 @@ class PlaybackService : MediaLibraryService() {
                 acceptedMark = ::finishLinkMark,
                 choice = ::carryLinkChoice,
                 handOn = ::handOnLinkQueue,
+                steeredHere = graph::steeredHere,
             ).also(link::attach)
         }
         exo.addListener(watcher)

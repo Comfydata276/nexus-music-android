@@ -555,6 +555,50 @@ class LiveDriverTest {
     }
 
     @Test
+    fun steerModeKeepsTheLineToAnswerACommandSteeredHereThenLetsItGo() {
+        // P40: a Pause from the PC while the phone was locked left it neither in front nor
+        // playing; the line closed before the Pause's answer was written.
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
+        var now = 100_000L
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { now }, whenReadable = { it() }, event = { events.add(it) }, grant = { null },
+        )
+        fun configured() = events.removeFirst().getValue("configure").jsonObject
+        try {
+            uses.set(LiveUse(foreground = false, playing = true, steering = true))
+            live.configure(session, null)
+            assertEquals("18446744073709551615", configured().getValue("eligible_until_ms").toString())
+
+            // Paused by a command steered here: the line stays until its answer time is up, and
+            // still steers.
+            val until = now + LiveUse.STEERED_ANSWER_MILLIS
+            uses.set(LiveUse(foreground = false, playing = false, steering = true, answerUntil = until))
+            assertTrue(uses.get().answering(now))
+            live.configure(session, null)
+            val answering = configured()
+            assertEquals(JsonPrimitive(until), answering.getValue("eligible_until_ms"))
+            assertEquals(JsonPrimitive(true), answering.getValue("steering"))
+
+            // Past it, a phone paused and put away has no line, as before.
+            now = until
+            assertFalse(uses.get().answering(now))
+            uses.set(LiveUse(foreground = false, playing = false, steering = true, answerUntil = until))
+            live.configure(session, null)
+            assertEquals(JsonNull, configured().getValue("eligible_until_ms"))
+
+            // In front or playing it never counts; nor in one-host mode, which has its own deadline.
+            assertFalse(LiveUse(foreground = true, playing = false, steering = true, answerUntil = now + 1).answering(now))
+            assertFalse(LiveUse(foreground = false, playing = false, steering = true, answerUntil = now + 1, oneHost = true).answering(now))
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun aLifeOnlyChangeKeepsTheHostReportAndAnotherAccountGetsTheQuietOne() {
         // Review of P34 round 2, MUST 2: a history deletion anywhere moves the account's life.
         // The same account's line keeps the activation it has reported; only another account

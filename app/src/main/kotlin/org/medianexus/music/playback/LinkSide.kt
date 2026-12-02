@@ -30,6 +30,8 @@ internal class LinkSide(
     private val choice: (PlayerCommand, () -> Int) -> Int,
     /** One-host mode: after the word stopped this phone, write "handed on" to disk. */
     private val handOn: (String) -> Unit = {},
+    /** A command steered here from another device is about to act (the line keeps answering). */
+    private val steeredHere: () -> Unit = {},
     /** The app's one switch (design D2 5.6). */
     private val oneHost: Boolean = org.medianexus.music.BuildConfig.NEXUS_ONE_HOST,
 ) {
@@ -369,6 +371,7 @@ internal class LinkSide(
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
         val what = command.command["do"]?.jsonPrimitive?.contentOrNull
         org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
+        if (command.who != "here") steeredHere()
         return try {
             choice(command) { carryOut(command, songs) }.also { org.medianexus.music.nexus.LinkTrace.stamp("acted $what -> $it") }
         } finally {
