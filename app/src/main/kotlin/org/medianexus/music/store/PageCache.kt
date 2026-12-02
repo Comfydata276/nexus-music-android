@@ -4,6 +4,9 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -108,7 +111,9 @@ class PageCache(
     /** Guards `memory`, `held` and every slot. */
     private val state = Any()
     private val slots = HashMap<String, Slot>()
-    private val diskWrites = Mutex()
+    // Normal operations on different pages keep their own disk turns. A clear is exclusive
+    // only while it invalidates the current copies and removes their files, on the IO thread.
+    private val diskAccess = ReentrantReadWriteLock(true)
 
     /** The pages held in memory, least lately used first, and what they weigh together. */
     private val memory = LinkedHashMap<String, Slot>(32, 0.75f, true)
@@ -165,7 +170,7 @@ class PageCache(
                 if (slot.written == slot.version) slot.version else -1L
             }
             if (before >= 0) {
-                val read = withContext(io) { readFile(spec) }
+                val read = withContext(io) { diskAccess.read { readFile(spec) } }
                 synchronized(state) {
                     heldValue(spec.key, slot)?.let {
                         @Suppress("UNCHECKED_CAST")
@@ -181,7 +186,7 @@ class PageCache(
             // Changed meanwhile, and not held: read it again after the newer write.
             slot.disk.withLock { }
         }
-        return diskWrites.withLock { withContext(io) { readFile(spec) } }
+        return withContext(io) { diskAccess.read { readFile(spec) } }
     }
 
     /**
@@ -390,10 +395,11 @@ class PageCache(
         kept()
         beforeWrite(spec.key)
         slot.disk.withLock {
-            // A newer write that got here first has made this one pointless.
-            diskWrites.withLock {
-                if (slot.written < mine) {
-                    val safe = withContext(io) { writeFile(spec, value) || fileFor(spec.key).let { !it.exists() || it.delete() } }
+            withContext(io) {
+                diskAccess.read {
+                    // A newer write or a cache clear may have overtaken this one.
+                    if (synchronized(state) { slot.written >= mine }) return@read
+                    val safe = writeFile(spec, value) || fileFor(spec.key).let { !it.exists() || it.delete() }
                     synchronized(state) {
                         // With no older copy on disk, the page can be let go of.
                         if (safe && slot.written < mine) slot.written = mine
@@ -429,9 +435,11 @@ class PageCache(
             slot.version
         }
         slot.disk.withLock {
-            diskWrites.withLock {
-                val gone = withContext(io) { fileFor(key).let { !it.exists() || it.delete() } }
-                synchronized(state) { if (gone && slot.written < mine) slot.written = mine }
+            withContext(io) {
+                diskAccess.read {
+                    val gone = fileFor(key).let { !it.exists() || it.delete() }
+                    synchronized(state) { if (gone && slot.written < mine) slot.written = mine }
+                }
             }
         }
     }
@@ -443,7 +451,7 @@ class PageCache(
     /** Invalidates memory and reads in flight before clearing the files. A page fetched
      * after this point can refill the cache once the disk turn is released. */
     internal suspend fun clearPages(): Boolean = withContext(io) {
-        diskWrites.withLock {
+        diskAccess.write {
             val cleared = synchronized(state) {
                 memory.clear()
                 held = 0
