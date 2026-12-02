@@ -334,6 +334,7 @@ class DownloadsTest {
         val clock = shadowOf(Looper.getMainLooper())
         catalogue.keep(DownloadedList("playlist:p1", "C"))
         val engine = downloads()
+        run { engine.download(emptyList()) }
         until("measured") { clock.idleFor(16, TimeUnit.MILLISECONDS); engine.state.value.occupied >= 0 }
         fun waitWindow() = clock.idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
         fun change(name: String, urgent: Boolean = false) {
@@ -349,11 +350,13 @@ class DownloadsTest {
             }
         }
 
-        // Put A through the ordinary path after a quiet window, so the next two changes
-        // both land inside A's window. The return to A must still replace the urgent B.
-        waitWindow()
+        // Start the counterexample exactly when the ordinary A was delivered. Startup and
+        // the folder measurement can make their own publications before this point.
         change("A")
-        assertEquals("A", engine.shown.value.collections.single().name)
+        until("ordinary A was shown") {
+            clock.idleFor(1, TimeUnit.MILLISECONDS)
+            engine.shown.value.collections.singleOrNull()?.name == "A"
+        }
         change("B", urgent = true)
         assertEquals("B", engine.shown.value.collections.single().name)
         change("A")
