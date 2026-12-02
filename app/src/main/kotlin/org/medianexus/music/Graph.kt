@@ -215,6 +215,14 @@ class Graph(
      *  off: nothing about the car is observed then. */
     internal val car = if (BuildConfig.NEXUS_ONE_HOST && liveForeground != null) org.medianexus.music.playback.CarPresence() else null
 
+    /** The signed-in account's refused moves, kept in its own folder (P43 item 3, C36). Written
+     *  off the link's worker, in order. */
+    internal val linkRefusals = org.medianexus.music.nexus.LinkRefusals(
+        { key -> accountDirs(context.filesDir, context.cacheDir, key).data },
+        write = java.util.concurrent.Executors.newSingleThreadExecutor { work -> Thread(work, "link-refusals").apply { isDaemon = true } }::execute,
+        failed = { diagnostics.note(org.medianexus.music.nexus.LinkRefusals.WRITE_FAILED_NOTE) },
+    )
+
     internal val phoneLink = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
@@ -226,6 +234,9 @@ class Graph(
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
+            // (The account whose turn made it, by its folder: written there whoever is signed in.)
+            refused = { line, person -> linkRefusals.record(line, person?.let(folders::of)) },
+            heldBack = { diagnostics.note(org.medianexus.music.nexus.PhoneLink.HELD_NOTE) },
             car = { car?.state?.value },
         )
     }
@@ -378,6 +389,7 @@ class Graph(
             clearRecentlyPlayed = { owner ->
                 if (nexus?.appSession?.value?.scope?.sameSession(owner) == true) accounts.state.value?.clearRecentlyPlayed(owner)
             },
+            noteLocal = { line -> diagnostics.note(line) },
             statsSignedIn = { signedIn ->
                 scope.launch {
                     if (resumed.value && interactive()) nexus?.listening?.prefetch(signedIn)
@@ -416,6 +428,20 @@ class Graph(
             if (!requestsUpgrade.run()) diagnostics.note("Earlier Requests cleanup will be retried.")
         }
         scope.launch { requestsRouter.follow(made) }
+        // The account whose verified session found Requests available is remembered, for its
+        // entry on a later run while the server is still being checked; switched off, forgotten
+        // (P43, C34 point 5). Keyed on the session without `checking` (P39, M3).
+        scope.launch {
+            combine(made.appSession.map { it?.copy(checking = false) }.distinctUntilChanged(), requestsRouter.access, accounts.state) { session, access, account ->
+                val now = settings.state.value
+                val next = org.medianexus.music.requests.RequestsKept.remembered(
+                    session, account?.account?.nexusPerson, account?.account?.key, now.offline, access, now.requestsAccount)
+                if (next != now.requestsAccount) settings.update { it.copy(requestsAccount = next) }
+            }.collect {}
+        }
+        // The record of refused moves is the signed-in account's own, read from its folder; none
+        // signed out (P43 item 3, C36 M1).
+        scope.launch(Dispatchers.IO) { accounts.state.map { it?.account?.key }.distinctUntilChanged().collect(linkRefusals::account) }
         // Keep the process available while the Nexus sign-in completes.
         scope.launch {
             var held: org.medianexus.music.requests.SignInService.Hold? = null

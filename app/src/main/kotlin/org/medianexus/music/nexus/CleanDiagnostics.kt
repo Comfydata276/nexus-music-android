@@ -424,11 +424,13 @@ internal class CleanDiagnostics(
         }
     }
 
-    /** Page, export and machine start from the same canonical record via their own paths. */
-    fun export(open: () -> OutputStream?) {
+    /** Page, export and machine start from the same canonical record via their own paths. The
+     *  saved file begins with [kept], the page's part kept on this phone and not sent (review of
+     *  P43, 2: the refusals are in the saved file, as on Windows). */
+    fun export(kept: () -> String = { "" }, open: () -> OutputStream?) {
         startWorker()
         enqueue {
-            val text = readText() ?: return@enqueue
+            val text = kept() + (readText() ?: return@enqueue)
             safe { open()?.use { it.write(text.encodeToByteArray()) } }
         }
     }

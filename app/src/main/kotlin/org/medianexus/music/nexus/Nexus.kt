@@ -81,6 +81,8 @@ class Nexus internal constructor(
     private val statsSignedIn: (AppScope) -> Unit = {},
     /** One-host mode's line (design D2 5.6): the app's switch, as the link carries it. */
     private val oneHostLine: Boolean = phoneLink?.oneHost == true,
+    /** A line for Diagnostics' own log, kept on this phone (P44: the backstop's count). */
+    private val noteLocal: (String) -> Unit = {},
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -200,6 +202,7 @@ class Nexus internal constructor(
             whenReaderHasRoom = { resume -> phoneLink?.whenReaderHasRoom(resume) ?: resume() },
             oneHost = oneHostLine,
             shown = { phoneLink?.lineStatus(it) },
+            heldBack = { noteLocal(LINE_HELD_NOTE) },
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -441,7 +444,7 @@ class Nexus internal constructor(
             put("happened", buildJsonObject {
                 put("event", event)
                 put("given", given())
-                if (live != null) put("at_ms", elapsed())
+                if (live != null) put("at_ms", lineNow())
             })
         })
     }
@@ -513,9 +516,15 @@ class Nexus internal constructor(
         })
     }
 
+    /** The line time last handed to core (on the worker): a line block's `next_ms` is judged
+     *  against the step that produced it (P44, the line clock's backstop). */
+    private var lineAt = 0L
+
+    private fun lineNow(): Long = elapsed().also { lineAt = it }
+
     private fun tellLine(event: JsonObject) {
         if (machine == 0L || stopped.get() || criticalKeepFailed) return
-        applyOut(linkReduction { Core.nexusLineEvent(machine, event, elapsed(), given()) }, false, false)
+        applyOut(linkReduction { Core.nexusLineEvent(machine, event, lineNow(), given()) }, false, false)
     }
 
     /** Called on the worker while the transport is waiting at its write. The returned grant
@@ -525,57 +534,48 @@ class Nexus internal constructor(
         val app = liveApp?.takeIf { it.verified && !it.offline && it.scope.matchesKept(parts.saved) } ?: return null
         val line = permit["line"] as? JsonObject ?: return null
         if (line["account_generation"] != app.scope.wire["generation"]) return null
-        val out = linkReduction { Core.nexusLinePermit(machine, permit, elapsed()) }
+        val out = linkReduction { Core.nexusLinePermit(machine, permit, lineNow()) }
         (out["line"] as? JsonObject)?.let { line ->
-            live?.let { it.apply(it.receive(line)) }
+            live?.let { it.apply(it.receive(line, lineAt)) }
         }
         return out["line_send"] as? JsonObject
     }
 
-    /**
-     * P35: core reads the server's hello once a run, and again only when told the network is
-     * back or when a call needs it. Started while the server was out, the session stays
-     * unverified (no line, no requests, no sharing) until the network changes. So while it is
-     * signed in, unverified and not offline, core is told so on a back-off (5 s, doubling to
-     * five minutes), and asks the hello again; verified, it stops. (Windows looks at the
-     * server itself: 5 s after start, then hourly.)
-     */
-    private var recheck: java.util.concurrent.ScheduledFuture<*>? = null
-    private var recheckDelay = RECHECK_FIRST_MILLIS
-    /** How many times core has been told to look again (for the tests). */
+    /** How many times core has been told to look again at the app's coming to the front (for
+     *  the tests). */
     internal val rechecksTold = java.util.concurrent.atomic.AtomicInteger()
 
-    /** The app has come to the front: an unverified session asks at once, and its back-off
-     *  starts again from five seconds (review of P35, LATER 1). */
+    /**
+     * The app has come to the front by the person's hand: the person is waiting for the server
+     * (`Press::WaitingForServer`, core C32), so an unverified session is asked about at once,
+     * or within 15 s of the last check, and the library's series is brought to its quick
+     * spacing. The re-checks between are the library's own series (core C29, pinned since P39):
+     * the app's own loop is gone, since each of its firings would restart the library's quick
+     * phase (review of C29, its MUST). (A repeated "network up" no longer asks: C31.)
+     */
     fun cameToFront() = onWorker {
         val app = liveApp
         if (app == null || app.verified || app.offline || offlineNow() || stopped.get()) return@onWorker
-        recheck?.cancel(false)
-        recheck = null
-        recheckDelay = RECHECK_FIRST_MILLIS
         rechecksTold.incrementAndGet()
-        tell(networkEvent(true))
+        waitingTold.incrementAndGet()
+        tell(WAITING_FOR_SERVER)
     }
 
-    private fun recheckWhileUnverified(app: AppSession?) {
-        if (app == null || app.verified || app.offline) {
-            recheck?.cancel(false)
-            recheck = null
-            recheckDelay = RECHECK_FIRST_MILLIS
-            return
-        }
-        if (recheck?.isDone == false) return
-        val delay = recheckDelay
-        recheckDelay = (recheckDelay * 2).coerceAtMost(RECHECK_MAX_MILLIS)
-        recheck = worker.schedule({
-            recheck = null
-            val now = liveApp
-            if (now != null && now.scope == app.scope && !now.verified && !now.offline && !offlineNow() && !stopped.get()) {
-                rechecksTold.incrementAndGet()
-                tell(networkEvent(true))
-            }
-        }, delay, TimeUnit.MILLISECONDS)
+    /**
+     * The person is waiting for the server (core C32): made at a PRESS that needs the server
+     * while the session may be unverified, before the call the press makes. Core asks nothing
+     * when the session is verified, signed out or Offline, and at most once in 15 s otherwise.
+     * Never from a timer, a poll, a recomposition or a worker: every caller is a person's press
+     * (P39, listed in its report).
+     */
+    fun waitingForServer() = onWorker {
+        if (machine == 0L) return@onWorker
+        waitingTold.incrementAndGet()
+        tell(WAITING_FOR_SERVER)
     }
+
+    /** How many times the person's waiting was told to core (for the tests). */
+    internal val waitingTold = java.util.concurrent.atomic.AtomicInteger()
 
     internal fun featureOnline(scope: AppScope): Boolean =
         !stopped.get() && !offlineNow() && appSession.value?.let { it.scope == scope && it.verified && !it.offline } == true
@@ -633,8 +633,10 @@ class Nexus internal constructor(
         val app = liveApp?.takeIf { !criticalKeepFailed && it.scope.matchesKept(parts.saved) && it.scope != failedLifeMove }
         featureSession.value = app
         val device = parts.saved?.get("device") as? JsonPrimitive
+        // (Without `checking`: a flip of it alone redraws the screens that show it, and runs none
+        // of the sharing and line work keyed on this session. Review of P39, M3.)
         sharingState.value = if (live == null || app == null || device == null) null else SharingSession(
-            app, liveCapability.value, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
+            app.copy(checking = false), liveCapability.value, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
         )
         if (app?.scope != sharingClock?.scope || app?.offline == true || app?.verified == false) sharingClock = null
         listening.sessionChanged(app?.scope)
@@ -752,7 +754,7 @@ class Nexus internal constructor(
     }
 
     private fun applyOut(out: JsonObject, atStart: Boolean, signOut: Boolean) {
-        val line = (out["line"] as? JsonObject)?.let { live?.receive(it) }
+        val line = (out["line"] as? JsonObject)?.let { live?.receive(it, lineAt) }
         val does = (out["do"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: run {
             lastFailure = IllegalStateException("The shared machine refused an event.")
             return
@@ -767,12 +769,15 @@ class Nexus internal constructor(
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) {
             val before = liveApp
-            phoneLink?.retireAccount(sameAccount = nextApp != null && before != null && nextApp.scope.sameSession(before.scope))
+            phoneLink?.retireAccount(sameAccount = nextApp != null && before != null && nextApp.scope.sameSession(before.scope),
+                next = nextApp?.scope?.person)
+        } else if (liveApp == null && nextApp != null) {
+            // Signed in: the bridge drives this account's device (its refusals are its own).
+            phoneLink?.accountIs(nextApp.scope.person)
         }
         if (wasSigningIn && !signingIn && nextApp?.scope != liveApp?.scope) statsSignIn = nextApp?.scope
         if (statsSignIn != nextApp?.scope) statsSignIn = null
         liveApp = nextApp
-        recheckWhileUnverified(nextApp)
         // Requests can keep its navigation decision while the new life is being kept.
         // The transport still requires a fully published feature session.
         featureOwner.value = nextApp?.scope
@@ -1201,6 +1206,8 @@ class Nexus internal constructor(
     internal companion object {
         /** How long sign-out and closing wait for "leaving" to be written (review MUST 4). */
         const val LEAVE_WITHIN_MS = 2_000L
+        /** Diagnostics' own note when the line clock's backstop held a wake back (P44). */
+        const val LINE_HELD_NOTE = "Nexus line: a wake core left due was held back 250 ms"
         private val SHARING_OWNER_KEYS = setOf("backend", "account", "restore")
         /** A number the machine wrote, handed back to it as a number. */
         fun number(text: String): JsonPrimitive = JsonPrimitive(text.toBigDecimal())
@@ -1211,11 +1218,11 @@ class Nexus internal constructor(
             put("permission", permission?.let(::JsonPrimitive) ?: JsonNull)
         }
 
+        /** `Happened::Pressed(Press::WaitingForServer)` (core C32). */
+        private val WAITING_FOR_SERVER = buildJsonObject { put("pressed", buildJsonObject { put("waiting_for_server", buildJsonObject {}) }) }
+
         /** How often the machine is told a minute has passed (`client::TICK_MS`). */
         const val TICK_MILLIS = 60_000L
-        /** An unverified session's back-off before core is told to look again (P35). */
-        const val RECHECK_FIRST_MILLIS = 5_000L
-        const val RECHECK_MAX_MILLIS = 300_000L
 
         /** Where a backend answers `hello` (`proto::HELLO`). */
         const val HELLO_PATH = "/nexus/api/hello"

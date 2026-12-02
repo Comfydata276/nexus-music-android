@@ -29,6 +29,8 @@ if [ "${1:-}" = "--relock" ]; then
   cd "$here" && exec cargo update nexus-core
 fi
 out="${1:?native/build: where to put the libraries}"
+# The commit Cargo.toml pins is the one Cargo.lock resolves, or nothing is built (P43).
+"$here/pin-check" "$here" || exit 1
 
 ndk="${ANDROID_HOME:-/sdk}/ndk/$ndk_version"
 if [ ! -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then

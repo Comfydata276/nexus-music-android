@@ -45,6 +45,11 @@ internal class PhoneLink(
     val oneHost: Boolean = false,
     /** One-host mode: the car as last seen (design D2 4.9); handed to core raw each turn. */
     private val car: () -> org.medianexus.music.playback.CarPresence.Seen? = { null },
+    /** A move refused (core's one line of who decided and why, C36), with the Nexus person
+     *  whose turn made it: for that account's own record of refusals (P43 item 3; its review, 1). */
+    private val refused: (String, String?) -> Unit = { _, _ -> },
+    /** The link clock's backstop held a wake back (P44): for Diagnostics' own log. */
+    private val heldBack: () -> Unit = {},
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -83,7 +88,13 @@ internal class PhoneLink(
         val takeover: LinkRouting.Decision? = null,
         val allowed: () -> Boolean = { true },
         val continuation: ContinuePress? = null,
+        /** After this turn the bridge drives the account of this person (a retirement's own
+         *  turn: what it ends is still the retired account's). */
+        val then: Owner? = null,
     )
+
+    /** The Nexus person whose device the bridge drives; null signed out. */
+    private class Owner(val person: String?)
 
     internal enum class ContinueResult { MOVED, PICKUP, DECLINED, CANCELLED }
 
@@ -141,6 +152,10 @@ internal class PhoneLink(
     private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
 
+    /** The time the last turn handed the bridge, and the clock's backstop (P44). On the worker. */
+    private var drivenAt = 0L
+    private val backstop = WakeBackstop(heldBack)
+
     private val worker by lazy {
         scope.launch(dispatcher) {
             var timer: kotlinx.coroutines.Job? = null
@@ -149,6 +164,7 @@ internal class PhoneLink(
                 if (turn.lookupFinished) lookup = false
                 val current = door
                 if (current == null || turn.door != null && turn.door !== current) {
+                    turn.then?.let { owner = it.person }
                     turn.continuation?.result?.complete(ContinueResult.CANCELLED)
                     turn.stamp?.let { stamp ->
                         stamp.mark.previous = stamp.previous
@@ -180,13 +196,18 @@ internal class PhoneLink(
                     null
                 } finally {
                     drained(epoch)
+                    // (The retired account's turn is over: the next one is the next account's.)
+                    turn.then?.let { owner = it.person }
                 }
                 if (next != null && (showing() || playerTurns())) {
+                    // (A wake the bridge leaves due at its own turn is driven once at once, then
+                    // held back: never a spin on the bridge's lock. P44.)
+                    val wait = backstop.wait(next, drivenAt, clock())
                     timer = launch {
-                        delay((next - clock()).coerceAtLeast(1))
+                        delay(wait.coerceAtLeast(1))
                         mailbox.send(Turn(TICK, door = current))
                     }
-                }
+                } else backstop.clear()
             }
         }
     }
@@ -241,7 +262,7 @@ internal class PhoneLink(
     /** The account's scope changed. `sameAccount`: only its life moved (a history deletion,
      *  here or elsewhere): in one-host mode nothing is retired, its music plays on and its
      *  activation stands (review of P34, 5). With the switch off, as before. */
-    fun retireAccount(sameAccount: Boolean = false) {
+    fun retireAccount(sameAccount: Boolean = false, next: String? = owner) {
         if (oneHost && sameAccount) return
         val active = authority != null || shown.value != null
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
@@ -256,7 +277,22 @@ internal class PhoneLink(
         if (oneHost) forgetHost.set(true)
         // One-host mode: the bridge is told on a turn of its own even with no line to leave;
         // with the switch off a turn is needed only to leave the line (P28 LATER 4).
-        door?.let { if (active) enqueue(Turn(LEAVE, door = it)) else if (oneHost) enqueue(Turn(INGRESS, door = it)) }
+        // The next account's from the turn after the retirement's own (P43 review, 1).
+        val handed = door?.let {
+            if (active) enqueue(Turn(LEAVE, door = it, then = Owner(next)))
+            else if (oneHost) enqueue(Turn(INGRESS, door = it, then = Owner(next)))
+            else false
+        } == true
+        if (!handed) owner = next
+    }
+
+    /** Whose device the bridge drives (the Nexus person; null signed out): a refusal its turn
+     *  makes is that account's, whoever is signed in when it arrives (P43 review, 1). Set at a
+     *  sign-in; a change of account goes through [retireAccount]. */
+    @Volatile private var owner: String? = null
+
+    fun accountIs(person: String?) {
+        owner = person
     }
 
     fun shut() {
@@ -730,7 +766,7 @@ internal class PhoneLink(
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
             put("machine", door.machine)
-            put("now_ms", clock())
+            put("now_ms", clock().also { drivenAt = it })
             put("event", event)
             put("player", snapshot)
             if (oneHost) shownStatus?.let { put("line_status", it) }
@@ -825,6 +861,7 @@ internal class PhoneLink(
                 val side = oldSide ?: return@let
                 scope.launch(Dispatchers.Main) { if (side === player) side.handedOn(owner) }
             }
+            effect.text("refusal")?.let { line -> refused(line, owner) }
             effect.text("say")?.let {
                 note = it
                 speak(it)
@@ -1052,6 +1089,8 @@ internal class PhoneLink(
         private const val NO_ROW = -2L
         private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."
         private const val HEX = "0123456789abcdef"
+        /** Diagnostics' own note when the link clock's backstop held a wake back (P44). */
+        const val HELD_NOTE = "Link: a wake the bridge left due was held back 250 ms"
         private val INGRESS = JsonPrimitive("ingress")
         private val TICK = JsonPrimitive("tick")
         private val LEAVE = JsonPrimitive("leave")

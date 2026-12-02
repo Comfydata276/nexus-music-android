@@ -11,6 +11,8 @@ set -euo pipefail
 [ -n "${NEXUS_SLICE:-}" ] || { echo "scripts/check: NEXUS_SLICE is not set. Say your slice first, e.g.: NEXUS_SLICE=p36 scripts/check" >&2; exit 2; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+# The core pinned in native/Cargo.toml is the one native/Cargo.lock resolves (P43).
+native/pin-check native
 
 tasks=(:app:assembleDebug :app:testDebugUnitTest :app:lintDebug)
 release=false

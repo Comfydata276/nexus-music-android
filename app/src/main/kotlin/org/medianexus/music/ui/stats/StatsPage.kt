@@ -74,7 +74,9 @@ fun StatsPage(route: Route.Stats) {
     val first = pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs ?: overview?.firstMs
     val filters = remember(first) { StatsCalendar().filters(first) }
 
-    LaunchedEffect(session, visible, period) {
+    // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
+    // start the timed read again. M3.)
+    LaunchedEffect(session?.copy(checking = false), visible, period) {
         if (nexus == null || scope == null || !capable || !online || !visible) return@LaunchedEffect
         val timer = flow {
             while (true) {
@@ -91,7 +93,8 @@ fun StatsPage(route: Route.Stats) {
     val status = when {
         session == null -> StatsWords["sign_in"]
         session.offline -> StatsWords["offline"]
-        !session.verified -> StatsWords["unreachable"]
+        // (Core C34: "checking" exactly while the session's check is out or near.)
+        !session.verified -> if (session.checking) StatsWords["checking"] else StatsWords["unreachable"]
         !session.statsOverview -> StatsWords["update_server"]
         page?.words != null -> page.words
         overview == null -> StatsWords["checking"]
@@ -119,14 +122,14 @@ fun StatsPage(route: Route.Stats) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        TitleBar(StatsWords["title"], onBack = ui.navigator::back)
+        TitleBar(StatsWords["title"], onBack = ui.navigator::backPressed)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "periods") {
-                StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) period = it })
+                StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) { ui.waitingForServer(); period = it } })
             }
             if (period >= all) item(key = "filters") {
                 ChipRow(filters.map { it.first }, filters.indexOfFirst { it.second == period }.coerceAtLeast(0),
-                    onChoose = { period = filters[it].second })
+                    onChoose = { ui.waitingForServer(); period = filters[it].second })
             }
             if (status != null) item(key = "status") { Note(status) }
             if (overview != null && overview.starts > 0L) {

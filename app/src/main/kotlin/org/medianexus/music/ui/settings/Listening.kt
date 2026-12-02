@@ -18,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,7 +75,10 @@ private data class HistoryMessage(val scope: AppScope, val words: String, val un
 @Composable
 internal fun HistorySetting(graph: Graph) {
     val nexus = graph.nexus ?: return
-    val session by nexus.appSession.collectAsStateWithLifecycle()
+    // (The session without `checking`: this setting does not show it, so a flip of it alone does
+    // not redraw it. Review of P39, M3.)
+    val whole = nexus.appSession.collectAsStateWithLifecycle()
+    val session by remember(whole) { derivedStateOf { whole.value?.copy(checking = false) } }
     val scope = session?.scope
     val work = rememberCoroutineScope()
     var message by remember { mutableStateOf<HistoryMessage?>(null) }
