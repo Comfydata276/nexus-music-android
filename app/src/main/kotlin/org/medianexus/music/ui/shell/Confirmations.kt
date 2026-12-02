@@ -6,10 +6,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import org.medianexus.music.R
 import org.medianexus.music.downloads.Downloads
+import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.settings.ListeningDialogFrame
 import org.medianexus.music.ui.settings.ListeningText
@@ -55,6 +60,22 @@ internal fun Ui.ask(question: Question, deed: () -> Unit) {
     val owner = account ?: return
     confirmations.ask(question, valid = {
         account === owner && graph.accounts.state.value === owner && (graph.session.state.value as? org.medianexus.music.SessionState.SignedIn)?.api === owner.api
+    }, deed = deed)
+}
+
+@Composable
+internal fun rememberNexusConfirmations(nexus: Nexus, owner: String?): Confirmations {
+    val sessions = remember(nexus) { nexus.appSession.map { it?.scope }.distinctUntilChanged() }
+    val scope by sessions.collectAsStateWithLifecycle(nexus.appSession.value?.scope)
+    return remember(nexus, owner, scope) { Confirmations() }
+}
+
+internal fun Confirmations.askNexus(nexus: Nexus, question: Question, deed: () -> Unit) {
+    val session = nexus.appSession.value?.scope
+    val owner = nexus.shown.value?.who
+    ask(question, valid = {
+        nexus.shown.value?.screen == "signed_in" && nexus.shown.value?.who == owner &&
+            nexus.appSession.value?.scope == session
     }, deed = deed)
 }
 

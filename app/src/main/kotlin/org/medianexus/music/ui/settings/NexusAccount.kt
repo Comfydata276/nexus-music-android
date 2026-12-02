@@ -1,6 +1,7 @@
 package org.medianexus.music.ui.settings
 
-import org.medianexus.music.ui.shell.Confirmations
+import org.medianexus.music.ui.shell.rememberNexusConfirmations
+import org.medianexus.music.ui.shell.askNexus
 import org.medianexus.music.ui.shell.ConfirmWords
 import org.medianexus.music.ui.shell.Host
 import androidx.compose.foundation.layout.Arrangement
@@ -76,20 +77,11 @@ internal fun NexusAccount(graph: Graph) {
     val shown = nexusShown(graph) ?: return
     val nexus = graph.nexus ?: return
     val colors = Theme.colors
-    val appSession by nexus.appSession.collectAsStateWithLifecycle()
-    val confirmation = remember(nexus, shown.who, appSession?.scope) { Confirmations() }
-    fun askAccount(question: org.medianexus.music.ui.shell.Question, deed: () -> Unit) {
-        val session = nexus.appSession.value?.scope
-        val owner = nexus.shown.value?.who
-        confirmation.ask(question, valid = {
-            nexus.shown.value?.screen == "signed_in" && nexus.shown.value?.who == owner &&
-                nexus.appSession.value?.scope == session
-        }, deed = deed)
-    }
+    val confirmation = rememberNexusConfirmations(nexus, shown.who)
     SettingRow(shown.who.orEmpty(), shown.row) {
         TextButton(stringResource(R.string.sign_out), onClick = {
             val pending = graph.accounts.state.value?.downloads?.pendingCount() ?: 0
-            askAccount(ConfirmWords.signOut(pending)) {
+            confirmation.askNexus(nexus, ConfirmWords.signOut(pending)) {
                 nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
             }
         })
@@ -147,7 +139,7 @@ internal fun NexusAccount(graph: Graph) {
                     TextButton(
                         stringResource(if (row.working) R.string.forcing_out else R.string.force_out),
                         onClick = {
-                            askAccount(ConfirmWords.device(row.name)) {
+                            confirmation.askNexus(nexus, ConfirmWords.device(row.name)) {
                                 nexus.waitingForServer()
                                 nexus.press(buildJsonObject { put("force_out", buildJsonObject { put("device", row.id) }) })
                             }
