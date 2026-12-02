@@ -95,8 +95,8 @@ fun OutsideArtistPage(route: Route.OutsideArtist) {
     // (A song carries no picture: its album's, where the page has that album.)
     val covers = remember(artist) { artist?.let { (it.albums + it.smaller).associate { release -> release.offer.album to release.offer.cover } }.orEmpty() }
     Column(Modifier.fillMaxSize()) {
-        TitleBar(if (scrolled) name else "", onBack = ui.navigator::back)
-        Refreshable(state.asking && artist != null, { ui.waitingForServer(); model.again() }) {
+        TitleBar(if (scrolled) name else "", onBack = ui.navigator::backPressed)
+        Refreshable(state.asking && artist != null, model::again) {
             val width = with(androidx.compose.ui.platform.LocalDensity.current) { androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp() }
             val columns = gridColumns(width)
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -217,8 +217,8 @@ fun OutsideAlbumPage(route: Route.OutsideAlbum) {
         },
     )
     Column(Modifier.fillMaxSize()) {
-        TitleBar(if (scrolled) title else "", onBack = ui.navigator::back)
-        Refreshable(state.asking && page != null, { ui.waitingForServer(); model.again() }) {
+        TitleBar(if (scrolled) title else "", onBack = ui.navigator::backPressed)
+        Refreshable(state.asking && page != null, model::again) {
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
                 item(key = "hero", contentType = "hero") {
                     val artistId = offer?.artistId.orEmpty()

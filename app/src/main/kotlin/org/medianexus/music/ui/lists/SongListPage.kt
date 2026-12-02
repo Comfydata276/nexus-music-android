@@ -168,7 +168,7 @@ fun SongListPage(
         if (selection.active && songs != null) {
             SelectionBar(selection, { selection.places.sorted().mapNotNull { songs.getOrNull(it) } }, inPlaylist = editable)
         } else {
-            TitleBar(if (scrolled || bare) hero.title else "", onBack = ui.navigator::back)
+            TitleBar(if (scrolled || bare) hero.title else "", onBack = ui.navigator::backPressed)
         }
         Refreshable(feed.refreshing, feed::refresh) {
             // Offline, a failure to reach the server is what offline is: the pill in the title

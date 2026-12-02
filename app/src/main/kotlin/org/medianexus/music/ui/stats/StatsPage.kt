@@ -91,7 +91,8 @@ fun StatsPage(route: Route.Stats) {
     val status = when {
         session == null -> StatsWords["sign_in"]
         session.offline -> StatsWords["offline"]
-        !session.verified -> StatsWords["unreachable"]
+        // (Core C34: "checking" exactly while the session's check is out or near.)
+        !session.verified -> if (session.checking) StatsWords["checking"] else StatsWords["unreachable"]
         !session.statsOverview -> StatsWords["update_server"]
         page?.words != null -> page.words
         overview == null -> StatsWords["checking"]
@@ -119,7 +120,7 @@ fun StatsPage(route: Route.Stats) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        TitleBar(StatsWords["title"], onBack = ui.navigator::back)
+        TitleBar(StatsWords["title"], onBack = ui.navigator::backPressed)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "periods") {
                 StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) { ui.waitingForServer(); period = it } })

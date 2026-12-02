@@ -293,7 +293,11 @@ class LiveDriverTest {
         make(enabled = true)
         // The start's own hello, then the series' quick phase (each within 15 s of the last).
         val first = run { Thread.sleep(3_000); hellos() }
-        Thread.sleep(33_000)
+        // (Core C34: "checking" while the series' check is out or within 15 s, so through
+        // the quick phase.)
+        val checking = (1..6).map { Thread.sleep(5_000); driver.appSession.value?.checking }
+        assertTrue("checking through the quick phase: $checking", checking.all { it == true })
+        Thread.sleep(3_000)
         val again = hellos() - first
         assertTrue("the series asked again with no connection: $again in 33 s (session ${driver.appSession.value}; asked ${backend.asked.takeLast(6)})", again >= 2)
         assertEquals("no connection was ever opened while unverified", livesBefore, backend.asked.count { it == "GET /nexus/api/live" })

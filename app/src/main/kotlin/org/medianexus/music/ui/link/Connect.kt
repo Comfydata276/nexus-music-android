@@ -110,7 +110,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                     style = Theme.type.heading.copy(color = Theme.colors.text),
                 )
                 BasicText(
-                    stringResource(R.string.link_checking_server),
+                    stringResource(if (session?.checking == true) R.string.link_checking_server else R.string.link_cant_reach_server),
                     Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = Theme.type.body.copy(color = Theme.colors.muted),
                 )

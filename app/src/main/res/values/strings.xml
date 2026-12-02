@@ -823,6 +823,7 @@
     <string name="sharing_held_older">This phone kept your choice. It is older than the changes your Nexus server can still check.</string>
     <string name="link_connect">Connect</string>
     <string name="link_checking_server">Checking the server. Your devices show here when it answers.</string>
+    <string name="link_cant_reach_server">Can\'t reach your Nexus server right now. Nexus Music will retry, and your devices show here when it answers.</string>
     <!-- The device list's first line: whose devices these are (the account's email, or its name with no email). -->
     <string name="link_signed_in_as">Signed in as %1$s</string>
     <string name="link_this_phone">This phone</string>

@@ -16,14 +16,16 @@ class WaitingForServerCallersTest {
 
     /** Every place the call is made, and the press it is made at. */
     private val callers = mapOf(
-        // `Ui.open`: Stats, Requests, an outside artist or album opened by the person.
+        // `Navigator.pressed`, set to it (every page opened, the person's Back, a tab).
         "ui/shell/Ui.kt" to 1,
         // The Connect sheet opened by a tap (Now Playing's button and line, the queue's line).
         "ui/player/NowPlaying.kt" to 4,
         "ui/player/QueueSheet.kt" to 1,
-        // Requests: a pull; the outside pages: a pull each, and "Try again" (`Said`).
-        "ui/requests/RequestsPage.kt" to 1,
-        "ui/requests/OutsidePages.kt" to 3,
+        // Every pull to refresh (`Refreshable`), and a page's "Try again".
+        "ui/parts/Shelves.kt" to 1,
+        "ui/parts/Page.kt" to 1,
+        // The Requests pages' "Try again" (`Said`).
+        "ui/requests/OutsidePages.kt" to 1,
         // Search: the search key, and the outside part's "Try again".
         "ui/search/SearchPage.kt" to 2,
         // Stats: a period chosen (the chips, the year filters).
@@ -37,10 +39,10 @@ class WaitingForServerCallersTest {
     /** A call's line, as it is made: always inside a press's handler. */
     private val pressHandlers = listOf(
         "onClick", "onChoose", "onKeyboardAction", "onTryAgain", "Refreshable(", "connectOpen = true",
-        "TextButton(", "fun open(route: Route)",
+        "TextButton(", "navigator.pressed = ::waitingForServer", "onRefresh = {",
     )
 
-    private fun calls(file: File) = Regex("""\bwaitingForServer\(\)""").findAll(file.readText()).count() -
+    private fun calls(file: File) = Regex("""\bwaitingForServer\(\)|::waitingForServer""").findAll(file.readText()).count() -
         Regex("""fun waitingForServer\(\)""").findAll(file.readText()).count() -
         Regex("""nexus\?\.waitingForServer\(\)""").findAll(file.readText()).count()
 
@@ -53,7 +55,7 @@ class WaitingForServerCallersTest {
         for ((path, _) in callers) {
             val lines = File(main, path).readLines()
             lines.forEachIndexed { index, line ->
-                if (!Regex("""\bwaitingForServer\(\)""").containsMatchIn(line) || "fun waitingForServer" in line || "nexus?.waitingForServer()" in line) return@forEachIndexed
+                if (!Regex("""\bwaitingForServer\(\)|::waitingForServer""").containsMatchIn(line) || "fun waitingForServer" in line || "nexus?.waitingForServer()" in line) return@forEachIndexed
                 val around = lines.subList(maxOf(0, index - 3), index + 1).joinToString("\n") + "\n" + lines.getOrElse(index + 1) { "" }
                 assertTrue("$path:${index + 1} is not at a press: $line", pressHandlers.any { it in around } || "fun submit()" in lines.subList(maxOf(0, index - 4), index).joinToString("\n"))
             }
@@ -61,6 +63,21 @@ class WaitingForServerCallersTest {
         // Core's own: only coming to the front (the person's hand: `MainActivity.onStart`).
         val nexus = File(main, "nexus/Nexus.kt").readText()
         assertEquals("Nexus tells core the person is waiting in two places: cameToFront and waitingForServer", 2, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+    }
+
+    @Test
+    fun theNavigatorSaysItOnlyAtThePersonsOwnMoves() {
+        // open, the person's Back and a tab say it; Back by the app itself (a page whose list
+        // was deleted, a LaunchedEffect) does not.
+        val nav = File(main, "ui/shell/Navigator.kt").readText()
+        for (fn in listOf("fun open(route: Route) {", "fun select(chosen: Tab) {", "fun backPressed() {")) {
+            assertTrue("$fn says the person is waiting", nav.substringAfter(fn).substringBefore("\n    }").contains("pressed()"))
+        }
+        assertTrue("back() by itself says nothing", !nav.substringAfter("    fun back() {").substringBefore("\n    }").contains("pressed()"))
+        val programmatic = main.resolve("ui").walk().filter { it.extension == "kt" }.flatMap { file ->
+            file.readLines().mapIndexedNotNull { i, line -> if ("navigator.backPressed()" in line && "LaunchedEffect" in line) "${file.name}:${i + 1}" else null }
+        }.toList()
+        assertEquals("a LaunchedEffect goes back as a press", emptyList<String>(), programmatic)
     }
 
     @Test

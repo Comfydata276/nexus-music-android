@@ -35,6 +35,10 @@ data class InPlaylist(val playlist: org.medianexus.music.net.Playlist, val index
  */
 @Stable
 class Ui(val graph: Graph, val navigator: Navigator) {
+    init {
+        navigator.pressed = ::waitingForServer
+    }
+
     /** The signed-in account's objects; null for a moment while signing out. */
     var account: AccountGraph? by mutableStateOf(null)
         internal set
@@ -58,13 +62,12 @@ class Ui(val graph: Graph, val navigator: Navigator) {
     val player get() = graph.player
 
 
-    /** Opens a page, closing Now Playing if it's over it (its artist, say). A page that needs
-     *  the Nexus server (Stats, Requests and its outside pages) opened by the person is the
-     *  person waiting for it (P39). */
+    /** Opens a page, closing Now Playing if it's over it (its artist, say). (Every page the
+     *  person opens, goes back to or switches tab to is the person waiting for the server:
+     *  `Navigator.pressed`, set below.) */
     fun open(route: Route) {
         queueOpen = false
         nowPlaying = false
-        if (route is Route.Stats || route == Route.Requests || route is Route.OutsideArtist || route is Route.OutsideAlbum) waitingForServer()
         navigator.open(route)
     }
 

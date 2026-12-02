@@ -18,7 +18,7 @@ crate-type = ["cdylib"]
 # Cargo.lock records it; the build is `--locked`, so it cannot drift. To move to a later
 # release, change `rev` here, run `scripts/dx native/build --relock`, and commit both.
 # (To work on the core and the phone at once: NEXUS_CORE_LOCAL, see native/build.)
-nexus-core = { git = "https://github.com/Comfydata276/nexus-music", rev = "5109c924c11ec8c2f717d244d488e8469d869016" }
+nexus-core = { git = "https://github.com/Comfydata276/nexus-music", rev = "b9aa8550dc08f53d8a4b2d96eb6d74ef24cf45ec" }
 # The Java side of the boundary: finding the call's arguments and handing back its answer.
 # No default features: it never starts a JVM of its own.
 # Calendar arithmetic uses the same chrono types as the core. Android supplies the zone.

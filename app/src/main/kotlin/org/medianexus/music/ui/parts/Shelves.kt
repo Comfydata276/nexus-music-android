@@ -106,9 +106,11 @@ fun Refreshable(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val state = rememberPullToRefreshState()
+    // A pull is the person waiting for the server (core C32/C34; P39).
+    val ui = org.medianexus.music.ui.shell.LocalUi.current
     PullToRefreshBox(
         isRefreshing = refreshing,
-        onRefresh = onRefresh,
+        onRefresh = { ui.waitingForServer(); onRefresh() },
         modifier = modifier.fillMaxSize(),
         state = state,
         indicator = {

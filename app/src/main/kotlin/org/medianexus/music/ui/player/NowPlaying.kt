@@ -136,7 +136,7 @@ fun NowPlaying(onClose: () -> Unit) {
         try {
             progress.collect { backProgress = it.progress }
             if (closing) {
-                if (ui.navigator.canGoBack) ui.navigator.back() else activity?.finish()
+                if (ui.navigator.canGoBack) ui.navigator.backPressed() else activity?.finish()
             } else {
                 closing = true
                 onClose()

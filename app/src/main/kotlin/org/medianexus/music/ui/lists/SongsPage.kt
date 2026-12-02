@@ -59,7 +59,7 @@ import org.medianexus.music.ui.theme.Theme
 fun SongsPage() {
     val ui = LocalUi.current
     Column(Modifier.fillMaxSize()) {
-        TitleBar(stringResource(R.string.songs), onBack = ui.navigator::back)
+        TitleBar(stringResource(R.string.songs), onBack = ui.navigator::backPressed)
         SongsContent()
     }
 }
@@ -311,7 +311,7 @@ fun RecentlyPlayedPage() {
     val selection = rememberSelection(songs)
     Column(Modifier.fillMaxSize()) {
         if (selection.active) SelectionBar(selection, { selection.places.sorted().mapNotNull { songs.getOrNull(it)?.song } })
-        else TitleBar(stringResource(R.string.recently_played), onBack = ui.navigator::back)
+        else TitleBar(stringResource(R.string.recently_played), onBack = ui.navigator::backPressed)
         if (songs.isEmpty()) {
             PageStatus(PageState.Empty(stringResource(R.string.recently_played_empty), icon = R.drawable.ic_history))
             return@Column
@@ -351,7 +351,7 @@ fun RadioPage() {
     val offline = org.medianexus.music.ui.downloads.reachNow().offline
     val playing by ui.player.song.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxSize()) {
-        TitleBar(stringResource(R.string.radio), onBack = ui.navigator::back)
+        TitleBar(stringResource(R.string.radio), onBack = ui.navigator::backPressed)
         val stations = feed.value
         when {
             offline -> PageStatus(PageState.Empty(stringResource(R.string.radio_offline), icon = R.drawable.ic_radio))
