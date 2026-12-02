@@ -312,6 +312,10 @@ class CarOrderTest {
         assertEquals("playlist:p9", tree.orderFor(CarIds.format(CarNode.DownloadedList("playlist:p9")), CarTree.ORDER_OWN)?.first)
         assertNull(tree.orderFor(CarIds.format(CarNode.Album("al-1")), CarTree.ORDER_TITLE))
         assertNull(tree.orderFor(tile.id, "org.medianexus.music.LIKE"))
+        // Refused: an id that parses but is none of the account's playlists (review of P37
+        // round 2, LATER 4), here or downloaded.
+        assertNull(tree.orderFor(CarIds.format(CarNode.Playlist("not-one-of-theirs")), CarTree.ORDER_TITLE))
+        assertNull(tree.orderFor(CarIds.format(CarNode.DownloadedList("playlist:not-one-of-theirs")), CarTree.ORDER_TITLE))
         // No song row, no album, carries them.
         assertTrue(tree.children(CarNode.Playlist("p9"))!!.all { it.actions.isEmpty() })
     }

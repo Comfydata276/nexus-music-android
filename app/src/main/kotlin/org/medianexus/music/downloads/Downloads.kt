@@ -834,12 +834,8 @@ class Downloads(
         // Liked songs: when each was liked, on the records of songs downloaded before (from an
         // album, a playlist, or before the like): with no signal, "newest first" orders by it,
         // and a record kept from before the like had none (P37 round 2). Only that field.
-        if (list.key == "liked") onDisk {
-            for (song in songs) {
-                val entry = catalogue.entry(song.id) ?: continue
-                if (song.starred != null && song.starred.isNotEmpty() && entry.song.starred != song.starred) catalogue.add(entry.copy(song = entry.song.copy(starred = song.starred)))
-            }
-        }
+        // (Under the catalogue's own lock, once for them all: see Catalogue.reliked.)
+        if (list.key == "liked") onDisk { catalogue.reliked(songs.mapNotNull { s -> s.starred?.takeIf { it.isNotEmpty() }?.let { s.id to it } }.toMap()) }
         if (reach.value.offline) return
         // Asked for only if the list is still downloaded whole when its turn to ask comes: it
         // may have been cancelled or removed while this waited (everything written before

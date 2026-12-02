@@ -20,6 +20,48 @@ class CatalogueTest {
     }
 
     @Test
+    fun likedDatesChangeOnlyThatFieldAndAFreshCopySavedAtTheSameTimeSurvives() {
+        // (Review of P37 round 2, LATER 2.) The liked dates used to be read from the catalogue
+        // and written back outside its lock: a fresh copy of the song saved in between had its
+        // new file deleted (the write-back named the old one), and the song would not play
+        // offline until the next start-up check fetched it again.
+        val dir = folder.newFolder()
+        val catalogue = Catalogue(dir)
+        repeat(200) { round ->
+            val id = "s$round"
+            File(dir, "$id.1.flac").writeBytes(ByteArray(3))
+            catalogue.add(Downloaded(Song(id = id, title = "T"), "$id.1.flac", 3, at = 1, suffix = "flac"))
+            // A fresh copy of the song being saved while Liked songs' dates are copied over.
+            File(dir, "$id.2.flac").writeBytes(ByteArray(5))
+            val fresh = Thread { catalogue.add(Downloaded(Song(id = id, title = "T"), "$id.2.flac", 5, at = 2, suffix = "flac")) }
+            val dates = Thread { catalogue.reliked(mapOf(id to "2026-11-30T09:00:00Z")) }
+            if (round % 2 == 0) { fresh.start(); dates.start() } else { dates.start(); fresh.start() }
+            fresh.join(); dates.join()
+            val entry = catalogue.entry(id)!!
+            assertEquals("$round: the fresh copy is the download", "$id.2.flac", entry.file)
+            assertTrue("$round: and its file is there", File(dir, "$id.2.flac").isFile)
+            assertEquals(5L, entry.bytes)
+        }
+        // Many songs at once: written whole once, published; only the date; nothing for a song not
+        // downloaded, an empty date, or a date already there.
+        File(dir, "x.flac").writeBytes(ByteArray(3)); File(dir, "y.flac").writeBytes(ByteArray(3))
+        catalogue.add(Downloaded(Song(id = "x", title = "X", starred = "2026-01-01T00:00:00Z"), "x.flac", 3, at = 1, suffix = "flac"))
+        catalogue.add(Downloaded(Song(id = "y", title = "Y"), "y.flac", 3, at = 1, suffix = "flac"))
+        val before = catalogue.state.value
+        val changed = catalogue.reliked(mapOf("x" to "2026-01-01T00:00:00Z", "y" to "2026-02-02T00:00:00Z", "s0" to "2026-03-03T00:00:00Z", "nobody" to "2026-04-04T00:00:00Z", "s1" to ""))
+        assertEquals(2, changed)
+        assertTrue("published once", catalogue.state.value !== before)
+        assertEquals("2026-02-02T00:00:00Z", catalogue.entry("y")?.song?.starred)
+        assertEquals("Y", catalogue.entry("y")?.song?.title)
+        assertEquals("y.flac", catalogue.entry("y")?.file)
+        // And so after a restart.
+        val again = Catalogue(dir)
+        assertEquals("2026-02-02T00:00:00Z", again.entry("y")?.song?.starred)
+        assertEquals("2026-03-03T00:00:00Z", again.entry("s0")?.song?.starred)
+        assertEquals("s0.2.flac", again.entry("s0")?.file)
+    }
+
+    @Test
     fun marksAndUnmarksSurviveARestartInOrder() {
         val dir = folder.newFolder()
         val first = Catalogue(dir)

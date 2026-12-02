@@ -132,13 +132,16 @@ private fun CollectionMenu(target: Collection, choose: (() -> Unit) -> Unit) {
     val key = target.key.orEmpty()
     val view = org.medianexus.music.library.ListView.following(key, settings.lists[key], "")
     val order = { list: List<Song> -> org.medianexus.music.library.ListOrder.places(list, view, { ui.account?.addedDates(key, it) ?: LongArray(it.size) }) }
-    val inOrder: suspend () -> List<Song>? = { page?.songs ?: songs()?.let { list -> order(list)?.map { list[it] } ?: list } }
+    // (Sorted with the lookup, off the main thread: a list can be thousands of songs.)
+    val inOrder: suspend () -> List<Song>? = { page?.songs ?: songs()?.let { list -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { order(list)?.map { list[it] } } ?: list } }
     Entry(R.drawable.ic_play_fill, stringResource(R.string.play)) {
         choose {
             if (page != null) page.play()
-            else ui.player.afterLookup(ui.graph.scope, songs, moved) { list ->
-                val shown = order(list)
-                ui.play(list, shown?.firstOrNull() ?: 0, target.title, key, anyStart = true, view = view, shown = shown)
+            else {
+                var shown: IntArray? = null
+                ui.player.afterLookup(ui.graph.scope, { songs()?.also { list -> shown = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { order(list) } } }, moved) { list ->
+                    ui.play(list, shown?.firstOrNull() ?: 0, target.title, key, anyStart = true, view = view, shown = shown)
+                }
             }
         }
     }

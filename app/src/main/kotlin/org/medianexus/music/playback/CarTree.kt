@@ -687,9 +687,22 @@ class CarTree(
      * none of them. (Chosen in the car with the car's own action on the tile, invoked on
      * purpose: never by browsing, so a car re-reading its screens cannot replay it.)
      */
-    fun orderFor(mediaId: String, action: String): Pair<String, org.medianexus.music.library.ListView>? {
+    suspend fun orderFor(mediaId: String, action: String): Pair<String, org.medianexus.music.library.ListView>? {
         val node = CarIds.parse(mediaId) ?: return null
         val key = folderList(node)?.let(::orderKey) ?: return null
+        // Only one of the account's own lists, as the phone has it: a playlist it keeps (its
+        // page, or it in the list of playlists), or one downloaded; Liked songs. An order for
+        // any other id that merely parses would be saved, and shared with the account's other
+        // devices, for nothing (review of P37 round 2, LATER 4).
+        val known = when {
+            key == "liked" -> true
+            DownloadedViews.playlist(downloadsNow(), key) != null -> true
+            key.startsWith("playlist:") -> key.removePrefix("playlist:").let { id ->
+                kept(library.playlist(id)) != null || kept(library.playlists())?.any { it.id == id } == true
+            }
+            else -> false
+        }
+        if (!known) return null
         val view = when (action) {
             ORDER_NEWEST -> org.medianexus.music.library.ListView(org.medianexus.music.library.ListView.ADDED, true)
             ORDER_OWN -> org.medianexus.music.library.ListView(org.medianexus.music.library.ListView.OWN)
@@ -1218,9 +1231,11 @@ class CarTree(
         /** The car's own actions on a playlist's or Liked songs' tile (custom browse
          *  actions): the three orders a driver would want, each saved as the phone's sort
          *  control saves it (P37 round 2). */
-        const val ORDER_NEWEST = "org.medianexus.music.ORDER_NEWEST"
-        const val ORDER_OWN = "org.medianexus.music.ORDER_OWN"
-        const val ORDER_TITLE = "org.medianexus.music.ORDER_TITLE"
+        // (Short: every car gets these ids on every tile, whether or not it shows them, and
+        // they count towards what fits in a folder.)
+        const val ORDER_NEWEST = "order.newest"
+        const val ORDER_OWN = "order.own"
+        const val ORDER_TITLE = "order.title"
         val ORDER_ACTIONS = listOf(ORDER_NEWEST, ORDER_OWN, ORDER_TITLE)
 
         /** The id of the machine's line at the head of a tab: neither played nor opened. */

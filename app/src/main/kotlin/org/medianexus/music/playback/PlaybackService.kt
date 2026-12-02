@@ -3163,9 +3163,17 @@ class PlaybackService : MediaLibraryService() {
                 in CarTree.ORDER_ACTIONS -> {
                     val item = args.getString(androidx.media3.session.MediaConstants.EXTRA_KEY_MEDIA_ID)
                         ?: args.getString("androidx.media.utils.extras.KEY_CUSTOM_BROWSER_ACTION_MEDIA_ITEM_ID")
-                    val chosen = item?.let { era?.tree?.orderFor(it, customCommand.customAction) }
-                    if (BuildConfig.DEBUG) android.util.Log.d(TAG, "order chosen in the car: ${customCommand.customAction} on $item: ${chosen?.first} ${chosen?.second}")
-                    chosen?.let { (key, view) -> graph.choose(org.medianexus.music.sync.Chosen.Did.Sort(key, view.sort, view.descending)) } != null
+                    val era = era ?: return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+                    // (Answered once the list is known to be one of the account's: read from the
+                    // phone's own copy, off the main thread.)
+                    val answer = com.google.common.util.concurrent.SettableFuture.create<SessionResult>()
+                    era.scope.launch {
+                        val chosen = item?.let { id -> withContext(Dispatchers.IO) { era.tree.orderFor(id, customCommand.customAction) } }
+                        if (BuildConfig.DEBUG) android.util.Log.d(TAG, "order chosen in the car: ${customCommand.customAction} on $item: ${chosen?.first} ${chosen?.second}")
+                        chosen?.let { (key, view) -> graph.choose(org.medianexus.music.sync.Chosen.Did.Sort(key, view.sort, view.descending)) }
+                        answer.set(SessionResult(if (chosen != null) SessionResult.RESULT_SUCCESS else SessionError.ERROR_BAD_VALUE))
+                    }
+                    return answer
                 }
                 AppActions.PLAY -> {
                     // A choice made on the phone: anything still being looked up for the car

@@ -85,9 +85,18 @@ class CarFolderParcelTest {
             assertTrue("$kind: ${fullest.size} items, $bytes bytes", bytes < MediaUtils.TRANSACTION_SIZE_LIMIT_IN_BYTES)
             println("$kind: the fullest folder holds ${fullest.size} items, $bytes bytes parcelled of ${MediaUtils.TRANSACTION_SIZE_LIMIT_IN_BYTES}")
         }
-        // A tile's actions are counted: with them it weighs more.
+        // A tile's actions are counted: with them it weighs more, by what Media3 really writes
+        // (measured: the same tiles parcelled with and without them).
         val tile = kinds.getValue("playlist tiles")(1)
         assertTrue(CarFolders.bytes(tile) > CarFolders.bytes(tile.copy(actions = emptyList())))
+        val tiles = List(100) { kinds.getValue("playlist tiles")(it) }
+        val withActions = parcelled(tiles).second
+        val without = parcelled(tiles.map { it.copy(actions = emptyList()) }).second
+        val reckoned = tiles.sumOf { CarFolders.bytes(it) - CarFolders.bytes(it.copy(actions = emptyList())) }
+        println("actions: ${(withActions - without) / 100} bytes a tile parcelled, ${reckoned / 100} reckoned; a tile ${withActions / 100} bytes with them, ${without / 100} without")
+        assertTrue("the actions' cost is not under-counted", reckoned >= withActions - without)
+        val emptyTiles = List(1_000) { kinds.getValue("playlist tiles")(it) }
+        println("tiles per folder: ${CarFolders.first(emptyTiles).size} with the actions, ${CarFolders.first(emptyTiles.map { it.copy(actions = emptyList()) }).size} without")
         // Ordinary songs: the 223 do fit.
         assertTrue(CarFolders.fits(heads + List(223) { kinds.getValue("ordinary")(it) }))
     }
