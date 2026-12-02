@@ -67,7 +67,8 @@ class GitHubSource(client: OkHttpClient, private val rules: UpdateRules) : Sourc
     private val client = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
-        .retryOnConnectionFailure(false)
+        // (OkHttp's own retry stays on: a pooled connection the server has closed meanwhile is
+        // tried again on a new one. Off, a check made a while after the last failed outright.)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(READ_IDLE_SECONDS, TimeUnit.SECONDS)
         .build()

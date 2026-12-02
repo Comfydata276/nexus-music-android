@@ -337,6 +337,30 @@ class UpdaterTest {
     }
 
     @Test
+    fun a_failed_download_is_tried_again_after_30_s_and_at_the_front() = runTest {
+        val github = GitHub().apply {
+            listed[false] = Fetched.Ok(listOf(release("0.9.1", false)))
+            failDownload = Failure.NETWORK
+        }
+        val updater = updater(github, Phone())
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceTimeBy(1_000)
+        assertEquals(1, github.downloads)
+        advanceTimeBy(Updater.RETRIES_MS[0] + 1)
+        assertEquals(2, github.downloads)
+        advanceTimeBy(Updater.RETRIES_MS[1] + 1)
+        assertEquals(3, github.downloads)
+        advanceUntilIdle()
+        assertEquals("no more by itself", 3, github.downloads)
+        github.failDownload = null
+        updater.cameToFront()
+        advanceUntilIdle()
+        assertEquals(4, github.downloads)
+        assertTrue(updater.view.value.status is Updater.Status.Ready)
+    }
+
+    @Test
     fun what_a_killed_process_left_is_cleared_at_the_next_start() = runTest {
         val folder = File(temp.root, "update").apply { mkdirs() }
         File(folder, "NexusMusic-Android-0.9.1.apk.part").writeBytes(apk.copyOf(4))

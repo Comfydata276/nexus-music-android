@@ -156,6 +156,9 @@ class Updater(
     /** The last check failed: it is tried again when the network returns or the app comes to
      *  the front, not six hours later. */
     private var checkFailed = false
+    /** Downloads of the offer that failed in a row (for want of the network or the like). */
+    private var downloadFailures = 0
+    private var downloadRetry: Job? = null
 
     private fun set(status: Status, trouble: Trouble? = shown.value.trouble, heldBy: Moment.Why? = shown.value.heldBy) {
         shown.value = View(beta, app.installed, status, trouble, heldBy)
@@ -193,6 +196,7 @@ class Updater(
     /** The app's screens came to the front: a check if the last was [RECHECK_MS] ago. */
     fun cameToFront() = on {
         if (checkFailed || clock() - store.kept.lastCheckAt >= RECHECK_MS) check(manual = false)
+        else if (downloadFailures > 0 && download == null && store.kept.ready == null) fetch(force = false)
     }
 
     /** "Check for updates". */
@@ -414,6 +418,18 @@ class Updater(
                     offers.downloadDone(started, beta)
                     if (got.refusal != null) return@launch refused(started, got.refusal)
                     note("Update: the download of ${started.version} failed (${got.why.noted}${if (got.status != 0) " ${got.status}" else ""}${if (got.detail.isNotEmpty()) ", ${got.detail}" else ""})")
+                    // Tried again while the app runs, after 30 s and then 2 min (a network just
+                    // back is often not ready yet); after that when the network returns or the
+                    // app comes to the front. Nothing wakes the phone for it.
+                    downloadFailures++
+                    if (got.why != Failure.NO_SPACE && downloadFailures <= RETRIES_MS.size) {
+                        val wait = RETRIES_MS[downloadFailures - 1]
+                        downloadRetry?.cancel()
+                        downloadRetry = scope.launch(confined) {
+                            delay(wait)
+                            if (current?.offer?.version == started.version && download == null && store.kept.ready == null) fetch(force = false)
+                        }
+                    }
                     if (current?.offer == started) set(Status.Found(started.version, started.beta, if (around?.connected != false) Waiting.NOTHING else Waiting.NETWORK), Trouble.Download(got.why, got.status))
                 }
                 is Fetched.Ok -> {
@@ -431,6 +447,7 @@ class Updater(
                         note("Update: the download of ${started.version} couldn't be kept")
                         return@launch set(Status.Found(started.version, started.beta, Waiting.NOTHING), Trouble.Download(Failure.WRITE, 0))
                     }
+                    downloadFailures = 0
                     store.change { it.copy(ready = UpdateStore.Ready(started.version.toString(), got.value, asset.size, file.name), refused = null) }
                     note("Update: ${started.version} downloaded and verified")
                     finished(started, file)
@@ -579,6 +596,8 @@ class Updater(
         const val SPACE_MARGIN = 32L * 1024 * 1024
         /** While a song download or a write holds an install back, asked again this often. */
         const val BUSY_RECHECK_MS = 5_000L
+        /** A failed download is tried again after these, while the app runs. */
+        val RETRIES_MS = longArrayOf(30_000L, 120_000L)
         // (android.content.pm.PackageInstaller's statuses, here so the tests need no Android.)
         const val STATUS_SUCCESS = 0
         const val STATUS_PENDING_USER_ACTION = -1
