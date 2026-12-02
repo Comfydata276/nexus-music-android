@@ -183,6 +183,11 @@ tasks.withType<Test>().configureEach {
     systemProperty("nexus.unsealed", "1")
 }
 androidComponents {
+    // The release build's own unit tests exist (src/testRelease/: that a release build's updater
+    // can be pointed nowhere but GitHub), run by name: `:app:testReleaseUnitTest --tests ...`.
+    beforeVariants(selector().withBuildType("release")) { builder ->
+        builder.hostTests[com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
+    }
     onVariants { variant ->
         val named = variant.name.replaceFirstChar { it.uppercase() }
         // The updater's permissions and receiver (src/updater/AndroidManifest.xml) are in the
