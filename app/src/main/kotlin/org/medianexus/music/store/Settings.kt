@@ -93,6 +93,10 @@ data class Settings(
     /** The folder of the person signed in now (`Folders`): what a Play button finds the saved
      *  queue by before anything is opened. Empty with nobody signed in. */
     val folder: String = "",
+    /** The folder (`Account.key`, never an email) of the account whose verified session last
+     *  found Requests available: its Requests entry stays while a later session of it is not yet
+     *  verified (`requests/RequestsKept.kt`). Empty: none. */
+    val requestsAccount: String = "",
 
     // ---- Playback ----
     val shuffle: Boolean = false,

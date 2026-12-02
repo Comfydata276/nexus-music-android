@@ -405,6 +405,17 @@ class Graph(
             if (!requestsUpgrade.run()) diagnostics.note("Earlier Requests cleanup will be retried.")
         }
         scope.launch { requestsRouter.follow(made) }
+        // The account whose verified session found Requests available is remembered, for its
+        // entry on a later run while the server is still being checked; switched off, forgotten
+        // (P43, C34 point 5). Keyed on the session without `checking` (P39, M3).
+        scope.launch {
+            combine(made.appSession.map { it?.copy(checking = false) }.distinctUntilChanged(), requestsRouter.access, accounts.state) { session, access, account ->
+                val now = settings.state.value
+                val next = org.medianexus.music.requests.RequestsKept.remembered(
+                    session, account?.account?.nexusPerson, account?.account?.key, now.offline, access, now.requestsAccount)
+                if (next != now.requestsAccount) settings.update { it.copy(requestsAccount = next) }
+            }.collect {}
+        }
         // Keep the process available while the Nexus sign-in completes.
         scope.launch {
             var held: org.medianexus.music.requests.SignInService.Hold? = null
