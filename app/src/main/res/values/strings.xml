@@ -864,7 +864,7 @@
     <string name="update_downloading">Downloading the update… %1$d%%</string>
     <string name="update_ready">Update ready: %1$s.</string>
     <string name="update_ready_beta">Update ready: beta %1$s.</string>
-    <string name="update_ready_when">It installs by itself when you\'re out of the app and nothing is playing. The app then opens as the new version.</string>
+    <string name="update_ready_when">It installs by itself when you\'re out of the app and nothing is playing. Next time you open the app, it is the new version.</string>
     <string name="update_installing">Installing %1$s… The app closes while it does.</string>
     <string name="update_held_sounding">It installs once the music stops and you leave the app.</string>
     <string name="update_held_car">It installs once the phone is out of the car.</string>
@@ -878,8 +878,8 @@
     <string name="update_now_closes">Nexus Music closes to update. Open it again when it has finished.</string>
     <string name="update_now_reopens">Nexus Music closes and reopens.</string>
     <string name="update_channel_notices">Updates</string>
-    <string name="update_notice_title">Nexus Music was updated to %1$s.</string>
-    <string name="update_notice_text">Tap to open.</string>
+    <string name="update_notice_title">Updated to %1$s</string>
+    <string name="update_notice_text">Nexus Music was updated to %1$s. Tap to open.</string>
     <string name="update_now">Update now</string>
     <string name="update_failed_check">Couldn\'t check for updates. %1$s</string>
     <string name="update_failed_download">The update couldn\'t be downloaded. %1$s</string>
