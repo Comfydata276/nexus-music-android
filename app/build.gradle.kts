@@ -139,7 +139,55 @@ tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) dependsOn(buildCore)
     if (Regex("(merge|strip|package|bundle|sign|assemble)[A-Za-z]*Release[A-Za-z]*").matches(name)) dependsOn(refuseLocalCoreInARelease)
 }
+// The JVM tests' network guard (src/testGuard): no test may reach the network (on 2 Dec 2026 a
+// test run spent the owner's GitHub allowance, and the test JVM's downloads had Maven Central
+// refuse this machine). A resolver of the JVM's own refuses every name but localhost (and the
+// machine's own name, when it leads inside) before any connection, and writes each attempt down;
+// the test task fails at its end, naming what tried. On the test JVM alone, never in the app.
+val netGuardClasses = layout.buildDirectory.dir("netguard/classes")
+val compileNetGuard = tasks.register<JavaCompile>("compileNetGuard") {
+    source = fileTree("src/testGuard/java")
+    destinationDirectory.set(netGuardClasses)
+    classpath = files()
+    options.release.set(21)
+}
+// (On the test JVM's boot class path: the JVM finds resolvers there, not in the class loader
+// Gradle runs the tests in.)
+val netGuardJar = tasks.register<Jar>("netGuardJar") {
+    from(compileNetGuard)
+    from("src/testGuard/resources")
+    destinationDirectory.set(layout.buildDirectory.dir("netguard"))
+    archiveFileName.set("netguard.jar")
+}
+// Robolectric's Android, fetched by Gradle with the build's other dependencies and handed to
+// the tests on disk (Robolectric offline): the test JVM itself reaches no network at all. (It
+// used to fetch these jars from Maven Central on every run.) One configuration each: they are
+// versions of one module, which one configuration would resolve to the highest alone.
+val robolectricAndroidVersions = listOf("12-robolectric-7732740-i7", "15-robolectric-14663667-2-i7", "17-robolectric-16653203-i7")
+val robolectricJarFiles = files(robolectricAndroidVersions.map { version ->
+    configurations.create("robolectricAndroid${version.substringBefore('-')}") { isTransitive = false }.also { config ->
+        dependencies.add(config.name, "org.robolectric:android-all-instrumented:$version")
+    }.incoming.artifactView {}.files
+})
+val robolectricJars = tasks.register<Copy>("robolectricJars") {
+    from(robolectricJarFiles)
+    into(layout.buildDirectory.dir("robolectric-jars"))
+}
 tasks.withType<Test>().configureEach {
+    dependsOn(netGuardJar, robolectricJars)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric-jars").get().asFile.path)
+    val guardJar = layout.buildDirectory.file("netguard/netguard.jar").get().asFile
+    jvmArgs("-Xbootclasspath/a:${guardJar.path}")
+    val guardLog = layout.buildDirectory.file("netguard/$name.log").get().asFile
+    systemProperty("nexus.netguard.log", guardLog.path)
+    doFirst { guardLog.parentFile.mkdirs(); guardLog.delete() }
+    doLast {
+        if (guardLog.isFile && guardLog.length() > 0) {
+            val tried = guardLog.readLines()
+            throw GradleException("${tried.size} attempt(s) to reach the network from the JVM tests, refused (app/src/testGuard):\n" + tried.groupingBy { it }.eachCount().entries.joinToString("\n") { "${it.value} x ${it.key}" })
+        }
+    }
     dependsOn(buildCore)
     // The library the tests load is what they test: a change to it (native/src, or the
     // commit of the Windows repository it is pinned to) runs them again. Handed over only
