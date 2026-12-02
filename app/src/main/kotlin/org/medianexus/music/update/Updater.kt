@@ -41,6 +41,9 @@ class Updater(
     private val clock: () -> Long = System::currentTimeMillis,
     private val elapsed: () -> Long = System::nanoTime,
     private val note: (String) -> Unit,
+    /** As [note], written to the phone at once: for what may be the last thing the app does
+     *  before Android stops it to replace it. */
+    private val noteNow: (String) -> Unit = note,
     private val io: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     /** The updater's own thread: every change of its state is made on it. */
     private val confined: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
@@ -150,6 +153,9 @@ class Updater(
     private var quietSince: Long? = null
     private var quietCheck: Job? = null
     private var installing = false
+    /** The last check failed: it is tried again when the network returns or the app comes to
+     *  the front, not six hours later. */
+    private var checkFailed = false
 
     private fun set(status: Status, trouble: Trouble? = shown.value.trouble, heldBy: Moment.Why? = shown.value.heldBy) {
         shown.value = View(beta, app.installed, status, trouble, heldBy)
@@ -186,7 +192,7 @@ class Updater(
 
     /** The app's screens came to the front: a check if the last was [RECHECK_MS] ago. */
     fun cameToFront() = on {
-        if (clock() - store.kept.lastCheckAt >= RECHECK_MS) check(manual = false)
+        if (checkFailed || clock() - store.kept.lastCheckAt >= RECHECK_MS) check(manual = false)
     }
 
     /** "Check for updates". */
@@ -221,6 +227,7 @@ class Updater(
         around = now
         if (was.sounding && !now.sounding) quietSince = elapsed()
         if (now.sounding) quietSince = null
+        if (now.connected && !was.connected && checkFailed) check(manual = false)
         if (now.connected && (!was.connected || (now.unmetered && !was.unmetered))) {
             // The network is back, or is Wi-Fi now: a download waiting for it goes.
             if (current != null && download == null && store.kept.ready == null) fetch(force = false)
@@ -282,10 +289,12 @@ class Updater(
             is Fetched.Failed -> {
                 // Errors change no offer; a check begun before a change of channel says nothing.
                 if (offers.ticket() != ticket) return
-                note("Update: the check failed (${answer.why.noted}${if (answer.status != 0) " ${answer.status}" else ""})")
+                checkFailed = true
+                note("Update: the check failed (${answer.why.noted}${if (answer.status != 0) " ${answer.status}" else ""}${if (answer.detail.isNotEmpty()) ", ${answer.detail}" else ""})")
                 set(if (before is Status.Checking) Status.Idle(store.kept.upToDateAt) else restore(before), Trouble.Check(answer.why, answer.status))
             }
             is Fetched.Ok -> {
+                checkFailed = false
                 val listed = answer.value.orEmpty()
                 val chosen = rules.choose(listed, app.installed, beta)
                 val asset = chosen?.asset?.let { listed.getOrNull(chosen.index)?.assets?.getOrNull(it) }
@@ -404,7 +413,7 @@ class Updater(
                     part.delete()
                     offers.downloadDone(started, beta)
                     if (got.refusal != null) return@launch refused(started, got.refusal)
-                    note("Update: the download of ${started.version} failed (${got.why.noted}${if (got.status != 0) " ${got.status}" else ""})")
+                    note("Update: the download of ${started.version} failed (${got.why.noted}${if (got.status != 0) " ${got.status}" else ""}${if (got.detail.isNotEmpty()) ", ${got.detail}" else ""})")
                     if (current?.offer == started) set(Status.Found(started.version, started.beta, if (around?.connected != false) Waiting.NOTHING else Waiting.NETWORK), Trouble.Download(got.why, got.status))
                 }
                 is Fetched.Ok -> {
@@ -550,7 +559,7 @@ class Updater(
         }
         installing = true
         store.change { it.copy(installing = UpdateStore.Installing(now.offer.version.toString(), app.installed, clock(), byHand)) }
-        note("Update: installing ${now.offer.version} (${if (byHand) "Update now" else "by itself"})")
+        noteNow("Update: installing ${now.offer.version} (${if (byHand) "Update now" else "by itself"})")
         set(Status.Installing(now.offer.version), trouble = null, heldBy = null)
         val failed = withContext(io) { runCatching { app.commit(file) }.exceptionOrNull() }
         if (failed != null) {

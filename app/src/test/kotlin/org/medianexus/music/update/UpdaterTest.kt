@@ -442,6 +442,28 @@ class UpdaterTest {
     }
 
     @Test
+    fun a_failed_check_is_tried_again_when_the_network_returns_and_at_the_front() = runTest {
+        val github = GitHub().apply { listed[false] = Fetched.Failed(Failure.NETWORK) }
+        val updater = updater(github, Phone())
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        updater.cameToFront()
+        advanceUntilIdle()
+        assertEquals(2, github.checks.size)
+        github.listed[false] = Fetched.Ok(listOf(release("0.9.1", false)))
+        updater.around(onScreenWifi.copy(connected = false))
+        updater.around(onScreenWifi)
+        advanceUntilIdle()
+        assertEquals(3, github.checks.size)
+        assertTrue(updater.view.value.status is Updater.Status.Ready)
+        // Once a check has answered, coming to the front within six hours asks nothing.
+        updater.cameToFront()
+        advanceUntilIdle()
+        assertEquals(3, github.checks.size)
+    }
+
+    @Test
     fun offline_mode_sends_no_check_by_itself_but_check_for_updates_does() = runTest {
         val github = GitHub()
         val updater = updater(github, Phone())

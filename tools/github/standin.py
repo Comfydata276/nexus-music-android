@@ -118,6 +118,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def setup(self):
+        # The TLS handshake on this connection's own thread, with a limit: a client that
+        # connects and says nothing (a killed app's socket) never holds up the others.
+        self.request.settimeout(15)
+        if hasattr(self.request, "do_handshake"):
+            self.request.do_handshake()
+        BaseHTTPRequestHandler.setup(self)
+
     def noted(self):
         with lock:
             log.append("%.2f %s %s %s" % (time.time(), self.kind, self.command, urlsplit(self.path).path))
@@ -284,7 +292,7 @@ def serve(kind, port, tls):
     if tls:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(args.cert, args.key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 

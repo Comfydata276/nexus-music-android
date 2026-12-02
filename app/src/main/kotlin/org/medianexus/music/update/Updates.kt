@@ -71,6 +71,7 @@ object Updates {
             app = app,
             scope = graph.scope,
             note = { graph.diagnostics.note(it) },
+            noteNow = { graph.diagnostics.note(it, now = true) },
         ).also { if (standIn != null) graph.diagnostics.note("Update: a debug build, checking the stand-in for GitHub") }
     }
 
