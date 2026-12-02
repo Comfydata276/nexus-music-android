@@ -54,7 +54,7 @@ internal fun Confirmations.Host() {
             val cancel = remember { FocusRequester() }
             TextButton(stringResource(R.string.cancel), onClick = { answer(question, false) }, modifier = Modifier.focusRequester(cancel))
             LaunchedEffect(cancel) { cancel.requestFocus() }
-            TextButton(question.words.action, danger = true, wrapText = true, onClick = { answer(question, true) })
+            TextButton(question.words.action, danger = true, maxLines = Int.MAX_VALUE, onClick = { answer(question, true) })
         }) {
             ListeningText(question.words.detail)
         }

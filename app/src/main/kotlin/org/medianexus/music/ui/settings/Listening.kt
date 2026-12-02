@@ -164,7 +164,7 @@ private fun DeleteHistory(
         TextButton(
             if (wait > 0L) remember(wait) { retryButtonWords(wait) }
             else stringResource(if (working) R.string.nexus_history_deleting else R.string.nexus_history_delete),
-            onClick = submit, enabled = !working && wait == 0L && password.text.isNotEmpty(), danger = true, loading = working, wrapText = true,
+            onClick = submit, enabled = !working && wait == 0L && password.text.isNotEmpty(), danger = true, loading = working, maxLines = Int.MAX_VALUE,
         )
     }) {
         ListeningText(ConfirmWords.historyPassword())

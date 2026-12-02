@@ -703,6 +703,143 @@ class LiveDriverTest {
     }
 
     @Test
+    fun nineSecondRepeatsOnlyBuyTimeForTheirOwnReply() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.pause()
+            val pausedAt = rig.now
+            rig.now = pausedAt + 9_000
+            rig.noOp()
+            assertEquals(JsonPrimitive(pausedAt + 11_000), rig.deadline())
+            for (seconds in listOf(18L, 27L, 36L)) {
+                rig.now = pausedAt + seconds * 1_000
+                rig.noOp()
+                rig.configure()
+                assertEquals(JsonNull, rig.deadline())
+            }
+        }
+    }
+
+    @Test
+    fun frequentCommandsHitTheCapAndALocalPauseDoesNotArmTheNextLine() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.pause()
+            val pausedAt = rig.now
+            for (seconds in 9L..29L) {
+                rig.now = pausedAt + seconds * 1_000
+                rig.noOp()
+                assertEquals(JsonPrimitive(pausedAt + minOf(seconds + 2, 30) * 1_000), rig.deadline())
+            }
+            rig.now = pausedAt + 30_000
+            rig.noOp()
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+
+            val retired = rig.line
+            rig.playing(true)
+            rig.open(2)
+            rig.live.withSteeredReply(retired, rig::configure) { rig.playing(false); 1 }
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+
+            rig.playing(true)
+            rig.pause()
+            rig.now += 9_000
+            rig.live.withSteeredReply(rig.line, rig::configure) { rig.playing(true); 1 }
+            assertEquals("18446744073709551615", rig.deadline().toString())
+            rig.pause()
+            assertEquals(JsonPrimitive(rig.now + 10_000), rig.deadline())
+            rig.configure(generation = 2)
+            assertEquals(JsonNull, rig.deadline())
+        }
+    }
+
+    internal class ReplyWire(private val backend: BackendStandIn) : AutoCloseable {
+        private val uses = AtomicReference(LiveUse(foreground = false, playing = true, steering = true))
+        private val worker = Executors.newSingleThreadScheduledExecutor()
+        private val upgraded = LinkedBlockingQueue<JsonObject>()
+        private val configured = AtomicReference<JsonObject>()
+        val heard = LinkedBlockingQueue<String>()
+        val answer = """{"peer":{"to":"${"01".repeat(16)}","nonce":"${"02".repeat(16)}","kind":"answer","number":7,"payload":{"changed":true}}}"""
+        @Volatile var now = 100_000L
+        var line = id(1)
+            private set
+        private val origin = backend.address.toHttpUrl()
+
+        init {
+            backend.answer = {
+                MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) { heard.add(text) }
+                }).build()
+            }
+        }
+
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { now },
+            whenReadable = { it() },
+            event = { event ->
+                event["configure"]?.jsonObject?.let(configured::set)
+                event["upgraded"]?.jsonObject?.get("line")?.jsonObject?.let(upgraded::add)
+            },
+            grant = { permit ->
+                if (permit["serial"] == JsonPrimitive(1)) Json.parseToJsonElement(
+                    """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]]}}""",
+                ).jsonObject else buildJsonObject { put("text", answer) }
+            },
+        )
+
+        private fun id(number: Int) = buildJsonObject {
+            put("account_generation", 1)
+            put("line_generation", number)
+        }
+
+        private fun effect(name: String, serial: Int) = buildJsonObject {
+            put("effects", buildJsonArray { add(buildJsonObject {
+                put(name, buildJsonObject { put("permit", buildJsonObject {
+                    put("line", line)
+                    put("serial", serial)
+                }) })
+            }) })
+        }
+
+        fun open(number: Int = 1) {
+            line = id(number)
+            playing(true)
+            configure()
+            worker.submit { live.apply(live.receive(effect("open", 1))) }.get(5, TimeUnit.SECONDS)
+            assertEquals(line, upgraded.poll(5, TimeUnit.SECONDS))
+        }
+
+        fun configure(generation: Int) {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", generation) }), false, true), origin)
+            }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun configure() = configure(generation = 1)
+
+        fun sendReply() {
+            worker.submit { live.apply(live.receive(effect("send", 2))) }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun playing(playing: Boolean) {
+            uses.set(LiveUse(foreground = false, playing = playing, steering = true))
+        }
+
+        fun pause() = live.withSteeredReply(line, ::configure) { playing(false); 1 }
+
+        fun noOp() = live.withSteeredReply(line, ::configure) { 2 }
+
+        fun deadline() = configured.get().getValue("eligible_until_ms")
+
+        override fun close() {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun aLifeOnlyChangeKeepsTheHostReportAndAnotherAccountGetsTheQuietOne() {
         // Review of P34 round 2, MUST 2: a history deletion anywhere moves the account's life.
         // The same account's line keeps the activation it has reported; only another account

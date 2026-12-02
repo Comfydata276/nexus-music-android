@@ -84,7 +84,9 @@ internal class LiveDriver(
     private val backstop = WakeBackstop(heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
-    private data class Policy(val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean)
+    private data class Policy(
+        val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean, val replyUntil: Long?,
+    )
     private var configured: Policy? = null
     private var sharingWaiting = false
     private var wasForeground = false
@@ -106,6 +108,22 @@ internal class LiveDriver(
     internal fun sharingPlace(scope: AppScope): String? =
         placed?.takeIf { it.attempt.scope == scope && allowed(it.attempt) }?.place
 
+    /**
+     * Give an incoming command's answer time to write if applying it ends normal eligibility.
+     * Offline, disabled linking, account or session loss, route or permission changes, socket
+     * loss and expiry can still prevent delivery. The hold starts no Android service.
+     */
+    fun withSteeredReply(line: JsonObject, changed: () -> Unit, apply: () -> Int): Int {
+        val attempt = active?.takeIf { !oneHost && it.id == line && allowed(it) } ?: return apply()
+        val wasEligible = attempt.replies.begin(now()) { use().eligible } ?: return apply()
+        return try {
+            apply()
+        } finally {
+            attempt.replies.finish(wasEligible, now()) { use().eligible }
+            if (active === attempt) changed()
+        }
+    }
+
     data class Status(val state: String, val words: String)
     val status = MutableStateFlow<Status?>(null)
 
@@ -120,9 +138,11 @@ internal class LiveDriver(
         val before = configured
         val at = now()
         val policy = session?.let {
+            if (!oneHost && active?.scope?.sameSession(it.scope) == false) retire()
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
+            val answering = if (!oneHost && current.steering && online()) active?.answerUntil(at) else null
             if (current.eligible) {
                 // Back in front, or playing, after closing the app: its leave is over too (the
                 // line reopens rather than waiting out the leave's deadline; review LATER 2).
@@ -137,12 +157,15 @@ internal class LiveDriver(
                 // One-host mode: the line, the check before each send and the leaving notice
                 // all keep this one deadline (design D2 4.8).
                 paused != null -> paused
+                answering != null -> answering
                 sharing && refresh -> at + WRITE_REFRESH_MILLIS
-                sharing && before?.scope == it.scope -> before.until?.takeIf { end -> end > at && end != Long.MAX_VALUE }
+                sharing && before?.scope == it.scope -> before.until?.takeIf { end ->
+                    end > at && end != Long.MAX_VALUE && end != before.replyUntil
+                }
                 else -> null
             }
-            val steer = oneHost || current.steering && (current.eligible || until == null)
-            Policy(it.scope, steer, until, sharing)
+            val steer = oneHost || current.steering && (current.eligible || answering != null || until == null)
+            Policy(it.scope, steer, until, sharing, answering)
         }
         if (before != policy) {
             if (before?.scope != policy?.scope) {
@@ -381,6 +404,7 @@ internal class LiveDriver(
             granted.text("body")
         }
         deadline?.cancel(false)
+        LinkTrace.stamp("line wrote $sent")
         val write = report?.obj("write") ?: return
         val reportPermit = write.obj("permit") ?: return
         when (sent) {
@@ -400,7 +424,8 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         // One-host mode: the check before each send keeps the line's own deadline (4.8).
-        val eligible = current.eligible || oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
+        val eligible = current.eligible || (!oneHost && attempt.answerUntil(now()) != null) ||
+            oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
             current.route == attempt.route && current.localPermission == attempt.localPermission
     }
@@ -419,6 +444,8 @@ internal class LiveDriver(
 
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
         val line = LiveLine(this, clock)
+        val replies = CommandReplies()
+        fun answerUntil(at: Long): Long? = replies.deadline(at) { use().eligible }
         @Volatile private var receiving: CompletableFuture<Boolean>? = null
         @Volatile private var readerRoom: CompletableFuture<Unit>? = null
 
@@ -426,7 +453,10 @@ internal class LiveDriver(
 
         override fun opened(sample: SharingClock.Sample?) = read("upgraded", sample)
 
-        override fun text(text: String) = read("text") { put("body", text) }
+        override fun text(text: String) {
+            LinkTrace.stamp("line read ${text.length} ${text.take(48).replace('\n', ' ')}")
+            read("text") { put("body", text) }
+        }
 
         override fun rejected(status: Int, body: String) = terminal("rejected") {
             put("status", status)
@@ -450,6 +480,7 @@ internal class LiveDriver(
                         if (!received.isDone) {
                             val accepted = allowed(this)
                             if (accepted) {
+                                if (kind == "text") LinkTrace.stamp("line to core")
                                 event(scoped(kind, fields))
                                 if (sample != null && active === this) heardClock(scope, sample)
                                 whenReaderHasRoom { room.complete(Unit) }
@@ -541,7 +572,49 @@ internal class LiveDriver(
 
     private fun effects(line: JsonObject) = (line["effects"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
 
+    private class CommandReplies {
+        private data class Hold(val until: Long, val cap: Long)
+        private var hold: Hold? = null
+        private var applyingUntil: Long? = null
+
+        @Synchronized
+        fun begin(at: Long, eligible: () -> Boolean): Boolean? {
+            val alreadyEligible = eligible()
+            if (alreadyEligible) {
+                hold = null
+                // Cover synchronous player callbacks until the result of the command is known.
+                applyingUntil = at + FIRST_REPLY_MS
+            } else {
+                val current = hold?.takeIf { at < it.until } ?: return null
+                applyingUntil = minOf(current.cap, at + FOLLOWUP_REPLY_MS)
+            }
+            return alreadyEligible
+        }
+
+        @Synchronized
+        fun finish(wasEligible: Boolean, at: Long, eligible: () -> Boolean) {
+            hold = when {
+                eligible() -> null
+                wasEligible -> Hold(at + FIRST_REPLY_MS, at + MAX_REPLY_HOLD_MS)
+                else -> hold?.let { it.copy(until = maxOf(it.until, minOf(it.cap, at + FOLLOWUP_REPLY_MS))) }
+            }
+            applyingUntil = null
+        }
+
+        @Synchronized
+        fun deadline(at: Long, eligible: () -> Boolean): Long? {
+            if (eligible()) {
+                hold = null
+                return null
+            }
+            return maxOf(hold?.until ?: Long.MIN_VALUE, applyingUntil ?: Long.MIN_VALUE).takeIf { at < it }
+        }
+    }
+
     private companion object {
+        const val FIRST_REPLY_MS = 10_000L
+        const val FOLLOWUP_REPLY_MS = 2_000L
+        const val MAX_REPLY_HOLD_MS = 30_000L
         const val WRITE_REFRESH_MILLIS = 30_000L
         /** Core's line offers "leaving" this long before the deadline (C21's `LEAVE_BEFORE_MS`). */
         const val LEAVE_BEFORE_MILLIS = 2_000L

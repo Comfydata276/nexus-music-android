@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use nexus_core::nexus::account::{RequestHead, Stamp};
-use nexus_core::nexus::client::Client;
+use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows};
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
 use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
@@ -151,6 +151,25 @@ struct CallIn {
     call: Option<Box<RawValue>>,
     #[serde(default)]
     close: bool,
+    /// Offline mode as the app has it this moment (W28's `connect_shows`, core is told a step
+    /// later).
+    #[serde(default)]
+    offline_here: bool,
+}
+
+/// What Connect shows (core's `Client::connect_shows`, W28), with core's words for a reason:
+/// `{"shows":"hidden"}`, `{"shows":"linking"}`, or `{"shows":"reason","reason":"offline",
+/// "words":"…"}`. The phone reads it from every answer; it decides nothing of its own.
+fn connect_json(shows: ConnectShows) -> serde_json::Value {
+    match shows {
+        ConnectShows::Hidden => serde_json::json!({"shows": "hidden"}),
+        ConnectShows::Linking => serde_json::json!({"shows": "linking"}),
+        ConnectShows::Reason(reason) => serde_json::json!({
+            "shows": "reason",
+            "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
+            "words": ConnectReason::words(reason),
+        }),
+    }
 }
 
 /// One call to the machine of that number, through `Client::call_json`: its answer as the core
@@ -168,6 +187,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let answer = machine.client.call_json(call.get().as_bytes());
         let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
         parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
+        parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
         let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
             effects.iter().filter_map(|effect| effect.as_object()).any(|effect| effect.keys().any(|key| link.inbox.wakes(key)))
         )) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
@@ -316,5 +336,24 @@ impl FeatureScope {
             && BackendId::from_hex(&self.backend) == Some(stamp.backend)
             && stamp.restore == self.restore
             && stamp.life == self.life
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+
+    /// P40 item 2: what Connect shows comes from core's own function, words included.
+    #[test]
+    fn connect_shows_is_cores_answer_with_its_words() {
+        assert_eq!(connect_json(Client::default().connect_shows(false)), serde_json::json!({"shows": "hidden"}), "nobody signed in");
+        assert_eq!(connect_json(ConnectShows::Linking), serde_json::json!({"shows": "linking"}));
+        for reason in [ConnectReason::Offline, ConnectReason::Connecting, ConnectReason::CantReach, ConnectReason::NoLinking, ConnectReason::TooOld] {
+            let shown = connect_json(ConnectShows::Reason(reason));
+            assert_eq!(shown["shows"], "reason");
+            assert_eq!(shown["words"], reason.words(), "core's words, not the phone's");
+            assert!(shown["reason"].as_str().is_some_and(|name| !name.is_empty()));
+        }
+        assert_eq!(connect_json(ConnectShows::Reason(ConnectReason::CantReach))["reason"], "cant_reach");
     }
 }
