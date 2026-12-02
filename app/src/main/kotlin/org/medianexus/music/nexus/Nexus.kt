@@ -532,50 +532,41 @@ class Nexus internal constructor(
         return out["line_send"] as? JsonObject
     }
 
-    /**
-     * P35: core reads the server's hello once a run, and again only when told the network is
-     * back or when a call needs it. Started while the server was out, the session stays
-     * unverified (no line, no requests, no sharing) until the network changes. So while it is
-     * signed in, unverified and not offline, core is told so on a back-off (5 s, doubling to
-     * five minutes), and asks the hello again; verified, it stops. (Windows looks at the
-     * server itself: 5 s after start, then hourly.)
-     */
-    private var recheck: java.util.concurrent.ScheduledFuture<*>? = null
-    private var recheckDelay = RECHECK_FIRST_MILLIS
-    /** How many times core has been told to look again (for the tests). */
+    /** How many times core has been told to look again at the app's coming to the front (for
+     *  the tests). */
     internal val rechecksTold = java.util.concurrent.atomic.AtomicInteger()
 
-    /** The app has come to the front: an unverified session asks at once, and its back-off
-     *  starts again from five seconds (review of P35, LATER 1). */
+    /**
+     * The app has come to the front by the person's hand: the person is waiting for the server
+     * (`Press::WaitingForServer`, core C32), so an unverified session is asked about at once,
+     * or within 15 s of the last check, and the library's series is brought to its quick
+     * spacing. The re-checks between are the library's own series (core C29, pinned since P39):
+     * the app's own loop is gone, since each of its firings would restart the library's quick
+     * phase (review of C29, its MUST). (A repeated "network up" no longer asks: C31.)
+     */
     fun cameToFront() = onWorker {
         val app = liveApp
         if (app == null || app.verified || app.offline || offlineNow() || stopped.get()) return@onWorker
-        recheck?.cancel(false)
-        recheck = null
-        recheckDelay = RECHECK_FIRST_MILLIS
         rechecksTold.incrementAndGet()
-        tell(networkEvent(true))
+        waitingTold.incrementAndGet()
+        tell(WAITING_FOR_SERVER)
     }
 
-    private fun recheckWhileUnverified(app: AppSession?) {
-        if (app == null || app.verified || app.offline) {
-            recheck?.cancel(false)
-            recheck = null
-            recheckDelay = RECHECK_FIRST_MILLIS
-            return
-        }
-        if (recheck?.isDone == false) return
-        val delay = recheckDelay
-        recheckDelay = (recheckDelay * 2).coerceAtMost(RECHECK_MAX_MILLIS)
-        recheck = worker.schedule({
-            recheck = null
-            val now = liveApp
-            if (now != null && now.scope == app.scope && !now.verified && !now.offline && !offlineNow() && !stopped.get()) {
-                rechecksTold.incrementAndGet()
-                tell(networkEvent(true))
-            }
-        }, delay, TimeUnit.MILLISECONDS)
+    /**
+     * The person is waiting for the server (core C32): made at a PRESS that needs the server
+     * while the session may be unverified, before the call the press makes. Core asks nothing
+     * when the session is verified, signed out or Offline, and at most once in 15 s otherwise.
+     * Never from a timer, a poll, a recomposition or a worker: every caller is a person's press
+     * (P39, listed in its report).
+     */
+    fun waitingForServer() = onWorker {
+        if (machine == 0L) return@onWorker
+        waitingTold.incrementAndGet()
+        tell(WAITING_FOR_SERVER)
     }
+
+    /** How many times the person's waiting was told to core (for the tests). */
+    internal val waitingTold = java.util.concurrent.atomic.AtomicInteger()
 
     internal fun featureOnline(scope: AppScope): Boolean =
         !stopped.get() && !offlineNow() && appSession.value?.let { it.scope == scope && it.verified && !it.offline } == true
@@ -772,7 +763,6 @@ class Nexus internal constructor(
         if (wasSigningIn && !signingIn && nextApp?.scope != liveApp?.scope) statsSignIn = nextApp?.scope
         if (statsSignIn != nextApp?.scope) statsSignIn = null
         liveApp = nextApp
-        recheckWhileUnverified(nextApp)
         // Requests can keep its navigation decision while the new life is being kept.
         // The transport still requires a fully published feature session.
         featureOwner.value = nextApp?.scope
@@ -1211,11 +1201,11 @@ class Nexus internal constructor(
             put("permission", permission?.let(::JsonPrimitive) ?: JsonNull)
         }
 
+        /** `Happened::Pressed(Press::WaitingForServer)` (core C32). */
+        private val WAITING_FOR_SERVER = buildJsonObject { put("pressed", buildJsonObject { put("waiting_for_server", buildJsonObject {}) }) }
+
         /** How often the machine is told a minute has passed (`client::TICK_MS`). */
         const val TICK_MILLIS = 60_000L
-        /** An unverified session's back-off before core is told to look again (P35). */
-        const val RECHECK_FIRST_MILLIS = 5_000L
-        const val RECHECK_MAX_MILLIS = 300_000L
 
         /** Where a backend answers `hello` (`proto::HELLO`). */
         const val HELLO_PATH = "/nexus/api/hello"

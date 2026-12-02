@@ -269,10 +269,35 @@ class LiveDriverTest {
         val opened = wire.poll(75, TimeUnit.SECONDS)
         assertEquals("the line opened once the server was back (tried while out: $triedWhileOut; session ${driver.appSession.value}; " +
             "line ${driver.liveStatus?.value}; asked since: ${backend.asked.takeLast(6)})", "opened", opened)
-        // Verified: the re-checks stop.
-        val told = driver.rechecksTold.get()
-        Thread.sleep(12_000)
-        assertEquals("no re-check once verified", told, driver.rechecksTold.get())
+        // Verified: the library's series stops (no hello asked again by it).
+        val hellos = hellos()
+        Thread.sleep(20_000)
+        assertEquals("no re-check once verified", hellos, hellos())
+    }
+
+    private fun hellos() = backend.asked.count { it == "GET /nexus/api/hello" }
+
+    /** P39 (core C29/C32 pinned): signed in, unverified, linking on, and no connection at all
+     *  (none is ever opened while unverified). The library's own series asks the hello again
+     *  at its due times: the driver wakes the line at core's `next_ms` though there is no
+     *  socket (C34's "what the phone must show"). With the app's own loop gone, nothing else
+     *  asks. */
+    @Test
+    fun withNoConnectionTheLibrarysSeriesStillAsksTheServer() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        val livesBefore = backend.asked.count { it == "GET /nexus/api/live" }
+        make(enabled = true)
+        // The start's own hello, then the series' quick phase (each within 15 s of the last).
+        val first = run { Thread.sleep(3_000); hellos() }
+        Thread.sleep(33_000)
+        val again = hellos() - first
+        assertTrue("the series asked again with no connection: $again in 33 s (session ${driver.appSession.value}; asked ${backend.asked.takeLast(6)})", again >= 2)
+        assertEquals("no connection was ever opened while unverified", livesBefore, backend.asked.count { it == "GET /nexus/api/live" })
+        assertEquals("the app told core nothing of its own", 0, driver.rechecksTold.get())
     }
 
     /** Started with the server out and Offline on: nothing is asked of the server, however
@@ -301,15 +326,20 @@ class LiveDriverTest {
         serverDown = true
         driver.stop()
         make(enabled = true)
-        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
+        // (The library's series asks again within 15 s of its start's hello.)
+        val start = hellos()
+        withTimeout(20_000) { while (hellos() <= start) kotlinx.coroutines.delay(50) }
         driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
         withTimeout(10_000) { driver.appSession.first { it == null } }
-        val told = driver.rechecksTold.get()
-        kotlinx.coroutines.delay(16_000)
-        assertEquals("no re-check after the sign-out", told, driver.rechecksTold.get())
+        // (A hello already on its way when the session ended is counted on arrival.)
+        kotlinx.coroutines.delay(1_000)
+        val asked = hellos()
+        kotlinx.coroutines.delay(20_000)
+        assertEquals("no re-check after the sign-out", asked, hellos())
     }
 
-    /** Unverified, its back-off grown: coming to the front asks at once, and starts it again. */
+    /** Unverified: coming to the front asks at once (core's fresh series), between the
+     *  library's own re-checks. */
     @Test
     fun comingToTheFrontAsksAtOnce() = runBlocking {
         begin(enabled = true)
@@ -318,14 +348,17 @@ class LiveDriverTest {
         serverDown = true
         driver.stop()
         make(enabled = true)
-        // (The first at 5 s; the next not before 10 s more.)
-        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
-        val before = driver.rechecksTold.get()
+        // Coming to the front is the person waiting (core C32): told to core as that press, and
+        // a hello follows within 15 s of the last check (at once once the series has slowed:
+        // core's own tests show that part).
+        val start = hellos()
+        withTimeout(20_000) { while (hellos() <= start) kotlinx.coroutines.delay(20) }
+        val before = hellos()
         driver.cameToFront()
-        withTimeout(1_000) { while (driver.rechecksTold.get() <= before) kotlinx.coroutines.delay(20) }
-        // Started again: the next comes 5 s on, not 10.
-        val atFront = driver.rechecksTold.get()
-        withTimeout(7_500) { while (driver.rechecksTold.get() <= atFront) kotlinx.coroutines.delay(50) }
+        withTimeout(2_000) { while (driver.waitingTold.get() < 1) kotlinx.coroutines.delay(20) }
+        withTimeout(16_000) { while (hellos() <= before) kotlinx.coroutines.delay(20) }
+        assertEquals(1, driver.rechecksTold.get())
+        // Verified, signed out or Offline: coming to the front says nothing.
     }
 
     /** The control: a line that was Ready and drops (the server restarting) is tried again by
