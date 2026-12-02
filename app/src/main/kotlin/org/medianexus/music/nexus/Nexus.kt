@@ -624,8 +624,10 @@ class Nexus internal constructor(
         val app = liveApp?.takeIf { !criticalKeepFailed && it.scope.matchesKept(parts.saved) && it.scope != failedLifeMove }
         featureSession.value = app
         val device = parts.saved?.get("device") as? JsonPrimitive
+        // (Without `checking`: a flip of it alone redraws the screens that show it, and runs none
+        // of the sharing and line work keyed on this session. Review of P39, M3.)
         sharingState.value = if (live == null || app == null || device == null) null else SharingSession(
-            app, liveCapability.value, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
+            app.copy(checking = false), liveCapability.value, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
         )
         if (app?.scope != sharingClock?.scope || app?.offline == true || app?.verified == false) sharingClock = null
         listening.sessionChanged(app?.scope)

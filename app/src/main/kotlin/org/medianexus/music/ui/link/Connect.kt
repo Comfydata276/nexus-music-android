@@ -92,31 +92,8 @@ internal fun ConnectSheet(onClose: () -> Unit) {
     val colors = Theme.colors
     val supported by nexus.liveSupported.collectAsStateWithLifecycle()
     val canShow = settings.linkMyDevices && supported
-    // Opened while the session is not yet verified (the server out of reach, or just back): the
-    // sheet stays, saying so, and fills in by itself once it verifies (P39; the tap that
-    // opened it told core the person is waiting).
-    val session by nexus.appSession.collectAsStateWithLifecycle()
-    val unverified = settings.linkMyDevices && !supported && session?.let { !it.verified && !it.offline } == true
-    LaunchedEffect(nexus, canShow, unverified) {
-        if (canShow) nexus.press(PhoneLink.effect("open_devices") {}) else if (!unverified) onClose()
-    }
-    if (unverified) {
-        val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = Theme.colors.base, contentColor = Theme.colors.text) {
-            Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 32.dp)) {
-                BasicText(
-                    stringResource(R.string.link_connect),
-                    Modifier.padding(bottom = 12.dp).semantics { heading() },
-                    style = Theme.type.heading.copy(color = Theme.colors.text),
-                )
-                BasicText(
-                    stringResource(if (session?.checking == true) R.string.link_checking_server else R.string.link_cant_reach_server),
-                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = Theme.type.body.copy(color = Theme.colors.muted),
-                )
-            }
-        }
-        return
+    LaunchedEffect(nexus, canShow) {
+        if (canShow) nexus.press(PhoneLink.effect("open_devices") {}) else onClose()
     }
     if (!canShow) return
 

@@ -79,7 +79,8 @@ internal fun Running(here: RequestsHere, model: Any, run: suspend () -> Unit, ag
 @Composable
 fun OutsideArtistPage(route: Route.OutsideArtist) {
     val ui = LocalUi.current
-    val here = requestsHere() ?: return
+    // (Restored with no decision yet: say so, not a blank page. Review of P39, M2.)
+    val here = requestsHere() ?: run { RequestsNotHere(route.name); return }
     val pages = here.pages
     val model = remember(here.key, route.id) { OutsideArtistModel({ pages.artist(route.id) }, { name -> pages.popular(route.id, name) }) }
     Running(here, model, model::run, model::again)
@@ -197,7 +198,7 @@ private fun LazyListScope.releases(name: String, title: String, releases: List<R
 @Composable
 fun OutsideAlbumPage(route: Route.OutsideAlbum) {
     val ui = LocalUi.current
-    val here = requestsHere() ?: return
+    val here = requestsHere() ?: run { RequestsNotHere(route.title); return }
     val pages = here.pages
     val model = remember(here.key, route.id) { PageLoad { pages.album(route.id) } }
     Running(here, model, model::run, model::again)

@@ -35,6 +35,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.medianexus.music.Graph
 import org.medianexus.music.R
@@ -74,7 +76,10 @@ private data class HistoryMessage(val scope: AppScope, val words: String, val un
 @Composable
 internal fun HistorySetting(graph: Graph) {
     val nexus = graph.nexus ?: return
-    val session by nexus.appSession.collectAsStateWithLifecycle()
+    // (The session without `checking`: this setting does not show it, so a flip of it alone does
+    // not redraw it. Review of P39, M3.)
+    val session by remember(nexus) { nexus.appSession.map { it?.copy(checking = false) }.distinctUntilChanged() }
+        .collectAsStateWithLifecycle(nexus.appSession.value?.copy(checking = false))
     val scope = session?.scope
     val work = rememberCoroutineScope()
     var message by remember { mutableStateOf<HistoryMessage?>(null) }

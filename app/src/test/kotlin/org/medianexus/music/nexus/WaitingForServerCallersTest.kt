@@ -6,18 +6,40 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * P39 (core C32's `Press::WaitingForServer`): the person waiting for the server is said only at
- * a person's press, never by a timer, a poll, a recomposition or a worker. Like Windows'
- * `the_person_waiting_is_said_at_presses_and_never_by_a_timer`, this pins every caller: a new
- * one fails here until it is looked at and added, with why it is a press.
+ * P39 (core C32/C34's `Press::WaitingForServer`): the person waiting for the server is said only
+ * at a person's press, never by a timer, a poll, a recomposition, an effect or an answer. Like
+ * Windows' `the_person_waiting_is_said_at_presses_and_never_by_a_timer`, it pins every caller:
+ * a new one fails here until it is looked at and added, with the press it is made at.
+ *
+ * **What it sees** (the source, as text):
+ * - every direct call (`waitingForServer()`, `::waitingForServer`), file by file, and that each
+ *   sits in a press's handler;
+ * - every indirect one: the navigator says it at `open`, `backPressed` and `select`, so their
+ *   callers (`ui.open(…)`, `navigator.open(…)`, `backPressed`, `select`) are pinned file by file
+ *   too;
+ * - that no effect body or initialiser makes any of them: `LaunchedEffect`, `DisposableEffect`,
+ *   `SideEffect`, `produceState`, `snapshotFlow` and `remember`/`rememberSaveable` initialisers,
+ *   keys with parentheses included;
+ * - that the timers and polls of Requests and Stats, the line driver, the link and the listening
+ *   record never make it;
+ * - the front door: `MainActivity.onStart` is `checkIfDown`'s one caller, and `checkIfDown` is
+ *   `cameToFront`'s.
+ *
+ * **What it cannot see:** a call made through a function or lambda handed elsewhere and run later
+ * (a `ui::open` stored and called from a coroutine, a `collect` in an ordinary function, a
+ * callback of a non-Compose class): those are reached only by reading, as the review of P39 did
+ * (its table). The inventories below make any new such path a change someone must look at.
  */
 class WaitingForServerCallersTest {
     private val main = File("src/main/kotlin/org/medianexus/music")
 
-    /** Every place the call is made, and the press it is made at. */
-    private val callers = mapOf(
-        // `Navigator.pressed`, set to it (every page opened, the person's Back, a tab).
-        "ui/shell/Ui.kt" to 1,
+    private val direct = Regex("""\bwaitingForServer\(\)|::waitingForServer\b""")
+    private val navigation = Regex("""\bui\.open\(|\bnavigator\.open\(|\bit\.open\(Route|\.open\(Route\.|backPressed\b|navigator\.select\(|::select\b""")
+
+    /** The direct calls, file by file, and the press each is made at. */
+    private val directCallers = mapOf(
+        // `Navigator.pressed`, set to it, and its own body (`graph.nexus?.waitingForServer()`).
+        "ui/shell/Ui.kt" to 2,
         // The Connect sheet opened by a tap (Now Playing's button and line, the queue's line).
         "ui/player/NowPlaying.kt" to 4,
         "ui/player/QueueSheet.kt" to 1,
@@ -34,75 +56,133 @@ class WaitingForServerCallersTest {
         "ui/shell/Sheets.kt" to 1,
         // Account: the devices list shown (two buttons), a device forced out, the password.
         "ui/settings/NexusAccount.kt" to 4,
+        // Core's: `fun waitingForServer` (the definition) is not counted; `cameToFront` is below.
     )
 
-    /** A call's line, as it is made: always inside a press's handler. */
+    /** The navigator's callers (each says it: open, Back, a tab), file by file. */
+    private val navigationCallers = mapOf(
+        "ui/downloads/DownloadsPage.kt" to 2,
+        "ui/home/HomePage.kt" to 8,
+        "ui/library/LibraryPage.kt" to 12,
+        "ui/lists/Pages.kt" to 8,
+        "ui/lists/SongListPage.kt" to 1,
+        "ui/lists/SongsPage.kt" to 3,
+        "ui/menu/SongMenuSheet.kt" to 3,
+        // One `ui.open` after the create answer: one per "Create" press (review of P39, small points).
+        "ui/mixes/MixPage.kt" to 1,
+        "ui/player/NowPlaying.kt" to 4,
+        // A toast's action (a tap).
+        "ui/requests/Here.kt" to 1,
+        "ui/requests/OutsidePages.kt" to 5,
+        "ui/requests/RequestsPage.kt" to 3,
+        "ui/requests/Suggestions.kt" to 1,
+        "ui/search/SearchPage.kt" to 7,
+        // `fun backPressed` itself.
+        "ui/shell/Navigator.kt" to 1,
+        "ui/shell/Sheets.kt" to 1,
+        "ui/shell/Shell.kt" to 10,
+        // `navigator.open(route)` in `Ui.open`.
+        "ui/shell/Ui.kt" to 1,
+        "ui/stats/StatsPage.kt" to 4,
+    )
+
+    /** A call's surroundings, as made: always a press's handler. */
     private val pressHandlers = listOf(
-        "onClick", "onChoose", "onKeyboardAction", "onTryAgain", "Refreshable(", "connectOpen = true",
-        "TextButton(", "navigator.pressed = ::waitingForServer", "onRefresh = {",
+        "onClick", "onChoose", "onKeyboardAction", "onTryAgain", "onRefresh = {", "connectOpen = true",
+        "TextButton(", "navigator.pressed = ::waitingForServer", "fun submit()",
     )
 
-    private fun calls(file: File) = Regex("""\bwaitingForServer\(\)|::waitingForServer""").findAll(file.readText()).count() -
-        Regex("""fun waitingForServer\(\)""").findAll(file.readText()).count() -
-        Regex("""nexus\?\.waitingForServer\(\)""").findAll(file.readText()).count()
+    private fun kotlinFiles() = main.walk().filter { it.extension == "kt" }
+
+    private fun count(regex: Regex, skip: (String) -> Boolean = { false }) = kotlinFiles().map { file ->
+        file.relativeTo(main).path to file.readLines().filterNot(skip).sumOf { line -> regex.findAll(line).count() }
+    }.filter { it.second > 0 }.toMap()
 
     @Test
-    fun thePersonWaitingIsSaidOnlyAtPresses() {
+    fun theDirectCallersAreTheseAndEachIsAtAPress() {
         assertTrue("run from the app's folder: ${File(".").absolutePath}", main.isDirectory)
-        val found = main.walk().filter { it.extension == "kt" }
-            .map { it.relativeTo(main).path to calls(it) }.filter { it.second > 0 }.toMap()
-        assertEquals("the callers of waitingForServer() (add a new one here, with the press it is made at)", callers, found - "nexus/Nexus.kt")
-        for ((path, _) in callers) {
+        // (Only the definitions are left out: `fun waitingForServer()` in Ui and Nexus.)
+        val found = count(direct) { "fun waitingForServer()" in it }
+        assertEquals("the callers of waitingForServer() (add a new one here, with the press it is made at)", directCallers, found)
+        for (path in directCallers.keys) {
             val lines = File(main, path).readLines()
             lines.forEachIndexed { index, line ->
-                if (!Regex("""\bwaitingForServer\(\)|::waitingForServer""").containsMatchIn(line) || "fun waitingForServer" in line || "nexus?.waitingForServer()" in line) return@forEachIndexed
-                val around = lines.subList(maxOf(0, index - 3), index + 1).joinToString("\n") + "\n" + lines.getOrElse(index + 1) { "" }
-                assertTrue("$path:${index + 1} is not at a press: $line", pressHandlers.any { it in around } || "fun submit()" in lines.subList(maxOf(0, index - 4), index).joinToString("\n"))
+                if (!direct.containsMatchIn(line) || "fun waitingForServer()" in line) return@forEachIndexed
+                // (`Ui.waitingForServer`'s own body, the one line it is: `graph.nexus?.waitingForServer()`.)
+                if (path == "ui/shell/Ui.kt" && line.trim() == "graph.nexus?.waitingForServer()") return@forEachIndexed
+                val around = lines.subList(maxOf(0, index - 4), index + 1).joinToString("\n")
+                assertTrue("$path:${index + 1} is not at a press: $line", pressHandlers.any { it in around })
             }
         }
-        // Core's own: only coming to the front (the person's hand: `MainActivity.onStart`).
+        // Core's own two: cameToFront and waitingForServer.
         val nexus = File(main, "nexus/Nexus.kt").readText()
-        assertEquals("Nexus tells core the person is waiting in two places: cameToFront and waitingForServer", 2, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+        assertEquals(2, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
     }
 
     @Test
-    fun theNavigatorSaysItOnlyAtThePersonsOwnMoves() {
-        // open, the person's Back and a tab say it; Back by the app itself (a page whose list
-        // was deleted, a LaunchedEffect) does not.
+    fun theNavigatorsCallersAreTheseAndItSaysItOnlyAtThePersonsMoves() {
+        assertEquals("the navigator's callers (open, Back, a tab: each says the person is waiting; add a new one here)",
+            navigationCallers, count(navigation))
         val nav = File(main, "ui/shell/Navigator.kt").readText()
         for (fn in listOf("fun open(route: Route) {", "fun select(chosen: Tab) {", "fun backPressed() {")) {
             assertTrue("$fn says the person is waiting", nav.substringAfter(fn).substringBefore("\n    }").contains("pressed()"))
         }
         assertTrue("back() by itself says nothing", !nav.substringAfter("    fun back() {").substringBefore("\n    }").contains("pressed()"))
-        val programmatic = main.resolve("ui").walk().filter { it.extension == "kt" }.flatMap { file ->
-            file.readLines().mapIndexedNotNull { i, line -> if ("navigator.backPressed()" in line && "LaunchedEffect" in line) "${file.name}:${i + 1}" else null }
-        }.toList()
-        assertEquals("a LaunchedEffect goes back as a press", emptyList<String>(), programmatic)
     }
 
     @Test
-    fun noTimerOrPollEverSaysThePersonIsWaiting() {
+    fun theFrontDoorHasOneCaller() {
+        val callers = { regex: Regex -> kotlinFiles().flatMap { file -> file.readLines().mapIndexedNotNull { i, line -> if (regex.containsMatchIn(line) && "fun " !in line) "${file.relativeTo(main).path}:${i + 1}" else null } }.toList() }
+        val checkIfDown = callers(Regex("""\bcheckIfDown\(\)"""))
+        assertEquals("checkIfDown's callers", 1, checkIfDown.size)
+        assertTrue(checkIfDown.single().startsWith("MainActivity.kt"))
+        assertTrue("from onStart", File(main, "MainActivity.kt").readText().substringAfter("override fun onStart()").substringBefore("\n    }").contains("graph.checkIfDown()"))
+        assertEquals("cameToFront's callers", listOf("Graph.kt"), callers(Regex("""\bcameToFront\(\)""")).map { it.substringBefore(':') })
+    }
+
+    /** The bodies of every effect and initialiser in the screens, matched by brackets (keys with
+     *  parentheses included). */
+    private fun effectBodies(text: String): List<String> {
+        val starts = Regex("""\b(LaunchedEffect|DisposableEffect|SideEffect|produceState|snapshotFlow|remember|rememberSaveable)\b""").findAll(text)
+        return starts.mapNotNull { match ->
+            var i = match.range.last + 1
+            while (i < text.length && text[i] == ' ') i++
+            if (i < text.length && text[i] == '(') {
+                var depth = 0
+                while (i < text.length) {
+                    if (text[i] == '(') depth++ else if (text[i] == ')') { depth--; if (depth == 0) { i++; break } }
+                    i++
+                }
+                while (i < text.length && text[i] == ' ') i++
+            }
+            if (i >= text.length || text[i] != '{') return@mapNotNull null
+            var depth = 0
+            val start = i
+            while (i < text.length) {
+                if (text[i] == '{') depth++ else if (text[i] == '}') { depth--; if (depth == 0) break }
+                i++
+            }
+            text.substring(start, minOf(i + 1, text.length))
+        }.toList()
+    }
+
+    @Test
+    fun noEffectTimerOrPollEverSaysThePersonIsWaiting() {
         // The refresh timers and polls of Requests and Stats, the line driver, the link and the
-        // listening record: none of them makes the call.
+        // listening record: none of them makes the call, directly or through the navigator.
         for (path in listOf("requests/RequestsPages.kt", "requests/RequestsRoute.kt", "requests/ServerBatch.kt", "nexus/Listening.kt",
             "nexus/AccountListening.kt", "nexus/LiveDriver.kt", "nexus/PhoneLink.kt", "Graph.kt")) {
-            assertTrue("$path makes the call", "waitingForServer" !in File(main, path).readText())
+            val text = File(main, path).readText()
+            assertTrue("$path makes the call", !direct.containsMatchIn(text) && !navigation.containsMatchIn(text))
         }
+        // No effect body or initialiser in the screens: the call, or a move of the navigator's.
+        val found = main.resolve("ui").walk().filter { it.extension == "kt" }.flatMap { file ->
+            effectBodies(file.readText()).filter { body -> direct.containsMatchIn(body) || Regex("""\bui\.open\(|navigator\.open\(|backPressed|navigator\.select\(""").containsMatchIn(body) }
+                .map { "${file.name}: ${it.take(120)}" }
+        }.toList()
+        assertEquals("an effect or initialiser says the person is waiting", emptyList<String>(), found)
         // The Stats page's timed read (every 20 s while it is open) is not a press.
         val stats = File(main, "ui/stats/StatsPage.kt").readText()
-        val timed = stats.substringAfter("LaunchedEffect(session, visible, period)").substringBefore("val status =")
-        assertTrue("the Stats page's timed read says the person is waiting", "waitingForServer" !in timed)
-        // `rememberPageFeed` (every page's refresh, the music server's) and every LaunchedEffect
-        // in the screens: no call.
-        main.resolve("ui").walk().filter { it.extension == "kt" }.forEach { file ->
-            Regex("""LaunchedEffect\([^)]*\)\s*\{""").findAll(file.readText()).forEach { match ->
-                val body = file.readText().substring(match.range.last).let { text ->
-                    var depth = 0
-                    val end = text.indexOfFirst { c -> if (c == '{') depth++ else if (c == '}') depth--; depth == 0 }
-                    text.substring(0, if (end < 0) text.length else end)
-                }
-                assertTrue("${file.name}: a LaunchedEffect says the person is waiting", "waitingForServer" !in body)
-            }
-        }
+        assertTrue(!direct.containsMatchIn(stats.substringAfter("LaunchedEffect(session?.copy(checking = false), visible, period)").substringBefore("val status =")))
     }
 }

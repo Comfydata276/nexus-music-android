@@ -74,7 +74,9 @@ fun StatsPage(route: Route.Stats) {
     val first = pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs ?: overview?.firstMs
     val filters = remember(first) { StatsCalendar().filters(first) }
 
-    LaunchedEffect(session, visible, period) {
+    // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
+    // start the timed read again. M3.)
+    LaunchedEffect(session?.copy(checking = false), visible, period) {
         if (nexus == null || scope == null || !capable || !online || !visible) return@LaunchedEffect
         val timer = flow {
             while (true) {
