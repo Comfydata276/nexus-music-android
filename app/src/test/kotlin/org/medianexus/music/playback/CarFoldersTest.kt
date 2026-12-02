@@ -204,7 +204,8 @@ class CarFoldersTest {
         // "Play all" and "Shuffle" first: in a car that is what a long list is for.
         assertEquals(CarNode.PlayAll(list), CarIds.parse(top[0].id))
         assertEquals("Play all", top[0].title)
-        assertEquals("3000 songs", top[0].subtitle)
+        // (And the order it is in, since P37 round 2: here none was chosen for it.)
+        assertEquals("3000 songs, Custom order", top[0].subtitle)
         assertEquals(CarNode.Shuffle(list), CarIds.parse(top[1].id))
         assertEquals("Shuffle", top[1].title)
         assertTrue(top[0].playable && top[1].playable)

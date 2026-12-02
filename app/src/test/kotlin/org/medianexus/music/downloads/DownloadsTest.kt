@@ -296,6 +296,30 @@ class DownloadsTest {
     }
 
     @Test
+    fun aSongDownloadedBeforeItWasLikedTakesItsLikedDateWhenLikedSongsChanges() {
+        // (P37 round 2.) Offline, Liked songs "newest first" goes by when each was liked, from
+        // the downloads' own record of each song: one downloaded before it was liked (from an
+        // album) kept a record with no such date, and sank to the bottom.
+        reach.value = Reach(manual = true)
+        val engine = downloads()
+        val early = Song(id = "s1", title = "Early", albumId = "al-1", suffix = "flac")
+        val late = Song(id = "s2", title = "Late", albumId = "al-1", suffix = "flac", starred = "2026-11-01T10:00:00Z")
+        assertTrue(catalogue.add(Downloaded(early, "s1.flac", 4, 1, "flac")))
+        assertTrue(catalogue.add(Downloaded(late, "s2.flac", 4, 1, "flac")))
+        catalogue.keep(DownloadedList("liked", songs = listOf("s2")))
+        // Liked songs as the server now has it: s1 liked since, on the 30th.
+        val liked = listOf(early.copy(starred = "2026-11-30T09:00:00Z"), late)
+        run { engine.follow(DownloadedList("liked"), liked) }
+        assertEquals("2026-11-30T09:00:00Z", catalogue.entry("s1")?.song?.starred)
+        assertEquals("only that field", "s1.flac", catalogue.entry("s1")?.file)
+        assertEquals(listOf("s1", "s2"), catalogue.collection("liked")?.songs)
+        // Another list's page changing touches no song's record.
+        catalogue.keep(DownloadedList("playlist:p1", songs = listOf("s2")))
+        run { engine.follow(DownloadedList("playlist:p1"), listOf(late.copy(starred = "2030-01-01T00:00:00Z"))) }
+        assertEquals("2026-11-01T10:00:00Z", catalogue.entry("s2")?.song?.starred)
+    }
+
+    @Test
     fun anAlbumIsDownloadedWholeAndStaysDownloaded() {
         val engine = downloads()
         until("ready") { engine.state.value.settled }

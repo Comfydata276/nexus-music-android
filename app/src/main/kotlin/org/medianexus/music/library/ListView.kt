@@ -87,6 +87,63 @@ data class ListView(val sort: Int = OWN, val descending: Boolean = false, val fi
 }
 
 /**
+ * **The one place a list's order is decided**, wherever the list is shown or played: the
+ * phone's own page of it, the car, and a queue that follows its list as it changes. A list
+ * the phone lets the person sort (a playlist, Liked songs, the Songs page) is in the order
+ * chosen for it (or, never chosen, the one it opens in: date added, newest first, for a
+ * playlist or Liked songs); any other list is as it comes. The order itself is
+ * [Arrange.arrange]'s; nothing else sorts a list's songs (P37: the car showed playlists in
+ * the server's order while the phone showed the order chosen).
+ */
+object ListOrder {
+    /** Places of `songs` in the order `view` shows them; null: as they come. `dates` is
+     *  asked (once) only for an order by date added. */
+    fun places(songs: List<Song>, view: ListView, dates: (List<Song>) -> LongArray, cancelled: () -> Boolean = { false }): IntArray? {
+        if (view.isDefault) return null
+        val added = if (view.sort == ListView.ADDED) dates(songs) else null
+        return Arrange.arrange(songs.columns(), view, cancelled) { added?.get(it) ?: 0 }
+    }
+
+    /** The list under `key` in the order chosen for it (`prefs`, the list's own in
+     *  Settings), where nothing narrows it (the car; a queue started without a find):
+     *  places, or null for as it comes. */
+    fun chosen(key: String, prefs: ListPrefs?, songs: List<Song>, dates: (List<Song>) -> LongArray): IntArray? =
+        places(songs, ListView.following(key, prefs, ""), dates)
+
+    /**
+     * When each of a list's songs was added to it, in seconds (0 where that isn't known), for
+     * "Date added" (Windows' `added_dates`): a playlist's own notes (`noted`, by the
+     * playlist's id), else the day the song joined the library, the nearest thing the server
+     * knows; Liked songs, when each was liked; the Songs page, the day each joined the
+     * library. All of it is kept with a download too (the song's own record), so a list
+     * downloaded and played with no signal is in the same order.
+     */
+    fun dates(key: String, songs: List<Song>, noted: (String, List<Song>) -> LongArray): LongArray {
+        val day = { song: Song -> Arrange.dayStart(Arrange.parseTime(song.created)) }
+        return when {
+            key.startsWith("playlist:") -> {
+                val notes = noted(key.removePrefix("playlist:"), songs)
+                LongArray(songs.size) { if (notes[it] > 0) notes[it] else day(songs[it]) }
+            }
+            key == "liked" -> LongArray(songs.size) { Arrange.parseTime(songs[it].starred) }
+            // (The Songs page's list is places in the copy: read without making each a song.)
+            key == Library.SONGS && songs is PlacedSongs -> LongArray(songs.size) { Arrange.dayStart(songs.createdSeconds(it)) }
+            key == Library.SONGS -> LongArray(songs.size) { day(songs[it]) }
+            else -> LongArray(songs.size)
+        }
+    }
+
+    /** The arrangement a list's page draws (its order and find box, `view`), as the page
+     *  works it out: [Shown] with the list as it comes when nothing changes it. The phone's
+     *  page and the tests use this one path. */
+    fun shown(songs: List<Song>, view: ListView, dates: (List<Song>) -> LongArray, cancelled: () -> Boolean = { false }): Shown<List<Song>> {
+        var added: LongArray? = null
+        val order = places(songs, view, { list -> dates(list).also { added = it } }, cancelled)
+        return Shown(songs, view, order ?: IntArray(songs.size) { it }, added)
+    }
+}
+
+/**
  * One arrangement of a list as a screen shows it: which list (`list`, the very copy it was
  * worked out from), how (`view`), and the result (`order`, places in the list). A screen
  * keeps showing the last arrangement while a newer one is worked out off the main thread,

@@ -308,6 +308,40 @@ class Catalogue(
 
     fun collection(key: String): DownloadedList? = synchronized(lock) { lists[key]?.takeIf { key != SINGLES } }
 
+    /**
+     * When each song was liked (`starred`, by song id, as Liked songs has it now), onto the
+     * downloads' own records of those songs: with no signal, "newest first" orders Liked
+     * songs by it, and a song downloaded before it was liked had none (P37). **Only that
+     * field**, of each entry as it stands under the lock (a fresh copy of the song saved
+     * meanwhile is the entry changed, its file untouched; nothing is replaced or deleted),
+     * **written and published once** for them all: one line for one song, else the list
+     * written whole. If that can't be written, nothing changes (the dates are had again the
+     * next time Liked songs changes). Returns how many changed.
+     */
+    fun reliked(starred: Map<String, String>): Int = synchronized(lock) {
+        val changed = starred.mapNotNull { (id, date) ->
+            val entry = songs[id] ?: return@mapNotNull null
+            if (date.isEmpty() || entry.song.starred == date) null else entry to entry.copy(song = entry.song.copy(starred = date))
+        }
+        if (changed.isEmpty()) return@synchronized 0
+        try {
+            if (changed.size == 1) {
+                append(Change(add = changed[0].second))
+                songs[changed[0].second.song.id] = changed[0].second
+                compactIfDue()
+            } else {
+                for ((_, now) in changed) songs[now.song.id] = now
+                compact()
+            }
+        } catch (e: IOException) {
+            for ((was, _) in changed) songs[was.song.id] = was
+            note("downloads: liked dates couldn't be written (${e.javaClass.simpleName}); had again later")
+            return@synchronized 0
+        }
+        publish()
+        changed.size
+    }
+
     /** These songs were asked for by themselves: each keeps its file while that stands,
      *  whatever list it is also in. */
     fun single(ids: Collection<String>) = synchronized(lock) {

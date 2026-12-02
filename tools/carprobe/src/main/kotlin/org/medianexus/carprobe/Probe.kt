@@ -1370,10 +1370,30 @@ class Probe : Instrumentation() {
                     fun name(item: MediaItem) = "${item.description.title}${if (item.isPlayable) " [plays]" else ""}${if (item.isBrowsable) " [opens: ${item.mediaId}]" else ""}"
                     say("STEP list $rest count=${items.size} first=${items.take(4).map(::name)} last=${items.lastOrNull()?.let(::name)}")
                 }
+                // A folder in full, one item to a line, in order (P37: a list's order in the car).
+                "titles" -> {
+                    val got = CompletableFuture<List<MediaItem>>()
+                    onMain {
+                        browser!!.subscribe(rest!!, object : MediaBrowserCompat.SubscriptionCallback() {
+                            override fun onChildrenLoaded(parentId: String, children: MutableList<MediaItem>) { got.complete(children) }
+                            override fun onError(parentId: String) { got.complete(emptyList()) }
+                        })
+                    }
+                    val items = runCatching { got.get(limitMs, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+                    onMain { browser!!.unsubscribe(rest!!) }
+                    say("STEP titles $rest count=${items.size}")
+                    for ((i, item) in items.withIndex()) say("ITEM $i\t${item.description.title}\t${item.description.subtitle}\t${if (item.isPlayable) "plays" else ""}${if (item.isBrowsable) "opens" else ""}\t${item.mediaId}")
+                }
                 "queue" -> say("STEP queue size=${queue?.size} now=${nowPlaying()} at=${queue?.indexOfFirst { it.queueId == state?.activeQueueItemId }}")
+                // The whole queue, one song to a line, in the order it plays.
+                "queueall" -> {
+                    val q = queue.orEmpty()
+                    say("STEP queueall size=${q.size} at=${q.indexOfFirst { it.queueId == state?.activeQueueItemId }}")
+                    for ((i, item) in q.withIndex()) say("QITEM $i\t${item.description.title}")
+                }
                 else -> say("STEP unknown $step")
             }
-            if (verb != "wait" && verb != "list" && verb != "queue") SystemClock.sleep(1500)
+            if (verb != "wait" && verb != "list" && verb != "titles" && verb != "queue" && verb != "queueall") SystemClock.sleep(1500)
             if (verb != "list" && verb != "queue") line(step)
         }
     }

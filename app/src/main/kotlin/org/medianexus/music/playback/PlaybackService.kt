@@ -138,6 +138,13 @@ class PlaybackService : MediaLibraryService() {
                 line = { graph.nexus?.shown?.value?.car },
             ),
             mixes = { account.mixes.state.value },
+            // The order chosen for a list on the phone: the very order its page shows (P37).
+            order = { key, songs -> org.medianexus.music.library.ListOrder.chosen(key, graph.settings.value.lists[key], songs) { account.addedDates(key, it) } },
+            view = { key -> org.medianexus.music.library.ListView.opening(key, graph.settings.value.lists[key]) },
+            orderStamp = { key ->
+                val view = org.medianexus.music.library.ListView.opening(key, graph.settings.value.lists[key])
+                view to org.medianexus.music.library.ListView.datesKey(view, account.added.version.value)
+            },
         )
         val kept = KeptSongs(
             account.keptSongsDir, graph.database,
@@ -294,6 +301,11 @@ class PlaybackService : MediaLibraryService() {
             madeForYou = getString(R.string.made_for_you),
             mixTitle = { org.medianexus.music.ui.mixes.MixText.title(resources, it) },
             mixAbout = { org.medianexus.music.ui.mixes.MixText.about(resources, it) },
+            // The phone's own words for the order (its sort control's: FindAndSort).
+            inOrder = { count, view, custom ->
+                val own = org.medianexus.music.ui.lists.sortWord(org.medianexus.music.library.ListView.OWN, custom)
+                getString(R.string.songs_in_order, resources.getQuantityString(R.plurals.song_count, count, count), getString(org.medianexus.music.ui.lists.orderWords(view, own)))
+            },
         )
 
         // One HTTP client for everything, so audio shares the warm connections; for audio,
@@ -393,6 +405,9 @@ class PlaybackService : MediaLibraryService() {
         session = MediaLibrarySession.Builder(this, player, callback)
             .setSessionActivity(openApp())
             .setMediaButtonPreferences(buttons())
+            // The car's own actions on a playlist's tile: the orders to choose (custom browse
+            // actions, shown by a car that says it can; P37 round 2).
+            .setCommandButtonsForMediaItems(orderButtons())
             // An error answering the car (nobody signed in) stays on its screen until put
             // right, rather than flashing up and going.
             .setLibraryErrorReplicationMode(MediaLibrarySession.LIBRARY_ERROR_REPLICATION_MODE_FATAL)
@@ -1101,6 +1116,33 @@ class PlaybackService : MediaLibraryService() {
                 for (id in next.tree.stale(asked.toList(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
             }
         }
+        // A list's order chosen on the phone, or arriving from another device: a list the car
+        // has open is in that order, so it (and every range of it) is told to read again, as
+        // for any other change (P37). A queue already playing is left as it is. And a list in
+        // order of date added, when a date arrives (as its page on the phone is arranged again).
+        next.scope.launch {
+            var before = graph.settings.value.lists
+            graph.settings.state.map { it.lists }.distinctUntilChanged().collect { lists ->
+                val was = before
+                before = lists
+                for (key in (was.keys + lists.keys)) {
+                    if (org.medianexus.music.library.ListView.opening(key, was[key]) == org.medianexus.music.library.ListView.opening(key, lists[key])) continue
+                    for (id in next.tree.reordered(asked.toList(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+                }
+            }
+        }
+        next.scope.launch {
+            now.added.version.drop(1).collect {
+                // (Only playlists: Liked songs' dates are when each was liked, not these notes.
+                // And only one whose shown order really moved: review of P37, 3.)
+                for (key in asked.mapNotNull { id -> CarIds.parse(id)?.let(next.tree::orderedBy) }.distinct()) {
+                    if (!key.startsWith("playlist:")) continue
+                    if (org.medianexus.music.library.ListView.opening(key, graph.settings.value.lists[key]).sort != org.medianexus.music.library.ListView.ADDED) continue
+                    if (!withContext(Dispatchers.Default) { next.tree.orderMoved(key) }) continue
+                    for (id in next.tree.reordered(asked.toList(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+                }
+            }
+        }
         next.scope.launch { restore(next) }
         // The person's other devices: this is the player whose queue is shared with them.
         queueStamp = 0
@@ -1312,9 +1354,7 @@ class PlaybackService : MediaLibraryService() {
     private fun orderOf(key: String, songs: List<Song>, filter: String): List<Int> {
         // Narrowed as it was when the queue was started from it (ListView.following).
         val view = org.medianexus.music.library.ListView.following(key, graph.settings.value.lists[key], filter)
-        if (view.isDefault) return songs.indices.toList()
-        val added = if (view.sort == org.medianexus.music.library.ListView.ADDED) addedDates(key, songs) else null
-        return org.medianexus.music.library.Arrange.arrange(songs.columns(), view) { added?.get(it) ?: 0 }.toList()
+        return org.medianexus.music.library.ListOrder.places(songs, view, { addedDates(key, it) })?.toList() ?: songs.indices.toList()
     }
 
     /** Whether a list holds these songs, in this order (by id). */
@@ -2653,6 +2693,7 @@ class PlaybackService : MediaLibraryService() {
             }
             val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
                 .add(LIKE).add(SHUFFLE).add(REPEAT)
+            for (order in CarTree.ORDER_ACTIONS) commands.add(SessionCommand(order, Bundle.EMPTY))
             // The app's own commands go to the app's own screens and nobody else: not to
             // Media3's notification controller, though it carries this app's name. (The
             // platform's session, which is what a car sees, takes its buttons and commands
@@ -2780,6 +2821,9 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onGetLibraryRoot(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?): ListenableFuture<LibraryResult<MediaItem>> {
+            // (What a car says of itself as it connects: whether it shows the tiles' actions,
+            // and how many. Debug builds only.)
+            if (BuildConfig.DEBUG) params?.extras?.let { hints -> android.util.Log.d(TAG, "root asked by ${browser.packageName}: ${hints.keySet().joinToString { k -> "$k=" + @Suppress("DEPRECATION") hints.get(k) }}") }
             // Unless a folder says otherwise: folders in a grid, songs in a list.
             val extras = Bundle().apply {
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
@@ -3113,6 +3157,24 @@ class PlaybackService : MediaLibraryService() {
             }
             val done = when (customCommand.customAction) {
                 in Access.BUTTONS -> press(customCommand.customAction)
+                // An order chosen in the car, on a playlist's tile: saved as the phone's sort
+                // control saves it (and so shared as it is). Nothing plays; every folder of the
+                // list the car has open is told to read it again (see the settings' watch).
+                in CarTree.ORDER_ACTIONS -> {
+                    val item = args.getString(androidx.media3.session.MediaConstants.EXTRA_KEY_MEDIA_ID)
+                        ?: args.getString("androidx.media.utils.extras.KEY_CUSTOM_BROWSER_ACTION_MEDIA_ITEM_ID")
+                    val era = era ?: return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+                    // (Answered once the list is known to be one of the account's: read from the
+                    // phone's own copy, off the main thread.)
+                    val answer = com.google.common.util.concurrent.SettableFuture.create<SessionResult>()
+                    era.scope.launch {
+                        val chosen = item?.let { id -> withContext(Dispatchers.IO) { era.tree.orderFor(id, customCommand.customAction) } }
+                        if (BuildConfig.DEBUG) android.util.Log.d(TAG, "order chosen in the car: ${customCommand.customAction} on $item: ${chosen?.first} ${chosen?.second}")
+                        chosen?.let { (key, view) -> graph.choose(org.medianexus.music.sync.Chosen.Did.Sort(key, view.sort, view.descending)) }
+                        answer.set(SessionResult(if (chosen != null) SessionResult.RESULT_SUCCESS else SessionError.ERROR_BAD_VALUE))
+                    }
+                    return answer
+                }
                 AppActions.PLAY -> {
                     // A choice made on the phone: anything still being looked up for the car
                     // has been overtaken. In the foreground first, as for any request that
@@ -3142,6 +3204,23 @@ class PlaybackService : MediaLibraryService() {
                 SessionResult(if (done) SessionResult.RESULT_SUCCESS else SessionError.ERROR_NOT_SUPPORTED),
             )
         }
+    }
+
+    /** The car's actions on a playlist's or Liked songs' tile: the three orders a driver
+     *  would want, in the phone's own words (see CarTree.ORDER_ACTIONS). */
+    private fun orderButtons(): List<CommandButton> = listOf(
+        Triple(CarTree.ORDER_NEWEST, getString(R.string.order_newest_first).replaceFirstChar { it.uppercase() }, R.drawable.ic_clock_3),
+        Triple(CarTree.ORDER_OWN, getString(R.string.sort_custom), R.drawable.ic_list_music),
+        Triple(CarTree.ORDER_TITLE, getString(R.string.sort_title), R.drawable.ic_arrow_down),
+    ).map { (id, name, icon) ->
+        CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+            .setDisplayName(name)
+            .setCustomIconResId(icon)
+            // (By type and name: a car resolves that to the drawable itself, vector and all;
+            // the numeric form of the address left the buttons blank on Automotive's screens.)
+            .setIconUri("android.resource://${BuildConfig.APPLICATION_ID}/${resources.getResourceTypeName(icon)}/${resources.getResourceEntryName(icon)}".let(android.net.Uri::parse))
+            .setSessionCommand(SessionCommand(id, Bundle.EMPTY))
+            .build()
     }
 
     /** Carries out one of the buttons on the car's player and the notification: like,
@@ -3470,9 +3549,11 @@ class PlaybackService : MediaLibraryService() {
             // chosen that isn't starts nothing, not its neighbour.
             val cut = plays?.let { playableFrom(list.songs, list.start, list.chosen, it) }
             if (plays != null && cut == null) return@withContext null
-            // A list with a source is that page's whole list, so each song's place is its origin.
-            val origins = if (list.source.isNotEmpty()) cut?.origins ?: list.songs.indices.toList() else null
-            player.prepare(cut?.songs ?: list.songs, cut?.start ?: list.start, list.context, list.source, origins, list.songs.map { it.id }, shuffle, list.anyStart)
+            // A list with a source is that page's whole list, so each song's place is its origin
+            // (in the order it is shown, each its own place in the list: see PlayList.places).
+            val places = list.places ?: list.songs.indices.toList()
+            val origins = if (list.source.isNotEmpty()) cut?.origins?.map { places[it] } ?: places else null
+            player.prepare(cut?.songs ?: list.songs, cut?.start ?: list.start, list.context, list.source, origins, list.sourceIds ?: list.songs.map { it.id }, shuffle, list.anyStart)
         } ?: throw UnsupportedOperationException(getString(R.string.cant_play_offline)).also {
             session.controllerForCurrentRequest?.let { who -> session.sendError(who, SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.cant_play_offline))) }
         }
