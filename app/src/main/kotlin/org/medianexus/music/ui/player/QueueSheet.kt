@@ -217,8 +217,8 @@ private fun QueueList() {
                 val view = latest?.remote
                 when {
                     !another || view == null || view.stale -> ui.toast(ConfirmWords.deviceUnavailable(device))
-                    view.handle != captured.handle -> ui.toast(ConfirmWords.queueChanged())
-                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), captured.handle)
+                    !captured.sameQueueAs(view) -> ui.toast(ConfirmWords.queueChanged())
+                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), view.handle)
                 }
             }
         }
