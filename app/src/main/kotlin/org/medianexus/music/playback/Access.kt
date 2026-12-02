@@ -82,6 +82,8 @@ object Access {
         // these buttons. A start intent shaped like one of them never gets this far: see
         // OwnButtons.)
         action in BUTTONS -> true
+        // (The car's order actions on a playlist's tile: what the buttons' callers get.)
+        action in CarTree.ORDER_ACTIONS -> true
         action in APP_ONLY -> caller == Caller.OWN_INTERFACE
         else -> false
     }

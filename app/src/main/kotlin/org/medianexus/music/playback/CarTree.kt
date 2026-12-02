@@ -41,6 +41,9 @@ data class CarEntry(
     /** How it is drawn itself, when not as its list says. */
     val style: CarStyle? = null,
     val song: Song? = null,
+    /** The car's own actions on it (custom browse actions: see [CarTree.ORDER_ACTIONS]),
+     *  by id; what the car shows of them is the car's. */
+    val actions: List<String> = emptyList(),
 )
 
 /** The words the car shows that come from the app, not the library (from the string
@@ -69,6 +72,19 @@ data class CarWords(
     /** A mix's name, and the line under it (Windows' words: `MixText`). */
     val mixTitle: (org.medianexus.music.library.Mix) -> String = { it.name.ifEmpty { it.id } },
     val mixAbout: (org.medianexus.music.library.Mix) -> String = { "" },
+    /** "Play all"'s line for a list with an order chosen on the phone: how many, and in what
+     *  order, in the phone's own words (`custom`: the list's own order is a playlist's). */
+    val inOrder: (count: Int, view: org.medianexus.music.library.ListView, custom: Boolean) -> String = { count, view, custom ->
+        val way = when (view.sort) {
+            org.medianexus.music.library.ListView.TITLE -> if (view.descending) "by title, Z to A" else "by title"
+            org.medianexus.music.library.ListView.ARTIST -> if (view.descending) "by artist, Z to A" else "by artist"
+            org.medianexus.music.library.ListView.ALBUM -> if (view.descending) "by album, Z to A" else "by album"
+            org.medianexus.music.library.ListView.DURATION -> if (view.descending) "longest first" else "shortest first"
+            org.medianexus.music.library.ListView.ADDED -> if (view.descending) "newest first" else "oldest first"
+            else -> if (custom) "Custom order" else "Default order"
+        }
+        "${if (count == 1) "1 song" else "$count songs"}, $way"
+    },
 )
 
 /** A list to play, from one of its songs, and where it came from. `shuffle` null plays it
@@ -85,6 +101,12 @@ data class PlayList(
     /** `shuffle` is the person's own choice for this list ("Shuffle" at its top), which the
      *  list then remembers; not the app's (a spoken request for an artist is shuffled). */
     val shuffleChosen: Boolean = false,
+    /** Each song's place in the whole list, when `songs` is that list in another order (the
+     *  order chosen for it on the phone: see [org.medianexus.music.library.ListOrder]); null:
+     *  `songs` is the list as it comes. */
+    val places: List<Int>? = null,
+    /** The list's songs as it comes (by id), when `songs` is in another order. */
+    val sourceIds: List<String>? = null,
 )
 
 /**
@@ -138,6 +160,17 @@ class CarTree(
     private val offline: CarOffline? = null,
     /** The "Made for you" mixes as they stand (see `MixBook`): under Home, as lists of songs. */
     private val mixes: () -> org.medianexus.music.library.MixSet? = { null },
+    /** The order chosen on the phone for the list under a key ("playlist:<id>", "liked"):
+     *  places, or null for as it comes. The app's is ListOrder's, with the list's own choice
+     *  in the settings: the very order the phone's page of the list shows (P37). */
+    private val order: (key: String, songs: List<Song>) -> IntArray? = { _, _ -> null },
+    /** What the order of the list under a key rests on besides its songs (the view chosen
+     *  for it, and the dates' version where it is by date added): a list is sorted again only
+     *  when this, or its songs, change (review of P37, 5). */
+    private val orderStamp: (key: String) -> Any? = { null },
+    /** The order the list under a key is shown in now (the phone's: `ListView.opening`), for
+     *  "Play all" to say. */
+    private val view: (key: String) -> org.medianexus.music.library.ListView = { org.medianexus.music.library.ListView() },
 ) {
     /** The tabs. */
     fun tabs(): List<CarEntry> = listOf(
@@ -321,7 +354,7 @@ class CarTree(
                 if (list.songs.isEmpty()) continue
                 add(CarEntry(CarIds.format(CarNode.DownloadedList(list.list.key)), if (list.list.key == "liked") words.likedSongs else list.list.name,
                     subtitle = words.songCount(list.songs.size), cover = list.list.coverArt.ifEmpty { list.songs.firstOrNull { it.coverArt.isNotEmpty() }?.coverArt.orEmpty() },
-                    icon = if (list.list.key == "liked") R.drawable.ic_heart else R.drawable.ic_list_music, browsable = true, group = words.playlists, inside = CarStyle.LIST))
+                    icon = if (list.list.key == "liked") R.drawable.ic_heart else R.drawable.ic_list_music, browsable = true, group = words.playlists, inside = CarStyle.LIST, actions = ORDER_ACTIONS))
             }
             for (album in DownloadedViews.albums(state)) {
                 add(CarEntry(CarIds.format(CarNode.DownloadedAlbum(album.id)), album.name, subtitle = album.artist, cover = album.coverArt,
@@ -355,7 +388,7 @@ class CarTree(
      *  ranges of a long list one after another lays it out once, not once for each. (Read
      *  and written from whichever thread is answering the car; the latest wins.) */
     @Volatile
-    private var laidOut: Triple<ListRef, List<Song>, Listing>? = null
+    private var laidOut: Triple<Pair<ListRef, List<Int>>, List<Song>, Listing>? = null
 
     /**
      * A page for a folder: as [Library.quick] gives it, or, for one range of a long list
@@ -582,20 +615,115 @@ class CarTree(
      *  play), then the songs, each of which plays the whole list from itself. Offline, only the songs that
      *  play (each still named by its place in the whole list). */
     private fun songs(songs: List<Song>, list: ListRef, offlineOnly: Boolean = true): Listing {
+        // In the order chosen for the list on the phone (P37). Each song keeps its place in the
+        // list itself, which is what its id names.
+        val rows = shownOf(list, songs)
         if (offlineOnly && isOffline) {
-            val body = songs.withIndex().filter { plays(it.value) }.map { (i, song) -> songEntry(song, list, i) }
+            val body = rows.filter { plays(songs[it]) }.map { i -> songEntry(songs[i], list, i) }
             return Listing(body, head = heads(list, body.size))
         }
-        // The same kept list as last time (the very same one, not one that reads the same):
-        // it is laid out already.
-        laidOut?.let { (was, from, listing) -> if (was == list && from === songs) return listing }
+        // The same kept list as last time, in the same order (the very same list, not one that
+        // reads the same): it is laid out already.
+        laidOut?.let { (was, from, listing) -> if (was.first == list && was.second == rows && from === songs) return listing }
         val listing = Listing(
-            body = songs.mapIndexed { i, song -> songEntry(song, list, i) },
+            body = rows.map { i -> songEntry(songs[i], list, i) },
             head = heads(list, songs.size),
         )
         // Only worth holding on to when it is long enough to be opened in ranges.
-        laidOut = if (songs.size > LONG_LIST) Triple(list, songs, listing) else null
+        laidOut = if (songs.size > LONG_LIST) Triple(list to rows, songs, listing) else null
         return listing
+    }
+
+    /** The list under its key for the order chosen on the phone ("playlist:<id>", "liked"; a
+     *  downloaded one under its own list's key); null for a list with no such choice (an
+     *  album, the radio, a mix, the downloaded songs: as they come, as on the phone). */
+    fun orderKey(list: ListRef): String? = when (list) {
+        is ListRef.Playlist -> "playlist:${list.id}"
+        ListRef.Liked -> "liked"
+        is ListRef.DownloadedList -> list.key.takeIf { it.startsWith("playlist:") || it == "liked" }
+        else -> null
+    }
+
+    /** The places of a list's songs in the order it is shown and played in. The last order
+     *  worked out is kept, with what it rests on: opening the ranges of a long list one after
+     *  another sorts it once. (Read and written from whichever thread answers the car.) */
+    private fun shownOf(list: ListRef, songs: List<Song>): List<Int> {
+        val key = orderKey(list) ?: return songs.indices.toList()
+        val stamp = orderStamp(key)
+        lastOrder?.let { (was, rows) -> if (was.first == key && was.second === songs && was.third == stamp) return rows }
+        val rows = order(key, songs)?.asList() ?: songs.indices.toList()
+        lastOrder = Triple(key, songs, stamp) to rows
+        synchronized(shownLast) { shownLast[key] = rows.map { songs[it].id }.hashCode() }
+        return rows
+    }
+
+    @Volatile
+    private var lastOrder: Pair<Triple<String, List<Song>, Any?>, List<Int>>? = null
+
+    /** The order each list was last shown in (its songs' ids, as a hash), by key. */
+    private val shownLast = HashMap<String, Int>()
+
+    /**
+     * Whether the list under `key` would now be shown in another order than it was last shown
+     * in: its dates have changed (a date noted here, or arriving from another device). Asked
+     * of the phone's own copy of it, never the server. Only a list whose order really moved
+     * is read again by the car (review of P37, 3: a date in any playlist re-read every open
+     * one, which can take the driver back to the top of a list that did not change).
+     */
+    suspend fun orderMoved(key: String): Boolean {
+        val was = synchronized(shownLast) { shownLast[key] } ?: return false
+        val songs = (if (key.startsWith("playlist:")) kept(library.playlist(key.removePrefix("playlist:")))?.songs else null)
+            ?: DownloadedViews.playlist(downloadsNow(), key)?.songs ?: return false
+        val rows = order(key, songs)?.asList() ?: songs.indices.toList()
+        val now = rows.map { songs[it].id }.hashCode()
+        if (now == was) return false
+        synchronized(shownLast) { shownLast[key] = now }
+        return true
+    }
+
+    /**
+     * The order one of [ORDER_ACTIONS] chooses for the list a tile (`mediaId`) opens: the key
+     * it is saved under, and the order. Null if the tile is no such list or the action is
+     * none of them. (Chosen in the car with the car's own action on the tile, invoked on
+     * purpose: never by browsing, so a car re-reading its screens cannot replay it.)
+     */
+    suspend fun orderFor(mediaId: String, action: String): Pair<String, org.medianexus.music.library.ListView>? {
+        val node = CarIds.parse(mediaId) ?: return null
+        val key = folderList(node)?.let(::orderKey) ?: return null
+        // Only one of the account's own lists, as the phone has it: a playlist it keeps (its
+        // page, or it in the list of playlists), or one downloaded; Liked songs. An order for
+        // any other id that merely parses would be saved, and shared with the account's other
+        // devices, for nothing (review of P37 round 2, LATER 4).
+        val known = when {
+            key == "liked" -> true
+            DownloadedViews.playlist(downloadsNow(), key) != null -> true
+            key.startsWith("playlist:") -> key.removePrefix("playlist:").let { id ->
+                kept(library.playlist(id)) != null || kept(library.playlists())?.any { it.id == id } == true
+            }
+            else -> false
+        }
+        if (!known) return null
+        val view = when (action) {
+            ORDER_NEWEST -> org.medianexus.music.library.ListView(org.medianexus.music.library.ListView.ADDED, true)
+            ORDER_OWN -> org.medianexus.music.library.ListView(org.medianexus.music.library.ListView.OWN)
+            ORDER_TITLE -> org.medianexus.music.library.ListView(org.medianexus.music.library.ListView.TITLE, false)
+            else -> return null
+        }
+        return key to view
+    }
+
+    /** The key whose chosen order a folder of the car shows (see [orderKey]): when that order
+     *  changes, the folder, and every range of it, is to be read again. */
+    fun orderedBy(node: CarNode): String? = when (node) {
+        is CarNode.Part -> orderedBy(node.parent)
+        else -> folderList(node)?.let(::orderKey)
+    }
+
+    /** The folders the car holds whose order is the one chosen for `key`, which has just
+     *  changed (see [stale]). */
+    fun reordered(asked: Collection<String>, key: String): List<String> {
+        val ranges = synchronized(split) { split.remove(key).orEmpty().toList() }
+        return (asked.filter { id -> CarIds.parse(id)?.let(::orderedBy) == key } + ranges).distinct()
     }
 
     /**
@@ -635,7 +763,7 @@ class CarTree(
         CarNode.Root -> CarEntry(CarIds.ROOT, words.library, browsable = true)
         CarNode.Home, CarNode.Playlists, CarNode.Library -> tabs().firstOrNull { it.id == CarIds.format(node) }
         CarNode.Albums, CarNode.Artists, CarNode.Genres, CarNode.Radio -> children(CarNode.Library)?.firstOrNull { it.id == CarIds.format(node) }
-        CarNode.Liked -> CarEntry(CarIds.format(node), words.likedSongs, icon = R.drawable.ic_heart, browsable = true, inside = CarStyle.LIST)
+        CarNode.Liked -> CarEntry(CarIds.format(node), words.likedSongs, icon = R.drawable.ic_heart, browsable = true, inside = CarStyle.LIST, actions = ORDER_ACTIONS)
         is CarNode.AlbumLetter -> CarEntry(CarIds.format(node), node.letter, browsable = true, inside = CarStyle.GRID)
         is CarNode.ArtistLetter -> CarEntry(CarIds.format(node), node.letter, browsable = true, inside = CarStyle.LIST)
         is CarNode.AlbumsBy -> CarEntry(
@@ -686,7 +814,7 @@ class CarTree(
         val likedPlays = songs.count(::plays)
         return buildList {
             if (likedPlays > 0) add(CarEntry(CarIds.format(CarNode.Liked), words.likedSongs, subtitle = words.songCount(likedPlays),
-                cover = songs.firstOrNull { it.coverArt.isNotEmpty() && plays(it) }?.coverArt.orEmpty(), icon = R.drawable.ic_heart, browsable = true, inside = CarStyle.LIST))
+                cover = songs.firstOrNull { it.coverArt.isNotEmpty() && plays(it) }?.coverArt.orEmpty(), icon = R.drawable.ic_heart, browsable = true, inside = CarStyle.LIST, actions = ORDER_ACTIONS))
             addAll(madeForYou())
             r.orEmpty().filter { it.id in have.albums }.forEach { add(albumEntry(it, group = words.recentlyPlayed, tag = "recent")) }
             n.orEmpty().filter { it.id in have.albums }.forEach { add(albumEntry(it, group = words.recentlyAdded, tag = "new")) }
@@ -697,7 +825,7 @@ class CarTree(
     private fun homeOf(l: org.medianexus.music.net.Found?, r: List<Album>?, n: List<Album>?): List<CarEntry> = buildList {
         val cover = l?.songs?.firstOrNull { it.coverArt.isNotEmpty() }?.coverArt.orEmpty()
         add(CarEntry(CarIds.format(CarNode.Liked), words.likedSongs, subtitle = l?.let { words.songCount(it.songs.size) }.orEmpty(),
-            cover = cover, icon = R.drawable.ic_heart, browsable = true, inside = CarStyle.LIST))
+            cover = cover, icon = R.drawable.ic_heart, browsable = true, inside = CarStyle.LIST, actions = ORDER_ACTIONS))
         addAll(madeForYou())
         r.orEmpty().forEach { add(albumEntry(it, group = words.recentlyPlayed, tag = "recent")) }
         n.orEmpty().forEach { add(albumEntry(it, group = words.recentlyAdded, tag = "new")) }
@@ -806,6 +934,7 @@ class CarTree(
         icon = R.drawable.ic_list_music,
         browsable = true,
         inside = CarStyle.LIST,
+        actions = ORDER_ACTIONS,
     )
 
     fun artistEntry(artist: Artist) = CarEntry(
@@ -842,7 +971,8 @@ class CarTree(
     fun playAllEntry(list: ListRef, count: Int) = CarEntry(
         id = CarIds.format(CarNode.PlayAll(list)),
         title = words.playAll,
-        subtitle = words.songCount(count),
+        // (Saying the order it plays and is shown in, at no cost in rows: P37 round 2.)
+        subtitle = orderKey(list)?.let { key -> words.inOrder(count, view(key), key.startsWith("playlist:")) } ?: words.songCount(count),
         icon = R.drawable.ic_play_fill,
         playable = true,
     )
@@ -894,7 +1024,18 @@ class CarTree(
      *  Null if the list is empty. */
     suspend fun shuffled(list: ListRef): PlayList? {
         val (songs, context, source) = songsOf(list) ?: return null
-        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source, shuffle = true, anyStart = true, shuffleChosen = true)
+        return if (songs.isEmpty()) null else inShownOrder(list, songs, 0, PlayList(songs, 0, context, source, shuffle = true, anyStart = true, shuffleChosen = true))
+    }
+
+    /**
+     * A list to play (`plain`, whose songs are the list as it comes, from place `place`) in the
+     * order it is shown in: the order chosen for it on the phone (P37), each song still knowing
+     * its place in the list. Unchanged for a list with no such order.
+     */
+    private fun inShownOrder(list: ListRef, songs: List<Song>, place: Int, plain: PlayList): PlayList {
+        val rows = orderKey(list)?.let { order(it, songs) } ?: return plain
+        val row = rows.indexOf(place).coerceAtLeast(0)
+        return plain.copy(songs = rows.map { songs[it] }, start = row, places = rows.asList(), sourceIds = songs.map { it.id })
     }
 
     /** What "Play all" at the top of a list plays: the whole list, in its order, from its
@@ -902,14 +1043,16 @@ class CarTree(
      *  in order, as "Shuffle" makes it remember the other. Null if the list is empty. */
     suspend fun inOrder(list: ListRef): PlayList? {
         val (songs, context, source) = songsOf(list) ?: return null
-        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source, shuffle = false, shuffleChosen = true)
+        if (songs.isEmpty()) return null
+        // (From the top of the list as shown: the first of its order.)
+        return inShownOrder(list, songs, -1, PlayList(songs, 0, context, source, shuffle = false, shuffleChosen = true))
     }
 
     /** What a list's own Play plays: the whole list from its first song, as the list is set
      *  to play (shuffled or not), choosing nothing. Null if the list is empty. */
     suspend fun whole(list: ListRef): PlayList? {
         val (songs, context, source) = songsOf(list) ?: return null
-        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source)
+        return if (songs.isEmpty()) null else inShownOrder(list, songs, -1, PlayList(songs, 0, context, source))
     }
 
     /** What choosing a song plays: its list, from it. Null if the song can't be found. */
@@ -930,7 +1073,8 @@ class CarTree(
             return PlayList(listOf(song), 0, song.title, "", chosen = true)
         }
         val (songs, context, source) = known
-        return PlayList(songs, start, context, source, chosen = true)
+        // The whole list from that song, in the order it is shown (P37).
+        return inShownOrder(track.list, songs, start, PlayList(songs, start, context, source, chosen = true))
     }
 
     /** Whether a song is liked now, for searches of what is on the phone (see [CarOffline.liked]). */
@@ -1028,8 +1172,10 @@ class CarTree(
             is VoiceChoice.OfAlbum -> if (offlineNow) albumSongsOffline(choice.album.id).let { (songs, name) -> PlayList(songs, 0, name, "album:${choice.album.id}") }
                 else downloadedInstead(choice.album.id)?.let { (songs, name) -> PlayList(songs, 0, name, "album:${choice.album.id}") }
                     ?: library.quick(library.album(choice.album.id)).let { PlayList(it.songs, 0, it.name, "album:${it.id}") }
+            // In the order chosen for it on the phone, as every other start of it (P37 round 2,
+            // review MUST 1): it used to play in the server's order.
             is VoiceChoice.OfPlaylist -> playlistSongs(choice.playlist.id, part = false, phoneOnly = offlineNow) {}.let { (songs, name) ->
-                PlayList(songs, 0, name.ifEmpty { choice.playlist.name }, "playlist:${choice.playlist.id}")
+                inShownOrder(ListRef.Playlist(choice.playlist.id), songs, -1, PlayList(songs, 0, name.ifEmpty { choice.playlist.name }, "playlist:${choice.playlist.id}"))
             }
             is VoiceChoice.OfSong -> {
                 val song = choice.song
@@ -1060,7 +1206,9 @@ class CarTree(
     /** Liked songs, shuffled: what "play music" plays when there's nothing to carry on with. */
     suspend fun shuffledLiked(): PlayList? {
         val songs = likedSongs(part = false) {}
-        return if (songs.isEmpty()) null else PlayList(songs, 0, words.likedSongs, "liked", shuffle = true, anyStart = true)
+        // (Shuffled, so only its songs matter; through the same order all the same, so that
+        // each song's place in the list is the one the phone marks.)
+        return if (songs.isEmpty()) null else inShownOrder(ListRef.Liked, songs, -1, PlayList(songs, 0, words.likedSongs, "liked", shuffle = true, anyStart = true))
     }
 
     companion object {
@@ -1079,6 +1227,16 @@ class CarTree(
             is CarNode.DownloadedList -> ListRef.DownloadedList(node.key)
             else -> null
         }
+
+        /** The car's own actions on a playlist's or Liked songs' tile (custom browse
+         *  actions): the three orders a driver would want, each saved as the phone's sort
+         *  control saves it (P37 round 2). */
+        // (Short: every car gets these ids on every tile, whether or not it shows them, and
+        // they count towards what fits in a folder.)
+        const val ORDER_NEWEST = "order.newest"
+        const val ORDER_OWN = "order.own"
+        const val ORDER_TITLE = "order.title"
+        val ORDER_ACTIONS = listOf(ORDER_NEWEST, ORDER_OWN, ORDER_TITLE)
 
         /** The id of the machine's line at the head of a tab: neither played nor opened. */
         const val NOTICE_ID = "notice:"
