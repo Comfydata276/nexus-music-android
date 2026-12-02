@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app's own updater (update/), merged into the manifest only when it is in the build
+     (app/build.gradle.kts: -PnexusUpdater=false leaves this file out, for a Play Store copy). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Android's "install unknown apps" for this app: asked once, in the app's own words,
+         only when there is an update to install. Used for nothing but this app's own
+         updates, each checked to be signed with the same certificate as the running copy. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- With the one above: an update of this app itself goes in without a tap (Android 12
+         and later, PackageInstaller.SessionParams.setRequireUserAction). -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+
+    <application>
+        <!-- What Android says of an install the updater handed it (update/Installer.kt). -->
+        <receiver
+            android:name=".update.InstallResult"
+            android:exported="false" />
+        <!-- The new build's first word after it replaced the old one: noted in Diagnostics. -->
+        <receiver
+            android:name=".update.Replaced"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

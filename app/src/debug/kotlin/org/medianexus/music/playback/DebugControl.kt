@@ -104,6 +104,11 @@ class DebugControl : BroadcastReceiver() {
             resultData = DebugHosts.set(context.applicationContext, entry)
             return
         }
+        // The updater's stand-in for GitHub (update/DebugUpdates.kt), or "" for GitHub.
+        intent.getStringExtra("updates")?.let { origins ->
+            resultData = org.medianexus.music.update.DebugUpdates.set(context.applicationContext, origins)
+            return
+        }
         if (intent.getStringExtra("measure") == "availability") {
             // What knowing which songs play offline costs with 5,000 downloads (DebugMeasure).
             val done = goAsync()

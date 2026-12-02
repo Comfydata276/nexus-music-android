@@ -917,10 +917,14 @@ class PlaybackService : MediaLibraryService() {
         if (holding) standDown()
     }
 
+    /** Music is sounding here, or buffering to (the updater never installs then). */
+    private fun sounding(): Boolean = exo.playWhenReady && (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING)
+
     override fun onDestroy() {
         linkSide?.let { graph.phoneLink?.detach(it) }
         if (::graph.isInitialized) {
             graph.playing = false
+            graph.sounding.value = false
             graph.remoteVolumeSession.value = null
             graph.recording.diagnostics.playing(false)
         }
@@ -2060,6 +2064,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            graph.sounding.value = sounding()
             // The end of the queue. The same song started again from the top is a new play.
             if (playbackState == Player.STATE_ENDED) {
                 listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.FINISHED)
@@ -2071,6 +2076,7 @@ class PlaybackService : MediaLibraryService() {
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
             graph.playing = playWhenReady
+            graph.sounding.value = sounding()
             graph.recording.diagnostics.playing(playWhenReady)
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 listening.pause(entryOf(exo.currentMediaItem), exo.currentPosition)

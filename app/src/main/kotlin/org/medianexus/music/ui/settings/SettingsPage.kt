@@ -259,6 +259,8 @@ private fun Account(graph: Graph) {
 @Composable
 private fun About(graph: Graph, onDiagnostics: () -> Unit, onLicences: () -> Unit) {
     SettingRow(stringResource(R.string.app_version, BuildConfig.VERSION_NAME), stringResource(R.string.about_detail)) {}
+    // The app's own updater, when the build has it (update/; Windows' rows, in its order).
+    graph.updates?.let { UpdateRows(it) }
     val diagnostics = graph.recording.diagnostics
     val state by diagnostics.settings.collectAsStateWithLifecycle()
     val title = stringResource(R.string.diagnostics_send)

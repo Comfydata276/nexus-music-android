@@ -1,0 +1,164 @@
+package org.medianexus.music.ui.settings
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.text.DateFormat
+import java.util.Date
+import org.medianexus.music.Graph
+import org.medianexus.music.R
+import org.medianexus.music.update.Failure
+import org.medianexus.music.update.Moment
+import org.medianexus.music.update.Updater
+import org.medianexus.music.update.Verdict
+import org.medianexus.music.ui.parts.Segmented
+import org.medianexus.music.ui.parts.TextButton
+
+/**
+ * Settings, About: where the update stands, in plain words, with the one thing to do about it
+ * ("Check for updates", "Download now", "Update now"), and "Update channel: Stable | Beta", as
+ * Windows has them (update/Updater.kt). Nothing in a build without the updater.
+ */
+@Composable
+internal fun UpdateRows(updater: Updater) {
+    val view by updater.view.collectAsStateWithLifecycle()
+    val status = view.status
+    val words = buildList {
+        add(statusWords(status))
+        view.heldBy?.let { add(heldWords(it)) }
+        if (status is Updater.Status.Ready && view.heldBy == null) {
+            add(stringResource(if (status.why == Moment.Why.NO_PERMISSION) R.string.update_held_permission else if (status.why == Moment.Why.NEEDS_CONFIRMING) R.string.update_held_confirm else R.string.update_ready_when))
+        }
+        view.trouble?.let { add(troubleWords(it)) }
+    }.filter { it.isNotEmpty() }.joinToString("\n")
+    SettingRow(stringResource(R.string.updates), words, stacked = true) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            when (status) {
+                is Updater.Status.Found -> if (status.waitingFor != Updater.Waiting.NETWORK) {
+                    TextButton(stringResource(R.string.update_download_now), onClick = updater::downloadNow, primary = true)
+                } else {
+                    TextButton(stringResource(R.string.update_check), onClick = updater::checkNow)
+                }
+                is Updater.Status.Ready -> TextButton(stringResource(R.string.update_now), onClick = updater::updateNow, primary = true)
+                is Updater.Status.Idle -> TextButton(stringResource(R.string.update_check), onClick = updater::checkNow)
+                Updater.Status.Checking, is Updater.Status.Downloading, is Updater.Status.Installing ->
+                    TextButton(stringResource(R.string.update_check), onClick = {}, enabled = false)
+            }
+        }
+    }
+    val title = stringResource(R.string.update_channel)
+    SettingRow(title, stringResource(R.string.update_channel_detail), stacked = true) {
+        Segmented(
+            listOf(stringResource(R.string.update_channel_stable), stringResource(R.string.update_channel_beta)),
+            selected = if (view.beta) 1 else 0,
+            onChoose = { chosen -> if ((chosen == 1) != view.beta) updater.choose(chosen == 1) },
+            label = title,
+        )
+    }
+}
+
+@Composable
+private fun statusWords(status: Updater.Status): String = when (status) {
+    is Updater.Status.Idle -> if (status.upToDateAt > 0) stringResource(R.string.update_latest_at, DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(status.upToDateAt))) else ""
+    Updater.Status.Checking -> stringResource(R.string.update_checking)
+    is Updater.Status.Found -> stringResource(if (status.beta) R.string.update_found_beta else R.string.update_found, status.version.toString()) + "\n" + when (status.waitingFor) {
+        Updater.Waiting.WIFI -> stringResource(R.string.update_wait_wifi)
+        Updater.Waiting.NETWORK -> stringResource(R.string.update_wait_network)
+        Updater.Waiting.REFUSED_BEFORE -> stringResource(R.string.update_wait_refused)
+        Updater.Waiting.NOTHING -> ""
+    }
+    is Updater.Status.Downloading -> stringResource(R.string.update_downloading, status.percent)
+    is Updater.Status.Ready -> stringResource(if (status.beta) R.string.update_ready_beta else R.string.update_ready, status.version.toString())
+    is Updater.Status.Installing -> stringResource(R.string.update_installing, status.version.toString())
+}.trim()
+
+@Composable
+private fun heldWords(why: Moment.Why): String = when (why) {
+    Moment.Why.SOUNDING -> stringResource(R.string.update_held_sounding)
+    Moment.Why.IN_CAR -> stringResource(R.string.update_held_car)
+    Moment.Why.DOWNLOADING -> stringResource(R.string.update_held_downloading)
+    Moment.Why.WRITING -> stringResource(R.string.update_held_writing)
+    Moment.Why.NO_PERMISSION -> stringResource(R.string.update_held_permission)
+    Moment.Why.NEEDS_CONFIRMING -> stringResource(R.string.update_held_confirm)
+    Moment.Why.NOTHING_READY, Moment.Why.ON_SCREEN, Moment.Why.JUST_STOPPED -> ""
+}
+
+@Composable
+private fun troubleWords(trouble: Updater.Trouble): String = when (trouble) {
+    is Updater.Trouble.Check -> stringResource(R.string.update_failed_check, failureWords(trouble.why, trouble.status))
+    is Updater.Trouble.Download -> stringResource(R.string.update_failed_download, failureWords(trouble.why, trouble.status))
+    is Updater.Trouble.Refused -> stringResource(R.string.update_failed_refused, refusalWords(trouble.why))
+    is Updater.Trouble.Install -> if (trouble.status == 3) stringResource(R.string.update_failed_cancelled) else stringResource(R.string.update_failed_install, trouble.status)
+}
+
+@Composable
+private fun failureWords(why: Failure, status: Int): String = when (why) {
+    Failure.ADDRESS -> stringResource(R.string.update_why_address)
+    Failure.TIMED_OUT -> stringResource(R.string.update_why_timed_out)
+    Failure.NETWORK -> stringResource(R.string.update_why_network)
+    Failure.STATUS -> stringResource(R.string.update_why_status, status)
+    Failure.UNREADABLE -> stringResource(R.string.update_why_unreadable)
+    Failure.NO_SPACE -> stringResource(R.string.update_why_no_space)
+    Failure.INTERRUPTED -> stringResource(R.string.update_why_interrupted)
+    Failure.WRITE -> stringResource(R.string.update_why_write)
+}
+
+@Composable
+private fun refusalWords(why: Verdict.Refusal): String = stringResource(
+    when (why) {
+        Verdict.Refusal.ADDRESS -> R.string.update_refused_address
+        Verdict.Refusal.SIZE -> R.string.update_refused_size
+        Verdict.Refusal.NO_CHECKSUM -> R.string.update_refused_no_checksum
+        Verdict.Refusal.CHECKSUM -> R.string.update_refused_checksum
+        Verdict.Refusal.UNREADABLE -> R.string.update_refused_unreadable
+        Verdict.Refusal.OTHER_PACKAGE -> R.string.update_refused_other_package
+        Verdict.Refusal.SAME_VERSION -> R.string.update_refused_same
+        Verdict.Refusal.LOWER_VERSION -> R.string.update_refused_lower
+        Verdict.Refusal.NOT_THE_OFFER -> R.string.update_refused_not_offer
+        Verdict.Refusal.OTHER_SIGNER -> R.string.update_refused_signer
+    },
+)
+
+/**
+ * What the updater must put to the person, wherever they are in the app (never outside it):
+ * its own question about the permission, before Android's screen; or Android's confirmation
+ * of an install that needs a tap.
+ */
+@Composable
+fun UpdateQuestions(graph: Graph) {
+    val updater = graph.updates ?: return
+    val question by updater.questions.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    when (val asked = question) {
+        null -> {}
+        Updater.Question.Permission -> {
+            val version = (updater.view.value.status as? Updater.Status.Ready)?.version?.toString().orEmpty()
+            ListeningDialogFrame(
+                title = stringResource(R.string.update_permission_title),
+                close = updater::questionTaken,
+                actions = {
+                    TextButton(stringResource(R.string.update_permission_not_now), onClick = updater::questionTaken)
+                    TextButton(stringResource(R.string.update_permission_go), primary = true, onClick = {
+                        updater.questionTaken()
+                        runCatching {
+                            context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
+                        }
+                    })
+                },
+            ) { ListeningText(stringResource(R.string.update_permission_body, version)) }
+        }
+        is Updater.Question.Confirm -> LaunchedEffect(asked) {
+            updater.questionTaken()
+            runCatching { context.startActivity(asked.intent) }
+        }
+    }
+}

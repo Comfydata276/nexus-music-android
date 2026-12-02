@@ -18,6 +18,22 @@ plugins {
  * - What it makes is the app's `jniLibs`, and the tests' library path.
  * - `assemble` then opens the APK it made and fails unless the library is in it for both.
  */
+/** The app's own version, when a build is not given one (see defaultConfig). */
+val APP_VERSION = "0.9.0"
+
+/** The versionCode of a version of three plain numbers (see defaultConfig); anything else is
+ *  refused, so a build can never be made that the updater would compare wrongly. */
+fun versionCodeOf(version: String): Int {
+    val parts = Regex("""^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$""").matchEntire(version)?.groupValues?.drop(1)?.map(String::toInt)
+        ?: throw GradleException("The version is three plain numbers, each below 1000 (0.9.1), not \"$version\": the updater compares versions so, and its versionCode is made from them.")
+    val (major, minor, patch) = parts
+    // (Android's limit is 2,100,000,000: major 2100 would pass it; below 1000 it never does.)
+    return major * 1_000_000 + minor * 1_000 + patch
+}
+
+/** The updater (update/) is in the build unless -PnexusUpdater=false (see defaultConfig). */
+val updaterOn = providers.gradleProperty("nexusUpdater").map { it != "false" }.orElse(true)
+
 val coreAbis = listOf("arm64-v8a", "x86_64")
 val coreOut = layout.buildDirectory.dir("core")
 val coreLocal = providers.environmentVariable("NEXUS_CORE_LOCAL").orElse("")
@@ -46,10 +62,15 @@ android {
         applicationId = "org.medianexus.music"
         minSdk = 31
         targetSdk = 37
-        // A trial build can be given its own version from the command line
-        // (-PversionCode=12 -PversionName=0.6.2-link1); without them, the app's own.
-        versionCode = providers.gradleProperty("versionCode").orNull?.toInt() ?: 13
-        versionName = providers.gradleProperty("versionName").orNull ?: "0.6.3"
+        // Three plain numbers, as Windows' versions (P41): a build is given its own from the
+        // command line (-PversionName=0.9.1; scripts/release-beta does), else the app's own.
+        // **versionCode is computed from it**, never kept apart: major x 1,000,000 + minor x
+        // 1,000 + patch, so it rises whenever the version does (0.9.0 is 9000, above every
+        // build before the updater; 0.8.0-test10 was 25). The updater checks a downloaded
+        // APK's code against the same sum of the version it was offered as.
+        val version = providers.gradleProperty("versionName").orNull ?: APP_VERSION
+        versionName = version
+        versionCode = versionCodeOf(version)
         // The app carries a library of its own, compiled for these two kinds of processor
         // and no other (see "The shared core", below): an arm64 phone, and the x86_64
         // emulators. Naming them here leaves every other kind out of the APK altogether,
@@ -82,6 +103,16 @@ android {
     // One-host linking (design D2 5.6): off unless -PnexusOneHost=true; off is test7 exactly.
     val oneHost = providers.gradleProperty("nexusOneHost").map { it == "true" }.orElse(false)
     defaultConfig.buildConfigField("boolean", "NEXUS_ONE_HOST", oneHost.get().toString())
+    // The app's own updater (P41, update/): ON unless -PnexusUpdater=false, which leaves it
+    // out altogether, its two permissions and its receiver with it (src/updater/, added to
+    // the manifest only when on): a copy for the Play Store, which allows no app that updates
+    // itself, is built so.
+    defaultConfig.buildConfigField("boolean", "NEXUS_UPDATER", updaterOn.get().toString())
+    // A beta (a GitHub pre-release, scripts/release-beta) is built with -PnexusChannel=beta:
+    // its updater starts on the Beta channel, as otherwise it could never be updated.
+    val channel = providers.gradleProperty("nexusChannel").orElse("stable").get()
+    if (channel != "stable" && channel != "beta") throw GradleException("nexusChannel is stable or beta, not $channel.")
+    defaultConfig.buildConfigField("boolean", "NEXUS_PRERELEASE", (channel == "beta").toString())
 
     buildTypes {
         release {
@@ -154,6 +185,26 @@ tasks.withType<Test>().configureEach {
 androidComponents {
     onVariants { variant ->
         val named = variant.name.replaceFirstChar { it.uppercase() }
+        // The updater's permissions and receiver (src/updater/AndroidManifest.xml) are in the
+        // manifest only when the updater is in the build; and every build checks its merged
+        // manifest says so, either way (a Play Store copy must have neither permission).
+        val updater = updaterOn.get()
+        if (updater) variant.sources.manifests.addStaticManifestFile(layout.projectDirectory.file("src/updater/AndroidManifest.xml").asFile.path)
+        val merged = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.MERGED_MANIFEST)
+        val switchChecked = tasks.register("check${named}UpdaterSwitch") {
+            description = "Fails unless the merged manifest has the updater's permissions exactly when the updater is in the build."
+            inputs.file(merged)
+            inputs.property("updater", updater)
+            doLast {
+                val text = merged.get().asFile.readText()
+                for (permission in listOf("android.permission.REQUEST_INSTALL_PACKAGES", "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION")) {
+                    val has = text.contains("\"$permission\"")
+                    if (has != updater) throw GradleException(if (updater) "The updater is on but the manifest lacks $permission." else "The updater is switched out (-PnexusUpdater=false) but the manifest still has $permission.")
+                }
+                println("${variant.name}: updater ${if (updater) "ON, its two permissions in the manifest" else "OUT, neither of its permissions in the manifest"}")
+            }
+        }
+        tasks.configureEach { if (name == "assemble$named") dependsOn(switchChecked) }
         val apks = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.APK)
         val abis = coreAbis
         val release = variant.buildType == "release"

@@ -319,6 +319,8 @@ class Graph(
      */
     fun started() {
         if (!startedOnce.compareAndSet(false, true)) return
+        // The updater: told how things stand, then it checks (off the main thread).
+        scope.launch { updates?.let { org.medianexus.music.update.Updates.follow(app, this@Graph, it) } }
         scope.launch(Dispatchers.IO) {
             try {
                 makeNexus()
@@ -576,6 +578,19 @@ class Graph(
     /** For the tests only: where an address leads and whether the local-network permission is
      *  held, as a test says (the build machine is not a phone on the owner's Wi-Fi). */
     class LocalForTests(val inside: Boolean, val permission: Boolean)
+
+    /** Music is sounding here, or buffering to (the playback service says): the updater
+     *  never installs then (update/Moment.kt). */
+    val sounding = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    /**
+     * The app's own updater (update/Updater.kt): none in a build without it (-PnexusUpdater=
+     * false, a Play Store copy), and none until the phone carries the core's rules for its
+     * repository (update/Updates.kt). Started with the app, in [started].
+     */
+    val updates: org.medianexus.music.update.Updater? by lazy {
+        if (BuildConfig.NEXUS_UPDATER) org.medianexus.music.update.Updates.make(app, this) else null
+    }
 
     companion object {
         /** The longest Sign out holds back a start if the account never goes (review of P34, 7). */

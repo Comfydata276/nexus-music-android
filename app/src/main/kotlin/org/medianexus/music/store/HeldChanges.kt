@@ -182,6 +182,9 @@ class HeldChanges(
     /** How many changes are waiting (or being sent), for the screens and Diagnostics. */
     val waiting: StateFlow<Int> = shared.count.asStateFlow()
 
+    /** A pass is sending held changes now (the updater installs only after: update/Moment.kt). */
+    val sending: Boolean get() = shared.passes.isLocked
+
     /** What is waiting (or being sent), oldest first, once the file has been read: what is
      *  liked is shown with these on top of what the server last said (see `Likes`). */
     val queued: StateFlow<List<Pending>> = shared.queued.asStateFlow()
