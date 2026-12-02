@@ -25,19 +25,13 @@ object Endpoints {
 
 /** Makes the updater from the app's parts, and keeps it told how things stand. */
 object Updates {
-    /**
-     * **The core's rules for the phone's repository**: which release is offered, which
-     * addresses may be fetched, a version's code. They come with the core that takes a
-     * project (the brief's C35) through `native/src/update.rs`; the core the phone pins today
-     * (`4a3d617`) has only the Windows repository's. Until the phone pins it there are none,
-     * and so no updater: nothing in Kotlin stands in for them.
-     */
-    @Suppress("UNUSED_PARAMETER")
-    private fun rules(standIn: StandIn?): UpdateRules? = null
+    /** **The core's rules for the phone's repository** (`update::ANDROID`, C35): which
+     *  release is offered, which addresses may be fetched, a version's code. */
+    private fun rules(standIn: StandIn?): UpdateRules = CoreRules(standIn)
 
     fun make(context: Context, graph: Graph): Updater? {
         val standIn = Endpoints.forBuild(BuildConfig.DEBUG, DebugUpdates.standIn(context))
-        val rules = rules(standIn) ?: return null
+        val rules = rules(standIn)
         val offers = CoreOffers()
         val installer = Installer(context)
         val app = object : Updater.AppSide {
@@ -49,12 +43,22 @@ object Updates {
             override fun signers(): Set<String> = own
             override fun read(file: File): Apk.Read = Apk.read(context, file)
             override fun mayInstall(): Boolean = context.packageManager.canRequestPackageInstalls()
-            override fun commit(file: File) {
-                installer.commit(file)
-            }
+            override fun commit(file: File, sha256: String, lastLook: () -> String?): Updater.Committed = installer.commit(file, sha256, lastLook)
+            override fun live(): Updater.Live = Updater.Live(
+                // Sounding, or asked to play and not yet sounding (playWhenReady before the player
+                // has left idle counts: PlaybackService).
+                sounding = graph.sounding.value,
+                car = carNow(context, graph),
+                downloading = downloading(),
+                writing = writing(),
+                onScreen = graph.front.value,
+            )
+            override fun windowDelayMs(): Long = DebugUpdates.windowDelayMs(context)
             override fun abandonLeftOver() = installer.abandonLeftOver()
             override fun downloading(): Boolean = graph.accounts.state.value?.downloads?.state?.value?.busy == true
             override fun writing(): Boolean = graph.queueSaver.writing || graph.accounts.state.value?.held?.sending == true
+            override fun tellUpdated(version: String): Boolean = UpdatedNotice.post(context, version)
+            override fun clearUpdated() = UpdatedNotice.clear(context)
             override fun spaceFor(folder: File): Long = try {
                 val storage = context.getSystemService(android.os.storage.StorageManager::class.java)
                 storage.getAllocatableBytes(storage.getUuidForPath(folder))
@@ -75,10 +79,21 @@ object Updates {
         ).also { if (standIn != null) graph.diagnostics.note("Update: a debug build, checking the stand-in for GitHub") }
     }
 
+    /** Android Auto asked now (its provider, as `CarPresence` reads it), not as its last
+     *  broadcast said; if it cannot be read, what the app last heard. */
+    private fun carNow(context: Context, graph: Graph): Boolean = when (CarPresence.read(context)) {
+        CarPresence.PROJECTION -> true
+        null -> (graph.car?.state ?: updatesCar?.state)?.value?.connected == true
+        else -> false
+    }
+
+    /** The car's presence the updater made for itself (with one-host off the app has none). */
+    @Volatile private var updatesCar: CarPresence? = null
+
     /** Tells the updater how things stand from now on (the music, the car, the screens, the
      *  network, offline mode), then starts it. */
     suspend fun follow(context: Context, graph: Graph, updater: Updater) {
-        val car: StateFlow<CarPresence.Seen> = graph.car?.state ?: CarPresence().also { it.listen(context) }.state
+        val car: StateFlow<CarPresence.Seen> = graph.car?.state ?: CarPresence().also { it.listen(context); updatesCar = it }.state
         val offline: kotlinx.coroutines.flow.Flow<Boolean> = graph.settings.state.map { it.offline }
         val facts = combine(graph.sounding, car, graph.front, graph.network.state, offline) { sounding, inCar, front, network, off ->
             Updater.Around(sounding = sounding, car = inCar.connected, onScreen = front, connected = network.connected, unmetered = network.unmetered, offline = off)

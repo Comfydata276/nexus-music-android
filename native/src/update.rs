@@ -1,12 +1,14 @@
 //! The app's own updater (P41), as the shared core decides it: `nexus_core::update`.
 //!
-//! **Today: the offer, the checks and the download as one (`Offers`)**, the state machine
-//! the Windows app runs, which names no repository and is the phone's as it stands. Each
-//! updater holds one, under a number handed back (as a Lidarr connection holds its place,
-//! `pages.rs`). Which releases count, which addresses may be fetched and which redirects
-//! followed come with the core that takes a project (the phone's repository and its APK)
-//! instead of the Windows constants: until the phone pins that core, the app has no updater
-//! that checks (`update/Rules.kt`).
+//! - **The rules** (`updateRules`): where a check starts, which addresses may be fetched and
+//!   which redirects followed, which release is offered, a version's code; all for the phone's
+//!   project, `update::ANDROID`. A debug build may name a stand-in for GitHub's three origins
+//!   instead (the same repository, file name and rules); **only a debug build's Kotlin ever
+//!   hands one** (`update/Updates.kt`: `Endpoints.forBuild`, and a release build's
+//!   `DebugUpdates` has none), since this library is the same in both builds.
+//! - **The offer, the checks and the download as one** (`Offers`), the state machine the
+//!   Windows app runs. Each updater holds one, under a number handed back (as a Lidarr
+//!   connection holds its place, `pages.rs`).
 //!
 //! An `Offer` cannot be made outside the core (its number is the core's own), so each one
 //! the core hands back is kept here and Kotlin is given its place in that list: what Kotlin
@@ -19,7 +21,8 @@ use std::sync::Mutex;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::jbyteArray;
-use nexus_core::update::{Answered, Downloaded, Offer, Offers, Version};
+use nexus_core::origin::Address;
+use nexus_core::update::{self, ANDROID, Answered, Downloaded, Offer, Offers, Project, Version};
 use serde::{Deserialize, Serialize};
 
 use crate::call;
@@ -180,9 +183,163 @@ fn ask(one: &mut Held, given: &OffersIn) -> Result<OffersOut, String> {
     Ok(out)
 }
 
+// ---- the rules ------------------------------------------------------------------------------
+
+/// A debug build's stand-in for GitHub: its three origins. Everything else is `ANDROID`'s.
+#[derive(Deserialize)]
+struct StandIn {
+    api: String,
+    site: String,
+    assets: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct AssetIn {
+    name: String,
+    url: String,
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListedIn {
+    tag: String,
+    prerelease: bool,
+    draft: bool,
+    assets: Vec<AssetIn>,
+    page: String,
+}
+
+/// One question to the rules, by name (`call`): `check_url` (`beta`), `start` (`leg`,
+/// `address`), `redirect` (`leg`, `current`, `location`, `followed`), `choose` (`listed`,
+/// `installed`, `beta`), `version_code` (`version`).
+#[derive(Deserialize)]
+struct RulesIn {
+    #[serde(default)]
+    stand_in: Option<StandIn>,
+    call: String,
+    #[serde(default)]
+    beta: bool,
+    /// "details" or "download".
+    #[serde(default)]
+    leg: String,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    followed: usize,
+    #[serde(default)]
+    listed: Vec<ListedIn>,
+    #[serde(default)]
+    installed: String,
+    #[serde(default)]
+    version: Option<Version>,
+}
+
+#[derive(Serialize)]
+struct ChosenOut {
+    index: usize,
+    version: Version,
+    beta: bool,
+    asset: Option<usize>,
+}
+
+#[derive(Serialize, Default)]
+struct RulesOut {
+    /// `check_url`, `start`, `redirect`: the address to ask, or none if it may not be.
+    address: Option<String>,
+    chosen: Option<ChosenOut>,
+    code: Option<u32>,
+}
+
+fn rules(given: &RulesIn) -> Result<RulesOut, String> {
+    let assets: Vec<&str> = given.stand_in.as_ref().map(|s| s.assets.iter().map(String::as_str).collect()).unwrap_or_default();
+    let project = match &given.stand_in {
+        None => ANDROID,
+        Some(stand_in) => Project { site: &stand_in.site, api: &stand_in.api, assets: &assets, ..ANDROID },
+    };
+    let source = || match given.leg.as_str() {
+        "details" => Ok(project.details()),
+        "download" => Ok(project.download()),
+        other => Err(format!("The updater has no leg \"{other}\".")),
+    };
+    let mut out = RulesOut::default();
+    match given.call.as_str() {
+        "check_url" => out.address = Some(project.check_url(given.beta)),
+        "start" => out.address = source()?.start(&given.address).map(|a| a.wire()),
+        "redirect" => {
+            let current = Address::parse(&given.current).map_err(|_| "The updater's address couldn't be read.".to_string())?;
+            out.address = source()?.redirect(&current, &given.location, given.followed).map(|a| a.wire());
+        }
+        "choose" => {
+            let listed: Vec<update::Listed> = given.listed.iter().map(|entry| update::Listed {
+                tag: &entry.tag,
+                prerelease: entry.prerelease,
+                draft: entry.draft,
+                assets: entry.assets.iter().map(|a| update::Asset { name: &a.name, url: &a.url, size: a.size, digest: a.digest.as_deref() }).collect(),
+                page: &entry.page,
+            }).collect();
+            out.chosen = update::choose(&project, &listed, &given.installed, given.beta)
+                .map(|c| ChosenOut { index: c.index, version: c.version, beta: c.beta, asset: c.installer });
+        }
+        "version_code" => out.code = given.version.and_then(update::version_code),
+        other => return Err(format!("The updater's rules have no question \"{other}\".")),
+    }
+    Ok(out)
+}
+
+/// `nexus_core::update`'s rules for the phone's project, asked one question.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_updateRules<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
+    call(env, input, |given: RulesIn| rules(&given))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ruled(call: &str, edit: impl FnOnce(&mut RulesIn)) -> RulesOut {
+        let mut given: RulesIn = serde_json::from_str(&format!("{{\"call\":\"{call}\"}}")).unwrap();
+        edit(&mut given);
+        rules(&given).unwrap()
+    }
+
+    #[test]
+    fn the_phone_asks_its_own_repository_and_follows_only_github_s_origins() {
+        assert_eq!(ruled("check_url", |g| g.beta = false).address.unwrap(), "https://api.github.com/repos/Comfydata276/nexus-music-android/releases/latest");
+        let link = "https://github.com/Comfydata276/nexus-music-android/releases/download/v0.9.1/NexusMusic-Android-0.9.1.apk";
+        assert_eq!(ruled("start", |g| { g.leg = "download".into(); g.address = link.into() }).address.as_deref(), Some(link));
+        // Windows' repository's links are not the phone's.
+        assert!(ruled("start", |g| { g.leg = "download".into(); g.address = "https://github.com/Comfydata276/nexus-music/releases/download/v0.9.1/x.apk".into() }).address.is_none());
+        let asset = "https://release-assets.githubusercontent.com/file?sig=a%2Fb";
+        assert_eq!(ruled("redirect", |g| { g.leg = "download".into(); g.current = link.into(); g.location = asset.into() }).address.as_deref(), Some(asset));
+        assert!(ruled("redirect", |g| { g.leg = "download".into(); g.current = link.into(); g.location = "https://example.org/x".into() }).address.is_none());
+        assert_eq!(ruled("version_code", |g| g.version = Some((0, 9, 1))).code, Some(9001));
+    }
+
+    #[test]
+    fn a_stand_in_changes_the_origins_and_nothing_else() {
+        let stand_in = || Some(StandIn { api: "https://10.0.2.2:5741".into(), site: "https://10.0.2.2:5742".into(), assets: vec!["https://10.0.2.2:5743".into()] });
+        let link = "https://10.0.2.2:5742/Comfydata276/nexus-music-android/releases/download/v0.9.1/NexusMusic-Android-0.9.1.apk";
+        assert_eq!(ruled("start", |g| { g.stand_in = stand_in(); g.leg = "download".into(); g.address = link.into() }).address.as_deref(), Some(link));
+        assert!(ruled("start", |g| { g.leg = "download".into(); g.address = link.into() }).address.is_none(), "GitHub's project refuses the stand-in");
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let listed = |prerelease| ListedIn {
+            tag: "v0.9.1".into(), prerelease, draft: false, page: "https://10.0.2.2:5742/Comfydata276/nexus-music-android/releases/tag/v0.9.1".into(),
+            assets: vec![AssetIn { name: "NexusMusic-Android-0.9.1.apk".into(), url: link.into(), size: 9, digest: Some(digest.clone()) }],
+        };
+        let chosen = ruled("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(false)]; g.installed = "0.9.0".into() }).chosen.unwrap();
+        assert_eq!((chosen.index, chosen.version, chosen.beta, chosen.asset), (0, (0, 9, 1), false, Some(0)));
+        // A pre-release only on Beta.
+        assert!(ruled("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(true)]; g.installed = "0.9.0".into() }).chosen.is_none());
+        assert!(ruled("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(true)]; g.installed = "0.9.0".into(); g.beta = true }).chosen.is_some());
+        // The same listing under GitHub's project: its pages and links are not GitHub's.
+        assert!(ruled("choose", |g| { g.listed = vec![listed(false)]; g.installed = "0.9.0".into() }).chosen.is_none());
+    }
 
     fn asked(one: &mut Held, call: &str, edit: impl FnOnce(&mut OffersIn)) -> OffersOut {
         let mut given = OffersIn { updater: 0, call: call.into(), ticket: 0, found: None, beta: false, offer: 0 };

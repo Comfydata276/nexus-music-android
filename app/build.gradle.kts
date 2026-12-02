@@ -171,6 +171,10 @@ tasks.configureEach {
     if (Regex("(merge|strip|package|bundle|sign|assemble)[A-Za-z]*Release[A-Za-z]*").matches(name)) dependsOn(refuseLocalCoreInARelease)
 }
 tasks.withType<Test>().configureEach {
+    // The release build's unit tests are the ones about the release build alone
+    // (src/testRelease/): `:app:testReleaseUnitTest` runs exactly them (the gate's and
+    // scripts/release-beta's proof that a release build can point its updater nowhere but GitHub).
+    if (name == "testReleaseUnitTest") filter.includeTestsMatching("org.medianexus.music.update.ReleaseChecksGitHubTest")
     dependsOn(buildCore)
     // The library the tests load is what they test: a change to it (native/src, or the
     // commit of the Windows repository it is pinned to) runs them again. Handed over only
@@ -211,6 +215,30 @@ androidComponents {
             }
         }
         tasks.configureEach { if (name == "assemble$named") dependsOn(switchChecked) }
+        // And in a shrunk build, the code: the installer's session is in the dex exactly when the
+        // updater is in the build (review of P41, LATER 10: a Play Store copy has none of it).
+        if (variant.buildType == "release") {
+            val apkDir = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.APK)
+            val dexChecked = tasks.register("check${named}UpdaterCode") {
+                description = "Fails unless the APK's dex uses PackageInstaller sessions exactly when the updater is in the build."
+                inputs.dir(apkDir)
+                inputs.property("updater", updater)
+                doLast {
+                    val needle = "Landroid/content/pm/PackageInstaller\$Session;".toByteArray()
+                    for (apk in apkDir.get().asFile.listFiles { f -> f.extension == "apk" }.orEmpty()) {
+                        val found = ZipFile(apk).use { zip ->
+                            zip.entries().asSequence().filter { it.name.matches(Regex("classes\\d*\\.dex")) }.any { entry ->
+                                val bytes = zip.getInputStream(entry).readBytes()
+                                (0..bytes.size - needle.size).any { i -> needle.indices.all { bytes[i + it] == needle[it] } }
+                            }
+                        }
+                        if (found != updater) throw GradleException("${apk.name}: PackageInstaller\$Session is ${if (found) "in" else "not in"} the dex, but the updater is ${if (updater) "in" else "out of"} the build.")
+                        println("$variantName: PackageInstaller\$Session ${if (found) "in" else "nowhere in"} the dex (updater ${if (updater) "ON" else "OUT"})")
+                    }
+                }
+            }
+            tasks.configureEach { if (name == "assemble$named") dependsOn(dexChecked) }
+        }
         val apks = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.APK)
         val abis = coreAbis
         val release = variant.buildType == "release"

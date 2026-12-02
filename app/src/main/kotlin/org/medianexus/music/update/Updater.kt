@@ -59,8 +59,16 @@ class Updater(
         fun read(file: File): Apk.Read
         /** "Install unknown apps" is allowed for this app. */
         fun mayInstall(): Boolean
-        /** Hands the file to Android (update/Installer.kt). */
-        fun commit(file: File)
+        /**
+         * Hands the file to Android (update/Installer.kt): copies it into a session, hashing it
+         * as it goes; if the bytes are not `sha256`, or `lastLook` (the moment, decided again
+         * from live facts) says no, the session is abandoned and nothing is committed.
+         */
+        fun commit(file: File, sha256: String, lastLook: () -> String?): Committed
+        /** The facts the moment depends on, read now (not as last reported). */
+        fun live(): Live
+        /** Debug builds only, for walks: a pause after the check, to widen the window (0). */
+        fun windowDelayMs(): Long = 0
         /** Sessions of this app's left open by a process that died. */
         fun abandonLeftOver()
         /** A song download is in flight. */
@@ -69,7 +77,20 @@ class Updater(
         fun writing(): Boolean
         /** Bytes that can be had for a file in `folder` (cleared cache counted). */
         fun spaceFor(folder: File): Long
+        /** "Nexus Music was updated to <version>. Tap to open.", on the updates' own quiet
+         *  channel; false if it could not be posted (notifications not allowed). */
+        fun tellUpdated(version: String): Boolean
+        /** That notification is no longer wanted: the app is open. */
+        fun clearUpdated()
     }
+
+    /** Facts read at the moment of asking: the player (sounding, or asked to play and not yet
+     *  sounding), Android Auto (asked again, not as its last broadcast said), song downloads and
+     *  writes in flight, and whether the app's screens are in front. */
+    data class Live(val sounding: Boolean?, val car: Boolean?, val downloading: Boolean, val writing: Boolean, val onScreen: Boolean?)
+
+    /** What became of handing the file to Android. */
+    enum class Committed { COMMITTED, NOT_NOW, NOT_THE_BYTES }
 
     /** What decides the moment, as it stands ([Moment.Now]'s facts from the app). */
     data class Around(
@@ -142,7 +163,7 @@ class Updater(
     private var current: Current? = null
     private var download: Job? = null
     /** Null until the app has said how things stand: nothing is decided before. */
-    private var around: Around? = null
+    @Volatile private var around: Around? = null
     private var asked = false
     /** The permission was asked for by a press of "Update now": granted, it installs at once. */
     private var permissionByHand = false
@@ -150,7 +171,7 @@ class Updater(
     private var permissionAsking = false
     private var needsConfirming: Intent? = null
     /** When the music last stopped (elapsed ns), or null if none has played. */
-    private var quietSince: Long? = null
+    @Volatile private var quietSince: Long? = null
     private var quietCheck: Job? = null
     private var installing = false
     /** The last check failed: it is tried again when the network returns or the app comes to
@@ -158,6 +179,11 @@ class Updater(
     private var checkFailed = false
     /** Downloads of the offer that failed in a row (for want of the network or the like). */
     private var downloadFailures = 0
+    /** The notification after "Update now" is up. */
+    private var told = false
+    /** An install failed or was declined: not tried again by itself until the next start or
+     *  an "Update now" (review of P41, M3). */
+    private var blocked = false
     private var downloadRetry: Job? = null
 
     private fun set(status: Status, trouble: Trouble? = shown.value.trouble, heldBy: Moment.Why? = shown.value.heldBy) {
@@ -173,8 +199,24 @@ class Updater(
     fun start() = on {
         val kept = store.kept
         kept.installing?.let { was ->
-            if (was.version == app.installed) note("Update: installed ${was.version} (was ${was.from}; ${if (was.byHand) "Update now" else "by itself"})")
-            else note("Update: the install of ${was.version} did not go in (still ${app.installed})")
+            if (was.version == app.installed) {
+                note("Update: installed ${was.version} (was ${was.from}; ${if (was.byHand) "Update now" else "by itself"})")
+                // After "Update now" Android stops the app; on some versions it opens it again
+                // by itself (Android 17), on others he finds it closed. Told then, once, only if
+                // the app has not come back meanwhile. Not after an install made by itself with
+                // the app off screen: he asked for nothing then.
+                if (was.byHand) scope.launch(confined) {
+                    delay(CAME_BACK_MS)
+                    if (around?.onScreen == true) {
+                        note("Update: the app came back by itself after the install")
+                    } else if (app.tellUpdated(was.version)) {
+                        told = true
+                        note("Update: told by a notification that ${was.version} is in place")
+                    } else {
+                        note("Update: not told that ${was.version} is in place (notifications are not allowed)")
+                    }
+                }
+            } else note("Update: the install of ${was.version} did not go in (still ${app.installed})")
             store.change { it.copy(installing = null) }
         }
         // A kept update that is now the installed version (or older) is done with.
@@ -221,6 +263,7 @@ class Updater(
     /** "Update now". */
     fun updateNow() = on {
         asked = true
+        blocked = false
         decide()
     }
 
@@ -229,6 +272,10 @@ class Updater(
     fun around(now: Around) = on {
         val was = around ?: now
         around = now
+        if (now.onScreen && told) {
+            told = false
+            app.clearUpdated()
+        }
         if (was.sounding && !now.sounding) quietSince = elapsed()
         if (now.sounding) quietSince = null
         if (now.connected && !was.connected && checkFailed) check(manual = false)
@@ -268,10 +315,11 @@ class Updater(
                 decide()
             }
             else -> {
-                note("Update: the install failed (Android's status $status)")
+                note("Update: the install ${if (status == STATUS_FAILURE_ABORTED) "was declined" else "failed (Android's status $status)"}; not tried again by itself until the app's next start or Update now")
                 store.change { it.copy(installing = null) }
                 needsConfirming = null
-                current?.offer?.let { set(Status.Ready(it.version, it.beta, null), Trouble.Install(status)) }
+                blocked = true
+                current?.offer?.let { set(Status.Ready(it.version, it.beta, Moment.Why.DECLINED), Trouble.Install(status)) }
             }
         }
     }
@@ -300,7 +348,11 @@ class Updater(
             is Fetched.Ok -> {
                 checkFailed = false
                 val listed = answer.value.orEmpty()
-                val chosen = rules.choose(listed, app.installed, beta)
+                val offered = rules.choose(listed, app.installed, beta)
+                // (A version whose code Android cannot hold is never offered: review of P41,
+                // LATER 6; core is asked to refuse it too.)
+                val chosen = offered?.takeIf { rules.versionCode(it.version)?.let { code -> code <= MAX_VERSION_CODE } == true }
+                if (offered != null && chosen == null) note("Update: ${offered.version} passed over: no version code Android can hold")
                 val asset = chosen?.asset?.let { listed.getOrNull(chosen.index)?.assets?.getOrNull(it) }
                 val found = if (chosen != null && asset != null) chosen.version to chosen.beta else null
                 when (val answered = offers.answered(ticket, found)) {
@@ -366,6 +418,11 @@ class Updater(
                 finished(started, file)
                 return
             }
+        }
+        if (now.asset.size > MAX_APK_BYTES) {
+            val started = offers.startDownload(beta) ?: return
+            offers.downloadDone(started, beta)
+            return refused(started, Verdict.Refusal.TOO_LARGE)
         }
         val refusedBefore = store.kept.refused?.let { it.version == now.offer.version.toString() && it.sha256 == digest } == true
         // (Not yet told how the network stands: taken as mobile data, so nothing is spent on it.)
@@ -512,6 +569,7 @@ class Updater(
             permissionAsked = store.kept.permissionAsked,
             needsConfirming = needsConfirming != null,
             quietForMs = quietSince?.let { (elapsed() - it) / 1_000_000 },
+            blocked = blocked,
         )
         when (val decision = Moment.decide(now)) {
             is Moment.Decision.Install -> install(decision.byHand)
@@ -554,37 +612,99 @@ class Updater(
         }
     }
 
+    /**
+     * Hands the verified file to Android. **The moment is decided again from live facts after
+     * the file is checked, and once more immediately before the session is committed** (review
+     * of P41, M1): seconds pass while 60 MB are hashed and copied, and music may start, the car
+     * connect, a download begin or the channel change meanwhile. Anything but "install" then
+     * puts the update back to ready. `installing` is set before the first wait, so a second
+     * trigger meanwhile starts nothing (no second check, no second session).
+     */
     private suspend fun install(byHand: Boolean) {
+        if (installing) return
         val now = current ?: return
         val ready = store.kept.ready ?: return
         val file = File(folder, ready.file)
-        asked = false
-        // The core's word, immediately before anything is handed to Android: still the offer,
-        // and a beta only while Beta is chosen.
-        if (!offers.allowed(now.offer, beta)) {
-            note("Update: ${now.offer.version} is no longer allowed on ${channel(beta)}; not installed")
-            withdraw()
-            set(Status.Idle(store.kept.upToDateAt))
-            return
-        }
-        // And the file is still the one verified.
-        val refusal = withContext(io) { if (file.isFile) verify(file, now, now.offer) else Verdict.Refusal.SIZE }
-        if (refusal != null) {
-            dropReady()
-            refused(now.offer, refusal)
-            return
-        }
         installing = true
-        store.change { it.copy(installing = UpdateStore.Installing(now.offer.version.toString(), app.installed, clock(), byHand)) }
-        noteNow("Update: installing ${now.offer.version} (${if (byHand) "Update now" else "by itself"})")
-        set(Status.Installing(now.offer.version), trouble = null, heldBy = null)
-        val failed = withContext(io) { runCatching { app.commit(file) }.exceptionOrNull() }
-        if (failed != null) {
-            installing = false
-            store.change { it.copy(installing = null) }
-            note("Update: the install couldn't be started (${failed.javaClass.simpleName})")
-            set(Status.Ready(now.offer.version, now.offer.beta, null), Trouble.Install(-1))
+        asked = false
+        var committed = false
+        try {
+            // The core's word: still the offer, and a beta only while Beta is chosen.
+            if (!offers.allowed(now.offer, beta)) {
+                note("Update: ${now.offer.version} is no longer allowed on ${channel(beta)}; not installed")
+                withdraw()
+                set(Status.Idle(store.kept.upToDateAt))
+                return
+            }
+            // The file is still the one verified.
+            val refusal = withContext(io) {
+                (if (file.isFile) verify(file, now, now.offer) else Verdict.Refusal.SIZE).also { app.windowDelayMs().takeIf { it > 0 }?.let { Thread.sleep(it) } }
+            }
+            if (refusal != null) {
+                dropReady()
+                refused(now.offer, refusal)
+                return
+            }
+            // The moment again, as things are now.
+            lastLook(byHand, now.offer)?.let { why ->
+                note("Update: not installed after all: $why (looked again after the check)")
+                set(Status.Ready(now.offer.version, now.offer.beta, null), heldBy = null)
+                return
+            }
+            store.change { it.copy(installing = UpdateStore.Installing(now.offer.version.toString(), app.installed, clock(), byHand)) }
+            noteNow("Update: installing ${now.offer.version} (${if (byHand) "Update now" else "by itself"})")
+            set(Status.Installing(now.offer.version), trouble = null, heldBy = null)
+            val outcome = withContext(io) { runCatching { app.commit(file, ready.sha256) { lastLook(byHand, now.offer) } } }
+            outcome.exceptionOrNull()?.let { failed ->
+                store.change { it.copy(installing = null) }
+                blocked = true
+                note("Update: the install couldn't be started (${failed.javaClass.simpleName}); not tried again by itself until the app's next start or Update now")
+                set(Status.Ready(now.offer.version, now.offer.beta, Moment.Why.DECLINED), Trouble.Install(-1))
+                return
+            }
+            when (outcome.getOrThrow()) {
+                Committed.COMMITTED -> committed = true
+                Committed.NOT_NOW -> {
+                    store.change { it.copy(installing = null) }
+                    noteNow("Update: not installed after all: ${lastLook(byHand, now.offer) ?: "the moment had passed"} (looked again before handing it to Android)")
+                    set(Status.Ready(now.offer.version, now.offer.beta, null), heldBy = null)
+                }
+                Committed.NOT_THE_BYTES -> {
+                    store.change { it.copy(installing = null) }
+                    dropReady()
+                    noteNow("Update: ${now.offer.version} refused: the bytes handed to Android were not the bytes checked; the file was deleted")
+                    store.change { it.copy(refused = UpdateStore.Refused(now.offer.version.toString(), ready.sha256)) }
+                    set(Status.Found(now.offer.version, now.offer.beta, Waiting.REFUSED_BEFORE), Trouble.Refused(Verdict.Refusal.CHECKSUM))
+                }
+            }
+        } finally {
+            if (!committed) installing = false
         }
+    }
+
+    /**
+     * The moment decided again from live facts (the player, a fresh read of Android Auto,
+     * downloads and writes, the screens, the permission) and the core's word on the offer for
+     * the channel as it is now. Null: install. Otherwise why not, in words for Diagnostics.
+     * Called on any thread (the last look runs inside the copy into Android's session).
+     */
+    private fun lastLook(byHand: Boolean, offer: Offer): String? {
+        if (!offers.allowed(offer, beta)) return "no longer allowed on ${channel(beta)}"
+        val live = app.live()
+        val reported = around
+        // (What could not be read now is taken as last reported.)
+        val sounding = live.sounding ?: reported?.sounding ?: false
+        val car = live.car ?: reported?.car ?: false
+        val decided = Moment.decide(Moment.Now(
+            ready = true, sounding = sounding, car = car, downloading = live.downloading, writing = live.writing,
+            onScreen = live.onScreen ?: reported?.onScreen ?: false, asked = byHand, mayInstall = app.mayInstall(), permissionAsked = true,
+            needsConfirming = false, quietForMs = if (sounding) 0 else quietSince?.let { (elapsed() - it) / 1_000_000 },
+        ))
+        // (Either kind: "Update now" pressed and then the app left is still an install.)
+        if (decided is Moment.Decision.Install) return null
+        val why = (decided as? Moment.Decision.Wait)?.why?.name?.lowercase()?.replace('_', ' ') ?: decided.toString()
+        // (Whether Android Auto's own word had reached the app before this look: P41's question.)
+        return if (car) "$why (Android Auto's broadcast had ${if (around?.car == true) "" else "not "}reached the app)" else why
     }
 
     private fun channel(beta: Boolean) = if (beta) "Beta" else "Stable"
@@ -596,11 +716,19 @@ class Updater(
         const val SPACE_MARGIN = 32L * 1024 * 1024
         /** While a song download or a write holds an install back, asked again this often. */
         const val BUSY_RECHECK_MS = 5_000L
+        /** After an "Update now" install, how long the app waits to see whether Android opened
+         *  it again by itself before it posts its notification. */
+        const val CAME_BACK_MS = 5_000L
         /** A failed download is tried again after these, while the app runs. */
         val RETRIES_MS = longArrayOf(30_000L, 120_000L)
         // (android.content.pm.PackageInstaller's statuses, here so the tests need no Android.)
         const val STATUS_SUCCESS = 0
         const val STATUS_PENDING_USER_ACTION = -1
+        const val STATUS_FAILURE_ABORTED = 3
+        /** No build is near this: a release stating more is refused before a byte is fetched. */
+        const val MAX_APK_BYTES = 200L * 1024 * 1024
+        /** Android's largest versionCode. */
+        const val MAX_VERSION_CODE = 2_100_000_000L
 
         fun hash(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")

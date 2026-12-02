@@ -36,7 +36,12 @@ internal fun UpdateRows(updater: Updater) {
         add(statusWords(status))
         view.heldBy?.let { add(heldWords(it)) }
         if (status is Updater.Status.Ready && view.heldBy == null) {
-            add(stringResource(if (status.why == Moment.Why.NO_PERMISSION) R.string.update_held_permission else if (status.why == Moment.Why.NEEDS_CONFIRMING) R.string.update_held_confirm else R.string.update_ready_when))
+            add(stringResource(when (status.why) {
+                Moment.Why.NO_PERMISSION -> R.string.update_held_permission
+                Moment.Why.NEEDS_CONFIRMING -> R.string.update_held_confirm
+                Moment.Why.DECLINED -> R.string.update_held_declined
+                else -> R.string.update_ready_when
+            }))
         }
         view.trouble?.let { add(troubleWords(it)) }
     }.filter { it.isNotEmpty() }.joinToString("\n")
@@ -48,7 +53,15 @@ internal fun UpdateRows(updater: Updater) {
                 } else {
                     TextButton(stringResource(R.string.update_check), onClick = updater::checkNow)
                 }
-                is Updater.Status.Ready -> TextButton(stringResource(R.string.update_now), onClick = updater::updateNow, primary = true)
+                is Updater.Status.Ready -> androidx.compose.foundation.layout.Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(stringResource(R.string.update_now), onClick = updater::updateNow, primary = true)
+                    // What "Update now" does to the app: Android stops it to replace it; from
+                    // Android 17 it opens it again by itself, before that he opens it himself.
+                    androidx.compose.foundation.text.BasicText(
+                        stringResource(if (android.os.Build.VERSION.SDK_INT >= REOPENS_FROM) R.string.update_now_reopens else R.string.update_now_closes),
+                        style = org.medianexus.music.ui.theme.Theme.type.rowDetail.copy(color = org.medianexus.music.ui.theme.Theme.colors.muted),
+                    )
+                }
                 is Updater.Status.Idle -> TextButton(stringResource(R.string.update_check), onClick = updater::checkNow)
                 Updater.Status.Checking, is Updater.Status.Downloading, is Updater.Status.Installing ->
                     TextButton(stringResource(R.string.update_check), onClick = {}, enabled = false)
@@ -65,6 +78,9 @@ internal fun UpdateRows(updater: Updater) {
         )
     }
 }
+
+/** The first Android that opens an app again after it was updated while on screen (17). */
+private const val REOPENS_FROM = 37
 
 @Composable
 private fun statusWords(status: Updater.Status): String = when (status) {
@@ -89,6 +105,7 @@ private fun heldWords(why: Moment.Why): String = when (why) {
     Moment.Why.WRITING -> stringResource(R.string.update_held_writing)
     Moment.Why.NO_PERMISSION -> stringResource(R.string.update_held_permission)
     Moment.Why.NEEDS_CONFIRMING -> stringResource(R.string.update_held_confirm)
+    Moment.Why.DECLINED -> stringResource(R.string.update_held_declined)
     Moment.Why.NOTHING_READY, Moment.Why.ON_SCREEN, Moment.Why.JUST_STOPPED -> ""
 }
 
@@ -117,6 +134,7 @@ private fun refusalWords(why: Verdict.Refusal): String = stringResource(
     when (why) {
         Verdict.Refusal.ADDRESS -> R.string.update_refused_address
         Verdict.Refusal.SIZE -> R.string.update_refused_size
+        Verdict.Refusal.TOO_LARGE -> R.string.update_refused_too_large
         Verdict.Refusal.NO_CHECKSUM -> R.string.update_refused_no_checksum
         Verdict.Refusal.CHECKSUM -> R.string.update_refused_checksum
         Verdict.Refusal.UNREADABLE -> R.string.update_refused_unreadable

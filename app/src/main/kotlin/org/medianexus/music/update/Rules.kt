@@ -100,6 +100,27 @@ interface Offers {
     fun downloadDone(fetched: Offer, betaChannel: Boolean): Downloaded
 }
 
+/** [UpdateRules] as the core has them for the phone (`update::ANDROID`), through the library
+ *  (`native/src/update.rs`); with `standIn` (a debug build only: `Endpoints.forBuild`), the
+ *  same rules at the stand-in's origins. */
+class CoreRules(standIn: StandIn?) : UpdateRules {
+    private val origins = standIn?.let { Core.UpdateStandIn(it.api, it.site, it.assets) }
+
+    private fun ask(call: String, beta: Boolean = false, leg: Leg? = null, address: String = "", current: String = "", location: String = "", followed: Int = 0, listed: List<Listed> = emptyList(), installed: String = "", version: Version? = null) =
+        Core.updateRules(Core.UpdateRulesIn(
+            origins, call, beta, leg?.name?.lowercase().orEmpty(), address, current, location, followed,
+            listed.map { l -> Core.UpdateListed(l.tag, l.prerelease, l.draft, l.assets.map { Core.UpdateAsset(it.name, it.url, it.size, it.digest) }, l.page) },
+            installed, version?.list(),
+        ))
+
+    override fun checkAddress(beta: Boolean): String = ask("check_url", beta = beta).address ?: error("the core gave no address")
+    override fun start(leg: Leg, address: String): String? = ask("start", leg = leg, address = address).address
+    override fun redirect(leg: Leg, current: String, location: String, followed: Int): String? = ask("redirect", leg = leg, current = current, location = location, followed = followed).address
+    override fun choose(listed: List<Listed>, installed: String, beta: Boolean): Chosen? =
+        ask("choose", beta = beta, listed = listed, installed = installed).chosen?.let { Chosen(it.index, Version.of(it.version), it.beta, it.asset) }
+    override fun versionCode(version: Version): Long? = ask("version_code", version = version).code
+}
+
 /** [Offers] as the core runs them, through the library (`native/src/update.rs`). */
 class CoreOffers : Offers, AutoCloseable {
     private val updater = Core.updateOpen()

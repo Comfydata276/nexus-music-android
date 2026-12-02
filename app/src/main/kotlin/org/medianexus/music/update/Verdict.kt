@@ -17,6 +17,8 @@ object Verdict {
         ADDRESS("an address the updater may not use"),
         /** More or fewer bytes than the release states. */
         SIZE("not the size the release states"),
+        /** The release states a size no build comes near ([Updater.MAX_APK_BYTES]). */
+        TOO_LARGE("larger than any build could be (over 200 MB)"),
         /** The release states no SHA-256, or one that is not 64 hex characters. */
         NO_CHECKSUM("the release states no SHA-256 for it"),
         /** Not the bytes the release states. */
