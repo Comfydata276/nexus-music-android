@@ -13,7 +13,8 @@ import org.junit.Test
  *
  * How: every subscriber to `appSession` either reads it once (`.value`), or keys on a projection
  * without `checking` (`map { it?.scope }`, `map { it?.copy(checking = false) }` then
- * `distinctUntilChanged`), or is one of the two screens that draw it. The sharing session is built
+ * `distinctUntilChanged`, or in composition a `derivedStateOf` of the same), or is one of the
+ * two screens that draw it. The sharing session is built
  * without `checking`, so it does not change on a flip (`LiveDriverTest`'s long-phase test watches
  * that it does not, across real flips).
  */
@@ -27,11 +28,17 @@ class CheckingFlipTest {
         val whole = mutableListOf<String>()
         main.walk().filter { it.extension == "kt" }.forEach { file ->
             val path = file.relativeTo(main).path
-            file.readLines().forEachIndexed { i, line ->
+            val lines = file.readLines()
+            lines.forEachIndexed { i, line ->
                 if (!Regex("""\bappSession\b""").containsMatchIn(line)) return@forEachIndexed
                 val kind = when {
                     "val appSession:" in line -> "definition"
                     projection.containsMatchIn(line) -> "projection"
+                    // In composition: the whole state read only through a projection without it.
+                    Regex("""val (\w+) = \w+\.appSession\.collectAsStateWithLifecycle\(\)""").find(line)?.let { m ->
+                        "derivedStateOf { ${m.groupValues[1]}.value?.copy(checking = false) }" in lines.getOrElse(i + 1) { "" } &&
+                            lines.count { Regex("""\b${m.groupValues[1]}\b""").containsMatchIn(it) } == 2
+                    } == true -> "projection"
                     Regex("""appSession\??\.value\b""").containsMatchIn(line) && !Regex("""appSession\??\.collect""").containsMatchIn(line) -> "read once"
                     else -> "whole"
                 }
