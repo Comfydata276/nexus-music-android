@@ -46,6 +46,59 @@ internal class LinkSide(
     private var soundNotBefore = 0L
     private var press: ObservedPress? = null
 
+    // One-host mode (P34 round 3): what happens here, reported to the bridge as it happened,
+    // with times; which press a start belongs to is the bridge's rule, not decided here.
+    // (Recorded with the switch off too, bounded, and never sent then.)
+    private val events = ArrayDeque<JsonObject>()
+    private var wasGoing = false
+    private var lastWhole = 0L
+    /** The queue the player last started with: music loaded paused and then played is new. */
+    private var startedWhole = 0L
+    /** The tickets opened (`asked`) and not yet ended: whether their request has been answered
+     *  and only waits for its queue to be handed to the player (round 4: each is ended once,
+     *  `loaded` or `dropped`, never both; the port's contract, C1 and C2). */
+    private val open = LinkedHashMap<Long, OpenTicket>()
+
+    private fun report(event: JsonObject) {
+        check(event)
+        events.addLast(event)
+        while (events.size > EVENTS_KEPT) events.removeFirst()
+    }
+
+    // The port's contract (`native/src/link_contract.rs`), checked on every report in debug
+    // builds and tests: in a test a break fails at once; on a device the next turn fails with
+    // the clause named. (Release builds leave it to the bridge, which counts.)
+    private var contract: JsonElement = JsonNull
+    private var broken: String? = null
+
+    init {
+        // A new reporter (round 5, LATER 3b): this service's first word to the bridge. The
+        // tickets a service before it left open died with it; the bridge ends them, unread.
+        report(buildJsonObject { put("attached", buildJsonObject {}) })
+    }
+
+    private fun check(event: JsonObject) {
+        if (!org.medianexus.music.BuildConfig.DEBUG) return
+        val out = try {
+            org.medianexus.music.core.Core.nexusPortContract(buildJsonObject {
+                put("state", contract)
+                put("event", event)
+                put("now_ms", android.os.SystemClock.elapsedRealtime())
+                put("one_host", oneHost)
+            })
+        } catch (_: LinkageError) {
+            return
+        }
+        contract = out["state"] ?: JsonNull
+        val clause = (out["broken"] as? JsonPrimitive)?.contentOrNull ?: return
+        android.util.Log.e("NexusHost", "port contract broken: $clause ($event)")
+        if (android.os.Build.FINGERPRINT == "robolectric") throw AssertionError("port contract broken: $clause ($event)")
+        broken = broken ?: clause
+    }
+
+    /** The first clause of the port's contract a report broke since this was last asked. */
+    fun takeBroken(): String? = broken.also { broken = null }
+
     /** True only inside an already judged command. The ordinary mayPlay path still checks
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
     var applying = false
@@ -92,25 +145,147 @@ internal class LinkSide(
         changed()
     }
 
+    /** A start asked for here that is looked up before it plays: its ticket, and the time of
+     *  the tap that asked for it (`at`: an in-app PLAY carries its tap, made before its
+     *  lookup). */
+    /** A start asked for here and looked up first (the car's request, a voice request, a
+     *  controller's items): `choosing` for today's linking, as always, and a ticket opened at the
+     *  press. */
     fun startAsked(ticket: Long, press: PlaybackPress) {
         if (press.origin.local) {
             choosing = ticket
-            localPress(press)
+            observe(press)?.let { now -> opened(ticket, now, play = false) }
         }
+    }
+
+    /** One-host mode: the in-app PLAY's ticket, opened at its tap (a menu's Play: before its
+     *  lookup). Only a report: it sets no `choosing`, so other devices are answered as before
+     *  this slice ("Busy" is the car's alone), and nothing at all with the switch off. */
+    fun playAsked(ticket: Long, tappedAt: Long?) {
+        if (!oneHost || applying) return
+        opened(ticket, tappedAt ?: android.os.SystemClock.elapsedRealtime(), play = true)
+    }
+
+    /** One-host mode: Play with nothing loaded (playback resumption), its place taken as it
+     *  arrives: a ticket, so its music is timed from that press however long the saved queue
+     *  takes, and a Next or seek meanwhile does not move it. */
+    fun resumeAsked(ticket: Long) {
+        if (!oneHost || applying) return
+        opened(ticket, android.os.SystemClock.elapsedRealtime(), play = false)
+    }
+
+    private fun opened(ticket: Long, at: Long, play: Boolean) {
+        sweep()
+        if (ticket in open) return
+        open[ticket] = OpenTicket()
+        report(buildJsonObject { put("asked", buildJsonObject { put("ticket", ticket); put("at_ms", at); put("play", play) }) })
+    }
+
+    /** Tickets whose place no longer stands (a newer choice, a pause, a stop) came to nothing;
+     *  so did a request answered whose queue the player was not given within half a minute
+     *  (Media3 hands it over at once, or not at all: C1, every ticket ends). */
+    private fun sweep() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        open.filter { (ticket, it) -> !player.stands(ticket) || it.answeredAt.let { at -> at != null && now - at > ANSWERED_MOST_MS } }
+            .keys.forEach(::dropped)
+    }
+
+    private fun dropped(ticket: Long) {
+        if (open.remove(ticket) == null) return
+        report(buildJsonObject { put("dropped", buildJsonObject { put("ticket", ticket) }) })
+    }
+
+    /** "Continue here" is carried out: the person's start, told as a press now (its tap took
+     *  its place; the music is that choice's, not nobody's: C4). Only a report: the press
+     *  today's linking reads is left as it is. */
+    fun continuedHere() {
+        if (applying) return
+        report(buildJsonObject { put("press", buildJsonObject { put("at_ms", android.os.SystemClock.elapsedRealtime()) }) })
     }
 
     fun localPress(value: PlaybackPress) {
-        if (!applying && value.origin.local) {
-            press = ObservedPress(numbers.incrementAndGet(), value, android.os.SystemClock.elapsedRealtime())
-            changed()
-        }
+        observe(value)?.let { at -> report(buildJsonObject { put("press", buildJsonObject { put("at_ms", at) }) }) }
     }
 
-    fun startEnded(ticket: Long) {
+    private fun observe(value: PlaybackPress): Long? {
+        if (applying || !value.origin.local) return null
+        val at = android.os.SystemClock.elapsedRealtime()
+        press = ObservedPress(numbers.incrementAndGet(), value, at)
+        changed()
+        return at
+    }
+
+    private fun going() = exo.playWhenReady && !queue.isEmpty
+
+    /** The player changed (Media3's per-change callbacks, which come as each change is made,
+     *  on the player's thread): a start or stop as it happens, and whether core's command
+     *  made it. */
+    fun playerChanged() {
+        val now = going()
+        val whole = player.whole
+        if (now && (!wasGoing || whole != lastWhole)) {
+            report(went(true, whole != startedWhole, applying))
+            startedWhole = whole
+        } else if (!now && wasGoing) {
+            report(went(false, false, applying))
+        }
+        wasGoing = now
+        lastWhole = whole
+    }
+
+    private fun went(going: Boolean, newQueue: Boolean, byCore: Boolean) = buildJsonObject {
+        put("went", buildJsonObject {
+            put("going", going); put("new_queue", newQueue); put("by_core", byCore)
+            put("at_ms", android.os.SystemClock.elapsedRealtime())
+        })
+    }
+
+    /** What happened since the last time this was asked, in order: asked on each turn that
+     *  hands the bridge the player (and kept by the link until a turn the bridge ran). */
+    fun takeEvents(): List<JsonObject> {
+        sweep()
+        // (`whole` moves when the new queue's items come back, after Media3's callbacks for
+        // the load: looked at again here, as the turn sees the player.)
+        playerChanged()
+        return events.toList().also { events.clear() }
+    }
+
+    /** One-host mode: the account is retired: its music stops here and now, and nothing it
+     *  did is told after (brief P34, R4). */
+    fun stopHere() {
+        // Its tickets end and its stop is told; the bridge forgets the account with them, and
+        // credits none of what it did (round 4: nothing is lost from the port's stream).
+        // A start still being looked up is overtaken: it will not play under the next account.
+        Choices.take()
+        open.keys.toList().forEach(::dropped)
+        if (exo.playWhenReady) player.pause()
+        playerChanged()
+    }
+
+    /** The queue of a start asked for here was handed to the player (`playFor`, or Media3's
+     *  `handleSetMediaItems` for the car, or resumption handing back the saved queue). A
+     *  ticket not opened here (a move, a queue taken up from another device) is not reported:
+     *  nothing of the person's was asked for (C1). */
+    fun startLoaded(ticket: Long) {
+        if (open.remove(ticket) != null) report(buildJsonObject { put("loaded", buildJsonObject { put("ticket", ticket) }) })
+        startEnded(ticket)
+    }
+
+    /** A request for a start has ended (`requestEnded`): `failed`, or overtaken, it came to
+     *  nothing; carried out, its queue is yet to be handed to the player (Media3 does that
+     *  after the request's own end), and it stays open until then. */
+    fun startEnded(ticket: Long, failed: Boolean = false) {
+        if (ticket in open) {
+            if (failed || !player.stands(ticket)) dropped(ticket) else open[ticket]?.answeredAt = android.os.SystemClock.elapsedRealtime()
+        }
         if (choosing != ticket) return
         choosing = null
         changed()
     }
+
+    /** The in-app PLAY, or a resumption, came to nothing (or is over either way): a ticket
+     *  still open is dropped. */
+    fun ticketEnded(ticket: Long) = dropped(ticket)
 
     data class Gate(
         val serviceRevision: Long,
@@ -195,6 +370,8 @@ internal class LinkSide(
         return try {
             choice(command) { carryOut(command, songs) }
         } finally {
+            // What the command did is core's, a late event about it included.
+            playerChanged()
             applyingFromHere = false
             applyingAdmittedStart = false
             applying = false
@@ -401,7 +578,16 @@ internal class LinkSide(
         val continuing: Boolean = false,
     )
 
+    /** A ticket open here: `answeredAt`, when its request was answered (its queue is to be
+     *  handed to the player then). */
+    private class OpenTicket(var answeredAt: Long? = null)
+
     companion object {
+        /** The most events kept for the bridge (a turn takes them within a moment). */
+        const val EVENTS_KEPT = 64
+        /** A request answered, its queue not given to the player within this, came to nothing. */
+        const val ANSWERED_MOST_MS = 30_000L
+
         private val numbers = AtomicLong()
         const val REFUSED = 0
         const val CHANGED = 1

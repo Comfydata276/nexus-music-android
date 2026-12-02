@@ -136,9 +136,16 @@ class ColdStartTest {
     @Test
     fun swipedAwayWhilePausedStopsWithoutSwitchingOffMediaThreesTenMinutes() {
         val service = start()
+        val inside = service.inside()
         service.onTaskRemoved(null)
         settle()
-        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertFalse("still playing after the swipe", inside.exo.playWhenReady)
+        if (org.medianexus.music.BuildConfig.NEXUS_ONE_HOST) {
+            // One-host mode: paused at once, and stopped once the line has said this phone is
+            // leaving, two and a half seconds on at most (P28, review MUST 4).
+            shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        }
+        assertTrue("not stopped", shadowOf(service).isStoppedBySelf)
         assertTrue("Media3's ten minutes after a stop were switched off for good", graceStands(service))
     }
 

@@ -225,6 +225,7 @@ class Graph(
             speak = { words -> toasts.show(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
+            noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
             car = { car?.state?.value },
         )
     }
@@ -344,7 +345,7 @@ class Graph(
                 override fun started() = session.started()
                 override fun notKept() = session.notKept()
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
-                override fun signOutPressed() = session.fenceMusicForSignOut()
+                override fun signOutPressed() = this@Graph.signOutPressed()
                 override fun musicForgotten(account: org.medianexus.music.nexus.KeptAccount?, leaveOffline: Boolean) {
                     session.forgotten(leaveOffline, account) { accounts.state.first { it == null } }
                 }
@@ -425,6 +426,31 @@ class Graph(
     /** The sleep timer: the app's, not a screen's, so it carries on with the screens closed
      *  (see SleepTimer); the playback service pauses the music when it says. */
     val sleep = org.medianexus.music.playback.SleepTimer(scope)
+
+    /** The player's part in Sign out: the music here stops the moment Sign out is tapped, and
+     *  nothing starts again until the next account (brief P34, R4 and R5). Set by the player's
+     *  service while it is running; called on any thread. */
+    @Volatile var stopForSignOut: (() -> Unit)? = null
+
+    /** When Sign out was tapped, and who was signed in then (review of P34, 7): read by the
+     *  player's service whether or not it was running at the tap. */
+    @Volatile private var signOutTapped: Pair<Long, SessionState>? = null
+
+    /** Sign out was tapped and has not finished: nothing may start. It lifts when who is signed
+     *  in changes, and in any case after [SIGN_OUT_HOLDS_MS], so a sign-out that never
+     *  completes cannot leave Play refused for good. */
+    /** Sign out was tapped (both modes): nothing of the account is sent from now, its music
+     *  stops at once if the player is running, and nothing starts until it has gone. */
+    fun signOutPressed() {
+        signOutTapped = android.os.SystemClock.elapsedRealtime() to session.state.value
+        session.fenceMusicForSignOut()
+        stopForSignOut?.invoke()
+    }
+
+    fun signingOut(): Boolean {
+        val (at, who) = signOutTapped ?: return false
+        return session.state.value === who && android.os.SystemClock.elapsedRealtime() - at < SIGN_OUT_HOLDS_MS
+    }
 
     /** Whether a server on the home network can be reached (Android 17's permission). */
     val localAccess: LocalAccess = LocalAccess(context.applicationContext, session, settings, scope, network.state.map { it.vpn })
@@ -552,6 +578,9 @@ class Graph(
     class LocalForTests(val inside: Boolean, val permission: Boolean)
 
     companion object {
+        /** The longest Sign out holds back a start if the account never goes (review of P34, 7). */
+        const val SIGN_OUT_HOLDS_MS = 30_000L
+
         /** How long the server is given to answer the first time it is asked after start-up. */
         const val FIRST_ASK_MILLIS = 4_000L
 

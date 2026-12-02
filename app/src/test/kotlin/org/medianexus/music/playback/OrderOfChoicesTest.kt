@@ -199,6 +199,58 @@ class OrderOfChoicesTest {
     }
 
     @Test
+    fun signOutStopsTheMusicTheMomentItIsTappedAndNothingStartsAfter() {
+        // Brief P34, R4 and R5 (here with "Link my devices" off, as by default): the music stops
+        // when Sign out is tapped, not when the account has gone, and a Play meanwhile, or one
+        // waiting for a call to end, plays nothing.
+        val inside = service.inside()
+        val songs = List(3) { Song(id = "s$it", title = "S $it") }
+        app.graph.player.play(songs, 0, "A list")
+        until("the list played") { inside.player.queue.current()?.id == "s0" && inside.exo.playWhenReady }
+        service.waitForCall()
+        settle()
+        app.graph.signOutPressed()
+        assertFalse("still playing after Sign out was tapped", inside.exo.playWhenReady)
+        controller.play()
+        settle()
+        service.callEnded()
+        settle()
+        assertFalse("started after Sign out was tapped", inside.exo.playWhenReady)
+    }
+
+    @Test
+    fun aSignOutTappedWhileThePlayerWasNotRunningStillStopsAnyStart() {
+        // Review of P34, 7: the tap is remembered by the app, not by the player's service.
+        val inside = service.inside()
+        val songs = List(3) { Song(id = "n$it", title = "N $it") }
+        app.graph.player.play(songs, 0, "A list")
+        until("the list played") { inside.player.queue.current()?.id == "n0" && inside.exo.playWhenReady }
+        controller.pause()
+        settle()
+        val running = app.graph.stopForSignOut
+        app.graph.stopForSignOut = null
+        try {
+            app.graph.signOutPressed()
+        } finally {
+            app.graph.stopForSignOut = running
+        }
+        controller.play()
+        settle()
+        assertFalse("started while Sign out was under way", inside.exo.playWhenReady)
+    }
+
+    @Test
+    fun aSignOutThatNeverFinishesHoldsBackStartsForThirtySecondsAtMost() {
+        // Review of P34, 7: if the account never goes, the hold on starting lifts by itself.
+        app.graph.signOutPressed()
+        assertEquals(true, app.graph.signingOut())
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(org.medianexus.music.Graph.SIGN_OUT_HOLDS_MS - 1_000))
+        assertEquals(true, app.graph.signingOut())
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(2_000))
+        assertEquals(false, app.graph.signingOut())
+    }
+
+    @Test
     fun aRetryOfAFailedSongIsDroppedByAStopMeanwhile() {
         val inside = service.inside()
         val songs = List(3) { Song(id = "r$it", title = "R $it") }

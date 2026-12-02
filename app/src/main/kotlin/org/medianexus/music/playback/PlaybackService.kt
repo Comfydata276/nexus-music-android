@@ -342,6 +342,9 @@ class PlaybackService : MediaLibraryService() {
             mayPrepare = { !requests.isDropped(session.controllerForCurrentRequest) },
             choosing = ::queueStartAsked,
             chosen = ::queueStartChosen,
+            // (Carried on with while it is already playing, nothing starts: the request ends
+            // `dropped`, its tap timing nothing; otherwise `loaded`, as a start's.)
+            carried = { ticket -> if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else linkSide?.startLoaded(ticket) },
         )
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
@@ -390,6 +393,9 @@ class PlaybackService : MediaLibraryService() {
         // at the end of each song while it waits; a song that fails is passed over to the
         // next, paused: see passTo).
         graph.sleep.player = SleepTimer.Sleeper(::sleepNow)
+        graph.stopForSignOut = {
+            if (android.os.Looper.myLooper() == main.looper) signOutTapped() else main.post(::signOutTapped)
+        }
         scope.launch { graph.sleep.state.collect { exo.pauseAtEndOfMediaItems = it == SleepTimer.State.EndOfSong } }
         // Debug builds log what the player does (track joins, underruns, errors): how
         // gapless joins and seeking are checked on the emulator, which can't record sound.
@@ -670,9 +676,11 @@ class PlaybackService : MediaLibraryService() {
     /** A request has been handed over, or has failed. If the time allowed for the start ran
      *  out while it was being looked up, what to do about the foreground is decided now,
      *  once Media3 has done with what was handed over. */
-    private fun requestEnded(request: PlayRequests.Request<MediaSession.ControllerInfo>) {
+    private fun requestEnded(request: PlayRequests.Request<MediaSession.ControllerInfo>, failed: Boolean = false) {
         requests.end(request)
-        request.start?.let { linkSide?.startEnded(it) }
+        // (Carried out, its queue is handed to the player after this, by Media3: the start's
+        // ticket ends there, `loaded`; failed or overtaken, it ends here, `dropped`.)
+        request.start?.let { linkSide?.startEnded(it, failed) }
         if (overdue && requests.waiting == 0) main.post(deadline)
     }
 
@@ -776,6 +784,9 @@ class PlaybackService : MediaLibraryService() {
      * said, and on Android 17 it runs on in silence.
      */
     private fun mayPlay(): Boolean {
+        // Sign out was tapped: nothing plays until the account has gone (brief P34, R5; read
+        // from the graph, so a tap made while this service was not running counts too).
+        if (graph.signingOut()) return false
         // The Play that Media3 sends after a request that was overtaken, or failed: not a
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
@@ -929,6 +940,7 @@ class PlaybackService : MediaLibraryService() {
             graph.recording.diagnostics.playing(false)
         }
         if (::graph.isInitialized) graph.sleep.player = null
+        if (::graph.isInitialized) graph.stopForSignOut = null
         main.removeCallbacksAndMessages(null)
         if (::ahead.isInitialized) ahead.release()
         // Handed to the app's writer, which finishes it whatever becomes of this service.
@@ -971,6 +983,7 @@ class PlaybackService : MediaLibraryService() {
      *  the sleep timer done. */
     private val sleepWatch = object : Player.Listener {
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            linkSide?.playerChanged()
             if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && graph.sleep.songEnded()) {
                 graph.toasts.show(getString(R.string.sleep_paused))
             }
@@ -1016,6 +1029,13 @@ class PlaybackService : MediaLibraryService() {
     }
 
     // ---- Who is signed in ---------------------------------------------------------------------
+
+    /** Sign out was tapped: the music stops now, not when the account has gone, whether or not
+     *  "Link my devices" is on, and a Play asked for during a call is let go (brief P34, R5). */
+    private fun signOutTapped() {
+        waitingForCall = null
+        if (exo.playWhenReady) player.pause()
+    }
 
     private fun signedIn(state: SessionState, now: AccountGraph?) {
         if (state == SessionState.Restoring) return
@@ -1658,7 +1678,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun queueStartChosen(ticket: Long, action: PlaybackPress) {
-        linkSide?.startEnded(ticket)
+        // Its queue is handed to the player now (`playFor`): its press times the music.
+        linkSide?.startLoaded(ticket)
         if (queueQuiet || !action.origin.local) return
         queueSharingClaim = null
         val shared = era?.account?.sharingQueue ?: return
@@ -1820,6 +1841,7 @@ class PlaybackService : MediaLibraryService() {
             val before = queueStamp
             queueStamp = stamp
             var done = false
+            if (choice != null) linkSide?.continuedHere()
             quietly {
                 val press = if (choice != null) PlaybackPress.ContinueHere
                 else PlaybackPress(PlaybackPress.Kind.Pickup, PlaybackPress.Origin.HANDOFF)
@@ -1973,6 +1995,13 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private inner class Watcher : Player.Listener {
+        // One-host mode: each start of the player as it happens, for the link (P34 round 2):
+        // the per-change callbacks, made as each change is made (`onEvents` comes later, and
+        // folds a pause and a play together). Each override below hands it on too.
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            linkSide?.playerChanged()
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) graph.phoneLink?.wake() else linkSide?.interrupted()
             era?.account?.sharingQueue?.changed()
@@ -2003,6 +2032,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            linkSide?.playerChanged()
             // Another song: a try at the server put off for the last one is no longer wanted.
             if (waitingFor?.uid != player.queue.currentUid()) stopWaiting()
             gaveUp = false
@@ -3035,6 +3065,9 @@ class PlaybackService : MediaLibraryService() {
          * its "resume" card: it is told, and nothing is loaded or started.
          */
         override fun onPlaybackResumption(mediaSession: MediaSession, controller: MediaSession.ControllerInfo, isForPlayback: Boolean): ListenableFuture<MediaItemsWithStartPosition> {
+            // Sign out was tapped (perhaps before this service was running): nothing of the
+            // account being signed out is started (review of P34, 7).
+            if (isForPlayback && graph.signingOut()) return deniedStart()
             // Play: in the foreground at once, before the saved sign-in and the saved queue
             // are waited for (three seconds each at most). Not a start: it carries on, and
             // gives way to any.
@@ -3054,10 +3087,16 @@ class PlaybackService : MediaLibraryService() {
             // takes a later one while the saved queue is waited for (a Stop, a choice), it is
             // dropped (order of choices).
             val place = if (isForPlayback) Choices.take() else null
+            // One-host mode: its own ticket, from this press to the saved queue going back in.
+            place?.let { linkSide?.resumeAsked(it) }
             return scope.future {
+                // (Answered, its ticket ends `loaded` when Media3 hands the saved queue back to
+                // the player (`carried`); failed or overtaken, it ends here, `dropped`.)
+                var failed = true
                 try {
-                    resumption(controller, isForPlayback, place)
+                    resumption(controller, isForPlayback, place).also { failed = false }
                 } finally {
+                    place?.let { linkSide?.startEnded(it, failed) }
                     request?.let(::requestEnded)
                 }
             }
@@ -3078,7 +3117,7 @@ class PlaybackService : MediaLibraryService() {
                 val item = (if (ready) player.currentItem() else null) ?: throw UnsupportedOperationException("Nothing to resume")
                 return MediaItemsWithStartPosition(listOf(item), 0, exo.currentPosition)
             }
-            val (items, start) = (if (ready) player.stageCurrent() else null) ?: run {
+            val (items, start) = (if (ready) player.stageCurrent(carry = place) else null) ?: run {
                 // Said in words to whoever asked, unless what's wrong is that nobody is
                 // signed in, which the car is already being told.
                 if (era != null) session.sendError(controller, SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.nothing_to_play)))
@@ -3139,12 +3178,16 @@ class PlaybackService : MediaLibraryService() {
                     // anything has taken a later place since (the sound taken away, a choice
                     // in the car, offline mode switched on), it is dropped (order of choices).
                     val place = AppCommands.placeOf(args) { player.beginStart() }
+                    // A start asked for at the tap (P34 round 3): its ticket is its place, its
+                    // time the tap's, which for a menu's Play came before its lookup.
+                    // (One-host mode only, and only a report: see LinkSide.playAsked.)
+                    linkSide?.playAsked(place, AppCommands.tappedAtOf(args))
                     if (AppCommands.byPage(args)) {
-                        playPage(place, args, drawn)
+                        playPage(place, args, drawn).also { if (!it) linkSide?.ticketEnded(place) }
                     } else {
                         // A short list, sent whole: the same arrangement and song as by page.
-                        started(AppCommands.queueFor(player, args, drawn?.songs ?: AppCommands.songsOf(args), AppCommands.shuffleOf(args, ::shuffleFor), playsOffline(), ::addedDates, drawn), args.getString("source").orEmpty())
-                            ?.let { player.playFor(place, it) } ?: false
+                        (started(AppCommands.queueFor(player, args, drawn?.songs ?: AppCommands.songsOf(args), AppCommands.shuffleOf(args, ::shuffleFor), playsOffline(), ::addedDates, drawn), args.getString("source").orEmpty())
+                            ?.let { player.playFor(place, it) } ?: false).also { linkSide?.ticketEnded(place) }
                     }
                 }
                 else -> AppCommands.handle(player, customCommand, args, ::shuffleFor)
@@ -3201,6 +3244,18 @@ class PlaybackService : MediaLibraryService() {
         val era = era ?: return false
         val source = args.getString("source").orEmpty()
         era.scope.launch {
+            // (The PLAY's ticket ends whatever comes of it: `loaded` if it played, else dropped.)
+            try {
+                pagePlay(mine, args, drawn, era, source)
+            } finally {
+                linkSide?.ticketEnded(mine)
+            }
+        }
+        return true
+    }
+
+    private suspend fun pagePlay(mine: Long, args: Bundle, drawn: DrawnList?, era: Era, source: String) {
+        run {
             beforeNamedStart()
             val shuffle = AppCommands.shuffleOf(args, ::shuffleFor)
             // Read, and made into a queue, off the main thread: it is thousands of songs.
@@ -3215,11 +3270,10 @@ class PlaybackService : MediaLibraryService() {
             }
             // Something else has been chosen while this was being read (or the account has
             // gone, which overtakes every start): that stands.
-            if (!player.stands(mine) || era !== this@PlaybackService.era) return@launch
+            if (!player.stands(mine) || era !== this@PlaybackService.era) return
             // (Asks once more, at the moment of playing.)
             started(result, source)?.let { player.playFor(mine, it) }
         }
-        return true
     }
 
     /**
@@ -3342,6 +3396,7 @@ class PlaybackService : MediaLibraryService() {
      *  until this has its answer, whatever the answer is. */
     private fun <T> answer(request: PlayRequests.Request<MediaSession.ControllerInfo>, signedOut: () -> T, work: suspend (Era) -> T): ListenableFuture<T> = scope.future {
         val superseded: () -> T = { throw UnsupportedOperationException("Overtaken by a change of account") }
+        var failed = false
         try {
             ForAccount.answer(
                 now = ::eraOrNull,
@@ -3357,9 +3412,10 @@ class PlaybackService : MediaLibraryService() {
             // and would start whatever is in the player. They are this request's, and do
             // nothing.
             if (request.from.controllerVersion != MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION) requests.drop(request.from)
+            failed = true
             throw e
         } finally {
-            requestEnded(request)
+            requestEnded(request, failed)
         }
     }
 
@@ -3512,7 +3568,7 @@ class PlaybackService : MediaLibraryService() {
         if (this.era !== era) throw UnsupportedOperationException("The account this was for has gone")
         // ("Carry on" from a request that something newer has overtaken carries nothing on.)
         if (!player.stands(mine)) throw UnsupportedOperationException("Overtaken by a newer choice")
-        player.stageCurrent()?.let { (items, start) ->
+        player.stageCurrent(carry = mine)?.let { (items, start) ->
             if (carController(controller)) journalCarEntry = entryOf(items.getOrNull(start))
             return MediaItemsWithStartPosition(items, start, exo.currentPosition)
         }

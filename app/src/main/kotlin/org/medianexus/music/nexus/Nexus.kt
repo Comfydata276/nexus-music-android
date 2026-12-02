@@ -765,7 +765,10 @@ class Nexus internal constructor(
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)?.copy(
             statsOverview = (out["stats_overview_supported"] as? JsonPrimitive)?.booleanOrNull == true,
         )
-        if (liveApp != null && nextApp?.scope != liveApp?.scope) phoneLink?.retireAccount()
+        if (liveApp != null && nextApp?.scope != liveApp?.scope) {
+            val before = liveApp
+            phoneLink?.retireAccount(sameAccount = nextApp != null && before != null && nextApp.scope.sameSession(before.scope))
+        }
         if (wasSigningIn && !signingIn && nextApp?.scope != liveApp?.scope) statsSignIn = nextApp?.scope
         if (statsSignIn != nextApp?.scope) statsSignIn = null
         liveApp = nextApp

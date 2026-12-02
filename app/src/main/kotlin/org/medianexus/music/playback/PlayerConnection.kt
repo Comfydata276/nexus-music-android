@@ -391,10 +391,16 @@ class PlayerConnection(
             return
         }
         // Its place in the order of choices is taken here, at the tap, and goes with it: the
-        // service plays it only if nothing has taken a later place by the time it lands.
+        // service plays it only if nothing has taken a later place by the time it lands. So
+        // does the tap's time (a menu's Play: before its lookup, see [afterLookup]).
         args.putLong(AppCommands.PLACE, Choices.take())
+        args.putLong(AppCommands.TAPPED_AT, tappedAt ?: android.os.SystemClock.elapsedRealtime())
         send(AppCommands.PLAY, args)
     }
+
+    /** The tap whose lookup's `act` is running now (main thread only): what a PLAY it makes
+     *  carries as its tap. */
+    private var tappedAt: Long? = null
 
     /**
      * Does `act` with what `lookup` finds (a collection's songs, which may take a while), on the
@@ -405,8 +411,16 @@ class PlayerConnection(
      */
     fun afterLookup(scope: kotlinx.coroutines.CoroutineScope, lookup: suspend () -> List<Song>?, moved: () -> Unit = {}, act: (List<Song>) -> Unit) {
         val asked = Choices.take()
+        val tapped = android.os.SystemClock.elapsedRealtime()
         val who = accounts.state.value
-        afterLookup(scope, kotlinx.coroutines.Dispatchers.Main.immediate, lookup, stands = { Choices.stands(asked) && accounts.state.value === who }, act = act, moved = moved)
+        afterLookup(scope, kotlinx.coroutines.Dispatchers.Main.immediate, lookup, stands = { Choices.stands(asked) && accounts.state.value === who }, act = { songs ->
+            tappedAt = tapped
+            try {
+                act(songs)
+            } finally {
+                tappedAt = null
+            }
+        }, moved = moved)
     }
 
     /** Plays these straight after the song playing. True if queued for the local player. */

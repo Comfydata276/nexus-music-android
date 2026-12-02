@@ -555,6 +555,39 @@ class LiveDriverTest {
     }
 
     @Test
+    fun aLifeOnlyChangeKeepsTheHostReportAndAnotherAccountGetsTheQuietOne() {
+        // Review of P34 round 2, MUST 2: a history deletion anywhere moves the account's life.
+        // The same account's line keeps the activation it has reported; only another account
+        // starts from the quiet report (as Windows' Driver::set_scope).
+        val worker = Executors.newSingleThreadScheduledExecutor()
+        val events = mutableListOf<JsonObject>()
+        fun scope(account: String, life: Int) = AppSession(AppScope(buildJsonObject {
+            put("generation", 1); put("account", account); put("session", "s-$account"); put("life", life)
+        }), false, true)
+        val live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
+            now = { 100_000L }, whenReadable = { it() }, event = { events.add(it) }, grant = { null }, oneHost = true,
+        )
+        fun configured() = events.removeLast().getValue("host").jsonObject.getValue("configure").jsonObject
+        try {
+            uses.set(LiveUse(foreground = true, playing = true, steering = false, oneHost = true))
+            live.configure(scope("wren", 1), null)
+            val report = buildJsonObject {
+                put("act", 77); put("sounding", true); put("holding", false); put("car", false)
+                put("deliberate", false); put("leaving", false); put("started_at_ms", 90_000)
+            }
+            live.report(report)
+            live.configure(scope("wren", 2), null)
+            assertEquals("the same account's report stands", report, configured().getValue("report"))
+            live.configure(scope("gannet", 1), null)
+            assertEquals(JsonNull, configured().getValue("report").jsonObject.getValue("act"))
+        } finally {
+            live.stop()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun anAppThePersonClosedStaysOffTheLineUntilInFrontOrPlaying() {
         val worker = Executors.newSingleThreadScheduledExecutor()
         val events = mutableListOf<JsonObject>()

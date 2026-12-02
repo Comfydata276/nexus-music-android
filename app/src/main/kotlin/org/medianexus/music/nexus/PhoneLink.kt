@@ -38,6 +38,9 @@ internal class PhoneLink(
     private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
     private val noteFallback: () -> Unit = {},
+    /** A clause of the port's contract the bridge found broken (release builds: counted in
+     *  Diagnostics' local lines). */
+    private val noteContract: (String) -> Unit = {},
     /** The app's one switch (design D2 5.6): one-host mode. Off is today's steering. */
     val oneHost: Boolean = false,
     /** One-host mode: the car as last seen (design D2 4.9); handed to core raw each turn. */
@@ -201,16 +204,18 @@ internal class PhoneLink(
     @Volatile private var lineAway = false
     private fun showing() = ready() || oneHost && lineAway && wanted()
 
-    /** One-host mode: the player goes to the bridge at every change whether the line is up or
-     *  not, as Windows does: a start becomes core's activation when it happens, with its own
-     *  press time, and core's latest report is sent after the next Ready (review of P28, MUST 1).
-     *  Not in Offline, and not once the account is retired (until a line is ready again). */
-    @Volatile private var accountRetired = false
-    /** The account was retired: the bridge forgets what it kept of the player and its presses,
-     *  and the press already seen here is not news under the next account (review of P28, 4). */
+    /** One-host mode: the bridge is handed the player on every turn, always: the line up, away
+     *  or never there, in Offline, with the car, and after an account is retired, as Windows
+     *  does. A start becomes core's activation when it happens, with its own press time, and
+     *  core's latest report is sent after the next Ready (brief P34, R1). */
+    private fun playerTurns() = ready() || oneHost && door != null
+    /** The account was retired: the bridge ends its activation and forgets its presses, and
+     *  the player here is stopped on that turn (brief P34, R4). */
     private val forgetHost = java.util.concurrent.atomic.AtomicBoolean(false)
-    @Volatile private var baselineChoice = false
-    private fun playerTurns() = ready() || oneHost && wanted() && door != null && !accountRetired
+    /** One-host mode: what happened here that no turn the bridge ran has been told yet (a turn
+     *  that fails before the bridge runs keeps it; one that fails after does not). The link's
+     *  worker only. */
+    private val pendingEvents = mutableListOf<JsonObject>()
 
     fun attach(side: LinkSide) {
         player = side
@@ -230,16 +235,18 @@ internal class PhoneLink(
         detaching.set(null)
         authority = null
         lineAway = false
-        accountRetired = false
         fence.incrementAndGet()
     }
 
-    fun retireAccount() {
+    /** The account's scope changed. `sameAccount`: only its life moved (a history deletion,
+     *  here or elsewhere): in one-host mode nothing is retired, its music plays on and its
+     *  activation stands (review of P34, 5). With the switch off, as before. */
+    fun retireAccount(sameAccount: Boolean = false) {
+        if (oneHost && sameAccount) return
         val active = authority != null || shown.value != null
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         authority = null
         lineAway = false
-        accountRetired = true
         fence.incrementAndGet()
         clearNote.set(true)
         detaching.set(null)
@@ -247,7 +254,9 @@ internal class PhoneLink(
         clearHost()
         HostNames.forget()
         if (oneHost) forgetHost.set(true)
-        door?.let { enqueue(Turn(if (active) LEAVE else INGRESS, door = it)) }
+        // One-host mode: the bridge is told on a turn of its own even with no line to leave;
+        // with the switch off a turn is needed only to leave the line (P28 LATER 4).
+        door?.let { if (active) enqueue(Turn(LEAVE, door = it)) else if (oneHost) enqueue(Turn(INGRESS, door = it)) }
     }
 
     fun shut() {
@@ -336,7 +345,6 @@ internal class PhoneLink(
                 val ready = body.obj("ready") ?: return@let
                 authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
                 lineAway = false
-                accountRetired = false
                 authority?.let { learnNames(it.line, it.peers) }
                 fence.incrementAndGet()
             }
@@ -682,12 +690,20 @@ internal class PhoneLink(
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
         if (clearNote.getAndSet(false)) note = null
         val forgetting = forgetHost.getAndSet(false)
-        if (forgetting) baselineChoice = true
         val oldSide = player
         val before = shown.value
         val oldFence = fence.get()
         val capture = if (oldSide != null && playerTurns()) withContext(Dispatchers.Main.immediate) {
-            oldSide.takeIf { it === player && playerTurns() }?.capture()
+            oldSide.takeIf { it === player && playerTurns() }?.let { side ->
+                // The retired account's music stops before the bridge looks (brief P34, R4), and
+                // no start made under it is told.
+                if (forgetting) side.stopHere()
+                pendingEvents += side.takeEvents()
+                // A report that broke the port's contract fails the turn, the clause named
+                // (debug builds; see LinkSide.check).
+                side.takeBroken()?.let { clause -> error("port contract broken: $clause") }
+                side.capture()
+            }
         } else null
         val snapshot = capture?.wire() ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot, continuing.get())
@@ -700,7 +716,9 @@ internal class PhoneLink(
                 put("input", decision.input.ordinal)
             }
         } ?: when {
-            !wanted() && !markTurn -> LEAVE
+            // One-host mode: Offline leaves the line once (its own turn); the turns after it
+            // still hand the bridge the player, and leave nothing (brief P34, R1).
+            !wanted() && !markTurn -> if (oneHost && turn.event != LEAVE) INGRESS else LEAVE
             turn.allowed() -> turn.event
             else -> INGRESS
         }
@@ -717,6 +735,11 @@ internal class PhoneLink(
             put("player", snapshot)
             if (oneHost) shownStatus?.let { put("line_status", it) }
             if (forgetting) put("forget_host", true)
+            // One-host mode: what happened here since the last turn the bridge ran, in order
+            // (P34 round 3: the bridge decides which press a start belongs to).
+            // (Only with a player captured: a turn with none would take the events and lose the
+            // start they make. Review of round 3, 6a.)
+            if (oneHost && capture != null && pendingEvents.isNotEmpty()) put("events", JsonArray(pendingEvents.toList()))
             if (oneHost) car()?.let { seen ->
                 put("car", buildJsonObject {
                     put("connected", seen.connected)
@@ -728,15 +751,12 @@ internal class PhoneLink(
             put("choices", buildJsonArray {
                 // One-host mode: a press made before the first turn with a player (the line
                 // away, or not up yet) is news too (X6 fault 1).
-                val previous = if (baselineChoice && choice != null) choice.also { baselineChoice = false }
-                    else lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
+                val previous = lastChoice ?: choice?.takeIf { oneHost }?.copy(press = null)
                 if (choice != null && previous != null && previous != choice) add(buildJsonObject {
                     val observed = choice.press?.takeIf { it != previous.press }
                     val press = observed?.value
                     put("who", if (press != null) "here" else "nobody")
                     put("what", "playing")
-                    // One-host mode times an activation from the press itself (design D2 4.1).
-                    if (oneHost && observed != null && observed.value.mayStart) put("at_ms", observed.at)
                     press?.let {
                         put("origin", it.origin.name.lowercase())
                         when (val kind = it.kind) {
@@ -755,7 +775,21 @@ internal class PhoneLink(
                 "queue=${snapshot["queue_number"]} choices=${input["choices"]} car=${input["car"]}")
         }
         val out = nativeTurn(input, port)
-        check(!port.failed && out["ingress_fault"] != JsonPrimitive(true))
+        // The bridge ran (no ingress fault): it has taken the events, whatever follows.
+        val ran = out["ingress_fault"] != JsonPrimitive(true)
+        // (And on a retirement the bridge ran, with or without the player: what is kept is the
+        // retired account's, and is never told under the next. Round 5, LATER 3a.)
+        if (ran && (capture != null || forgetting)) pendingEvents.clear()
+        // (A retirement the bridge did not take is told again on the next turn, the player
+        // stopped again then: what was done in between is the retired account's too.)
+        if (forgetting && !ran) forgetHost.set(true)
+        // The bridge's own check of the port's contract: a debug build fails the turn on it, a
+        // release build counts it in Diagnostics (the bridge took the safe reading).
+        (out["contract_broken"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.forEach { clause ->
+            android.util.Log.e("NexusHost", "port contract broken (bridge): $clause")
+            if (org.medianexus.music.BuildConfig.DEBUG) error("port contract broken: $clause") else noteContract(clause)
+        }
+        check(!port.failed && ran)
         // One-host mode: a turn without the player (the line away) has seen no choice; the last
         // one stands, so a press made meanwhile is told on the first turn with the player.
         lastChoice = port.appliedChoice ?: choice ?: lastChoice?.takeIf { oneHost }

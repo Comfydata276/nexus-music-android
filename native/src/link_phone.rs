@@ -178,12 +178,38 @@ struct Input {
     /// kept of the player and its presses is forgotten (review of P28, 4).
     #[serde(default)]
     forget_host: bool,
+    /// One-host mode: what happened here since the last turn the bridge ran, in order, as
+    /// the app saw it (P34 round 3). Raw facts with times; which press a start belongs to is
+    /// decided here (`HostSide::credit`), not in the app.
+    #[serde(default)]
+    events: Vec<HostEvent>,
 }
 
-/// The time of the newest press here that can set the music going: only such a press carries
-/// one (the app's `PlaybackPress.mayStart`); Next, a seek or a queue edit times nothing.
+pub(crate) use crate::link_contract::HostEvent;
+
+/// Tests (the search): one of the bridge's cures taken away, to show a check bites. (Never
+/// made outside tests.)
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mutation {
+    /// A looked-up start's music is not credited to its own press.
+    NoTicketCredit,
+    /// A dropped start leaves its press for the next queue.
+    DroppedLeavesPress,
+    /// A press that started nothing survives the player stopping.
+    StopKeepsPress,
+    /// A press survives a start or stop core made.
+    CoreKeepsPress,
+    /// The retired account's activation is not ended.
+    NoForget,
+    /// A press after a queue was loaded does not take its claim from the loaded tap.
+    PressKeepsLoading,
+}
+
+/// The time of the first press of the person's here among these (brief P34, R3): a later Next,
+/// seek or queue edit never moves the start a first press made.
 fn press_time(choices: &[Choice], now_ms: u64) -> Option<u64> {
-    choices.iter().rev().filter(|choice| choice.who == Who::Here).find_map(|choice| choice.at_ms).map(|at| at.min(now_ms))
+    choices.iter().filter(|choice| choice.who == Who::Here).find_map(|choice| choice.at_ms).map(|at| at.min(now_ms))
 }
 
 /// The line client's status as the app's driver shows it (its `show` effect, snake case).
@@ -228,6 +254,16 @@ struct Output {
     snapshot: Value,
     next_ms: Option<u64>,
     ingress_fault: bool,
+    /// The port's contract (`link_contract`): the clauses this turn's events broke (debug builds
+    /// fail the turn on them), and how many breaks so far (release: counted).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    contract_broken: Vec<&'static str>,
+    #[serde(skip_serializing_if = "is_zero")]
+    contract_count: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Default)]
@@ -371,9 +407,6 @@ struct ContinueMove {
 /// How long after "Play on this phone" is taken its local start counts as that choice (a
 /// tapped list is looked up first).
 const OFFER_TAKEN_MS: u64 = 10_000;
-/// How long a person's start press here waits for the player to start (a tapped song is
-/// looked up first).
-const PRESS_WAITS_MS: u64 = 10_000;
 
 #[derive(Clone, Copy)]
 struct HostFacts {
@@ -391,18 +424,101 @@ struct HostSide {
     /// "Play on this phone" taken then: core has made its deliberate activation, and the
     /// local start that follows is that one, not another.
     offer_taken: Option<u64>,
-    /// A person's start press here (Play, a tapped song or list), when it was pressed and when
-    /// it was seen: the activation is made when the player starts, which for a tapped song is
-    /// a turn or more later.
-    pressed: Option<(u64, u64)>,
     /// The activation the writer was last fenced for: once per stop, however often the player
     /// refuses it.
     fenced: Option<Act>,
     /// The car as last handed to core: connected, and the app's count of changes then.
     car: Option<(bool, u64)>,
-    /// The account was retired: the next turn with the player is where changes are measured
-    /// from, not a change (music still sounding then is not a new start under the new account).
-    forgotten: bool,
+    /// R3's bookkeeping (round 3): the latest press here since the player last started or
+    /// stopped; the starts asked for and being looked up (ticket, tap); the press of the one
+    /// whose queue was just handed to the player.
+    last_press: Option<u64>,
+    asked: VecDeque<(u64, u64)>,
+    loading: Option<u64>,
+    /// The port's contract, as the bridge has been told the events (round 4).
+    contract: crate::link_contract::Contract,
+}
+
+/// How many looked-up starts are remembered at once (each is soon loaded or dropped).
+const ASKED_KEPT: usize = 8;
+
+impl HostSide {
+    /// The events since the last turn, in order: the newest start among them, credited to the
+    /// press that made it (None inside: no press of the person's explains it), or None if the
+    /// player did not start.
+    ///
+    /// - A looked-up start's music is timed from its own tap, when its queue is handed over and
+    ///   then plays; a start that came to nothing leaves nothing behind, and the tap that asked
+    ///   for it is not "the latest press" for anything else.
+    /// - Any other start is the latest press since the player last started or stopped (the
+    ///   press that set it going: a Next or a seek before it, while stopped, is overtaken by it).
+    /// - A start or stop of core's, and the player stopping, leave no press to credit later.
+    fn credit(&mut self, events: &[HostEvent], mutation: Option<Mutation>) -> Option<Option<u64>> {
+        let mut start = None;
+        for event in events {
+            match *event {
+                // A press after a looked-up queue was handed over is newer than its tap: the
+                // queue, if it starts now, is this press's (round 2 had it; review of round 3, 3).
+                HostEvent::Press { at_ms } => {
+                    self.last_press = Some(at_ms);
+                    if mutation != Some(Mutation::PressKeepsLoading) {
+                        self.loading = None;
+                    }
+                }
+                HostEvent::Asked { ticket, at_ms, .. } => {
+                    // The press that asked for it is credited through its ticket only: the
+                    // old queue going on meanwhile (a call ending) is not that tap's doing.
+                    self.last_press = None;
+                    self.asked.retain(|(asked, _)| *asked != ticket);
+                    self.asked.push_back((ticket, at_ms));
+                    if self.asked.len() > ASKED_KEPT {
+                        self.asked.pop_front();
+                    }
+                }
+                HostEvent::Loaded { ticket } => {
+                    let at = self.asked.iter().find(|(asked, _)| *asked == ticket).map(|(_, at)| *at);
+                    self.asked.retain(|(asked, _)| *asked != ticket);
+                    if mutation != Some(Mutation::NoTicketCredit) {
+                        self.loading = at;
+                    }
+                }
+                HostEvent::Dropped { ticket } => {
+                    if mutation == Some(Mutation::DroppedLeavesPress) {
+                        self.loading = self.asked.iter().find(|(asked, _)| *asked == ticket).map(|(_, at)| *at);
+                    }
+                    self.asked.retain(|(asked, _)| *asked != ticket);
+                }
+                // A new reporter: the old one's requests died with its service; their taps
+                // time nothing (round 5, LATER 3b).
+                HostEvent::Attached {} => {
+                    self.asked.clear();
+                    self.loading = None;
+                }
+                HostEvent::Went { by_core: true, .. } => {
+                    if mutation != Some(Mutation::CoreKeepsPress) {
+                        self.last_press = None;
+                        self.loading = None;
+                    }
+                }
+                // (A queue handed over and not yet started is the start's whether or not it is
+                // another queue: the saved queue a resumption puts back is the same one. A press
+                // since, or core's change, has cleared it.)
+                HostEvent::Went { going: true, .. } => {
+                    let credit = self.loading.take().or(self.last_press);
+                    self.last_press = None;
+                    self.loading = None;
+                    start = Some(credit);
+                }
+                // (A looked-up start's press stands through the stop its own load makes.)
+                HostEvent::Went { going: false, .. } => {
+                    if mutation != Some(Mutation::StopKeepsPress) {
+                        self.last_press = None;
+                    }
+                }
+            }
+        }
+        start
+    }
 }
 
 pub(crate) struct Phone {
@@ -431,6 +547,17 @@ pub(crate) struct Phone {
     host: Option<HostSide>,
     /// One-host mode: the offer just taken, for the app to play.
     offer: Option<nexus_core::link::device::OfferTaken>,
+    /// Tests (the search): a move to this phone carried out on the next turn, as a carried
+    /// `adopt` (or a paused one) makes core's own activation inside the turn.
+    #[cfg(test)]
+    test_adopt: Option<bool>,
+    /// Tests (the search): the line client's claim record, as (account generation, line
+    /// generation, activation) of the reports sent; None reads the machine's own.
+    #[cfg(test)]
+    test_claims: Option<BTreeMap<(u64, u64, u64), u64>>,
+    /// Tests (the search): a cure taken away.
+    #[cfg(test)]
+    pub(crate) test_mutation: Option<Mutation>,
 }
 
 impl Phone {
@@ -440,6 +567,12 @@ impl Phone {
             device: one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed)),
             host: one_host.map(|_| HostSide::default()),
             offer: None,
+            #[cfg(test)]
+            test_adopt: None,
+            #[cfg(test)]
+            test_claims: None,
+            #[cfg(test)]
+            test_mutation: None,
             preview: None,
             continuing: None,
             continue_result: None,
@@ -464,7 +597,13 @@ impl Phone {
     }
 
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
+        let mut contract_broken = Vec::new();
+        // C6: with the switch off nothing of the port's events is sent.
+        if self.host.is_none() && !events.is_empty() {
+            contract_broken.push("C6: events sent with the switch off");
+            events.clear();
+        }
         if forget_host {
             self.forget_host();
         }
@@ -484,10 +623,9 @@ impl Phone {
         let mut ways = Ways::default();
         let mut pressed_at = None;
         let act_before = self.device.host_rule().and_then(|rule| rule.act());
-        // A person's press here (a tapped song arrives as the app's PLAY queue edit). It
-        // becomes an activation only if the player then starts, or starts different music
-        // (host_turn), so Next, a seek or a pause never does.
-        if let Some(at) = press_time(&choices, now_ms) {
+        // (An app that sends no events: the first press of the person's here among this
+        // turn's choices. It becomes an activation only if the player has started.)
+        if events.is_empty() && let Some(at) = press_time(&choices, now_ms) {
             pressed_at = Some(at);
         }
         for choice in choices {
@@ -571,9 +709,58 @@ impl Phone {
             }
         }
 
+        #[cfg(test)]
+        if let Some(paused) = self.test_adopt.take() {
+            self.device.activated(true, paused, now_ms);
+        }
         if !ingress_fault && self.host.is_some() {
-            let claim = |line, act| link_latest_claim(machine, line, act);
-            staged.extend(self.host_turn(now_ms, pressed_at, act_before, &claim, fence, &mut turn, &mut effects));
+            #[cfg(test)]
+            let test_claims = self.test_claims.clone();
+            let claim = |line: LineId, act: Act| {
+                #[cfg(test)]
+                if let Some(claims) = &test_claims {
+                    return claims.get(&(line.account_generation, line.line_generation, act.get())).copied();
+                }
+                link_latest_claim(machine, line, act)
+            };
+            // R3 (round 3): the events, in order, decide which press the newest start belongs to.
+            let mut start_seen = false;
+            #[cfg(test)]
+            let mutation = self.test_mutation;
+            #[cfg(not(test))]
+            let mutation: Option<Mutation> = None;
+            if let Some(side) = self.host.as_mut() {
+                // The port's contract: an event that breaks it is not taken (the safe reading).
+                let mut taken = Vec::with_capacity(events.len());
+                for event in &events {
+                    match side.contract.check(event, now_ms, true) {
+                        Some(clause) => contract_broken.push(clause),
+                        None => {
+                            if let HostEvent::Asked { ticket, .. } = event {
+                                side.contract.opened(*ticket, now_ms);
+                            }
+                            taken.push(*event);
+                        }
+                    }
+                }
+                contract_broken.extend(side.contract.overdue(now_ms));
+                events = taken;
+            }
+            // (The account was retired this turn: its events are checked, and none is credited;
+            // its tickets still open end with it, unread: round 5, LATER 3a.)
+            if forget_host {
+                events.clear();
+                if let Some(side) = self.host.as_mut() {
+                    side.contract.forget_open();
+                }
+            }
+            if let Some(side) = self.host.as_mut()
+                && let Some(credit) = side.credit(&events, mutation)
+            {
+                start_seen = true;
+                pressed_at = credit.map(|at| at.min(now_ms));
+            }
+            staged.extend(self.host_turn(now_ms, pressed_at, start_seen, act_before, &claim, fence, &mut turn, &mut effects));
             if let Some(taken) = self.offer.take() {
                 staged.push(json!({"offer_taken": taken}));
             }
@@ -692,7 +879,8 @@ impl Phone {
             staged.push(json!({"settled_mark": mark}));
         }
         let effects = staged;
-        Output { effects, snapshot, next_ms, ingress_fault }
+        let contract_count = self.host.as_ref().map_or(0, |side| side.contract.broken);
+        Output { effects, snapshot, next_ms, ingress_fault, contract_broken, contract_count }
     }
 
     /// One-host mode: the car's connection, handed to core as it changed (design D2 4.9).
@@ -713,13 +901,20 @@ impl Phone {
         self.device.host_car(seen.connected, at);
     }
 
-    /// The account was retired (review of P28, 4): the kept press and offer go, and the next
-    /// turn with the player only records it.
+    /// The account was retired (brief P34, R4): its activation ends now, and the kept press and
+    /// offer go with it. The player goes on being handed over, so whatever starts after this is
+    /// a new start.
     fn forget_host(&mut self) {
         if let Some(side) = self.host.as_mut() {
-            side.pressed = None;
             side.offer_taken = None;
-            side.forgotten = true;
+            side.last_press = None;
+            side.asked.clear();
+            side.loading = None;
+            #[cfg(test)]
+            if self.test_mutation == Some(Mutation::NoForget) {
+                return;
+            }
+            self.device.host_ended();
         }
     }
 
@@ -734,15 +929,11 @@ impl Phone {
     /// before it, and "handed on" left to the app to write afterwards; then what is owed to
     /// the line is handed over.
     fn host_turn(
-        &mut self, now_ms: u64, pressed_at: Option<u64>, act_before: Option<Act>, claim: &dyn Fn(LineId, Act) -> Option<u64>,
+        &mut self, now_ms: u64, pressed_at: Option<u64>, start_seen: bool, act_before: Option<Act>, claim: &dyn Fn(LineId, Act) -> Option<u64>,
         fence: &dyn Fn(Act, bool), turn: &mut LiveTurn<'_>, effects: &mut Vec<LiveEffect>,
     ) -> Vec<Value> {
         let mut staged = Vec::new();
         let Some(side) = self.host.as_mut() else { return staged };
-        if let Some(at) = pressed_at {
-            side.pressed = Some((at, now_ms));
-        }
-        side.pressed = side.pressed.filter(|(_, seen)| now_ms <= seen.saturating_add(PRESS_WAITS_MS));
         side.offer_taken = side.offer_taken.filter(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS));
         let facts = turn.player.facts();
         // A turn taken while the app has no line (a socket just dropped) is handed no player at
@@ -756,37 +947,31 @@ impl Phone {
             return staged;
         }
         let now = HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() };
-        // After the account was retired the first turn with the player is the baseline; the
-        // old account's activation ends there unless its music still plays (core keeps it
-        // across a sign-in; the lead's ruling is asked for that case).
-        let retired = std::mem::take(&mut side.forgotten);
-        if retired && !now.playing {
-            self.device.host_ended();
-        }
-        let before = if retired { Some(now) } else { side.last };
-        // A person's press here that set the player going, or started different music while it
-        // played (4.1), once the player has started. Next, Previous, a seek and a song ending
-        // are not activations. Core makes the activation itself for a command carried out here,
-        // a take and the offer taken; then the press here has been overtaken, and the offer's
-        // own start is not a second one.
+        let before = side.last;
+        // R3 (brief P34, round 2): a start is the player going from stopped, or different
+        // music, whether this turn's facts show it or the app saw it happen between turns (a
+        // pause and a play, a busy worker, a cold start); it is timed from the press that made
+        // it, as the app attributed it, or, with no press of the person's, from now, the first
+        // turn that sees it. Nothing is held from one turn to the next (as Windows'
+        // `host_observe`). Core makes the activation itself for a command carried out here, a
+        // take and the offer taken; then this start is that one, not another.
         let core_made = self.device.host_rule().and_then(|rule| rule.act()) != act_before;
-        let started = now.playing && before.is_none_or(|before| !before.playing || before.queue_number != now.queue_number);
+        let started = now.playing && (start_seen || before.is_none_or(|before| !before.playing || before.queue_number != now.queue_number));
         if core_made {
-            side.pressed = None;
         } else if started && side.offer_taken.take().is_some() {
-            side.pressed = None;
-        } else if started && let Some((at, _)) = side.pressed.take() {
-            self.device.activated(false, false, at);
-        } else if started && self.device.host_rule().is_some_and(|rule| rule.act().is_none() && rule.stopping().is_none()) {
-            // A start whose press was never told (X6 fault 1): still this phone's sound, so
-            // claimed from now; never left sounding while another device is shown the host.
-            self.device.activated(false, false, now_ms);
+        } else if started {
+            self.device.activated(false, false, pressed_at.unwrap_or(now_ms));
         }
         if before.is_some_and(|before| before.playing) && !now.playing {
             self.device.host_paused();
         }
-        if !now.has_song && before.is_none_or(|before| before.has_song) {
+        // R2, on every turn: an activation with nothing to play is ended; sound with no
+        // activation is claimed there and then (never deliberate).
+        let (act, stopping) = self.device.host_rule().map_or((None, None), |rule| (rule.act(), rule.stopping()));
+        if !now.has_song && act.is_some() {
             self.device.host_ended();
+        } else if now.playing && now.has_song && act.is_none() && stopping.is_none() {
+            self.device.activated(false, false, pressed_at.filter(|_| started).unwrap_or(now_ms));
         }
         // Sounding is actual sound (4.8): buffering and stalls are not.
         self.device.host_sounding(facts.playing && facts.sounding_queue == Some(facts.queue_number));
@@ -850,6 +1035,9 @@ impl Phone {
         }
         let rule = self.device.host_rule();
         wire["act"] = serde_json::to_value(rule.and_then(|rule| rule.act())).unwrap_or(Value::Null);
+        // When that activation started (for the walks' logs and the app's tests; the screens
+        // do not read it).
+        wire["started_at_ms"] = rule.and_then(|rule| rule.state().started_at_ms).map_or(Value::Null, Value::from);
         // The press the trouble words belong to (for the offer), and a take under way here.
         wire["trouble_press"] = self.device.host_trouble_press().map_or(Value::Null, |press| press.to_hex().into());
         wire["take_under_way"] = self.device.take_under_way().into();
@@ -1172,6 +1360,11 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         Ok(output)
     })
 }
+
+/// P34: a search over sequences through the full `Phone::turn` (see that file).
+#[cfg(test)]
+#[path = "link_search.rs"]
+mod search;
 
 #[cfg(test)]
 mod tests {
@@ -1696,7 +1889,7 @@ mod tests {
             let mut effects = Vec::new();
             let staged = {
                 let mut turn = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
-                phone.host_turn(now_ms, pressed_at, phone.device.host_rule().and_then(|rule| rule.act()), claim, &fence, &mut turn, &mut effects)
+                phone.host_turn(now_ms, pressed_at, false, phone.device.host_rule().and_then(|rule| rule.act()), claim, &fence, &mut turn, &mut effects)
             };
             (staged, effects, player.state.playing)
         }
@@ -1771,7 +1964,7 @@ mod tests {
                 let mut player = Player { state: buffering, apply: &apply };
                 let mut effects = Vec::new();
                 let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
-                (phone.host_turn(1_000, Some(940), None, &none, &|_: Act, _: bool| {}, &mut turn, &mut effects), effects, ())
+                (phone.host_turn(1_000, Some(940), false, None, &none, &|_: Act, _: bool| {}, &mut turn, &mut effects), effects, ())
             };
             assert!(reports(&staged).is_empty());
             let act = phone.device.host_rule().unwrap().act().unwrap();
@@ -1839,114 +2032,18 @@ mod tests {
             }, now_ms);
         }
 
-        /// What the line client holds to send after the next Ready: core's report as it stands,
-        /// after a turn on the new line.
-        fn last_report(phone: &mut Phone, now_ms: u64, playing: bool, script: &Script) -> Option<Value> {
-            let none = |_: LineId, _: Act| None;
-            turn(phone, now_ms, playing, None, &none, script);
-            serde_json::to_value(phone.device.host_rule()?.state()).ok()
-        }
-
         #[test]
-        fn only_a_press_that_can_start_music_times_a_start() {
-            // Review of P28, MUST 1 (b): Play at 100, then Next at 200: the start is the Play's.
+        fn the_first_press_since_the_last_turn_times_a_start() {
+            // Brief P34, R3: Play at 100, then Next at 200: the start is the first press's,
+            // whatever the press. (The sequences through the whole turn are in `link_search`.)
             let choices: Vec<Choice> = serde_json::from_str(r#"[
                 {"who":"here","what":"playing","origin":"media_key","transport":1,"at_ms":100},
-                {"who":"here","what":"playing","origin":"media_key","transport":9}]"#).unwrap();
+                {"who":"here","what":"playing","origin":"media_key","transport":9,"at_ms":200}]"#).unwrap();
             assert_eq!(press_time(&choices, 500), Some(100));
             let later: Vec<Choice> = serde_json::from_str(r#"[{"who":"here","what":"playing","at_ms":900}]"#).unwrap();
             assert_eq!(press_time(&later, 500), Some(500));
             let none: Vec<Choice> = serde_json::from_str(r#"[{"who":"nobody","what":"playing"}]"#).unwrap();
             assert_eq!(press_time(&none, 500), None);
-        }
-
-        #[test]
-        fn away_a_pause_and_a_play_again_is_a_new_start_from_its_press() {
-            // (a): host and sounding from 1,000; the line goes; paused, then played at 9,000.
-            let mut phone = phone();
-            let script = Script::new(Vec::new());
-            let none = |_: LineId, _: Act| None;
-            turn(&mut phone, 1_000, true, Some(1_000), &none, &script);
-            let first = phone.device.host_rule().unwrap().act().unwrap();
-            away(&mut phone, 2_000);
-            turn(&mut phone, 5_000, false, None, &none, &script);
-            turn(&mut phone, 9_050, true, Some(9_000), &none, &script);
-            let second = phone.device.host_rule().unwrap().act().unwrap();
-            assert_ne!(second, first);
-            back(&mut phone, 12_000);
-            let report = last_report(&mut phone, 12_100, true, &script).expect("a report after Ready");
-            assert_eq!(report["act"], second.get());
-            assert_eq!(report["started_at_ms"], 9_000);
-            assert_eq!(report["sounding"], true);
-        }
-
-        #[test]
-        fn away_a_play_then_next_is_timed_from_the_play() {
-            // (b): stopped; away; Play at 3,000 (its turn), Next at 6,000 (not a start).
-            let mut phone = phone();
-            let script = Script::new(Vec::new());
-            let none = |_: LineId, _: Act| None;
-            turn(&mut phone, 1_000, false, None, &none, &script);
-            away(&mut phone, 2_000);
-            turn(&mut phone, 3_050, true, Some(3_000), &none, &script);
-            let act = phone.device.host_rule().unwrap().act().unwrap();
-            // Next: the player plays on; no press time comes with it (press_time).
-            turn(&mut phone, 6_050, true, None, &none, &script);
-            back(&mut phone, 9_000);
-            let report = last_report(&mut phone, 9_100, true, &script).expect("a report after Ready");
-            assert_eq!(report["act"], act.get());
-            assert_eq!(report["started_at_ms"], 3_000);
-        }
-
-        #[test]
-        fn away_a_start_with_no_press_is_timed_from_when_it_began() {
-            // The call case: Play pressed in a call, carried out when it ends (no press told),
-            // while the line is away; the line comes back a minute later.
-            let mut phone = phone();
-            let script = Script::new(Vec::new());
-            let none = |_: LineId, _: Act| None;
-            turn(&mut phone, 1_000, false, None, &none, &script);
-            away(&mut phone, 2_000);
-            turn(&mut phone, 20_000, true, None, &none, &script);
-            turn(&mut phone, 50_000, true, None, &none, &script);
-            back(&mut phone, 80_000);
-            let report = last_report(&mut phone, 80_100, true, &script).expect("a report after Ready");
-            assert_eq!(report["started_at_ms"], 20_000);
-        }
-
-        #[test]
-        fn away_a_pause_before_the_return_claims_no_sound() {
-            let mut phone = phone();
-            let script = Script::new(Vec::new());
-            let none = |_: LineId, _: Act| None;
-            turn(&mut phone, 1_000, false, None, &none, &script);
-            away(&mut phone, 2_000);
-            turn(&mut phone, 3_050, true, Some(3_000), &none, &script);
-            turn(&mut phone, 4_000, false, None, &none, &script);
-            back(&mut phone, 6_000);
-            let report = last_report(&mut phone, 6_100, false, &script).unwrap();
-            assert_eq!(report["sounding"], false);
-        }
-
-        #[test]
-        fn away_two_starts_the_later_is_claimed_once() {
-            let mut phone = phone();
-            let script = Script::new(Vec::new());
-            let none = |_: LineId, _: Act| None;
-            turn(&mut phone, 1_000, false, None, &none, &script);
-            away(&mut phone, 2_000);
-            turn(&mut phone, 3_050, true, Some(3_000), &none, &script);
-            turn(&mut phone, 4_000, false, None, &none, &script);
-            turn(&mut phone, 7_050, true, Some(7_000), &none, &script);
-            let act = phone.device.host_rule().unwrap().act().unwrap();
-            back(&mut phone, 9_000);
-            let report = last_report(&mut phone, 9_100, true, &script).expect("a report after Ready");
-            assert_eq!(report["act"], act.get());
-            assert_eq!(report["started_at_ms"], 7_000);
-            // Nothing new on the turns after: the same activation, not another.
-            turn(&mut phone, 9_500, true, None, &none, &script);
-            turn(&mut phone, 10_000, true, None, &none, &script);
-            assert_eq!(phone.device.host_rule().unwrap().act(), Some(act));
         }
 
         #[test]
@@ -1968,20 +2065,20 @@ mod tests {
 
         #[test]
         fn after_the_account_is_retired_music_still_sounding_is_no_new_start() {
-            // Review of P28, 4: a press kept from account A, and A's music still sounding at the
-            // first turn under B, claim nothing.
+            // Brief P34, R4: the retired account's activation ends at the retire, and its press
+            // goes with it. Music still going after that (the app stops it; this is only the
+            // bridge) is a new start of its own, never the old account's activation or time.
             let mut phone = phone();
             let script = Script::new(Vec::new());
             let none = |_: LineId, _: Act| None;
-            turn(&mut phone, 1_000, false, Some(990), &none, &script);
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            let old = phone.device.host_rule().unwrap().act().unwrap();
             phone.forget_host();
-            let (staged, _, _) = turn(&mut phone, 2_000, true, None, &none, &script);
             assert_eq!(phone.device.host_rule().unwrap().act(), None);
-            assert!(reports(&staged).iter().all(|report| report["act"] == Value::Null));
-            // A start after that is a start as ever.
-            turn(&mut phone, 3_000, false, None, &none, &script);
-            turn(&mut phone, 4_050, true, Some(4_000), &none, &script);
-            assert!(phone.device.host_rule().unwrap().act().is_some());
+            turn(&mut phone, 2_000, true, None, &none, &script);
+            let new = phone.device.host_rule().unwrap().act().unwrap();
+            assert_ne!(new, old);
+            assert_eq!(phone.device.host_rule().unwrap().state().started_at_ms, Some(2_000));
         }
 
         #[test]
@@ -2083,7 +2180,7 @@ mod tests {
             let mut live = LiveTurn { now_ms: 1_300, authorized: &|_, _| true, player: &mut player };
             let before = phone.device.host_rule().and_then(|rule| rule.act());
             // (The old stop is no longer due: its fence may be lifted, never set again.)
-            let staged = phone.host_turn(1_300, Some(1_290), before, &claim, &|_: Act, set: bool| assert!(!set, "not fenced"), &mut live, &mut effects);
+            let staged = phone.host_turn(1_300, Some(1_290), false, before, &claim, &|_: Act, set: bool| assert!(!set, "not fenced"), &mut live, &mut effects);
             let new = phone.device.host_rule().unwrap().act().unwrap();
             assert_ne!(new, old);
             assert!(stopped(&staged).is_empty());
@@ -2095,20 +2192,47 @@ mod tests {
             let mut phone = phone();
             let script = Script::new(Vec::new());
             let none = |_: LineId, _: Act| None;
-            // The press is seen while the song is still being looked up: nothing plays yet.
-            turn(&mut phone, 1_000, false, Some(990), &none, &script);
+            // The press is seen while the song is still being looked up: nothing plays yet, and
+            // nothing is held (P34 round 2: the app attributes the start when it happens).
+            turn_looking(&mut phone, 1_000, Some(990), &script);
             assert_eq!(phone.device.host_rule().unwrap().act(), None);
-            let (staged, _, _) = turn(&mut phone, 1_800, true, None, &none, &script);
-            assert_eq!(reports(&staged)[0]["started_at_ms"], 990);
-            // Used once: the next start without a press here is not a new activation.
-            let act = phone.device.host_rule().unwrap().act();
+            // The song plays: the app says it started, made by the press at 990.
+            turn_started(&mut phone, 1_800, Some(990));
+            assert_eq!(phone.device.host_rule().unwrap().state().started_at_ms, Some(990));
+            // R3: a pause then a play is a new start, timed from when it was seen going where no
+            // press explains it.
+            let first = phone.device.host_rule().unwrap().act();
             turn(&mut phone, 1_900, false, None, &none, &script);
             turn(&mut phone, 2_000, true, None, &none, &script);
-            assert_eq!(phone.device.host_rule().unwrap().act(), act);
-            // A press that never starts anything is forgotten after ten seconds.
-            turn(&mut phone, 2_100, false, Some(2_100), &none, &script);
-            turn(&mut phone, 12_200, true, None, &none, &script);
-            assert_eq!(phone.device.host_rule().unwrap().act(), act);
+            let second = phone.device.host_rule().unwrap().act();
+            assert_ne!(second, first);
+            assert_eq!(phone.device.host_rule().unwrap().state().started_at_ms, Some(2_000));
+            // A pause and a play between two turns: the app saw the start, so it is a new one,
+            // timed from its press, though both turns see the player going.
+            turn_started(&mut phone, 2_600, Some(2_500));
+            assert_ne!(phone.device.host_rule().unwrap().act(), second);
+            assert_eq!(phone.device.host_rule().unwrap().state().started_at_ms, Some(2_500));
+        }
+
+        /// A turn on which the app says the player started, made by the press at `at`.
+        fn turn_started(phone: &mut Phone, now_ms: u64, at: Option<u64>) {
+            let apply = |_: &Command, _: &Ready, _, _, _| None;
+            let mut player = Player { state: state(true), apply: &apply };
+            let mut effects = Vec::new();
+            let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
+            phone.host_turn(now_ms, at, true, phone.device.host_rule().and_then(|rule| rule.act()), &|_, _| None, &|_: Act, _: bool| {}, &mut live, &mut effects);
+        }
+
+        /// A turn while a start asked for here is still being looked up (`choosing`).
+        fn turn_looking(phone: &mut Phone, now_ms: u64, pressed_at: Option<u64>, script: &Script) {
+            let apply = |_: &Command, _: &Ready, _, _, _| None;
+            let mut looking = state(false);
+            looking.choosing = Some(7);
+            let mut player = Player { state: looking, apply: &apply };
+            let mut effects = Vec::new();
+            let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
+            let _ = script;
+            phone.host_turn(now_ms, pressed_at, false, phone.device.host_rule().and_then(|rule| rule.act()), &|_, _| None, &|_: Act, _: bool| {}, &mut live, &mut effects);
         }
 
         #[test]
@@ -2123,7 +2247,7 @@ mod tests {
             let mut player = Player { state: PlayerState::default(), apply: &apply };
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_100, authorized: &|_, _| true, player: &mut player };
-            let staged = phone.host_turn(1_100, None, Some(act), &none, &|_: Act, _: bool| panic!("not fenced"), &mut live, &mut effects);
+            let staged = phone.host_turn(1_100, None, false, Some(act), &none, &|_: Act, _: bool| panic!("not fenced"), &mut live, &mut effects);
             assert!(reports(&staged).is_empty());
             assert_eq!(phone.device.host_rule().unwrap().state().act, Some(act));
             assert!(phone.device.host_rule().unwrap().state().sounding);
@@ -2195,7 +2319,7 @@ mod tests {
                     let mut effects = Vec::new();
                     let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
                     let before = phone.device.host_rule().and_then(|rule| rule.act());
-                    phone.host_turn(now_ms, pressed, before, &claim, &|_: Act, _: bool| {}, &mut live, &mut effects)
+                    phone.host_turn(now_ms, pressed, false, before, &claim, &|_: Act, _: bool| {}, &mut live, &mut effects)
                 };
                 // Handed over and taken; the player still plays.
                 let staged = stopping(1_200, &mut phone, true, None, false);
@@ -2247,7 +2371,7 @@ mod tests {
                 let mut effects = Vec::new();
                 let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
                 let before = phone.device.host_rule().and_then(|rule| rule.act());
-                phone.host_turn(now_ms, pressed, before, &claim, &|_: Act, _: bool| {}, &mut live, &mut effects)
+                phone.host_turn(now_ms, pressed, false, before, &claim, &|_: Act, _: bool| {}, &mut live, &mut effects)
             };
             // Handed over and taken; the player still plays.
             let staged = stopping(1_200, &mut phone, true, None);
@@ -2291,7 +2415,7 @@ mod tests {
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
             let new = phone.device.activated(false, false, 1_190).unwrap();
-            let staged = phone.host_turn(1_200, None, Some(old), &none, &|_: Act, _: bool| {}, &mut live, &mut effects);
+            let staged = phone.host_turn(1_200, None, false, Some(old), &none, &|_: Act, _: bool| {}, &mut live, &mut effects);
             let report = reports(&staged)[0];
             assert_eq!(report["act"], new.get());
             assert_eq!(report["sounding"], true);
@@ -2312,7 +2436,7 @@ mod tests {
             let mut player = Player { state: state(true), apply: &apply };
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
-            let staged = phone.host_turn(1_200, None, Some(act), &claim, &|_: Act, _: bool| {}, &mut live, &mut effects);
+            let staged = phone.host_turn(1_200, None, false, Some(act), &claim, &|_: Act, _: bool| {}, &mut live, &mut effects);
             assert_eq!(moved.get(), 1);
             assert!(stopped(&staged).is_empty());
             assert!(!phone.device.host_retired(act));
@@ -2526,7 +2650,7 @@ mod tests {
                 let mut player = Player { state: buffering, apply: &apply };
                 let mut effects = Vec::new();
                 let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
-                phone.host_turn(1_000, Some(950), None, &claim, &|_: Act, _: bool| panic!("nothing to fence"), &mut turn, &mut effects)
+                phone.host_turn(1_000, Some(950), false, None, &claim, &|_: Act, _: bool| panic!("nothing to fence"), &mut turn, &mut effects)
             };
             assert!(reports(&staged).iter().all(|report| report["sounding"] == false));
             let act = phone.device.host_rule().unwrap().act().unwrap();

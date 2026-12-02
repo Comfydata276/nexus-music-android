@@ -484,6 +484,11 @@ object Core {
 
     /** `client::carries_over`: whether the folder this phone had goes to the person `music`
      *  (a music login as the machine handed it) was handed to. */
+    /** The port's contract (`link_contract.rs`): one report checked against what came before
+     *  (`state`, null at first): `{"state", "broken"}`, `broken` the clause broken or null. */
+    fun nexusPortContract(input: JsonObject): JsonObject =
+        acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusPortContract)
+
     fun nexusCarriesOver(beforeAddress: String, beforeUser: String, music: JsonObject): Boolean =
         acrossPrivately(JsonObject(mapOf("before_address" to kotlinx.serialization.json.JsonPrimitive(beforeAddress), "before_user" to kotlinx.serialization.json.JsonPrimitive(beforeUser), "music" to music)), JsonObject.serializer(), Boolean.serializer(), ::nexusCarriesOver)
 
@@ -869,5 +874,6 @@ object Core {
     @JvmStatic private external fun nexusDiagnostics(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusStandIn(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCarriesOver(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusPortContract(input: ByteArray): ByteArray?
     @JvmStatic private external fun stop(input: ByteArray): ByteArray?
 }

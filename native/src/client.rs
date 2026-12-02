@@ -56,6 +56,21 @@ pub(crate) fn take_link_ingress(machine: u64) -> Result<VecDeque<Ingress>, ()> {
     machines().lock().map_err(|_| ())?.get_mut(&machine).ok_or(())?.link.as_mut().ok_or(())?.inbox.take()
 }
 
+/// Tests: a machine with a link and no server behind it, whose inbox the test fills.
+#[cfg(test)]
+pub(crate) fn test_link_machine(one_host: Option<u64>) -> u64 {
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let link = LinkMachine { inbox: Inbox::new(one_host.is_some()), phone: OnceLock::new(), one_host };
+    machines().lock().unwrap().insert(number, Machine { client: Client::default(), link: Some(link) });
+    number
+}
+
+/// Tests: a line effect for that machine's player worker, as the account worker hands it.
+#[cfg(test)]
+pub(crate) fn test_push_ingress(machine: u64, ingress: Ingress) {
+    machines().lock().unwrap().get_mut(&machine).unwrap().link.as_mut().unwrap().inbox.push(ingress);
+}
+
 pub(crate) fn link_phone(machine: u64) -> Option<Arc<Mutex<Phone>>> {
     let all = machines().lock().ok()?;
     let link = all.get(&machine)?.link.as_ref()?;
