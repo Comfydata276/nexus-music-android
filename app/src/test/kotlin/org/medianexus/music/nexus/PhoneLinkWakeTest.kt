@@ -172,6 +172,29 @@ class PhoneLinkWakeTest {
         assertEquals(listOf("refused: A" to "wren", "refused: B" to "wren", "refused: C" to "gannet"), refused)
     }
 
+    /** P44: a bridge that leaves its wake due at its own turn, turn after turn (a deadline core
+     *  let pass and does not move on), is driven once at once and then every 250 ms, counted:
+     *  never a spin of turns on the bridge's lock. Before, every 1 ms. */
+    @Test
+    fun aWakeLeftDueTurnAfterTurnIsHeldBackNotSpun() = runTest {
+        var turns = 0
+        var held = 0
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                turns++
+                val now = (input["now_ms"] as JsonPrimitive).content.toLong()
+                buildJsonObject { put("next_ms", now) }
+            },
+            heldBack = { held++ })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":{"account_generation":1,"line_generation":2},"ready":{"places":[]}}}"""))
+        runCurrent()
+        advanceTimeBy(2_000)
+        assertTrue("turns in 2 s: $turns (at once, then every 250 ms)", turns in 8..11)
+        assertTrue("held back and counted: $held", held in turns - 3..turns)
+    }
+
     private fun wire(effect: String, paused: Boolean = false) = kotlinx.serialization.json.Json.decodeFromString(
         JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true,"link_pause_reader":$paused}""",
     )

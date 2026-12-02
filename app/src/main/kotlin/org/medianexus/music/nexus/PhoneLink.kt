@@ -48,6 +48,8 @@ internal class PhoneLink(
     /** A move refused (core's one line of who decided and why, C36), with the Nexus person
      *  whose turn made it: for that account's own record of refusals (P43 item 3; its review, 1). */
     private val refused: (String, String?) -> Unit = { _, _ -> },
+    /** The link clock's backstop held a wake back (P44): for Diagnostics' own log. */
+    private val heldBack: () -> Unit = {},
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -150,6 +152,10 @@ internal class PhoneLink(
     private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
 
+    /** The time the last turn handed the bridge, and the clock's backstop (P44). On the worker. */
+    private var drivenAt = 0L
+    private val backstop = WakeBackstop(heldBack)
+
     private val worker by lazy {
         scope.launch(dispatcher) {
             var timer: kotlinx.coroutines.Job? = null
@@ -194,11 +200,14 @@ internal class PhoneLink(
                     turn.then?.let { owner = it.person }
                 }
                 if (next != null && (showing() || playerTurns())) {
+                    // (A wake the bridge leaves due at its own turn is driven once at once, then
+                    // held back: never a spin on the bridge's lock. P44.)
+                    val wait = backstop.wait(next, drivenAt, clock())
                     timer = launch {
-                        delay((next - clock()).coerceAtLeast(1))
+                        delay(wait.coerceAtLeast(1))
                         mailbox.send(Turn(TICK, door = current))
                     }
-                }
+                } else backstop.clear()
             }
         }
     }
@@ -757,7 +766,7 @@ internal class PhoneLink(
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
             put("machine", door.machine)
-            put("now_ms", clock())
+            put("now_ms", clock().also { drivenAt = it })
             put("event", event)
             put("player", snapshot)
             if (oneHost) shownStatus?.let { put("line_status", it) }
@@ -1080,6 +1089,8 @@ internal class PhoneLink(
         private const val NO_ROW = -2L
         private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."
         private const val HEX = "0123456789abcdef"
+        /** Diagnostics' own note when the link clock's backstop held a wake back (P44). */
+        const val HELD_NOTE = "Link: a wake the bridge left due was held back 250 ms"
         private val INGRESS = JsonPrimitive("ingress")
         private val TICK = JsonPrimitive("tick")
         private val LEAVE = JsonPrimitive("leave")
