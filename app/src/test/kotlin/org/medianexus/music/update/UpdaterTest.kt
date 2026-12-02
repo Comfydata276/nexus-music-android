@@ -544,6 +544,35 @@ class UpdaterTest {
         assertTrue(notes.contains("Update: 2200.0.0 passed over: no version code Android can hold"))
     }
 
+    /** GitHub's rate limit (the lead's rule, 2 Dec): not asked again before the time it gave,
+     *  by itself or by "Check for updates"; not a failure to retry. */
+    @Test
+    fun github_s_rate_limit_is_waited_out_and_check_for_updates_answers_without_asking() = runTest {
+        val until = testScheduler.currentTime + 1_700_000_000_000 + 600_000
+        val github = GitHub().apply { listed[false] = Fetched.Failed(Failure.RATE_LIMITED, 403, until = until) }
+        val updater = updater(github, Phone())
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertEquals(1, github.checks.size)
+        assertEquals(Updater.Trouble.Limited(until), updater.view.value.trouble)
+        // Nothing asks again before the time: the front, the network back, "Check for updates".
+        updater.inFront()
+        updater.around(onScreenWifi.copy(connected = false))
+        updater.around(onScreenWifi)
+        updater.checkNow()
+        advanceTimeBy(5 * 60_000)
+        assertEquals(1, github.checks.size)
+        assertTrue(notes.any { it.startsWith("Update: Check for updates answered without asking: GitHub is limiting requests") })
+        // After it, the next occasion asks.
+        github.listed[false] = Fetched.Ok(listOf(release("0.9.1", false)))
+        advanceTimeBy(6 * 60_000)
+        updater.inFront()
+        advanceUntilIdle()
+        assertEquals(2, github.checks.size)
+        assertTrue(updater.view.value.status is Updater.Status.Ready)
+    }
+
     @Test
     fun what_a_killed_process_left_is_cleared_at_the_next_start() = runTest {
         val folder = File(temp.root, "update").apply { mkdirs() }

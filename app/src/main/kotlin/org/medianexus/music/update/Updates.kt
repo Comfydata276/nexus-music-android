@@ -30,6 +30,11 @@ object Updates {
     private fun rules(standIn: StandIn?): UpdateRules = CoreRules(standIn)
 
     fun make(context: Context, graph: Graph): Updater? {
+        // The JVM tests boot the real app hundreds of times: none of them makes an updater, which
+        // would ask GitHub (on 2 Dec a test run spent the owner's GitHub allowance this way). The
+        // updater's own tests make theirs with a stand-in for GitHub. (A debug build only: the
+        // Gradle test task sets this; nothing on a phone does.)
+        if (BuildConfig.DEBUG && System.getProperty("nexus.updater.off") == "1") return null
         val standIn = Endpoints.forBuild(BuildConfig.DEBUG, DebugUpdates.standIn(context))
         val rules = rules(standIn)
         val offers = CoreOffers()

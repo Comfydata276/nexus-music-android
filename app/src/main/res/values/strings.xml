@@ -881,6 +881,7 @@
     <string name="update_notice_title">Updated to %1$s</string>
     <string name="update_notice_text">Nexus Music was updated to %1$s. Tap to open.</string>
     <string name="update_now">Update now</string>
+    <string name="update_limited">GitHub is limiting requests from your network just now. Try again after %1$s.</string>
     <string name="update_failed_check">Couldn\'t check for updates. %1$s</string>
     <string name="update_failed_download">The update couldn\'t be downloaded. %1$s</string>
     <string name="update_failed_refused">The downloaded update was not installed: %1$s. It was deleted.</string>
@@ -893,6 +894,7 @@
     <string name="update_why_unreadable">The release details couldn\'t be read.</string>
     <string name="update_why_no_space">There isn\'t enough space on the phone for it.</string>
     <string name="update_why_interrupted">The download was interrupted. It starts again by itself.</string>
+    <string name="update_why_limited">GitHub is limiting requests from your network just now.</string>
     <string name="update_why_write">The file couldn\'t be saved on the phone.</string>
     <string name="update_refused_address">it came from an address the app doesn\'t use</string>
     <string name="update_refused_size">it isn\'t the size the release states</string>

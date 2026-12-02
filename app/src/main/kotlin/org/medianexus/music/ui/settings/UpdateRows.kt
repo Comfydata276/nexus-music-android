@@ -114,6 +114,7 @@ private fun troubleWords(trouble: Updater.Trouble): String = when (trouble) {
     is Updater.Trouble.Check -> stringResource(R.string.update_failed_check, failureWords(trouble.why, trouble.status))
     is Updater.Trouble.Download -> stringResource(R.string.update_failed_download, failureWords(trouble.why, trouble.status))
     is Updater.Trouble.Refused -> stringResource(R.string.update_failed_refused, refusalWords(trouble.why))
+    is Updater.Trouble.Limited -> stringResource(R.string.update_limited, DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(trouble.until)))
     is Updater.Trouble.Install -> if (trouble.status == 3) stringResource(R.string.update_failed_cancelled) else stringResource(R.string.update_failed_install, trouble.status)
 }
 
@@ -127,6 +128,7 @@ private fun failureWords(why: Failure, status: Int): String = when (why) {
     Failure.NO_SPACE -> stringResource(R.string.update_why_no_space)
     Failure.INTERRUPTED -> stringResource(R.string.update_why_interrupted)
     Failure.WRITE -> stringResource(R.string.update_why_write)
+    Failure.RATE_LIMITED -> stringResource(R.string.update_why_limited)
 }
 
 @Composable

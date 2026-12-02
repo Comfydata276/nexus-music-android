@@ -125,6 +125,8 @@ class Updater(
         data class Download(val why: Failure, val status: Int) : Trouble
         data class Refused(val why: Verdict.Refusal) : Trouble
         data class Install(val status: Int) : Trouble
+        /** GitHub is limiting requests from this network until `until` (ms). */
+        data class Limited(val until: Long) : Trouble
     }
 
     data class View(
@@ -332,6 +334,16 @@ class Updater(
     private suspend fun check(manual: Boolean) {
         if (!manual && around?.offline == true) return
         if (download != null || installing) return
+        // GitHub's rate limit: nothing is asked before the time it gave, by itself or by
+        // "Check for updates", which then answers from what is known (RateLimit: the seam).
+        val limitedUntil = store.kept.limitedUntil
+        if (!RateLimit.mayAsk(limitedUntil, clock())) {
+            if (manual) {
+                note("Update: Check for updates answered without asking: GitHub is limiting requests from this network until ${clockTime(limitedUntil)}")
+                set(shown.value.status, Trouble.Limited(limitedUntil))
+            }
+            return
+        }
         val beta = beta
         val ticket = offers.ticket()
         val before = shown.value.status
@@ -341,6 +353,14 @@ class Updater(
             is Fetched.Failed -> {
                 // Errors change no offer; a check begun before a change of channel says nothing.
                 if (offers.ticket() != ticket) return
+                if (answer.why == Failure.RATE_LIMITED) {
+                    store.change { it.copy(limitedUntil = answer.until) }
+                    // Not a failure to try again: asked again only after the time GitHub gave.
+                    checkFailed = true
+                    note("Update: GitHub is limiting requests from this network (${answer.status}); not asked again before ${clockTime(answer.until)}")
+                    set(if (before is Status.Checking) Status.Idle(store.kept.upToDateAt) else restore(before), Trouble.Limited(answer.until))
+                    return
+                }
                 checkFailed = true
                 note("Update: the check failed (${answer.why.noted}${if (answer.status != 0) " ${answer.status}" else ""}${if (answer.detail.isNotEmpty()) ", ${answer.detail}" else ""})")
                 set(if (before is Status.Checking) Status.Idle(store.kept.upToDateAt) else restore(before), Trouble.Check(answer.why, answer.status))
@@ -708,6 +728,9 @@ class Updater(
     }
 
     private fun channel(beta: Boolean) = if (beta) "Beta" else "Stable"
+
+    /** A time as Diagnostics writes it: hours and minutes, UTC (nothing personal). */
+    private fun clockTime(ms: Long): String = java.time.Instant.ofEpochMilli(ms).toString().substring(11, 16) + " UTC"
 
     companion object {
         /** A check when the app comes to the front this long after the last. */

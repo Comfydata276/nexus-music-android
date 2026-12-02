@@ -35,6 +35,8 @@ class UpdateStore(private val file: File) {
         val installing: Installing? = null,
         val permissionAsked: Boolean = false,
         val refused: Refused? = null,
+        /** GitHub said not to ask before this (its rate limit); 0 if it has not. */
+        val limitedUntil: Long = 0,
     )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }

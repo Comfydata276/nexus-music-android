@@ -35,12 +35,15 @@ enum class Failure(val noted: String) {
     NO_SPACE("no space for the file"),
     INTERRUPTED("the download was interrupted"),
     WRITE("the file couldn't be written"),
+    /** GitHub's rate limit: not a failure to try again ([RateLimit]). */
+    RATE_LIMITED("GitHub is limiting requests from this network"),
 }
 
 /** What a fetch gave: its value, or why it did not. `status` with [Failure.STATUS]. */
 sealed interface Fetched<out T> {
     data class Ok<T>(val value: T) : Fetched<T>
-    data class Failed(val why: Failure, val status: Int = 0, val refusal: Verdict.Refusal? = null, val detail: String = "") : Fetched<Nothing>
+    /** `until`: with [Failure.RATE_LIMITED], the time before which GitHub must not be asked. */
+    data class Failed(val why: Failure, val status: Int = 0, val refusal: Verdict.Refusal? = null, val detail: String = "", val until: Long = 0) : Fetched<Nothing>
 }
 
 /** What the updater fetches: the releases' details, and an APK. (An interface so that the
@@ -63,7 +66,7 @@ interface Source {
  * none of its own). Nothing here keeps an address in a log: signed asset addresses carry
  * tokens.
  */
-class GitHubSource(client: OkHttpClient, private val rules: UpdateRules) : Source {
+class GitHubSource(client: OkHttpClient, private val rules: UpdateRules, private val clock: () -> Long = System::currentTimeMillis) : Source {
     private val client = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
@@ -94,7 +97,9 @@ class GitHubSource(client: OkHttpClient, private val rules: UpdateRules) : Sourc
                         }
                         Releases.read(text, beta)?.let { listed -> Fetched.Ok(listed) } ?: Fetched.Failed(Failure.UNREADABLE)
                     }
-                    else -> Fetched.Failed(Failure.STATUS, it.code)
+                    else -> RateLimit.of(it.code, { name -> it.header(name) }, clock())
+                        ?.let { until -> Fetched.Failed(Failure.RATE_LIMITED, it.code, until = until) }
+                        ?: Fetched.Failed(Failure.STATUS, it.code)
                 }
             }
         } ?: Fetched.Failed(Failure.TIMED_OUT)

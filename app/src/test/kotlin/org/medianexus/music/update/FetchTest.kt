@@ -119,6 +119,14 @@ class FetchTest {
     }
 
     @Test
+    fun github_s_rate_limit_is_read_as_such() = runBlocking {
+        site.enqueue(MockResponse.Builder().code(403).setHeader("x-ratelimit-remaining", "0").setHeader("x-ratelimit-reset", "1796000600").body("{}").build())
+        assertEquals(Fetched.Failed(Failure.RATE_LIMITED, 403, until = 1_796_000_600_000), GitHubSource(OkHttpClient(), rules) { 1_796_000_000_000 }.details(beta = false))
+        site.enqueue(MockResponse.Builder().code(403).body("{}").build())
+        assertEquals(Fetched.Failed(Failure.STATUS, 403), source.details(beta = false))
+    }
+
+    @Test
     fun a_failed_status_is_said_with_its_number() = runBlocking {
         site.enqueue(MockResponse.Builder().code(503).build())
         assertEquals(Fetched.Failed(Failure.STATUS, 503), source.download(asset(), File(temp.root, "x.part")) {})

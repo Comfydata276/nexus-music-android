@@ -22,6 +22,8 @@ And, on 127.0.0.1 only and plain HTTP, its admin:
        with the file as the body: published (newest first). `digest` states another
        SHA-256 than the file's (a release whose file does not match).
   POST /__admin/remove?tag=v0.9.1        POST /__admin/clear
+  POST /__admin/mode?limit=<seconds>    the API answers as GitHub's rate limit (403,
+       x-ratelimit-remaining 0, x-ratelimit-reset) for that many seconds from now
   POST /__admin/mode?cut=<bytes>&stall=<seconds>&flip=<byte index>&once=1
        the asset store cuts the connection after <bytes>, stalls <seconds> before the body,
        or serves the file with one byte changed; `once`: for the next download only.
@@ -189,12 +191,21 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 mode.clear()
                 mode.update(query)
+                if "limit" in query:
+                    mode["limit_until"] = str(int(time.time()) + int(query["limit"]))
             return self.answer(200, dict(mode))
         return self.answer(404, {"message": "Not Found"})
 
     # ---- the API ----
     def get_api(self, path, query):
         base = "/repos/%s/releases" % args.repo
+        with lock:
+            until = int(mode.get("limit_until", "0"))
+        if self.kind == "api" and until > time.time():
+            # As GitHub answers an address that has used its 60 requests an hour.
+            return self.answer(403, {"message": "API rate limit exceeded for 127.0.0.1.", "documentation_url": "https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api"},
+                               headers=[("x-ratelimit-limit", "60"), ("x-ratelimit-remaining", "0"), ("x-ratelimit-used", "60"),
+                                        ("x-ratelimit-reset", str(until)), ("x-ratelimit-resource", "core")])
         if path == base + "/latest":
             for entry in api_list():
                 if not entry["draft"] and not entry["prerelease"]:
