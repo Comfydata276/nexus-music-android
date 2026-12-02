@@ -56,8 +56,9 @@ data class UpNext(
     val by: List<String> = emptyList(),
     /** The full manual segment, including entries outside the controller's window. */
     val totalQueuedAhead: Int? = queuedAhead,
-    /** Local service revision; remote clear goes back with its separate view handle. */
+    /** Revision and current occurrence from the same local service snapshot. */
     val revision: Long = 0L,
+    val currentEntry: Long = AppCommands.NONE,
 )
 
 /**
@@ -307,6 +308,7 @@ class PlayerConnection(
                 uids = items.map { (it.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid ?: AppCommands.NONE },
                 totalQueuedAhead = ahead,
                 revision = extras.getLong(PlaybackService.EXTRA_QUEUE_REVISION),
+                currentEntry = extras.getLong(PlaybackService.EXTRA_ENTRY, AppCommands.NONE),
             )
         }
         shuffleNow.value = c.shuffleModeEnabled
@@ -473,13 +475,13 @@ class PlayerConnection(
     }
 
     /** Empties "Next in queue" (`queued`), or the rest of the list after it. */
-    fun clear(queued: Boolean, revision: Long = queue.value.revision, entry: Long = this.entry.value, changed: () -> Unit = {}) {
+    fun clear(queued: Boolean, expected: UpNext = queue.value, changed: () -> Unit = {}) {
         // (A choice, at the tap: see [move].)
         Choices.take()
         val args = Bundle().apply {
             putBoolean("queued", queued)
-            putLong(AppCommands.CLEAR_REVISION, revision)
-            putLong(AppCommands.CLEAR_ENTRY, entry)
+            putLong(AppCommands.CLEAR_REVISION, expected.revision)
+            putLong(AppCommands.CLEAR_ENTRY, expected.currentEntry)
         }
         withController { controller ->
             val sent = controller.sendCustomCommand(AppCommands.CLEAR, args)

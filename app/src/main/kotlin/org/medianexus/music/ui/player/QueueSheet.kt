@@ -144,7 +144,6 @@ private fun QueueList() {
     val remote = snapshot?.remote?.takeIf { !oneHost || steering }
     val localQueue by player.queue.collectAsStateWithLifecycle()
     val localSong by player.song.collectAsStateWithLifecycle()
-    val localEntry by player.entry.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
     val upNext = if (steering) remote?.queue ?: org.medianexus.music.playback.UpNext() else localQueue
     val song = if (steering) remote?.song else localSong
@@ -203,17 +202,16 @@ private fun QueueList() {
         val manual = expected.totalQueuedAhead
         val count = manual?.let { if (queued) it else expected.total - it }
         if (count != null && count <= 0) return
-        val entry = localEntry
         val link = ui.graph.phoneLink
         val device = snapshot?.steering ?: host?.hostName.orEmpty()
         ui.ask(ConfirmWords.queue(queued, count)) {
             val latest = link?.state?.value
             val another = if (oneHost) link?.host?.value?.another == true else latest?.steering != null
             if (captured == null) {
-                if (another || player.queue.value != expected || player.entry.value != entry) {
+                if (another || player.queue.value != expected) {
                     ui.toast(ConfirmWords.queueChanged())
                 } else {
-                    player.clear(queued, expected.revision, entry) { ui.toast(ConfirmWords.queueChanged()) }
+                    player.clear(queued, expected) { ui.toast(ConfirmWords.queueChanged()) }
                 }
             } else {
                 val view = latest?.remote
