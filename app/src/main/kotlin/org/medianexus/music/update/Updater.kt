@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +51,7 @@ class Updater(
     /** The lock between the last look and whatever makes it the wrong moment ([InstallGate]). */
     private val gate: InstallGate = InstallGate(),
     private val reconcileScope: CoroutineScope = scope,
+    private val display: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main,
 ) {
     /** What the updater needs of the app and of Android. */
     interface AppSide {
@@ -180,6 +182,9 @@ class Updater(
 
     private val shown = MutableStateFlow(View(beta, app.installed, Status.Idle(store.kept.upToDateAt)))
     val view: StateFlow<View> = shown.asStateFlow()
+
+    private val installerWait = MutableStateFlow(false)
+    val installerUnanswered: StateFlow<Boolean> = installerWait.asStateFlow()
 
     private val asking = MutableStateFlow<Question?>(null)
     val questions: StateFlow<Question?> = asking.asStateFlow()
@@ -596,7 +601,7 @@ class Updater(
         current = next
         val mine = attempt ?: return
         if (next == null || mine.offer != next.offer || !mine.authorises(next.asset.digest, next.asset.size)) {
-            if (mine.ending == null) mine.ending = Attempt.End.Retry
+            if (mine.ending == null) mine.ending = Attempt.End.Retry()
             mine.state = Attempt.State.ENDING
         }
     }
@@ -850,7 +855,13 @@ class Updater(
                 val held = if (asked) decision.why else null
                 if (asked && decision.why != Moment.Why.ON_SCREEN) note("Update now: waits (${decision.why.name.lowercase().replace('_', ' ')})")
                 asked = false
-                set(Status.Ready(shownVersion.version, shownVersion.beta, if (awaiting && decision.why != Moment.Why.SOUNDING && decision.why != Moment.Why.IN_CAR) Moment.Why.NEEDS_CONFIRMING else decision.why), heldBy = held)
+                val reason = when {
+                    awaiting && decision.why != Moment.Why.SOUNDING && decision.why != Moment.Why.IN_CAR -> Moment.Why.NEEDS_CONFIRMING
+                    (decision.why == Moment.Why.CAR_UNKNOWN || decision.why == Moment.Why.ON_SCREEN) &&
+                        displayedCarHold() != null -> Moment.Why.IN_CAR
+                    else -> decision.why
+                }
+                set(Status.Ready(shownVersion.version, shownVersion.beta, reason), heldBy = held)
                 // Asked again when what holds it back may have gone, while the app runs. What
                 // the app is told of by itself (the music as the player reports it, the car's
                 // broadcast, the screens) asks again when it changes; the rest is looked at
@@ -882,7 +893,7 @@ class Updater(
     }
 
     /** End once, retaining the attempt while a worker or an Android session can still own it. */
-    private fun end(mine: Attempt, why: String, result: Attempt.End = Attempt.End.Retry, gone: Boolean = false) {
+    private fun end(mine: Attempt, why: String, result: Attempt.End = Attempt.End.Retry(), gone: Boolean = false) {
         val ended = gate.locked {
             if (attempt !== mine) return@locked false
             if (mine.ending == null || result == Attempt.End.Installed) mine.ending = result
@@ -924,12 +935,16 @@ class Updater(
                 blocked = true
                 if (now?.offer == mine.offer) set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.DECLINED), Trouble.Install(outcome.status))
             }
-            Attempt.End.Retry -> again()
+            is Attempt.End.Retry -> again(outcome.reason)
             else -> Unit
         }
     }
 
-    private fun again() {
+    // A final-look veto remains visible across a Ready refresh while the controller is here.
+    private fun displayedCarHold(): Moment.Why? =
+        (shown.value.status as? Status.Ready)?.why?.takeIf { it == Moment.Why.IN_CAR && CarControllers.isConnected }
+
+    private fun again(reason: Moment.Why? = displayedCarHold()) {
         val now = current ?: return
         if (attempt != null) return
         val ready = store.kept.ready
@@ -937,7 +952,7 @@ class Updater(
             fetch(force = false)
             return
         }
-        set(Status.Ready(now.offer.version, now.offer.beta, sessionHold), heldBy = null)
+        set(Status.Ready(now.offer.version, now.offer.beta, sessionHold ?: reason), heldBy = null)
         if (sessionHold == null) later(if (asked) 0 else BUSY_RECHECK_MS)
     }
 
@@ -985,7 +1000,16 @@ class Updater(
         fun stillHere() = attempt === mine && mine?.state == state && mine?.session == session
         reconciling = true
         try {
-            val held = withContext(io) { runCatching { app.sessions() }.getOrNull() }
+            val endingSession = session?.takeIf { state == Attempt.State.ENDING && it >= 0 && mine?.sessionGone == false }
+            if (endingSession != null) {
+                // Ask directly before listing. The list or a terminal reply still owns release.
+                installerCall { runCatching { app.abandon(endingSession) } }
+                if (!stillHere()) {
+                    scheduleReconcile()
+                    return false
+                }
+            }
+            val held = installerCall { runCatching { app.sessions() }.getOrNull() }
             if (!stillHere()) {
                 scheduleReconcile()
                 return false
@@ -997,8 +1021,8 @@ class Updater(
             }
             val possible = held.toMutableSet()
             for (id in held) {
-                if (id == session && state != Attempt.State.ENDING) continue
-                val kept = withContext(io) { runCatching { app.abandon(id) }.getOrDefault(true) }
+                if (id == session) continue
+                val kept = installerCall { runCatching { app.abandon(id) }.getOrDefault(true) }
                 if (!stillHere()) {
                     scheduleReconcile()
                     return false
@@ -1058,7 +1082,7 @@ class Updater(
                 set(Status.Idle(store.kept.upToDateAt))
                 return
             }
-            val refusal = withContext(io) {
+            val refusal = installerCall {
                 (if (file.isFile) verify(file, now, now.offer) else Verdict.Refusal.SIZE).also { app.windowDelayMs().takeIf { it > 0 }?.let { Thread.sleep(it) } }
             }
             if (mine.state == Attempt.State.ENDING || mine.state == Attempt.State.ENDED) return
@@ -1075,7 +1099,7 @@ class Updater(
             noteNow("Update: installing ${now.offer.version} (${if (byHand) "Update now" else "by itself"})")
             set(Status.Installing(now.offer.version), trouble = null, heldBy = null)
             gate.locked { mine.state = Attempt.State.COPYING }
-            val outcome = withContext(io) {
+            val outcome = installerCall {
                 app.commit(file, ready.sha256, opened = { session ->
                     gate.locked { mine.session = session }
                     store.change { it.copy(installing = UpdateStore.Installing(mine.version, app.installed, clock(), byHand, session, mine.sha256)) }
@@ -1084,7 +1108,7 @@ class Updater(
                     mine.committedAt = elapsed() / 1_000_000
                 }) { slow ->
                     lastCar = slow.car
-                    lastLook(mine, slow)
+                    lastLook(mine, slow, atCommit = true)
                 }
             }
             if (mine.state == Attempt.State.ENDING || mine.state == Attempt.State.ENDED) return
@@ -1094,7 +1118,10 @@ class Updater(
                     if (gate.playWaited) note("Update: a Play arrived while the gate was held; it was carried out after")
                     scheduleReconcile()
                 }
-                is Committed.NotNow -> end(mine, "Update: not installed after all: ${outcome.why} (looked again before handing it to Android)")
+                is Committed.NotNow -> {
+                    val reason = Moment.Why.IN_CAR.takeIf { outcome.why == CAR_CONTROLLER_VETO }
+                    end(mine, "Update: not installed after all: ${outcome.why} (looked again before handing it to Android)", Attempt.End.Retry(reason))
+                }
                 Committed.NotTheBytes -> {
                     if (current === now) {
                         dropReady()
@@ -1127,11 +1154,12 @@ class Updater(
      * installer's thread, the last time under the gate ([InstallGate]): it reads only what is
      * held in memory, and `slow`, read before.
      */
-    private fun lastLook(mine: Attempt, slow: Slow): String? {
+    private fun lastLook(mine: Attempt, slow: Slow, atCommit: Boolean = false): String? {
         if (attempt !== mine || mine.state == Attempt.State.ENDING || mine.state == Attempt.State.ENDED) return "the attempt was ended"
         val now = current ?: return "no longer offered"
         if (now.offer != mine.offer || !mine.authorises(now.asset.digest, now.asset.size)) return "a different file is now offered for ${mine.version}"
         if (!offers.allowed(mine.offer, beta)) return "no longer allowed on ${channel(beta)}"
+        if (atCommit && CarControllers.isConnected) return CAR_CONTROLLER_VETO
         val quick = app.quick()
         val reported = around
         val car = slow.car == Car.CONNECTED || quick.car || reported?.car == true
@@ -1148,12 +1176,31 @@ class Updater(
         return if (slow.car == Car.CONNECTED) "$why (Android Auto's broadcast had ${if (reported?.car == true) "" else "not "}reached the app)" else why
     }
 
+    /** Display only. A late installer call keeps running and retains its ownership. */
+    private suspend fun <T> installerCall(call: () -> T): T {
+        val message = scope.launch(display) {
+            delay(60_000)
+            installerWait.value = true
+            try {
+                awaitCancellation()
+            } finally {
+                installerWait.value = false
+            }
+        }
+        return try {
+            withContext(io) { call() }
+        } finally {
+            message.cancel()
+        }
+    }
+
     private fun channel(beta: Boolean) = if (beta) "Beta" else "Stable"
 
     /** A time as Diagnostics writes it: hours and minutes, UTC (nothing personal). */
     private fun clockTime(ms: Long): String = java.time.Instant.ofEpochMilli(ms).toString().substring(11, 16) + " UTC"
 
     companion object {
+        private const val CAR_CONTROLLER_VETO = "in car (playback controller connected)"
         /** A check when the app comes to the front this long after the last. */
         const val RECHECK_MS = 6 * 60 * 60_000L
         /** Room left on the phone beyond the file itself. */

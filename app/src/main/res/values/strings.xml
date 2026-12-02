@@ -873,6 +873,7 @@
     <string name="update_held_car_unknown">Waiting to install: can’t tell whether the phone is connected to a car.</string>
     <string name="update_session_held">Waiting for Android to release an earlier install. Update now tries again.</string>
     <string name="update_sessions_unknown">Waiting to install: Android hasn’t answered about earlier installs.</string>
+    <string name="update_installer_unanswered">Android hasn’t answered about the update. Close and reopen Nexus Music to try again.</string>
     <string name="update_held_downloading">It installs once the songs downloading now are done.</string>
     <string name="update_held_writing">It installs in a moment, once what is being saved is saved.</string>
     <string name="update_held_permission">Nexus Music isn\'t allowed to install apps. Update now asks again.</string>

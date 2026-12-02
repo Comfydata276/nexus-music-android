@@ -113,6 +113,7 @@ class UpdaterTest {
         var slowReads = 0
         var modelSessions = false
         var listingFails = false
+        var beforeListing: (() -> Unit)? = null
         var mostHeld = 0
         var afterCommit: (() -> Unit)? = null
         var beforeRecord: (() -> Unit)? = null
@@ -159,6 +160,7 @@ class UpdaterTest {
             return Updater.Committed.Done(id, 0)
         }
         override fun sessions(): List<Int> {
+            beforeListing?.invoke()
             if (listingFails) throw java.io.IOException("The installer did not answer")
             return synchronized(held) { held.toList() }
         }
@@ -189,7 +191,14 @@ class UpdaterTest {
     @After
     fun close() = made.forEach { it.close() }
 
-    private fun TestScope.updater(github: GitHub, phone: Phone, store: File = File(temp.root, "state.json"), folder: File = File(temp.root, "update"), scope: kotlinx.coroutines.CoroutineScope = this): Updater {
+    private fun TestScope.updater(
+        github: GitHub,
+        phone: Phone,
+        store: File = File(temp.root, "state.json"),
+        folder: File = File(temp.root, "update"),
+        scope: kotlinx.coroutines.CoroutineScope = this,
+        io: kotlinx.coroutines.CoroutineDispatcher = StandardTestDispatcher(testScheduler),
+    ): Updater {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val offers = CoreOffers().also { made += it }
         val gate = phone.gate ?: InstallGate { testScheduler.currentTime }.also { phone.gate = it }
@@ -199,7 +208,7 @@ class UpdaterTest {
             scope = scope, clock = { testScheduler.currentTime + 1_700_000_000_000 }, elapsed = { testScheduler.currentTime * 1_000_000 },
             // (The check and the copy on a dispatcher of their own, as on the phone: whatever is
             // asked of the updater meanwhile runs between, as the review of P41 asked.)
-            note = { notes += it }, reconcileScope = backgroundScope, io = StandardTestDispatcher(testScheduler), confined = dispatcher,
+            note = { notes += it }, reconcileScope = backgroundScope, io = io, confined = dispatcher, display = dispatcher,
         )
     }
 
@@ -1199,7 +1208,7 @@ class UpdaterTest {
         val updater = Updater(
             rules = Answers(), offers = CoreOffers().also { made += it }, source = github, store = UpdateStore(File(temp.root, "state.json")),
             folder = File(temp.root, "update"), app = phone, scope = scope, clock = { now }, note = { said += it },
-            io = kotlinx.coroutines.Dispatchers.IO, confined = confined, gate = gate,
+            io = kotlinx.coroutines.Dispatchers.IO, confined = confined, gate = gate, display = confined,
         )
         fun until(what: String, done: () -> Boolean) {
             val limit = System.nanoTime() + 20_000_000_000L
@@ -1461,6 +1470,98 @@ class UpdaterTest {
         updater.updateNow()
         advanceTimeBy(1_000)
         assertEquals(listOf(sha), phone.committedSha.toList())
+    }
+
+    @Test
+    fun round_five_car_controller_vetoes_commit_even_with_an_unreadable_provider() = runTest {
+        val phone = Phone().apply { liveOnScreen = true; liveCar = Car.UNKNOWN }
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val updater = updater(github, phone, scope = backgroundScope)
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceTimeBy(1_000)
+        val controller = Any()
+        try {
+            phone.duringCopy = { CarControllers.connected(controller) }
+            updater.updateNow()
+            advanceTimeBy(1_000)
+            assertEquals(1, phone.sessions)
+            assertTrue("a connected car vetoes the handoff", phone.committed.isEmpty())
+            assertEquals(Moment.Why.IN_CAR, (updater.view.value.status as Updater.Status.Ready).why)
+            advanceTimeBy(Updater.BUSY_RECHECK_MS)
+            assertEquals("About keeps the car reason while the controller is here",
+                Moment.Why.IN_CAR, (updater.view.value.status as Updater.Status.Ready).why)
+
+            phone.duringCopy = null
+            CarControllers.disconnected(controller)
+            updater.updateNow()
+            advanceTimeBy(1_000)
+            assertEquals(listOf(sha), phone.committedSha.toList())
+        } finally {
+            CarControllers.serviceEnded()
+        }
+    }
+
+    @Test
+    fun round_five_ending_abandons_the_known_confirmation_even_if_listing_fails() = runTest {
+        val phone = Phone()
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val updater = updater(github, phone, scope = backgroundScope)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceTimeBy(1_000)
+        val session = phone.lastSession
+        updater.installAnswered(session, Updater.STATUS_PENDING_USER_ACTION, android.content.Intent())
+        phone.liveOnScreen = true
+        updater.around(onScreenWifi)
+        advanceTimeBy(1_000)
+        assertTrue(updater.launchConfirmation(session, { true }) {})
+
+        phone.listingFails = true
+        updater.around(onScreenWifi.copy(startingPlayback = true))
+        advanceTimeBy(1_000)
+        assertEquals(listOf(session), phone.abandoned)
+        assertEquals(Moment.Why.SESSIONS_UNKNOWN, updater.view.value.sessionHold)
+        assertEquals("admission still waits for a successful list", 1, phone.sessions)
+
+        phone.listingFails = false
+        updater.around(onScreenWifi)
+        updater.inFront()
+        advanceTimeBy(1_000)
+        assertNull(updater.view.value.sessionHold)
+    }
+
+    @Test
+    fun round_five_slow_installer_call_only_shows_a_message_until_it_returns() = runTest {
+        val phone = Phone()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        phone.beforeListing = {
+            entered.countDown()
+            check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        }
+        val github = GitHub()
+        val updater = updater(github, phone, scope = backgroundScope, io = kotlinx.coroutines.Dispatchers.IO)
+        updater.start()
+        testScheduler.runCurrent()
+        try {
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            advanceTimeBy(59_999)
+            assertFalse(updater.installerUnanswered.value)
+            advanceTimeBy(2)
+            assertTrue("About has words for the call that has not answered", updater.installerUnanswered.value)
+            assertTrue(github.checks.isEmpty())
+            assertEquals(0, phone.sessions)
+        } finally {
+            release.countDown()
+        }
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while ((updater.installerUnanswered.value || github.checks.isEmpty()) && System.nanoTime() < deadline) {
+            testScheduler.runCurrent()
+            Thread.sleep(5)
+        }
+        assertFalse(updater.installerUnanswered.value)
+        assertEquals(listOf(false), github.checks)
     }
 
     @Test

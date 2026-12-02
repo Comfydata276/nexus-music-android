@@ -1045,6 +1045,7 @@ class PlaybackService : MediaLibraryService() {
         save()
         scope.cancel()
         session.release()
+        org.medianexus.music.update.CarControllers.serviceEnded()
         if (::graph.isInitialized) graph.car?.controllersGone()
         player.release()
         exo.release()
@@ -2818,7 +2819,10 @@ class PlaybackService : MediaLibraryService() {
             // One-host mode: until Android Auto has answered whether the phone is in the car,
             // its controller connected here counts as the car (design D2 4.9). Here and not
             // after connecting: Media3 tells nothing after a car's browser has connected.
-            if (CarPresence.isAndroidAuto(controller.packageName)) graph.car?.controller(controller, true)
+            if (CarPresence.isAndroidAuto(controller.packageName)) {
+                org.medianexus.music.update.CarControllers.connected(controller)
+                graph.car?.controller(controller, true)
+            }
             if (graph.phoneLink != null) checkedCallers[controller] = caller
             // An app the person allowed in Settings gets what a headset gets, and it is
             // narrowed here, for this controller alone: transport and what is playing. No
@@ -3316,6 +3320,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            org.medianexus.music.update.CarControllers.disconnected(controller)
             graph.car?.controller(controller, false)
             forgetPermission(controller)
             requests.gone(controller)

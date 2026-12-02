@@ -19,6 +19,7 @@ import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.graph
 import org.medianexus.music.net.Song
+import org.medianexus.music.update.CarControllers
 import org.medianexus.music.update.InstallGate
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -41,6 +42,7 @@ class PendingPlayTest {
     private lateinit var service: PlaybackService
     private lateinit var inside: PlaybackService.Inside
     private lateinit var controller: MediaController
+    private var serviceEnded = false
     private val server = StandInServer()
     private val gate = InstallGate.app
 
@@ -80,7 +82,7 @@ class PendingPlayTest {
     @After
     fun stop() {
         controller.release()
-        service.onDestroy()
+        if (!serviceEnded) service.onDestroy()
         settle()
         server.stop()
     }
@@ -94,6 +96,24 @@ class PendingPlayTest {
             check(System.nanoTime() < limit) { "$what: not within thirty seconds" }
             Thread.sleep(5)
         }
+    }
+
+    @Test
+    fun round_five_service_tracks_the_car_controller_until_disconnect_or_destroy() {
+        val car = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            CarPresence.ANDROID_AUTO, 4_322, 10_125, MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, true, Bundle.EMPTY, true,
+        )
+        shadowOf(app.packageManager).setPackagesForUid(10125, CarPresence.ANDROID_AUTO)
+        assertTrue(inside.callback.onConnect(inside.session, car).isAccepted)
+        assertTrue("the updater sees the accepted car controller", CarControllers.isConnected)
+        inside.callback.onDisconnected(inside.session, car)
+        assertFalse(CarControllers.isConnected)
+        assertTrue(inside.callback.onConnect(inside.session, car).isAccepted)
+        assertTrue(CarControllers.isConnected)
+
+        serviceEnded = true
+        service.onDestroy()
+        assertFalse("a controller left connected cannot outlive the service", CarControllers.isConnected)
     }
 
     @Test

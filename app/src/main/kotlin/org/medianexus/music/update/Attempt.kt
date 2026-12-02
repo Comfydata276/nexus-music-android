@@ -67,7 +67,7 @@ class Attempt(
     var ending: End? = null
 
     sealed interface End {
-        data object Retry : End
+        data class Retry(val reason: Moment.Why? = null) : End
         data class Failed(val status: Int = -1) : End
         data object Refused : End
         data object Installed : End

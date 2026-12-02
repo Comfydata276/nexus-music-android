@@ -31,9 +31,11 @@ import org.medianexus.music.ui.parts.TextButton
 @Composable
 internal fun UpdateRows(updater: Updater) {
     val view by updater.view.collectAsStateWithLifecycle()
+    val installerUnanswered by updater.installerUnanswered.collectAsStateWithLifecycle()
     val status = view.status
     val words = buildList {
         add(statusWords(status))
+        if (installerUnanswered) add(stringResource(R.string.update_installer_unanswered))
         (view.sessionHold ?: view.heldBy)?.let { add(heldWords(it)) }
         if (status is Updater.Status.Ready && view.heldBy == null && view.sessionHold == null) {
             add(stringResource(when (status.why) {
