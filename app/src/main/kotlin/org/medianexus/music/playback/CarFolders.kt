@@ -165,10 +165,18 @@ object CarFolders {
         if (entry.group.isNotEmpty()) extras += key(51) + 4 + utf16(entry.group)
         if (entry.inside != null && entry.browsable) extras += key(49) + 8 + key(48) + 8
         if (entry.style != null) extras += key(51) + 8
+        // The car's own actions on it (custom browse actions): Media3 writes their ids once,
+        // as a list of strings under this key (LegacyConversions.convertToMediaDescription-
+        // Compat), for every car. A folder that does not fit arrives cut short with no way to
+        // the rest (P37 round 2, the car check).
+        if (entry.actions.isNotEmpty()) extras += key(ACTIONS_KEY.length) + 8 + entry.actions.sumOf { 4 + utf16(it) }
         total += extras
         total += 4 // no media address
         return total + total / 10
     }
+
+    /** The key a car reads an item's actions under. */
+    private const val ACTIONS_KEY = "androidx.media.utils.extras.CUSTOM_BROWSER_ACTION_ID_LIST"
 
     /** `androidx.media3.session.legacy.MediaBrowserCompat$MediaItem`, as a parcel names it. */
     private val CLASS_NAME = utf16Chars(59)

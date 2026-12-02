@@ -126,22 +126,35 @@ private fun CollectionMenu(target: Collection, choose: (() -> Unit) -> Unit) {
     val songs: suspend () -> List<Song>? = { page?.songs ?: ui.songsOf(target) }
     // The music went elsewhere while the songs were looked up: nothing done, and said.
     val moved = { ui.toast(res.getString(R.string.moved_while_looking_up)) }
+    // Not from its page (a tile's menu): a playlist in the order chosen for it, as its page,
+    // the car and every other start of it have it (ListOrder; P37 round 2). From its page, the
+    // page's own order already.
+    val key = target.key.orEmpty()
+    val view = org.medianexus.music.library.ListView.following(key, settings.lists[key], "")
+    val order = { list: List<Song> -> org.medianexus.music.library.ListOrder.places(list, view, { ui.account?.addedDates(key, it) ?: LongArray(it.size) }) }
+    // (Sorted with the lookup, off the main thread: a list can be thousands of songs.)
+    val inOrder: suspend () -> List<Song>? = { page?.songs ?: songs()?.let { list -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { order(list)?.map { list[it] } } ?: list } }
     Entry(R.drawable.ic_play_fill, stringResource(R.string.play)) {
         choose {
             if (page != null) page.play()
-            else ui.player.afterLookup(ui.graph.scope, songs, moved) { ui.play(it, 0, target.title, target.key.orEmpty(), anyStart = true) }
+            else {
+                var shown: IntArray? = null
+                ui.player.afterLookup(ui.graph.scope, { songs()?.also { list -> shown = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { order(list) } } }, moved) { list ->
+                    ui.play(list, shown?.firstOrNull() ?: 0, target.title, key, anyStart = true, view = view, shown = shown)
+                }
+            }
         }
     }
     Entry(R.drawable.ic_list_start, stringResource(R.string.play_next)) {
         choose {
-            ui.player.afterLookup(ui.graph.scope, songs, moved) {
+            ui.player.afterLookup(ui.graph.scope, inOrder, moved) {
                 if (ui.player.playNext(it)) ui.toast(res.getString(R.string.playing_next))
             }
         }
     }
     Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) {
         choose {
-            ui.player.afterLookup(ui.graph.scope, songs, moved) {
+            ui.player.afterLookup(ui.graph.scope, inOrder, moved) {
                 if (ui.player.addToQueue(it)) ui.toast(res.getString(R.string.added_to_queue))
             }
         }

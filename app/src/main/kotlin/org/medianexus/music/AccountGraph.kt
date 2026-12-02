@@ -444,22 +444,8 @@ class AccountGraph(
      * joined the library, the nearest thing the server knows; Liked songs, when each was
      * liked; the Songs page, the day each joined the library.
      */
-    fun addedDates(key: String, songs: List<org.medianexus.music.net.Song>): LongArray {
-        val parse = org.medianexus.music.library.Arrange::parseTime
-        val day = { song: org.medianexus.music.net.Song -> org.medianexus.music.library.Arrange.dayStart(parse(song.created)) }
-        return when {
-            key.startsWith("playlist:") -> {
-                val noted = added.dates(key.removePrefix("playlist:"), songs)
-                LongArray(songs.size) { if (noted[it] > 0) noted[it] else day(songs[it]) }
-            }
-            key == "liked" -> LongArray(songs.size) { parse(songs[it].starred) }
-            // (The Songs page's list is places in the copy: read without making each a song.)
-            key == Library.SONGS && songs is org.medianexus.music.library.PlacedSongs ->
-                LongArray(songs.size) { org.medianexus.music.library.Arrange.dayStart(songs.createdSeconds(it)) }
-            key == Library.SONGS -> LongArray(songs.size) { day(songs[it]) }
-            else -> LongArray(songs.size)
-        }
-    }
+    fun addedDates(key: String, songs: List<org.medianexus.music.net.Song>): LongArray =
+        org.medianexus.music.library.ListOrder.dates(key, songs) { id, list -> added.dates(id, list) }
 
     /** The files the play queue is saved in, with the account's own data. What the player
      *  does with them belongs to the playback service, each time one is made (`KeptQueue`):
