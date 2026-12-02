@@ -233,7 +233,7 @@ How it is built (M1a):
 - **Apps the person allows** (`ControlApps`; Settings, Playback, "Apps that can control
   playback"; from 0.5.1). A fourth way in, for an app that is none of the three above: a
   watch's companion on the phone, which connects with a Media3 controller as any app might.
-  The first person to run the app on his own phone had his Galaxy Watch refused eleven
+  The first person to run the app on his own phone had his watch refused eleven
   times, and Diagnostics could not even say what it was signed with.
   - **Why it could not be named.** Media3 1.11.1 lets a controller that connects straight
     to the session (not through the service) reach `onConnect` when `getPackagesForUid`
@@ -2961,7 +2961,7 @@ How it is built (M1b):
   out and back in), so on his Wi-Fi Lidarr's name led to 192.168.x; his music server's name
   led elsewhere, so the app had never been allowed to reach the home network; every check
   timed out after 8 s, and the trade after the browser's return did too. On mobile data, and
-  on devbox (whose resolver gives Cloudflare's addresses), it worked; the stand-in walks
+  on the build machine (whose resolver gives Cloudflare's addresses), it worked; the stand-in walks
   always had a local music server, so the permission was already given. **Nothing is judged
   while the permission is held, before Android 17, or in offline mode** (no look-up at all:
   0.6.2's way, and offline mode's own sentence). Otherwise **a name is judged by where it
@@ -3004,7 +3004,7 @@ How it is built (M1b):
   with the permission held, where both buttons simply check; two failures written at the
   same instant can leave two "last failed" lines, and 200 later diagnostics entries can push
   the failure line out. **Walks of requests must include
-  the shape "music server not local, Lidarr local, permission not held"**, and devbox's
+  the shape "music server not local, Lidarr local, permission not held"**, and the build machine's
   resolver does not see what a home's Wi-Fi does.
 - **What the server said** when it refused something the car asked for (`Graph.refusals`) is
   shown where the phone shows a playback error, on Now Playing and the mini player, until

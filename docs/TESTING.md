@@ -234,11 +234,11 @@ scripts/emu start --wipe          # factory reset
 ```
 
 The phone is Android 17 because that is what a current flagship runs and what the app
-targets. Its screen is 1080 x 2340 at 450 dpi, which is a Galaxy S Ultra at its default
-display setting (384dp wide); the panel's full resolution would cost the emulator's
+targets. Its screen is 1080 x 2340 at 450 dpi, which is a large current phone at its
+default display setting (384dp wide); the panel's full resolution would cost the emulator's
 software renderer nearly twice the work and show nothing more about layout. `phone36` is
-the same phone on Android 16 (its second quarterly release, API 36.1, which is what One UI
-8.5 is built on): the first phone the app goes onto, a Galaxy S26 Ultra, shipped with it.
+the same phone on Android 16 (its second quarterly release, API 36.1): the owner's phone, a
+Samsung phone, shipped with it.
 Android's rules for starting playback differ between 16 and 17 (see `docs/DESIGN.md`,
 "Starting playback"), so the car check and the cold starts are run on both. The "Google
 APIs" image is used rather than the "Google Play" one: it is the same system, adb can
