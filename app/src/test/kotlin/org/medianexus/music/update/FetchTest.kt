@@ -106,6 +106,18 @@ class FetchTest {
         assertEquals(Verdict.Refusal.SIZE, (got as Fetched.Failed).refusal)
     }
 
+    /** Walk 7's fault: the server closed the kept connection after its last answer; the next
+     *  check must go out on a new one, not fail. */
+    @Test
+    fun a_connection_the_server_closed_meanwhile_is_not_a_failed_check() = runBlocking {
+        site.enqueue(MockResponse.Builder().code(200).body("[]").build())
+        assertEquals(Fetched.Ok(emptyList<Listed>()), source.details(beta = true))
+        site.enqueue(MockResponse.Builder().code(200).body("[]").onResponseEnd(mockwebserver3.SocketEffect.ShutdownConnection).build())
+        assertEquals(Fetched.Ok(emptyList<Listed>()), source.details(beta = true))
+        site.enqueue(MockResponse.Builder().code(200).body("[]").build())
+        assertEquals(Fetched.Ok(emptyList<Listed>()), source.details(beta = true))
+    }
+
     @Test
     fun a_failed_status_is_said_with_its_number() = runBlocking {
         site.enqueue(MockResponse.Builder().code(503).build())
