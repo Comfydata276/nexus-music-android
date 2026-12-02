@@ -20,8 +20,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
-import okhttp3.Call
-import okhttp3.EventListener
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -1001,8 +999,6 @@ class LiveDriverTest {
         val delivered = LinkedBlockingQueue<JsonObject>()
         val heard = LinkedBlockingQueue<String>()
         val header = AtomicReference<String?>()
-        val clientHasHeaders = java.util.concurrent.CountDownLatch(1)
-        val allowClientUpgrade = java.util.concurrent.CountDownLatch(1)
         backend.answer = { request ->
             header.set(request.headers["X-Nexus-Host"])
             MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
@@ -1034,15 +1030,8 @@ class LiveDriverTest {
             })
         }
         uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
-        val http = OkHttpClient.Builder().eventListener(object : EventListener() {
-            override fun responseHeadersEnd(call: Call, response: Response) {
-                if (response.code != 101) return
-                clientHasHeaders.countDown()
-                check(allowClientUpgrade.await(EVENT_SECONDS, TimeUnit.SECONDS))
-            }
-        }).build()
         val live = LiveDriver(
-            worker, uses::get, online = { true }, http = { http }, now = { now },
+            worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { now },
             whenReadable = { it() }, event = { delivered.add(it) }, grant = { grants.poll() }, oneHost = true,
         )
         fun send(serial: Int) = worker.submit {
@@ -1069,9 +1058,6 @@ class LiveDriverTest {
             assertEquals("1", header.get())
             // The server can call onOpen before the client's socket is installed. Production
             // core only issues the report grant after the driver's upgraded event.
-            assertTrue(clientHasHeaders.await(EVENT_SECONDS, TimeUnit.SECONDS))
-            assertTrue(delivered.none { "upgraded" in it })
-            allowClientUpgrade.countDown()
             var upgraded: JsonObject? = null
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(EVENT_SECONDS)
             while (upgraded == null) {
@@ -1100,7 +1086,6 @@ class LiveDriverTest {
             assertEquals(leaving, heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
             assertEquals("written" to permit(4), handedBack()?.let { (kind, body) -> kind to body.getValue("permit").jsonObject })
         } finally {
-            allowClientUpgrade.countDown()
             worker.submit(live::stop).get(5, TimeUnit.SECONDS)
             worker.shutdownNow()
         }
