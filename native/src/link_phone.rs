@@ -2489,6 +2489,28 @@ mod tests {
             assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
         }
 
+        #[test]
+        fn in_the_held_view_a_press_from_outside_the_apps_screens_acts_here() {
+            // P38 (C3b, the lead's rule of 2 Dec): the PC was the host and this phone's own line
+            // is down (the held view). A press from outside the app's own screens (the
+            // notification, the system, a headset, the car, an assistant) acts on the phone's
+            // own player; the app's own transport is disabled, as on Windows; a song chosen in
+            // the app starts here.
+            let mut phone = phone();
+            let app = |table: [[u8; INPUTS.len()]; ORIGINS.len()], input: usize| table[0][input];
+            phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
+            assert_eq!(app(host_actions(&phone.device, false, false), 0), 1, "with the line up, Play works the host");
+            // (The own line closes: core holds the view for the server's ten seconds.)
+            phone.device.host_heard(Heard::Closed(LINE), 300);
+            let held = host_actions(&phone.device, false, false);
+            assert_eq!(app(held, 0), 4, "the app's Play is disabled in the held view");
+            assert_eq!(app(held, 3), 4, "the app's Next is disabled in the held view");
+            assert_eq!(app(held, 5), 0, "a song chosen in the app starts here");
+            for origin in 1..ORIGINS.len() {
+                assert_eq!(held[origin], [0; INPUTS.len()], "{:?} acts on the phone's own player in the held view", ORIGINS[origin]);
+            }
+        }
+
         fn car(phone: &mut Phone, connected: bool, at_ms: u64, changes: u64, now_ms: u64) {
             phone.car(CarSeen { connected, at_ms, changes }, now_ms);
         }
