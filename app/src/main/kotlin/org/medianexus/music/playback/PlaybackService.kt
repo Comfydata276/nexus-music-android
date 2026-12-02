@@ -2171,10 +2171,12 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             linkSide?.publishSteered()
-            if (playWhenReady || reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) forgetSteeredPause()
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
             graph.playing = playWhenReady
+            // Publish ordinary eligibility before clearing the paused term, so the line
+            // has uninterrupted eligibility when this Play itself came from the peer.
+            if (playWhenReady || reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) forgetSteeredPause()
             graph.recording.diagnostics.playing(playWhenReady)
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 listening.pause(entryOf(exo.currentMediaItem), exo.currentPosition)

@@ -157,6 +157,7 @@ internal class LiveDriver(
             pausedServiceCheck?.cancel(false)
             pausedServiceCheck = null
         } else if (pausedServiceCheck == null) {
+            val foreground = attempt.pausedByPeer.get() ?: return
             pausedServiceCheck = worker.schedule({
                 pausedServiceCheck = null
                 if (attempt.keepsSteeredPause(use())) {
@@ -164,7 +165,7 @@ internal class LiveDriver(
                 } else {
                     // Drop this socket before the next core turn. Otherwise its peer can
                     // keep asking until the server's silence timeout after the service exits.
-                    if (active === attempt && !allowed(attempt)) {
+                    if (active === attempt && !foreground() && !allowed(attempt)) {
                         LinkTrace.stamp("closing the line at the end of the peer pause")
                         attempt.line.cancel()
                     }
