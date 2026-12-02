@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Builds a beta of the phone app from this branch and publishes it on GitHub as a PRE-release
+# of this repository. Phones on the Beta update channel update to it by themselves (update/);
+# phones on Stable never see it. It never makes a full release.
+#
+#   scripts/release-beta [--dry-run] <version> <file with release notes>
+#
+#   <version>   three plain numbers, each below 1000 (0.9.1), above every version published
+#               so far (releases and betas alike); its versionCode is made from it
+#               (app/build.gradle.kts), so the app and Android compare it the same way.
+#   --dry-run   makes every check that needs no build, says what it would build and publish,
+#               and stops.
+#
+# Commit and push this branch first: the beta is built in its own checkout of the pushed commit
+# (build/release-beta-checkout, kept between runs), never from files that may be edited. It is
+# built with the project's signing key (NEXUS_SIGN=1, which hands the key to the build: this
+# script never reads it), through the build queue (build-turn), and must be signed by the same
+# certificate as the last build delivered (RELEASE_SIGNER_REFERENCE, by default
+# ~/.cache/nexus-music-android/deliver/NexusMusic-Android-0.8.0-test10.apk), or no phone could
+# take it as an update. One-host linking stays OFF in a beta built here: a build with it on is
+# refused.
+#
+# For testing this script without GitHub (the rig's stand-in, P41): RELEASE_STAND_IN=<the
+# stand-in's admin address> and RELEASE_REMOTE=<a local git remote>. The releases are then
+# listed, and published, at the stand-in, and the tag pushed to that remote; nothing goes to
+# GitHub.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$(pwd)"
+fail() { echo "release-beta: $*" >&2; exit 1; }
+usage="scripts/release-beta [--dry-run] <version> <notes file>"
+dry=""
+if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
+[ $# -eq 2 ] || fail "Usage: $usage"
+version="$1"
+notes="$2"
+case "$version" in -*) fail "Give the version and the notes file after the options. Usage: $usage" ;; esac
+[[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] \
+  || fail "The version ($version) isn't three plain numbers each below 1000, so the updater would pass it over."
+code=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} ))
+[ -f "$notes" ] && [ -s "$notes" ] || fail "Give a file with the release notes. Usage: $usage"
+notes="$(realpath "$notes")"
+tag="v$version"
+apk_name="NexusMusic-Android-$version.apk"
+build_tools=/sdk/build-tools/37.0.0
+export NEXUS_SLICE="${NEXUS_SLICE:-release}"
+
+# The one repository the phone updates from (the core's project for the phone, update/Rules.kt):
+# every check and the publish go to it, whatever gh's own default or GH_REPO say.
+repo="Comfydata276/nexus-music-android"
+remote="${RELEASE_REMOTE:-origin}"
+stand_in="${RELEASE_STAND_IN:-}"
+if [ -n "$stand_in" ]; then
+  case "$stand_in" in http://127.0.0.1:*|http://localhost:*) ;; *) fail "RELEASE_STAND_IN is the stand-in's admin address on this machine (http://127.0.0.1:<port>), not $stand_in." ;; esac
+  [ "$remote" != origin ] || fail "With RELEASE_STAND_IN, RELEASE_REMOTE names a local remote for the tag: never origin."
+  where="$(git remote get-url "$remote" 2>/dev/null || echo "$remote")"
+  case "$where" in /*|file://*) ;; *) fail "RELEASE_REMOTE ($where) must be a local path while testing against the stand-in." ;; esac
+else
+  origin="$(git config --get remote.origin.url || true)"
+  case "$origin" in
+    "https://github.com/$repo" | "https://github.com/$repo.git" | "git@github.com:$repo" | "git@github.com:$repo.git" \
+      | "ssh://git@github.com/$repo" | "ssh://git@github.com/$repo.git") ;;
+    *) fail "This checkout's origin is ${origin:-not set}, not github.com/$repo, where the app looks for updates." ;;
+  esac
+  export GH_REPO="$repo" GH_HOST=github.com
+fi
+
+[ -z "$(git status --porcelain)" ] || fail "There are uncommitted changes. Commit them before releasing."
+branch="$(git symbolic-ref --quiet --short HEAD)" || fail "This checkout isn't on a branch. Check out the branch the beta is built from."
+commit="$(git rev-parse HEAD)"
+
+# One-host linking is off in a beta from here, and the updater in: either the other way is refused.
+for property in nexusOneHost nexusUpdater nexusChannel versionName versionCode; do
+  if git show "$commit:gradle.properties" 2>/dev/null | grep -q "^[[:space:]]*$property[[:space:]]*="; then
+    fail "gradle.properties sets $property; a beta is built with this script's own. Remove it."
+  fi
+  env | grep -q "^ORG_GRADLE_PROJECT_$property=" && fail "ORG_GRADLE_PROJECT_$property is set in the environment; unset it."
+done
+[ -z "${NEXUS_CORE_LOCAL:-}" ] || fail "NEXUS_CORE_LOCAL is set: a beta is built from the core at its pinned commit. Unset it."
+
+# The branch itself (refs/heads/), never a tag of the same name.
+heads="$(git ls-remote "$remote" "refs/heads/$branch")" || fail "Couldn't ask $remote for its branches. Nothing was published."
+pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }' <<<"$heads")"
+[ -n "$pushed" ] || fail "Branch $branch isn't on $remote. Push it before releasing."
+[ "$pushed" = "$commit" ] || fail "This commit isn't what's on $remote's $branch branch. Push it before releasing."
+
+remote_tag() {
+  local found
+  found="$(git ls-remote "$remote" "refs/tags/$tag")" || fail "Couldn't ask $remote for its tags. Nothing was published."
+  awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' <<<"$found"
+}
+# Every tag published (drafts aside), as the app reads versions.
+published() {
+  if [ -n "$stand_in" ]; then
+    curl -fsS "$stand_in/repos/$repo/releases?per_page=100" | python3 -I -c 'import json,sys; [print(r["tag_name"]) for r in json.load(sys.stdin) if not r.get("draft")]'
+  else
+    gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name'
+  fi
+}
+tags="$(published)" || fail "Couldn't list the releases. Nothing was published."
+grep -qx "$tag" <<<"$tags" && fail "Version $version is already released. Give a higher version."
+[ -z "$(remote_tag)" ] || fail "Version $version already has a tag on $remote. Give a higher version."
+above() { # <a> <b>: a > b, both three numbers
+  local IFS=. i; local -a a=($1) b=($2)
+  for i in 0 1 2; do
+    if ((10#${a[i]} != 10#${b[i]})); then ((10#${a[i]} > 10#${b[i]})); return; fi
+  done
+  return 1
+}
+highest=""
+while read -r found; do
+  found="${found#v}"
+  [[ "$found" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || continue
+  if [ -z "$highest" ] || above "$found" "$highest"; then highest="$found"; fi
+done <<<"$tags"
+if [ -n "$highest" ] && ! above "$version" "$highest"; then
+  fail "Version $version isn't above $highest, the highest already published. Give a higher version."
+fi
+
+reference="${RELEASE_SIGNER_REFERENCE:-$HOME/.cache/nexus-music-android/deliver/NexusMusic-Android-0.8.0-test10.apk}"
+[ -s "$reference" ] || fail "The build to compare the signer with ($reference) isn't there."
+checkout="$root/build/release-beta-checkout"
+out="$checkout/build/release-beta"
+title="Nexus Music $version (beta)"
+build=(env NEXUS_SIGN=1 "$HOME/.cache/nexus-music-android/bin/build-turn" scripts/dx ./gradlew --no-daemon
+  :app:testDebugUnitTest :app:lintDebug :app:assembleRelease "-PversionName=$version" -PnexusChannel=beta)
+claim=(git push --porcelain "$remote" "$commit:refs/tags/$tag" "--force-with-lease=refs/tags/$tag:")
+publish=(gh release create "$tag" "$out/$apk_name" --repo "$repo" --verify-tag --prerelease --latest=false
+  --title "$title" --notes-file "$notes")
+if [ -n "$dry" ]; then
+  echo "All checks passed for $version (versionCode $code) at $commit on $branch (highest published: ${highest:-none})."
+  echo "Would now, in $checkout at $commit, run:"
+  printf ' %q' "${build[@]}"; echo
+  echo "then check: one-host linking OFF, the updater ON, a pre-release, version $version / $code, package"
+  echo "org.medianexus.music, signed by exactly the certificate that signs $(basename "$reference");"
+  echo "then claim the tag (only if there is none) and publish:"
+  printf ' %q' "${claim[@]}"; echo
+  if [ -n "$stand_in" ]; then echo " (to the stand-in at $stand_in)"; else printf ' %q' "${publish[@]}"; echo; fi
+  exit 0
+fi
+
+# A checkout of exactly this commit, apart from this one.
+git worktree prune
+if [ -e "$checkout/.git" ]; then
+  git -C "$checkout" checkout -q --force --detach "$commit"
+  git -C "$checkout" clean -qfdx -e /build -e /app/build -e /.gradle
+else
+  rm -rf "$checkout"
+  git worktree add -q --force --detach "$checkout" "$commit"
+fi
+built_from() {
+  [ "$(git -C "$checkout" rev-parse HEAD)" = "$commit" ] && [ -z "$(git -C "$checkout" status --porcelain)" ]
+}
+built_from || fail "The build's checkout isn't $commit as committed. Nothing was published."
+
+# Nothing is published that doesn't build cleanly and pass its tests and lint.
+(cd "$checkout" && "${build[@]}") || fail "The build, its tests or lint failed (above). Nothing was published."
+built_from || fail "The source changed while the beta was being built. Nothing was published."
+config="$checkout/app/build/generated/source/buildConfig/release/org/medianexus/music/BuildConfig.java"
+[ -f "$config" ] || fail "The build left no BuildConfig for release. Nothing was published."
+said() { grep -q "$1" "$config" || fail "The build is not $2 ($config). Nothing was published."; }
+said 'NEXUS_ONE_HOST = false' "switched off for one-host linking"
+said 'NEXUS_UPDATER = true' "one with the updater"
+said 'NEXUS_PRERELEASE = true' "built as a beta"
+said "VERSION_NAME = \"$version\"" "version $version"
+said "VERSION_CODE = $code;" "versionCode $code"
+mkdir -p "$out"
+cp "$checkout/app/build/outputs/apk/release/app-release.apk" "$out/$apk_name"
+cp "$reference" "$out/reference.apk"
+
+# Signed by the same certificate as the last build delivered, and by nothing else; and the
+# package and version the updater will check.
+tool() { (cd "$checkout" && NEXUS_ROLE=release-tools scripts/dx "$@"); }
+certs() { tool "$build_tools/apksigner" verify --print-certs "/work/build/release-beta/$1" | sed -n 's/^Signer #\([0-9]*\) certificate SHA-256 digest: \([0-9a-f]*\)$/\1 \2/p'; }
+mine="$(certs "$apk_name")" || fail "apksigner couldn't verify $apk_name. Nothing was published."
+theirs="$(certs reference.apk)" || fail "apksigner couldn't read the reference build. Nothing was published."
+rm -f "$out/reference.apk"
+[ "$(wc -l <<<"$mine")" = 1 ] && [ -n "$mine" ] || fail "$apk_name has $(wc -l <<<"$mine") signers, not one. Nothing was published."
+[ "$mine" = "$theirs" ] || fail "$apk_name is not signed by the certificate of $(basename "$reference") (${mine#1 } against ${theirs#1 }). Phones would refuse it as an update. Nothing was published."
+badging="$(tool "$build_tools/aapt2" dump badging "/work/build/release-beta/$apk_name" | head -n 1)"
+grep -q "^package: name='org.medianexus.music' versionCode='$code' versionName='$version'" <<<"$badging" \
+  || fail "$apk_name is not org.medianexus.music $version ($code): $badging. Nothing was published."
+sha="$(sha256sum "$out/$apk_name" | cut -d' ' -f1)"
+echo "Built $version ($code): one-host linking OFF, the updater ON, signed by ${mine#1 }; SHA-256 $sha."
+
+# The tag is made on the remote only if there is none, at this commit; if one appeared during
+# the build, nothing is published. (Only a tag this push created counts: "*" in git's report.)
+claimed="$("${claim[@]}" 2>/dev/null)" && grep -q "^\*	$commit:refs/tags/$tag	" <<<"$claimed" \
+  || fail "Version $version's tag appeared on $remote during the build, or couldn't be made. Nothing was published."
+[ "$(remote_tag)" = "$commit" ] || fail "$remote's tag $tag isn't at $commit. Nothing was published."
+if [ -n "$stand_in" ]; then
+  curl -fsS -X POST --data-binary "@$out/$apk_name" "$stand_in/__admin/release?tag=$tag&name=$apk_name&prerelease=1" >/dev/null \
+    || fail "The tag $tag is on $remote at $commit, but the stand-in didn't take the release."
+else
+  "${publish[@]}" || fail "The tag $tag is on GitHub at $commit, but the release wasn't made. Run gh release create for that tag by hand, or give a higher version."
+fi
+echo "Published $title: $tag, $apk_name (SHA-256 $sha)."
