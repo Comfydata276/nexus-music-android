@@ -3165,7 +3165,9 @@ class PlaybackService : MediaLibraryService() {
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setDisplayName(name)
             .setCustomIconResId(icon)
-            .setIconUri(CarMedia.iconUri(icon))
+            // (By type and name: a car resolves that to the drawable itself, vector and all;
+            // the numeric form of the address left the buttons blank on Automotive's screens.)
+            .setIconUri("android.resource://${BuildConfig.APPLICATION_ID}/${resources.getResourceTypeName(icon)}/${resources.getResourceEntryName(icon)}".let(android.net.Uri::parse))
             .setSessionCommand(SessionCommand(id, Bundle.EMPTY))
             .build()
     }
