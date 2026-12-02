@@ -81,7 +81,7 @@ class Graph(
     val settings: SettingsStore = SettingsStore.open(
         File(context.filesDir, "settings.json"), scope, Dispatchers.IO, folders::test1ClearedLegacySignIn,
     ).also { store ->
-        // Apply the new default before either sharing worker can observe these settings.
+        // Enable linking at every live-app start, including over a saved false value.
         // The cutover still needs a verified capable server and its durable checkpoint.
         if (BuildConfig.NEXUS_LIVE) store.enableDeviceSharing()
     }
@@ -248,6 +248,7 @@ class Graph(
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
     /** One-host mode: when the phone stopped being in front and meaning to play (4.8). */
     @Volatile private var liveQuietSince: Long? = null
+
     @Volatile private var playingWithoutLive = false
 
     /** The playback service's existing state write. Connection work observes it off the player. */

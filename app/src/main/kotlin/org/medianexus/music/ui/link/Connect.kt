@@ -43,9 +43,13 @@ internal fun canConnect(): Boolean {
     val graph = LocalUi.current.graph
     if (graph.phoneLink == null) return false
     val settings by graph.settings.state.collectAsStateWithLifecycle()
-    val nexus = graph.nexus
-    val status = nexus?.liveStatus?.collectAsStateWithLifecycle()?.value
-    return settings.linkMyDevices && nexus?.liveSupported?.collectAsStateWithLifecycle()?.value == true && status?.state != "unsupported"
+    val nexus = graph.nexus ?: return false
+    val shows by nexus.connectShows.collectAsStateWithLifecycle()
+    // Once signed in the button stays (W28, P40 item 2): offline, out of reach, too old or a
+    // server without linking, the panel says why. Core says whether there is a Connect at all
+    // (nobody signed in, or a different server answering: none). The live app enables
+    // linkMyDevices at startup and has no Settings switch for it.
+    return settings.linkMyDevices && shows?.hidden == false
 }
 
 @Composable
@@ -90,12 +94,16 @@ internal fun ConnectSheet(onClose: () -> Unit) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = Theme.colors
-    val supported by nexus.liveSupported.collectAsStateWithLifecycle()
-    val canShow = settings.linkMyDevices && supported
-    LaunchedEffect(nexus, canShow) {
-        if (canShow) nexus.press(PhoneLink.effect("open_devices") {}) else onClose()
+    val shows by nexus.connectShows.collectAsStateWithLifecycle()
+    val canShow = settings.linkMyDevices && shows?.hidden == false
+    val linking = shows?.linking == true
+    LaunchedEffect(nexus, canShow, linking) {
+        if (!canShow) onClose() else if (linking) nexus.press(PhoneLink.effect("open_devices") {})
     }
     if (!canShow) return
+    // Why it can't link just now, in core's words (W28): said in place of what could not act,
+    // with no devices listed as if they were here.
+    val reason = shows?.takeIf { !it.linking && !it.hidden }
 
     val snapshot = snap
     val roster = account?.devices?.rows.orEmpty()
@@ -142,6 +150,22 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                     ready = false, away = false, playing = false, onChoose = {}, onPause = {},
                 )
             }
+            if (reason != null) {
+                item {
+                    BasicText(
+                        reason.words.orEmpty(), Modifier.padding(8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                        style = Theme.type.body.copy(color = colors.text),
+                    )
+                }
+                if (reason.offline) item {
+                    Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                        TextButton(
+                            stringResource(R.string.turn_off_offline), primary = true, maxLines = Int.MAX_VALUE,
+                            onClick = { graph.settings.update { it.copy(offline = false) } },
+                        )
+                    }
+                }
+            } else {
             if (steering != null) item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
                     BasicText(
@@ -195,6 +219,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                     stringResource(R.string.link_no_devices), Modifier.padding(8.dp),
                     style = Theme.type.body.copy(color = colors.muted),
                 )
+            }
             }
         }
     }
