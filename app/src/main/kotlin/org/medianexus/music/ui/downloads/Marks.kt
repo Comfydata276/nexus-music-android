@@ -60,7 +60,8 @@ private val NO_DOWNLOADS = MutableStateFlow(DownloadsState())
 fun rememberDownloadMarks(): DownloadMarks {
     val ui = LocalUi.current
     val account = ui.account
-    val downloads = (account?.downloads?.state ?: NO_DOWNLOADS).collectAsStateWithLifecycle()
+    // (What is drawn: at most four changes a second while songs arrive, see Downloads.shown.)
+    val downloads = (account?.downloads?.shown ?: NO_DOWNLOADS).collectAsStateWithLifecycle()
     val reach = ui.graph.watch.state.collectAsStateWithLifecycle()
     val availability = account?.availability
     return remember(downloads, reach, availability) {
@@ -79,7 +80,7 @@ fun DownloadMarks.rowMark(song: Song): RowMark {
  *  are about the downloads themselves. */
 @Composable
 fun downloadsNow(): DownloadsState {
-    val flow = LocalUi.current.account?.downloads?.state ?: NO_DOWNLOADS
+    val flow = LocalUi.current.account?.downloads?.shown ?: NO_DOWNLOADS
     val state by flow.collectAsStateWithLifecycle()
     return state
 }

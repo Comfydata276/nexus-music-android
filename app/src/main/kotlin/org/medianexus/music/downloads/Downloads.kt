@@ -198,8 +198,20 @@ class Downloads(
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
     private val now = MutableStateFlow(DownloadsState())
 
-    /** Where the downloads stand, as it changes; the screens and the car follow this. */
+    /** Where the downloads stand, as it changes, at once: what keeps the downloads going
+     *  follows this (the job, the keeper's finish, a batch's end, the car's offline lists). */
     val state: StateFlow<DownloadsState> = now.asStateFlow()
+
+    private val shownNow = MutableStateFlow(DownloadsState())
+
+    /**
+     * The same, for what is drawn (the screens, the notification, the car's Downloads tab):
+     * the first change at once, then at most one every [SHOWN_EVERY_MILLIS] while changes keep
+     * coming, always ending on the latest (P42). A burst of songs arriving (twenty a second on
+     * a fast line) would otherwise redraw every page that shows downloads twenty times a
+     * second. What a person does here (Download, Remove, Cancel, Offline) is shown at once.
+     */
+    val shown: StateFlow<DownloadsState> = shownNow.asStateFlow()
 
     private lateinit var manager: DownloadManager
 
@@ -247,7 +259,8 @@ class Downloads(
         // published at once, not when Media3 next says something.
         scope.launch(Dispatchers.Main.immediate) {
             catalogue.state.collect {
-                publish()
+                // (Not shown at once: in a burst this is every song arriving; see [shown].)
+                publish(urgent = false)
                 if (initialized) measure()
             }
         }
@@ -1022,7 +1035,7 @@ class Downloads(
                 Download.STATE_REMOVING -> asks.remove(id)
                 else -> if (id !in asks) ask(download)?.let { asks[id] = it }
             }
-            publish()
+            publish(urgent = false)
         }
 
         override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
@@ -1046,8 +1059,9 @@ class Downloads(
         runCatching { json.decodeFromString(Ask.serializer(), String(it)) }.getOrNull()
     }
 
-    /** Works out the state from Media3's list and the catalogue, and tells the keeper. */
-    private fun publish() {
+    /** Works out the state from Media3's list and the catalogue, and tells the keeper.
+     *  `urgent`: also shown at once ([shown]); a song arriving or getting further is not. */
+    private fun publish(urgent: Boolean = true) {
         if (!::manager.isInitialized) return
         val snapshot = catalogue.state.value
         val current = manager.currentDownloads
@@ -1078,6 +1092,7 @@ class Downloads(
             occupied = occupied,
         )
         now.value = next
+        if (urgent) shownNow.value = next
         // Offline by hand, nothing is to be done until it is switched off.
         keeper(active.isNotEmpty() && !reach.value.manual, settings.value.downloadWifiOnly)
         wantsUnmetered(active.isNotEmpty())
@@ -1103,7 +1118,7 @@ class Downloads(
             var ticks = 0
             while (true) {
                 delay(TICK_MILLIS)
-                publish()
+                publish(urgent = false)
                 // (What is part-way takes room too.)
                 if (++ticks % MEASURE_EVERY_TICKS == 0) measure()
             }
@@ -1131,7 +1146,7 @@ class Downloads(
                 measuring = null
                 if (total >= 0 && total != occupied) {
                     occupied = total
-                    publish()
+                    publish(urgent = false)
                 }
                 if (measureAgain) {
                     measureAgain = false
@@ -1185,7 +1200,7 @@ class Downloads(
             } finally {
                 InFlight.leave(catalogue.dir)
             }
-            main.post { publish() }
+            main.post { publish(urgent = false) }
         }
 
         /**
@@ -1466,6 +1481,14 @@ class Downloads(
                 addListener(Listener())
             }
             follow()
+            // The screens' copy (see [shown]): while it waits out its interval, StateFlow keeps
+            // only the latest change for it.
+            scope.launch(Dispatchers.Main.immediate) {
+                now.collect {
+                    shownNow.value = it
+                    delay(SHOWN_EVERY_MILLIS)
+                }
+            }
         }
     }
 
@@ -1482,6 +1505,12 @@ class Downloads(
         const val SPARE = 500L * 1024 * 1024
 
         private const val TICK_MILLIS = 500L
+
+        /** At most one change of what is drawn this often while songs keep arriving (see
+         *  [shown]): four a second reads as steady counting, and a song's own progress moves
+         *  only every [TICK_MILLIS] anyway, so nothing a person watches lags by more than a
+         *  quarter of a second; twenty arrivals a second become four redraws. */
+        const val SHOWN_EVERY_MILLIS = 250L
 
         /** A cover larger than this is not one. */
         private const val MOST_COVER_BYTES = 16L * 1024 * 1024

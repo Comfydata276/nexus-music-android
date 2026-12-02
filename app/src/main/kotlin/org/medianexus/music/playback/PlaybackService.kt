@@ -1180,7 +1180,7 @@ class PlaybackService : MediaLibraryService() {
         // told to look again.
         now.downloads?.let { downloads ->
             next.scope.launch {
-                downloads.state.map { it.downloaded.keys to it.collections }.distinctUntilChanged().drop(1).collect {
+                downloads.shown.map { it.downloaded.keys to it.collections }.distinctUntilChanged().drop(1).collect {
                     val ids = listOf(CarIds.format(CarNode.Downloads)) + asked.filter { id ->
                         when (CarIds.parse(id)) { CarNode.Downloads, CarNode.DownloadedSongs, is CarNode.DownloadedAlbum, is CarNode.DownloadedList -> true; else -> false }
                     }

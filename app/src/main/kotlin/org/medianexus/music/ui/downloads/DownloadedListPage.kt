@@ -54,13 +54,20 @@ fun DownloadedListPage(route: Route.Downloaded) {
     val ui = LocalUi.current
     val res = LocalResources.current
     val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
-    val state = downloadsNow()
     val marks = rememberDownloadMarks()
     val liked = likedSongs()
     val likedName = stringResource(R.string.liked_songs)
     val isAlbum = route.list.startsWith("album:")
-    val album = remember(state.downloaded, state.collections, route.list) { if (isAlbum) DownloadedViews.album(state, route.list.removePrefix("album:")) else null }
-    val playlist = remember(state.downloaded, state.collections, route.list) { if (!isAlbum) DownloadedViews.playlist(state, route.list) else null }
+    // Only this list, and what it takes up, out of all the downloads: the page is drawn again
+    // when they change, not when another list's song arrives or one gets further (P42).
+    val albumNow by remember(marks, route.list) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) { if (isAlbum) DownloadedViews.album(marks.now, route.list.removePrefix("album:")) else null }
+    }
+    val playlistNow by remember(marks, route.list) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) { if (!isAlbum) DownloadedViews.playlist(marks.now, route.list) else null }
+    }
+    val album = albumNow
+    val playlist = playlistNow
     val songs: List<Song> = album?.songs ?: playlist?.songs.orEmpty()
     val name = when {
         route.list == "liked" -> likedName
@@ -68,7 +75,9 @@ fun DownloadedListPage(route: Route.Downloaded) {
         playlist != null -> playlist.list.name
         else -> route.title
     }
-    val bytes = remember(songs, state.downloaded) { songs.sumOf { state.downloaded[it.id]?.bytes ?: 0L } }
+    val bytes by remember(marks, songs) {
+        androidx.compose.runtime.derivedStateOf { songs.sumOf { marks.now.downloaded[it.id]?.bytes ?: 0L } }
+    }
     val hero = HeroData(
         label = stringResource(if (isAlbum) R.string.kind_album else R.string.kind_playlist),
         title = name,

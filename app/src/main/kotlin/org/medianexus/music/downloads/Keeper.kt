@@ -245,15 +245,21 @@ class DownloadsJob : JobService() {
                 // The job is running (again): the downloads may, on the network it was given.
                 downloads.useNetwork(params.network)
                 downloads.stoppedByAndroid(false)
-                downloads.state.collect { state ->
-                    if (Build.VERSION.SDK_INT >= 34 && params.isUserInitiatedJob) {
-                        setNotification(params, DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsJob, state), JOB_END_NOTIFICATION_POLICY_REMOVE)
+                kotlinx.coroutines.coroutineScope {
+                    // The notification follows what is drawn (at most four changes a second while
+                    // songs arrive, P42); whether the job is done follows the downloads as they are.
+                    if (Build.VERSION.SDK_INT >= 34 && params.isUserInitiatedJob) launch {
+                        downloads.shown.collect { state ->
+                            setNotification(params, DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsJob, state), JOB_END_NOTIFICATION_POLICY_REMOVE)
+                        }
                     }
-                    // (Not before the manager has read what was waiting: a cold start would find
-                    // nothing yet.)
-                    if (state.settled && (!state.busy || state.held == Held.OFFLINE)) {
-                        downloads.useNetwork(null)
-                        finish(params)
+                    downloads.state.collect { state ->
+                        // (Not before the manager has read what was waiting: a cold start would
+                        // find nothing yet.)
+                        if (state.settled && (!state.busy || state.held == Held.OFFLINE)) {
+                            downloads.useNetwork(null)
+                            finish(params)
+                        }
                     }
                 }
             }
@@ -339,11 +345,17 @@ class DownloadsService : Service() {
                 }
                 // Held up by the service: whatever Android stopped a job for no longer stands.
                 downloads.stoppedByAndroid(false)
-                downloads.state.collect { state ->
-                    if (state.settled && (!state.busy || state.held == Held.OFFLINE)) {
-                        stopSelf()
-                    } else {
-                        getSystemService(NotificationManager::class.java)?.notify(DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsService, state))
+                kotlinx.coroutines.coroutineScope {
+                    // As the job's: the notification on what is drawn, the stop on what is so.
+                    launch {
+                        downloads.shown.collect { state ->
+                            if (!(state.settled && (!state.busy || state.held == Held.OFFLINE))) {
+                                getSystemService(NotificationManager::class.java)?.notify(DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsService, state))
+                            }
+                        }
+                    }
+                    downloads.state.collect { state ->
+                        if (state.settled && (!state.busy || state.held == Held.OFFLINE)) stopSelf()
                     }
                 }
             }
