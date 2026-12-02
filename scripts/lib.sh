@@ -145,8 +145,8 @@ device_setup() {
       ram="${NEXUS_PHONE_RAM:-2048}"
       ;;
     phone36)
-      # Android 16 (its second quarterly release, API 36.1: what One UI 8.5 is built on),
-      # the version the first phone the app goes onto runs. Not downloaded until first used.
+      # Android 16 (its second quarterly release, API 36.1), the version the owner's phone
+      # shipped with. Not downloaded until first used.
       avd=nexus-phone36; port=5560
       image="system-images/android-36.1/google_apis/x86_64"
       ram="${NEXUS_PHONE_RAM:-2048}"

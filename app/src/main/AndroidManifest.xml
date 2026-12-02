@@ -42,7 +42,7 @@
              cannot be identified at all, and stays refused. One line for each, added in a
              release when somebody's Diagnostics names one: never a permission to see
              every app on the phone. (See playback/ControlApps.kt.)
-             The Galaxy Watch's companion on the phone: -->
+             A Samsung watch's companion on the phone: -->
         <package android:name="com.samsung.android.waterplugin" />
     </queries>
 

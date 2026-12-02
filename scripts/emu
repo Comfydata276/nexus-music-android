@@ -96,8 +96,8 @@ The rig does not download it by itself. To add it to the shared SDK, on purpose:
   local dir="$avd_home/$avd.avd" tag width height density
   tag="$(echo "$image" | cut -d/ -f3)"
   case "$device" in
-    # 1080 x 2340 at 450 dpi is 384dp wide: a Galaxy S Ultra at its default display
-    # setting. The panel's full 1440 x 3120 would cost the software renderer nearly twice
+    # 1080 x 2340 at 450 dpi is 384dp wide: a large current phone at its default
+    # display setting. The panel's full 1440 x 3120 would cost the software renderer nearly twice
     # the work per frame and tell us nothing more about layout.
     phone|phone36|phone31) width=1080; height=2340; density=450 ;;
     # The size of Google's reference landscape car screen.

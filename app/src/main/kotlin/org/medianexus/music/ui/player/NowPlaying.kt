@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -118,6 +119,9 @@ fun NowPlaying(onClose: () -> Unit) {
     val queue = remote?.queue ?: localQueue.takeIf { !steered } ?: org.medianexus.music.playback.UpNext()
     val connect = !oneHost && canConnect()
     var connectOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (!oneHost) LaunchedEffect(connect) {
+        if (!connect) connectOpen = false
+    }
     if (connectOpen && connect) ConnectSheet { connectOpen = false }
     if (connectOpen && hostLink != null) HostDevicesSheet(hostLink, org.medianexus.music.ui.link.signedInAs()) { connectOpen = false }
     val colors = Theme.colors

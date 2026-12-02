@@ -311,7 +311,7 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    /** A remote command takes the ordinary start path only with existing Android standing. */
+    /** The app admits a steered start in front, or if its foreground player still means to play. */
     private fun canStartFromLink(): Boolean =
         !inCall() && (graph.liveForeground?.visible?.value == true || exo.playWhenReady && inForeground())
 
@@ -426,6 +426,7 @@ class PlaybackService : MediaLibraryService() {
                 acceptedMark = ::finishLinkMark,
                 choice = ::carryLinkChoice,
                 handOn = ::handOnLinkQueue,
+                answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)
@@ -2120,6 +2121,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            org.medianexus.music.nexus.LinkTrace.stamp("player playing=$isPlaying")
             if (isPlaying) {
                 if (BuildConfig.NEXUS_ONE_HOST) graph.phoneLink?.wake() else linkSide?.publishSteered()
             } else linkSide?.interrupted()
@@ -2151,6 +2153,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            org.medianexus.music.nexus.LinkTrace.stamp("player item reason=$reason")
             linkSide?.publishSteered()
             linkSide?.playerChanged()
             // Another song: a try at the server put off for the last one is no longer wanted.

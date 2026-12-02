@@ -31,6 +31,8 @@ internal class LinkSide(
     private val choice: (PlayerCommand, () -> Int) -> Int,
     /** One-host mode: after the word stopped this phone, write "handed on" to disk. */
     private val handOn: (String) -> Unit = {},
+    /** A command steered here from another device is about to act (the line keeps answering). */
+    private val answerSteered: (JsonObject, () -> Int) -> Int = { _, apply -> apply() },
     /** The app's one switch (design D2 5.6). */
     private val oneHost: Boolean = org.medianexus.music.BuildConfig.NEXUS_ONE_HOST,
 ) {
@@ -397,8 +399,13 @@ internal class LinkSide(
         applying = true
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
+        val what = command.command["do"]?.jsonPrimitive?.contentOrNull
+        org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
         return try {
-            choice(command) { carryOut(command, songs) }
+            val apply = { choice(command) { carryOut(command, songs) } }
+            val result = command.replyLine?.let { answerSteered(it, apply) } ?: apply()
+            org.medianexus.music.nexus.LinkTrace.stamp("acted $what -> $result")
+            result
         } finally {
             // What the command did is core's, a late event about it included.
             playerChanged()
@@ -640,6 +647,7 @@ internal class LinkSide(
         val revision: Long,
         val claim: Boolean,
         val continuing: Boolean = false,
+        @kotlinx.serialization.SerialName("reply_line") val replyLine: JsonObject? = null,
     )
 
     /** A ticket open here: `answeredAt`, when its request was answered (its queue is to be
