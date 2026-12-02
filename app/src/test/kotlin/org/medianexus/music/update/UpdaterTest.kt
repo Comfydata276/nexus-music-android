@@ -379,7 +379,7 @@ class UpdaterTest {
         advanceUntilIdle()
         assertEquals("no more by itself", 3, github.downloads)
         github.failDownload = null
-        updater.cameToFront()
+        updater.inFront()
         advanceUntilIdle()
         assertEquals(4, github.downloads)
         assertTrue(updater.view.value.status is Updater.Status.Ready)
@@ -709,7 +709,7 @@ class UpdaterTest {
         updater.around(onScreenWifi)
         updater.start()
         advanceUntilIdle()
-        updater.cameToFront()
+        updater.inFront()
         advanceUntilIdle()
         assertEquals(2, github.checks.size)
         github.listed[false] = Fetched.Ok(listOf(release("0.9.1", false)))
@@ -719,7 +719,7 @@ class UpdaterTest {
         assertEquals(3, github.checks.size)
         assertTrue(updater.view.value.status is Updater.Status.Ready)
         // Once a check has answered, coming to the front within six hours asks nothing.
-        updater.cameToFront()
+        updater.inFront()
         advanceUntilIdle()
         assertEquals(3, github.checks.size)
     }

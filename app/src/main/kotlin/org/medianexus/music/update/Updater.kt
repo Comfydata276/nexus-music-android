@@ -236,7 +236,7 @@ class Updater(
     }
 
     /** The app's screens came to the front: a check if the last was [RECHECK_MS] ago. */
-    fun cameToFront() = on {
+    fun inFront() = on {
         if (checkFailed || clock() - store.kept.lastCheckAt >= RECHECK_MS) check(manual = false)
         else if (downloadFailures > 0 && download == null && store.kept.ready == null) fetch(force = false)
     }

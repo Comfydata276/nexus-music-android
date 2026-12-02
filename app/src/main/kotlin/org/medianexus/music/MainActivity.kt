@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
         // every quarter of a minute while the screens stay in front (see Graph.front).
         graph.front.value = true
         // A check if the last was six hours ago or more (update/Updater.kt).
-        graph.updates?.cameToFront()
+        graph.updates?.inFront()
         graph.accounts.state.value?.downloads?.let { downloads ->
             downloads.stoppedByAndroid(false)
             downloads.refresh()
