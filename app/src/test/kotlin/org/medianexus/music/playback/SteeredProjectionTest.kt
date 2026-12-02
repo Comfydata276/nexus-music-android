@@ -3,6 +3,10 @@ package org.medianexus.music.playback
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -49,6 +53,34 @@ class SteeredProjectionTest {
         assertEquals(loaded.choice(), sounding.choice())
         assertFalse(loaded.choice() == sounding.copy(intent = 5).choice())
         assertFalse(loaded.choice() == sounding.copy(current = 8).choice())
+    }
+
+    @Test
+    fun expiredStartHoldsItsPositionAcrossLaterCapturesUntilAudioStarts() {
+        val gate = LinkSide.Gate(
+            serviceRevision = 3, intent = 4, whole = 5, queueRevision = 6, current = 7,
+            playing = true, sounds = false, shuffle = false, repeat = 0, volume = 0.5,
+            control = true, volumeAllowed = true, choosing = null, press = null,
+        )
+        val sample = LinkSide.SteeredSample(
+            SteeredPlayback.State(6_000, advancing = true), at = 5_000, speed = 1f, duration = null, audioStart = 0,
+        )
+        val waiting = LinkSide.Capture(1, 2, gate, 4.0, "", LinkSide.CapturedQueue { emptyList() }, sample)
+        fun position(capture: LinkSide.Capture, now: Long): Double =
+            capture.wire(now).getValue("full").jsonObject.getValue("position").jsonPrimitive.double
+
+        assertEquals(4.5, position(waiting, 5_500), 0.0)
+        assertFalse(waiting.wire(6_000).getValue("steer_playing").jsonPrimitive.boolean)
+        assertEquals(5.0, position(waiting, 9_000), 0.0)
+        val late = waiting.copy(position = 7.0, steer = sample.copy(at = 8_000)).holdExpiredPosition(waiting)
+        val later = late.copy(position = 8.0, steer = sample.copy(at = 9_000)).holdExpiredPosition(late)
+        assertEquals(5.0, position(later, 9_000), 0.0)
+
+        val started = later.copy(
+            position = 9.0,
+            steer = sample.copy(state = SteeredPlayback.State(Long.MAX_VALUE, advancing = true), at = 10_000, audioStart = 1),
+        ).holdExpiredPosition(later)
+        assertEquals(9.5, position(started, 10_500), 0.0)
     }
 
     @Test

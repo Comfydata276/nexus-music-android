@@ -2,6 +2,7 @@
 //! while the link worker is waiting for an ordinary player operation to return.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashSet, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
 };
@@ -37,6 +38,9 @@ struct PlayerState {
     queue_number: u64,
     playing: bool,
     sounding_queue: Option<u64>,
+    /// Steer-mode display only. Sound evidence remains separate for the move rules.
+    steer_playing: Option<bool>,
+    audio_start: u64,
     can_set_volume: bool,
     accepts_control: bool,
     /// One-host mode: Android would let a remote Play start this phone now (the app's
@@ -56,24 +60,39 @@ struct ApplyResult {
     player: PlayerState,
 }
 
+type Apply<'a> = dyn Fn(&Command, &Ready, Who, u64, bool) -> Option<ApplyResult> + 'a;
+
 struct Player<'a> {
     state: PlayerState,
-    apply: &'a dyn Fn(&Command, &Ready, Who, u64, bool) -> Option<ApplyResult>,
+    apply: &'a Apply<'a>,
+    presentation: Option<&'a Cell<bool>>,
+}
+
+impl<'a> Player<'a> {
+    fn new(state: PlayerState, apply: &'a Apply<'a>) -> Self {
+        Self { state, apply, presentation: None }
+    }
+
+    fn presenting(mut self, flag: &'a Cell<bool>) -> Self {
+        self.presentation = Some(flag);
+        self
+    }
 }
 
 impl LivePlayer for Player<'_> {
     fn catch_up(&mut self) -> bool {
-        // The main looper observes choices and reads the actual Exo window
-        // before this turn. Every mutation returns the new facts synchronously.
+        // The Kotlin side counts choices before the turn. Look and command reply
+        // paths take their own readings, without moving that choice fence.
         false
     }
 
     fn facts(&self) -> LiveFacts {
         let s = &self.state;
+        let shown = s.steer_playing.filter(|_| self.presentation.is_some_and(Cell::get));
         LiveFacts {
             queue_number: s.queue_number,
-            playing: s.playing,
-            sounding_queue: s.sounding_queue,
+            playing: shown.unwrap_or(s.playing),
+            sounding_queue: shown.map_or(s.sounding_queue, |playing| playing.then_some(s.queue_number)),
             can_set_volume: s.can_set_volume,
             accepts_control: s.accepts_control,
         }
@@ -596,7 +615,16 @@ impl Phone {
         }
     }
 
+    #[cfg(test)]
     fn turn(&mut self, input: Input, apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>, fence: &dyn Fn(Act, bool)) -> Output {
+        self.turn_with_player_read(input, apply, fence, &|| None)
+    }
+
+    fn turn_with_player_read(
+        &mut self, input: Input,
+        apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>,
+        fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
+    ) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
         let mut contract_broken = Vec::new();
         // C6: with the switch off nothing of the port's events is sent.
@@ -617,7 +645,10 @@ impl Phone {
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
             apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)))
         };
-        let mut player = Player { state: player, apply: &apply };
+        let steer = self.host.is_none();
+        let presentation = Cell::new(false);
+        let audio_start = player.audio_start;
+        let mut player = Player::new(player, &apply).presenting(&presentation);
         let authorized = |peer, at| link_authorized(machine, peer, at);
         let mut nonces = nonces.iter().filter_map(|text| Nonce::from_hex(text));
         let mut ways = Ways::default();
@@ -657,7 +688,7 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch { marked, preview } => {
+                    Ingress::Dispatch { marked, preview, look } => {
                         if let Some((peer, state)) = preview
                             && self.device.selected_peer() == Some(peer) && authorized(peer, now_ms)
                             && let Some(before) = self.views.values.values().rev().find(|view| view.peer == peer)
@@ -666,7 +697,11 @@ impl Phone {
                         {
                             self.preview = Some(next);
                         }
-                        self.device.receive(marked, &mut turn)
+                        if look {
+                            read().map_or_else(Vec::new, |current| self.receive_steered_look(marked, current, &turn))
+                        } else {
+                            self.device.receive(marked, &mut turn)
+                        }
                     },
                     Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
                     Ingress::Cancel { line } => {
@@ -699,7 +734,12 @@ impl Phone {
                     staged.push(json!({"reject_mark": mark}));
                 }
             } else {
+                // Finish validates identity and applies a command under the ordinary
+                // player fence. Its brief command reply can show intended playback.
+                // Poll (including an adoption's first-sound check) uses real evidence.
+                presentation.set(steer && matches!(event, Event::FinishWork { .. }));
                 effects.extend(self.act(event, nonces.next(), &mut turn));
+                presentation.set(false);
             }
             effects.extend(self.device.poll(nonces.next(), &mut turn));
             for (peer, want) in self.device.looks_due(now_ms) {
@@ -767,8 +807,11 @@ impl Phone {
 
         }
         let rows = self.device.rows(now_ms, &authorized);
+        let facts = turn.player.facts();
+        let steer_audio = steer.then_some((audio_start, facts.sounding_queue == Some(facts.queue_number)));
+        presentation.set(steer);
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
-            effects.extend(self.announce(&rows, nonce, &mut turn));
+            effects.extend(self.announce_with_audio(&rows, nonce, &mut turn, steer_audio));
         }
         for effect in &effects {
             if let LiveEffect::Send { peer, .. } = effect
@@ -795,7 +838,7 @@ impl Phone {
                 let every = if selected == Some(row.peer) { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
                 self.looked.get(&row.peer.place).map(|at| at.saturating_add(every))
             }).filter(|at| *at > now_ms).min();
-            let news = self.news_stamp(&turn).filter(|_| !rows.is_empty()).and_then(|stamp| {
+            let news = self.news_stamp(&turn, steer_audio).filter(|_| !rows.is_empty()).and_then(|stamp| {
                 match self.told {
                     Some((old, _)) if old == stamp && self.telling.is_empty() => None,
                     Some((_, at)) if self.telling.is_empty() => Some(at.saturating_add(gap_ms(rows.len()))),
@@ -806,6 +849,7 @@ impl Phone {
             wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms)],
                 [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
+        presentation.set(false);
         let rows: Vec<_> = rows.into_iter().map(|row| {
             let handle = self.rows.remember(row.peer);
             let kind = self.place_kinds.as_ref().and_then(|(_, kinds)| kinds.get(&row.peer.device)).copied();
@@ -880,6 +924,14 @@ impl Phone {
         let effects = staged;
         let contract_count = self.host.as_ref().map_or(0, |side| side.contract.broken);
         Output { effects, snapshot, next_ms, ingress_fault, contract_broken, contract_count }
+    }
+
+    fn receive_steered_look(&mut self, marked: nexus_core::link::bind::MarkedPeer, current: PlayerState, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        // The read may advance past the current turn's input. It gets a read-only
+        // player, keeping the original mutation fence for later commands in the turn.
+        let showing = Cell::new(true);
+        let mut player = Player::new(current, &|_, _, _, _, _| None).presenting(&showing);
+        self.device.receive(marked, &mut LiveTurn { player: &mut player, ..*turn })
     }
 
     /// One-host mode: the car's connection, handed to core as it changed (design D2 4.9).
@@ -1063,8 +1115,13 @@ impl Phone {
 
     /// Prompt each peer to read again after a local choice. The notice alone
     /// never authorizes an action against the new player state.
+    #[cfg(test)]
     fn announce(&mut self, rows: &[LiveRow], nonce: Nonce, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
-        let stamp = self.news_stamp(turn)?;
+        self.announce_with_audio(rows, nonce, turn, None)
+    }
+
+    fn announce_with_audio(&mut self, rows: &[LiveRow], nonce: Nonce, turn: &mut LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Option<LiveEffect> {
+        let stamp = self.news_stamp(turn, steer_audio)?;
         if self.telling.is_empty() && self.news.due(stamp, rows.len(), turn.now_ms) {
             self.told = Some((stamp, turn.now_ms));
             self.telling.extend(rows.iter().map(|row| row.peer));
@@ -1072,16 +1129,21 @@ impl Phone {
         self.telling.pop_front().and_then(|peer| self.device.publish(peer, nonce, Want::Brief, turn))
     }
 
-    fn news_stamp(&self, turn: &LiveTurn<'_>) -> Option<u64> {
+    fn news_stamp(&self, turn: &LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Option<u64> {
         let facts = turn.player.facts();
         let sounding = facts.sounding_queue == Some(facts.queue_number);
-        if facts.playing && !sounding {
+        // A look or command can say Play while buffering. Reserve the unsolicited
+        // announcement's rate allowance for the moment the audio really starts.
+        if facts.playing && (!sounding || steer_audio.is_some_and(|(_, heard)| !heard)) {
             return None;
         }
         let brief = turn.player.brief();
         let mut stamp = DefaultHasher::new();
         (self.device.rule().generation(), facts.queue_number, self.device.rule().busy(turn.now_ms),
             sounding, facts.can_set_volume, brief.title, brief.artist, self.device.steering()).hash(&mut stamp);
+        if let Some((start, _)) = steer_audio {
+            start.hash(&mut stamp);
+        }
         Some(stamp.finish())
     }
 
@@ -1351,6 +1413,21 @@ fn fence_player(vm: &JavaVM, port: &GlobalRef, act: Act, set: bool) {
     }
 }
 
+fn read_steered_player(vm: &JavaVM, port: &GlobalRef) -> Option<PlayerState> {
+    let mut env = vm.get_env().ok()?;
+    let outcome = env.with_local_frame(4, |env| {
+        let output = env.call_method(port.as_obj(), "readSteeredPlayer", "()[B", &[])?.l()?;
+        if output.is_null() {
+            return Ok(None);
+        }
+        env.convert_byte_array(JByteArray::from(output)).map(Some)
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    serde_json::from_slice(&outcome.ok()??).ok()
+}
+
 fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool) -> Option<ApplyResult> {
     let input = serde_json::to_vec(&json!({
         "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing,
@@ -1380,7 +1457,8 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing|
             apply_player(&vm, &port, command, ready, who, revision, claim, continuing);
         let fence = |act: Act, set: bool| fence_player(&vm, &port, act, set);
-        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn(input, &apply, &fence);
+        let read = || read_steered_player(&vm, &port);
+        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn_with_player_read(input, &apply, &fence, &read);
         Ok(output)
     })
 }
@@ -1389,6 +1467,10 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
 #[cfg(test)]
 #[path = "link_search.rs"]
 mod search;
+
+#[cfg(test)]
+#[path = "link_steer_tests.rs"]
+mod steer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1463,10 +1545,10 @@ mod tests {
             phone.device.ready(line, ready(own.place), 0);
             let mut pc = LiveDevice::new(Here::Pc);
             pc.ready(line, ready(den.place), 0);
-            let mut pc_player = Player {
-                state: PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), accepts_control: true, ..Default::default() },
-                apply: &|_, _, _, _, _| unreachable!(),
-            };
+            let mut pc_player = Player::new(
+                PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), accepts_control: true, ..Default::default() },
+                &|_, _, _, _, _| unreachable!(),
+        );
             let mut pc_turn = LiveTurn { now_ms: 0, authorized: &|_, _| true, player: &mut pc_player };
             let mut answer = |ask: ToPeer| {
                 let effects = pc.receive(MarkedPeer::at_ingress(line, ask.forward(&own)), &mut pc_turn);
@@ -1488,7 +1570,7 @@ mod tests {
         fn nonce(id: u8) -> Nonce { Nonce::from_bytes([id; 16]) }
 
         fn turn<T>(now_ms: u64, run: impl FnOnce(&mut LiveTurn<'_>) -> T) -> T {
-            let mut player = Player { state: PlayerState::default(), apply: &|_, _, _, _, _| unreachable!() };
+            let mut player = Player::new(PlayerState::default(), &|_, _, _, _, _| unreachable!());
             run(&mut LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player })
         }
 
@@ -1508,6 +1590,121 @@ mod tests {
 
         fn release(&mut self, at: u64) -> Vec<LiveEffect> {
             Self::turn(at, |turn| self.phone.device.receive(MarkedPeer::at_ingress(self.line, self.full.clone()), turn))
+        }
+    }
+
+    #[test]
+    fn steer_look_uses_the_state_published_after_the_turn_started() {
+        let mut link = WaitingPhone::new();
+        link.phone.device.let_go();
+        let marked = |n| MarkedPeer::at_ingress(link.line, line::FromPeer {
+            nonce: WaitingPhone::nonce(n),
+            number: nexus_core::nexus::account::RequestId::new(u64::from(n)),
+            kind: PeerKind::Ask,
+            payload: LiveAsk::Look(Want::Full).payload().unwrap(),
+            ..link.full.clone()
+        });
+        let mut current = PlayerState {
+            full: Full {
+                position: 0.05,
+                now: Some(nexus_core::link::message::Entry {
+                    id: "first".into(), title: "First light".into(), duration: 180, ..Default::default()
+                }),
+                ..Default::default()
+            },
+            queue_number: 7, playing: true, steer_playing: Some(true),
+            ..Default::default()
+        };
+        let ask = marked(20);
+        WaitingPhone::turn(1_050, |turn| {
+            let out = link.phone.receive_steered_look(ask, current, turn);
+            let state = LiveState::read(&WaitingPhone::send(&out).payload).unwrap();
+            assert!(state.playing);
+            assert_eq!(state.against.queue_number, 7);
+            assert_eq!(state.full.unwrap().position, 0.05);
+            assert!(!turn.player.facts().playing);
+        });
+
+        current = PlayerState { queue_number: 7, steer_playing: Some(false), ..Default::default() };
+        let ask = marked(21);
+        WaitingPhone::turn(1_100, |turn| {
+            let out = link.phone.receive_steered_look(ask, current, turn);
+            assert!(!LiveState::read(&WaitingPhone::send(&out).payload).unwrap().playing);
+        });
+    }
+
+    #[test]
+    fn steer_wait_does_not_spend_the_audio_starts_announcement() {
+        let phone = Phone::new(None);
+        let showing = Cell::new(true);
+        let mut player = Player::new(PlayerState {
+            playing: true, queue_number: 7, steer_playing: Some(true), ..Default::default()
+        }, &|_, _, _, _, _| None).presenting(&showing);
+        let turn = LiveTurn { now_ms: 1_050, authorized: &|_, _| true, player: &mut player };
+        assert!(phone.news_stamp(&turn, Some((0, false))).is_none());
+        let started = phone.news_stamp(&turn, Some((1, true))).unwrap();
+        assert_ne!(phone.news_stamp(&turn, Some((2, true))), Some(started));
+    }
+
+    #[test]
+    fn steer_next_and_pause_reply_with_intent_without_adding_sound_evidence() {
+        use nexus_core::link::message::LiveAnswer;
+        let mut link = WaitingPhone::new();
+        link.phone.device.let_go();
+
+        for (n, command, playing) in [(20, Command::Next, true), (21, Command::Pause, false)] {
+            let full = |id: &str| Full {
+                now: Some(nexus_core::link::message::Entry {
+                    id: id.into(), title: id.into(), duration: 180, ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let state = PlayerState {
+                queue_number: 7, playing: true, sounding_queue: Some(7), accepts_control: true,
+                full: full("first"), ..Default::default()
+            };
+            let apply = |command: &Command, _: &Ready, _, _, _| Some(ApplyResult {
+                changed: 1,
+                player: PlayerState {
+                    queue_number: 7, playing: *command == Command::Next,
+                    steer_playing: Some(*command == Command::Next),
+                    full: full(if *command == Command::Next { "second" } else { "first" }),
+                    ..Default::default()
+                },
+            });
+            let showing = Cell::new(false);
+            let mut player = Player::new(state, &apply).presenting(&showing);
+            let mut turn = LiveTurn { now_ms: 1_000 + u64::from(n), authorized: &|_, _| true, player: &mut player };
+            let look = MarkedPeer::at_ingress(link.line, line::FromPeer {
+                nonce: WaitingPhone::nonce(n - 10),
+                number: nexus_core::nexus::account::RequestId::new(u64::from(n - 10)),
+                kind: PeerKind::Ask,
+                payload: LiveAsk::Look(Want::Brief).payload().unwrap(),
+                ..link.full.clone()
+            });
+            let out = link.phone.device.receive(look, &mut turn);
+            let against = LiveState::read(&WaitingPhone::send(&out).payload).unwrap().against;
+            let ask = MarkedPeer::at_ingress(link.line, line::FromPeer {
+                nonce: WaitingPhone::nonce(n),
+                number: nexus_core::nexus::account::RequestId::new(u64::from(n)),
+                kind: PeerKind::Ask,
+                payload: LiveAsk::Do { command, against }.payload().unwrap(),
+                ..link.full.clone()
+            });
+            let effects = link.phone.device.receive(ask, &mut turn);
+            let [LiveEffect::Work { id, .. }] = effects.as_slice() else {
+                panic!("expected an admitted command");
+            };
+            let work = link.phone.work.remember(*id);
+            showing.set(true);
+            let out = link.phone.act(Event::FinishWork { work, found: vec![] }, None, &mut turn);
+            showing.set(false);
+            let payload = WaitingPhone::send(&out).payload;
+            assert_eq!(LiveAnswer::read(&payload), Some(LiveAnswer::Changed));
+            let reply: Value = serde_json::from_slice(payload.bytes()).unwrap();
+            assert_eq!(reply["state"]["playing"], playing);
+            assert_eq!(reply["state"]["title"], if playing { "second" } else { "first" });
+            assert_eq!(turn.player.facts().sounding_queue, None);
         }
     }
 
@@ -1683,10 +1880,10 @@ mod tests {
         let mut desk = LiveDevice::new(Here::Pc);
         desk.ready(line, ready(pc.place), 0);
 
-        let mut player = Player {
-            state: PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), ..Default::default() },
-            apply: &|_, _, _, _, _| unreachable!(),
-        };
+        let mut player = Player::new(
+            PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), ..Default::default() },
+            &|_, _, _, _, _| unreachable!(),
+        );
         let authorized = |_: LivePeer, _| true;
         let mut turn = LiveTurn { now_ms: 0, authorized: &authorized, player: &mut player };
         let rows = phone.device.rows(0, &authorized);
@@ -1743,7 +1940,7 @@ mod tests {
             places: PlaceList::new(vec![phone_row, desk]).unwrap(),
             revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
         }, 10);
-        let mut player = Player { state: PlayerState::default(), apply: &|_, _, _, _, _| unreachable!() };
+        let mut player = Player::new(PlayerState::default(), &|_, _, _, _, _| unreachable!());
         let mut turn = LiveTurn { now_ms: 10, authorized: &|_, _| true, player: &mut player };
         assert!(phone.device.steer(peer, &turn));
         let stale = phone.device.routing(10, false, &|_, _| false);
@@ -1790,7 +1987,7 @@ mod tests {
         phone.ready(line, ready(own.place), 10);
         let mut pc = LiveDevice::new(Here::Pc);
         pc.ready(line, ready(desk.place), 10);
-        let mut player = Player { state: PlayerState::default(), apply: &|_, _, _, _, _| unreachable!() };
+        let mut player = Player::new(PlayerState::default(), &|_, _, _, _, _| unreachable!());
         let authorized = |_: LivePeer, _: u64| true;
         let mut turn = LiveTurn { now_ms: 10, authorized: &authorized, player: &mut player };
         assert!(phone.steer(peer, &turn));
@@ -1798,10 +1995,10 @@ mod tests {
         let Some(LiveEffect::Send { peer: look, .. }) = phone.ask(peer, LiveAsk::Look(Want::Brief), nonce, &turn) else {
             panic!("no look for the selected PC");
         };
-        let mut pc_player = Player {
-            state: PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), ..Default::default() },
-            apply: &|_, _, _, _, _| unreachable!(),
-        };
+        let mut pc_player = Player::new(
+            PlayerState { queue_number: 5, playing: true, sounding_queue: Some(5), ..Default::default() },
+            &|_, _, _, _, _| unreachable!(),
+        );
         let mut pc_turn = LiveTurn { now_ms: 10, authorized: &authorized, player: &mut pc_player };
         let answer = pc.receive(MarkedPeer::at_ingress(line, look.forward(&own)), &mut pc_turn);
         let [LiveEffect::Send { peer: brief, .. }] = answer.as_slice() else {
@@ -1947,7 +2144,7 @@ mod tests {
                 script.order.borrow_mut().push('f');
                 script.fenced.borrow_mut().push(if set { act.get() } else { 0 });
             };
-            let mut player = Player { state: state(playing), apply: &apply };
+            let mut player = Player::new(state(playing), &apply);
             let mut effects = Vec::new();
             let staged = {
                 let mut turn = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
@@ -1997,11 +2194,11 @@ mod tests {
             let mut refused = state(false);
             refused.accepts_control = true;
             refused.can_start = Some(false);
-            assert!(!Player { state: refused, apply: &apply }.can_start());
+            assert!(!Player::new(refused, &apply).can_start());
             // Without the fact (steer mode never writes it): core's default, as before.
             let mut unsaid = state(false);
             unsaid.accepts_control = true;
-            assert!(Player { state: unsaid, apply: &apply }.can_start());
+            assert!(Player::new(unsaid, &apply).can_start());
         }
 
         #[test]
@@ -2023,7 +2220,7 @@ mod tests {
             buffering.sounding_queue = None;
             let (staged, _, _) = {
                 let apply = |_: &Command, _: &Ready, _, _, _| None;
-                let mut player = Player { state: buffering, apply: &apply };
+                let mut player = Player::new(buffering, &apply);
                 let mut effects = Vec::new();
                 let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
                 (phone.host_turn(1_000, Some(940), false, None, &none, &|_: Act, _: bool| {}, &mut turn, &mut effects), effects, ())
@@ -2237,7 +2434,7 @@ mod tests {
             different.queue_number = 6;
             different.sounding_queue = Some(6);
             let apply = |_: &Command, _: &Ready, _, _, _| -> Option<ApplyResult> { panic!("nothing is stopped") };
-            let mut player = Player { state: different, apply: &apply };
+            let mut player = Player::new(different, &apply);
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_300, authorized: &|_, _| true, player: &mut player };
             let before = phone.device.host_rule().and_then(|rule| rule.act());
@@ -2279,7 +2476,7 @@ mod tests {
         /// A turn on which the app says the player started, made by the press at `at`.
         fn turn_started(phone: &mut Phone, now_ms: u64, at: Option<u64>) {
             let apply = |_: &Command, _: &Ready, _, _, _| None;
-            let mut player = Player { state: state(true), apply: &apply };
+            let mut player = Player::new(state(true), &apply);
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
             phone.host_turn(now_ms, at, true, phone.device.host_rule().and_then(|rule| rule.act()), &|_, _| None, &|_: Act, _: bool| {}, &mut live, &mut effects);
@@ -2290,7 +2487,7 @@ mod tests {
             let apply = |_: &Command, _: &Ready, _, _, _| None;
             let mut looking = state(false);
             looking.choosing = Some(7);
-            let mut player = Player { state: looking, apply: &apply };
+            let mut player = Player::new(looking, &apply);
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
             let _ = script;
@@ -2306,7 +2503,7 @@ mod tests {
             let act = phone.device.host_rule().unwrap().act().unwrap();
             // The socket dropped: the app has no line, and hands an empty player.
             let apply = |_: &Command, _: &Ready, _, _, _| -> Option<ApplyResult> { panic!("nothing is applied") };
-            let mut player = Player { state: PlayerState::default(), apply: &apply };
+            let mut player = Player::new(PlayerState::default(), &apply);
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_100, authorized: &|_, _| true, player: &mut player };
             let staged = phone.host_turn(1_100, None, false, Some(act), &none, &|_: Act, _: bool| panic!("not fenced"), &mut live, &mut effects);
@@ -2377,7 +2574,7 @@ mod tests {
                         moved.set(moved.get() + 1);
                         Some(ApplyResult { changed: 1, player: state(true) })
                     };
-                    let mut player = Player { state: if empty { PlayerState::default() } else { state(playing) }, apply: &apply };
+                    let mut player = Player::new(if empty { PlayerState::default() } else { state(playing) }, &apply);
                     let mut effects = Vec::new();
                     let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
                     let before = phone.device.host_rule().and_then(|rule| rule.act());
@@ -2429,7 +2626,7 @@ mod tests {
                     moved.set(moved.get() + 1);
                     Some(ApplyResult { changed: 1, player: state(true) })
                 };
-                let mut player = Player { state: state(playing), apply: &apply };
+                let mut player = Player::new(state(playing), &apply);
                 let mut effects = Vec::new();
                 let mut live = LiveTurn { now_ms, authorized: &|_, _| true, player: &mut player };
                 let before = phone.device.host_rule().and_then(|rule| rule.act());
@@ -2473,7 +2670,7 @@ mod tests {
             let old = phone.device.host_rule().unwrap().act().unwrap();
             // A Jump carried out for another device (or the offer taken) while the player plays
             // on: core makes a new activation during the turn; the sound never paused.
-            let mut player = Player { state: state(true), apply: &|_, _, _, _, _| None };
+            let mut player = Player::new(state(true), &|_, _, _, _, _| None);
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
             let new = phone.device.activated(false, false, 1_190).unwrap();
@@ -2495,7 +2692,7 @@ mod tests {
             // Media3 takes the stop, but the player still says it plays (it stops asynchronously).
             let moved = Cell::new(0);
             let apply = |_: &Command, _: &Ready, _, _, _| { moved.set(moved.get() + 1); Some(ApplyResult { changed: 1, player: state(true) }) };
-            let mut player = Player { state: state(true), apply: &apply };
+            let mut player = Player::new(state(true), &apply);
             let mut effects = Vec::new();
             let mut live = LiveTurn { now_ms: 1_200, authorized: &|_, _| true, player: &mut player };
             let staged = phone.host_turn(1_200, None, false, Some(act), &claim, &|_: Act, _: bool| {}, &mut live, &mut effects);
@@ -2731,7 +2928,7 @@ mod tests {
             buffering.sounding_queue = None;
             let staged = {
                 let apply = |_: &Command, _: &Ready, _, _, _| panic!("a buffering car Play must not be stopped");
-                let mut player = Player { state: buffering, apply: &apply };
+                let mut player = Player::new(buffering, &apply);
                 let mut effects = Vec::new();
                 let mut turn = LiveTurn { now_ms: 1_000, authorized: &|_, _| true, player: &mut player };
                 phone.host_turn(1_000, Some(950), false, None, &claim, &|_: Act, _: bool| panic!("nothing to fence"), &mut turn, &mut effects)

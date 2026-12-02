@@ -8,6 +8,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import org.medianexus.music.net.Song
@@ -44,6 +45,9 @@ internal class LinkSide(
     private var gateNumber = 0L
     private var choosing: Long? = null
     private var heardQueue: Long? = null
+    private val steer = SteeredPlayback()
+    private var audioStart = 0L
+    @Volatile private var steered: Capture? = null
     private var heardAt = Long.MIN_VALUE
     private var soundNotBefore = 0L
     private var press: ObservedPress? = null
@@ -71,7 +75,7 @@ internal class LinkSide(
     // builds and tests: in a test a break fails at once; on a device the next turn fails with
     // the clause named. (Release builds leave it to the bridge, which counts.)
     private var contract: JsonElement = JsonNull
-    private var broken: String? = null
+    private val broken = AtomicReference<String?>(null)
 
     init {
         // A new reporter (round 5, LATER 3b): this service's first word to the bridge. The
@@ -95,11 +99,11 @@ internal class LinkSide(
         val clause = (out["broken"] as? JsonPrimitive)?.contentOrNull ?: return
         android.util.Log.e("NexusHost", "port contract broken: $clause ($event)")
         if (android.os.Build.FINGERPRINT == "robolectric") throw AssertionError("port contract broken: $clause ($event)")
-        broken = broken ?: clause
+        broken.compareAndSet(null, clause)
     }
 
     /** The first clause of the port's contract a report broke since this was last asked. */
-    fun takeBroken(): String? = broken.also { broken = null }
+    fun takeBroken(): String? = broken.getAndSet(null)
 
     /** True only inside an already judged command. The ordinary mayPlay path still checks
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
@@ -138,14 +142,30 @@ internal class LinkSide(
         if (uid != uidAt(slot()) && !(oneHost && uid == queue.following()?.let(::uidAt))) return
         heardQueue = player.whole
         heardAt = event.realtimeMs
-        changed()
+        if (oneHost) changed() else {
+            if (exo.isPlaying) audioStart++
+            publishSteered()
+        }
     }
 
     fun interrupted() {
         soundNotBefore = android.os.SystemClock.elapsedRealtime()
         heardQueue = null
-        changed()
+        if (oneHost) changed() else publishSteered()
     }
+
+    /** Publish before doing other work in a player callback. Only the application looper
+     * touches the player or queue; the worker reads this immutable capture without a hop. */
+    fun publishSteered() {
+        if (oneHost) return
+        val before = steered
+        val next = capture()
+        if (before?.gate != next.gate || before?.steer?.state != next.steer?.state ||
+            before?.steer?.audioStart != next.steer?.audioStart
+        ) changed()
+    }
+
+    fun latestSteered(): Capture? = steered
 
     /** A start asked for here that is looked up before it plays: its ticket, and the time of
      *  the tap that asked for it (`at`: an in-app PLAY carries its tap, made before its
@@ -213,7 +233,7 @@ internal class LinkSide(
         if (applying || !value.origin.local) return null
         val at = android.os.SystemClock.elapsedRealtime()
         press = ObservedPress(numbers.incrementAndGet(), value, at)
-        changed()
+        if (oneHost) changed() else publishSteered()
         return at
     }
 
@@ -282,7 +302,7 @@ internal class LinkSide(
         }
         if (choosing != ticket) return
         choosing = null
-        changed()
+        if (oneHost) changed() else publishSteered()
     }
 
     /** The in-app PLAY, or a resumption, came to nothing (or is over either way): a ticket
@@ -347,10 +367,20 @@ internal class LinkSide(
             listKey = key
             list = CapturedQueue(queue.fromPlaceOn(cursor))
         }
+        val sample = if (oneHost) null else {
+            val now = android.os.SystemClock.elapsedRealtime()
+            SteeredSample(
+                steer.observe(
+                    exo.playbackState, exo.playWhenReady, exo.playbackSuppressionReason,
+                    current.current != null && exo.playerError == null, current.sounds, now,
+                ),
+                now, exo.playbackParameters.speed, exo.duration.takeIf { it >= 0 }?.div(1000.0), audioStart,
+            )
+        }
         return Capture(
             gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
-            queue.context, list,
-        )
+            queue.context, list, sample,
+        ).holdExpiredPosition(steered).also { if (!oneHost) steered = it }
     }
 
     /** One-host mode: the word stopped this phone and the player has stopped. The disk comes
@@ -513,6 +543,14 @@ internal class LinkSide(
         return if (uid != uidAt(slot()) || at != exo.currentPosition) CHANGED else REFUSED
     }
 
+    data class SteeredSample(
+        val state: SteeredPlayback.State,
+        val at: Long,
+        val speed: Float,
+        val duration: Double?,
+        val audioStart: Long,
+    )
+
     data class Capture(
         val revision: Long,
         val queueNumber: Long,
@@ -520,13 +558,39 @@ internal class LinkSide(
         val position: Double,
         val context: String,
         val list: CapturedQueue,
+        val steer: SteeredSample? = null,
     ) {
-        fun wire(): JsonObject = buildJsonObject {
+        fun holdExpiredPosition(previous: Capture?): Capture {
+            val sample = steer ?: return this
+            val deadline = sample.state.deadline ?: return this
+            val before = previous ?: return this
+            if (sample.at < deadline || before.steer?.state?.deadline != deadline ||
+                before.queueNumber != queueNumber || before.gate.current != gate.current
+            ) return this
+            // A new callback may still read a moving Media3 clock after the PC shows Pause.
+            return copy(position = before.positionAt(deadline))
+        }
+
+        private fun positionAt(now: Long): Double {
+            val sample = steer ?: return position
+            val until = sample.state.deadline?.let { minOf(now, it) } ?: now
+            val elapsed = if (sample.state.advancing) (until - sample.at).coerceAtLeast(0) else 0
+            val at = position + elapsed / 1000.0 * sample.speed
+            return sample.duration?.let(at::coerceAtMost) ?: at
+        }
+
+        fun wire(now: Long = android.os.SystemClock.elapsedRealtime()): JsonObject = buildJsonObject {
             val rows = list.wire
             put("queue_number", queueNumber)
             put("revision", revision)
             put("playing", gate.playing)
             put("sounding_queue", if (gate.sounds && gate.playing) JsonPrimitive(queueNumber) else JsonNull)
+            // Private JNI fields. The bridge projects these into the existing peer state,
+            // while giving core actual sound evidence when it decides a handoff.
+            steer?.let {
+                put("steer_playing", it.state.playing(now))
+                put("audio_start", it.audioStart)
+            }
             put("can_set_volume", gate.volumeAllowed)
             put("accepts_control", gate.control)
             gate.mayStart?.let { put("can_start", it) }
@@ -537,7 +601,7 @@ internal class LinkSide(
             put("full", buildJsonObject {
                 put("now", rows.now)
                 put("queue", rows.upcoming)
-                put("position", position)
+                put("position", positionAt(now))
                 put("context", context)
                 put("shuffle", gate.shuffle)
                 put("repeat", gate.repeat)
