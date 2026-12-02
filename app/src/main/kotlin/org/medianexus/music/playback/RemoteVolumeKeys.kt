@@ -11,9 +11,9 @@ internal class RemoteVolumeKeys(
     private val scope: CoroutineScope,
     private val now: () -> Long,
     private val target: () -> Target?,
-    private val send: (row: Long, level: Int) -> Boolean,
+    private val send: (row: Long, level: Double) -> Boolean,
 ) {
-    data class Target(val row: Long, val level: Int)
+    data class Target(val row: Long, val level: Double)
 
     /** The device the keys move and its level, held through the moment a press is out: the
      *  remote's level reads as unknown then, and the keys losing their target for it made
@@ -28,7 +28,7 @@ internal class RemoteVolumeKeys(
     ) {
         @Volatile private var last: Target? = null
 
-        fun read(row: Long?, level: Int?): Target? {
+        fun read(row: Long?, level: Double?): Target? {
             if (row == null) return null
             if (level != null) return Target(row, level).also { last = it }
             val held = last?.takeIf { it.row == row } ?: return null
@@ -47,21 +47,19 @@ internal class RemoteVolumeKeys(
     private var pending: Target? = null
     private var timer: Job? = null
 
-    fun adjust(by: Int) {
-        val here = target() ?: return
-        request(here, level(here) + by)
+    /** Distinct key downs retain each step. An Android autorepeat can wait for the pending write. */
+    fun adjust(by: Double, distinctPress: Boolean = false): Double? {
+        val here = target() ?: return null
+        val queued = pending?.takeIf { it.row == here.row }
+        if (!distinctPress && queued != null) return queued.level
+        return request(here, (queued?.level ?: level(here)) + by)
     }
 
-    fun set(to: Int) {
-        val here = target() ?: return
-        request(here, to)
-    }
-
-    private fun level(here: Target): Int =
+    private fun level(here: Target): Double =
         last?.takeIf { it.target.row == here.row && now() - it.at < FEEDBACK_MILLIS }?.target?.level ?: here.level
 
-    private fun request(here: Target, to: Int) {
-        val goal = to.coerceIn(0, 100)
+    private fun request(here: Target, to: Double): Double {
+        val goal = to.coerceIn(0.0, 100.0)
         pending = if (goal == level(here)) null else Target(here.row, goal)
         val previous = last?.takeIf { it.target.row == here.row }
         val wait = previous?.let { SEND_EVERY_MILLIS - (now() - it.at) } ?: 0L
@@ -76,6 +74,7 @@ internal class RemoteVolumeKeys(
                 flush()
             }
         }
+        return goal
     }
 
     private fun flush() {

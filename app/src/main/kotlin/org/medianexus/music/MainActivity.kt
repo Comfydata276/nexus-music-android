@@ -2,6 +2,7 @@ package org.medianexus.music
 
 import android.graphics.Color
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -14,16 +15,24 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import org.medianexus.music.ui.shell.NoticeList
 import org.medianexus.music.ui.shell.Shell
 import org.medianexus.music.ui.signin.SignInScreen
@@ -32,6 +41,10 @@ import org.medianexus.music.ui.theme.Theme
 import org.medianexus.music.ui.theme.themeNamed
 
 class MainActivity : ComponentActivity() {
+    private var volumeLevel by mutableStateOf<Int?>(null)
+    private var clearVolume: Job? = null
+    private val followedVolumeKeys = mutableSetOf<Int>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // The app draws under the system bars, which are see-through, so they show the
         // theme's own colours. Dark only: light icons on them.
@@ -44,24 +57,13 @@ class MainActivity : ComponentActivity() {
         // No grey wash over the three-button bar: the bottom bar is under it.
         window.isNavigationBarContrastEnforced = false
         val graph = graph
-        setContent { Root(graph) }
+        setContent { Root(graph, volumeLevel) }
         // The screens talk to the player only while they can be seen, and only once someone
         // is signed in: before that there's nothing it could play, and binding to it would
         // start the service (and its player) for nothing. It plays on either way.
         lifecycleScope.launch {
             repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
                 graph.accounts.state.collect { account -> if (account != null) graph.player.connect() else graph.player.release() }
-            }
-        }
-        lifecycleScope.launch {
-            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
-                try {
-                    graph.remoteVolumeSession.collect { token ->
-                        mediaController = token?.let { android.media.session.MediaController(this@MainActivity, it) }
-                    }
-                } finally {
-                    mediaController = null
-                }
             }
         }
         // (While in front, a server that couldn't be reached is looked for now and then, so
@@ -113,12 +115,39 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         graph.resumed.value = false
+        followedVolumeKeys.clear()
+        clearVolume?.cancel()
+        volumeLevel = null
         super.onPause()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val direction = when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> 1
+            KeyEvent.KEYCODE_VOLUME_DOWN -> -1
+            else -> return super.dispatchKeyEvent(event)
+        }
+        if (event.action == KeyEvent.ACTION_UP && followedVolumeKeys.remove(event.keyCode)) return true
+        if (event.action == KeyEvent.ACTION_DOWN && graph.resumed.value) {
+            val level = graph.adjustFollowedVolume?.invoke(direction, event.repeatCount > 0)
+            if (level != null) {
+                followedVolumeKeys.add(event.keyCode)
+                volumeLevel = level
+                clearVolume?.cancel()
+                clearVolume = lifecycleScope.launch {
+                    delay(2_000)
+                    volumeLevel = null
+                }
+                return true
+            }
+            if (event.keyCode in followedVolumeKeys) return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 }
 
 @Composable
-private fun Root(graph: Graph) {
+private fun Root(graph: Graph, volumeLevel: Int?) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val colors = remember(settings.theme) { themeNamed(settings.theme) }
     NexusTheme(colors) {
@@ -159,6 +188,17 @@ private fun Root(graph: Graph) {
                         if (shown?.screen == "sign_in") org.medianexus.music.ui.signin.SignInAgainBar(shown) { resigning = true }
                         if (shown != null) org.medianexus.music.ui.signin.NexusNotice(graph, shown)
                     }
+                }
+            }
+            if (volumeLevel != null) {
+                Surface(
+                    modifier = Modifier.align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.statusBars).padding(top = 12.dp),
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                    color = Theme.colors.panel,
+                    contentColor = Theme.colors.text,
+                ) {
+                    Text(stringResource(R.string.link_volume_level, volumeLevel), Modifier.padding(12.dp))
                 }
             }
         }

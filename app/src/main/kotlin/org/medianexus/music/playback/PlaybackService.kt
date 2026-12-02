@@ -93,6 +93,10 @@ import org.medianexus.music.library.columns
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.KeptSongs
 
+internal fun canStartLinkedPlayback(
+    inCall: Boolean, visible: Boolean, foregroundPlayback: Boolean, heldPeerPause: Boolean,
+): Boolean = !inCall && (visible || foregroundPlayback || heldPeerPause)
+
 /**
  * The playback service: one ExoPlayer in a Media3 `MediaLibraryService`. The app's screens,
  * the notification and lock screen, headset buttons and the car all control the same player
@@ -111,8 +115,6 @@ class PlaybackService : MediaLibraryService() {
     private val sound by lazy { org.medianexus.music.sound.PlayerSound(scope) }
     private lateinit var session: MediaLibrarySession
     private val scope = MainScope()
-    /** Counted up when a held volume level runs out, so the session is read again then. */
-    private val volumeHeld = kotlinx.coroutines.flow.MutableStateFlow(0)
     private val main = Handler(Looper.getMainLooper())
     private var linkVolumeReceiver: BroadcastReceiver? = null
 
@@ -275,9 +277,37 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    /** The app admits a steered start in front, or if its foreground player still means to play. */
-    private fun canStartFromLink(): Boolean =
-        !inCall() && (graph.liveForeground?.visible?.value == true || exo.playWhenReady && inForeground())
+    /** A peer can resume its own pause while this service still has Android's foreground. */
+    private fun canStartFromLink(): Boolean = canStartLinkedPlayback(
+        inCall = inCall(),
+        visible = graph.liveForeground?.visible?.value == true,
+        foregroundPlayback = exo.playWhenReady && inForeground(),
+        heldPeerPause = linkSide?.steeredStartLine?.let { graph.nexus?.canStartSteeredPause(it) } == true,
+    )
+
+    private fun forgetSteeredPause() {
+        if (!BuildConfig.NEXUS_ONE_HOST) graph.nexus?.forgetSteeredPause()
+    }
+
+    private fun followVolumeKeys(link: PhoneLink) {
+        val audio = getSystemService(AudioManager::class.java) ?: return
+        val steps = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) -
+            audio.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+        if (steps <= 0) return
+        lateinit var keys: RemoteVolumeKeys
+        val now = android.os.SystemClock::elapsedRealtime
+        val steady = RemoteVolumeKeys.Steady(now, sentAt = { row -> keys.sentAt(row) })
+        fun target(): RemoteVolumeKeys.Target? =
+            steady.read(link.target(), link.state.value?.remote?.volume?.let { it * 100.0 })
+        keys = RemoteVolumeKeys(scope, now, ::target) { row, level ->
+            val remote = link.state.value?.remote
+            remote != null && link.target() == row &&
+                link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100.0)), remote.handle)
+        }
+        graph.adjustFollowedVolume = { direction, repeat ->
+            keys.adjust(direction * 100.0 / steps, distinctPress = !repeat)?.roundToInt()
+        }
+    }
 
 
     override fun onCreate() {
@@ -354,27 +384,7 @@ class PlaybackService : MediaLibraryService() {
         player.observeTransport = ::observeTransport
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
-            var keys: RemoteVolumeKeys? = null
-            val steady = RemoteVolumeKeys.Steady(
-                android.os.SystemClock::elapsedRealtime,
-                sentAt = { row -> keys?.sentAt(row) },
-                expires = { after -> main.postDelayed({ volumeHeld.value++ }, after) },
-            )
-            fun target(): RemoteVolumeKeys.Target? =
-                steady.read(link.target(), link.state.value?.remote?.volume?.let { (it * 100).roundToInt() })
-            val volumeKeys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level ->
-                val remote = link.state.value?.remote
-                remote != null && target()?.row == row && link.target() == row &&
-                    link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100f)), remote.handle)
-            }
-            keys = volumeKeys
-            player.remoteVolume = { target()?.level }
-            player.setRemoteVolume = { level ->
-                if (!carController(session.controllerForCurrentRequest)) volumeKeys.set(level)
-            }
-            player.adjustRemoteVolume = { by ->
-                if (!carController(session.controllerForCurrentRequest)) volumeKeys.adjust(by)
-            }
+            followVolumeKeys(link)
             val volume = LinkVolume(getSystemService(AudioManager::class.java)) { graph.settings.value.linkVolume }
             exo.volume = 1f
             linkSide = LinkSide(
@@ -390,6 +400,7 @@ class PlaybackService : MediaLibraryService() {
                 choice = ::carryLinkChoice,
                 handOn = ::handOnLinkQueue,
                 answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
+                peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground) },
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)
@@ -422,16 +433,6 @@ class PlaybackService : MediaLibraryService() {
             // right, rather than flashing up and going.
             .setLibraryErrorReplicationMode(MediaLibrarySession.LIBRARY_ERROR_REPLICATION_MODE_FATAL)
             .build()
-        graph.phoneLink?.let { link ->
-            scope.launch {
-                // (The car too: in it the volume is the phone's own at once.)
-                kotlinx.coroutines.flow.combine(link.state, graph.car?.state ?: kotlinx.coroutines.flow.flowOf(null), volumeHeld) { _, _, _ -> player.remoteVolume() }
-                    .distinctUntilChanged().collect { volume ->
-                    player.refresh()
-                    graph.remoteVolumeSession.value = session.platformToken.takeIf { volume != null }
-                }
-            }
-        }
         // Media3's notification, its like, shuffle and repeat buttons carrying this app's
         // mark: an intent shaped like one of them, without it, is not carried out (see
         // OwnButtons).
@@ -628,6 +629,7 @@ class PlaybackService : MediaLibraryService() {
      * no standing to come back into it when the server answered again.
      */
     private fun pauseAndStop() {
+        forgetSteeredPause()
         for (each in sessions) each.player.playWhenReady = false
         stopSelf()
     }
@@ -801,6 +803,7 @@ class PlaybackService : MediaLibraryService() {
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
         val side = linkSide
+        if (side?.applying != true) forgetSteeredPause()
         if (side?.applying == true && !canStartFromLink()) return false
         val route = linkRouting
         if (route?.steering == true && side?.startPasses(following = true) != true) {
@@ -969,11 +972,12 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        if (::graph.isInitialized) forgetSteeredPause()
         linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }
         if (::graph.isInitialized) {
             graph.playing = false
-            graph.remoteVolumeSession.value = null
+            graph.adjustFollowedVolume = null
             graph.recording.diagnostics.playing(false)
         }
         if (::graph.isInitialized) graph.sleep.player = null
@@ -1985,6 +1989,7 @@ class PlaybackService : MediaLibraryService() {
             controller?.packageName == "com.android.car.media"
 
     private fun observeTransport(command: Int) {
+        if (command == Player.COMMAND_STOP && linkSide?.applying != true) forgetSteeredPause()
         when (command) {
             Player.COMMAND_STOP -> listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.STOPPED)
             Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> journalReason = StopReason.NEXT
@@ -2166,6 +2171,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             linkSide?.publishSteered()
+            if (playWhenReady || reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) forgetSteeredPause()
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
             graph.playing = playWhenReady
@@ -2834,7 +2840,9 @@ class PlaybackService : MediaLibraryService() {
             PlaybackPress.origin(caller, carController(controller), buttonOf(controller) == Origin.HEADSET)
 
         fun routePlayPause(play: Boolean): Boolean {
-            if (linkRouting?.steering != true || linkSide?.applying == true) return true
+            if (linkSide?.applying == true) return true
+            forgetSteeredPause()
+            if (linkRouting?.steering != true) return true
             val press = takePlayPress() ?: return !play
             return localRoute(press.origin, if (play) Input.PLAY else Input.PAUSE)
         }
@@ -3833,7 +3841,9 @@ class PlaybackService : MediaLibraryService() {
      *  end is looked at again. */
     private fun listenForCalls() {
         runCatching {
-            getSystemService(android.media.AudioManager::class.java)?.addOnModeChangedListener(androidx.core.content.ContextCompat.getMainExecutor(this)) { if (waitingForCall != null && !inCall()) callEnded() }
+            getSystemService(android.media.AudioManager::class.java)?.addOnModeChangedListener(androidx.core.content.ContextCompat.getMainExecutor(this)) {
+                if (inCall()) forgetSteeredPause() else if (waitingForCall != null) callEnded()
+            }
         }
     }
 

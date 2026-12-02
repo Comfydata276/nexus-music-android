@@ -7,7 +7,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -84,8 +86,25 @@ class SignInTest {
     @After
     fun stop() {
         Nexus.socketsForTests = null
-        runCatching { app.graph.nexus?.stop() }
-        standIn.stop()
+        try {
+            retire(app.graph)
+        } finally {
+            standIn.stop()
+        }
+    }
+
+    /** Tear down each simulated process while Robolectric still has its ActivityThread. */
+    private fun retire(graph: Graph) {
+        graph.nexus?.stop()
+        graph.http.dispatcher.cancelAll()
+        val closing = graph.accounts.state.value?.close()
+        runBlocking {
+            withTimeout(30_000) {
+                graph.scope.coroutineContext[Job]?.cancelAndJoin()
+                closing?.join()
+            }
+        }
+        graph.http.connectionPool.evictAll()
     }
 
     private fun nexus(graph: Graph = app.graph): Nexus = runBlocking {
@@ -1100,7 +1119,7 @@ class SignInTest {
     /** The app's objects made again, sealing with a box the test runner can open (it has no
      *  Keystore), and made the app's own. */
     private fun plainGraph(beforeSeal: () -> Unit = {}, openSealed: (ByteArray) -> ByteArray? = { it }): Graph {
-        runCatching { app.graph.nexus?.stop() }
+        retire(app.graph)
         return Graph(app, object : org.medianexus.music.store.SecretBox {
             override fun seal(plain: ByteArray): ByteArray {
                 beforeSeal()

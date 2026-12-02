@@ -61,6 +61,7 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
     private val done = AtomicBoolean()
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var wire: LineSocket? = null
+    val isOpen: Boolean get() = wire != null && !done.get()
     private var openingSample: SharingClock.Sample? = null
 
     fun open(

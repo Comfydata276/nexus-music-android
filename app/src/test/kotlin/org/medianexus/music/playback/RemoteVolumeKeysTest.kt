@@ -11,40 +11,56 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class RemoteVolumeKeysTest {
     @Test
-    fun repeatsSendOneAbsoluteStepPerIntervalEvenWithStaleFeedback() = runTest {
-        val sent = mutableListOf<Pair<Long, Int>>()
+    fun distinctKeysKeepEveryPhoneVolumeStepBeforeFeedback() = runTest {
+        val sent = mutableListOf<Double>()
         val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime },
-            { RemoteVolumeKeys.Target(1, 50) }) { _, level ->
+            { RemoteVolumeKeys.Target(1, 80.0) }) { _, level -> sent.add(level) }
+        val step = -100.0 / 15
+        assertEquals(80 + step, keys.adjust(step, distinctPress = true)!!, 0.000001)
+        assertEquals(80 + step * 2, keys.adjust(step, distinctPress = true)!!, 0.000001)
+        assertEquals(60.0, keys.adjust(step, distinctPress = true)!!, 0.000001)
+        advanceTimeBy(RemoteVolumeKeys.SEND_EVERY_MILLIS)
+        runCurrent()
+        assertEquals(2, sent.size)
+        assertEquals(80 + step, sent.first(), 0.000001)
+        assertEquals(60.0, sent.last(), 0.000001)
+    }
+
+    @Test
+    fun repeatsSendOneAbsoluteStepPerIntervalEvenWithStaleFeedback() = runTest {
+        val sent = mutableListOf<Pair<Long, Double>>()
+        val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime },
+            { RemoteVolumeKeys.Target(1, 50.0) }) { _, level ->
             sent.add(testScheduler.currentTime to level)
         }
-        repeat(40) { keys.adjust(5) }
+        repeat(40) { keys.adjust(5.0) }
         runCurrent()
-        assertEquals(listOf(0L to 55), sent)
+        assertEquals(listOf(0L to 55.0), sent)
         advanceTimeBy(250)
         runCurrent()
-        assertEquals(listOf(0L to 55, 250L to 60), sent)
-        repeat(40) { keys.adjust(-5) }
+        assertEquals(listOf(0L to 55.0, 250L to 60.0), sent)
+        repeat(40) { keys.adjust(-5.0) }
         runCurrent()
         advanceTimeBy(250)
         runCurrent()
-        assertEquals(listOf(0L to 55, 250L to 60, 500L to 55), sent)
+        assertEquals(listOf(0L to 55.0, 250L to 60.0, 500L to 55.0), sent)
     }
 
     @Test
     fun changingTheSteeredDeviceDropsThePendingLevel() = runTest {
-        var here = RemoteVolumeKeys.Target(1, 50)
-        val sent = mutableListOf<Pair<Long, Int>>()
+        var here = RemoteVolumeKeys.Target(1, 50.0)
+        val sent = mutableListOf<Pair<Long, Double>>()
         val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime }, { here }) { row, level ->
             sent.add(row to level)
         }
-        keys.adjust(5)
-        keys.adjust(5)
+        keys.adjust(5.0)
+        keys.adjust(5.0)
         runCurrent()
-        here = RemoteVolumeKeys.Target(2, 40)
+        here = RemoteVolumeKeys.Target(2, 40.0)
         advanceTimeBy(250)
         runCurrent()
-        keys.adjust(5)
-        assertEquals(listOf(1L to 55, 2L to 45), sent)
+        keys.adjust(5.0)
+        assertEquals(listOf(1L to 55.0, 2L to 45.0), sent)
     }
 
     @Test
@@ -57,20 +73,20 @@ class RemoteVolumeKeysTest {
         var sent: Long? = null
         val expiries = mutableListOf<Long>()
         val steady = RemoteVolumeKeys.Steady({ now }, sentAt = { sent }, expires = { expiries += it })
-        assertEquals(RemoteVolumeKeys.Target(1, 80), steady.read(1, 80))
+        assertEquals(RemoteVolumeKeys.Target(1, 80.0), steady.read(1, 80.0))
         // Unknown with no press out: not held.
         now = 500
         assertNull(steady.read(1, null))
         // A press out: held, with a read asked for when the hold runs out.
         sent = 1_000
         now = 1_200
-        assertEquals(RemoteVolumeKeys.Target(1, 80), steady.read(1, null))
+        assertEquals(RemoteVolumeKeys.Target(1, 80.0), steady.read(1, null))
         assertEquals(listOf(RemoteVolumeKeys.HELD_MILLIS - 200 + 1), expiries)
         // Known again, then another device, or no device: nothing held.
         now = 2_000
-        assertEquals(RemoteVolumeKeys.Target(1, 75), steady.read(1, 75))
+        assertEquals(RemoteVolumeKeys.Target(1, 75.0), steady.read(1, 75.0))
         assertNull(steady.read(2, null))
-        assertNull(steady.read(null, 75))
+        assertNull(steady.read(null, 75.0))
         // Past the hold: not held.
         now = 1_000 + RemoteVolumeKeys.HELD_MILLIS + 1
         assertNull(steady.read(1, null))

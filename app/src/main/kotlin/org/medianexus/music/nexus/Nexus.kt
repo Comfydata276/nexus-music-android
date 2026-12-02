@@ -203,6 +203,8 @@ class Nexus internal constructor(
             oneHost = oneHostLine,
             shown = { phoneLink?.lineStatus(it) },
             heldBack = { noteLocal(LINE_HELD_NOTE) },
+            sameSession = { scope -> featureSession.value?.scope?.sameSession(scope) == true },
+            pausedServiceExited = { configureLive() },
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -463,6 +465,16 @@ class Nexus internal constructor(
 
     internal fun withSteeredReply(line: JsonObject, apply: () -> Int): Int =
         live?.withSteeredReply(line, { onWorker { configureLive() } }, apply) ?: apply()
+
+    internal fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean) {
+        live?.peerPaused(line, serviceForeground)
+    }
+
+    internal fun canStartSteeredPause(line: JsonObject): Boolean = live?.canStartSteeredPause(line) == true
+
+    internal fun forgetSteeredPause() {
+        if (live?.forgetSteeredPause() == true) onWorker { configureLive() }
+    }
 
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
 

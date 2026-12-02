@@ -33,6 +33,7 @@ internal class LinkSide(
     private val handOn: (String) -> Unit = {},
     /** A command steered here from another device is about to act (the line keeps answering). */
     private val answerSteered: (JsonObject, () -> Int) -> Int = { _, apply -> apply() },
+    private val peerPaused: (JsonObject) -> Unit = {},
     /** The app's one switch (design D2 5.6). */
     private val oneHost: Boolean = org.medianexus.music.BuildConfig.NEXUS_ONE_HOST,
 ) {
@@ -393,6 +394,10 @@ internal class LinkSide(
         return markQueue(tag, authorized)
     }
 
+    /** Only an incoming Play on this line can use the paused-service start gate. */
+    var steeredStartLine: JsonObject? = null
+        private set
+
     /** Compare on the player turn immediately before invoking any player operation. */
     fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>): Int {
         if (expected != gateNumber || gate() != gate || !ready()) return REFUSED
@@ -400,9 +405,15 @@ internal class LinkSide(
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
         val what = command.command["do"]?.jsonPrimitive?.contentOrNull
+        val peerLine = command.replyLine?.takeIf { !oneHost && command.who == "elsewhere" }
+        steeredStartLine = peerLine?.takeIf { what == "play" }
         org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
         return try {
-            val apply = { choice(command) { carryOut(command, songs) } }
+            val apply = {
+                choice(command) { carryOut(command, songs) }.also { result ->
+                    if (what == "pause" && peerLine != null && result == CHANGED) peerPaused(peerLine)
+                }
+            }
             val result = command.replyLine?.let { answerSteered(it, apply) } ?: apply()
             org.medianexus.music.nexus.LinkTrace.stamp("acted $what -> $result")
             result
@@ -411,6 +422,7 @@ internal class LinkSide(
             playerChanged()
             applyingFromHere = false
             applyingAdmittedStart = false
+            steeredStartLine = null
             applying = false
         }
     }

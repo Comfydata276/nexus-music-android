@@ -20,6 +20,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -721,6 +723,61 @@ class LiveDriverTest {
     }
 
     @Test
+    fun thePeerPauseNeedsEveryConditionOfItsOwnLine() {
+        for (bits in 0 until 64) {
+            fun set(bit: Int) = bits and (1 shl bit) != 0
+            assertEquals("conditions $bits", bits == 63, keepSteeredPause(
+                peerPaused = set(0), serviceForeground = set(1), sameLine = set(2),
+                sameSession = set(3), linked = set(4), online = set(5),
+            ))
+        }
+    }
+
+    @Test
+    fun aPeerPauseOutlivesTheReplyHoldAndEndsAtTheServiceExit() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            val foreground = java.util.concurrent.atomic.AtomicBoolean(true)
+            rig.pause(foreground::get)
+            assertTrue(rig.live.canStartSteeredPause(rig.line))
+            rig.now += 60_000
+            rig.configure()
+            assertEquals("18446744073709551615", rig.deadline().toString())
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+
+            foreground.set(false)
+            assertEquals(true, rig.serviceChecks.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertEquals(JsonNull, rig.deadline())
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+            foreground.set(true)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
+    fun aLocalActionAndAnOldLineEachDiscardThePeerPause() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.pause { true }
+            val oldLine = rig.line
+            rig.now += 60_000
+            assertTrue(rig.live.forgetSteeredPause())
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+
+            rig.playing(true)
+            rig.pause { true }
+            rig.open(2)
+            assertFalse(rig.live.canStartSteeredPause(oldLine))
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+            rig.pause { true }
+            rig.configure(generation = 2)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
     fun frequentCommandsHitTheCapAndALocalPauseDoesNotArmTheNextLine() {
         ReplyWire(backend).use { rig ->
             rig.open()
@@ -761,6 +818,7 @@ class LiveDriverTest {
         private val upgraded = LinkedBlockingQueue<JsonObject>()
         private val configured = AtomicReference<JsonObject>()
         val heard = LinkedBlockingQueue<String>()
+        val serviceChecks = LinkedBlockingQueue<Boolean>()
         val answer = """{"peer":{"to":"${"01".repeat(16)}","nonce":"${"02".repeat(16)}","kind":"answer","number":7,"payload":{"changed":true}}}"""
         @Volatile var now = 100_000L
         var line = id(1)
@@ -787,6 +845,10 @@ class LiveDriverTest {
                     """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]]}}""",
                 ).jsonObject else buildJsonObject { put("text", answer) }
             },
+            pausedServiceExited = {
+                configureHere(1)
+                serviceChecks.add(true)
+            },
         )
 
         private fun id(number: Int) = buildJsonObject {
@@ -811,10 +873,12 @@ class LiveDriverTest {
             assertEquals(line, upgraded.poll(5, TimeUnit.SECONDS))
         }
 
+        private fun configureHere(generation: Int) {
+            live.configure(AppSession(AppScope(buildJsonObject { put("generation", generation) }), false, true), origin)
+        }
+
         fun configure(generation: Int) {
-            worker.submit {
-                live.configure(AppSession(AppScope(buildJsonObject { put("generation", generation) }), false, true), origin)
-            }.get(5, TimeUnit.SECONDS)
+            worker.submit { configureHere(generation) }.get(5, TimeUnit.SECONDS)
         }
 
         fun configure() = configure(generation = 1)
@@ -827,7 +891,11 @@ class LiveDriverTest {
             uses.set(LiveUse(foreground = false, playing = playing, steering = true))
         }
 
-        fun pause() = live.withSteeredReply(line, ::configure) { playing(false); 1 }
+        fun pause(serviceForeground: (() -> Boolean)? = null) = live.withSteeredReply(line, ::configure) {
+            playing(false)
+            serviceForeground?.let { live.peerPaused(line, it) }
+            1
+        }
 
         fun noOp() = live.withSteeredReply(line, ::configure) { 2 }
 
@@ -933,6 +1001,8 @@ class LiveDriverTest {
         val delivered = LinkedBlockingQueue<JsonObject>()
         val heard = LinkedBlockingQueue<String>()
         val header = AtomicReference<String?>()
+        val clientHasHeaders = java.util.concurrent.CountDownLatch(1)
+        val allowClientUpgrade = java.util.concurrent.CountDownLatch(1)
         backend.answer = { request ->
             header.set(request.headers["X-Nexus-Host"])
             MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
@@ -964,8 +1034,15 @@ class LiveDriverTest {
             })
         }
         uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+        val http = OkHttpClient.Builder().eventListener(object : EventListener() {
+            override fun responseHeadersEnd(call: Call, response: Response) {
+                if (response.code != 101) return
+                clientHasHeaders.countDown()
+                check(allowClientUpgrade.await(EVENT_SECONDS, TimeUnit.SECONDS))
+            }
+        }).build()
         val live = LiveDriver(
-            worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { now },
+            worker, uses::get, online = { true }, http = { http }, now = { now },
             whenReadable = { it() }, event = { delivered.add(it) }, grant = { grants.poll() }, oneHost = true,
         )
         fun send(serial: Int) = worker.submit {
@@ -990,6 +1067,19 @@ class LiveDriverTest {
             }.get(5, TimeUnit.SECONDS)
             assertEquals("opened", next())
             assertEquals("1", header.get())
+            // The server can call onOpen before the client's socket is installed. Production
+            // core only issues the report grant after the driver's upgraded event.
+            assertTrue(clientHasHeaders.await(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertTrue(delivered.none { "upgraded" in it })
+            allowClientUpgrade.countDown()
+            var upgraded: JsonObject? = null
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(EVENT_SECONDS)
+            while (upgraded == null) {
+                val event = delivered.poll((end - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+                checkNotNull(event) { "the client's line never upgraded" }
+                upgraded = event["upgraded"]?.jsonObject
+            }
+            assertEquals(id, upgraded.getValue("line"))
 
             // An ordinary report: written, and nothing handed back.
             val sound = """{"sound":{"seq":1,"act":77,"sounding":true,"age_ms":5,"car":false,"deliberate":false,"holding":false,"leaving":false}}"""
@@ -1010,6 +1100,7 @@ class LiveDriverTest {
             assertEquals(leaving, heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
             assertEquals("written" to permit(4), handedBack()?.let { (kind, body) -> kind to body.getValue("permit").jsonObject })
         } finally {
+            allowClientUpgrade.countDown()
             worker.submit(live::stop).get(5, TimeUnit.SECONDS)
             worker.shutdownNow()
         }
