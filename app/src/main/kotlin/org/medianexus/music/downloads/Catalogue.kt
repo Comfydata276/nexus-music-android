@@ -147,9 +147,15 @@ class Catalogue(
         /** Songs asked for by themselves (a song's own Download), which keep their files
          *  whatever becomes of any list they are also in. */
         val singles: Set<String> = emptySet(),
+        /** Browse changes are observable even when the contents return to their old value. */
+        val browseRevision: Long = 0,
+        val lyricsChange: LyricsChange = LyricsChange(),
     ) {
         val ids: Set<String> get() = songs.keys
     }
+
+    /** Adjacent additions are actionable by ID. Skipped updates can use [Snapshot.ids]. */
+    data class LyricsChange(val revision: Long = 0, val removedAt: Long = 0, val added: String? = null)
 
     /** Downloads that were marked whole and whose files were found, when the catalogue was
      *  read, to be missing or not the length recorded: no longer downloads, and to be fetched
@@ -350,7 +356,7 @@ class Catalogue(
         if (now.size != was.size) {
             lists[SINGLES] = DownloadedList(SINGLES, songs = now)
             writeLists()
-            publish()
+            publish(browseChanged = false)
         }
     }
 
@@ -365,19 +371,19 @@ class Catalogue(
         if (now.size == was.size) return@synchronized true
         val next = LinkedHashMap(lists)
         if (now.isEmpty()) next.remove(SINGLES) else next[SINGLES] = DownloadedList(SINGLES, songs = now)
-        if (!withdrawn(next)) return@synchronized false
-        publish()
+        if (!writeWishes(next)) return@synchronized false
+        publish(browseChanged = false)
         true
     }
 
     /** Writes what is wanted, as it is to be from now on, durably; only then is it so in
      *  memory. False if it could not be written: then nothing has changed, here or on the
      *  disk. */
-    private fun withdrawn(next: LinkedHashMap<String, DownloadedList>): Boolean {
+    private fun writeWishes(next: LinkedHashMap<String, DownloadedList>, failure: String = "nothing was removed"): Boolean {
         try {
             writeAtomically(File(dir, LISTS_FILE), json.encodeToString(ListSerializer(DownloadedList.serializer()), next.values.toList()).toByteArray(), durable = true)
         } catch (e: IOException) {
-            note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): nothing was removed")
+            note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): $failure")
             return false
         }
         lists.clear()
@@ -409,7 +415,7 @@ class Catalogue(
             songs[entry.song.id] = entry
             compactIfDue()
             if (failures.remove(entry.song.id) != null) writeFailures()
-            publish()
+            publish(addedSong = entry.song.id.takeIf { before == null })
             // A copy this one replaces (always under another name: see `SongFetch`): gone
             // only now, the new one marked, and shown, in its place.
             if (before != null && before.file != entry.file) File(dir, before.file).delete()
@@ -437,8 +443,9 @@ class Catalogue(
                 went += id
             }
             compactIfDue()
-            if (failures.keys.removeAll(ids.toSet())) writeFailures()
-            if (went.isNotEmpty()) publish()
+            val clearedFailures = failures.keys.removeAll(ids.toSet())
+            if (clearedFailures) writeFailures()
+            if (went.isNotEmpty() || clearedFailures) publish(browseChanged = went.isNotEmpty(), removedSongs = went.isNotEmpty())
             return went
         }
     }
@@ -527,7 +534,7 @@ class Catalogue(
             sweep()
             left = leftAfterClear()
         }
-        publish()
+        publish(removedSongs = was.isNotEmpty())
         if (left.isNotEmpty()) note("downloads: ${left.size} of the files in the downloads' folder could not be removed")
         left.isEmpty()
     }
@@ -537,11 +544,13 @@ class Catalogue(
         file.isDirectory || (file.name !in KEPT_THROUGH_A_CLEAR && !(file.name.startsWith(".") && file.name.endsWith(".tmp")))
     }
 
-    /** Remembers a list as downloaded (or with its songs as they are now), or forgets it. */
-    fun keep(collection: DownloadedList) = synchronized(lock) {
-        lists[collection.key] = collection
-        writeLists()
+    /** Remembers a list as downloaded after its wish has been written. */
+    fun keep(collection: DownloadedList): Boolean = synchronized(lock) {
+        if (lists[collection.key] == collection) return@synchronized true
+        val next = LinkedHashMap(lists).apply { put(collection.key, collection) }
+        if (!writeWishes(next, "the list was not saved")) return@synchronized false
         publish()
+        true
     }
 
     /**
@@ -552,7 +561,7 @@ class Catalogue(
      */
     fun forget(key: String): Boolean = synchronized(lock) {
         if (key !in lists) return@synchronized true
-        if (!withdrawn(LinkedHashMap(lists).apply { remove(key) })) return@synchronized false
+        if (!writeWishes(LinkedHashMap(lists).apply { remove(key) })) return@synchronized false
         publish()
         true
     }
@@ -561,13 +570,13 @@ class Catalogue(
         failures.remove(failure.song.id)
         failures[failure.song.id] = failure
         writeFailures()
-        publish()
+        publish(browseChanged = false)
     }
 
     fun clearFailures(ids: Collection<String>) = synchronized(lock) {
         if (failures.keys.removeAll(ids.toSet())) {
             writeFailures()
-            publish()
+            publish(browseChanged = false)
         }
     }
 
@@ -692,8 +701,17 @@ class Catalogue(
         }
     }
 
-    private fun publish() {
-        now.value = Snapshot(LinkedHashMap(songs), lists.values.filter { it.key != SINGLES }, LinkedHashMap(failures), lists[SINGLES]?.songs?.toSet().orEmpty())
+    private fun publish(browseChanged: Boolean = true, addedSong: String? = null, removedSongs: Boolean = false) {
+        val before = now.value
+        val revision = before.browseRevision + if (browseChanged) 1 else 0
+        val lyrics = before.lyricsChange.let {
+            when {
+                removedSongs -> LyricsChange(it.revision + 1, it.revision + 1)
+                addedSong != null -> LyricsChange(it.revision + 1, it.removedAt, addedSong)
+                else -> it
+            }
+        }
+        now.value = Snapshot(LinkedHashMap(songs), lists.values.filter { it.key != SINGLES }, LinkedHashMap(failures), lists[SINGLES]?.songs?.toSet().orEmpty(), revision, lyrics)
     }
 
     /**

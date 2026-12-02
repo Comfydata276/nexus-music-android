@@ -11,8 +11,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
@@ -733,20 +733,20 @@ class AccountGraph(
         // A downloaded song has its lyrics with no signal: fetched as it arrives, and for one
         // already on the phone, when the server can next be asked (as sparingly as downloads:
         // with Wi-Fi only on, on Wi-Fi).
-        downloads?.let { d ->
+        downloads?.let {
             scope.launch {
-                // Looked at again whenever lyrics may next be fetched: the downloads change, the
-                // server comes back, the network or the Wi-Fi-only setting changes.
-                kotlinx.coroutines.flow.combine(
-                    // (What is downloaded as drawn, and once it has stood still for two seconds: in
-                    // a burst every song arriving went through all the downloads' lyrics again, P42.)
-                    @OptIn(kotlinx.coroutines.FlowPreview::class)
-                    d.shown.map { it.downloaded.keys }.distinctUntilChanged().debounce(LYRICS_SETTLE_MILLIS),
+                val connection = combine(
                     reach.map { it.offline }.distinctUntilChanged(),
                     wiring?.network ?: kotlinx.coroutines.flow.flowOf(null),
                     settings.map { it.downloadWifiOnly }.distinctUntilChanged(),
-                ) { ids, _, _, _ -> ids }
-                    .collect { ids -> lyrics.downloaded(ids) { !settings.value.downloadWifiOnly || wiring?.network?.value?.unmetered != false } }
+                ) { offline, network, wifiOnly -> Triple(offline, network, wifiOnly) }
+                val songs = catalogue.state.map { it.lyricsChange to it.ids }.distinctUntilChangedBy { it.first.revision }
+                combine(songs, connection) { downloaded, network -> downloaded to network }
+                    .collect { (downloaded, network) ->
+                        lyrics.downloaded(downloaded.second, downloaded.first, network) {
+                            !settings.value.downloadWifiOnly || wiring?.network?.value?.unmetered != false
+                        }
+                    }
             }
         }
         scope.launch {
@@ -889,10 +889,6 @@ class AccountGraph(
 
     private companion object {
         const val MOST_COVER_BYTES = 16L * 1024 * 1024
-
-        /** Lyrics of downloaded songs are looked for once what is downloaded has stood still
-         *  this long (nobody waits for them; a burst of songs restarted the look each time). */
-        const val LYRICS_SETTLE_MILLIS = 2_000L
 
         /** How often the copy of the library is checked against the server while the app is
          *  in use (Windows' five minutes). */

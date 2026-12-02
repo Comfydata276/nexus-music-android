@@ -149,6 +149,33 @@ class LyricsTest {
         assertFalse(File(folder.root, "data/new.json").exists())
     }
 
+    @Test
+    fun lyricsWorkWhileDownloadsKeepArrivingAndDrainAfterwards() = runTest {
+        val asked = mutableListOf<String>()
+        val first = CompletableDeferred<Unit>()
+        val lyrics = book({ id ->
+            asked += id
+            if (id == "song-1") first.await()
+            timed
+        })
+        var wanted = emptySet<String>()
+        for (count in 1..60) {
+            val id = "song-$count"
+            wanted += id
+            lyrics.downloaded(wanted, Catalogue.LyricsChange(count.toLong(), added = id), "wifi") { true }
+            if (count == 8) first.complete(Unit)
+            testScheduler.advanceTimeBy(100)
+            if (count == 30) {
+                assertTrue("the first lookup was not restarted", File(folder.root, "data/song-1.json").isFile)
+                assertTrue("made progress without a quiet window", asked.size > 8)
+            }
+        }
+        advanceUntilIdle()
+        assertEquals(wanted, asked.toSet())
+        assertEquals(60, asked.size)
+        assertEquals(60, File(folder.root, "data").listFiles()!!.size)
+    }
+
     /** What is kept with a download includes its levelling values, so it levels offline. */
     @Test
     fun a_download_keeps_the_songs_levelling_values() {

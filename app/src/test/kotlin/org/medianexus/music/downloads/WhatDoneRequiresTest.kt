@@ -410,7 +410,7 @@ class WhatDoneRequiresTest {
     fun aDownloadThatFailsWhenPlayedIsKeptUntilItsFreshCopyHasTakenItsPlace() {
         val (catalogue, engine) = appStarted()
         val song = flac("s1", five)
-        run { engine.toggle(DownloadedList("playlist:p1", "Mix", songs = listOf("s1")), listOf(song)) }
+        run { engine.toggle(DownloadedList("playlist:p1", "Mix", songs = listOf("s1")), listOf(song), Downloads.ListIntent.DOWNLOAD) }
         until("downloaded") { catalogue.has("s1") && !engine.state.value.busy }
         val was = catalogue.entry("s1")!!
         // The server goes out of reach, and the file fails when played (the player met an

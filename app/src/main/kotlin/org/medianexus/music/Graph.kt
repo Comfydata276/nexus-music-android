@@ -729,8 +729,8 @@ class Graph(
                     account.scope.launch {
                         var busy = false
                         downloads.state.collect { state ->
-                            if (busy && !state.busy && state.settled && state.batchTotal > 0) batchEnded(context, state)
-                            busy = state.busy
+                            if (busy && !state.batchInProgress && state.settled && state.batchTotal > 0) batchEnded(context, state)
+                            busy = state.batchInProgress
                         }
                     }
                 }

@@ -118,10 +118,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
     // Each row keyed by its song (and, for a song the list has twice, which time), not by its
     // place in the list: a song arriving above it moves its place, and a key that moved with it
     // built every row in sight again at each arrangement (P42).
-    val keys = remember(shownList) {
-        val seen = HashMap<String, Int>()
-        Array(shownList.size) { i -> shownList[i].id.let { id -> val n = seen.merge(id, 1, Int::plus)!!; if (n == 1) id else "$id#$n" } }
-    }
+    val keys = remember(shownList) { downloadedRowKeys(shownList) }
     val list = rememberLazyListState()
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     val ids = remember(songs) { songs.mapTo(HashSet()) { it.id } }
@@ -187,5 +184,16 @@ fun DownloadedListPage(route: Route.Downloaded) {
             }
             item(key = "end", contentType = "end") { Box(Modifier.fillMaxWidth().heightIn(min = 8.dp)) }
         }
+    }
+}
+
+/** The occurrence comes before the ID, which may itself contain separators. */
+internal fun downloadedRowKeys(songs: List<Song>): Array<String> {
+    val seen = HashMap<String, Int>()
+    return Array(songs.size) { place ->
+        val id = songs[place].id
+        val occurrence = (seen[id] ?: 0) + 1
+        seen[id] = occurrence
+        "song/$occurrence/$id"
     }
 }

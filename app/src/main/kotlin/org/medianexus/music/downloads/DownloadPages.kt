@@ -33,16 +33,22 @@ object DownloadPages {
         }
     }
 
-    /** The download button on a list's page: what Windows' `toggle_page_download` does, and
-     *  what to say about it. */
-    suspend fun toggle(context: Context, account: AccountGraph, key: String): String? {
+    /** Applies the action from the page. The debug control has no drawn page. */
+    suspend fun toggle(context: Context, account: AccountGraph, key: String, intent: Downloads.ListIntent? = null): String? {
         val downloads = account.downloads ?: return null
         val (list, songs) = listFor(account, key, context.getString(R.string.liked_songs)) ?: return context.getString(R.string.cant_reach_server)
-        return when (val done = withContext(Dispatchers.Main.immediate) { downloads.toggle(list, songs) }) {
+        val action = intent ?: when (org.medianexus.music.ui.downloads.ListDownload.of(downloads.state.value, songs.mapTo(HashSet()) { it.id }, key).state) {
+            1 -> Downloads.ListIntent.CANCEL
+            2 -> Downloads.ListIntent.REMOVE
+            else -> Downloads.ListIntent.DOWNLOAD
+        }
+        return when (val done = withContext(Dispatchers.Main.immediate) { downloads.toggle(list, songs, action) }) {
             Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
+            Downloads.Toggled.NothingToCancel -> context.getString(R.string.nothing_left_to_cancel)
             Downloads.Toggled.Removed -> context.getString(R.string.removed_from_downloads)
+            Downloads.Toggled.RemoveIncomplete -> context.getString(R.string.download_remove_incomplete)
             Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
-            Downloads.Toggled.Failed -> context.getString(R.string.couldnt_change_downloads)
+            Downloads.Toggled.Failed -> context.getString(if (action == Downloads.ListIntent.CANCEL) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)
             is Downloads.Toggled.Asked -> said(context, done.asked)
         }
     }
@@ -55,6 +61,8 @@ object DownloadPages {
         val downloads = account.downloads ?: return null
         return when (withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly) }) {
             Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
+            Downloads.Toggled.NothingToCancel -> context.getString(R.string.nothing_left_to_cancel)
+            Downloads.Toggled.RemoveIncomplete -> context.getString(R.string.download_remove_incomplete)
             Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
             Downloads.Toggled.Failed -> context.getString(if (cancelOnly) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)
             else -> context.getString(R.string.removed_from_downloads)
@@ -71,6 +79,7 @@ object DownloadPages {
     fun said(context: Context, asked: Asked): String = when (asked) {
         is Asked.Started -> if (asked.count == 1) context.getString(R.string.downloading_song, asked.first.title) else context.resources.getQuantityString(R.plurals.downloading_songs, asked.count, asked.count)
         Asked.AlreadyDownloaded -> context.getString(R.string.already_downloaded)
+        Asked.ListNotSaved -> context.getString(R.string.download_list_not_saved)
         is Asked.NoRoom -> context.getString(R.string.no_room, Downloads.sizeLabel(asked.needed), Downloads.sizeLabel(asked.free))
         Asked.Offline -> context.getString(R.string.downloads_wait_offline)
     }

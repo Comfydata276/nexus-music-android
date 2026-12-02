@@ -102,7 +102,7 @@ data class ListDownload(val state: Int, val done: Int, val total: Int, val progr
     companion object {
         /** `ids` are the list's songs, as a set: made once for the list, not at every change
          *  (a song in it twice is one song to download). */
-        fun of(downloads: DownloadsState, ids: Set<String>): ListDownload {
+        fun of(downloads: DownloadsState, ids: Set<String>, list: String? = null): ListDownload {
             if (ids.isEmpty()) return ListDownload(0, 0, 0, 0f)
             // Whichever of the two is smaller is the one gone through.
             val saved = if (ids.size <= downloads.downloaded.size) ids.count { it in downloads.downloaded } else downloads.downloaded.keys.count { it in ids }
@@ -114,7 +114,7 @@ data class ListDownload(val state: Int, val done: Int, val total: Int, val progr
                 partial += ((active.state as? SongState.Fetching)?.fraction ?: 0f).coerceAtLeast(0f)
             }
             val state = when {
-                busy -> 1
+                busy -> if (list == null || downloads.collections.any { it.key == list }) 1 else 0
                 saved == ids.size && saved > 0 -> 2
                 else -> 0
             }

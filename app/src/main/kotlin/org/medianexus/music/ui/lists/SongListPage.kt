@@ -112,7 +112,7 @@ fun SongListPage(
     // and the button, not the page.
     val marks = rememberDownloadMarks()
     val ids = remember(songs) { songs?.mapTo(HashSet()) { it.id } ?: emptySet<String>() }
-    val listDownload by remember(marks, ids) { derivedStateOf { ListDownload.of(marks.now, ids) } }
+    val listDownload by remember(marks, ids, key) { derivedStateOf { ListDownload.of(marks.now, ids, key) } }
     val offline by remember(marks) { derivedStateOf { marks.offline } }
     val player = ui.player
     val from by player.from.collectAsStateWithLifecycle()
@@ -217,7 +217,12 @@ fun SongListPage(
                             state = now.state, done = now.done, total = now.total, progress = now.progress,
                             onClick = {
                                 val account = ui.account ?: return@DownloadButton
-                                val go = { scope.launch { org.medianexus.music.downloads.DownloadPages.toggle(android, account, key)?.let(ui::toast) }; Unit }
+                                val intent = when (now.state) {
+                                    1 -> org.medianexus.music.downloads.Downloads.ListIntent.CANCEL
+                                    2 -> org.medianexus.music.downloads.Downloads.ListIntent.REMOVE
+                                    else -> org.medianexus.music.downloads.Downloads.ListIntent.DOWNLOAD
+                                }
+                                val go = { scope.launch { org.medianexus.music.downloads.DownloadPages.toggle(android, account, key, intent)?.let(ui::toast) }; Unit }
                                 when {
                                     onDownload != null -> onDownload(now)
                                     // All of it downloaded: what the button offers, not done
