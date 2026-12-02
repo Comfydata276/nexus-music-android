@@ -148,7 +148,7 @@ fun RequestsPage() {
 
     Column(Modifier.fillMaxSize()) {
         TitleBar(stringResource(R.string.requests), onBack = ui.navigator::back)
-        Refreshable(state.asking && waiting != null, { router.refresh(); if (here.connected) model.again() }) {
+        Refreshable(state.asking && waiting != null, { ui.waitingForServer(); router.refresh(); if (here.connected) model.again() }) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
                 if (!here.connected) {
                     val words = RequestsWords[if (here.offline) "offline" else "unavailable"]

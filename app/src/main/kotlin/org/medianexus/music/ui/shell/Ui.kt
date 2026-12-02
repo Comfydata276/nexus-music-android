@@ -58,11 +58,25 @@ class Ui(val graph: Graph, val navigator: Navigator) {
     val player get() = graph.player
 
 
-    /** Opens a page, closing Now Playing if it's over it (its artist, say). */
+    /** Opens a page, closing Now Playing if it's over it (its artist, say). A page that needs
+     *  the Nexus server (Stats, Requests and its outside pages) opened by the person is the
+     *  person waiting for it (P39). */
     fun open(route: Route) {
         queueOpen = false
         nowPlaying = false
+        if (route is Route.Stats || route == Route.Requests || route is Route.OutsideArtist || route is Route.OutsideAlbum) waitingForServer()
         navigator.open(route)
+    }
+
+    /**
+     * The person is waiting for the Nexus server (core C32, `Press::WaitingForServer`): said
+     * at a press that needs it, before the call the press makes. ONLY from a person's press
+     * (a tap, a pull, Try again, a key): never from a timer, a poll, a recomposition or a
+     * worker (P39; its report lists every caller). Core asks nothing when the session is
+     * verified, signed out or Offline, and at most once in 15 s otherwise.
+     */
+    fun waitingForServer() {
+        graph.nexus?.waitingForServer()
     }
 
     fun toast(text: String) = graph.toasts.show(text)

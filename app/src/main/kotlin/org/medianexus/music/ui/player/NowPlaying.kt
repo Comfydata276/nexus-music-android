@@ -201,7 +201,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     }
                 }
                 if (connect) {
-                    IconButton(R.drawable.ic_monitor_speaker, stringResource(R.string.link_connect), { connectOpen = true }, tint = colors.text)
+                    IconButton(R.drawable.ic_monitor_speaker, stringResource(R.string.link_connect), { ui.waitingForServer(); connectOpen = true }, tint = colors.text)
                 }
                 // Offline, the same pill as every page's title bar.
                 org.medianexus.music.ui.parts.LocalTitlePill.current()
@@ -218,7 +218,7 @@ fun NowPlaying(onClose: () -> Unit) {
             }
             // The same word as every page has, when the home network is out of bounds.
             LocalNetworkBar(ui.graph)
-            if (!oneHost) SteeringLine(snapshot) { connectOpen = true }
+            if (!oneHost) SteeringLine(snapshot) { ui.waitingForServer(); connectOpen = true }
             if (now == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     if (awaitingFull) {
@@ -241,7 +241,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
                         if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side)) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, transportWaiting, awaitingFull, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, transportWaiting, awaitingFull, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -254,7 +254,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     ) {
                         Spacer(Modifier.height(8.dp))
                         if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side)) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, transportWaiting, awaitingFull, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, transportWaiting, awaitingFull, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 }
             }

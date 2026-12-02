@@ -122,11 +122,11 @@ fun StatsPage(route: Route.Stats) {
         TitleBar(StatsWords["title"], onBack = ui.navigator::back)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "periods") {
-                StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) period = it })
+                StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) { ui.waitingForServer(); period = it } })
             }
             if (period >= all) item(key = "filters") {
                 ChipRow(filters.map { it.first }, filters.indexOfFirst { it.second == period }.coerceAtLeast(0),
-                    onChoose = { period = filters[it].second })
+                    onChoose = { ui.waitingForServer(); period = filters[it].second })
             }
             if (status != null) item(key = "status") { Note(status) }
             if (overview != null && overview.starts > 0L) {

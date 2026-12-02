@@ -96,7 +96,7 @@ fun OutsideArtistPage(route: Route.OutsideArtist) {
     val covers = remember(artist) { artist?.let { (it.albums + it.smaller).associate { release -> release.offer.album to release.offer.cover } }.orEmpty() }
     Column(Modifier.fillMaxSize()) {
         TitleBar(if (scrolled) name else "", onBack = ui.navigator::back)
-        Refreshable(state.asking && artist != null, model::again) {
+        Refreshable(state.asking && artist != null, { ui.waitingForServer(); model.again() }) {
             val width = with(androidx.compose.ui.platform.LocalDensity.current) { androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp() }
             val columns = gridColumns(width)
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -218,7 +218,7 @@ fun OutsideAlbumPage(route: Route.OutsideAlbum) {
     )
     Column(Modifier.fillMaxSize()) {
         TitleBar(if (scrolled) title else "", onBack = ui.navigator::back)
-        Refreshable(state.asking && page != null, model::again) {
+        Refreshable(state.asking && page != null, { ui.waitingForServer(); model.again() }) {
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
                 item(key = "hero", contentType = "hero") {
                     val artistId = offer?.artistId.orEmpty()
@@ -282,6 +282,10 @@ internal fun Said(text: String, onRetry: (() -> Unit)? = null) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         BasicText(text, Modifier.fillMaxWidth(), style = Theme.type.body.copy(color = Theme.colors.muted, textAlign = TextAlign.Center))
-        if (onRetry != null) TextButton(stringResource(R.string.try_again), onRetry)
+        // (Try again is the person waiting for the server: P39.)
+        if (onRetry != null) {
+            val ui = LocalUi.current
+            TextButton(stringResource(R.string.try_again), { ui.waitingForServer(); onRetry() })
+        }
     }
 }
