@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -344,7 +345,7 @@ class Updater(
                     delay(CONFIRM_AGAIN_MS)
                     if (attempt === mine && mine.state == Attempt.State.AWAITING_CONFIRMATION && around?.onScreen == true) {
                         mine.confirmShown = false
-                        decide()
+                        on { decide() }
                     }
                 }
             }
@@ -495,7 +496,7 @@ class Updater(
                     note("Update: GitHub is limiting requests from this network (${answer.status}); not asked again before ${clockTime(answer.until)}")
                     // Asked once by itself just after that time, while the app runs (once: if
                     // that check meets the limit again, the next is the app's usual occasion).
-                    limitCheck?.cancel()
+                    if (!afterLimit) limitCheck?.cancel()
                     if (!afterLimit) limitCheck = scope.launch(confined) {
                         delay((answer.until - clock()).coerceAtLeast(0) + LIMIT_MARGIN_MS)
                         check(manual = false, afterLimit = true)
@@ -830,10 +831,12 @@ class Updater(
     /** [decide] again after `ms` (none if null); a later call replaces an earlier one. */
     private fun later(ms: Long?) {
         quietCheck?.cancel()
+        // (The timer only waits; the decision runs on its own, so that a later timer never
+        // cancels a decision, or an install, under way.)
         quietCheck = ms?.let { wait ->
             scope.launch(confined) {
                 delay(wait)
-                decide()
+                on { decide() }
             }
         }
     }
@@ -851,8 +854,10 @@ class Updater(
             mine.state = Attempt.State.ENDED
             if (attempt === mine) attempt = null
         }
-        overdue?.cancel()
-        confirmAgain?.cancel()
+        // (Not the job ending it, if it is one of them: it goes on to decide again.)
+        val me = currentCoroutineContext()[Job]
+        if (overdue !== me) overdue?.cancel()
+        if (confirmAgain !== me) confirmAgain?.cancel()
         // (A session being copied is the installer's to abandon, and it does.)
         val kept = if (session >= 0 && (had == Attempt.State.COMMITTED || had == Attempt.State.AWAITING_CONFIRMATION)) {
             withContext(io) { runCatching { app.abandon(session) }.getOrDefault(true) }
