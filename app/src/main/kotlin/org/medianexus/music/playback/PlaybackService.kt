@@ -1162,7 +1162,7 @@ class PlaybackService : MediaLibraryService() {
         next.scope.launch {
             var shown: List<CarEntry>? = null
             val songs = HashMap<String, List<String>>()
-            val downloaded = now.downloads?.state?.map { it.downloaded.keys }?.distinctUntilChanged() ?: kotlinx.coroutines.flow.flowOf(emptySet())
+            val downloaded = now.downloads?.shown?.map { it.downloaded.keys }?.distinctUntilChanged() ?: kotlinx.coroutines.flow.flowOf(emptySet())
             kotlinx.coroutines.flow.combine(now.mixes.state, graph.watch.state.map { it.offline }.distinctUntilChanged(), downloaded) { _, _, _ -> }.collect {
                 val home = next.tree.madeForYouShown()
                 val ids = buildList {

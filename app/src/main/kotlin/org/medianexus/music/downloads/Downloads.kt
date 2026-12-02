@@ -1154,13 +1154,20 @@ class Downloads(
      * change while one is out is counted after it): every file under it, whoever's it is.
      * What the person is told the downloads take must be what removing them would give back.
      */
+    @Volatile private var lastMeasured = 0L
+
     private fun measure() {
         if (measuring?.isActive == true) {
             measureAgain = true
             return
         }
+        // (At most once every MEASURE_GAP_MILLIS: in a burst the folder changes with every song,
+        // and walking thousands of files each time took a core of its own, P42.)
+        val wait = (lastMeasured + MEASURE_GAP_MILLIS - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0)
         measuring = scope.launch(Dispatchers.IO) {
+            if (wait > 0) delay(wait)
             val total = runCatching { catalogue.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(-1L)
+            lastMeasured = android.os.SystemClock.uptimeMillis()
             withContext(Dispatchers.Main.immediate) {
                 measuring = null
                 if (total >= 0 && total != occupied) {
@@ -1530,6 +1537,9 @@ class Downloads(
          *  only every [TICK_MILLIS] anyway, so nothing a person watches lags by more than a
          *  quarter of a second; twenty arrivals a second become four redraws. */
         const val SHOWN_EVERY_MILLIS = 250L
+
+        /** The folder is added up at most this often (what it takes up is a number on a page). */
+        private const val MEASURE_GAP_MILLIS = 2_000L
 
         /** A cover larger than this is not one. */
         private const val MOST_COVER_BYTES = 16L * 1024 * 1024

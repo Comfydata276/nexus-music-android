@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -737,7 +738,10 @@ class AccountGraph(
                 // Looked at again whenever lyrics may next be fetched: the downloads change, the
                 // server comes back, the network or the Wi-Fi-only setting changes.
                 kotlinx.coroutines.flow.combine(
-                    d.state.map { it.downloaded.keys }.distinctUntilChanged(),
+                    // (What is downloaded as drawn, and once it has stood still for two seconds: in
+                    // a burst every song arriving went through all the downloads' lyrics again, P42.)
+                    @OptIn(kotlinx.coroutines.FlowPreview::class)
+                    d.shown.map { it.downloaded.keys }.distinctUntilChanged().debounce(LYRICS_SETTLE_MILLIS),
                     reach.map { it.offline }.distinctUntilChanged(),
                     wiring?.network ?: kotlinx.coroutines.flow.flowOf(null),
                     settings.map { it.downloadWifiOnly }.distinctUntilChanged(),
@@ -885,6 +889,10 @@ class AccountGraph(
 
     private companion object {
         const val MOST_COVER_BYTES = 16L * 1024 * 1024
+
+        /** Lyrics of downloaded songs are looked for once what is downloaded has stood still
+         *  this long (nobody waits for them; a burst of songs restarted the look each time). */
+        const val LYRICS_SETTLE_MILLIS = 2_000L
 
         /** How often the copy of the library is checked against the server while the app is
          *  in use (Windows' five minutes). */

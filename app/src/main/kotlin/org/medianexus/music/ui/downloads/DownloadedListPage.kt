@@ -103,7 +103,9 @@ fun DownloadedListPage(route: Route.Downloaded) {
     // Arranged as the online page arranges it (rememberShown: a long list off the main thread,
     // kept until what it rests on changes). The same list while its songs are the same: a
     // download of another song finishing does not arrange it again (review of P37 round 2, 3).
-    val listed = remember(songs.size, songs.hashCode()) { songs }
+    // (The same list while its songs are the same: `songs` is derived with structural equality,
+    // so it changes only when the list does; no hashing ten thousand songs at each redraw, P42.)
+    val listed = songs
     val fresh = org.medianexus.music.ui.lists.rememberShown(listed, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { account?.addedDates(route.list, it) ?: LongArray(it.size) }
     // While a long list is arranged again (one of its own songs finished downloading), the
     // arrangement before stays on screen, rows and place scrolled to with it, until the new one
@@ -113,6 +115,13 @@ fun DownloadedListPage(route: Route.Downloaded) {
     val shownList = arranged?.list.orEmpty()
     val order = arranged?.takeIf { !it.view.isDefault }?.order
     val rows = remember(arranged) { arranged?.order?.asList().orEmpty() }
+    // Each row keyed by its song (and, for a song the list has twice, which time), not by its
+    // place in the list: a song arriving above it moves its place, and a key that moved with it
+    // built every row in sight again at each arrangement (P42).
+    val keys = remember(shownList) {
+        val seen = HashMap<String, Int>()
+        Array(shownList.size) { i -> shownList[i].id.let { id -> val n = seen.merge(id, 1, Int::plus)!!; if (n == 1) id else "$id#$n" } }
+    }
     val list = rememberLazyListState()
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     val ids = remember(songs) { songs.mapTo(HashSet()) { it.id } }
@@ -155,11 +164,14 @@ fun DownloadedListPage(route: Route.Downloaded) {
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "hero", contentType = "hero") { Hero(hero, actions = if (sideways) ({ actions(true) }) else null) }
             if (!sideways) item(key = "actions", contentType = "actions") { actions(false) }
-            itemsIndexed(rows, key = { _, place -> "$place/${shownList[place].id}" }, contentType = { _, _ -> "song" }) { row, index ->
+            itemsIndexed(rows, key = { _, place -> keys[place] }, contentType = { _, _ -> "song" }) { row, index ->
                 val song = shownList[index]
-                val base = remember(song, index, row, isAlbum) {
+                // (A number only on an album, where it shows: a playlist's row is the same row
+                // wherever it has moved to.)
+                val number = if (!isAlbum) "" else if (song.track > 0) song.track.toString() else (row + 1).toString()
+                val base = remember(song, number, isAlbum) {
                     val detail = if (!isAlbum && song.album.isNotEmpty()) "${song.artistLabel} • ${song.album}" else song.artistLabel
-                    TrackRowData(song.id, song.title, detail, song.coverArt, if (isAlbum && song.track > 0) song.track.toString() else (row + 1).toString(), clock(song.duration))
+                    TrackRowData(song.id, song.title, detail, song.coverArt, number, clock(song.duration))
                 }
                 val current = from.isRow(key, index, song.id)
                 TrackRow(
