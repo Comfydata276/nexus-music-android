@@ -1059,9 +1059,28 @@ class Downloads(
         runCatching { json.decodeFromString(Ask.serializer(), String(it)) }.getOrNull()
     }
 
-    /** Works out the state from Media3's list and the catalogue, and tells the keeper.
-     *  `urgent`: also shown at once ([shown]); a song arriving or getting further is not. */
+    /** A publish not urgent is waiting on the main thread (see [publish]). */
+    private var publishPosted = false
+
+    /**
+     * Works out the state from Media3's list and the catalogue, and tells the keeper.
+     * `urgent`: at once, and shown at once ([shown]): what a person did. Not urgent (a song
+     * arriving or getting further): once, on the main thread's next turn, for all that came
+     * while it was busy (P42: with ten thousand songs on their way, working the state out once
+     * per arrival and per Media3 event held the main thread for most of each second).
+     */
     private fun publish(urgent: Boolean = true) {
+        if (!urgent) {
+            if (publishPosted) return
+            publishPosted = true
+            main.post { if (publishPosted) publishNow(false) }
+            return
+        }
+        publishNow(true)
+    }
+
+    private fun publishNow(urgent: Boolean) {
+        publishPosted = false
         if (!::manager.isInitialized) return
         val snapshot = catalogue.state.value
         val current = manager.currentDownloads
