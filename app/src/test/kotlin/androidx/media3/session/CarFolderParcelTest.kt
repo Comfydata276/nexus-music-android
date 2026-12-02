@@ -57,6 +57,14 @@ class CarFolderParcelTest {
         "ordinary" to { i: Int -> song(i, "Song number $i", "An Artist of Ordinary Length") },
         "long" to { i: Int -> song(i, "A Very Long Title Indeed, With A Subtitle (Live At A Long-Named Venue) $i", "Juniper Vale feat. Zoë Älvdal & Paper Lanterns") },
         "non-Latin" to { i: Int -> song(i, "夜の散歩と月の港の長い題名 $i", "月光トリオとその仲間たち") },
+        // A playlist's tile, with the car's order actions on it (P37 round 2: the first range
+        // of 343 playlists, made for tiles without them, arrived cut short at 209 of 262).
+        "playlist tiles" to { i: Int ->
+            CarEntry(
+                id = CarIds.format(CarNode.Playlist("0dC08wyUJWUvx31IOwgU$i")), title = "Grid tile $i of a playlist with a name", subtitle = "3 songs",
+                cover = "pl-0dC08wyUJWUvx31IOwgUi1_65a1b2c3", icon = 1, browsable = true, inside = org.medianexus.music.playback.CarStyle.LIST, actions = org.medianexus.music.playback.CarTree.ORDER_ACTIONS,
+            )
+        },
     )
 
     @Test
@@ -77,6 +85,9 @@ class CarFolderParcelTest {
             assertTrue("$kind: ${fullest.size} items, $bytes bytes", bytes < MediaUtils.TRANSACTION_SIZE_LIMIT_IN_BYTES)
             println("$kind: the fullest folder holds ${fullest.size} items, $bytes bytes parcelled of ${MediaUtils.TRANSACTION_SIZE_LIMIT_IN_BYTES}")
         }
+        // A tile's actions are counted: with them it weighs more.
+        val tile = kinds.getValue("playlist tiles")(1)
+        assertTrue(CarFolders.bytes(tile) > CarFolders.bytes(tile.copy(actions = emptyList())))
         // Ordinary songs: the 223 do fit.
         assertTrue(CarFolders.fits(heads + List(223) { kinds.getValue("ordinary")(it) }))
     }
