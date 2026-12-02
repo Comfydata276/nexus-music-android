@@ -45,9 +45,9 @@ internal class PhoneLink(
     val oneHost: Boolean = false,
     /** One-host mode: the car as last seen (design D2 4.9); handed to core raw each turn. */
     private val car: () -> org.medianexus.music.playback.CarPresence.Seen? = { null },
-    /** A move refused (core's one line of who decided and why, C36): for the account's own
-     *  record of refusals (P43 item 3). */
-    private val refused: (String) -> Unit = {},
+    /** A move refused (core's one line of who decided and why, C36), with the Nexus person
+     *  whose turn made it: for that account's own record of refusals (P43 item 3; its review, 1). */
+    private val refused: (String, String?) -> Unit = { _, _ -> },
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -86,7 +86,13 @@ internal class PhoneLink(
         val takeover: LinkRouting.Decision? = null,
         val allowed: () -> Boolean = { true },
         val continuation: ContinuePress? = null,
+        /** After this turn the bridge drives the account of this person (a retirement's own
+         *  turn: what it ends is still the retired account's). */
+        val then: Owner? = null,
     )
+
+    /** The Nexus person whose device the bridge drives; null signed out. */
+    private class Owner(val person: String?)
 
     internal enum class ContinueResult { MOVED, PICKUP, DECLINED, CANCELLED }
 
@@ -152,6 +158,7 @@ internal class PhoneLink(
                 if (turn.lookupFinished) lookup = false
                 val current = door
                 if (current == null || turn.door != null && turn.door !== current) {
+                    turn.then?.let { owner = it.person }
                     turn.continuation?.result?.complete(ContinueResult.CANCELLED)
                     turn.stamp?.let { stamp ->
                         stamp.mark.previous = stamp.previous
@@ -183,6 +190,8 @@ internal class PhoneLink(
                     null
                 } finally {
                     drained(epoch)
+                    // (The retired account's turn is over: the next one is the next account's.)
+                    turn.then?.let { owner = it.person }
                 }
                 if (next != null && (showing() || playerTurns())) {
                     timer = launch {
@@ -244,7 +253,7 @@ internal class PhoneLink(
     /** The account's scope changed. `sameAccount`: only its life moved (a history deletion,
      *  here or elsewhere): in one-host mode nothing is retired, its music plays on and its
      *  activation stands (review of P34, 5). With the switch off, as before. */
-    fun retireAccount(sameAccount: Boolean = false) {
+    fun retireAccount(sameAccount: Boolean = false, next: String? = owner) {
         if (oneHost && sameAccount) return
         val active = authority != null || shown.value != null
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
@@ -259,7 +268,22 @@ internal class PhoneLink(
         if (oneHost) forgetHost.set(true)
         // One-host mode: the bridge is told on a turn of its own even with no line to leave;
         // with the switch off a turn is needed only to leave the line (P28 LATER 4).
-        door?.let { if (active) enqueue(Turn(LEAVE, door = it)) else if (oneHost) enqueue(Turn(INGRESS, door = it)) }
+        // The next account's from the turn after the retirement's own (P43 review, 1).
+        val handed = door?.let {
+            if (active) enqueue(Turn(LEAVE, door = it, then = Owner(next)))
+            else if (oneHost) enqueue(Turn(INGRESS, door = it, then = Owner(next)))
+            else false
+        } == true
+        if (!handed) owner = next
+    }
+
+    /** Whose device the bridge drives (the Nexus person; null signed out): a refusal its turn
+     *  makes is that account's, whoever is signed in when it arrives (P43 review, 1). Set at a
+     *  sign-in; a change of account goes through [retireAccount]. */
+    @Volatile private var owner: String? = null
+
+    fun accountIs(person: String?) {
+        owner = person
     }
 
     fun shut() {
@@ -828,7 +852,7 @@ internal class PhoneLink(
                 val side = oldSide ?: return@let
                 scope.launch(Dispatchers.Main) { if (side === player) side.handedOn(owner) }
             }
-            effect.text("refusal")?.let(refused)
+            effect.text("refusal")?.let { line -> refused(line, owner) }
             effect.text("say")?.let {
                 note = it
                 speak(it)

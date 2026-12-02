@@ -220,6 +220,7 @@ class Graph(
     internal val linkRefusals = org.medianexus.music.nexus.LinkRefusals(
         { key -> accountDirs(context.filesDir, context.cacheDir, key).data },
         write = java.util.concurrent.Executors.newSingleThreadExecutor { work -> Thread(work, "link-refusals").apply { isDaemon = true } }::execute,
+        failed = { diagnostics.note(org.medianexus.music.nexus.LinkRefusals.WRITE_FAILED_NOTE) },
     )
 
     internal val phoneLink = liveForeground?.let {
@@ -233,7 +234,8 @@ class Graph(
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
-            refused = linkRefusals::record,
+            // (The account whose turn made it, by its folder: written there whoever is signed in.)
+            refused = { line, person -> linkRefusals.record(line, person?.let(folders::of)) },
             car = { car?.state?.value },
         )
     }

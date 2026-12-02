@@ -813,6 +813,7 @@
     <string name="diagnostics_recording_notice">What your Nexus server records</string>
     <string name="diagnostics_what_sent">What is sent</string>
     <string name="diagnostics_export">Export</string>
+    <string name="diagnostics_kept_heading">Kept on this phone, not sent:</string>
     <string name="diagnostics_link_refusals">Last refusals of moves (kept on this phone, newest last):</string>
     <string name="diagnostics_link_fallbacks">Local Play takeovers at the final playback check (kept on this phone): %1$d</string>
     <string name="diagnostics_loading_report">Preparing the diagnostics report…</string>
