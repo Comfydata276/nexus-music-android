@@ -137,7 +137,7 @@ fun AlbumsPage(route: Route.Albums) {
     // server's sorts page through the server, and would show albums that can't be opened.
     val phone = org.medianexus.music.ui.downloads.playableOffline()
     Column(Modifier.fillMaxSize()) {
-        TitleBar(stringResource(R.string.albums), onBack = ui.navigator::back)
+        TitleBar(stringResource(R.string.albums), onBack = ui.navigator::backPressed)
         if (phone != null) OnPhone(phone, PhonePart.ALBUMS) else AlbumsPart(sort to { it: Int -> sort = it }, places)
     }
 }

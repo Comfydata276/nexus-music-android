@@ -133,7 +133,8 @@ fun SearchPage() {
                 Modifier.fillMaxWidth(),
                 placeholder = stringResource(R.string.search_hint),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, imeAction = ImeAction.Search),
-                onKeyboardAction = { keyboard?.hide() },
+                // (The search key: the person waiting, the outside part asking the server. P39.)
+                onKeyboardAction = { ui.waitingForServer(); keyboard?.hide() },
             )
         }
         if (offline) {
@@ -267,7 +268,7 @@ fun SearchPage() {
                             style = Theme.type.body.copy(color = Theme.colors.muted),
                         )
                     }
-                    notInYourLibrary(beyond, chosen, columns, ruled = !view.isEmpty, asker = asker, onShowAllSongs = { kind = SearchKind.SONGS.ordinal }, onTryAgain = { outside?.again(tryAgain = true) })
+                    notInYourLibrary(beyond, chosen, columns, ruled = !view.isEmpty, asker = asker, onShowAllSongs = { kind = SearchKind.SONGS.ordinal }, onTryAgain = { ui.waitingForServer(); outside?.again(tryAgain = true) })
                 }
             }
         }

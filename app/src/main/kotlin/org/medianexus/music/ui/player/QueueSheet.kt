@@ -242,7 +242,7 @@ private fun QueueList() {
         // Another device has been playing since this one did anything: offer to pick it up
         // where it had got to (Windows' queue panel has the same card, in the same words).
         if (steering && !oneHost) item(key = "steering") {
-            SteeringLine(snapshot) { connectOpen = true }
+            SteeringLine(snapshot) { ui.waitingForServer(); connectOpen = true }
             snapshot?.note?.let { note ->
                 BasicText(
                     note,

@@ -120,7 +120,7 @@ internal fun NexusAccount(graph: Graph) {
     val devices = shown.devices
     if (devices.state == "not_asked") {
         SettingRow(stringResource(R.string.your_devices), stringResource(R.string.your_devices_detail)) {
-            TextButton(stringResource(R.string.show), onClick = { nexus.press(buildJsonObject { put("open_devices", buildJsonObject {}) }) })
+            TextButton(stringResource(R.string.show), onClick = { nexus.waitingForServer(); nexus.press(buildJsonObject { put("open_devices", buildJsonObject {}) }) })
         }
     } else {
         for (row in devices.rows) {
@@ -128,7 +128,7 @@ internal fun NexusAccount(graph: Graph) {
                 if (row.canForceOut) {
                     TextButton(
                         stringResource(if (row.working) R.string.forcing_out else R.string.force_out),
-                        onClick = { nexus.press(buildJsonObject { put("force_out", buildJsonObject { put("device", row.id) }) }) },
+                        onClick = { nexus.waitingForServer(); nexus.press(buildJsonObject { put("force_out", buildJsonObject { put("device", row.id) }) }) },
                         danger = true,
                         enabled = !row.working,
                         loading = row.working,
@@ -141,7 +141,7 @@ internal fun NexusAccount(graph: Graph) {
         }
         TextButton(
             stringResource(R.string.refresh),
-            onClick = { nexus.press(buildJsonObject { put("open_devices", buildJsonObject {}) }) },
+            onClick = { nexus.waitingForServer(); nexus.press(buildJsonObject { put("open_devices", buildJsonObject {}) }) },
             loading = devices.state == "working",
         )
     }
@@ -259,6 +259,7 @@ private fun ChangePassword(graph: Graph, said: NexusShown.Said) {
     fun submit() {
         if (!ready || claimed || retryRemaining(said.retryAt) != 0L) return
         claimed = true
+        nexus.waitingForServer()
         nexus.press(buildJsonObject {
             put("change_password", buildJsonObject {
                 put("current", current.text.toString())
