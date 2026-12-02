@@ -436,14 +436,14 @@ class DownloadsTest {
             val keeperCalls = kept.size
             // Account replacement can originate off the main looper.
             Thread { account.close() }.apply { start(); join() }
-            idle()
             val result = run { runCatching { DownloadPages.songs(context, account, listOf(song)) } }
+            idle()
             assertTrue(result.exceptionOrNull() is kotlinx.coroutines.CancellationException)
             assertTrue(catalogue.state.value.collections.isEmpty())
             assertFalse(song.id in catalogue.wantedBesides(null))
             assertEquals(publication, engine.state.value)
             assertEquals(keeperCalls, kept.size)
-            assertTrue(asked.isEmpty())
+            assertTrue(via(song.id).isEmpty())
         } finally {
             account.close()
         }

@@ -15,6 +15,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.Job
@@ -157,8 +158,13 @@ object DownloadKeeper {
      * cancelled, running or not (Android then stops it, and it lets go of the account: see
      * [DownloadsJob]), the service stopped, and nothing remembered as asked for.
      */
-    fun letGo(context: Context) {
+    fun letGo(context: Context, stillSignedOut: () -> Boolean = { true }) {
         val app = context.applicationContext
+        if (Looper.myLooper() != main.looper) {
+            main.post { letGo(app, stillSignedOut) }
+            return
+        }
+        if (!stillSignedOut()) return
         retry?.let(main::removeCallbacks)
         retry = null
         wanted = null

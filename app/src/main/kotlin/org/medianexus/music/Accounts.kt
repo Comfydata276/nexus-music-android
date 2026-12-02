@@ -1,7 +1,6 @@
 package org.medianexus.music
 
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,22 +35,16 @@ class Accounts internal constructor(
                 val before = current.value
                 if (now is SessionState.SignedIn) {
                     if (before?.api !== now.api) {
-                        if (before != null) closeBeforeSwitch(before)
+                        before?.close()
                         current.value = make(now)
                     }
                 } else if (before != null) {
-                    val closing = closeBeforeSwitch(before)
+                    val closing = before.close()
                     if (now is SessionState.SignedOut) closing.join()
                     current.value = null
                 }
             }
         }
-    }
-
-    private suspend fun closeBeforeSwitch(account: AccountGraph): Job {
-        val closing = account.close()
-        account.downloads?.awaitRelease()
-        return closing
     }
 
     /**
