@@ -121,6 +121,8 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    // This is Android's public Activity callback. AndroidX marks its implementation restricted.
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val direction = when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> 1

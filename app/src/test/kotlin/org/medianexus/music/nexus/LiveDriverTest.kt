@@ -86,13 +86,16 @@ class LiveDriverTest {
                     val number = sockets.incrementAndGet()
                     var words = 0
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        // "Opened" lets the test change the script for the next connection.
+                        val readyForThisSocket = sendReady
+                        val dropThisSocket = dropBeforeReady
                         socket.set(webSocket)
                         wire.add("opened")
-                        if (dropBeforeReady) {
+                        if (dropThisSocket) {
                             webSocket.close(1001, "going away")
                             return
                         }
-                        if (sendReady) webSocket.send(READY)
+                        if (readyForThisSocket) webSocket.send(READY)
                         if (judging && request.headers["X-Nexus-Host"] == "1") webSocket.send(word(++words, 0))
                     }
                     override fun onMessage(webSocket: WebSocket, text: String) {
