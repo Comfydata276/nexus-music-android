@@ -760,7 +760,11 @@ class Nexus internal constructor(
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) {
             val before = liveApp
-            phoneLink?.retireAccount(sameAccount = nextApp != null && before != null && nextApp.scope.sameSession(before.scope))
+            phoneLink?.retireAccount(sameAccount = nextApp != null && before != null && nextApp.scope.sameSession(before.scope),
+                next = nextApp?.scope?.person)
+        } else if (liveApp == null && nextApp != null) {
+            // Signed in: the bridge drives this account's device (its refusals are its own).
+            phoneLink?.accountIs(nextApp.scope.person)
         }
         if (wasSigningIn && !signingIn && nextApp?.scope != liveApp?.scope) statsSignIn = nextApp?.scope
         if (statsSignIn != nextApp?.scope) statsSignIn = null

@@ -123,6 +123,55 @@ class PhoneLinkWakeTest {
         assertFalse(front.copy(steering = false).recoverLink(liveSupported = false))
     }
 
+    /** P43 item 3: a refused move's line from the bridge goes to the account's record, and its
+     *  words are said as before; a notice with no refusal records nothing. */
+    @Test
+    fun aRefusalFromTheBridgeGoesToTheRecordAndItsWordsAreSaid() = runTest {
+        val said = mutableListOf<String>()
+        val refused = mutableListOf<String>()
+        var effects = """[{"say":"Pocket is busy.","refusal":"refused: \"Pocket\"; decided by the other device; cause busy"},{"say":"Plain words."}]"""
+        val link = PhoneLink(backgroundScope, { true }, { said += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), """{"effects":$effects,"next_ms":null}""").also { effects = "[]" }
+            },
+            refused = { line, _ -> refused += line })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":{"account_generation":1,"line_generation":2},"ready":{"places":[]}}}"""))
+        runCurrent()
+        advanceTimeBy(1_000)
+        assertEquals(listOf("refused: \"Pocket\"; decided by the other device; cause busy"), refused)
+        assertTrue("its words said: $said", "Pocket is busy." in said)
+    }
+
+    /** Review of P43, 1: a refusal is the account's whose turn made it. The retirement's own
+     *  turn (the line left) is still the retired account's; the turn after it is the next one's. */
+    @Test
+    fun aRefusalIsTheAccountsWhoseTurnMadeItAcrossARetirement() = runTest {
+        val refused = mutableListOf<Pair<String, String?>>()
+        val made = ArrayDeque(listOf("A", "B", "C"))
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                val refusal = made.removeFirstOrNull()
+                val effects = if (refusal == null) "[]" else """[{"say":"Words $refusal.","refusal":"refused: $refusal"}]"""
+                kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), """{"effects":$effects,"next_ms":null}""")
+            },
+            refused = { line, person -> refused += line to person })
+        link.accountIs("wren")
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":{"account_generation":1,"line_generation":2},"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(listOf("refused: A" to "wren"), refused)
+        // gannet signs in: the line is left on a turn of its own, still wren's.
+        link.retireAccount(next = "gannet")
+        runCurrent()
+        assertEquals(listOf("refused: A" to "wren", "refused: B" to "wren"), refused)
+        link.ingress(wire("""{"ready":{"line":{"account_generation":2,"line_generation":3},"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(listOf("refused: A" to "wren", "refused: B" to "wren", "refused: C" to "gannet"), refused)
+    }
+
     private fun wire(effect: String, paused: Boolean = false) = kotlinx.serialization.json.Json.decodeFromString(
         JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true,"link_pause_reader":$paused}""",
     )

@@ -26,15 +26,35 @@ import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.theme.Theme
 
+/**
+ * The saved file's part kept on this phone and not sent (review of P43, 2): the Play takeovers'
+ * count and the signed-in account's last refusals, under [heading]; nothing when there are none.
+ */
+internal fun keptOnPhone(heading: String, fallbacks: String?, refusalsHeading: String, refusals: List<String>): String {
+    val parts = listOfNotNull(fallbacks, refusals.takeIf { it.isNotEmpty() }?.let { (listOf(refusalsHeading) + it).joinToString("\n") })
+    return if (parts.isEmpty()) "" else (listOf(heading) + parts).joinToString("\n") + "\n\n"
+}
+
 /** The canonical report stored on this phone, with an export of the same UTF-8 text. */
 @Composable
 fun DiagnosticsPage(graph: Graph, onBack: () -> Unit) {
     val context = LocalContext.current
+    val resources = androidx.compose.ui.platform.LocalResources.current
     val diagnostics = graph.recording.diagnostics
     val report by diagnostics.page.collectAsStateWithLifecycle()
     LaunchedEffect(diagnostics) { diagnostics.refresh() }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri != null) diagnostics.export { context.contentResolver.openOutputStream(uri, "wt") }
+        if (uri != null) diagnostics.export(kept = {
+            // The part kept on this phone, as the page shows it, at the top of the saved file.
+            val linked = graph.phoneLink != null
+            keptOnPhone(
+                resources.getString(R.string.diagnostics_kept_heading),
+                (if (linked) graph.diagnostics.entries().firstOrNull { it.text == Graph.LINK_FALLBACK_NOTE }?.count ?: 0 else 0)
+                    .takeIf { it > 0 }?.let { resources.getString(R.string.diagnostics_link_fallbacks, it) },
+                resources.getString(R.string.diagnostics_link_refusals),
+                if (linked) graph.linkRefusals.lines.value else emptyList(),
+            )
+        }) { context.contentResolver.openOutputStream(uri, "wt") }
     }
     Column(Modifier.fillMaxSize()) {
         TitleBar(stringResource(R.string.diagnostics_what_sent), onBack = onBack) {
@@ -51,6 +71,13 @@ fun DiagnosticsPage(graph: Graph, onBack: () -> Unit) {
                     }
                     if (fallbacks > 0) {
                         BasicText(stringResource(R.string.diagnostics_link_fallbacks, fallbacks), Modifier.padding(bottom = 12.dp), style = style)
+                    }
+                    // The signed-in account's last refused moves (P43 item 3, C36): kept on this
+                    // phone, in the account's own folder.
+                    val refusals by graph.linkRefusals.lines.collectAsStateWithLifecycle()
+                    if (refusals.isNotEmpty()) {
+                        BasicText((listOf(stringResource(R.string.diagnostics_link_refusals)) + refusals).joinToString("\n"),
+                            Modifier.padding(bottom = 12.dp), style = style)
                     }
                 }
                 BasicText(report ?: stringResource(R.string.diagnostics_loading_report), style = style)

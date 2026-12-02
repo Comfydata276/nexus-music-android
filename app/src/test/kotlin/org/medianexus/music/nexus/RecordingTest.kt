@@ -463,6 +463,15 @@ class RecordingTest {
             }
         }
         val export = written.poll(8, TimeUnit.SECONDS)!!
+        // Review of P43, 2: the saved file begins with the page's part kept on this phone (the
+        // refusals), then the same report.
+        val kept = "Kept on this phone, not sent:\nLast refusals of moves (kept on this phone, newest last):\n2026-12-02 19:30:00 refused: \"Den\"; decided by this device; cause no-answer\n\n"
+        diag.export(kept = { kept }) {
+            object : ByteArrayOutputStream() {
+                override fun close() { written.add(toByteArray()) }
+            }
+        }
+        assertArrayEquals((kept + preview).encodeToByteArray(), written.poll(8, TimeUnit.SECONDS)!!)
         assertTrue(apply(service, "read_diagnostics", buildJsonObject { put("read", 12) }))
         val sent = waitFor("diagnostics_read").getValue("text").jsonPrimitive.content
         assertArrayEquals(preview.encodeToByteArray(), export)

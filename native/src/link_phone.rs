@@ -1310,9 +1310,23 @@ impl Phone {
                 let frame = ClientFrame::Peer(peer).encode().ok()?;
                 json!({"send": {"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?}})
             }
-            LiveEffect::Say(_) => serde_json::to_value(effect).ok()?,
+            // C36: core's record of this notice, taken in the turn it was said; a refusal's one
+            // line goes to the app for the account's own record (P43 item 3).
+            LiveEffect::Say(words) => {
+                let said = self.device.said(&words);
+                say_effect(&words, &said)
+            }
             LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
         })
+    }
+}
+
+/// A notice for the app: its words, and for a refusal core's one line of who decided and why
+/// (`Said::refusal_line`, the device's name escaped), which the app keeps per account (P43).
+fn say_effect(words: &str, said: &nexus_core::link::notice::Said) -> Value {
+    match said.refusal_line() {
+        Some(line) => json!({"say": words, "refusal": line}),
+        None => json!({"say": words}),
     }
 }
 
@@ -1373,6 +1387,27 @@ mod tests {
         link::{bind::MarkedPeer, message::LiveState},
         nexus::{account::Name, line::{self, Payload, ToPeer}, proto::Speaks},
     };
+
+    /// P43 item 3 (C36 for the phone): a refusal reaches the app with core's one line of who
+    /// decided and why, the device's name escaped so it stays one line of the account's file; a
+    /// notice with no refusal is its words alone, as before.
+    #[test]
+    fn a_refusal_goes_to_the_app_with_its_one_line_and_a_plain_notice_without() {
+        use nexus_core::link::notice::{Reason, Said};
+        let words = "Pocket couldn't play that. Still playing here.";
+        let mut said = Said::plain(words);
+        said.name = "Pocket \"Mini\"\nTwo".into();
+        said.reason = Some(Reason::device_state("cannot"));
+        let value = say_effect(words, &said);
+        assert_eq!(value["say"], words);
+        let line = value["refusal"].as_str().unwrap();
+        assert_eq!(line, r#"refused: "Pocket \"Mini\"\nTwo"; decided by the other device; cause cannot"#);
+        assert!(!line.contains('\n'));
+        assert_eq!(say_effect(words, &Said::plain(words)), json!({"say": words}));
+        // Through the bridge: a notice core kept no record of comes out as the words alone.
+        let mut phone = Phone::new(None);
+        assert_eq!(phone.effect(LiveEffect::Say("Hello".into())), Some(json!({"say": "Hello"})));
+    }
 
     struct WaitingPhone {
         phone: Phone,
