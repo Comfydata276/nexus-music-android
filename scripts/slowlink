@@ -18,12 +18,13 @@
 # working on two emulators don't take each other's link away.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
+need_slice
 port="${NEXUS_TEST_PORT:-4533}"
 case "${NEXUS_DEVICE:-phone}" in
-  phone) relay=$((port + 1)); name=nexus-slowlink ;;
-  phone36) relay=$((port + 3)); name=nexus-slowlink-phone36 ;;
-  phone31) relay=$((port + 5)); name=nexus-slowlink-phone31 ;;
-  car) relay=$((port + 7)); name=nexus-slowlink-car ;;
+  phone) relay=$((port + 1)); name="nexus-$slice-slowlink" ;;
+  phone36) relay=$((port + 3)); name="nexus-$slice-slowlink-phone36" ;;
+  phone31) relay=$((port + 5)); name="nexus-$slice-slowlink-phone31" ;;
+  car) relay=$((port + 7)); name="nexus-$slice-slowlink-car" ;;
   *) die "unknown device '${NEXUS_DEVICE}'" ;;
 esac
 # The emulator is pointed at the relay's port, which must be this relay's or nobody's. Another
@@ -46,7 +47,7 @@ case "${1:-}" in
     docker rm -f "$name" >/dev/null 2>&1 || true
     nobody_on_relay
     need_rig_image
-    docker run -d --rm --name "$name" --network host -v "$root/tools/library":/tools:ro "$rig_image" \
+    docker run -d --rm --name "$name" --memory 128m --network host -v "$root/tools/library":/tools:ro "$rig_image" \
       python3 /tools/slowlink.py "$relay" "$port" "$rate" >/dev/null
     "$root/scripts/emu" adb reverse "tcp:$port" "tcp:$relay" >/dev/null
     say "the emulator now reaches the server at ${rate} KB/s (scripts/slowlink stop to undo)"
@@ -64,7 +65,7 @@ case "${1:-}" in
     docker rm -f "$name" >/dev/null 2>&1 || true
     nobody_on_relay
     need_rig_image
-    docker run -d --rm --name "$name" --network host -v "$root/tools/library":/tools:ro "$rig_image" \
+    docker run -d --rm --name "$name" --memory 128m --network host -v "$root/tools/library":/tools:ro "$rig_image" \
       python3 /tools/slowlink.py "$relay" "$port" -1 >/dev/null
     "$root/scripts/emu" adb reverse "tcp:$port" "tcp:$relay" >/dev/null
     say "the emulator's link to the server swallows everything and answers nothing (scripts/slowlink stop to undo)"

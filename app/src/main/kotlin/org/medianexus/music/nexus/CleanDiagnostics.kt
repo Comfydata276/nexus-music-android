@@ -244,6 +244,13 @@ internal class CleanDiagnostics(
         if (started.compareAndSet(false, true)) worker.start()
     }
 
+    /** The clock a failed choice's retry is timed by: a test moves it on, then [wake]s the
+     *  worker, rather than wait the five seconds. */
+    @Volatile internal var retryClock: () -> Long = System::nanoTime
+
+    /** The worker looks again at once (for the tests, after moving [retryClock] on). */
+    internal fun wake() = LockSupport.unpark(worker)
+
     private fun enqueue(task: () -> Unit) {
         work.offer(task)
         LockSupport.unpark(worker)
@@ -255,14 +262,14 @@ internal class CleanDiagnostics(
             val task = work.poll()
             if (task != null) safe(task)
             val now = System.nanoTime()
-            failedChoice?.takeIf { now - choiceRetryAt >= 0 }?.let(::keepChoice)
+            failedChoice?.takeIf { retryClock() - choiceRetryAt >= 0 }?.let(::keepChoice)
             if (now - nextCheckpoint >= 0 && checkpointQueued.getAndSet(false)) {
                 safe { publishCheckpoint() }
                 nextCheckpoint = now + CHECKPOINT_NANOS
             }
             if (task == null && work.isEmpty()) {
                 val checkpointDelay = if (checkpointQueued.get()) nextCheckpoint - System.nanoTime() else Long.MAX_VALUE
-                val choiceDelay = if (failedChoice != null) choiceRetryAt - System.nanoTime() else Long.MAX_VALUE
+                val choiceDelay = if (failedChoice != null) choiceRetryAt - retryClock() else Long.MAX_VALUE
                 val delay = minOf(checkpointDelay, choiceDelay)
                 if (delay == Long.MAX_VALUE) LockSupport.park() else if (delay > 0) LockSupport.parkNanos(delay)
             }
@@ -346,7 +353,7 @@ internal class CleanDiagnostics(
         } == true
         choice.write = if (saved) ChoiceWrite.SAVED else ChoiceWrite.FAILED
         failedChoice = if (saved) null else choice
-        choiceRetryAt = System.nanoTime() + CHOICE_RETRY_NANOS
+        choiceRetryAt = retryClock() + CHOICE_RETRY_NANOS
         updateState()
     }
 

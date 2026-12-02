@@ -43,6 +43,7 @@
 # Account: tester / tester-pass-1 (made up; it exists nowhere else).
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
+need_slice
 
 instance=""
 if [ "${1:-}" = "--instance" ]; then
@@ -52,12 +53,12 @@ if [ "${1:-}" = "--instance" ]; then
 fi
 image="${NEXUS_NAVIDROME_IMAGE:-deluan/navidrome:latest}"
 if [ -z "$instance" ]; then
-  name=nexus-test-navidrome
+  name="nexus-$slice-navidrome"
   port="${NEXUS_TEST_PORT:-4533}"
   library="$cache/library"
   data="$cache/navidrome"
 else
-  name="nexus-test-navidrome-$instance"
+  name="nexus-$slice-navidrome-$instance"
   if [ "$instance" = big ]; then port="${NEXUS_TEST_PORT:-4534}"; else port="${NEXUS_TEST_PORT:?a port for instance $instance: NEXUS_TEST_PORT=...}"; fi
   [ "$port" != 4533 ] || die "port 4533 is the ordinary server's"
   library="$cache/library-$instance"
@@ -92,7 +93,7 @@ start() {
     docker rm -f "$name" >/dev/null 2>&1 || true
     # No look-ups of any kind leave this server: no Last.fm, no cover or biography
     # fetching, no usage reports. What the app shows comes only from the files.
-    docker run -d --name "$name" --rm \
+    docker run -d --name "$name" --rm --memory "${NEXUS_SERVER_MEMORY:-512m}" \
       -u "$(id -u):$(id -g)" -p "127.0.0.1:$port:4533" \
       -v "$library/music":/music:ro -v "$data":/data \
       -e ND_MUSICFOLDER=/music -e ND_DATAFOLDER=/data -e ND_LOGLEVEL=info \

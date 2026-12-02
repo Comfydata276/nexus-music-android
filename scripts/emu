@@ -12,9 +12,17 @@ usage: scripts/emu [-d phone|phone36|phone31|car] <command> [arguments]
   -d phone36   the phone on Android 16, what the first real phone runs
   -d phone31   the phone on Android 12, the oldest version supported
 
+Every command needs NEXUS_SLICE (your slice, e.g. p36): the emulator's container is
+nexus-emu-<slice>-<device>. NEXUS_EMU_PORT gives it another port (even, 5554 to 5584).
+
 Running it
   start [--wipe]            create if needed, start, wait until it is ready to use
-                            (--wipe: factory reset)
+                            (--wipe: factory reset). Never downloads: the SDK must be the
+                            shared one (a link at $NEXUS_ANDROID_CACHE/sdk)
+  link-sdk                  point NEXUS_ANDROID_CACHE's sdk at the shared SDK (a cache of your
+                            own only; refuses the shared cache itself and a folder of its own)
+  reverse <port>...         forward the device's 127.0.0.1:<port> to this machine, and check
+                            it is there (fails loudly if not): before each case of a walk
   stop                      shut it down
   status                    is it running, how much memory it holds, what is installed
   wait                      wait until it is ready (start does this already)
@@ -62,6 +70,9 @@ EOF
   exit "${1:-2}"
 }
 
+# (Needs no slice and no emulator: before either is looked at.)
+if [ "${1:-}" = "link-sdk" ]; then link_sdk; exit 0; fi
+
 dev=""
 if [ "${1:-}" = "-d" ]; then dev="${2:-}"; shift 2 || usage; fi
 device_setup "$dev"
@@ -73,17 +84,15 @@ flag=""; [ "$device" = phone ] || flag=" -d $device"
 # The AVD is written by hand rather than through a wizard so that every setting that
 # matters is in this file, in the open.
 create_avd() {
+  need_shared_sdk
   local sysdir="$cache/sdk/$image"
-  if [ ! -f "$sysdir/system.img" ]; then
-    say "downloading $image (once, 1.5 to 2 GB)..."
-    rig_run bash -c "yes | android sdk install '$image' >/dev/null 2>&1" || true
-    [ -f "$sysdir/system.img" ] || die "could not download $image; try: scripts/dx android sdk install $image"
-  fi
-  if [ ! -x "$cache/sdk/emulator/emulator" ]; then
-    say "downloading the emulator (once)..."
-    rig_run bash -c "yes | android sdk install emulator >/dev/null 2>&1" || true
-    [ -x "$cache/sdk/emulator/emulator" ] || die "could not download the emulator; try: scripts/dx android sdk install emulator"
-  fi
+  # Never downloaded from here: what the shared SDK lacks is added to it on purpose, once.
+  [ -f "$sysdir/system.img" ] || die "the shared SDK ($shared_sdk) has no $image.
+The rig does not download it by itself. To add it to the shared SDK, on purpose:
+  NEXUS_SLICE=$slice NEXUS_ANDROID_CACHE='$(dirname "$shared_sdk")' scripts/dx android sdk install '$image'"
+  [ -x "$cache/sdk/emulator/emulator" ] || die "the shared SDK ($shared_sdk) has no emulator.
+The rig does not download it by itself. To add it to the shared SDK, on purpose:
+  NEXUS_SLICE=$slice NEXUS_ANDROID_CACHE='$(dirname "$shared_sdk")' scripts/dx android sdk install emulator"
   local dir="$avd_home/$avd.avd" tag width height density
   tag="$(echo "$image" | cut -d/ -f3)"
   case "$device" in
@@ -137,7 +146,6 @@ EOF
 
 wait_ready() {
   local limit="${1:-420}" t=0
-  docker exec "$container" adb start-server >/dev/null 2>&1 || true
   while :; do
     container_running "$container" || {
       say "--- last lines from the emulator ---"
@@ -176,7 +184,16 @@ start() {
     say "the $device emulator is already running"; wait_ready; return
   fi
   [ -e /dev/kvm ] || die "/dev/kvm is missing: the emulator needs KVM"
+  need_shared_sdk
   [ -f "$avd_home/$avd.avd/config.ini" ] || create_avd
+  # Another slice's emulator, or its adb server, on these ports: choose others.
+  local p
+  for p in "$port" "$((port + 1))" "$adb_port"; do
+    ! ss -ltn 2>/dev/null | grep -q -E "[:.]$p\s" \
+      || die "port $p is taken (another slice's emulator?). Choose another even port for this one,
+NEXUS_EMU_PORT=<5554 to 5584>, AND a cache of your own (NEXUS_ANDROID_CACHE=<a folder of yours>,
+then scripts/emu link-sdk): on the same cache two slices would start the same emulator files (AVD)"
+  done
   need_rig_image
   # Leave room for the others on this machine: refuse to start into too little memory.
   local free_mb; free_mb=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
@@ -196,13 +213,19 @@ start() {
   # Sound goes nowhere (-no-audio): playback still runs in real time and Android still
   # reports whether music is playing, which is what the checks use. Capturing the sound
   # itself is not done yet; docs/TESTING.md says what was tried.
-  docker run -d --name "$container" --rm \
+  # adb: this emulator's own server (on $adb_port, set for everything run in the container),
+  # started before the emulator so that the emulator announces itself to it. It does not
+  # look for other emulators (ADB_EMU=0) and refuses `kill-server` from a client of another
+  # version (ADB_REJECT_KILL_SERVER): one shared server, started by whichever rig came
+  # first, lost every rig's forwardings when it went (P35, twice).
+  docker run -d --name "$container" --rm --memory "${NEXUS_EMU_MEMORY:-$((ram + 2048))m}" \
     --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
     -u "$(id -u):$(id -g)" --network host \
-    -e HOME=/home/dev \
+    -e HOME=/home/dev -e ANDROID_ADB_SERVER_PORT="$adb_port" -e ADB_EMU=0 -e ADB_REJECT_KILL_SERVER=1 \
     -v "$root":/work:ro -v "$cache/home":/home/dev -v "$cache/sdk":/sdk \
     -v "$cache/logs":/logs \
     "$rig_image" bash -c "
+      adb start-server >/dev/null 2>&1
       exec /sdk/emulator/emulator -avd $avd -port $port $wipe \
         -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
         -gpu swiftshader_indirect -memory $ram -cores 2 \
@@ -261,6 +284,10 @@ case "$cmd" in
   start) start "$@" ;;
   stop) stop ;;
   wait) need_emulator; wait_ready; say "ready: $serial" ;;
+  reverse)
+    # Set and check forwardings from the device to this machine: before each case of a walk.
+    need_emulator; [ $# -ge 1 ] || die "reverse: which ports? e.g. scripts/emu reverse 4533"
+    reverse_ports "$@"; say "forwarded and checked: $*" ;;
   status)
     if container_running "$container"; then
       mem=$(docker stats --no-stream --format '{{.MemUsage}}' "$container" 2>/dev/null | cut -d/ -f1)

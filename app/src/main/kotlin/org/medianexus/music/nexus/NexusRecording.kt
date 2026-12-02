@@ -39,6 +39,17 @@ internal class NexusRecording(
     private var opened = false
     @Volatile private var genreScope: JournalScope? = null
 
+    /** For the tests: the clock both retries (a failed write, a failed choice) are timed by,
+     *  and a wake-up for both workers once it has been moved on. */
+    internal fun retryAfter(clock: () -> Long) {
+        journal.retryClock = clock
+        diagnostics.retryClock = clock
+    }
+    internal fun wake() {
+        journal.wake()
+        diagnostics.wake()
+    }
+
     fun publish(saved: JsonObject?, consent: RecordingConsent, emit: RecordingEvent) {
         diagnostics.attach(emit)
         val next = saved?.takeUnless { consent == RecordingConsent.NONE }?.let(JournalScope::saved)
@@ -230,6 +241,13 @@ internal class ListeningJournal(
     }
     private val started = AtomicBoolean()
     @Volatile private var alive = true
+
+    /** The clock a retry after a failed write is timed by: a test moves it on, then [wake]s
+     *  the writer, rather than wait the five seconds. */
+    @Volatile internal var retryClock: () -> Long = System::nanoTime
+
+    /** The writer looks again at once (for the tests). */
+    internal fun wake() = LockSupport.unpark(writer)
     @Volatile private var visible = Visibility()
 
     private data class Visibility(
@@ -395,6 +413,7 @@ internal class ListeningJournal(
             val job = jobs.poll()
             val now = wall()
             val monotonic = System.nanoTime()
+            val retryNow = retryClock()
             when (job) {
                 is Job.Publish -> {
                     active = job.scope
@@ -408,7 +427,7 @@ internal class ListeningJournal(
                         safe { accept(call("inspect", buildJsonObject {})) }
                     }
                     activate(now)
-                    retryAt = monotonic + LOSS_RETRY_NANOS
+                    retryAt = retryNow + LOSS_RETRY_NANOS
                 }
                 is Job.Continuation -> {
                     val id = try {
@@ -463,17 +482,17 @@ internal class ListeningJournal(
                     job.complete(done)
                     if (done) lastSent = null
                 }
-                null -> if ((retryWrites || retryActivation || lost.get() != durableOffers) && monotonic - retryAt >= 0) {
+                null -> if ((retryWrites || retryActivation || lost.get() != durableOffers) && retryNow - retryAt >= 0) {
                     if (retryActivation) activate(now)
                     flush(emptyList(), now)
-                    retryAt = monotonic + LOSS_RETRY_NANOS
+                    retryAt = retryNow + LOSS_RETRY_NANOS
                 }
             }
             publishWaiting()
             if (job == null && jobs.isEmpty()) {
                 val hasWaiting = waiting != null && waiting != lastSent && active == current
                 val notifyIn = if (hasWaiting) (REPORT_NANOS - (System.nanoTime() - lastSentAt)).coerceAtLeast(1) else Long.MAX_VALUE
-                val retryIn = if (retryWrites || retryActivation || lost.get() != durableOffers) (retryAt - System.nanoTime()).coerceAtLeast(1) else Long.MAX_VALUE
+                val retryIn = if (retryWrites || retryActivation || lost.get() != durableOffers) (retryAt - retryClock()).coerceAtLeast(1) else Long.MAX_VALUE
                 val wait = minOf(notifyIn, retryIn)
                 if (wait == Long.MAX_VALUE) LockSupport.park() else LockSupport.parkNanos(wait)
             }

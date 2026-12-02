@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.SystemClock
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,7 +63,7 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
     /** Asks Android Auto now, off the caller's thread, once [listen] has started. */
     @Volatile private var ask: (() -> Unit)? = null
     private var failures = 0
-    private var retry: ScheduledFuture<*>? = null
+    private var retry: java.util.concurrent.Future<*>? = null
 
     /** One read's outcome. Only a row actually read is an answer: a read that fails (no
      *  provider, an error, no row) is not "not connected", and leaves the controllers deciding
@@ -73,7 +72,7 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
      *  cached app, so "in the car" must not go stale), every thirty while an Android Auto
      *  controller is bound out of the car, a few seconds after a failed read (twice), and
      *  otherwise none. */
-    private fun asked(value: Int?, later: (Long, Runnable) -> ScheduledFuture<*>, again: Runnable) = synchronized(lock) {
+    private fun asked(value: Int?, later: (Long, Runnable) -> java.util.concurrent.Future<*>, again: Runnable) = synchronized(lock) {
         retry?.cancel(false)
         retry = null
         if (value != null) {
@@ -90,7 +89,12 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
             else -> null
         }
         retry = next?.let { later(it, again) }
+        reads++
     }
+
+    /** Reads whose outcome has been taken, and the next planned (for the tests). */
+    @Volatile internal var reads = 0
+        private set
 
     private fun settle() {
         val connected = answer?.let { it == PROJECTION } ?: controllers.isNotEmpty()
@@ -105,10 +109,16 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
      * process as a stable provider, and Android kills this app when that process dies. Here
      * each answer is read through an unstable client and closed at once.
      */
-    fun listen(context: Context) {
+    fun listen(context: Context) = listen(context, null)
+
+    /** As [listen]; `plan`, for the tests, is handed each later ask (the beat, a retry) with
+     *  its delay instead of it being scheduled, so a test sees the delay and runs the ask
+     *  itself rather than wait it out. */
+    @androidx.annotation.VisibleForTesting
+    internal fun listen(context: Context, plan: ((Long, Runnable) -> java.util.concurrent.Future<*>)?) {
         val app = context.applicationContext
         val asking: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { Thread(it, "car-connection").apply { isDaemon = true } }
-        val later = { delay: Long, task: Runnable -> asking.schedule(task, delay, TimeUnit.MILLISECONDS) }
+        val later: (Long, Runnable) -> java.util.concurrent.Future<*> = plan ?: { delay, task -> asking.schedule(task, delay, TimeUnit.MILLISECONDS) }
         lateinit var once: Runnable
         once = Runnable { asked(read(app), later, once) }
         ask = { asking.execute(once) }

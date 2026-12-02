@@ -44,7 +44,7 @@ class CoverStore(
      *  and the budget trims (see [pin]). Null: none are. */
     private val pinned: File? = null,
     /** The covers of the songs kept on the phone (fetched ahead, or played): not trimmed while
-     *  their songs are kept. */
+     *  their songs are kept, and not counted against [budget]. */
     private val keep: () -> Set<String> = { emptySet() },
 ) {
     /**
@@ -290,7 +290,8 @@ class CoverStore(
                 return null
             }
             synchronized(failedAt) { failedAt.remove(key) }
-            if (total >= 0) total += bytes.size
+            // (A kept song's cover is not counted: see trim.)
+            if (total >= 0 && !(size == SIZE && id in keep())) total += bytes.size
             total < 0 || total > budget
         }
         // The budget holds as covers arrive, not only at the next start.
@@ -302,18 +303,22 @@ class CoverStore(
     fun retryFailed() = synchronized(failedAt) { failedAt.clear() }
 
     /** Deletes the least lately written covers once they take more than `budget` bytes, down
-     *  to three quarters of it, as Windows does. */
+     *  to three quarters of it, as Windows does. The covers of kept songs are neither trimmed
+     *  nor counted: they stay while their songs do and are held by the kept songs' own limit,
+     *  so the budget is the browsing covers' alone. (Counted, at the kept songs' larger limits
+     *  they filled the budget by themselves, every browsing cover went at each write, and the
+     *  whole folder was read again each time: review of P36, 7.) */
     suspend fun trim(budget: Long = this.budget) = withContext(io) {
         folder.withLock {
             // What a write cut short by the app being stopped left behind; never a write under
             // way, as those happen under this lock too.
             sweepTemporaries(dir)
             val files = dir.listFiles()?.filter { it.isFile } ?: return@withLock
-            var kept = files.sumOf { it.length() }
+            val songs = keep().mapNotNullTo(HashSet()) { fileName(it, SIZE) }
+            val counted = files.filter { it.name !in songs }
+            var kept = counted.sumOf { it.length() }
             if (kept > budget) {
-                // (The covers of kept songs stay while their songs do.)
-                val songs = keep().mapNotNullTo(HashSet()) { fileName(it, SIZE) }
-                for (file in files.filter { it.name !in songs }.sortedBy { it.lastModified() }) {
+                for (file in counted.sortedBy { it.lastModified() }) {
                     if (kept <= budget * 3 / 4) break
                     val size = file.length()
                     if (file.delete()) kept -= size

@@ -22,6 +22,9 @@ class DiagnosticsChoiceTest {
         val root = files.root
         val file = File(root, "choice").apply { writeText("1") }
         val diagnostics = CleanDiagnostics(root, "test", System::currentTimeMillis, { JournalLoss() }) { }
+        // (The retry's own clock, moved on below rather than waited for: P36.)
+        val retryClock = java.util.concurrent.atomic.AtomicLong(0)
+        diagnostics.retryClock = retryClock::get
         assertEquals(true, diagnostics.choice())
         val syncing = CountDownLatch(1)
         val fail = CountDownLatch(1)
@@ -48,6 +51,8 @@ class DiagnosticsChoiceTest {
             waitFor(diagnostics, ChoiceWrite.FAILED)
             assertTrue(diagnostics.explicitlyOff)
             retry.countDown()
+            retryClock.addAndGet(6_000_000_000L)
+            diagnostics.wake()
             waitFor(diagnostics, ChoiceWrite.SAVED)
             assertEquals("0", file.readText())
             assertEquals(false, CleanDiagnostics(root, "test", System::currentTimeMillis, { JournalLoss() }) { }.choice())
