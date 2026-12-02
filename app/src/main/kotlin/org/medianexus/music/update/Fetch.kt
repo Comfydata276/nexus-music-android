@@ -40,7 +40,7 @@ enum class Failure(val noted: String) {
 /** What a fetch gave: its value, or why it did not. `status` with [Failure.STATUS]. */
 sealed interface Fetched<out T> {
     data class Ok<T>(val value: T) : Fetched<T>
-    data class Failed(val why: Failure, val status: Int = 0, val refusal: Verdict.Refusal? = null) : Fetched<Nothing>
+    data class Failed(val why: Failure, val status: Int = 0, val refusal: Verdict.Refusal? = null, val detail: String = "") : Fetched<Nothing>
 }
 
 /** What the updater fetches: the releases' details, and an APK. (An interface so that the
@@ -158,10 +158,11 @@ class GitHubSource(client: OkHttpClient, private val rules: UpdateRules) : Sourc
             if (request.url.toString() != address) return Fetched.Failed(Failure.ADDRESS)
             val response = try {
                 client.newCall(request).await()
-            } catch (_: InterruptedIOException) {
-                return Fetched.Failed(Failure.TIMED_OUT)
-            } catch (_: IOException) {
-                return Fetched.Failed(Failure.NETWORK)
+            } catch (e: InterruptedIOException) {
+                return Fetched.Failed(Failure.TIMED_OUT, detail = e.javaClass.simpleName)
+            } catch (e: IOException) {
+                // (The exception's kind only: its message can hold the address.)
+                return Fetched.Failed(Failure.NETWORK, detail = e.javaClass.simpleName)
             }
             if (!response.isRedirect && response.code !in 300..399) return Fetched.Ok(response)
             response.close()
