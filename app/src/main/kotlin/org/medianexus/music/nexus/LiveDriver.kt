@@ -494,9 +494,10 @@ internal class LiveDriver(
 
         fun keepsSteeredPause(current: LiveUse): Boolean {
             val probe = pausedByPeer.get() ?: return false
+            val serviceForeground = probe()
             val keep = keepSteeredPause(
                 peerPaused = !oneHost && !current.playing,
-                serviceForeground = probe(),
+                serviceForeground = serviceForeground,
                 sameLine = active === this && line.isOpen && current.route == route &&
                     current.localPermission == localPermission,
                 sameSession = sameSession(scope),
@@ -504,7 +505,7 @@ internal class LiveDriver(
                 online = online() && current.connected,
             )
             if (!keep && pausedByPeer.compareAndSet(probe, null)) {
-                LinkTrace.stamp("peer pause foreground hold ended")
+                LinkTrace.stamp("peer pause hold ended; foreground service=$serviceForeground")
             }
             return keep && pausedByPeer.get() === probe
         }
@@ -616,7 +617,8 @@ internal class LiveDriver(
     private fun retire() {
         val attempt = active
         active = null
-        watchPausedService(null)
+        // If core retires a held socket, its pending probe also withdraws the
+        // eligibility just advertised for that socket. Any replacement starts unheld.
         placed = null
         writer.queue.clear()
         attempt?.line?.cancel()
@@ -629,6 +631,7 @@ internal class LiveDriver(
 
     fun stop() {
         retire()
+        watchPausedService(null)
         timer?.cancel(false)
         status.value = null
         reader.shutdownNow()
