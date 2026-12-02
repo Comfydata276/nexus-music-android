@@ -96,6 +96,10 @@ internal fun statusName(status: Int): String = when (status) {
 class Replaced : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        // (The process is kept a few seconds: the updater decides, once it has seen whether
+        // Android opened the app by itself, whether to say the update is in.)
+        val pending = goAsync()
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ pending.finish() }, Updater.CAME_BACK_MS + 2_000)
         context.graph.diagnostics.note("Update: Android put ${org.medianexus.music.BuildConfig.VERSION_NAME} in place", now = true)
         context.graph.updates?.replaced()
         // (A debug build can be told to try opening itself here, to find out whether Android

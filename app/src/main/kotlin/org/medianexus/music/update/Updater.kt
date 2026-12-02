@@ -69,6 +69,11 @@ class Updater(
         fun writing(): Boolean
         /** Bytes that can be had for a file in `folder` (cleared cache counted). */
         fun spaceFor(folder: File): Long
+        /** "Nexus Music was updated to <version>. Tap to open.", on the updates' own quiet
+         *  channel; false if it could not be posted (notifications not allowed). */
+        fun tellUpdated(version: String): Boolean
+        /** That notification is no longer wanted: the app is open. */
+        fun clearUpdated()
     }
 
     /** What decides the moment, as it stands ([Moment.Now]'s facts from the app). */
@@ -158,6 +163,8 @@ class Updater(
     private var checkFailed = false
     /** Downloads of the offer that failed in a row (for want of the network or the like). */
     private var downloadFailures = 0
+    /** The notification after "Update now" is up. */
+    private var told = false
     private var downloadRetry: Job? = null
 
     private fun set(status: Status, trouble: Trouble? = shown.value.trouble, heldBy: Moment.Why? = shown.value.heldBy) {
@@ -173,8 +180,24 @@ class Updater(
     fun start() = on {
         val kept = store.kept
         kept.installing?.let { was ->
-            if (was.version == app.installed) note("Update: installed ${was.version} (was ${was.from}; ${if (was.byHand) "Update now" else "by itself"})")
-            else note("Update: the install of ${was.version} did not go in (still ${app.installed})")
+            if (was.version == app.installed) {
+                note("Update: installed ${was.version} (was ${was.from}; ${if (was.byHand) "Update now" else "by itself"})")
+                // After "Update now" Android stops the app; on some versions it opens it again
+                // by itself (Android 17), on others he finds it closed. Told then, once, only if
+                // the app has not come back meanwhile. Not after an install made by itself with
+                // the app off screen: he asked for nothing then.
+                if (was.byHand) scope.launch(confined) {
+                    delay(CAME_BACK_MS)
+                    if (around?.onScreen == true) {
+                        note("Update: the app came back by itself after the install")
+                    } else if (app.tellUpdated(was.version)) {
+                        told = true
+                        note("Update: told by a notification that ${was.version} is in place")
+                    } else {
+                        note("Update: not told that ${was.version} is in place (notifications are not allowed)")
+                    }
+                }
+            } else note("Update: the install of ${was.version} did not go in (still ${app.installed})")
             store.change { it.copy(installing = null) }
         }
         // A kept update that is now the installed version (or older) is done with.
@@ -229,6 +252,10 @@ class Updater(
     fun around(now: Around) = on {
         val was = around ?: now
         around = now
+        if (now.onScreen && told) {
+            told = false
+            app.clearUpdated()
+        }
         if (was.sounding && !now.sounding) quietSince = elapsed()
         if (now.sounding) quietSince = null
         if (now.connected && !was.connected && checkFailed) check(manual = false)
@@ -596,6 +623,9 @@ class Updater(
         const val SPACE_MARGIN = 32L * 1024 * 1024
         /** While a song download or a write holds an install back, asked again this often. */
         const val BUSY_RECHECK_MS = 5_000L
+        /** After an "Update now" install, how long the app waits to see whether Android opened
+         *  it again by itself before it posts its notification. */
+        const val CAME_BACK_MS = 5_000L
         /** A failed download is tried again after these, while the app runs. */
         val RETRIES_MS = longArrayOf(30_000L, 120_000L)
         // (android.content.pm.PackageInstaller's statuses, here so the tests need no Android.)

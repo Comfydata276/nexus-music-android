@@ -82,6 +82,9 @@ class UpdaterTest {
         var downloadingSongs = false
         var writingNow = false
         var space = Long.MAX_VALUE
+        var notifications = true
+        val told = mutableListOf<String>()
+        var cleared = 0
         val committed = mutableListOf<String>()
         override fun installedCode() = 9000L
         override fun signers() = ours
@@ -94,6 +97,10 @@ class UpdaterTest {
         override fun downloading() = downloadingSongs
         override fun writing() = writingNow
         override fun spaceFor(folder: File) = space
+        override fun tellUpdated(version: String) = notifications.also { if (it) told += version }
+        override fun clearUpdated() {
+            cleared++
+        }
     }
 
     private fun release(version: String, beta: Boolean, digest: String? = "sha256:$sha") = Listed(
@@ -433,6 +440,59 @@ class UpdaterTest {
         updater.around(onScreenWifi)
         advanceUntilIdle()
         assertEquals(Updater.Question.Confirm(confirm), updater.questions.value)
+    }
+
+    private fun TestScope.afterInstall(byHand: Boolean, phone: Phone): Updater {
+        val store = File(temp.newFolder(), "state.json")
+        UpdateStore(store).change { it.copy(installing = UpdateStore.Installing("0.9.0", "0.8.9", 1, byHand)) }
+        return updater(GitHub(), phone, store)
+    }
+
+    @Test
+    fun after_update_now_he_is_told_once_if_the_app_did_not_come_back_by_itself() = runTest {
+        val phone = Phone()
+        val updater = afterInstall(byHand = true, phone)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceTimeBy(Updater.CAME_BACK_MS - 1)
+        assertTrue(phone.told.isEmpty())
+        advanceUntilIdle()
+        assertEquals(listOf("0.9.0"), phone.told)
+        assertTrue(notes.contains("Update: told by a notification that 0.9.0 is in place"))
+        // Opened: the notification goes.
+        updater.around(onScreenWifi)
+        advanceUntilIdle()
+        assertEquals(1, phone.cleared)
+    }
+
+    @Test
+    fun not_told_when_android_opened_the_app_again_nor_after_an_install_made_by_itself() = runTest {
+        val reopened = Phone()
+        val updater = afterInstall(byHand = true, reopened)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceTimeBy(2_000)
+        updater.around(onScreenWifi) // Android 17 opened it.
+        advanceUntilIdle()
+        assertTrue(reopened.told.isEmpty())
+        assertTrue(notes.contains("Update: the app came back by itself after the install"))
+        val quiet = Phone()
+        val byItself = afterInstall(byHand = false, quiet)
+        byItself.around(offScreenWifi)
+        byItself.start()
+        advanceUntilIdle()
+        assertTrue(quiet.told.isEmpty())
+    }
+
+    @Test
+    fun notifications_not_allowed_means_nothing_more_is_done() = runTest {
+        val phone = Phone().apply { notifications = false }
+        val updater = afterInstall(byHand = true, phone)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertTrue(phone.told.isEmpty())
+        assertTrue(notes.contains("Update: not told that 0.9.0 is in place (notifications are not allowed)"))
     }
 
     @Test

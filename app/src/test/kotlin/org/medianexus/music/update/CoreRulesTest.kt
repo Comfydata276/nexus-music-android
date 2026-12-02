@@ -40,6 +40,23 @@ class CoreRulesTest {
         assertNull(github.choose(listOf(release("0.9.2", false, name = "NexusMusic-Setup-0.9.2.exe")), "0.9.0", beta = false))
     }
 
+    /** The phone's repository as it really is (read once from GitHub on 2 Dec 2026): eight
+     *  pre-releases, v0.6.3 down to v0.3.0, each with one `NexusMusic-Android-<v>.apk`. None
+     *  is offered on either channel, to the first build with the updater (0.9.0) or to the
+     *  owner's test10 (versionName 0.8.0-test10, versionCode 25), nor to a plain 0.8.0. */
+    @Test
+    fun none_of_the_eight_old_prereleases_on_the_repository_is_ever_chosen() {
+        val tags = listOf("v0.6.3", "v0.6.2", "v0.6.1", "v0.6.0", "v0.5.1", "v0.5.0", "v0.4.0", "v0.3.0")
+        val listed = tags.map { release(it.removePrefix("v"), prerelease = true) }
+        assertEquals(tags, listed.map { it.tag })
+        for (installed in listOf("0.9.0", "0.8.0-test10", "0.8.0")) for (beta in listOf(false, true)) {
+            assertNull("$installed beta=$beta", github.choose(listed, installed, beta))
+        }
+        // test10's code (25) is below every one of theirs, yet none of them may be offered to
+        // it either: a version is read from the name, and "0.8.0-test10" is no version.
+        assertEquals(25L < (github.versionCode(Version(0, 3, 0)) ?: 0), true)
+    }
+
     @Test
     fun a_download_starts_at_the_repository_s_link_and_goes_on_only_to_the_asset_store() {
         val link = "https://github.com/$repo/releases/download/v0.9.1/NexusMusic-Android-0.9.1.apk"
