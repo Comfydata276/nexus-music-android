@@ -1092,6 +1092,13 @@ class UpdaterTest {
         advanceUntilIdle()
         assertTrue(updater.confirmation(phone.lastSession, unlocked = true) != null)
         advanceUntilIdle()
+        // Android can answer the old process before the new build consumes the record.
+        advanceTimeBy(Updater.OVERDUE_MS * 3)
+        assertEquals(Moment.Why.SESSION_HELD, updater.view.value.sessionHold)
+        phone.held.remove(phone.lastSession)
+        updater.installAnswered(phone.lastSession, Updater.STATUS_SUCCESS, null)
+        advanceUntilIdle()
+        assertNull(updater.view.value.sessionHold)
         // (Android replaces the app; the new build starts with the record kept.)
         val kept = UpdateStore(store).kept.installing!!
         assertTrue(kept.byHand)

@@ -1033,7 +1033,6 @@ class PlaybackService : MediaLibraryService() {
         callback.releaseTransportPlays()
         if (::graph.isInitialized) {
             graph.playing = false
-            graph.sounding.value = false
             graph.remoteVolumeSession.value = null
             graph.recording.diagnostics.playing(false)
         }
@@ -1048,6 +1047,7 @@ class PlaybackService : MediaLibraryService() {
         if (::graph.isInitialized) graph.car?.controllersGone()
         player.release()
         exo.release()
+        if (::graph.isInitialized) playGate.locked { graph.sounding.value = false }
         leave(serviceEnding = true)
         super.onDestroy()
     }

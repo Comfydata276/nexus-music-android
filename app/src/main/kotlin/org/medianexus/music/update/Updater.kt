@@ -211,6 +211,9 @@ class Updater(
     private var quietCheck: Job? = null
     /** The one install attempt, from the decision to Android's last word ([Attempt]). */
     @Volatile private var attempt: Attempt? = null
+    /** A previous process's record. A success in this process leaves its own record for the
+     *  replacement to consume, even if the old process sees the Android result first. */
+    private val installingAtStart = store.kept.installing
     /** Android Auto as last asked (for the hand-over to Android's confirmation, which may not
      *  wait on the provider). */
     @Volatile private var lastCar: Car = Car.UNKNOWN
@@ -888,6 +891,7 @@ class Updater(
             if (mine.workerActive || (mine.session >= 0 && !mine.sessionGone)) return@locked false
             mine.state = Attempt.State.ENDED
             attempt = null
+            if (mine.ending == Attempt.End.Installed) current = null
             true
         }
         if (attempt !== mine && !ended) return
@@ -904,6 +908,9 @@ class Updater(
         }
         confirmAgain?.cancel()
         if ((asking.value as? Question.Confirm)?.session == mine.session) asking.value = null
+        // A final Android result is new evidence. Refresh the list promptly instead of
+        // carrying an expired hold in About until the next scheduled poll.
+        if (gone && sessionHold != null) on { reconcile() }
         val outcome = mine.ending
         if (outcome == Attempt.End.Installed) {
             dropReady()
@@ -1007,8 +1014,8 @@ class Updater(
                 end(mine, if (state == Attempt.State.COMMITTED) "Update: Android gave no answer for session $session and no longer holds it; the attempt ended" else "Update: Android no longer holds session $session; the attempt ended", gone = true)
             }
             if (possible.isEmpty() && attempt == null) {
-                store.kept.installing?.takeIf { it.version != app.installed }?.let { was ->
-                    store.change { it.copy(installing = it.installing?.takeUnless { kept -> kept.session == was.session }) }
+                installingAtStart?.takeIf { it.version != app.installed }?.let { was ->
+                    store.change { it.copy(installing = it.installing?.takeUnless { kept -> kept == was }) }
                 }
                 if (wasHeld) again()
             }
@@ -1025,7 +1032,7 @@ class Updater(
             if (reconcileTimer != null) reconcileDelay = (reconcileDelay * 2).coerceAtMost(OVERDUE_MS)
             if (reconcileAgain) {
                 reconcileAgain = false
-                scheduleReconcile()
+                on { reconcile() }
             }
         }
     }
