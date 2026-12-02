@@ -43,7 +43,7 @@ import org.medianexus.music.ui.theme.themeNamed
 class MainActivity : ComponentActivity() {
     private var volumeLevel by mutableStateOf<Int?>(null)
     private var clearVolume: Job? = null
-    private val followedVolumeKeys = mutableSetOf<Int>()
+    private val followedVolumeKeys = FollowedVolumeInput()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // The app draws under the system bars, which are see-through, so they show the
@@ -124,27 +124,38 @@ class MainActivity : ComponentActivity() {
     // This is Android's public Activity callback. AndroidX marks its implementation restricted.
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val direction = when (event.keyCode) {
-            KeyEvent.KEYCODE_VOLUME_UP -> 1
-            KeyEvent.KEYCODE_VOLUME_DOWN -> -1
-            else -> return super.dispatchKeyEvent(event)
-        }
-        if (event.action == KeyEvent.ACTION_UP && followedVolumeKeys.remove(event.keyCode)) return true
-        if (event.action == KeyEvent.ACTION_DOWN && graph.resumed.value) {
-            val level = graph.adjustFollowedVolume?.invoke(direction, event.repeatCount > 0)
+        val handled = followedVolumeKeys.dispatch(event.keyCode, event.action, event.repeatCount > 0, graph.resumed.value) { direction, repeat ->
+            val level = graph.adjustFollowedVolume?.invoke(direction, repeat)
             if (level != null) {
-                followedVolumeKeys.add(event.keyCode)
                 volumeLevel = level
                 clearVolume?.cancel()
                 clearVolume = lifecycleScope.launch {
                     delay(2_000)
                     volumeLevel = null
                 }
-                return true
             }
-            if (event.keyCode in followedVolumeKeys) return true
+            level != null
         }
-        return super.dispatchKeyEvent(event)
+        return handled || super.dispatchKeyEvent(event)
+    }
+}
+
+/** Keeps a handled key's repeats and release together, even if its target goes away. */
+internal class FollowedVolumeInput {
+    private val consumed = mutableSetOf<Int>()
+
+    fun clear() = consumed.clear()
+
+    fun dispatch(key: Int, action: Int, repeat: Boolean, visible: Boolean, adjust: (Int, Boolean) -> Boolean): Boolean {
+        val direction = when (key) {
+            KeyEvent.KEYCODE_VOLUME_UP -> 1
+            KeyEvent.KEYCODE_VOLUME_DOWN -> -1
+            else -> return false
+        }
+        if (action == KeyEvent.ACTION_UP) return consumed.remove(key)
+        if (action != KeyEvent.ACTION_DOWN || !visible) return false
+        if (adjust(direction, repeat)) consumed.add(key)
+        return key in consumed
     }
 }
 
