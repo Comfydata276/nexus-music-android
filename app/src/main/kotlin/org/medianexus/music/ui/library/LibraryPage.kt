@@ -137,7 +137,7 @@ fun AlbumsPage(route: Route.Albums) {
     // server's sorts page through the server, and would show albums that can't be opened.
     val phone = org.medianexus.music.ui.downloads.playableOffline()
     Column(Modifier.fillMaxSize()) {
-        TitleBar(stringResource(R.string.albums), onBack = ui.navigator::back)
+        TitleBar(stringResource(R.string.albums), onBack = ui.navigator::backPressed)
         if (phone != null) OnPhone(phone, PhonePart.ALBUMS) else AlbumsPart(sort to { it: Int -> sort = it }, places)
     }
 }
@@ -160,7 +160,8 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
         (if (phone != null) onPhone else listed)
             ?.sortedWith(compareBy<Playlist> { pinned.indexOf(it.id).let { at -> if (at < 0) Int.MAX_VALUE else at } }.thenBy { it.name.lowercase() })
     }
-    val requestsOn = org.medianexus.music.ui.requests.requestsHere() != null
+    // (Or kept while this account's session is still being checked: P43.)
+    val requestsOn = org.medianexus.music.ui.requests.requestsHere() != null || org.medianexus.music.ui.requests.requestsKept()
     Refreshable(feed.refreshing, feed::refresh) {
         // Offline, a failure to reach the server is what offline is: the title bar's pill
         // says it once.

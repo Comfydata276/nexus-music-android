@@ -2,6 +2,7 @@ package org.medianexus.music.ui.requests
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,6 +45,24 @@ fun requestsHere(): RequestsHere? {
     return remember(account, access, reach.manual, front) {
         RequestsHere(account, pages, front && !reach.manual && access.reachable, reach.manual, endpoint.identity)
     }
+}
+
+/**
+ * The Requests entry kept without a connection (P43, C34 point 5): this account's verified
+ * session found Requests available on an earlier run, and this one is not yet verified, or its
+ * status is not yet answered; not while Offline. See `requests/RequestsKept.kt`.
+ */
+@Composable
+fun requestsKept(): Boolean {
+    val ui = LocalUi.current
+    val account = ui.account ?: return false
+    val nexus = ui.graph.nexus ?: return false
+    val whole = nexus.appSession.collectAsStateWithLifecycle()
+    val session by remember(whole) { derivedStateOf { whole.value?.copy(checking = false) } }
+    val access by ui.graph.requestsRouter.access.collectAsStateWithLifecycle()
+    val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
+    return org.medianexus.music.requests.RequestsKept.kept(session, account.account.nexusPerson, account.account.key,
+        settings.offline, access, settings.requestsAccount)
 }
 
 /**

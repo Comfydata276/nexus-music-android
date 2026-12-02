@@ -128,7 +128,13 @@ class Navigator private constructor(saved: Saved?) {
 
     val canGoBack: Boolean get() = visible.size > 1
 
+    /** Said at each of the person's own moves between pages (opened, Back, a tab): the person
+     *  waiting for the server (core C32/C34; `Ui` sets it). Never for a page left
+     *  programmatically ([back] alone). */
+    var pressed: () -> Unit = {}
+
     fun open(route: Route) {
+        pressed()
         // No way to requests in a build where they don't exist.
         motion = Motion.PUSH
         stacks.getValue(tab) += Place(route, next++)
@@ -136,6 +142,7 @@ class Navigator private constructor(saved: Saved?) {
 
     /** Choosing the tab that's showing goes back to its first page. */
     fun select(chosen: Tab) {
+        pressed()
         val stack = stacks.getValue(chosen)
         if (chosen == tab) {
             if (stack.size > 1) {
@@ -148,6 +155,13 @@ class Navigator private constructor(saved: Saved?) {
         }
     }
 
+    /** The person's Back (the system's gesture, a title bar's arrow): a move of theirs. */
+    fun backPressed() {
+        pressed()
+        back()
+    }
+
+    /** Back by the app itself (a page whose list was deleted): no press. */
     fun back() {
         val stack = stacks.getValue(tab)
         motion = Motion.POP

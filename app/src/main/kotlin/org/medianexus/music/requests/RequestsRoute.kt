@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -61,7 +62,9 @@ class RequestsRouter internal constructor(
         var lastForced = 0L
         var uponReturn = true
         fun now() = System.nanoTime() / 1_000_000
-        combine(nexus.requestsScope, nexus.appSession, front, requestsPage, refresh) { scope, session, visible, onPage, asked ->
+        // (The session without `checking`: a flip of it alone is no reason to probe again. M3.)
+        val session = nexus.appSession.map { it?.copy(checking = false) }.distinctUntilChanged()
+        combine(nexus.requestsScope, session, front, requestsPage, refresh) { scope, session, visible, onPage, asked ->
             Probe(scope, session, visible, onPage, asked)
         }.distinctUntilChanged().collectLatest { (scope, session, visible, onPage, forced) ->
             if (scope == null) {

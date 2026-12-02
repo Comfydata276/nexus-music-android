@@ -7,6 +7,8 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -269,10 +271,39 @@ class LiveDriverTest {
         val opened = wire.poll(75, TimeUnit.SECONDS)
         assertEquals("the line opened once the server was back (tried while out: $triedWhileOut; session ${driver.appSession.value}; " +
             "line ${driver.liveStatus?.value}; asked since: ${backend.asked.takeLast(6)})", "opened", opened)
-        // Verified: the re-checks stop.
-        val told = driver.rechecksTold.get()
-        Thread.sleep(12_000)
-        assertEquals("no re-check once verified", told, driver.rechecksTold.get())
+        // Verified: the library's series stops (no hello asked again by it).
+        val hellos = hellos()
+        Thread.sleep(20_000)
+        assertEquals("no re-check once verified", hellos, hellos())
+    }
+
+    private fun hellos() = backend.asked.count { it == "GET /nexus/api/hello" }
+
+    /** P39 (core C29/C32 pinned): signed in, unverified, linking on, and no connection at all
+     *  (none is ever opened while unverified). The library's own series asks the hello again
+     *  at its due times: the driver wakes the line at core's `next_ms` though there is no
+     *  socket (C34's "what the phone must show"). With the app's own loop gone, nothing else
+     *  asks. */
+    @Test
+    fun withNoConnectionTheLibrarysSeriesStillAsksTheServer() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        val livesBefore = backend.asked.count { it == "GET /nexus/api/live" }
+        make(enabled = true)
+        // The start's own hello, then the series' quick phase (each within 15 s of the last).
+        val first = run { Thread.sleep(3_000); hellos() }
+        // (Core C34: "checking" while the series' check is out or within 15 s, so through
+        // the quick phase.)
+        val checking = (1..6).map { Thread.sleep(5_000); driver.appSession.value?.checking }
+        assertTrue("checking through the quick phase: $checking", checking.all { it == true })
+        Thread.sleep(3_000)
+        val again = hellos() - first
+        assertTrue("the series asked again with no connection: $again in 33 s (session ${driver.appSession.value}; asked ${backend.asked.takeLast(6)})", again >= 2)
+        assertEquals("no connection was ever opened while unverified", livesBefore, backend.asked.count { it == "GET /nexus/api/live" })
+        assertEquals("the app told core nothing of its own", 0, driver.rechecksTold.get())
     }
 
     /** Started with the server out and Offline on: nothing is asked of the server, however
@@ -301,15 +332,20 @@ class LiveDriverTest {
         serverDown = true
         driver.stop()
         make(enabled = true)
-        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
+        // (The library's series asks again within 15 s of its start's hello.)
+        val start = hellos()
+        withTimeout(20_000) { while (hellos() <= start) kotlinx.coroutines.delay(50) }
         driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
         withTimeout(10_000) { driver.appSession.first { it == null } }
-        val told = driver.rechecksTold.get()
-        kotlinx.coroutines.delay(16_000)
-        assertEquals("no re-check after the sign-out", told, driver.rechecksTold.get())
+        // (A hello already on its way when the session ended is counted on arrival.)
+        kotlinx.coroutines.delay(1_000)
+        val asked = hellos()
+        kotlinx.coroutines.delay(20_000)
+        assertEquals("no re-check after the sign-out", asked, hellos())
     }
 
-    /** Unverified, its back-off grown: coming to the front asks at once, and starts it again. */
+    /** Unverified: coming to the front asks at once (core's fresh series), between the
+     *  library's own re-checks. */
     @Test
     fun comingToTheFrontAsksAtOnce() = runBlocking {
         begin(enabled = true)
@@ -318,14 +354,80 @@ class LiveDriverTest {
         serverDown = true
         driver.stop()
         make(enabled = true)
-        // (The first at 5 s; the next not before 10 s more.)
-        withTimeout(10_000) { while (driver.rechecksTold.get() < 1) kotlinx.coroutines.delay(50) }
-        val before = driver.rechecksTold.get()
+        // Coming to the front is the person waiting (core C32): told to core as that press. (That
+        // it asks at once, where the series alone could not, is shown in the long phase:
+        // `inTheLongPhaseCheckingFollowsTheSeriesAndThePersonsPressAsksAtOnce`.)
+        val start = hellos()
+        withTimeout(20_000) { while (hellos() <= start) kotlinx.coroutines.delay(20) }
+        val before = hellos()
         driver.cameToFront()
-        withTimeout(1_000) { while (driver.rechecksTold.get() <= before) kotlinx.coroutines.delay(20) }
-        // Started again: the next comes 5 s on, not 10.
-        val atFront = driver.rechecksTold.get()
-        withTimeout(7_500) { while (driver.rechecksTold.get() <= atFront) kotlinx.coroutines.delay(50) }
+        withTimeout(2_000) { while (driver.waitingTold.get() < 1) kotlinx.coroutines.delay(20) }
+        withTimeout(16_000) { while (hellos() <= before) kotlinx.coroutines.delay(20) }
+        assertEquals(1, driver.rechecksTold.get())
+        // Verified, signed out or Offline: coming to the front says nothing.
+    }
+
+    /**
+     * Review of P39, LATER 2 and 3, and M3, in the series' long phase (after its first two
+     * minutes): after a failed check `checking` turns false, and true again 15 s before the next
+     * check, at a wake the driver made (no hello between); each flip alone is published as a
+     * session; 16 s after a failure (past the press's 15 s limit) with `checking` still false, no
+     * check is due within 15 s, so a hello within 3 s of the app coming to the front is the
+     * person's press, not the series (a bound the series alone cannot meet); and a flip of
+     * `checking` alone
+     * does not change the sharing session (nothing keyed on it runs again).
+     */
+    @Test
+    fun inTheLongPhaseCheckingFollowsTheSeriesAndThePersonsPressAsksAtOnce() = runBlocking {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        serverDown = true
+        driver.stop()
+        make(enabled = true)
+        val sessions = java.util.concurrent.CopyOnWriteArrayList<Pair<Long, AppSession?>>()
+        val sharing = java.util.concurrent.CopyOnWriteArrayList<Pair<Long, Any?>>()
+        val watching = listOf(
+            launch(Dispatchers.Default) { driver.appSession.collect { sessions += elapsed() to it } },
+            launch(Dispatchers.Default) { driver.sharingSession.collect { sharing += elapsed() to it } },
+        )
+        try {
+            // The quick phase ends after two minutes: then a failure leaves `checking` false.
+            withTimeout(200_000) { driver.appSession.first { it != null && !it.verified && !it.checking && elapsed() > 100_000 } }
+            val falseAt = elapsed()
+            val hellosThen = hellos()
+            // True again before the next check, with no hello between: the driver's wake.
+            withTimeout(330_000) { driver.appSession.first { it?.checking == true } }
+            val trueAt = elapsed()
+            assertEquals("no hello between the flips (the flip to true came at a wake, not an answer)", hellosThen, hellos())
+            withTimeout(20_000) { while (hellos() <= hellosThen) kotlinx.coroutines.delay(20) }
+            val checkedAt = elapsed()
+            assertTrue("true ${checkedAt - trueAt} ms before the check (C34: 15 s)", checkedAt - trueAt in 12_000..17_000)
+            assertTrue("false for ${trueAt - falseAt} ms first", trueAt - falseAt > 5_000)
+            // That check fails: false again, and no check due within 15 s.
+            // The press asks only if nothing was asked in the last 15 s (C32), so it is made 16 s
+            // after a failure, while `checking` is still false: by C34 no check is then due
+            // within 15 s, so a hello within 3 s is the press's. (After a 30 s gap's failure
+            // `checking` is true again at 15 s: that one is passed over for the next.)
+            var before: Int
+            do {
+                withTimeout(250_000) { driver.appSession.first { it != null && !it.checking } }
+                before = hellos()
+                kotlinx.coroutines.delay(16_000)
+            } while (driver.appSession.value?.checking != false || hellos() != before)
+            val pressedAt = elapsed()
+            driver.cameToFront()
+            withTimeout(3_000) { while (hellos() <= before) kotlinx.coroutines.delay(20) }
+            assertTrue("the person's press asked within 3 s (${elapsed() - pressedAt} ms)", elapsed() - pressedAt < 3_000)
+            // Each flip was published alone: two sessions in a row that differ only in `checking`.
+            val seen = sessions.map { it.second }.filterNotNull()
+            assertTrue("a flip of checking alone is published: $seen", seen.zipWithNext().any { (a, b) -> a.checking != b.checking && a.copy(checking = b.checking) == b })
+            // The sharing session did not change across the flips.
+            val sharingSinceFalse = sharing.filter { it.first >= falseAt }.map { it.second }.distinct()
+            assertTrue("the sharing session changed with checking: $sharingSinceFalse", sharingSinceFalse.size <= 1)
+        } finally {
+            watching.forEach { it.cancel() }
+        }
     }
 
     /** The control: a line that was Ready and drops (the server restarting) is tried again by
@@ -471,6 +573,52 @@ class LiveDriverTest {
             }.get(5, TimeUnit.SECONDS)
             assertEquals("closed", next())
             assertNull(delivered.poll(100, TimeUnit.MILLISECONDS))
+        } finally {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
+            worker.shutdownNow()
+        }
+    }
+
+    /** P44 (C37's review: the driver's own backstop). A wake core leaves due at the very step
+     *  that produced it is driven once at once; left due again, it is held back 250 ms each
+     *  time and counted, never a spin on core's lock. Before, each was driven again at once. */
+    @Test
+    fun aWakeCoreLeavesDueAtItsOwnStepIsDrivenOnceAtOnceThenHeldBack() {
+        val worker = ScheduledThreadPoolExecutor(1)
+        val ticks = java.util.concurrent.atomic.AtomicInteger()
+        val held = java.util.concurrent.atomic.AtomicInteger()
+        val clock = { System.nanoTime() / 1_000_000 }
+        lateinit var live: LiveDriver
+        live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") }, now = clock,
+            whenReadable = { it() }, grant = { null }, heldBack = { held.incrementAndGet() },
+            event = { event ->
+                // Core, each step, leaves its wake due at that very step.
+                if ("tick" in event) {
+                    ticks.incrementAndGet()
+                    val at = clock()
+                    live.apply(live.receive(buildJsonObject { put("next_ms", at) }, at))
+                }
+            },
+        )
+        try {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true), null)
+                val at = clock()
+                live.apply(live.receive(buildJsonObject { put("next_ms", at - 1_000) }, at))
+            }.get(5, TimeUnit.SECONDS)
+            Thread.sleep(1_100)
+            val driven = ticks.get()
+            assertTrue("driven at once, then about every 250 ms: $driven in 1.1 s, not a spin", driven in 3..7)
+            assertTrue("each held back is counted (${held.get()})", held.get() in driven - 2..driven)
+            // Ahead of its step again: when due, and the backstop lets go.
+            worker.submit {
+                val at = clock()
+                live.apply(live.receive(buildJsonObject { put("next_ms", at + 60_000) }, at))
+            }.get(5, TimeUnit.SECONDS)
+            val before = ticks.get()
+            Thread.sleep(400)
+            assertEquals(before, ticks.get())
         } finally {
             worker.submit(live::stop).get(5, TimeUnit.SECONDS)
             worker.shutdownNow()

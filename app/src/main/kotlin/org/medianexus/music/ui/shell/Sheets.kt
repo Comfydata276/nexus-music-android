@@ -131,7 +131,7 @@ fun SheetHost(sheet: Sheet, onClose: () -> Unit) {
                         if (manual) {
                             TextButton(stringResource(R.string.turn_off_offline), primary = true, onClick = { choose { ui.graph.settings.update { it.copy(offline = false) } } })
                         } else {
-                            TextButton(stringResource(R.string.try_again), primary = true, onClick = { choose { ui.graph.watch.check() } })
+                            TextButton(stringResource(R.string.try_again), primary = true, onClick = { choose { ui.waitingForServer(); ui.graph.watch.check() } })
                         }
                     }
                 }

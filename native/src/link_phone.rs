@@ -803,9 +803,8 @@ impl Phone {
                 }.map(|at| at.max(now_ms.saturating_add(250)))
             });
             let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
-            [look, news, position, self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms),
-                self.preview.as_ref().map(|preview| preview.until_ms)]
-                .into_iter().flatten().filter(|at| *at > now_ms).min()
+            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms)],
+                [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
         let rows: Vec<_> = rows.into_iter().map(|row| {
             let handle = self.rows.remember(row.peer);
@@ -843,7 +842,7 @@ impl Phone {
         let next_ms = if self.host.is_some() {
             // (Core schedules a declined stop's retry in `next_deadline_ms`; a stop still under
             // way finishes on the turn the player's change wakes.)
-            [next_ms, self.device.host_deadline(), self.device.next_deadline_ms()].into_iter().flatten().filter(|at| *at > now_ms).min()
+            wake_at(std::iter::empty(), [next_ms, self.device.host_deadline(), self.device.next_deadline_ms()], now_ms)
         } else {
             next_ms
         };
@@ -1310,9 +1309,34 @@ impl Phone {
                 let frame = ClientFrame::Peer(peer).encode().ok()?;
                 json!({"send": {"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?}})
             }
-            LiveEffect::Say(_) => serde_json::to_value(effect).ok()?,
+            // C36: core's record of this notice, taken in the turn it was said; a refusal's one
+            // line goes to the app for the account's own record (P43 item 3).
+            LiveEffect::Say(words) => {
+                let said = self.device.said(&words);
+                say_effect(&words, &said)
+            }
             LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
         })
+    }
+}
+
+/// When the bridge is to be woken next (P44): the app's own times while still ahead (a passed
+/// one has been done, or is done again on its own turn), and **core's deadlines always**, one
+/// already passed being due now. Core's `next_deadline_ms` is the earliest of all its deadlines,
+/// so dropping a passed one dropped every other with it (W31's review). A wake that stays due
+/// after the turn that drove it is the app's clock's to hold back (`PhoneLink`'s backstop).
+fn wake_at(own: impl IntoIterator<Item = Option<u64>>, cores: impl IntoIterator<Item = Option<u64>>, now_ms: u64) -> Option<u64> {
+    own.into_iter().flatten().filter(|at| *at > now_ms)
+        .chain(cores.into_iter().flatten().map(|at| at.max(now_ms)))
+        .min()
+}
+
+/// A notice for the app: its words, and for a refusal core's one line of who decided and why
+/// (`Said::refusal_line`, the device's name escaped), which the app keeps per account (P43).
+fn say_effect(words: &str, said: &nexus_core::link::notice::Said) -> Value {
+    match said.refusal_line() {
+        Some(line) => json!({"say": words, "refusal": line}),
+        None => json!({"say": words}),
     }
 }
 
@@ -1373,6 +1397,44 @@ mod tests {
         link::{bind::MarkedPeer, message::LiveState},
         nexus::{account::Name, line::{self, Payload, ToPeer}, proto::Speaks},
     };
+
+    /// P44 (W31's review): a deadline core has let pass wakes the bridge at once, and is never
+    /// dropped with the others; the app's own passed times are dropped as before.
+    #[test]
+    fn a_passed_deadline_from_core_wakes_at_once_and_keeps_the_others() {
+        let now = 10_000;
+        // Core's earliest deadline passed: due now, whatever else is ahead.
+        assert_eq!(wake_at([Some(now + 5_000)], [Some(now - 300), Some(now + 2_000)], now), Some(now));
+        // Not passed: the earliest of everything, as before.
+        assert_eq!(wake_at([Some(now + 5_000)], [Some(now + 2_000), None], now), Some(now + 2_000));
+        assert_eq!(wake_at([Some(now + 250)], [Some(now + 2_000)], now), Some(now + 250));
+        // The app's own passed time is dropped; the others stand.
+        assert_eq!(wake_at([Some(now - 1), Some(now + 900)], [None], now), Some(now + 900));
+        assert_eq!(wake_at([Some(now - 1)], [None, None], now), None);
+        // Before: a passed value from core was filtered out with `*at > now`, so this was None.
+        assert_eq!(wake_at([None], [Some(0)], now), Some(now));
+    }
+
+    /// P43 item 3 (C36 for the phone): a refusal reaches the app with core's one line of who
+    /// decided and why, the device's name escaped so it stays one line of the account's file; a
+    /// notice with no refusal is its words alone, as before.
+    #[test]
+    fn a_refusal_goes_to_the_app_with_its_one_line_and_a_plain_notice_without() {
+        use nexus_core::link::notice::{Reason, Said};
+        let words = "Pocket couldn't play that. Still playing here.";
+        let mut said = Said::plain(words);
+        said.name = "Pocket \"Mini\"\nTwo".into();
+        said.reason = Some(Reason::device_state("cannot"));
+        let value = say_effect(words, &said);
+        assert_eq!(value["say"], words);
+        let line = value["refusal"].as_str().unwrap();
+        assert_eq!(line, r#"refused: "Pocket \"Mini\"\nTwo"; decided by the other device; cause cannot"#);
+        assert!(!line.contains('\n'));
+        assert_eq!(say_effect(words, &Said::plain(words)), json!({"say": words}));
+        // Through the bridge: a notice core kept no record of comes out as the words alone.
+        let mut phone = Phone::new(None);
+        assert_eq!(phone.effect(LiveEffect::Say("Hello".into())), Some(json!({"say": "Hello"})));
+    }
 
     struct WaitingPhone {
         phone: Phone,
