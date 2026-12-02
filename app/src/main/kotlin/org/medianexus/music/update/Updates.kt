@@ -25,19 +25,13 @@ object Endpoints {
 
 /** Makes the updater from the app's parts, and keeps it told how things stand. */
 object Updates {
-    /**
-     * **The core's rules for the phone's repository**: which release is offered, which
-     * addresses may be fetched, a version's code. They come with the core that takes a
-     * project (the brief's C35) through `native/src/update.rs`; the core the phone pins today
-     * (`4a3d617`) has only the Windows repository's. Until the phone pins it there are none,
-     * and so no updater: nothing in Kotlin stands in for them.
-     */
-    @Suppress("UNUSED_PARAMETER")
-    private fun rules(standIn: StandIn?): UpdateRules? = null
+    /** **The core's rules for the phone's repository** (`update::ANDROID`, C35): which
+     *  release is offered, which addresses may be fetched, a version's code. */
+    private fun rules(standIn: StandIn?): UpdateRules = CoreRules(standIn)
 
     fun make(context: Context, graph: Graph): Updater? {
         val standIn = Endpoints.forBuild(BuildConfig.DEBUG, DebugUpdates.standIn(context))
-        val rules = rules(standIn) ?: return null
+        val rules = rules(standIn)
         val offers = CoreOffers()
         val installer = Installer(context)
         val app = object : Updater.AppSide {

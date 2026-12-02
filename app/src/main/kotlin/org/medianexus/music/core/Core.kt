@@ -847,6 +847,33 @@ object Core {
         val busy: Boolean = false,
     )
 
+    /** A debug build's stand-in for GitHub's three origins (`update/Updates.kt`). */
+    @Serializable
+    data class UpdateStandIn(val api: String, val site: String, val assets: List<String>)
+
+    @Serializable
+    data class UpdateAsset(val name: String, val url: String, val size: Long, val digest: String? = null)
+
+    @Serializable
+    data class UpdateListed(val tag: String, val prerelease: Boolean, val draft: Boolean, val assets: List<UpdateAsset>, val page: String)
+
+    @Serializable
+    internal class UpdateRulesIn(
+        val standIn: UpdateStandIn?, val call: String, val beta: Boolean = false, val leg: String = "", val address: String = "",
+        val current: String = "", val location: String = "", val followed: Int = 0, val listed: List<UpdateListed> = emptyList(),
+        val installed: String = "", val version: List<Int>? = null,
+    )
+
+    @Serializable
+    data class UpdateChosen(val index: Int, val version: List<Int>, val beta: Boolean, val asset: Int? = null)
+
+    @Serializable
+    data class UpdateRulesOut(val address: String? = null, val chosen: UpdateChosen? = null, val code: Long? = null)
+
+    /** `nexus_core::update`'s rules for the phone's project (`update::ANDROID`, or a debug
+     *  build's stand-in for GitHub's origins), asked one question (`native/src/update.rs`). */
+    internal fun updateRules(given: UpdateRulesIn): UpdateRulesOut = across(given, UpdateRulesIn.serializer(), UpdateRulesOut.serializer(), ::updateRules)
+
     internal fun updateOpen(): Long = across(true, Boolean.serializer(), Long.serializer(), ::updateOpen)
 
     internal fun updateClose(updater: Long) {
@@ -855,6 +882,7 @@ object Core {
 
     internal fun updateOffers(given: UpdateOffersIn): UpdateOffersOut = across(given, UpdateOffersIn.serializer(), UpdateOffersOut.serializer(), ::updateOffers)
 
+    @JvmStatic private external fun updateRules(input: ByteArray): ByteArray?
     @JvmStatic private external fun updateOpen(input: ByteArray): ByteArray?
     @JvmStatic private external fun updateClose(input: ByteArray): ByteArray?
     @JvmStatic private external fun updateOffers(input: ByteArray): ByteArray?
