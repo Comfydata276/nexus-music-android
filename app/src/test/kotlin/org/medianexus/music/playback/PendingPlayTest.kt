@@ -150,11 +150,32 @@ class PendingPlayTest {
     }
 
     @Test
-    fun a_headset_play_counts_as_it_arrives_before_media3_dispatches_it() {
+    fun a_headset_play_settles_after_dispatch_even_when_media3_changes_controller() {
         val press = Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
         inside.callback.onMediaButtonEvent(inside.session, headset, press)
         assertTrue(gate.playPending())
-        inside.callback.onDisconnected(inside.session, headset)
+        val forwarded = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            app.packageName, 5_321, app.applicationInfo.uid, 1, 0, true, Bundle.EMPTY, true,
+        )
+        val unrelated = gate.playAsked()
+        val command = androidx.media3.common.Player.Commands.Builder().add(androidx.media3.common.Player.COMMAND_PLAY_PAUSE).build()
+        inside.callback.onPlayerInteractionFinished(inside.session, forwarded, command)
+        settle()
+        assertTrue("the other request remains pending", gate.playPending())
+        gate.playSettled(unrelated)
+        assertFalse("the raw headset key has finished dispatching", gate.playPending())
+    }
+
+    @Test
+    fun a_legacy_toggle_reserves_the_whole_double_tap_interval() {
+        val toggle = Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        inside.callback.onMediaButtonEvent(inside.session, headset, toggle)
+        settle()
+        val main = shadowOf(Looper.getMainLooper())
+        val interval = android.view.ViewConfiguration.getDoubleTapTimeout().toLong()
+        main.idleFor(interval - 1, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertTrue(gate.playPending())
+        main.idleFor(2, java.util.concurrent.TimeUnit.MILLISECONDS)
         assertFalse(gate.playPending())
     }
 }

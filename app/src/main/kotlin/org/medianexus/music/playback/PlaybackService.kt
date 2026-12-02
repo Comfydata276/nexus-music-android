@@ -2871,6 +2871,7 @@ class PlaybackService : MediaLibraryService() {
          */
         private var mediaButton: Pair<MediaSession.ControllerInfo, Origin>? = null
         private val transportPlays = mutableMapOf<MediaSession.ControllerInfo, Long>()
+        private val mediaKeyPlays = mutableSetOf<Long>()
 
         private fun reserveTransport(controller: MediaSession.ControllerInfo) {
             val token = playGate.playAsked()
@@ -2881,6 +2882,23 @@ class PlaybackService : MediaLibraryService() {
         fun releaseTransportPlays() {
             for (token in transportPlays.values) playGate.playSettled(token)
             transportPlays.clear()
+            for (token in mediaKeyPlays) playGate.playSettled(token)
+            mediaKeyPlays.clear()
+        }
+
+        private fun reserveMediaKey(legacyToggle: Boolean) {
+            val token = playGate.playAsked()
+            mediaKeyPlays += token
+            val dispatched = Runnable { if (mediaKeyPlays.remove(token)) playGate.playSettled(token) }
+            // This callback runs just before Media3 interprets the key on this looper. Its
+            // command can belong to a different controller, and some keys yield no Play
+            // command. A command it accepts takes its own reservation before preparation.
+            main.post {
+                if (legacyToggle) {
+                    // Schedule after Media3 has scheduled its own double-tap handler.
+                    main.postDelayed(dispatched, android.view.ViewConfiguration.getDoubleTapTimeout().toLong())
+                } else dispatched.run()
+            }
         }
 
         override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent): Boolean {
@@ -2899,12 +2917,14 @@ class PlaybackService : MediaLibraryService() {
                 mediaButton = button
                 // A Play pressed (or a toggle with nothing sounding): on its way from now, for
                 // the updater, before Media3 dispatches it.
-                if (key.keyCode in PLAY_KEYS && !sounding()) reserveTransport(sender)
+                val legacyToggle = key.keyCode in TOGGLE_KEYS &&
+                    controllerInfo.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
+                if (key.keyCode in PLAY_KEYS && !sounding()) reserveMediaKey(legacyToggle)
                 // Legacy toggles can be handled at the end of Media3's double-tap
                 // interval. The identity is only used for matching session requests.
-                val delay = if (linkRouting?.steering == true && fromKey && key.keyCode in TOGGLE_KEYS &&
-                    controllerInfo.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
-                ) android.view.ViewConfiguration.getDoubleTapTimeout().toLong() + 1 else 0L
+                val delay = if (linkRouting?.steering == true && fromKey && legacyToggle) {
+                    android.view.ViewConfiguration.getDoubleTapTimeout().toLong() + 1
+                } else 0L
                 main.postDelayed({ if (mediaButton === button) mediaButton = null }, delay)
             }
             // Media3 owns dispatch, including headset double-tap and cold resumption.
