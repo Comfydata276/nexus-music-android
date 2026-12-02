@@ -807,9 +807,11 @@ impl Phone {
 
         }
         let rows = self.device.rows(now_ms, &authorized);
+        let facts = turn.player.facts();
+        let steer_audio = steer.then_some((audio_start, facts.sounding_queue == Some(facts.queue_number)));
         presentation.set(steer);
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
-            effects.extend(self.announce_with_audio(&rows, nonce, &mut turn, steer.then_some(audio_start)));
+            effects.extend(self.announce_with_audio(&rows, nonce, &mut turn, steer_audio));
         }
         for effect in &effects {
             if let LiveEffect::Send { peer, .. } = effect
@@ -836,7 +838,7 @@ impl Phone {
                 let every = if selected == Some(row.peer) { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
                 self.looked.get(&row.peer.place).map(|at| at.saturating_add(every))
             }).filter(|at| *at > now_ms).min();
-            let news = self.news_stamp(&turn, steer.then_some(audio_start)).filter(|_| !rows.is_empty()).and_then(|stamp| {
+            let news = self.news_stamp(&turn, steer_audio).filter(|_| !rows.is_empty()).and_then(|stamp| {
                 match self.told {
                     Some((old, _)) if old == stamp && self.telling.is_empty() => None,
                     Some((_, at)) if self.telling.is_empty() => Some(at.saturating_add(gap_ms(rows.len()))),
@@ -1118,8 +1120,8 @@ impl Phone {
         self.announce_with_audio(rows, nonce, turn, None)
     }
 
-    fn announce_with_audio(&mut self, rows: &[LiveRow], nonce: Nonce, turn: &mut LiveTurn<'_>, audio_start: Option<u64>) -> Option<LiveEffect> {
-        let stamp = self.news_stamp(turn, audio_start)?;
+    fn announce_with_audio(&mut self, rows: &[LiveRow], nonce: Nonce, turn: &mut LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Option<LiveEffect> {
+        let stamp = self.news_stamp(turn, steer_audio)?;
         if self.telling.is_empty() && self.news.due(stamp, rows.len(), turn.now_ms) {
             self.told = Some((stamp, turn.now_ms));
             self.telling.extend(rows.iter().map(|row| row.peer));
@@ -1127,17 +1129,19 @@ impl Phone {
         self.telling.pop_front().and_then(|peer| self.device.publish(peer, nonce, Want::Brief, turn))
     }
 
-    fn news_stamp(&self, turn: &LiveTurn<'_>, audio_start: Option<u64>) -> Option<u64> {
+    fn news_stamp(&self, turn: &LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Option<u64> {
         let facts = turn.player.facts();
         let sounding = facts.sounding_queue == Some(facts.queue_number);
-        if facts.playing && !sounding {
+        // A look or command can say Play while buffering. Reserve the unsolicited
+        // announcement's rate allowance for the moment the audio really starts.
+        if facts.playing && (!sounding || steer_audio.is_some_and(|(_, heard)| !heard)) {
             return None;
         }
         let brief = turn.player.brief();
         let mut stamp = DefaultHasher::new();
         (self.device.rule().generation(), facts.queue_number, self.device.rule().busy(turn.now_ms),
             sounding, facts.can_set_volume, brief.title, brief.artist, self.device.steering()).hash(&mut stamp);
-        if let Some(start) = audio_start {
+        if let Some((start, _)) = steer_audio {
             start.hash(&mut stamp);
         }
         Some(stamp.finish())
@@ -1620,6 +1624,19 @@ mod tests {
             let out = link.phone.receive_steered_look(ask, current, turn);
             assert!(!LiveState::read(&WaitingPhone::send(&out).payload).unwrap().playing);
         });
+    }
+
+    #[test]
+    fn steer_wait_does_not_spend_the_audio_starts_announcement() {
+        let phone = Phone::new(None);
+        let showing = Cell::new(true);
+        let mut player = Player::new(PlayerState {
+            playing: true, queue_number: 7, steer_playing: Some(true), ..Default::default()
+        }, &|_, _, _, _, _| None).presenting(&showing);
+        let turn = LiveTurn { now_ms: 1_050, authorized: &|_, _| true, player: &mut player };
+        assert!(phone.news_stamp(&turn, Some((0, false))).is_none());
+        let started = phone.news_stamp(&turn, Some((1, true))).unwrap();
+        assert_ne!(phone.news_stamp(&turn, Some((2, true))), Some(started));
     }
 
     #[test]
