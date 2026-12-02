@@ -5,7 +5,8 @@
 # non-zero if any failed.
 #
 #   scripts/check            the three checks
-#   scripts/check --release  also the shrunk release build, and its size
+#   scripts/check --release  also the shrunk release build (APK and bundle), its own unit
+#                            tests, and its size
 set -euo pipefail
 # First of all: every container is named for its slice (docs/TESTING.md, "Sharing the machine").
 [ -n "${NEXUS_SLICE:-}" ] || { echo "scripts/check: NEXUS_SLICE is not set. Say your slice first, e.g.: NEXUS_SLICE=p36 scripts/check" >&2; exit 2; }
@@ -18,7 +19,9 @@ tasks=(:app:assembleDebug :app:testDebugUnitTest :app:lintDebug)
 release=false
 for arg in "$@"; do
   case "$arg" in
-    --release) release=true; tasks+=(:app:assembleRelease) ;;
+    # (The release build's own tests too, and its bundle: the dex check runs on every release
+    # artifact, the APK and the bundle; review of P41, round 2, M7.)
+    --release) release=true; tasks+=(:app:assembleRelease :app:testReleaseUnitTest :app:bundleRelease) ;;
     *) echo "scripts/check: unknown option $arg" >&2; exit 2 ;;
   esac
 done

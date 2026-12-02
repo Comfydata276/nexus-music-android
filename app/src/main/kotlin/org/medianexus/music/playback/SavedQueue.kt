@@ -402,7 +402,8 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
             before != null
         }
         if (alreadyInLine) return
-        inFlight.incrementAndGet()
+        // (Under the updater's gate: its last look sees the write, or its commit came first.)
+        org.medianexus.music.update.InstallGate.app.locked { inFlight.incrementAndGet() }
         steps.trySend {
             try {
                 written(next)

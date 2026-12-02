@@ -101,6 +101,7 @@ private fun statusWords(status: Updater.Status): String = when (status) {
 private fun heldWords(why: Moment.Why): String = when (why) {
     Moment.Why.SOUNDING -> stringResource(R.string.update_held_sounding)
     Moment.Why.IN_CAR -> stringResource(R.string.update_held_car)
+    Moment.Why.CAR_UNKNOWN -> stringResource(R.string.update_held_car_unknown)
     Moment.Why.DOWNLOADING -> stringResource(R.string.update_held_downloading)
     Moment.Why.WRITING -> stringResource(R.string.update_held_writing)
     Moment.Why.NO_PERMISSION -> stringResource(R.string.update_held_permission)
@@ -177,9 +178,17 @@ fun UpdateQuestions(graph: Graph) {
                 },
             ) { ListeningText(stringResource(R.string.update_permission_body, version)) }
         }
-        is Updater.Question.Confirm -> LaunchedEffect(asked) {
-            updater.questionTaken()
-            runCatching { context.startActivity(asked.intent) }
+        // Android's confirmation: started only with the app resumed and the phone unlocked,
+        // and only if the updater, looking at the moment and the channel again as it is
+        // handed over, still gives it (review of P41, round 2, M3).
+        is Updater.Question.Confirm -> {
+            val resumed by graph.resumed.collectAsStateWithLifecycle()
+            LaunchedEffect(asked, resumed) {
+                if (!resumed) return@LaunchedEffect
+                updater.questionTaken()
+                val unlocked = context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != true
+                updater.confirmation(asked.session, unlocked)?.let { intent -> runCatching { context.startActivity(intent) } }
+            }
         }
     }
 }

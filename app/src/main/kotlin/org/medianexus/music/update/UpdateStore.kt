@@ -17,9 +17,11 @@ class UpdateStore(private val file: File) {
     @Serializable
     data class Ready(val version: String, val sha256: String, val size: Long, val file: String)
 
-    /** An install handed to Android: of what, from what, when, and whether by "Update now". */
+    /** An install handed to Android: of what, from what, when, whether by "Update now", and
+     *  the attempt's session and file (its SHA-256), kept through Android's confirmation to
+     *  the new build's first start (review of P41, round 2, M3). */
     @Serializable
-    data class Installing(val version: String, val from: String, val at: Long, val byHand: Boolean)
+    data class Installing(val version: String, val from: String, val at: Long, val byHand: Boolean, val session: Int = -1, val sha256: String = "")
 
     /** A release whose file was refused: not downloaded again by itself (Download now does). */
     @Serializable

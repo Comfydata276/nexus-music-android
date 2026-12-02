@@ -6,8 +6,9 @@ package org.medianexus.music.update
  * write being made must never be cut by it. Pure: what is true now goes in, what to do comes
  * out; the updater gathers the facts and does it (update/Updater.kt).
  *
- * - Never while music is sounding or buffering, while Android Auto is connected, or while a
- *   song download or a write of the person's things is in flight.
+ * - Never while music is sounding or buffering (or a Play is on its way), while Android Auto is
+ *   connected or cannot be asked, or while a song download or a write of the person's things
+ *   is in flight.
  * - **By itself** when the app is not on screen, nothing of the above holds, and the music
  *   (if any played) stopped at least [QUIET_MS] ago: a pause to take a call is not taken as
  *   the moment. He opens the app later and it is the new build.
@@ -51,6 +52,9 @@ object Moment {
         val quietForMs: Long?,
         /** An install failed or was declined since the app started. */
         val blocked: Boolean = false,
+        /** Android Auto could not be asked (its provider failed or did not answer in time):
+         *  not "not connected" (review of P41, round 2, M2). */
+        val carUnknown: Boolean = false,
     )
 
     /** What to do now. */
@@ -65,7 +69,7 @@ object Moment {
         data class Wait(val why: Why) : Decision
     }
 
-    enum class Why { NOTHING_READY, SOUNDING, IN_CAR, DOWNLOADING, WRITING, NO_PERMISSION, ON_SCREEN, JUST_STOPPED, NEEDS_CONFIRMING, DECLINED }
+    enum class Why { NOTHING_READY, SOUNDING, IN_CAR, CAR_UNKNOWN, DOWNLOADING, WRITING, NO_PERMISSION, ON_SCREEN, JUST_STOPPED, NEEDS_CONFIRMING, DECLINED }
 
     fun decide(now: Now): Decision = with(now) {
         when {
@@ -73,6 +77,7 @@ object Moment {
             blocked && !asked -> Decision.Wait(Why.DECLINED)
             sounding -> Decision.Wait(Why.SOUNDING)
             car -> Decision.Wait(Why.IN_CAR)
+            carUnknown -> Decision.Wait(Why.CAR_UNKNOWN)
             downloading -> Decision.Wait(Why.DOWNLOADING)
             writing -> Decision.Wait(Why.WRITING)
             !mayInstall -> if (onScreen && (asked || !permissionAsked)) Decision.AskPermission else Decision.Wait(Why.NO_PERMISSION)

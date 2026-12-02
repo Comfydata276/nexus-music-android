@@ -47,6 +47,8 @@ class Updater(
     private val io: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     /** The updater's own thread: every change of its state is made on it. */
     private val confined: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
+    /** The lock between the last look and whatever makes it the wrong moment ([InstallGate]). */
+    private val gate: InstallGate = InstallGate(),
 ) {
     /** What the updater needs of the app and of Android. */
     interface AppSide {
@@ -60,17 +62,24 @@ class Updater(
         /** "Install unknown apps" is allowed for this app. */
         fun mayInstall(): Boolean
         /**
-         * Hands the file to Android (update/Installer.kt): copies it into a session, hashing it
-         * as it goes; if the bytes are not `sha256`, or `lastLook` (the moment, decided again
-         * from live facts) says no, the session is abandoned and nothing is committed.
+         * Hands the file to Android (update/Installer.kt): copies it into a new session, hashing
+         * it as it goes, telling `opened` the session's number as soon as there is one; reads
+         * the [Slow] facts; then, under the [InstallGate], `lastLook` and the commit with
+         * nothing between. If the bytes are not `sha256`, or `lastLook` says no, the session is
+         * abandoned and nothing is committed.
          */
-        fun commit(file: File, sha256: String, lastLook: () -> String?): Committed
-        /** The facts the moment depends on, read now (not as last reported). */
-        fun live(): Live
+        fun commit(file: File, sha256: String, opened: (Int) -> Unit, lastLook: (Slow) -> String?): Committed
+        /** The facts that take Android a while to give: read before the last look, never under
+         *  the gate, never on the updater's thread. */
+        fun slow(): Slow
+        /** The facts held in memory: read inside the last look, under the gate. */
+        fun quick(): Quick
         /** Debug builds only, for walks: a pause after the check, to widen the window (0). */
         fun windowDelayMs(): Long = 0
-        /** Sessions of this app's left open by a process that died. */
-        fun abandonLeftOver()
+        /** This app's sessions Android holds (their numbers). */
+        fun sessions(): List<Int>
+        /** Abandons a session where Android allows it; whether Android still holds it. */
+        fun abandon(session: Int): Boolean
         /** A song download is in flight. */
         fun downloading(): Boolean
         /** A write of the person's things (a held change being sent, a queue being saved). */
@@ -84,13 +93,23 @@ class Updater(
         fun clearUpdated()
     }
 
-    /** Facts read at the moment of asking: the player (sounding, or asked to play and not yet
-     *  sounding), Android Auto (asked again, not as its last broadcast said), song downloads and
-     *  writes in flight, and whether the app's screens are in front. */
-    data class Live(val sounding: Boolean?, val car: Boolean?, val downloading: Boolean, val writing: Boolean, val onScreen: Boolean?)
+    /** Read before the last look: Android Auto, asked now with a deadline ([CarAsk]), and the
+     *  permission to install. */
+    data class Slow(val car: Car, val mayInstall: Boolean)
+
+    /** Read in the last look, under the gate: the player (sounding, or a Play asked for and not
+     *  yet sounding: [InstallGate]), song downloads and writes in flight, the screens in front. */
+    data class Quick(val sounding: Boolean, val downloading: Boolean, val writing: Boolean, val onScreen: Boolean)
 
     /** What became of handing the file to Android. */
-    enum class Committed { COMMITTED, NOT_NOW, NOT_THE_BYTES }
+    sealed interface Committed {
+        /** Android has it: `session`; the gate was held `heldMs` for the last look and commit. */
+        data class Done(val session: Int, val heldMs: Long) : Committed
+        /** The last look said no: why. */
+        data class NotNow(val why: String) : Committed
+        /** The bytes copied were not the bytes checked. */
+        data object NotTheBytes : Committed
+    }
 
     /** What decides the moment, as it stands ([Moment.Now]'s facts from the app). */
     data class Around(
@@ -142,7 +161,9 @@ class Updater(
      *  Android's own confirmation of an install. Taken (set back to null) when shown. */
     sealed interface Question {
         data object Permission : Question
-        data class Confirm(val intent: Intent) : Question
+        /** Android's confirmation for the attempt's `session`: the screens ask [confirmation]
+         *  for it as they are about to show it. */
+        data class Confirm(val session: Int) : Question
     }
 
     /** The channel: chosen here, or the build's own (a pre-release starts on Beta, else it
@@ -162,7 +183,8 @@ class Updater(
     /** The offer the core made and the APK the chosen release lists. */
     private class Current(val offer: Offer, val asset: Asset)
 
-    private var current: Current? = null
+    /** (Read by the last look on the installer's thread; set under the gate.) */
+    @Volatile private var current: Current? = null
     private var download: Job? = null
     /** Null until the app has said how things stand: nothing is decided before. */
     @Volatile private var around: Around? = null
@@ -171,11 +193,17 @@ class Updater(
     private var permissionByHand = false
     /** The app's question about the permission was put, and not yet seen answered. */
     private var permissionAsking = false
-    private var needsConfirming: Intent? = null
     /** When the music last stopped (elapsed ns), or null if none has played. */
     @Volatile private var quietSince: Long? = null
     private var quietCheck: Job? = null
-    private var installing = false
+    /** The one install attempt, from the decision to Android's last word ([Attempt]). */
+    @Volatile private var attempt: Attempt? = null
+    /** Android Auto as last asked (for the hand-over to Android's confirmation, which may not
+     *  wait on the provider). */
+    @Volatile private var lastCar: Car = Car.UNKNOWN
+    private var overdue: Job? = null
+    private var limitCheck: Job? = null
+    private var confirmAgain: Job? = null
     /** The last check failed: it is tried again when the network returns or the app comes to
      *  the front, not six hours later. */
     private var checkFailed = false
@@ -197,12 +225,13 @@ class Updater(
     // ---- what the app tells it -------------------------------------------------------------
 
     /** The app has started: what an install before this start did is noted, what a process
-     *  that died left behind is cleared, and a check goes out. */
+     *  that died left behind is cleared (Android's sessions of this app among it), and a check
+     *  goes out. */
     fun start() = on {
         val kept = store.kept
         kept.installing?.let { was ->
             if (was.version == app.installed) {
-                note("Update: installed ${was.version} (was ${was.from}; ${if (was.byHand) "Update now" else "by itself"})")
+                note("Update: installed ${was.version} (was ${was.from}; ${if (was.byHand) "asked for" else "by itself"}${if (was.session >= 0) ", session ${was.session}" else ""})")
                 // After "Update now" Android stops the app; on some versions it opens it again
                 // by itself (Android 17), on others he finds it closed. Told then, once, only if
                 // the app has not come back meanwhile. Not after an install made by itself with
@@ -227,18 +256,30 @@ class Updater(
             val mine = Version.of(app.installed)
             if (version == null || mine == null || version <= mine) dropReady()
         }
+        // This process has no attempt: every session Android holds of this app's is a past
+        // one's (a process killed with it open). Abandoned where Android allows; one it keeps
+        // is waited for, and no new one is made while it is held (install()).
+        leftOvers("at start")
         withContext(io) {
-            runCatching { app.abandonLeftOver() }
-            // A part file is never installed: whatever a killed process left is deleted.
+            // Nothing but the verified file is ever installed: whatever else a killed process
+            // left is deleted, except a download cut short and what was kept of it, which the
+            // next download of the same file carries on from (it is checked whole at the end).
             folder.mkdirs()
             val keep = store.kept.ready?.file
-            folder.listFiles()?.filter { it.name != keep }?.forEach { it.delete() }
+            folder.listFiles()?.filter { it.name != keep && !it.name.endsWith(".apk.part") && !it.name.endsWith(".apk.part.meta") }?.forEach { it.delete() }
         }
         check(manual = false)
     }
 
-    /** The app's screens came to the front: a check if the last was [RECHECK_MS] ago. */
+    /** The app's screens came to the front: a check if the last was [RECHECK_MS] ago; an
+     *  attempt waiting for the person's tap is put to Android's list of sessions. */
     fun inFront() = on {
+        attempt?.takeIf { it.state == Attempt.State.AWAITING_CONFIRMATION }?.let { mine ->
+            if (withContext(io) { runCatching { mine.session !in app.sessions() }.getOrDefault(false) } && attempt === mine) {
+                end(mine, "Update: Android no longer holds session ${mine.session}, which waited for a tap; the attempt ended")
+                again()
+            }
+        }
         if (checkFailed || clock() - store.kept.lastCheckAt >= RECHECK_MS) check(manual = false)
         else if (downloadFailures > 0 && download == null && store.kept.ready == null) fetch(force = false)
     }
@@ -246,14 +287,22 @@ class Updater(
     /** "Check for updates". */
     fun checkNow() = on { check(manual = true) }
 
-    /** "Update channel": Stable takes back a beta on offer at once (even one downloading or
-     *  downloaded); either drops checks already under way, and a check goes out at once. */
+    /** "Update channel": Stable takes back a beta on offer at once (even one downloading,
+     *  downloaded, being installed or waiting for Android's confirmation); either drops checks
+     *  already under way, and a check goes out at once. The change is made under the gate: the
+     *  last look before a commit sees it, or the commit came first. */
     fun choose(beta: Boolean) = on {
-        store.change { it.copy(channel = if (beta) "beta" else "stable") }
+        val withdrawn = gate.locked {
+            store.change { it.copy(channel = if (beta) "beta" else "stable") }
+            offers.channelChanged(beta)
+        }
         note("Update: channel ${if (beta) "Beta" else "Stable"}")
-        if (offers.channelChanged(beta)) {
+        if (withdrawn) {
             note("Update: the beta on offer was taken back")
             withdraw()
+        }
+        attempt?.let { mine ->
+            if (!offers.allowed(mine.offer, beta)) end(mine, "Update: ${mine.version} is no longer allowed on ${channel(beta)}; the attempt ended")
         }
         set(shown.value.status)
         check(manual = true)
@@ -280,6 +329,26 @@ class Updater(
         }
         if (was.sounding && !now.sounding) quietSince = elapsed()
         if (now.sounding) quietSince = null
+        attempt?.takeIf { it.state == Attempt.State.AWAITING_CONFIRMATION }?.let { mine ->
+            // Android's confirmation is up and the music starts, or the car connects: the
+            // session is abandoned where Android allows (a tap on it then installs nothing).
+            if (mine.confirmShown && (now.sounding || now.car)) {
+                end(mine, "Update: ${if (now.sounding) "music started" else "Android Auto connected"} while Android's confirmation was up; session ${mine.session} abandoned")
+                return@on again()
+            }
+            // Back on screen with the confirmation not answered (he went elsewhere): shown
+            // again, once it is clear no answer is on its way.
+            if (mine.confirmShown && now.onScreen && !was.onScreen) {
+                confirmAgain?.cancel()
+                confirmAgain = scope.launch(confined) {
+                    delay(CONFIRM_AGAIN_MS)
+                    if (attempt === mine && mine.state == Attempt.State.AWAITING_CONFIRMATION && around?.onScreen == true) {
+                        mine.confirmShown = false
+                        decide()
+                    }
+                }
+            }
+        }
         if (now.connected && !was.connected && checkFailed) check(manual = false)
         if (now.connected && (!was.connected || (now.unmetered && !was.unmetered))) {
             // The network is back, or is Wi-Fi now: a download waiting for it goes.
@@ -304,24 +373,86 @@ class Updater(
         asking.value = null
     }
 
-    /** Android's answer to an install. */
-    fun installAnswered(status: Int, confirm: Intent?) = on {
-        installing = false
+    /**
+     * The screens are about to show Android's confirmation for `session`, with the app resumed
+     * and in front: its screen, if it may be shown now. **The moment and the channel are looked
+     * at again here** (the music, a Play on its way, the car, downloads and writes, Stable
+     * chosen meanwhile, another file offered), and the phone must be unlocked. Null: not now
+     * (asked again when it may be). Any thread.
+     */
+    fun confirmation(session: Int, unlocked: Boolean): Intent? {
+        val mine = attempt ?: return null
+        if (mine.session != session || mine.state != Attempt.State.AWAITING_CONFIRMATION || mine.confirmShown) return null
+        val intent = mine.confirm ?: return null
+        val why = if (!unlocked) "the phone is locked" else gate.locked { handOver(mine) }
+        if (why != null) {
+            on { note("Update: Android's confirmation not shown: $why") }
+            return null
+        }
+        mine.confirmShown = true
+        on {
+            note("Update: showing Android's confirmation (session $session)")
+            // (Tapped, it is the person's install: told after, as after "Update now".)
+            store.change { kept -> kept.copy(installing = kept.installing?.takeIf { it.session == session }?.copy(byHand = true) ?: kept.installing) }
+        }
+        return intent
+    }
+
+    /** Why Android's confirmation may not be shown now, from what is held in memory. */
+    private fun handOver(mine: Attempt): String? {
+        if (attempt !== mine) return "the attempt ended"
+        val now = current ?: return "no longer offered"
+        if (now.offer != mine.offer || !mine.authorises(now.asset.digest, now.asset.size)) return "a different file is now offered for ${mine.version}"
+        if (!offers.allowed(mine.offer, beta)) return "no longer allowed on ${channel(beta)}"
+        val quick = app.quick()
+        return when {
+            quick.sounding -> "music is playing or about to"
+            lastCar != Car.NOT_CONNECTED || around?.car == true -> if (lastCar == Car.UNKNOWN) "Android Auto could not be asked" else "Android Auto is connected"
+            quick.downloading -> "a song is downloading"
+            quick.writing -> "a write is under way"
+            !quick.onScreen -> "the app is not on screen"
+            else -> null
+        }
+    }
+
+    /** Android's answer to an install, for `session`. Acted on only if it is the attempt's
+     *  session: a late or foreign answer touches nothing (review of P41, round 2, M3). */
+    fun installAnswered(session: Int, status: Int, confirm: Intent?) = on {
+        val mine = attempt
+        if (mine == null || mine.session != session || mine.state == Attempt.State.ENDED) {
+            note("Update: Android's answer for session $session is not the attempt's${mine?.let { " ($it)" } ?: ""}; nothing done")
+            // (A confirmation nobody will show: abandoned where Android allows.)
+            if (status == STATUS_PENDING_USER_ACTION && session >= 0) withContext(io) { runCatching { app.abandon(session) } }
+            return@on
+        }
+        overdue?.cancel()
         when (status) {
-            STATUS_SUCCESS -> note("Update: Android installed it")
+            STATUS_SUCCESS -> {
+                // (Android replaces the app now; the new build's start notes it.)
+                note("Update: Android installed it")
+                gate.locked {
+                    mine.state = Attempt.State.ENDED
+                    attempt = null
+                }
+            }
             STATUS_PENDING_USER_ACTION -> {
-                note("Update: Android asks for a tap to install")
-                needsConfirming = confirm
-                store.change { it.copy(installing = null) }
-                current?.offer?.let { set(Status.Ready(it.version, it.beta, Moment.Why.NEEDS_CONFIRMING)) }
+                if (confirm == null) {
+                    end(mine, "Update: Android asks for a tap but gave no screen for it; session $session abandoned")
+                    blocked = true
+                    set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.DECLINED), Trouble.Install(status))
+                    return@on
+                }
+                note("Update: Android asks for a tap to install (session $session); shown only on the app's screen, unlocked")
+                mine.confirm = confirm
+                mine.confirmShown = false
+                mine.state = Attempt.State.AWAITING_CONFIRMATION
+                set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.NEEDS_CONFIRMING), heldBy = null)
                 decide()
             }
             else -> {
-                note("Update: the install ${if (status == STATUS_FAILURE_ABORTED) "was declined" else "failed (Android's status $status)"}; not tried again by itself until the app's next start or Update now")
-                store.change { it.copy(installing = null) }
-                needsConfirming = null
+                end(mine, "Update: the install ${if (status == STATUS_FAILURE_ABORTED) "was declined" else "failed (Android's status $status)"} (session $session); not tried again by itself until the app's next start or Update now")
                 blocked = true
-                current?.offer?.let { set(Status.Ready(it.version, it.beta, Moment.Why.DECLINED), Trouble.Install(status)) }
+                set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.DECLINED), Trouble.Install(status))
             }
         }
     }
@@ -331,9 +462,13 @@ class Updater(
 
     // ---- checking ---------------------------------------------------------------------------
 
-    private suspend fun check(manual: Boolean) {
+    private suspend fun check(manual: Boolean, afterLimit: Boolean = false) {
         if (!manual && around?.offline == true) return
-        if (download != null || installing) return
+        // (Not while a download runs, nor while the file is being checked, copied or handed
+        // to Android; while Android waits for the person's tap it is: an answer then can end
+        // the attempt, M4.)
+        if (download != null) return
+        if (attempt?.let { it.state != Attempt.State.AWAITING_CONFIRMATION } == true) return
         // GitHub's rate limit: nothing is asked before the time it gave, by itself or by
         // "Check for updates", which then answers from what is known (RateLimit: the seam).
         val limitedUntil = store.kept.limitedUntil
@@ -358,6 +493,13 @@ class Updater(
                     // Not a failure to try again: asked again only after the time GitHub gave.
                     checkFailed = true
                     note("Update: GitHub is limiting requests from this network (${answer.status}); not asked again before ${clockTime(answer.until)}")
+                    // Asked once by itself just after that time, while the app runs (once: if
+                    // that check meets the limit again, the next is the app's usual occasion).
+                    limitCheck?.cancel()
+                    if (!afterLimit) limitCheck = scope.launch(confined) {
+                        delay((answer.until - clock()).coerceAtLeast(0) + LIMIT_MARGIN_MS)
+                        check(manual = false, afterLimit = true)
+                    }
                     set(if (before is Status.Checking) Status.Idle(store.kept.upToDateAt) else restore(before), Trouble.Limited(answer.until))
                     return
                 }
@@ -367,12 +509,11 @@ class Updater(
             }
             is Fetched.Ok -> {
                 checkFailed = false
-                val listed = answer.value.orEmpty()
-                val offered = rules.choose(listed, app.installed, beta)
-                // (A version whose code Android cannot hold is never offered: review of P41,
-                // LATER 6; core is asked to refuse it too.)
-                val chosen = offered?.takeIf { rules.versionCode(it.version)?.let { code -> code <= MAX_VERSION_CODE } == true }
-                if (offered != null && chosen == null) note("Update: ${offered.version} passed over: no version code Android can hold")
+                // What can never be installed is taken out before the core chooses, so that it
+                // cannot hide a lower release that can (review of P41, round 2): a release whose
+                // version code Android cannot hold, one whose APK is larger than any build.
+                val listed = eligible(answer.value.orEmpty())
+                val chosen = rules.choose(listed, app.installed, beta)
                 val asset = chosen?.asset?.let { listed.getOrNull(chosen.index)?.assets?.getOrNull(it) }
                 val found = if (chosen != null && asset != null) chosen.version to chosen.beta else null
                 when (val answered = offers.answered(ticket, found)) {
@@ -388,10 +529,29 @@ class Updater(
                     is Answered.Offered -> {
                         store.change { it.copy(lastCheckAt = clock()) }
                         val offer = answered.offer
+                        val file = asset!!
                         if (answered.new) note("Update: checked ${channel(beta)}: ${if (offer.beta) "beta " else ""}${offer.version} found")
-                        val replaced = current?.offer != offer
-                        if (replaced) withdraw(keepReadyFor = offer.version to asset!!.digest)
-                        current = Current(offer, asset!!)
+                        val was = current
+                        if (was?.offer != offer) {
+                            withdraw(keepReadyFor = offer.version to file.digest)
+                        } else if (was.asset.digest != file.digest || was.asset.size != file.size) {
+                            // The same version, another file (a release corrected in place):
+                            // whatever was authorised for the old one ends, its file goes, and
+                            // the new one is downloaded and checked before anything is
+                            // installed (review of P41, round 2, M4).
+                            note("Update: ${offer.version} is now another file; the one kept is dropped")
+                            attempt?.let { end(it, "Update: the attempt for ${it.version} ended: GitHub now gives another file for it") }
+                            download?.cancel()
+                            download = null
+                            dropReady()
+                            if (shown.value.status is Status.Ready || shown.value.status is Status.Installing) set(Status.Found(offer.version, offer.beta, Waiting.NOTHING), heldBy = null)
+                        }
+                        // (Under the gate: the last look before a commit sees the file now
+                        // offered, or the commit came first.)
+                        gate.locked { current = Current(offer, file) }
+                        attempt?.let { mine ->
+                            if (mine.offer != offer || !mine.authorises(file.digest, file.size)) end(mine, "Update: the attempt for ${mine.version} ended: it is no longer the file offered")
+                        }
                         if (shown.value.trouble is Trouble.Check) set(shown.value.status, trouble = null)
                         if (download == null) fetch(force = false) else set(shown.value.status)
                     }
@@ -402,14 +562,28 @@ class Updater(
 
     private fun restore(before: Status): Status = if (before is Status.Checking) Status.Idle(store.kept.upToDateAt) else before
 
-    /** No offer any more (or another): a download for it is stopped, a file for it deleted. */
-    private fun withdraw(keepReadyFor: Pair<Version, String?>? = null) {
-        current = null
+    /** The releases that could ever be installed here: a version code Android can hold
+     *  ([MAX_VERSION_CODE]), no APK larger than [MAX_APK_BYTES]. (The core is to own both when
+     *  the pin moves: its version-code ceiling is in, W33.) */
+    private fun eligible(listed: List<Listed>): List<Listed> = listed.filter { release ->
+        val version = Version.of(release.tag.removePrefix("v"))
+        val code = version?.let { rules.versionCode(it) }
+        val codeOk = version == null || (code != null && code <= MAX_VERSION_CODE)
+        val sizeOk = release.assets.none { it.name.endsWith(".apk") && it.size > MAX_APK_BYTES }
+        if (!codeOk) note("Update: ${release.tag} passed over: no version code Android can hold")
+        if (!sizeOk) note("Update: ${release.tag} passed over: its APK is larger than any build")
+        codeOk && sizeOk
+    }
+
+    /** No offer any more (or another): a download for it is stopped, a file for it deleted,
+     *  an attempt for it ended. */
+    private suspend fun withdraw(keepReadyFor: Pair<Version, String?>? = null) {
+        gate.locked { current = null }
+        attempt?.let { end(it, "Update: the attempt for ${it.version} ended: it is no longer on offer") }
         download?.cancel()
         download = null
         val ready = store.kept.ready
         if (ready != null && (keepReadyFor == null || ready.version != keepReadyFor.first.toString() || ready.sha256 != keepReadyFor.second?.removePrefix("sha256:")?.lowercase())) dropReady()
-        needsConfirming = null
         asked = false
     }
 
@@ -422,7 +596,7 @@ class Updater(
 
     private suspend fun fetch(force: Boolean) {
         val now = current ?: return
-        if (download != null || installing) return
+        if (download != null || attempt != null) return
         val digest = now.asset.digest?.removePrefix("sha256:")?.lowercase()
         // Downloaded and verified before (this start or an earlier one): the same file stands.
         store.kept.ready?.let { ready ->
@@ -473,7 +647,8 @@ class Updater(
             var lastPercent = -1
             val got = try {
                 withContext(io) {
-                    part.delete()
+                    // (A part of another version is no use.)
+                    folder.listFiles()?.filter { (it.name.endsWith(".apk.part") || it.name.endsWith(".apk.part.meta")) && !it.name.startsWith(part.name) }?.forEach { it.delete() }
                     source.download(asset, part) { bytes ->
                         val percent = if (asset.size > 0) (bytes * 100 / asset.size).toInt() else 0
                         if (percent != lastPercent) {
@@ -484,14 +659,17 @@ class Updater(
                 }
             } catch (stopped: kotlinx.coroutines.CancellationException) {
                 // Withdrawn: the core is told the download ended, the part file goes.
-                part.delete()
+                dropPart(part)
                 offers.downloadDone(started, beta)
                 throw stopped
             }
             download = null
             when (got) {
                 is Fetched.Failed -> {
-                    part.delete()
+                    // Cut short (the network, a timeout, the server): the bytes so far are kept,
+                    // and the next try carries on from them (GitHubSource.download). Anything
+                    // else, they go.
+                    if (got.refusal != null || got.why !in RESUMABLE) dropPart(part)
                     offers.downloadDone(started, beta)
                     if (got.refusal != null) return@launch refused(started, got.refusal)
                     note("Update: the download of ${started.version} failed (${got.why.noted}${if (got.status != 0) " ${got.status}" else ""}${if (got.detail.isNotEmpty()) ", ${got.detail}" else ""})")
@@ -512,14 +690,15 @@ class Updater(
                 is Fetched.Ok -> {
                     val refusal = withContext(io) { verify(part, Current(started, asset), started, sha256 = got.value) }
                     if (refusal != null) {
-                        part.delete()
+                        dropPart(part)
                         offers.downloadDone(started, beta)
                         return@launch refused(started, refusal)
                     }
                     val file = File(folder, "NexusMusic-Android-${started.version}.apk")
                     file.delete()
+                    File(part.path + ".meta").delete()
                     if (!part.renameTo(file)) {
-                        part.delete()
+                        dropPart(part)
                         offers.downloadDone(started, beta)
                         note("Update: the download of ${started.version} couldn't be kept")
                         return@launch set(Status.Found(started.version, started.beta, Waiting.NOTHING), Trouble.Download(Failure.WRITE, 0))
@@ -531,6 +710,11 @@ class Updater(
                 }
             }
         }
+    }
+
+    private fun dropPart(part: File) {
+        part.delete()
+        File(part.path + ".meta").delete()
     }
 
     /** A verified file for `started`: still the offer, on this channel? Then it is ready. */
@@ -577,19 +761,33 @@ class Updater(
     private suspend fun decide() {
         val status = shown.value.status as? Status.Ready
         val around = around ?: return
+        val mine = attempt
+        // An attempt being checked, copied or committed decides for itself; one waiting for the
+        // person's tap is shown when it may be, and is otherwise left to the person.
+        if (mine != null && (mine.state != Attempt.State.AWAITING_CONFIRMATION || mine.confirmShown)) return
+        val ready = status != null && store.kept.ready != null
+        if (!ready && mine == null) return
+        // (Android Auto asked now, with its deadline, off this thread: M2.)
+        val slow = withContext(io) { app.slow() }
+        lastCar = slow.car
+        val quick = app.quick()
+        val awaiting = mine != null
         val now = Moment.Now(
-            ready = status != null && store.kept.ready != null && !installing,
-            sounding = around.sounding,
-            car = around.car,
-            downloading = app.downloading(),
-            writing = app.writing(),
-            onScreen = around.onScreen,
+            ready = ready || awaiting,
+            sounding = around.sounding || quick.sounding,
+            car = around.car || slow.car == Car.CONNECTED,
+            carUnknown = slow.car == Car.UNKNOWN,
+            downloading = quick.downloading,
+            writing = quick.writing,
+            // (As the last look reads it too: the two never disagree for long.)
+            onScreen = around.onScreen || quick.onScreen,
             asked = asked,
-            mayInstall = app.mayInstall(),
+            // (Waiting for the tap, the permission was had when it was committed.)
+            mayInstall = awaiting || slow.mayInstall,
             permissionAsked = store.kept.permissionAsked,
-            needsConfirming = needsConfirming != null,
+            needsConfirming = awaiting,
             quietForMs = quietSince?.let { (elapsed() - it) / 1_000_000 },
-            blocked = blocked,
+            blocked = blocked && !awaiting,
         )
         when (val decision = Moment.decide(now)) {
             is Moment.Decision.Install -> install(decision.byHand)
@@ -602,56 +800,127 @@ class Updater(
                 asking.value = Question.Permission
             }
             Moment.Decision.Confirm -> {
-                val intent = needsConfirming ?: return
-                needsConfirming = null
+                val waiting = mine ?: return
                 asked = false
-                note("Update: showing Android's confirmation")
-                asking.value = Question.Confirm(intent)
+                asking.value = Question.Confirm(waiting.session)
             }
             is Moment.Decision.Wait -> {
-                if (status == null) return
+                val shownVersion = status ?: return
                 val held = if (asked) decision.why else null
                 if (asked && decision.why != Moment.Why.ON_SCREEN) note("Update now: waits (${decision.why.name.lowercase().replace('_', ' ')})")
                 asked = false
-                set(Status.Ready(status.version, status.beta, decision.why), heldBy = held)
-                // Asked again when what holds it back may have gone, while the app runs: the
-                // quiet after the music, a download or a write finishing. (Nothing else does.)
+                set(Status.Ready(shownVersion.version, shownVersion.beta, if (awaiting && decision.why != Moment.Why.SOUNDING && decision.why != Moment.Why.IN_CAR) Moment.Why.NEEDS_CONFIRMING else decision.why), heldBy = held)
+                // Asked again when what holds it back may have gone, while the app runs. What
+                // the app is told of by itself (the music as the player reports it, the car's
+                // broadcast, the screens) asks again when it changes; the rest is looked at
+                // again on a timer: the quiet after the music, a download or a write, a Play
+                // on its way, a car that could not be asked or whose broadcast has not come.
                 val again = when (decision.why) {
                     Moment.Why.JUST_STOPPED -> (Moment.QUIET_MS - (now.quietForMs ?: 0)).coerceAtLeast(1_000)
-                    Moment.Why.DOWNLOADING, Moment.Why.WRITING -> BUSY_RECHECK_MS
+                    Moment.Why.DOWNLOADING, Moment.Why.WRITING, Moment.Why.CAR_UNKNOWN -> BUSY_RECHECK_MS
+                    Moment.Why.SOUNDING -> if (around.sounding) null else BUSY_RECHECK_MS
+                    Moment.Why.IN_CAR -> if (around.car) null else BUSY_RECHECK_MS
                     else -> null
                 }
-                quietCheck?.cancel()
-                quietCheck = again?.let { wait ->
-                    scope.launch(confined) {
-                        delay(wait)
-                        decide()
-                    }
-                }
+                later(again)
+            }
+        }
+    }
+
+    /** [decide] again after `ms` (none if null); a later call replaces an earlier one. */
+    private fun later(ms: Long?) {
+        quietCheck?.cancel()
+        quietCheck = ms?.let { wait ->
+            scope.launch(confined) {
+                delay(wait)
+                decide()
             }
         }
     }
 
     /**
-     * Hands the verified file to Android. **The moment is decided again from live facts after
-     * the file is checked, and once more immediately before the session is committed** (review
-     * of P41, M1): seconds pass while 60 MB are hashed and copied, and music may start, the car
-     * connect, a download begin or the channel change meanwhile. Anything but "install" then
-     * puts the update back to ready. `installing` is set before the first wait, so a second
-     * trigger meanwhile starts nothing (no second check, no second session).
+     * Ends `mine`: its session is abandoned where Android allows (one it keeps is waited for:
+     * no new session is made while Android holds one, [install]), and its record cleared.
+     * Under the gate, so that a last look in flight sees it ended. Nothing outside this ends an
+     * attempt.
+     */
+    private suspend fun end(mine: Attempt, why: String) {
+        val had = mine.state
+        val session = mine.session
+        gate.locked {
+            mine.state = Attempt.State.ENDED
+            if (attempt === mine) attempt = null
+        }
+        overdue?.cancel()
+        confirmAgain?.cancel()
+        // (A session being copied is the installer's to abandon, and it does.)
+        val kept = if (session >= 0 && (had == Attempt.State.COMMITTED || had == Attempt.State.AWAITING_CONFIRMATION)) {
+            withContext(io) { runCatching { app.abandon(session) }.getOrDefault(true) }
+        } else false
+        store.change { it.copy(installing = it.installing?.takeIf { was -> session < 0 || was.session != session }) }
+        noteNow(why + if (kept) " (Android keeps session $session: no new install until it ends)" else "")
+        if (shown.value.status is Status.Installing) store.kept.ready?.let { set(Status.Ready(Version.of(it.version) ?: mine.offer.version, mine.offer.beta, null), heldBy = null) }
+    }
+
+    /**
+     * After an attempt ended without installing, **the decision is taken again with the offer as
+     * it is now** (review of P41, round 2: a veto never strands an update): the new file is
+     * fetched if the old one went, otherwise the moment is looked at again shortly (a write or a
+     * download finishing is seen without anything else happening).
+     */
+    private suspend fun again() {
+        val now = current ?: return
+        if (store.kept.ready == null) {
+            if (download == null) fetch(force = false)
+            return
+        }
+        if (shown.value.status !is Status.Ready) set(Status.Ready(now.offer.version, now.offer.beta, null), heldBy = null)
+        later(BUSY_RECHECK_MS)
+    }
+
+    /** Android's sessions of this app that are not the attempt's: abandoned where Android
+     *  allows. The ones it keeps. */
+    private suspend fun leftOvers(why: String): List<Int> {
+        val mine = attempt
+        val held = withContext(io) { runCatching { app.sessions() }.getOrDefault(emptyList()) }
+        val others = held.filter { mine == null || it != mine.session }
+        if (others.isEmpty()) return emptyList()
+        val kept = withContext(io) { others.filter { runCatching { app.abandon(it) }.getOrDefault(true) } }
+        note("Update: Android held ${others.size} session(s) of this app's from before ($why): ${if (kept.isEmpty()) "abandoned" else "Android keeps ${kept.joinToString()}"}")
+        return kept
+    }
+
+    /**
+     * **The attempt**: decided on, the file checked again, the moment looked at again, then the
+     * copy into Android's session and, under the gate, the last look and the commit with nothing
+     * between (update/Installer.kt). Only one at a time, and none while Android holds a session
+     * of this app's from before.
      */
     private suspend fun install(byHand: Boolean) {
-        if (installing) return
+        if (attempt != null) return
         val now = current ?: return
         val ready = store.kept.ready ?: return
-        val file = File(folder, ready.file)
-        installing = true
+        val mine = Attempt(now.offer, ready.sha256, ready.size, ready.file, byHand)
+        // The file kept is the one now offered (its digest and size), or it is not installed.
+        if (now.offer.version.toString() != ready.version || !mine.authorises(now.asset.digest, now.asset.size)) {
+            note("Update: the file kept for ${ready.version} is not the one now offered; dropped")
+            dropReady()
+            return fetch(force = false)
+        }
+        // The attempt from here, before anything waits: a second decision meanwhile finds it.
+        gate.locked { attempt = mine }
         asked = false
-        var committed = false
+        val file = File(folder, ready.file)
         try {
+            // At most one session: Android holds no other of this app's.
+            if (leftOvers("before an install").isNotEmpty()) {
+                end(mine, "Update: not installed yet: Android still holds a session of this app's")
+                later(OVERDUE_MS)
+                return
+            }
             // The core's word: still the offer, and a beta only while Beta is chosen.
             if (!offers.allowed(now.offer, beta)) {
-                note("Update: ${now.offer.version} is no longer allowed on ${channel(beta)}; not installed")
+                end(mine, "Update: ${now.offer.version} is no longer allowed on ${channel(beta)}; not installed")
                 withdraw()
                 set(Status.Idle(store.kept.upToDateAt))
                 return
@@ -660,71 +929,122 @@ class Updater(
             val refusal = withContext(io) {
                 (if (file.isFile) verify(file, now, now.offer) else Verdict.Refusal.SIZE).also { app.windowDelayMs().takeIf { it > 0 }?.let { Thread.sleep(it) } }
             }
+            if (attempt !== mine) return
             if (refusal != null) {
+                end(mine, "Update: ${now.offer.version} failed its check again before the install")
                 dropReady()
                 refused(now.offer, refusal)
                 return
             }
-            // The moment again, as things are now.
-            lastLook(byHand, now.offer)?.let { why ->
-                note("Update: not installed after all: $why (looked again after the check)")
-                set(Status.Ready(now.offer.version, now.offer.beta, null), heldBy = null)
-                return
+            // The moment again, as things are now (and once more under the gate, at the end).
+            val facts = withContext(io) { app.slow() }
+            lastLook(mine, facts)?.let { why ->
+                end(mine, "Update: not installed after all: $why (looked again after the check)")
+                return again()
             }
-            store.change { it.copy(installing = UpdateStore.Installing(now.offer.version.toString(), app.installed, clock(), byHand)) }
             noteNow("Update: installing ${now.offer.version} (${if (byHand) "Update now" else "by itself"})")
             set(Status.Installing(now.offer.version), trouble = null, heldBy = null)
-            val outcome = withContext(io) { runCatching { app.commit(file, ready.sha256) { lastLook(byHand, now.offer) } } }
+            mine.state = Attempt.State.COPYING
+            val outcome = withContext(io) {
+                runCatching {
+                    app.commit(file, ready.sha256, opened = { session ->
+                        // (Known to the attempt before anything can be answered for it, and kept
+                        // in case the process dies with it open.)
+                        mine.session = session
+                        store.change { it.copy(installing = UpdateStore.Installing(now.offer.version.toString(), app.installed, clock(), byHand, session, ready.sha256)) }
+                    }) { slow ->
+                        lastCar = slow.car
+                        lastLook(mine, slow)
+                    }
+                }
+            }
+            if (attempt !== mine) return
             outcome.exceptionOrNull()?.let { failed ->
-                store.change { it.copy(installing = null) }
+                end(mine, "Update: the install couldn't be started (${failed.javaClass.simpleName}); not tried again by itself until the app's next start or Update now")
                 blocked = true
-                note("Update: the install couldn't be started (${failed.javaClass.simpleName}); not tried again by itself until the app's next start or Update now")
                 set(Status.Ready(now.offer.version, now.offer.beta, Moment.Why.DECLINED), Trouble.Install(-1))
                 return
             }
-            when (outcome.getOrThrow()) {
-                Committed.COMMITTED -> committed = true
-                Committed.NOT_NOW -> {
-                    store.change { it.copy(installing = null) }
-                    noteNow("Update: not installed after all: ${lastLook(byHand, now.offer) ?: "the moment had passed"} (looked again before handing it to Android)")
-                    set(Status.Ready(now.offer.version, now.offer.beta, null), heldBy = null)
+            when (val done = outcome.getOrThrow()) {
+                is Committed.Done -> {
+                    // (Android's answer may already have moved it on.)
+                    if (mine.state == Attempt.State.COPYING) mine.state = Attempt.State.COMMITTED
+                    mine.committedAt = elapsed() / 1_000_000
+                    noteNow("Update: handed to Android (session ${done.session}; the last look and the commit held the gate ${done.heldMs} ms)")
+                    if (gate.playWaited) note("Update: a Play arrived while the gate was held; it was carried out after")
+                    watchOverdue(mine)
                 }
-                Committed.NOT_THE_BYTES -> {
-                    store.change { it.copy(installing = null) }
+                is Committed.NotNow -> {
+                    end(mine, "Update: not installed after all: ${done.why} (looked again before handing it to Android)")
+                    again()
+                }
+                Committed.NotTheBytes -> {
+                    end(mine, "Update: ${now.offer.version} refused: the bytes handed to Android were not the bytes checked; the file was deleted")
                     dropReady()
-                    noteNow("Update: ${now.offer.version} refused: the bytes handed to Android were not the bytes checked; the file was deleted")
                     store.change { it.copy(refused = UpdateStore.Refused(now.offer.version.toString(), ready.sha256)) }
                     set(Status.Found(now.offer.version, now.offer.beta, Waiting.REFUSED_BEFORE), Trouble.Refused(Verdict.Refusal.CHECKSUM))
                 }
             }
         } finally {
-            if (!committed) installing = false
+            // (Cancelled while checking or copying: over, with nothing committed.)
+            if (attempt === mine && (mine.state == Attempt.State.VERIFYING || mine.state == Attempt.State.COPYING)) {
+                gate.locked {
+                    mine.state = Attempt.State.ENDED
+                    attempt = null
+                }
+                store.change { it.copy(installing = it.installing?.takeIf { was -> was.session != mine.session }) }
+            }
+        }
+    }
+
+    /** Committed and not answered: after [OVERDUE_MS], put to Android's list of sessions. Gone
+     *  without an answer (and the app not replaced), the attempt is over and the decision is
+     *  taken again; still held, it is looked at again later. */
+    private fun watchOverdue(mine: Attempt) {
+        overdue?.cancel()
+        overdue = scope.launch(confined) {
+            // (A few times; after that the next start or front, and the next install, ask.)
+            repeat(OVERDUE_ROUNDS) {
+                if (attempt !== mine || mine.state != Attempt.State.COMMITTED) return@launch
+                delay(OVERDUE_MS)
+                if (attempt !== mine || mine.state != Attempt.State.COMMITTED) return@launch
+                val held = withContext(io) { runCatching { app.sessions() }.getOrNull() } ?: return@repeat
+                if (mine.session !in held) {
+                    end(mine, "Update: Android gave no answer for session ${mine.session} and no longer holds it; the attempt ended")
+                    again()
+                    return@launch
+                }
+                note("Update: Android has not answered for session ${mine.session} yet; still waiting")
+            }
         }
     }
 
     /**
-     * The moment decided again from live facts (the player, a fresh read of Android Auto,
-     * downloads and writes, the screens, the permission) and the core's word on the offer for
-     * the channel as it is now. Null: install. Otherwise why not, in words for Diagnostics.
-     * Called on any thread (the last look runs inside the copy into Android's session).
+     * The moment decided again from facts read now, and the core's word on the offer for the
+     * channel as it is now, for `mine`: still the attempt, still the offer and the very file it
+     * authorises. Null: install. Otherwise why not, in words for Diagnostics. Called on the
+     * installer's thread, the last time under the gate ([InstallGate]): it reads only what is
+     * held in memory, and `slow`, read before.
      */
-    private fun lastLook(byHand: Boolean, offer: Offer): String? {
-        if (!offers.allowed(offer, beta)) return "no longer allowed on ${channel(beta)}"
-        val live = app.live()
+    private fun lastLook(mine: Attempt, slow: Slow): String? {
+        if (attempt !== mine || mine.state == Attempt.State.ENDED) return "the attempt was ended"
+        val now = current ?: return "no longer offered"
+        if (now.offer != mine.offer || !mine.authorises(now.asset.digest, now.asset.size)) return "a different file is now offered for ${mine.version}"
+        if (!offers.allowed(mine.offer, beta)) return "no longer allowed on ${channel(beta)}"
+        val quick = app.quick()
         val reported = around
-        // (What could not be read now is taken as last reported.)
-        val sounding = live.sounding ?: reported?.sounding ?: false
-        val car = live.car ?: reported?.car ?: false
+        val car = slow.car == Car.CONNECTED || reported?.car == true
         val decided = Moment.decide(Moment.Now(
-            ready = true, sounding = sounding, car = car, downloading = live.downloading, writing = live.writing,
-            onScreen = live.onScreen ?: reported?.onScreen ?: false, asked = byHand, mayInstall = app.mayInstall(), permissionAsked = true,
-            needsConfirming = false, quietForMs = if (sounding) 0 else quietSince?.let { (elapsed() - it) / 1_000_000 },
+            ready = true, sounding = quick.sounding, car = car, carUnknown = slow.car == Car.UNKNOWN,
+            downloading = quick.downloading, writing = quick.writing,
+            onScreen = quick.onScreen || reported?.onScreen == true, asked = mine.byHand, mayInstall = slow.mayInstall, permissionAsked = true,
+            needsConfirming = false, quietForMs = if (quick.sounding) 0 else quietSince?.let { (elapsed() - it) / 1_000_000 },
         ))
         // (Either kind: "Update now" pressed and then the app left is still an install.)
         if (decided is Moment.Decision.Install) return null
         val why = (decided as? Moment.Decision.Wait)?.why?.name?.lowercase()?.replace('_', ' ') ?: decided.toString()
         // (Whether Android Auto's own word had reached the app before this look: P41's question.)
-        return if (car) "$why (Android Auto's broadcast had ${if (around?.car == true) "" else "not "}reached the app)" else why
+        return if (slow.car == Car.CONNECTED) "$why (Android Auto's broadcast had ${if (reported?.car == true) "" else "not "}reached the app)" else why
     }
 
     private fun channel(beta: Boolean) = if (beta) "Beta" else "Stable"
@@ -742,6 +1062,17 @@ class Updater(
         /** After an "Update now" install, how long the app waits to see whether Android opened
          *  it again by itself before it posts its notification. */
         const val CAME_BACK_MS = 5_000L
+        /** Android's answer to a commit not come after this long: its list of sessions is
+         *  asked whether it still holds it. */
+        const val OVERDUE_MS = 90_000L
+        const val OVERDUE_ROUNDS = 4
+        /** After GitHub's limit runs out, the check by itself comes this much later. */
+        const val LIMIT_MARGIN_MS = 5_000L
+        /** A download that failed so is carried on from its bytes so far. */
+        private val RESUMABLE = setOf(Failure.INTERRUPTED, Failure.TIMED_OUT, Failure.NETWORK, Failure.STATUS)
+        /** Back on screen with Android's confirmation unanswered, it is shown again after this
+         *  (an answer on its way comes first). */
+        const val CONFIRM_AGAIN_MS = 3_000L
         /** A failed download is tried again after these, while the app runs. */
         val RETRIES_MS = longArrayOf(30_000L, 120_000L)
         // (android.content.pm.PackageInstaller's statuses, here so the tests need no Android.)

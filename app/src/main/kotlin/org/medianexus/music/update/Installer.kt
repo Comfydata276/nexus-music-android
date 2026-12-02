@@ -22,24 +22,33 @@ import org.medianexus.music.graph
  * Android then stops this app and replaces it. What it says comes to [InstallResult]; the new
  * build's first word is [Replaced].
  */
-class Installer(private val context: Context) {
+class Installer(private val context: Context, private val gate: InstallGate = InstallGate.app) {
     /**
-     * Copies `file` into a session as an update of this app, hashing the bytes as they go in
-     * (review of P41, M2: the bytes verified are the bytes installed); if they are not
-     * `sha256`, or `lastLook` (the moment decided again, live) gives a reason not to, the session
-     * is abandoned and nothing is committed. Otherwise commits it.
+     * Copies `file` into a new session as an update of this app, hashing the bytes as they go
+     * in (review of P41, M2: the bytes verified are the bytes installed). `opened` is told the
+     * session's number as soon as Android gives it (before anything can be answered for it).
+     *
+     * Then, in this order (review of P41, round 2, M1): **everything that blocks is done first**
+     * (the result's sender is made, and `slow` reads the permission and Android Auto's provider,
+     * with its deadline); **then, under the [InstallGate], the last decision** (`lastLook`, from
+     * facts held in memory and those just read) **and `session.commit()`, with nothing between**.
+     * If the bytes are not `sha256`, or `lastLook` gives a reason, the session is abandoned and
+     * nothing is committed.
      */
     @Throws(IOException::class)
-    fun commit(file: File, sha256: String, lastLook: () -> String?): Updater.Committed {
+    fun commit(file: File, sha256: String, opened: (Int) -> Unit, slow: () -> Updater.Slow, lastLook: (Updater.Slow) -> String?): Updater.Committed {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)
             setSize(file.length())
             setInstallReason(android.content.pm.PackageManager.INSTALL_REASON_USER)
-            setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            // (A debug build can be made to ask for the person's tap, for the rig's walk of
+            // Android's confirmation; a release build never does: DebugUpdates.)
+            setRequireUserAction(if (DebugUpdates.requireConfirm(context)) PackageInstaller.SessionParams.USER_ACTION_REQUIRED else PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
             if (Build.VERSION.SDK_INT >= 34) setPackageSource(PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE)
         }
         val id = installer.createSession(params)
+        opened(id)
         try {
             installer.openSession(id).use { session ->
                 val copied = file.inputStream().use { input ->
@@ -49,23 +58,41 @@ class Installer(private val context: Context) {
                 }
                 if (!copied.equals(sha256, ignoreCase = true)) {
                     installer.abandonSession(id)
-                    return Updater.Committed.NOT_THE_BYTES
+                    return Updater.Committed.NotTheBytes
                 }
-                // The last look, immediately before Android is given it.
-                if (lastLook() != null) {
-                    installer.abandonSession(id)
-                    return Updater.Committed.NOT_NOW
-                }
+                // Everything that blocks, before the last look: the result's sender, the
+                // permission, Android Auto's provider (with its deadline).
                 val answer = Intent(context, InstallResult::class.java).setPackage(context.packageName)
                 // (Mutable: Android writes the outcome into it.)
-                val sender = PendingIntent.getBroadcast(context, id, answer, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
-                session.commit(sender.intentSender)
+                val sender = PendingIntent.getBroadcast(context, id, answer, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE).intentSender
+                val facts = slow()
+                // The last look and the commit, under the gate, nothing between.
+                val why = gate.commit {
+                    lastLook(facts) ?: run {
+                        session.commit(sender)
+                        null
+                    }
+                }
+                if (why != null) {
+                    installer.abandonSession(id)
+                    return Updater.Committed.NotNow(why)
+                }
             }
         } catch (e: Exception) {
             runCatching { installer.abandonSession(id) }
             throw e as? IOException ?: IOException(e)
         }
-        return Updater.Committed.COMMITTED
+        return Updater.Committed.Done(id, gate.lastHeldMs)
+    }
+
+    /** This app's sessions Android holds now (their numbers). */
+    fun sessions(): List<Int> = context.packageManager.packageInstaller.mySessions.map { it.sessionId }
+
+    /** Abandons session `id` where Android allows it; whether Android still holds it after. */
+    fun abandon(id: Int): Boolean {
+        val installer = context.packageManager.packageInstaller
+        runCatching { installer.abandonSession(id) }
+        return runCatching { installer.getSessionInfo(id) != null }.getOrDefault(true)
     }
 
     companion object {
@@ -82,12 +109,6 @@ class Installer(private val context: Context) {
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
     }
-
-    /** Sessions of this app's left from before (a process that died with one open). */
-    fun abandonLeftOver() {
-        val installer = context.packageManager.packageInstaller
-        for (session in installer.mySessions) runCatching { installer.abandonSession(session.sessionId) }
-    }
 }
 
 /** What Android says of an install handed to it. */
@@ -95,14 +116,17 @@ class InstallResult : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         // (Every answer is a line in Diagnostics, whether or not an updater is running to act on it.)
-        context.graph.diagnostics.note("Update: Android's answer to the install: ${statusName(status)}", now = true)
+        context.graph.diagnostics.note("Update: Android's answer to the install (session ${intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)}): ${statusName(status)}", now = true)
         val confirm = if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
             else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
         } else {
             null
         }
-        context.graph.updates?.installAnswered(status, confirm)
+        // (The session it is about: the updater acts only on its own attempt's, review of P41,
+        // round 2, M3.)
+        val session = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        context.graph.updates?.installAnswered(session, status, confirm)
     }
 }
 

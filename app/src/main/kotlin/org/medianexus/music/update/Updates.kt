@@ -38,7 +38,9 @@ object Updates {
         val standIn = Endpoints.forBuild(BuildConfig.DEBUG, DebugUpdates.standIn(context))
         val rules = rules(standIn)
         val offers = CoreOffers()
-        val installer = Installer(context)
+        val gate = InstallGate.app
+        val installer = Installer(context, gate)
+        val car = CarAsk({ carNow(context) })
         val app = object : Updater.AppSide {
             override val installed: String = BuildConfig.VERSION_NAME
             override val builtAsBeta: Boolean = BuildConfig.NEXUS_PRERELEASE
@@ -48,20 +50,22 @@ object Updates {
             override fun signers(): Set<String> = own
             override fun read(file: File): Apk.Read = Apk.read(context, file)
             override fun mayInstall(): Boolean = context.packageManager.canRequestPackageInstalls()
-            override fun commit(file: File, sha256: String, lastLook: () -> String?): Updater.Committed = installer.commit(file, sha256, lastLook)
-            override fun live(): Updater.Live = Updater.Live(
+            override fun commit(file: File, sha256: String, opened: (Int) -> Unit, lastLook: (Updater.Slow) -> String?): Updater.Committed =
+                installer.commit(file, sha256, opened, ::slow, lastLook)
+            override fun slow(): Updater.Slow = Updater.Slow(car = car.now(), mayInstall = mayInstall())
+            override fun quick(): Updater.Quick = Updater.Quick(
                 // Sounding, or asked to play and not yet sounding (playWhenReady before the player
-                // has left idle counts: PlaybackService).
-                sounding = graph.sounding.value,
-                car = carNow(context, graph),
+                // has left idle counts: PlaybackService), or a Play on its way (InstallGate).
+                sounding = graph.sounding.value || gate.playPending(),
                 downloading = downloading(),
                 writing = writing(),
                 onScreen = graph.front.value,
             )
             override fun windowDelayMs(): Long = DebugUpdates.windowDelayMs(context)
-            override fun abandonLeftOver() = installer.abandonLeftOver()
+            override fun sessions(): List<Int> = installer.sessions()
+            override fun abandon(session: Int): Boolean = installer.abandon(session)
             override fun downloading(): Boolean = graph.accounts.state.value?.downloads?.state?.value?.busy == true
-            override fun writing(): Boolean = graph.queueSaver.writing || graph.accounts.state.value?.held?.sending == true
+            override fun writing(): Boolean = gate.writing || graph.queueSaver.writing || graph.accounts.state.value?.held?.sending == true
             override fun tellUpdated(version: String): Boolean = UpdatedNotice.post(context, version)
             override fun clearUpdated() = UpdatedNotice.clear(context)
             override fun spaceFor(folder: File): Long = try {
@@ -79,26 +83,37 @@ object Updates {
             folder = File(context.noBackupFilesDir, "update"),
             app = app,
             scope = graph.scope,
+            gate = gate,
             note = { graph.diagnostics.note(it) },
             noteNow = { graph.diagnostics.note(it, now = true) },
         ).also { if (standIn != null) graph.diagnostics.note("Update: a debug build, checking the stand-in for GitHub") }
     }
 
-    /** Android Auto asked now (its provider, as `CarPresence` reads it), not as its last
-     *  broadcast said; if it cannot be read, what the app last heard. */
-    private fun carNow(context: Context, graph: Graph): Boolean = when (CarPresence.read(context)) {
-        CarPresence.PROJECTION -> true
-        null -> (graph.car?.state ?: updatesCar?.state)?.value?.connected == true
-        else -> false
+    /**
+     * Android Auto asked now (its provider, as `CarPresence` asks it), not as its last broadcast
+     * said (review of P41, round 2, M2): projecting is [Car.CONNECTED]; no Android Auto here, or
+     * its answer that it is not projecting, is [Car.NOT_CONNECTED]; an error, a null cursor or
+     * no row is [Car.UNKNOWN], never "not connected". Blocking: [CarAsk] gives it its own
+     * thread and a deadline. (A debug build can be made to fail or hang here, for the rig.)
+     */
+    private fun carNow(context: Context): Car {
+        when (DebugUpdates.carRead(context)) {
+            "fail" -> return Car.UNKNOWN
+            // (Stuck for as long as the file says so, as a provider that hangs and then
+            // comes back.)
+            "hang" -> while (DebugUpdates.carRead(context) == "hang") Thread.sleep(1_000)
+        }
+        return when (val reading = CarPresence.ask(context)) {
+            CarPresence.Reading.Absent -> Car.NOT_CONNECTED
+            CarPresence.Reading.Unreadable -> Car.UNKNOWN
+            is CarPresence.Reading.Answer -> if (reading.state == CarPresence.PROJECTION) Car.CONNECTED else Car.NOT_CONNECTED
+        }
     }
-
-    /** The car's presence the updater made for itself (with one-host off the app has none). */
-    @Volatile private var updatesCar: CarPresence? = null
 
     /** Tells the updater how things stand from now on (the music, the car, the screens, the
      *  network, offline mode), then starts it. */
     suspend fun follow(context: Context, graph: Graph, updater: Updater) {
-        val car: StateFlow<CarPresence.Seen> = graph.car?.state ?: CarPresence().also { it.listen(context); updatesCar = it }.state
+        val car: StateFlow<CarPresence.Seen> = graph.car?.state ?: CarPresence().also { it.listen(context) }.state
         val offline: kotlinx.coroutines.flow.Flow<Boolean> = graph.settings.state.map { it.offline }
         val facts = combine(graph.sounding, car, graph.front, graph.network.state, offline) { sounding, inCar, front, network, off ->
             Updater.Around(sounding = sounding, car = inCar.connected, onScreen = front, connected = network.connected, unmetered = network.unmetered, offline = off)

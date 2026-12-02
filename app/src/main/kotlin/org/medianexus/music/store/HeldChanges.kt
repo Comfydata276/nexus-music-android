@@ -294,7 +294,18 @@ class HeldChanges(
      * One pass over the queue, one at a time and in order (see the class). Every change left
      * in the queue at its end has had its maker told it is held.
      */
-    private suspend fun pass() = shared.passes.withLock {
+    private suspend fun pass() {
+        // Counted as a write for the updater from before the pass waits its turn, under its
+        // gate: its last look sees it, or its commit came first.
+        org.medianexus.music.update.InstallGate.app.writeBegins()
+        try {
+            passing()
+        } finally {
+            org.medianexus.music.update.InstallGate.app.writeEnds()
+        }
+    }
+
+    private suspend fun passing() = shared.passes.withLock {
         var strange = 0
         /** The server stopped answering, or something answered in its place. */
         var lost = false

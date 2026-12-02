@@ -45,6 +45,16 @@ object DebugUpdates {
     fun windowDelayMs(context: Context): Long =
         runCatching { File(context.filesDir, "debug-update-window.txt").readText().trim().toLong().coerceIn(0, 60_000) }.getOrDefault(0)
 
+    /** The rig's unreadable car (review of P41, round 2, M2's walk): with
+     *  `debug-car-read.txt` holding "fail", the updater's read of Android Auto's provider fails
+     *  as an error would; holding "hang", it never returns (as a provider that is stuck). */
+    fun carRead(context: Context): String? =
+        runCatching { File(context.filesDir, "debug-car-read.txt").readText().trim() }.getOrNull()?.takeIf { it == "fail" || it == "hang" }
+
+    /** The rig's forced confirmation (M3's walk): with `debug-update-confirm.txt`, the session
+     *  asks Android for the person's tap (USER_ACTION_REQUIRED) instead of asking for none. */
+    fun requireConfirm(context: Context): Boolean = File(context.filesDir, "debug-update-confirm.txt").exists()
+
     private fun parse(text: String): StandIn? {
         val parts = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (parts.size < 3 || parts.any { !it.startsWith("https://") }) return null

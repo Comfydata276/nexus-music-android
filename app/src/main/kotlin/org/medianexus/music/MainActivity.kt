@@ -81,7 +81,9 @@ class MainActivity : ComponentActivity() {
         graph.checkIfDown()
         // And what the person's other devices have changed meanwhile is picked up, now and
         // every quarter of a minute while the screens stay in front (see Graph.front).
-        graph.front.value = true
+        // (Under the updater's gate: its last look sees the screens come to the front, or its
+        // commit came first.)
+        org.medianexus.music.update.InstallGate.app.locked { graph.front.value = true }
         // A check if the last was six hours ago or more (update/Updater.kt).
         graph.updates?.inFront()
         graph.accounts.state.value?.downloads?.let { downloads ->

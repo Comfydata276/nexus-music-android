@@ -27,6 +27,26 @@ class RateLimitTest {
         assertNull(RateLimit.of(403, headers(), now))
         assertNull(RateLimit.of(500, headers("retry-after" to "10"), now))
         assertNull(RateLimit.of(200, headers("x-ratelimit-remaining" to "0"), now))
+        // GitHub sends the reset time on every answer: alone it says nothing.
+        assertNull(RateLimit.of(403, headers("x-ratelimit-reset" to "${now / 1000 + 600}"), now))
+    }
+
+    @Test
+    fun retry_after_as_an_http_date_and_numbers_too_large_for_arithmetic() {
+        assertEquals(now + 300_000, RateLimit.of(429, headers("Retry-After" to java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.format(java.time.Instant.ofEpochMilli(now + 300_000).atZone(java.time.ZoneOffset.UTC))), now))
+        assertEquals(now + RateLimit.LONGEST_MS, RateLimit.of(403, headers("retry-after" to "99999999999999999999999"), now))
+        assertEquals(now + RateLimit.LONGEST_MS, RateLimit.of(403, headers("retry-after" to "${Long.MAX_VALUE}"), now))
+        assertEquals(now + RateLimit.LONGEST_MS, RateLimit.of(403, headers("x-ratelimit-remaining" to "0", "x-ratelimit-reset" to "${Long.MAX_VALUE}"), now))
+        assertEquals(now + 1_000, RateLimit.of(403, headers("x-ratelimit-remaining" to "0", "x-ratelimit-reset" to "-${Long.MAX_VALUE}"), now))
+        assertEquals(now + RateLimit.FALLBACK_MS, RateLimit.of(429, headers("retry-after" to "soon"), now))
+    }
+
+    @Test
+    fun a_clock_set_back_does_not_prolong_the_wait() {
+        val until = RateLimit.of(403, headers("x-ratelimit-remaining" to "0", "x-ratelimit-reset" to "${now / 1000 + 600}"), now)!!
+        assertFalse(RateLimit.mayAsk(until, now + 1_000))
+        // The clock goes back a day: the wait is not a day longer.
+        assertTrue(RateLimit.mayAsk(until, now - 86_400_000))
     }
 
     @Test

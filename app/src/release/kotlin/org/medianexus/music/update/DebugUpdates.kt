@@ -15,4 +15,10 @@ object DebugUpdates {
 
     @Suppress("UNUSED_PARAMETER")
     fun windowDelayMs(context: Context): Long = 0
+
+    @Suppress("UNUSED_PARAMETER")
+    fun carRead(context: Context): String? = null
+
+    @Suppress("UNUSED_PARAMETER")
+    fun requireConfirm(context: Context): Boolean = false
 }

@@ -58,6 +58,34 @@ class CarConnectionReadTest {
         org.junit.Assert.assertNull(CarPresence.read(app))
     }
 
+    /** For the updater (review of P41, round 2, M2): no Android Auto is "absent", which is not
+     *  in the car; one that cannot be read is "unreadable", which is never "not connected". */
+    @Test
+    fun forTheUpdaterNoAndroidAutoIsAbsent() {
+        assertEquals(CarPresence.Reading.Absent, CarPresence.ask(app))
+    }
+
+    @Test
+    fun forTheUpdaterAnImpostorIsAbsent() {
+        auto(owner = "org.example.impostor")
+        Auto.answer = CarPresence.PROJECTION
+        assertEquals(CarPresence.Reading.Absent, CarPresence.ask(app))
+    }
+
+    @Test
+    fun forTheUpdaterAndroidAutosAnswerOrUnreadableNeverNotConnected() {
+        auto()
+        Auto.answer = CarPresence.PROJECTION
+        assertEquals(CarPresence.Reading.Answer(CarPresence.PROJECTION), CarPresence.ask(app))
+        Auto.answer = CarPresence.NOT_CONNECTED
+        assertEquals(CarPresence.Reading.Answer(CarPresence.NOT_CONNECTED), CarPresence.ask(app))
+        for (unreadable in listOf(null, -1, -2)) {
+            Auto.answer = unreadable
+            assertEquals("$unreadable", CarPresence.Reading.Unreadable, CarPresence.ask(app))
+        }
+        Auto.answer = 0
+    }
+
     @Test
     fun noAndroidAutoIsNoAnswer() {
         org.junit.Assert.assertNull(CarPresence.read(app))

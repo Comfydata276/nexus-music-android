@@ -24,6 +24,9 @@ import org.junit.rules.TemporaryFolder
  * origins over HTTPS only, and are the core's own tests'.)
  */
 class FetchTest {
+    /** (No test here may hang the suite: one that runs past this fails, with where it was.) */
+    @get:Rule val noHang: org.junit.rules.Timeout = org.junit.rules.Timeout.builder().withTimeout(60, java.util.concurrent.TimeUnit.SECONDS).withLookingForStuckThread(true).build()
+
     @get:Rule val temp = TemporaryFolder()
     private val site = MockWebServer()
     private val assets = MockWebServer()
@@ -56,6 +59,117 @@ class FetchTest {
     private fun asset(size: Long = body.size.toLong()) = Asset("NexusMusic-Android-0.9.1.apk", site.url("/download/v0.9.1/NexusMusic-Android-0.9.1.apk").toString(), size, "sha256:$sha")
 
     private fun redirect(to: String, code: Int = 302) = MockResponse.Builder().code(code).setHeader("Location", to).build()
+
+    /** Review of P41, round 2, M5: the updater's requests never ride on a connection the music
+     *  client made (one trusted for another host could otherwise be coalesced into one to
+     *  GitHub): its own pool, its own dispatcher. */
+    @Test
+    fun the_updater_never_uses_a_connection_the_music_client_made() = runBlocking {
+        val music = OkHttpClient()
+        site.enqueue(MockResponse.Builder().code(200).body("music").build())
+        music.newCall(okhttp3.Request.Builder().url(site.url("/rest/ping")).build()).execute().use { it.body.string() }
+        assertEquals(1, music.connectionPool.connectionCount())
+        val updater = GitHubSource(music, rules)
+        site.enqueue(MockResponse.Builder().code(404).build())
+        assertEquals(Fetched.Ok(null), updater.details(beta = false))
+        val first = site.takeRequest()
+        val second = site.takeRequest()
+        assertTrue("a connection of its own", first.connectionIndex != second.connectionIndex)
+        assertTrue(music.connectionPool !== updater.client.connectionPool)
+        assertTrue(music.dispatcher !== updater.client.dispatcher)
+        assertEquals("the music client's pool holds only its own", 1, music.connectionPool.connectionCount())
+    }
+
+    // ---- carrying on a download cut short (Range) ----------------------------------------------
+
+    private val etag = "\"0x8DE1\""
+
+    /** 1,000 bytes of the file kept from a download cut short, with what was kept of them. */
+    private fun cutAt(into: File, bytes: Int = 1000, kept: GitHubSource.Kept = GitHubSource.Kept(etag, body.size.toLong(), "sha256:$sha")) {
+        into.writeBytes(body.copyOf(bytes))
+        kept.keep(into)
+    }
+
+    private fun rest(from: Int, total: Int = body.size, tag: String = etag) = MockResponse.Builder().code(206)
+        .setHeader("Content-Range", "bytes $from-${total - 1}/$total").setHeader("ETag", tag)
+        .body(okio.Buffer().write(body.copyOfRange(from, body.size))).build()
+
+    private fun whole() = MockResponse.Builder().code(200).setHeader("ETag", etag).body(okio.Buffer().write(body)).build()
+
+    @Test
+    fun a_cut_download_is_carried_on_from_its_bytes_through_every_hop_and_hashed_whole() = runBlocking {
+        val into = File(temp.root, "x.part")
+        cutAt(into)
+        site.enqueue(redirect(assets.url("/file").toString()))
+        assets.enqueue(rest(1000))
+        assertEquals(Fetched.Ok(sha), source.download(asset(), into) {})
+        assertEquals(body.toList(), into.readBytes().toList())
+        val hop = site.takeRequest()
+        assertEquals("bytes=1000-", hop.headers["Range"])
+        val got = assets.takeRequest()
+        assertEquals("bytes=1000-", got.headers["Range"])
+        assertEquals(etag, got.headers["If-Range"])
+    }
+
+    @Test
+    fun a_download_really_cut_keeps_its_bytes_and_the_next_carries_on() = runBlocking {
+        val into = File(temp.root, "x.part")
+        site.enqueue(MockResponse.Builder().code(200).setHeader("ETag", etag).body(okio.Buffer().write(body.copyOf(1200))).setHeader("Content-Length", "${body.size}")
+            .onResponseEnd(mockwebserver3.SocketEffect.ShutdownConnection).build())
+        assertEquals(Failure.INTERRUPTED, (source.download(asset(), into) {} as Fetched.Failed).why)
+        assertEquals(1200L, into.length())
+        assertEquals(etag, GitHubSource.Kept.of(into)?.etag)
+        site.enqueue(rest(1200))
+        assertEquals(Fetched.Ok(sha), source.download(asset(), into) {})
+        site.takeRequest()
+        assertEquals("bytes=1200-", site.takeRequest().headers["Range"])
+    }
+
+    @Test
+    fun a_server_that_ignores_the_range_gives_the_whole_file_from_nothing() = runBlocking {
+        val into = File(temp.root, "x.part")
+        cutAt(into)
+        site.enqueue(whole())
+        assertEquals(Fetched.Ok(sha), source.download(asset(), into) {})
+        assertEquals(body.size.toLong(), into.length())
+    }
+
+    @Test
+    fun another_length_another_place_or_another_etag_starts_from_nothing() = runBlocking {
+        val answers = listOf(
+            "another length" to rest(1000, total = 4000),
+            "another place" to MockResponse.Builder().code(206).setHeader("Content-Range", "bytes 0-2999/3000").setHeader("ETag", etag).body(okio.Buffer().write(body)).build(),
+            "another ETag" to rest(1000, tag = "\"0x9999\""),
+            "no ETag" to MockResponse.Builder().code(206).setHeader("Content-Range", "bytes 1000-2999/3000").body(okio.Buffer().write(body.copyOfRange(1000, body.size))).build(),
+            "a refusal of the range" to MockResponse.Builder().code(416).build(),
+        )
+        for ((what, answer) in answers) {
+            val into = File(temp.newFolder(), "x.part")
+            cutAt(into)
+            site.enqueue(answer)
+            site.enqueue(whole())
+            assertEquals(what, Fetched.Ok(sha), source.download(asset(), into) {})
+            assertEquals(what, "bytes=1000-", site.takeRequest().headers["Range"])
+            assertNull(what, site.takeRequest().headers["Range"])
+            assertEquals(what, body.size.toLong(), into.length())
+        }
+    }
+
+    @Test
+    fun bytes_kept_for_another_file_or_with_a_weak_etag_are_not_carried_on() = runBlocking {
+        val cases = listOf(
+            "another digest" to GitHubSource.Kept(etag, body.size.toLong(), "sha256:" + "00".repeat(32)),
+            "another size" to GitHubSource.Kept(etag, 5000, "sha256:$sha"),
+            "a weak ETag" to GitHubSource.Kept("W/$etag", body.size.toLong(), "sha256:$sha"),
+        )
+        for ((what, kept) in cases) {
+            val into = File(temp.newFolder(), "x.part")
+            cutAt(into, kept = kept)
+            site.enqueue(whole())
+            assertEquals(what, Fetched.Ok(sha), source.download(asset(), into) {})
+            assertNull(what, site.takeRequest().headers["Range"])
+        }
+    }
 
     @Test
     fun a_download_follows_an_allowed_redirect_to_the_asset_store_and_measures_the_file() = runBlocking {

@@ -288,7 +288,31 @@ androidComponents {
                     }
                 }
             }
-            tasks.configureEach { if (name == "assemble$named") dependsOn(dexChecked) }
+            tasks.configureEach {
+                if (name == "assemble$named") dependsOn(dexChecked)
+                // (An APK packaged by its own task, without assemble, is checked after it.)
+                if (name == "package$named") finalizedBy(dexChecked)
+            }
+            // The same of the bundle (review of P41, round 2, M7): every release artifact.
+            val bundleFile = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.BUNDLE)
+            val bundleChecked = tasks.register("check${named}UpdaterCodeInBundle") {
+                description = "Fails unless the bundle's dex uses PackageInstaller sessions exactly when the updater is in the build."
+                inputs.file(bundleFile)
+                inputs.property("updater", updater)
+                doLast {
+                    val needle = "Landroid/content/pm/PackageInstaller\$Session;".toByteArray()
+                    val bundle = bundleFile.get().asFile
+                    val found = ZipFile(bundle).use { zip ->
+                        zip.entries().asSequence().filter { it.name.matches(Regex("[^/]+/dex/classes\\d*\\.dex")) }.any { entry ->
+                            val bytes = zip.getInputStream(entry).readBytes()
+                            (0..bytes.size - needle.size).any { i -> needle.indices.all { bytes[i + it] == needle[it] } }
+                        }
+                    }
+                    if (found != updater) throw GradleException("${bundle.name}: PackageInstaller\$Session is ${if (found) "in" else "not in"} the dex, but the updater is ${if (updater) "in" else "out of"} the build.")
+                    println("$variantName bundle: PackageInstaller\$Session ${if (found) "in" else "nowhere in"} the dex (updater ${if (updater) "ON" else "OUT"})")
+                }
+            }
+            tasks.configureEach { if (name == "bundle$named") dependsOn(bundleChecked) }
         }
         val apks = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.APK)
         val abis = coreAbis

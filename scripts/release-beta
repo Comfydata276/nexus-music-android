@@ -48,20 +48,30 @@ export NEXUS_SLICE="${NEXUS_SLICE:-release}"
 # The one repository the phone updates from (the core's project for the phone, update/Rules.kt):
 # every check and the publish go to it, whatever gh's own default or GH_REPO say.
 repo="Comfydata276/nexus-music-android"
-remote="${RELEASE_REMOTE:-origin}"
 stand_in="${RELEASE_STAND_IN:-}"
+# Another remote only while testing against the stand-in (review of P41, round 2, M6): a real
+# release always goes through origin, and origin's every fetch and push address is this repo.
+[ -n "$stand_in" ] || [ -z "${RELEASE_REMOTE:-}" ] || fail "RELEASE_REMOTE is only for testing against the stand-in (with RELEASE_STAND_IN). A release goes to origin; unset it."
+remote="${RELEASE_REMOTE:-origin}"
 if [ -n "$stand_in" ]; then
   case "$stand_in" in http://127.0.0.1:*|http://localhost:*) ;; *) fail "RELEASE_STAND_IN is the stand-in's admin address on this machine (http://127.0.0.1:<port>), not $stand_in." ;; esac
   [ "$remote" != origin ] || fail "With RELEASE_STAND_IN, RELEASE_REMOTE names a local remote for the tag: never origin."
-  where="$(git remote get-url "$remote" 2>/dev/null || echo "$remote")"
-  case "$where" in /*|file://*) ;; *) fail "RELEASE_REMOTE ($where) must be a local path while testing against the stand-in." ;; esac
+  addresses="$( { git remote get-url --all "$remote"; git remote get-url --push --all "$remote"; } 2>/dev/null || echo "$remote")"
+  while read -r where; do
+    case "$where" in /*|file://*) ;; *) fail "RELEASE_REMOTE's addresses must all be local paths while testing against the stand-in, not $where." ;; esac
+  done <<<"$addresses"
 else
-  origin="$(git config --get remote.origin.url || true)"
-  case "$origin" in
-    "https://github.com/$repo" | "https://github.com/$repo.git" | "git@github.com:$repo" | "git@github.com:$repo.git" \
-      | "ssh://git@github.com/$repo" | "ssh://git@github.com/$repo.git") ;;
-    *) fail "This checkout's origin is ${origin:-not set}, not github.com/$repo, where the app looks for updates." ;;
-  esac
+  # Every address git would fetch from or push to for origin (pushurl and insteadOf rewrites
+  # applied, as git itself applies them), each this repository on GitHub.
+  addresses="$( { git remote get-url --all origin; git remote get-url --push --all origin; } 2>/dev/null)" \
+    || fail "This checkout has no origin. It must be github.com/$repo, where the app looks for updates."
+  while read -r where; do
+    case "$where" in
+      "https://github.com/$repo" | "https://github.com/$repo.git" | "git@github.com:$repo" | "git@github.com:$repo.git" \
+        | "ssh://git@github.com/$repo" | "ssh://git@github.com/$repo.git") ;;
+      *) fail "This checkout's origin fetches from or pushes to ${where:-nothing}, not github.com/$repo, where the app looks for updates." ;;
+    esac
+  done <<<"$addresses"
   export GH_REPO="$repo" GH_HOST=github.com
 fi
 
@@ -195,6 +205,15 @@ echo "Built $version ($code): one-host linking OFF, the updater ON, signed by $m
 claimed="$("${claim[@]}" 2>/dev/null)" && grep -q "^\*	$commit:refs/tags/$tag	" <<<"$claimed" \
   || fail "Version $version's tag appeared on $remote during the build, or couldn't be made. Nothing was published."
 [ "$(remote_tag)" = "$commit" ] || fail "$remote's tag $tag isn't at $commit. Nothing was published."
+# And in the repository the release is made in, asked there (not through any remote): the tag
+# is this commit itself, so gh release create --verify-tag can only attach it to this build.
+if [ -n "$stand_in" ]; then
+  # (The stand-in keeps no tags: the release is made against the local remote checked above.)
+  :
+else
+  at="$(gh api "repos/$repo/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha')" || at=""
+  [ "$at" = "commit $commit" ] || fail "On GitHub, $repo's tag $tag is ${at:-not there}, not commit $commit. Nothing was published; find out why before releasing."
+fi
 if [ -n "$stand_in" ]; then
   curl -fsS -X POST --data-binary "@$out/$apk_name" "$stand_in/__admin/release?tag=$tag&name=$apk_name&prerelease=1" >/dev/null \
     || fail "The tag $tag is on $remote at $commit, but the stand-in didn't take the release."

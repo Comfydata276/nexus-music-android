@@ -124,7 +124,7 @@ class DebugControl : BroadcastReceiver() {
             }
             resultData = runCatching {
                 val sha = org.medianexus.music.update.Updater.hash(file)
-                val done = org.medianexus.music.update.Installer(context).commit(file, sha) { null }
+                val done = org.medianexus.music.update.Installer(context).commit(file, sha, opened = {}, slow = { org.medianexus.music.update.Updater.Slow(org.medianexus.music.update.Car.NOT_CONNECTED, true) }) { null }
                 "handed to Android ($done): ${read.packageName} ${read.versionName} (${read.versionCode}), installed ${org.medianexus.music.update.Apk.installedCode(context)}"
             }.getOrElse { "failed: $it" }
             return

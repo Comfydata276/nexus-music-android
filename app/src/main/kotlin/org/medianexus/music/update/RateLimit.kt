@@ -18,24 +18,39 @@ object RateLimit {
     /**
      * The time before which GitHub must not be asked again, if this answer is its rate limit;
      * null if it is not. `header` gives a header's value by name (any case); `now` in ms.
-     * A 403 or 429 counts when `x-ratelimit-remaining` is 0, or `retry-after` or
-     * `x-ratelimit-reset` is given; a 429 counts in any case.
+     *
+     * **What classifies:** a 429, always; a 403 only with `x-ratelimit-remaining: 0` (the
+     * primary limit) or with a `retry-after` (a secondary limit). `x-ratelimit-reset` alone does
+     * not (GitHub sends it on every answer), nor any other status.
+     *
+     * **How long:** `retry-after` first (seconds, or an HTTP date), then `x-ratelimit-reset`
+     * (epoch seconds), else [FALLBACK_MS]. Every number is brought within one second and
+     * [LONGEST_MS] of `now` *before* any arithmetic, so no header, however large, overflows.
      */
     fun of(status: Int, header: (String) -> String?, now: Long): Long? {
         if (status != 403 && status != 429) return null
         val remaining = header("x-ratelimit-remaining")?.trim()
-        val retryAfter = header("retry-after")?.trim()?.toLongOrNull()
-        val reset = header("x-ratelimit-reset")?.trim()?.toLongOrNull()
-        val limited = status == 429 || remaining == "0" || retryAfter != null || (reset != null && remaining == "0")
+        val retryAfter = header("retry-after")?.trim()?.takeIf { it.isNotEmpty() }
+        val limited = status == 429 || remaining == "0" || retryAfter != null
         if (!limited) return null
-        val until = when {
-            retryAfter != null -> now + retryAfter * 1_000
-            reset != null -> reset * 1_000
-            else -> now + FALLBACK_MS
-        }
-        return until.coerceIn(now + 1_000, now + LONGEST_MS)
+        val longestS = LONGEST_MS / 1_000
+        val waitMs = retryAfter?.let { text ->
+            text.toBigIntegerOrNull()?.let { seconds -> seconds.coerceIn(0.toBigInteger(), longestS.toBigInteger()).toLong() * 1_000 }
+                ?: httpDate(text)?.let { at -> (at.coerceIn(now - LONGEST_MS, now + LONGEST_MS)) - now }
+        } ?: header("x-ratelimit-reset")?.trim()?.toBigIntegerOrNull()?.let { reset ->
+            val nowS = now / 1_000
+            reset.coerceIn((nowS - longestS).toBigInteger(), (nowS + longestS).toBigInteger()).toLong() * 1_000 - now
+        } ?: FALLBACK_MS
+        return now + waitMs.coerceIn(1_000, LONGEST_MS)
     }
 
-    /** Whether GitHub may be asked at `now`, given the time it last said to wait until. */
-    fun mayAsk(limitedUntil: Long, now: Long): Boolean = now >= limitedUntil
+    private fun httpDate(text: String): Long? = try {
+        java.time.ZonedDateTime.parse(text, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+    } catch (_: java.time.format.DateTimeParseException) {
+        null
+    }
+
+    /** Whether GitHub may be asked at `now`, given the time it last said to wait until. A time
+     *  further off than [LONGEST_MS] can only be a clock set back since: it is not waited for. */
+    fun mayAsk(limitedUntil: Long, now: Long): Boolean = now >= limitedUntil || limitedUntil - now > LONGEST_MS
 }

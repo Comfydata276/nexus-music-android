@@ -27,12 +27,18 @@ And, on 127.0.0.1 only and plain HTTP, its admin:
   POST /__admin/mode?cut=<bytes>&stall=<seconds>&flip=<byte index>&once=1
        the asset store cuts the connection after <bytes>, stalls <seconds> before the body,
        or serves the file with one byte changed; `once`: for the next download only.
+       The asset store gives a strong ETag and carries out `Range: bytes=N-` when If-Range is
+       that ETag (206); mode norange=1 ignores Range (200, the whole file), etag=<value> gives
+       another ETag. A cut is at that byte of the file, wherever the answer starts.
+  POST /__admin/mode?apifail=<status>   the API answers that status; apistall=<seconds>: the
+       API answers that much later; baddigest=1: releases published now state a wrong digest.
        POST /__admin/mode with nothing: back to plain.
   GET  /__admin/log                      each request's origin, method, path (never a query)
   GET  /repos/<repo>/releases?...        the API's list, for scripts/release-beta
 """
 import argparse
 import hashlib
+import re
 import json
 import os
 import shutil
@@ -171,7 +177,9 @@ class Handler(BaseHTTPRequestHandler):
             entry = {
                 "tag": tag, "title": query.get("title", ""), "prerelease": query.get("prerelease") == "1",
                 "draft": query.get("draft") == "1", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "assets": [{"name": name, "size": len(body), "digest": query.get("digest") or hashlib.sha256(body).hexdigest()}],
+                # (mode baddigest=1: the digest stated is not the file's, as a release whose
+                # digest went wrong would be.)
+                "assets": [{"name": name, "size": len(body), "digest": query.get("digest") or hashlib.sha256(body + (b"x" if mode.get("baddigest") == "1" else b"")).hexdigest()}],
             }
             with lock:
                 listed = [r for r in releases() if r["tag"] != tag]
@@ -201,6 +209,11 @@ class Handler(BaseHTTPRequestHandler):
         base = "/repos/%s/releases" % args.repo
         with lock:
             until = int(mode.get("limit_until", "0"))
+            now = dict(mode)
+        if self.kind == "api" and "apifail" in now:
+            return self.answer(int(now["apifail"]), {"message": "Server Error"})
+        if self.kind == "api" and "apistall" in now:
+            time.sleep(float(now["apistall"]))
         if self.kind == "api" and until > time.time():
             # As GitHub answers an address that has used its 60 requests an hour.
             return self.answer(403, {"message": "API rate limit exceeded for 127.0.0.1.", "documentation_url": "https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api"},
@@ -253,13 +266,32 @@ class Handler(BaseHTTPRequestHandler):
             data = bytearray(f.read())
         if "flip" in now:
             data[int(now["flip"])] ^= 0x01
-        self.send_response(200)
+        # As GitHub's asset store: a strong ETag, and a Range carried out when If-Range is that
+        # ETag (mode norange=1: Range ignored, the whole file; etag=<value>: another ETag).
+        etag = now.get("etag") or '"0x%s"' % hashlib.sha256(bytes(data)).hexdigest()[:16].upper()
+        asked = self.headers.get("Range") or ""
+        start = 0
+        if asked and "norange" not in now and self.headers.get("If-Range") in (None, etag):
+            m = re.fullmatch(r"bytes=(\d+)-", asked)
+            if m and int(m.group(1)) < len(data):
+                start = int(m.group(1))
+        with lock:
+            log.append("%.2f assets range %s if-range %s -> %s" % (time.time(), asked or "-", self.headers.get("If-Range") or "-", "206 from %d" % start if start else "200"))
+        self.send_response(206 if start else 200)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(data) - start))
+        self.send_header("ETag", etag)
+        self.send_header("Accept-Ranges", "bytes")
+        if start:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
         self.end_headers()
         if "stall" in now:
             time.sleep(float(now["stall"]))
         cut = int(now["cut"]) if "cut" in now else None
+        # (Cut at that byte of the file, wherever this answer starts.)
+        if cut is not None:
+            cut = max(0, cut - start)
+        data = data[start:]
         sent = 0
         step = 64 * 1024
         while sent < len(data):

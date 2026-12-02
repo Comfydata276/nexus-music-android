@@ -232,6 +232,15 @@ class PlaybackService : MediaLibraryService() {
      *  (see [PlayRequests]). */
     private val requests = PlayRequests<MediaSession.ControllerInfo>()
 
+    /** Each request meant to end in playing is a Play on its way for the updater from its
+     *  arrival (update/InstallGate.kt; review of P41, round 2, M1): never installed over. Its
+     *  number there, to settle it if it comes to nothing; one that plays is settled by the
+     *  music sounding. */
+    private val playsAsked = java.util.concurrent.ConcurrentHashMap<PlayRequests.Request<MediaSession.ControllerInfo>, Long>()
+
+    private fun beginPlay(controller: MediaSession.ControllerInfo, start: Long?): PlayRequests.Request<MediaSession.ControllerInfo> =
+        requests.begin(controller, start).also { playsAsked[it] = org.medianexus.music.update.InstallGate.app.playAsked() }
+
     /** When Play was last asked for, on [clock]. */
     private var askedToPlayAt = 0L
 
@@ -678,6 +687,7 @@ class PlaybackService : MediaLibraryService() {
      *  once Media3 has done with what was handed over. */
     private fun requestEnded(request: PlayRequests.Request<MediaSession.ControllerInfo>, failed: Boolean = false) {
         requests.end(request)
+        playsAsked.remove(request)?.let { if (failed) org.medianexus.music.update.InstallGate.app.playSettled(it) }
         // (Carried out, its queue is handed to the player after this, by Media3: the start's
         // ticket ends there, `loaded`; failed or overtaken, it ends here, `dropped`.)
         request.start?.let { linkSide?.startEnded(it, failed) }
@@ -936,6 +946,12 @@ class PlaybackService : MediaLibraryService() {
      *  from a headset or the car that has only just started the player): the updater never
      *  installs then (review of P41, M1). Not at the end of the queue. */
     private fun sounding(): Boolean = exo.playWhenReady && exo.playbackState != Player.STATE_ENDED
+
+    /** Under the updater's gate: its last look sees the music start, or its commit came first. */
+    private fun publishSounding() {
+        val now = sounding()
+        org.medianexus.music.update.InstallGate.app.locked { graph.sounding.value = now }
+    }
 
     override fun onDestroy() {
         linkSide?.let { graph.phoneLink?.detach(it) }
@@ -2106,7 +2122,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            graph.sounding.value = sounding()
+            publishSounding()
             // The end of the queue. The same song started again from the top is a new play.
             if (playbackState == Player.STATE_ENDED) {
                 listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.FINISHED)
@@ -2118,7 +2134,10 @@ class PlaybackService : MediaLibraryService() {
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
             graph.playing = playWhenReady
-            graph.sounding.value = sounding()
+            publishSounding()
+            // (Playing now, or paused or stopped on purpose: a Play that was on its way is
+            // settled either way.)
+            org.medianexus.music.update.InstallGate.app.playsSettled()
             graph.recording.diagnostics.playing(playWhenReady)
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 listening.pause(entryOf(exo.currentMediaItem), exo.currentPosition)
@@ -2757,6 +2776,9 @@ class PlaybackService : MediaLibraryService() {
                 } else controllerInfo
                 val button = sender to source
                 mediaButton = button
+                // A Play pressed (or a toggle with nothing sounding): on its way from now, for
+                // the updater, before Media3 dispatches it.
+                if (key.keyCode in PLAY_KEYS && !sounding()) org.medianexus.music.update.InstallGate.app.playAsked()
                 // Legacy toggles can be handled at the end of Media3's double-tap
                 // interval. The identity is only used for matching session requests.
                 val delay = if (linkRouting?.steering == true && fromKey && key.keyCode in TOGGLE_KEYS &&
@@ -2825,6 +2847,8 @@ class PlaybackService : MediaLibraryService() {
                 player.placeTakenAtTap = true
                 main.post { player.placeTakenAtTap = false }
             }
+            // A Play about to be carried out: on its way for the updater until it sounds.
+            if (playerCommand == Player.COMMAND_PLAY_PAUSE && !exo.playWhenReady) org.medianexus.music.update.InstallGate.app.playAsked()
             return SessionResult.RESULT_SUCCESS
         }
 
@@ -3006,7 +3030,7 @@ class PlaybackService : MediaLibraryService() {
                     return deniedStart()
                 }
             }
-            val request = requests.begin(controller, player.beginStart(PlaybackPress(PlaybackPress.Kind.Start, origin)))
+            val request = beginPlay(controller, player.beginStart(PlaybackPress(PlaybackPress.Kind.Start, origin)))
             // And the service is in the foreground now, at the request's arrival, whoever
             // sent it. Android gives a command from a car a short allowance to enter the
             // foreground, and the sound goes only to a service that is in it: what follows
@@ -3089,7 +3113,7 @@ class PlaybackService : MediaLibraryService() {
                     return deniedStart()
                 }
             }
-            val request = if (isForPlayback) requests.begin(controller, start = null) else null
+            val request = if (isForPlayback) beginPlay(controller, start = null) else null
             if (request != null) holdForeground(why = "for Play with nothing loaded")
             // A Play: its place in the order of choices is taken as it arrives; if anything
             // takes a later one while the saved queue is waited for (a Stop, a choice), it is
@@ -3105,7 +3129,7 @@ class PlaybackService : MediaLibraryService() {
                     resumption(controller, isForPlayback, place).also { failed = false }
                 } finally {
                     place?.let { linkSide?.startEnded(it, failed) }
-                    request?.let(::requestEnded)
+                    request?.let { requestEnded(it, failed) }
                 }
             }
         }
@@ -3898,6 +3922,8 @@ class PlaybackService : MediaLibraryService() {
         /** How long "play" with nothing loaded waits for the saved sign-in, and then for the
          *  saved queue, to be read from the phone. */
         private const val RESUME_WAIT_MILLIS = 3_000L
+        /** The keys that ask for Play when nothing is sounding. */
+        private val PLAY_KEYS = setOf(android.view.KeyEvent.KEYCODE_MEDIA_PLAY, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, android.view.KeyEvent.KEYCODE_HEADSETHOOK)
 
         /** How long the foreground is held for a button's start with nothing playing yet
          *  (the saved sign-in and queue being read, the player getting ready) before the
