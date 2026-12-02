@@ -68,9 +68,8 @@ class SheetOnceTest {
     fun aQuestionFocusesCancelWhenItOpens() {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         val questions = Confirmations()
-        activity.setContent { questions.Host() }
-        frames()
         questions.ask(Question("Remove downloads?", "The copy is removed.", "Remove")) {}
+        activity.setContent { questions.Host() }
         frames(500)
         assertEquals(true, button("Cancel").config.getOrNull(SemanticsProperties.Focused))
         assertEquals(false, button("Remove").config.getOrNull(SemanticsProperties.Focused))
