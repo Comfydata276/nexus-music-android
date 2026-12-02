@@ -150,6 +150,65 @@ class LyricsTest {
     }
 
     @Test
+    fun failedDownloadLyricsAreRetriedOnTheSameNetworkWithABound() = runTest {
+        val calls = mutableListOf<Pair<String, Long>>()
+        val lyrics = book({ id ->
+            calls += id to testScheduler.currentTime
+            if (id == "missing" || calls.count { it.first == id } < 2) throw java.io.IOException()
+            timed
+        })
+        lyrics.downloaded(linkedSetOf("retry", "missing"), network = "wifi") { true }
+        advanceUntilIdle()
+        assertEquals(listOf(0L, 1000L), calls.filter { it.first == "retry" }.map { it.second })
+        val missed = calls.filter { it.first == "missing" }.map { it.second }
+        assertEquals(listOf(0L, 1000L, 5000L), missed.map { it - missed.first() })
+        assertEquals(timed, lyrics.kept("retry")?.lyrics)
+        assertNull(lyrics.kept("missing"))
+        lyrics.downloaded(linkedSetOf("retry", "missing", "other"), network = "wifi") { true }
+        advanceUntilIdle()
+        assertEquals(3, calls.count { it.first == "missing" })
+        assertEquals(timed, lyrics.kept("other")?.lyrics)
+    }
+
+    @Test
+    fun keepsTheDownloadedLyricsBeforeWritingTheCacheAndRetriesTheDiskWrite() = runTest {
+        val data = File(folder.root, "data").apply { writeText("block the download copy") }
+        val lyrics = book({ timed })
+        lyrics.downloaded(setOf("song")) { true }
+        testScheduler.runCurrent()
+        assertFalse(File(folder.root, "cache/song.json").exists())
+        assertTrue(data.delete())
+        advanceUntilIdle()
+        assertTrue(File(data, "song.json").isFile)
+        assertTrue(File(folder.root, "cache/song.json").isFile)
+    }
+
+    @Test
+    fun yieldsBetweenBackgroundLookupsAndAllowsOnlyOneRequestAtATime() = runTest {
+        val calls = mutableListOf<Pair<String, Long>>()
+        val first = CompletableDeferred<Unit>()
+        val lyrics = book({ id ->
+            calls += id to testScheduler.currentTime
+            if (id == "a") first.await()
+            timed
+        })
+        var busy = true
+        lyrics.downloaded(linkedSetOf("a", "b", "c"), busy = { busy }) { true }
+        testScheduler.advanceTimeBy(1000)
+        assertTrue(calls.isEmpty())
+        testScheduler.runCurrent()
+        lyrics.forSong("foreground")
+        testScheduler.advanceTimeBy(100)
+        assertEquals(listOf("a" to 1000L), calls)
+        first.complete(Unit)
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(listOf("a" to 1000L, "foreground" to 1100L), calls)
+        busy = false
+        advanceUntilIdle()
+        assertEquals(listOf("b" to 2100L, "c" to 2100L), calls.takeLast(2))
+    }
+
+    @Test
     fun lyricsWorkWhileDownloadsKeepArrivingAndDrainAfterwards() = runTest {
         val asked = mutableListOf<String>()
         val first = CompletableDeferred<Unit>()

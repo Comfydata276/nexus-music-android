@@ -1210,10 +1210,14 @@ class PlaybackService : MediaLibraryService() {
                 val home = next.tree.madeForYouShown()
                 val ids = buildList {
                     if (touched || (shown != null && home != shown)) add(CarIds.format(CarNode.Home))
-                    for (id in asked) (CarIds.parse(id) as? CarNode.Mix)?.let { mix ->
-                        val holds = next.tree.mixShown(mix.id)
-                        val before = songs.put(mix.id, holds)
-                        if (touched || (before != null && before != holds)) add(id)
+                    val changed = HashMap<String, Boolean>()
+                    for (id in asked) CarIds.mixFolder(id)?.let { mix ->
+                        val changedHere = changed.getOrPut(mix.id) {
+                            val holds = next.tree.mixShown(mix.id)
+                            val before = songs.put(mix.id, holds)
+                            before != null && before != holds
+                        }
+                        if (touched || changedHere) add(id)
                     }
                 }
                 shown = home
@@ -1225,9 +1229,7 @@ class PlaybackService : MediaLibraryService() {
         now.downloads?.let { downloads ->
             next.scope.launch {
                 downloads.browseChanges.drop(1).collect {
-                    val ids = listOf(CarIds.format(CarNode.Downloads)) + asked.filter { id ->
-                        when (CarIds.parse(id)) { CarNode.Downloads, CarNode.DownloadedSongs, is CarNode.DownloadedAlbum, is CarNode.DownloadedList -> true; else -> false }
-                    }
+                    val ids = listOf(CarIds.format(CarNode.Downloads)) + asked.filter(CarIds::downloadFolder)
                     for (id in ids.distinct()) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
                 }
             }

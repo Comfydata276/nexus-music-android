@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.offline.DownloaderFactory
 import androidx.media3.exoplayer.scheduler.Requirements
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -225,8 +226,9 @@ class Downloads(
     /** Done once Media3's manager has read what was waiting and the start-up sweep of the
      *  folder has finished: until then no work is accepted (see [Catalogue.sweep]). */
     private val ready = kotlinx.coroutines.CompletableDeferred<Unit>()
-    private val releasing = java.util.concurrent.atomic.AtomicBoolean()
-    private val released get() = releasing.get()
+    // Written only on the main looper, like the publisher. Disk commands also check it.
+    @Volatile private var released = false
+    private val releaseDone = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /** Songs on their way, by id, as they were asked for (and in what form). Known here the
      *  moment a song is asked for, before Media3's own list of downloads says so. */
@@ -438,7 +440,7 @@ class Downloads(
      * be the default.
      */
     fun stoppedByAndroid(on: Boolean) = onMain {
-        if (stopped == on) return@onMain
+        if (released || stopped == on) return@onMain
         stopped = on
         gate()
     }
@@ -474,7 +476,8 @@ class Downloads(
      * reach the server at all, the phone's own route is gone back to (see `SongDownloader`):
      * a network that is "the job's" and has no way to the server must not stop every download.
      */
-    fun useNetwork(given: android.net.Network?) {
+    fun useNetwork(given: android.net.Network?) = onMain {
+        if (released) return@onMain
         jobNetwork = given
         route = if (given == null) http else http.newBuilder()
             .socketFactory(given.socketFactory)
@@ -491,12 +494,29 @@ class Downloads(
      *  the room it will take), not on what stood before either began. */
     private val asking = Mutex()
 
+    /** A deferred command (for example after a permission prompt) may hold an old engine. */
+    private fun requireOpen() {
+        if (released) throw CancellationException("Downloads account closed")
+    }
+
+    private suspend fun awaitReady() {
+        requireOpen()
+        ready.await()
+        requireOpen()
+    }
+
     /** A write to the catalogue from the main thread's side: done on [disk], in order. */
-    private suspend fun <T> onDisk(write: () -> T): T = withContext(disk) { write() }
+    private suspend fun <T> onDisk(write: () -> T): T {
+        requireOpen()
+        return withContext(disk) {
+            requireOpen()
+            write()
+        }.also { requireOpen() }
+    }
 
     /** The same, for where nothing waits for it. */
     private fun later(write: () -> Unit) {
-        scope.launch(disk) { write() }
+        scope.launch(disk) { if (!released) write() }
     }
 
     /**
@@ -508,10 +528,13 @@ class Downloads(
      * `own`: the songs were asked for by themselves (a song's own Download), and keep their
      * files whatever becomes of any list they are in.
      */
-    suspend fun download(wanted: List<Song>, list: DownloadedList? = null, own: Boolean = false): Asked = asking.withLock { ask(wanted, list, own) }
+    suspend fun download(wanted: List<Song>, list: DownloadedList? = null, own: Boolean = false): Asked {
+        requireOpen()
+        return asking.withLock { ask(wanted, list, own) }
+    }
 
     private suspend fun ask(wanted: List<Song>, list: DownloadedList?, own: Boolean): Asked {
-        ready.await()
+        awaitReady()
         // (Whatever was being written to the catalogue has been, before it is read.)
         onDisk {}
         val quality = settings.value.downloadQuality
@@ -524,6 +547,7 @@ class Downloads(
         if (fresh.isNotEmpty()) {
             val owed = owed()
             val free = withContext(Dispatchers.IO) { catalogue.dir.usableSpace }
+            requireOpen()
             if (needed + owed + spare() > free) return Asked.NoRoom(needed + owed, free)
         }
         val recorded = onDisk {
@@ -582,7 +606,7 @@ class Downloads(
      * page has not caught up with, used to go on downloading after Cancel.
      */
     suspend fun toggle(list: DownloadedList, songs: List<Song>, intent: ListIntent): Toggled = asking.withLock {
-        ready.await()
+        awaitReady()
         onDisk {}
         val ids = songs.map { it.id }
         when (intent) {
@@ -607,7 +631,7 @@ class Downloads(
      * went on arriving, for a list that had just been forgotten.)
      */
     suspend fun removeGroup(key: String, shown: List<String>, cancelOnly: Boolean = false): Toggled = asking.withLock {
-        ready.await()
+        awaitReady()
         onDisk {}
         withdrawGroup(key, shown, cancelOnly)
     }
@@ -616,9 +640,7 @@ class Downloads(
     private suspend fun withdrawGroup(key: String, shown: List<String>, cancelOnly: Boolean): Toggled {
         val members = membersOf(key, shown)
         if (!cancelOnly) return withdraw(key, members, files = true)
-        val waiting = members.filter { it in asks }
-        if (waiting.isEmpty()) return Toggled.NothingToCancel
-        return withdraw(key, waiting, files = false)
+        return withdraw(key, members.filter { it in asks }, files = false)
     }
 
     /**
@@ -661,11 +683,15 @@ class Downloads(
      * Decided on the disk's own thread, in turn with every other change, under [asking].
      */
     private suspend fun withdraw(key: String, ids: List<String>, files: Boolean): Toggled {
-        val others = onDisk {
-            val gone = if (catalogue.collection(key) != null) forgetList(key) else catalogue.unsingle(ids)
-            if (gone) catalogue.wantedBesides(key) else null
-        } ?: return Toggled.Failed
-        val going = ids.filter { it !in others }
+        val (recorded, going) = onDisk {
+            val affected = if (files) ids else catalogue.notSaved(ids)
+            if (!files && affected.isEmpty()) return@onDisk null
+            val gone = if (catalogue.collection(key) != null) forgetList(key) else catalogue.unsingle(affected)
+            if (!gone) return@onDisk Pair(false, emptyList())
+            val others = catalogue.wantedBesides(key)
+            Pair(true, affected.filter { it !in others })
+        } ?: return Toggled.NothingToCancel
+        if (!recorded) return Toggled.Failed
         if (!files) {
             stop(going)
             return Toggled.Cancelled
@@ -702,14 +728,20 @@ class Downloads(
      * be told so, not that it was cancelled).
      */
     fun cancel(ids: Collection<String>, told: (Boolean) -> Unit = {}) = onMain {
+        if (released) return@onMain
         val asked = ids.toSet()
         // (The wish first, on the disk: only then are they stopped. See [withdraw]. In its
         // turn with every other asking, so that what is asked next finds it done.)
         scope.launch(Dispatchers.Main.immediate) {
             val done = asking.withLock {
-                ready.await()
-                val waiting = asked.filterTo(HashSet()) { it in asks }
-                if (waiting.isEmpty()) true else onDisk { unwanted(waiting) }.also { if (it) stop(waiting) }
+                awaitReady()
+                val candidates = asked.filter { it in asks }
+                val waiting = onDisk {
+                    val pending = catalogue.notSaved(candidates)
+                    pending.takeIf { it.isEmpty() || unwanted(it.toSet()) }
+                }
+                if (!waiting.isNullOrEmpty()) stop(waiting)
+                waiting != null
             }
             told(done)
         }
@@ -725,7 +757,7 @@ class Downloads(
 
     /** Stops these songs' downloads, and nothing more. */
     private fun stop(ids: Collection<String>) = onMain {
-        if (!::manager.isInitialized) return@onMain
+        if (released || !::manager.isInitialized) return@onMain
         calledOff += ids
         for (id in ids) {
             manager.removeDownload(id)
@@ -737,10 +769,13 @@ class Downloads(
 
     /** Stops everything on its way, waiting or part-way, as [cancel] does: the lists those
      *  songs were for are no longer kept whole, so nothing fetches them again. */
-    fun cancelAll(told: (Boolean) -> Unit = {}) = onMain { cancel(asks.keys + now.value.active.map { it.song.id }, told) }
+    fun cancelAll(told: (Boolean) -> Unit = {}) = onMain {
+        if (!released) cancel(asks.keys + now.value.active.map { it.song.id }, told)
+    }
 
     /** Has another go at the songs that couldn't be downloaded. */
     suspend fun retryFailed(onlyNetwork: Boolean = false): Asked? {
+        requireOpen()
         val failed = catalogue.state.value.failed.values.filter { !onlyNetwork || it.network }.map { it.song }
         // (And, asked for by hand, the downloads that need a fresh copy and have none coming.)
         val stale = if (onlyNetwork) emptyList() else catalogue.state.value.songs.values.filter { it.stale }.map { it.song }
@@ -757,10 +792,11 @@ class Downloads(
      * it was done, as for [cancel].
      */
     fun remove(ids: Collection<String>, told: (Boolean) -> Unit = {}) = onMain {
+        if (released) return@onMain
         val asked = ids.toSet()
         scope.launch(Dispatchers.Main.immediate) {
             val done = asking.withLock {
-                ready.await()
+                awaitReady()
                 onDisk { unwanted(asked) } && drop(asked)
             }
             told(done)
@@ -796,7 +832,7 @@ class Downloads(
      * letting go of what it was fetching first (a fetch being stopped can still be writing).
      */
     suspend fun removeAll(): Boolean = asking.withLock {
-        ready.await()
+        awaitReady()
         onDisk {}
         if (!::manager.isInitialized || released) return@withLock false
         // No cover is kept from here on, the requests for covers under way are cancelled,
@@ -839,8 +875,10 @@ class Downloads(
     /** The lists downloaded whole: fetches whatever they have gained (Windows'
      *  `sync_collections`). `fresh` gets a list as the server has it now, with its songs. */
     suspend fun topUp(fresh: suspend (DownloadedList) -> Pair<DownloadedList, List<Song>>?) {
+        requireOpen()
         if (reach.value.offline) return
         for (list in catalogue.state.value.collections) {
+            requireOpen()
             val (now, songs) = try {
                 fresh(list)
             } catch (_: org.medianexus.music.net.ApiError) {
@@ -872,7 +910,7 @@ class Downloads(
         // may have been cancelled or removed while this waited (everything written before
         // now has been, by then), and what was cancelled must not be put back.
         asking.withLock {
-            ready.await()
+            awaitReady()
             onDisk {}
             if (catalogue.collection(list.key) == null) return
             val missing = songs.filter { !catalogue.has(it.id) }
@@ -901,7 +939,7 @@ class Downloads(
     /** Repair earlier downloads on startup using the ordinary pinned-cover route.
      * The cover count can request Wi-Fi but never starts the download keeper. */
     private suspend fun backfillCovers() {
-        ready.await()
+        awaitReady()
         if (released || clearing) return
         val missing = withContext(disk) {
             val snapshot = catalogue.state.value
@@ -991,6 +1029,7 @@ class Downloads(
 
     private inner class Listener : DownloadManager.Listener {
         override fun onInitialized(downloadManager: DownloadManager) {
+            if (released) return
             // What was waiting when the app last stopped: its songs, from what they were asked
             // for with. And what a download cut short left in the folder (part files with no
             // download waiting) is cleared away.
@@ -1108,6 +1147,10 @@ class Downloads(
      */
     private fun publish(urgent: Boolean = true) {
         if (released) return
+        if (Looper.myLooper() != main.looper) {
+            main.post { publish(urgent) }
+            return
+        }
         if (!urgent) {
             if (publishPosted) return
             publishPosted = true
@@ -1256,27 +1299,38 @@ class Downloads(
         for (request in out) request.stop()
     }
 
+    /** The keeper's delayed retry reads this on main from the current account. */
+    internal fun keeperNeed(): Pair<Boolean, Boolean>? {
+        if (released || !initialized) return null
+        val busy = !reach.value.manual && manager.currentDownloads.any { !it.isTerminalState && it.state != Download.STATE_REMOVING }
+        return busy to settings.value.downloadWifiOnly
+    }
+
     /** The catalogue changed (a song arrived, was removed): published. */
     fun refresh() = onMain { publish() }
 
     /** The account has gone: its downloads stop here (they carry on when it is back). */
-    fun release() {
-        if (!releasing.compareAndSet(false, true)) return
-        onMain {
-            main.removeCallbacks(publishWork)
-            main.removeCallbacks(shownWork)
-            publishPosted = false
-            shownPosted = false
-            askingThere?.cancel()
-            coverBackfill?.cancel()
-            measuring?.cancel()
-            stopEverything()
-            unmetered.want(false)
-            ticking?.cancel()
-            if (::manager.isInitialized) manager.release()
-            route = http
-        }
+    fun release() = onMain {
+        if (released) return@onMain
+        released = true
+        main.removeCallbacks(publishWork)
+        main.removeCallbacks(shownWork)
+        publishPosted = false
+        shownPosted = false
+        askingThere?.cancel()
+        coverBackfill?.cancel()
+        measuring?.cancel()
+        stopEverything()
+        unmetered.want(false)
+        ticking?.cancel()
+        if (::manager.isInitialized) manager.release()
+        route = http
+        ready.complete(Unit)
+        releaseDone.complete(Unit)
     }
+
+    /** Waits for main to let go of the manager before the account is replaced. */
+    internal suspend fun awaitRelease() = releaseDone.await()
 
     // ---- The downloader ---------------------------------------------------------------------
 
@@ -1488,7 +1542,7 @@ class Downloads(
      * copy (so that the player may turn to the server's).
      */
     suspend fun demote(id: String, file: String, modified: Long, why: String, beyondThePhone: Boolean = false): Boolean = withContext(Dispatchers.Main.immediate) {
-        ready.await()
+        awaitReady()
         var already = false
         val entry = onDisk {
             val was = catalogue.entry(id)?.takeIf { it.file == file && (modified == 0L || it.modified == 0L || it.modified == modified) } ?: return@onDisk null
@@ -1516,7 +1570,7 @@ class Downloads(
      */
     fun notWhole(id: String) {
         scope.launch(Dispatchers.Main.immediate) {
-            ready.await()
+            awaitReady()
             val was = onDisk { catalogue.dropIfNotWhole(id) } ?: return@launch
             if (::manager.isInitialized && !released) manager.removeDownload(id)
             note("downloads: one marked whole was not (its file is not the length recorded): it is no longer a download")

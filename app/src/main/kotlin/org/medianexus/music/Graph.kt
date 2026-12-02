@@ -714,7 +714,9 @@ class Graph(
             accounts.state.collect { account ->
                 // Signed out (not "not yet read", at start-up, when the job may be what
                 // started the app): nothing of theirs is carried on, by job or service.
-                if (account == null && had) org.medianexus.music.downloads.DownloadKeeper.letGo(app)
+                if (account == null && had) kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                    if (accounts.state.value == null) org.medianexus.music.downloads.DownloadKeeper.letGo(app)
+                }
                 had = account != null
                 // What was found out about one account's server is not the next account's.
                 watch.reset()

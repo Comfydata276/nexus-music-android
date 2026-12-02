@@ -72,6 +72,10 @@ object DownloadKeeper {
      * No work: nothing is held up, and the job is let go.
      */
     fun update(context: Context, busy: Boolean, wifiOnly: Boolean) {
+        update(context, busy, wifiOnly) { context.applicationContext.graph.accounts.state.value?.downloads?.keeperNeed() }
+    }
+
+    internal fun update(context: Context, busy: Boolean, wifiOnly: Boolean, current: () -> Pair<Boolean, Boolean>?) {
         val app = context.applicationContext
         // Called whenever the downloads' state is published (twice a second while one is
         // arriving): only a change is acted on.
@@ -109,7 +113,10 @@ object DownloadKeeper {
             // (downloads that are only waiting publish nothing).
             wanted = null
             runCatching { app.graph.diagnostics.note("downloads: Android would not schedule the job that carries them on; asked again in a while") }
-            retry = Runnable { update(app, busy, wifiOnly) }.also { main.postDelayed(it, RETRY_MILLIS) }
+            retry = Runnable {
+                retry = null
+                current()?.let { (stillBusy, nowWifiOnly) -> update(app, stillBusy, nowWifiOnly, current) }
+            }.also { main.postDelayed(it, RETRY_MILLIS) }
         }
         if (Build.VERSION.SDK_INT < 34 && visible) DownloadsService.start(app)
     }

@@ -305,6 +305,11 @@ class Catalogue(
 
     fun entry(id: String): Downloaded? = now.value.songs[id]
 
+    /** Waits for any commit already taking place before deciding what Cancel can withdraw. */
+    internal fun notSaved(ids: List<String>): List<String> = synchronized(lock) {
+        ids.filter { songs[it]?.stale != false }
+    }
+
     /** The downloaded copy of a song, if there is one. */
     fun fileOf(id: String): File? = entry(id)?.let { File(dir, it.file) }
 

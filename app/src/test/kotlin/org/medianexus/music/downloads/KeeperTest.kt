@@ -51,20 +51,38 @@ class KeeperTest {
     }
 
     @Test
-    fun aScheduleAndroidRejectedIsAskedForAgain() {
-        // Android won't take the job.
+    fun aScheduleAndroidRejectedIsAskedForAgainUsingTheReplacementAccountsNetworkRule() {
         shadowOf(jobs).failOnJob(DownloadKeeper.JOB_ID)
-        DownloadKeeper.update(context, busy = true, wifiOnly = true)
+        var current = true to true
+        DownloadKeeper.update(context, busy = true, wifiOnly = true) { current }
         assertNull(jobs.getPendingJob(DownloadKeeper.JOB_ID))
-        // Still not, at the next look.
-        DownloadKeeper.update(context, busy = true, wifiOnly = true)
-        assertNull(jobs.getPendingJob(DownloadKeeper.JOB_ID))
-        // Now it will. Nothing about the downloads has changed (they are only waiting, and
-        // say nothing): it is asked for again in a while all the same.
-        // (The stand-in scheduler forgets which jobs it was told to refuse only when cleared.)
-        shadowOf(jobs).let { shadow -> (shadow.javaClass.getDeclaredField("jobsToFail").apply { isAccessible = true }.get(shadow) as MutableCollection<*>).clear() }
+        // The outgoing account used Wi-Fi only. The replacement uses any network and has
+        // work, but has not driven a keeper publication by the time the old retry is due.
+        current = true to false
+        allowSchedulingAgain()
         shadowOf(Looper.getMainLooper()).idleFor(31, TimeUnit.SECONDS)
-        assertNotNull(jobs.getPendingJob(DownloadKeeper.JOB_ID))
+        val retried = jobs.getPendingJob(DownloadKeeper.JOB_ID)
+        assertNotNull(retried)
+        assertFalse(retried!!.requiredNetwork!!.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+    }
+
+    @Test
+    fun theRejectedScheduleIsNotRetriedForAClosedAccount() {
+        shadowOf(jobs).failOnJob(DownloadKeeper.JOB_ID)
+        var current: Pair<Boolean, Boolean>? = true to true
+        DownloadKeeper.update(context, busy = true, wifiOnly = true) { current }
+        current = null
+        allowSchedulingAgain()
+        shadowOf(Looper.getMainLooper()).idleFor(31, TimeUnit.SECONDS)
+        assertNull(jobs.getPendingJob(DownloadKeeper.JOB_ID))
+    }
+
+    private fun allowSchedulingAgain() {
+        // The stand-in scheduler has no public way to undo a rejection.
+        shadowOf(jobs).let { shadow ->
+            val failures = shadow.javaClass.getDeclaredField("jobsToFail").apply { isAccessible = true }
+            (failures.get(shadow) as MutableCollection<*>).clear()
+        }
     }
 
     @Test

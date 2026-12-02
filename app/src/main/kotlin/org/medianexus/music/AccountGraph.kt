@@ -22,6 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.medianexus.music.downloads.Catalogue
 import org.medianexus.music.downloads.Downloads
+import org.medianexus.music.downloads.Held
 import org.medianexus.music.library.Availability
 import org.medianexus.music.library.Library
 import org.medianexus.music.library.Likes
@@ -733,7 +734,7 @@ class AccountGraph(
         // A downloaded song has its lyrics with no signal: fetched as it arrives, and for one
         // already on the phone, when the server can next be asked (as sparingly as downloads:
         // with Wi-Fi only on, on Wi-Fi).
-        downloads?.let {
+        downloads?.let { engine ->
             scope.launch {
                 val connection = combine(
                     reach.map { it.offline }.distinctUntilChanged(),
@@ -743,7 +744,9 @@ class AccountGraph(
                 val songs = catalogue.state.map { it.lyricsChange to it.ids }.distinctUntilChangedBy { it.first.revision }
                 combine(songs, connection) { downloaded, network -> downloaded to network }
                     .collect { (downloaded, network) ->
-                        lyrics.downloaded(downloaded.second, downloaded.first, network) {
+                        lyrics.downloaded(downloaded.second, downloaded.first, network, busy = {
+                            engine.state.value.let { it.busy && it.held == Held.NOTHING }
+                        }) {
                             !settings.value.downloadWifiOnly || wiring?.network?.value?.unmetered != false
                         }
                     }

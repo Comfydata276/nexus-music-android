@@ -101,6 +101,17 @@ class CarMixesTest {
     }
 
     @Test
+    fun theDownloadWatchersRecognizeOpenRangesOfDownloadsAndMixes() {
+        val list = CarNode.DownloadedList("playlist:some/list")
+        val mix = CarNode.Mix("rule:7")
+        val album = CarNode.Album("other")
+        val folders = listOf(list, CarNode.DownloadedSongs, CarNode.DownloadedAlbum("saved"), mix, album)
+        val asked = folders.flatMap { listOf(CarIds.format(it), CarIds.format(CarNode.Part(it, 200, 400))) }
+        assertEquals(asked.take(6), asked.filter(CarIds::downloadFolder))
+        assertEquals(asked.subList(6, 8), asked.filter { CarIds.mixFolder(it) == mix })
+    }
+
+    @Test
     fun offlineAMixListsWhatPlays() = runBlocking {
         offline = true
         val home = tree().children(CarNode.Home)!!

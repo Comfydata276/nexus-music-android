@@ -26,6 +26,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
@@ -398,6 +399,79 @@ class DownloadsTest {
         assertEquals(shown, engine.shown.value)
         engine.refresh()
         assertEquals("Urgent state reached the keeper after release", deliveries, kept.size)
+    }
+
+    @Test
+    fun offMainReleaseWaitsItsTurnWithAnInProgressPublication() {
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val name = "Closing during publication"
+        val observer = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.state.first { it.collections.any { list -> list.name == name } }
+            Thread { engine.release() }.apply { start(); join() }
+        }
+        try {
+            catalogue.keep(DownloadedList("playlist:p1", name))
+            engine.refresh()
+            assertTrue(observer.isCompleted)
+            assertEquals(name, engine.shown.value.collections.single().name)
+            val deliveries = kept.size
+            idle()
+            engine.refresh()
+            assertEquals(deliveries, kept.size)
+        } finally {
+            observer.cancel()
+        }
+    }
+
+    @Test
+    fun aDeferredPermissionAnswerCannotStartDownloadsForAClosedAccount() {
+        val account = pageAccount()
+        val engine = account.downloads!!
+        val song = song("s1")
+        try {
+            run { engine.download(emptyList()) }
+            val publication = engine.state.value
+            val keeperCalls = kept.size
+            // Account replacement can originate off the main looper.
+            Thread { account.close() }.apply { start(); join() }
+            idle()
+            val result = run { runCatching { DownloadPages.songs(context, account, listOf(song)) } }
+            assertTrue(result.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            assertTrue(catalogue.state.value.collections.isEmpty())
+            assertFalse(song.id in catalogue.wantedBesides(null))
+            assertEquals(publication, engine.state.value)
+            assertEquals(keeperCalls, kept.size)
+            assertTrue(asked.isEmpty())
+        } finally {
+            account.close()
+        }
+    }
+
+    @Test
+    fun cancelKeepsAListWhoseLastSongWasCommittedWhileMedia3StillShowsItPending() {
+        val engine = downloads()
+        val song = song("s1", 400_000)
+        val songs = listOf(song)
+        val list = list("playlist:p1", songs)
+        val held = gate(song.id)
+        run { engine.download(songs, list) }
+        reached(held)
+        // Hold Media3's transfer while committing the copy, to control the interval between
+        // the catalogue's mark and Media3's completion callback.
+        val saved = File(catalogue.dir, "s1.flac").apply { writeBytes(ByteArray(4)) }
+        assertTrue(catalogue.add(Downloaded(song, saved.name, saved.length(), 1, "flac")))
+        assertTrue(engine.state.value.active.any { it.song.id == song.id })
+
+        assertEquals(Downloads.Toggled.NothingToCancel, run { engine.toggle(list, songs, Downloads.ListIntent.CANCEL) })
+        assertEquals(Downloads.Toggled.NothingToCancel, run { engine.removeGroup(list.key, list.songs, cancelOnly = true) })
+        val replies = mutableListOf<Boolean>()
+        engine.cancel(list.songs) { replies += it }
+        engine.cancelAll { replies += it }
+        until("both cancels answered") { replies.size == 2 }
+        assertEquals(listOf(true, true), replies)
+        assertNotNull(catalogue.collection(list.key))
+        assertTrue(saved.isFile)
     }
 
     @Test

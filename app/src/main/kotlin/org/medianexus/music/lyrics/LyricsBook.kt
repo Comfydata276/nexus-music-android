@@ -6,11 +6,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.json.Json
@@ -90,11 +93,13 @@ class LyricsBook(
     private val shown = LinkedHashMap<String, MutableStateFlow<LyricsShown>>(16, 0.75f, true)
     private val asked = HashSet<String>()
     private var aheadJob: Job? = null
+    private val lookingUp = Mutex()
 
     private class LyricsWanted(
         val ids: Set<String>,
         val change: Catalogue.LyricsChange?,
         val network: Any,
+        val busy: () -> Boolean,
         val mayAsk: () -> Boolean,
     )
     @Volatile private var wanted: LyricsWanted? = null
@@ -102,7 +107,7 @@ class LyricsBook(
     private val working = AtomicBoolean()
     // Only the worker uses these. The data folder is read once per account.
     private var downloadedFiles: MutableSet<String>? = null
-    private val triedOnNetwork = HashSet<String>()
+    private val exhaustedOnNetwork = HashSet<String>()
 
     /**
      * What to show for a song: one result for it, which the view and fetching ahead both
@@ -128,7 +133,7 @@ class LyricsBook(
             if (had == null) flow.value = LyricsShown.None(offline = true)
             return
         }
-        runCatching { ask(id) }
+        runCatching { lookingUp.withLock { ask(id) } }
             .onSuccess { found(id, it) }
             // The server couldn't be asked: what's kept stays; with nothing kept, say so.
             .onFailure { if (had == null) flow.value = LyricsShown.None(offline = offline()) }
@@ -169,7 +174,7 @@ class LyricsBook(
                 }
                 if (offline() || !mayFetch(place)) continue
                 if (!synchronized(asked) { asked.add(id) }) continue
-                runCatching { ask(id) }.onSuccess { found(id, it) }
+                runCatching { lookingUp.withLock { ask(id) } }.onSuccess { found(id, it) }
             }
         }
     }
@@ -184,9 +189,10 @@ class LyricsBook(
         ids: Set<String>,
         change: Catalogue.LyricsChange? = null,
         network: Any = Any(),
+        busy: () -> Boolean = { false },
         mayAsk: () -> Boolean,
     ) {
-        wanted = LyricsWanted(ids, change, network, mayAsk)
+        wanted = LyricsWanted(ids, change, network, busy, mayAsk)
         workThroughDownloads()
     }
 
@@ -213,13 +219,13 @@ class LyricsBook(
         }.also { downloadedFiles = it }
         val change = next.change
         val earlier = before?.change
-        if (before?.network != next.network) triedOnNetwork.clear()
+        if (before?.network != next.network) exhaustedOnNetwork.clear()
         if (earlier == null || change == null || earlier.removedAt != change.removedAt) {
             val wantedFiles = next.ids.mapTo(HashSet(), ::fileName)
             withContext(io) {
                 files.removeAll { name -> name !in wantedFiles && File(dataDir, name).delete() }
             }
-            triedOnNetwork.retainAll(next.ids)
+            exhaustedOnNetwork.retainAll(next.ids)
         }
         if (before?.network == next.network && earlier != null && change != null) {
             if (earlier.revision == change.revision) return
@@ -236,25 +242,41 @@ class LyricsBook(
     private suspend fun obtain(id: String, files: MutableSet<String>) {
         val name = fileName(id)
         val demand = wanted ?: return
-        if (name in files || id !in demand.ids) return
-        val cached = withContext(io) { read(File(cacheDir, name)) }
-        val lyrics = if (cached != null) cached.lyrics else {
+        if (name in files || id !in demand.ids || id in exhaustedOnNetwork) return
+        // Let transfers and their disk work advance between background lyric lookups.
+        if (demand.busy()) delay(BURST_PAUSE_MS)
+        var found = withContext(io) { read(File(cacheDir, name)) }
+        val fromCache = found != null
+        for (backoff in RETRY_DELAYS_MS) {
+            if (backoff > 0) delay(backoff)
             val live = wanted ?: return
-            if (id !in live.ids || offline() || !live.mayAsk() || !triedOnNetwork.add(id)) return
-            try {
-                ask(id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
+            if (id !in live.ids || live.network != demand.network) return
+            if (found == null) {
+                try {
+                    found = lookingUp.withLock {
+                        val current = wanted ?: return
+                        if (id !in current.ids || current.network != live.network || offline() || !current.mayAsk()) return
+                        Kept(ask(id), 0)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
+            }
+            val lyrics = found.lyrics
+            val saved = withContext(io) {
+                if (wanted?.ids?.contains(id) != true || !write(File(dataDir, name), lyrics)) return@withContext false
+                if (!fromCache) write(File(cacheDir, name), lyrics)
+                true
+            }
+            if (saved) {
+                files += name
+                if (!fromCache) show(id, lyrics)
                 return
             }
         }
-        val saved = withContext(io) {
-            if (cached == null) write(File(cacheDir, name), lyrics)
-            wanted?.ids?.contains(id) == true && write(File(dataDir, name), lyrics)
-        }
-        if (saved) files += name
-        if (cached == null) show(id, lyrics)
+        exhaustedOnNetwork += id
     }
 
     // ---- On the disk (Windows' `kept` and `keep`) -----------------------------------------
@@ -268,9 +290,9 @@ class LyricsBook(
     /** Keeps what the server said of a song, that it has none included: in the cache, and
      *  with the downloads if the song is one. */
     fun keep(id: String, lyrics: Lyrics?) {
-        write(File(cacheDir, fileName(id)), lyrics)
         val downloaded = File(dataDir, fileName(id))
         if (downloaded.exists()) write(downloaded, lyrics)
+        write(File(cacheDir, fileName(id)), lyrics)
     }
 
     private fun read(file: File): Kept? = try {
@@ -293,6 +315,9 @@ class LyricsBook(
     companion object {
         /** A day: lyrics fetched ahead within it aren't fetched again. */
         const val FRESH_MS = 24 * 3600 * 1000L
+
+        private const val BURST_PAUSE_MS = 1_000L
+        private val RETRY_DELAYS_MS = longArrayOf(0, 1_000, 4_000)
 
         private val json = Json { ignoreUnknownKeys = true }
 
