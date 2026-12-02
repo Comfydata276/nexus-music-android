@@ -579,6 +579,52 @@ class LiveDriverTest {
         }
     }
 
+    /** P44 (C37's review: the driver's own backstop). A wake core leaves due at the very step
+     *  that produced it is driven once at once; left due again, it is held back 250 ms each
+     *  time and counted, never a spin on core's lock. Before, each was driven again at once. */
+    @Test
+    fun aWakeCoreLeavesDueAtItsOwnStepIsDrivenOnceAtOnceThenHeldBack() {
+        val worker = ScheduledThreadPoolExecutor(1)
+        val ticks = java.util.concurrent.atomic.AtomicInteger()
+        val held = java.util.concurrent.atomic.AtomicInteger()
+        val clock = { System.nanoTime() / 1_000_000 }
+        lateinit var live: LiveDriver
+        live = LiveDriver(
+            worker, uses::get, online = { true }, http = { error("Unexpected live opening") }, now = clock,
+            whenReadable = { it() }, grant = { null }, heldBack = { held.incrementAndGet() },
+            event = { event ->
+                // Core, each step, leaves its wake due at that very step.
+                if ("tick" in event) {
+                    ticks.incrementAndGet()
+                    val at = clock()
+                    live.apply(live.receive(buildJsonObject { put("next_ms", at) }, at))
+                }
+            },
+        )
+        try {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true), null)
+                val at = clock()
+                live.apply(live.receive(buildJsonObject { put("next_ms", at - 1_000) }, at))
+            }.get(5, TimeUnit.SECONDS)
+            Thread.sleep(1_100)
+            val driven = ticks.get()
+            assertTrue("driven at once, then about every 250 ms: $driven in 1.1 s, not a spin", driven in 3..7)
+            assertTrue("each held back is counted (${held.get()})", held.get() in driven - 2..driven)
+            // Ahead of its step again: when due, and the backstop lets go.
+            worker.submit {
+                val at = clock()
+                live.apply(live.receive(buildJsonObject { put("next_ms", at + 60_000) }, at))
+            }.get(5, TimeUnit.SECONDS)
+            val before = ticks.get()
+            Thread.sleep(400)
+            assertEquals(before, ticks.get())
+        } finally {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
+            worker.shutdownNow()
+        }
+    }
+
     @Test
     fun aDelayedOlderBlockCannotClearTheCurrentWake() {
         val worker = ScheduledThreadPoolExecutor(1)

@@ -236,6 +236,7 @@ class Graph(
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
             // (The account whose turn made it, by its folder: written there whoever is signed in.)
             refused = { line, person -> linkRefusals.record(line, person?.let(folders::of)) },
+            heldBack = { diagnostics.note(org.medianexus.music.nexus.PhoneLink.HELD_NOTE) },
             car = { car?.state?.value },
         )
     }
@@ -389,6 +390,7 @@ class Graph(
             clearRecentlyPlayed = { owner ->
                 if (nexus?.appSession?.value?.scope?.sameSession(owner) == true) accounts.state.value?.clearRecentlyPlayed(owner)
             },
+            noteLocal = { line -> diagnostics.note(line) },
             statsSignedIn = { signedIn ->
                 scope.launch {
                     if (resumed.value && interactive()) nexus?.listening?.prefetch(signedIn)

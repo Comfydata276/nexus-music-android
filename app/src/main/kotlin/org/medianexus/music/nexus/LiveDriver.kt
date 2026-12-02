@@ -76,7 +76,12 @@ internal class LiveDriver(
     private val oneHost: Boolean = false,
     /** The line client's status as shown, each time it is shown (one-host Settings' line). */
     private val shown: (String) -> Unit = {},
+    /** A wake left due was held back (P44): for Diagnostics' own log. */
+    private val heldBack: () -> Unit = {},
 ) {
+    /** The clock's backstop: a wake core leaves due at its own step is driven once at once, then
+     *  held back (P44; see [WakeBackstop]). */
+    private val backstop = WakeBackstop(heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
     private data class Policy(val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean)
@@ -248,16 +253,18 @@ internal class LiveDriver(
         if (attempt.route != use().route) attempt.line.cancel()
     }
 
-    data class Update(val sequence: Long, val wire: JsonObject)
+    /** A block core returned, numbered, and the line time of the step that produced it (`at`:
+     *  what its `next_ms` is judged against, P44). */
+    data class Update(val sequence: Long, val wire: JsonObject, val at: Long)
 
     /** Number a block when core returns it and cancel immediately, before any durable wait. */
-    fun receive(line: JsonObject): Update {
+    fun receive(line: JsonObject, at: Long = now()): Update {
         for (effect in effects(line)) {
             val id = effect.obj("cancel")?.obj("line") ?: continue
             id.text("line_generation")?.toULongOrNull()?.let { retiredThrough = maxOf(retiredThrough, it) }
             if (id == active?.id) retire()
         }
-        return Update(++updateSequence, line)
+        return Update(++updateSequence, line, at)
     }
 
     fun apply(update: Update) {
@@ -288,9 +295,10 @@ internal class LiveDriver(
         timer?.cancel(false)
         val deadline = (line["next_ms"] as? JsonPrimitive)?.longOrNull
         val scope = configured?.scope
+        if (deadline == null || scope == null) backstop.clear()
         timer = if (deadline == null || scope == null) null else worker.schedule({
             event(lineEvent("tick") { put("scope", scope.wire) })
-        }, (deadline - now()).coerceAtLeast(0), MILLISECONDS)
+        }, backstop.wait(deadline, update.at, now()), MILLISECONDS)
     }
 
     private fun open(effect: JsonObject) {

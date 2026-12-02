@@ -81,6 +81,8 @@ class Nexus internal constructor(
     private val statsSignedIn: (AppScope) -> Unit = {},
     /** One-host mode's line (design D2 5.6): the app's switch, as the link carries it. */
     private val oneHostLine: Boolean = phoneLink?.oneHost == true,
+    /** A line for Diagnostics' own log, kept on this phone (P44: the backstop's count). */
+    private val noteLocal: (String) -> Unit = {},
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -200,6 +202,7 @@ class Nexus internal constructor(
             whenReaderHasRoom = { resume -> phoneLink?.whenReaderHasRoom(resume) ?: resume() },
             oneHost = oneHostLine,
             shown = { phoneLink?.lineStatus(it) },
+            heldBack = { noteLocal(LINE_HELD_NOTE) },
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -441,7 +444,7 @@ class Nexus internal constructor(
             put("happened", buildJsonObject {
                 put("event", event)
                 put("given", given())
-                if (live != null) put("at_ms", elapsed())
+                if (live != null) put("at_ms", lineNow())
             })
         })
     }
@@ -513,9 +516,15 @@ class Nexus internal constructor(
         })
     }
 
+    /** The line time last handed to core (on the worker): a line block's `next_ms` is judged
+     *  against the step that produced it (P44, the line clock's backstop). */
+    private var lineAt = 0L
+
+    private fun lineNow(): Long = elapsed().also { lineAt = it }
+
     private fun tellLine(event: JsonObject) {
         if (machine == 0L || stopped.get() || criticalKeepFailed) return
-        applyOut(linkReduction { Core.nexusLineEvent(machine, event, elapsed(), given()) }, false, false)
+        applyOut(linkReduction { Core.nexusLineEvent(machine, event, lineNow(), given()) }, false, false)
     }
 
     /** Called on the worker while the transport is waiting at its write. The returned grant
@@ -525,9 +534,9 @@ class Nexus internal constructor(
         val app = liveApp?.takeIf { it.verified && !it.offline && it.scope.matchesKept(parts.saved) } ?: return null
         val line = permit["line"] as? JsonObject ?: return null
         if (line["account_generation"] != app.scope.wire["generation"]) return null
-        val out = linkReduction { Core.nexusLinePermit(machine, permit, elapsed()) }
+        val out = linkReduction { Core.nexusLinePermit(machine, permit, lineNow()) }
         (out["line"] as? JsonObject)?.let { line ->
-            live?.let { it.apply(it.receive(line)) }
+            live?.let { it.apply(it.receive(line, lineAt)) }
         }
         return out["line_send"] as? JsonObject
     }
@@ -745,7 +754,7 @@ class Nexus internal constructor(
     }
 
     private fun applyOut(out: JsonObject, atStart: Boolean, signOut: Boolean) {
-        val line = (out["line"] as? JsonObject)?.let { live?.receive(it) }
+        val line = (out["line"] as? JsonObject)?.let { live?.receive(it, lineAt) }
         val does = (out["do"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: run {
             lastFailure = IllegalStateException("The shared machine refused an event.")
             return
@@ -1197,6 +1206,8 @@ class Nexus internal constructor(
     internal companion object {
         /** How long sign-out and closing wait for "leaving" to be written (review MUST 4). */
         const val LEAVE_WITHIN_MS = 2_000L
+        /** Diagnostics' own note when the line clock's backstop held a wake back (P44). */
+        const val LINE_HELD_NOTE = "Nexus line: a wake core left due was held back 250 ms"
         private val SHARING_OWNER_KEYS = setOf("backend", "account", "restore")
         /** A number the machine wrote, handed back to it as a number. */
         fun number(text: String): JsonPrimitive = JsonPrimitive(text.toBigDecimal())
