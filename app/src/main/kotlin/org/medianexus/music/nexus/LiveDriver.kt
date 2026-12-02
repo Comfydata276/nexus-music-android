@@ -373,6 +373,7 @@ internal class LiveDriver(
             granted.text("body")
         }
         deadline?.cancel(false)
+        LinkTrace.stamp("line wrote $sent")
         val write = report?.obj("write") ?: return
         val reportPermit = write.obj("permit") ?: return
         when (sent) {
@@ -418,7 +419,10 @@ internal class LiveDriver(
 
         override fun opened(sample: SharingClock.Sample?) = read("upgraded", sample)
 
-        override fun text(text: String) = read("text") { put("body", text) }
+        override fun text(text: String) {
+            LinkTrace.stamp("line read ${text.length} ${text.take(48).replace('\n', ' ')}")
+            read("text") { put("body", text) }
+        }
 
         override fun rejected(status: Int, body: String) = terminal("rejected") {
             put("status", status)
@@ -442,6 +446,7 @@ internal class LiveDriver(
                         if (!received.isDone) {
                             val accepted = allowed(this)
                             if (accepted) {
+                                if (kind == "text") LinkTrace.stamp("line to core")
                                 event(scoped(kind, fields))
                                 if (sample != null && active === this) heardClock(scope, sample)
                                 whenReaderHasRoom { room.complete(Unit) }

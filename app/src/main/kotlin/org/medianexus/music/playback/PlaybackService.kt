@@ -2003,6 +2003,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            org.medianexus.music.nexus.LinkTrace.stamp("player playing=$isPlaying")
             if (isPlaying) graph.phoneLink?.wake() else linkSide?.interrupted()
             era?.account?.sharingQueue?.changed()
             if (isPlaying) listening.resumeAlreadySounded(entryOf(exo.currentMediaItem), exo.currentPosition)
@@ -2032,6 +2033,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            org.medianexus.music.nexus.LinkTrace.stamp("player item reason=$reason")
             linkSide?.playerChanged()
             // Another song: a try at the server put off for the last one is no longer wanted.
             if (waitingFor?.uid != player.queue.currentUid()) stopWaiting()

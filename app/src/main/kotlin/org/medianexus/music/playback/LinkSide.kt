@@ -367,8 +367,10 @@ internal class LinkSide(
         applying = true
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
+        val what = command.command["do"]?.jsonPrimitive?.contentOrNull
+        org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
         return try {
-            choice(command) { carryOut(command, songs) }
+            choice(command) { carryOut(command, songs) }.also { org.medianexus.music.nexus.LinkTrace.stamp("acted $what -> $it") }
         } finally {
             // What the command did is core's, a late event about it included.
             playerChanged()
