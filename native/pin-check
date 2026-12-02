@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Fails when the core commit Cargo.toml pins and the commit Cargo.lock resolves differ.
+#
+# Cargo builds the commit after `#` in Cargo.lock's source line for nexus-core, even with
+# --locked, when only the `rev` in Cargo.toml (or the lock's own `?rev=`) was changed by hand:
+# the build then quietly uses the old core (P43: a pin moved to 3ccc9d5 built b9aa855). Run by
+# native/build before every build of the app, and by scripts/check.
+#
+#   native/pin-check [native folder]
+set -euo pipefail
+dir="${1:-$(cd "$(dirname "$0")" && pwd)}"
+toml="$dir/Cargo.toml"
+lock="$dir/Cargo.lock"
+pinned="$(sed -n 's/^nexus-core *= *{.*rev *= *"\([0-9a-f]*\)".*/\1/p' "$toml")"
+source_line="$(awk '/^name = "nexus-core"$/ { found = 1; next } found && /^source = / { print; exit } /^\[\[package\]\]/ { found = 0 }' "$lock")"
+asked="$(printf '%s' "$source_line" | sed -n 's/.*?rev=\([0-9a-f]*\)#.*/\1/p')"
+resolved="$(printf '%s' "$source_line" | sed -n 's/.*#\([0-9a-f]*\)"$/\1/p')"
+if [ -z "$pinned" ]; then
+  # (Not a pinned git commit: a local core, NEXUS_CORE_LOCAL, has no commit to compare.)
+  exit 0
+fi
+if [ -z "$resolved" ] || [ "$pinned" != "$resolved" ] || [ "$pinned" != "$asked" ]; then
+  {
+    echo "native/pin-check: the core pinned and the core built differ."
+    echo "  native/Cargo.toml pins nexus-core at:         ${pinned:-?}"
+    echo "  native/Cargo.lock asks for (?rev=):            ${asked:-?}"
+    echo "  native/Cargo.lock resolves to (after #), built: ${resolved:-?}"
+    echo "  Let cargo write the lock again: scripts/dx native/build --relock"
+  } >&2
+  exit 1
+fi
