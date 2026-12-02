@@ -80,6 +80,10 @@ class StartCreditTest {
         server.answersById["getPlaylist p1"] = """"playlist":{"id":"p1","name":"First","songCount":4,"entry":[${songs("a")}]}"""
         server.start()
         server.signIn(app)
+        // (The car plays a list in the order chosen for it on the phone, since P37: never
+        // chosen, newest first, which with no dates here is a3 first. These tests are about
+        // a start's timing and tickets, so p1 is in its own order, a0 first, as they expect.)
+        app.graph.choose(org.medianexus.music.sync.Chosen.Did.Sort("playlist:p1", org.medianexus.music.library.ListView.OWN, false))
         shadowOf(app.packageManager).installPackage(PackageInfo().apply {
             packageName = "com.example.car"
             applicationInfo = ApplicationInfo().apply { packageName = "com.example.car"; uid = 10123 }
