@@ -139,7 +139,7 @@ fun DownloadsContent(titled: Boolean) {
                 // While anything is on its way, the batch, and the button cancels it all (as
                 // Windows' button does on its Downloads page).
                 download = if (!state.busy) null else DownloadButton(1, state.batchDone + state.batchFailed, state.batchTotal, state.progress) {
-                    account?.downloads?.cancelAll { done -> ui.toast(res.getString(if (done) R.string.downloads_cancelled else R.string.couldnt_cancel_downloads)) }
+                    ui.askCancelAllDownloads()
                 },
             )
         }
@@ -169,7 +169,7 @@ fun DownloadsContent(titled: Boolean) {
             item(key = "busy", contentType = "heading") {
                 Column(Modifier.fillMaxWidth()) {
                     ListHeading(stringResource(R.string.downloading_now), action = stringResource(R.string.cancel_all), onAction = {
-                        account?.downloads?.cancelAll { done -> ui.toast(res.getString(if (done) R.string.downloads_cancelled else R.string.couldnt_cancel_downloads)) }
+                        ui.askCancelAllDownloads()
                     })
                     BasicText(
                         held ?: res.getString(R.string.downloading_n_of, state.at, state.batchTotal),

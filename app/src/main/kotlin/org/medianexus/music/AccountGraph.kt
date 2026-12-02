@@ -48,6 +48,7 @@ internal data class SharingWiring(
  * What the app around an account gives it: the settings, where the app stands with the
  * server, and what downloads need of Android. Null in tests that need none of it.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class AccountWiring(
     val settings: StateFlow<Settings>,
     val reach: StateFlow<Reach>,
@@ -75,6 +76,7 @@ class AccountWiring(
     /** What songs are streamed as (the app's one place for it). Null: by these settings
      *  alone (tests). */
     val quality: org.medianexus.music.playback.StreamQuality? = null,
+    val cacheDatabase: androidx.media3.database.DatabaseProvider? = null,
 ) {
     internal var sharing: SharingWiring? = null
 }
@@ -85,6 +87,7 @@ class AccountWiring(
  * its saved queue. Made when someone signs in (or the saved sign-in is read at start-up) and
  * closed when they sign out, so nothing of one account is ever shown to another.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class AccountGraph(
     val account: Account,
     val api: Subsonic,
@@ -602,11 +605,32 @@ class AccountGraph(
         }
     }
 
-    /** Where kept songs go. Opened by the playback service, which owns them. */
+    /** Where kept songs go, shared between playback and Storage. */
     val keptSongsDir = File(account.dirs.cache, "songs")
 
     /** Which kept songs are kept whole (see [KeptIndex]): beside them, not inside. */
     val keptIndex = KeptIndex(File(account.dirs.cache, "kept.json"), scope, io)
+
+    internal val keptSongs = wiring?.cacheDatabase?.let { database ->
+        org.medianexus.music.store.KeptSongs(
+            keptSongsDir, database,
+            limitBytes = { settings.value.cacheLimitMb * 1024L * 1024L },
+            opened = { cache -> keptIndex.reconcile(org.medianexus.music.store.WholeMark.wholeKeys(cache)) { key ->
+                org.medianexus.music.net.Song(id = org.medianexus.music.playback.PlaybackService.songIdOfKey(key))
+            } },
+            removed = keptIndex::gone,
+        )
+    }
+
+    internal suspend fun browsingCacheBytes(): Long? {
+        val pages = pages.bytes() ?: return null
+        return covers.bytes()?.let { pages + it }
+    }
+
+    internal suspend fun clearBrowsingCache(): Boolean {
+        val pagesCleared = pages.clearPages()
+        return covers.clearCovers() && pagesCleared
+    }
 
     /** Each kept song's cover, kept with it (P36). */
     val keptCovers = org.medianexus.music.store.KeptCovers(keptIndex, covers, scope)
@@ -884,6 +908,7 @@ class AccountGraph(
         synchronized(going) { gone = true }
         if (requestsPagesDelegate.isInitialized()) requestsPages?.close()
         downloads?.release()
+        keptSongs?.close()
         // Everything it holds written, then the file let go for whoever opens it next.
         val closing = playLog.close()
         scope.cancel()

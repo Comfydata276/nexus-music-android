@@ -19,8 +19,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.medianexus.music.R
-import kotlinx.coroutines.launch
-import org.medianexus.music.downloads.DownloadPages
 import org.medianexus.music.downloads.DownloadedViews
 import org.medianexus.music.downloads.Downloads
 import org.medianexus.music.net.Song
@@ -37,7 +35,6 @@ import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.songCount
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
-import org.medianexus.music.ui.shell.Sheet
 import org.medianexus.music.ui.shell.SongMenu
 import org.medianexus.music.ui.shell.likedSongs
 import org.medianexus.music.ui.shell.sidewaysPhone
@@ -146,15 +143,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 // (`Downloads.removeGroup`): a song another downloaded list still needs
                 // stays, and that list stays downloaded whole.
                 download = DownloadButton(if (now.state == 1) 1 else 2, now.done, now.total, now.progress) {
-                    val account = ui.account ?: return@DownloadButton
-                    val shown = songs.map { it.id }
-                    // What was offered is what is done, to every song of the group, arrived
-                    // or not: a Cancel stops what is on its way; a Remove takes it all.
-                    val go = { cancelOnly: Boolean ->
-                        account.scope.launch { DownloadPages.removeGroup(context, account, route.list, shown, cancelOnly)?.let(ui::toast) }
-                        Unit
-                    }
-                    if (now.state == 1) go(true) else ui.sheet = Sheet.RemoveList(name, hero.cover) { go(false) }
+                    ui.changeGroupDownloads(context, route.list, songs.map { it.id }, cancelOnly = now.state == 1)
                 },
             )
         }

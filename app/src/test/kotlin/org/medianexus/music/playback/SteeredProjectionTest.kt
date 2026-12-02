@@ -43,6 +43,18 @@ class SteeredProjectionTest {
     }
 
     @Test
+    fun aClearQuestionSurvivesViewRefreshAndChecksThePeerAndQueueRevision() {
+        val asked = requireNotNull(Steered.read(view(stale = false)))
+        val refreshed = asked.copy(handle = 2, positionMs = 2_300)
+        assertTrue(asked.sameQueueAs(refreshed))
+        assertFalse(asked.sameQueueAs(refreshed.copy(queueNumber = 43)))
+        assertFalse(asked.sameQueueAs(refreshed.copy(generation = 14)))
+        val otherPeer = JsonObject(mapOf("device" to JsonPrimitive(3), "place" to JsonPrimitive(1)))
+        assertFalse(asked.sameQueueAs(refreshed.copy(peer = otherPeer)))
+        assertFalse(asked.sameQueueAs(refreshed.copy(peer = null)))
+    }
+
+    @Test
     fun audioProofAndMedia3AcknowledgementsDoNotOvertakeAnAcceptedStart() {
         val loaded = LinkSide.Gate(
             serviceRevision = 3, intent = 4, whole = 5, queueRevision = 6, current = 7,
@@ -93,6 +105,6 @@ class SteeredProjectionTest {
 
     private fun view(stale: Boolean): JsonObject = Json.decodeFromString(
         JsonObject.serializer(),
-        """{"handle":1,"position_ms":1200,"view":{"against":{"at":{"generation":13},"queue_number":42},"stale":$stale,"pending":true,"confirmed_playing":false,"can_set_volume":true,"player":{"playing":true,"full":{"volume":0.5,"queue":[]}}}}""",
+        """{"handle":1,"position_ms":1200,"view":{"peer":{"device":2,"place":1},"against":{"at":{"generation":13},"queue_number":42},"stale":$stale,"pending":true,"confirmed_playing":false,"can_set_volume":true,"player":{"playing":true,"full":{"volume":0.5,"queue":[]}}}}""",
     )
 }

@@ -69,6 +69,15 @@ enum class Held {
     ANDROID,
 }
 
+/** The files, transfers and collection wishes affected by a download action. */
+internal data class DownloadImpact(
+    val songs: Int = 0,
+    val bytes: Long = 0,
+    val pending: Int = 0,
+    val collections: Set<String> = emptySet(),
+    val otherFiles: Boolean = false,
+)
+
 /**
  * Everything about one account's downloads, at one moment, for the screens and the car: what
  * is downloaded, what is on its way and how far it has got, what failed and why, the lists
@@ -95,6 +104,8 @@ data class DownloadsState(
     val occupied: Long = -1,
     /** Media3 can be idle while a failure is still being recorded. */
     val recordingFailures: Boolean = false,
+    /** Whether the last measurement found data besides the catalogue's permanent files. */
+    val hasRemovableFiles: Boolean = false,
 ) {
     private val activeById: Map<String, Active> by lazy { active.associateBy { it.song.id } }
     private val failedById: Map<String, Failed> by lazy { failed.associateBy { it.song.id } }
@@ -632,10 +643,17 @@ class Downloads(
      * album removed with one of its ten songs arrived lost that one, and the other nine
      * went on arriving, for a list that had just been forgotten.)
      */
-    suspend fun removeGroup(key: String, shown: List<String>, cancelOnly: Boolean = false): Toggled = asking.withLock {
+    suspend fun removeGroup(
+        key: String,
+        shown: List<String>,
+        cancelOnly: Boolean = false,
+        membersCaptured: Boolean = false,
+    ): Toggled = asking.withLock {
         awaitReady()
         onDisk {}
-        withdrawGroup(key, shown, cancelOnly)
+        // A question already expanded the group. Songs added since then were outside it.
+        if (membersCaptured && !cancelOnly) withdraw(key, shown, files = true)
+        else withdrawGroup(key, shown, cancelOnly)
     }
 
     /** [removeGroup], and a list's own button ([toggle]): under [asking]. */
@@ -650,7 +668,7 @@ class Downloads(
      * recorded; an album that is no such list is every song of that album that is
      * downloaded or on its way; and whatever the page showed of it besides.
      */
-    private fun membersOf(key: String, shown: List<String>): List<String> {
+    internal fun membersOf(key: String, shown: List<String>): List<String> {
         val out = LinkedHashSet<String>(shown)
         catalogue.collection(key)?.let { out += it.songs }
         if (key.startsWith("album:")) {
@@ -769,10 +787,48 @@ class Downloads(
         publish()
     }
 
+    /** Main thread. Includes new asks and skips copies already committed to the catalogue. */
+    internal fun pendingIds(): Set<String> {
+        if (closing) return emptySet()
+        val saved = catalogue.state.value.songs
+        return asks.keys.filterTo(LinkedHashSet()) { saved[it]?.stale != false }
+    }
+
+    internal fun pendingCount(): Int = pendingIds().size
+
+    internal fun allImpact(): DownloadImpact {
+        val data = catalogue.state.value
+        val pending = pendingIds()
+        return DownloadImpact(data.songs.size, data.songs.values.sumOf { it.bytes }, pending.size,
+            data.collections.mapTo(HashSet()) { it.key }, data.failed.isNotEmpty() || now.value.hasRemovableFiles)
+    }
+
+    internal fun selectionImpact(ids: Set<String>, files: Boolean): DownloadImpact {
+        val data = catalogue.state.value
+        val copies = if (files) ids.mapNotNull(data.songs::get) else emptyList()
+        return DownloadImpact(copies.size, copies.sumOf { it.bytes }, pendingIds().count { it in ids },
+            data.collections.filter { list -> list.songs.any { it in ids } }.mapTo(HashSet()) { it.key })
+    }
+
+    internal fun cancelAllImpact(captured: Set<String> = pendingIds()): DownloadImpact = selectionImpact(captured, files = false)
+
+    internal fun groupRemovalImpact(key: String, captured: List<String>): DownloadImpact {
+        val kept = catalogue.collection(key) != null
+        val members = captured.toSet()
+        // withdraw first forgets the group, or takes its individual wishes away for an
+        // unkept album. Preview the same remaining wishes without changing the catalogue.
+        val others = catalogue.wantedBesides(key, if (kept) emptySet() else members)
+        val affected = members - others
+        val data = catalogue.state.value
+        val copies = affected.mapNotNull(data.songs::get)
+        return DownloadImpact(copies.size, copies.sumOf { it.bytes }, pendingIds().count { it in affected },
+            if (kept) setOf(key) else emptySet())
+    }
+
     /** Stops everything on its way, waiting or part-way, as [cancel] does: the lists those
      *  songs were for are no longer kept whole, so nothing fetches them again. */
-    fun cancelAll(told: (Boolean) -> Unit = {}) = onMain {
-        if (!closing) cancel(asks.keys + now.value.active.map { it.song.id }, told)
+    fun cancelAll(captured: Set<String>? = null, told: (Boolean) -> Unit = {}) = onMain {
+        if (!closing) cancel(captured ?: pendingIds(), told)
     }
 
     /** Has another go at the songs that couldn't be downloaded. */
@@ -1194,6 +1250,7 @@ class Downloads(
             settled = initialized,
             occupied = occupied,
             recordingFailures = recordingFailures > 0,
+            hasRemovableFiles = hasRemovableFiles,
         )
         val before = now.value
         val browseChanged = liveBrowseRevision != snapshot.browseRevision
@@ -1257,6 +1314,7 @@ class Downloads(
 
     /** Everything in the downloads folder, as last added up (see [DownloadsState.occupied]). */
     private var occupied = -1L
+    private var hasRemovableFiles = false
     private var measuring: Job? = null
     private var measureAgain = false
 
@@ -1281,12 +1339,14 @@ class Downloads(
         measuring = scope.launch(Dispatchers.IO) {
             if (wait > 0) delay(wait)
             val total = runCatching { catalogue.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(-1L)
+            val removable = catalogue.hasRemovableFiles()
             withContext(Dispatchers.Main.immediate) {
                 if (closing) return@withContext
                 lastMeasured = android.os.SystemClock.uptimeMillis()
                 measuring = null
-                if (total >= 0 && total != occupied) {
+                if (total >= 0 && (total != occupied || removable != hasRemovableFiles)) {
                     occupied = total
+                    hasRemovableFiles = removable
                     publish(urgent = false)
                 }
                 if (measureAgain) {

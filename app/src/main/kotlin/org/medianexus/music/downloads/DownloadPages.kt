@@ -33,40 +33,46 @@ object DownloadPages {
         }
     }
 
-    /** Applies the action from the page. The debug control has no drawn page. */
-    suspend fun toggle(context: Context, account: AccountGraph, key: String, intent: Downloads.ListIntent? = null): String? {
+    /** Starts a list's downloads. Removal and cancellation have their own confirmed path. */
+    suspend fun startGroup(context: Context, account: AccountGraph, key: String): String? {
         val downloads = account.downloads ?: return null
         val (list, songs) = listFor(account, key, context.getString(R.string.liked_songs)) ?: return context.getString(R.string.cant_reach_server)
-        val action = intent ?: when (org.medianexus.music.ui.downloads.ListDownload.of(downloads.state.value, songs.mapTo(HashSet()) { it.id }, key).state) {
-            1 -> Downloads.ListIntent.CANCEL
-            2 -> Downloads.ListIntent.REMOVE
-            else -> Downloads.ListIntent.DOWNLOAD
-        }
-        return when (val done = withContext(Dispatchers.Main.immediate) { downloads.toggle(list, songs, action) }) {
-            Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
-            Downloads.Toggled.NothingToCancel -> context.getString(R.string.nothing_left_to_cancel)
-            Downloads.Toggled.Removed -> context.getString(R.string.removed_from_downloads)
-            Downloads.Toggled.RemoveIncomplete -> context.getString(R.string.download_remove_incomplete)
-            Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
-            Downloads.Toggled.Failed -> context.getString(if (action == Downloads.ListIntent.CANCEL) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)
-            is Downloads.Toggled.Asked -> said(context, done.asked)
-        }
+        return said(context, withContext(Dispatchers.Main.immediate) { downloads.download(songs, list) })
+    }
+
+    /** A library list's Cancel still checks that the list is kept whole. */
+    suspend fun cancelGroup(context: Context, account: AccountGraph, key: String): String? {
+        val downloads = account.downloads ?: return null
+        val (list, songs) = listFor(account, key, context.getString(R.string.liked_songs)) ?: return context.getString(R.string.cant_reach_server)
+        val done = withContext(Dispatchers.Main.immediate) { downloads.toggle(list, songs, Downloads.ListIntent.CANCEL) }
+        return said(context, done, cancelOnly = true)
     }
 
     /** A group's button on the Downloads page (an album, a playlist, Liked songs, with the
      *  songs shown): removed, all of it, arrived or not; or, with `cancelOnly` (what the
      *  button offers while what is shown is itself on its way), what is on its way stopped.
      *  And what to say. */
-    suspend fun removeGroup(context: Context, account: AccountGraph, key: String, shown: List<String>, cancelOnly: Boolean = false): String? {
+    suspend fun removeGroup(
+        context: Context,
+        account: AccountGraph,
+        key: String,
+        shown: List<String>,
+        cancelOnly: Boolean = false,
+        membersCaptured: Boolean = false,
+    ): String? {
         val downloads = account.downloads ?: return null
-        return when (withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly) }) {
-            Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
-            Downloads.Toggled.NothingToCancel -> context.getString(R.string.nothing_left_to_cancel)
-            Downloads.Toggled.RemoveIncomplete -> context.getString(R.string.download_remove_incomplete)
-            Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
-            Downloads.Toggled.Failed -> context.getString(if (cancelOnly) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)
-            else -> context.getString(R.string.removed_from_downloads)
-        }
+        val done = withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly, membersCaptured) }
+        return said(context, done, cancelOnly)
+    }
+
+    private fun said(context: Context, done: Downloads.Toggled, cancelOnly: Boolean): String = when (done) {
+        Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
+        Downloads.Toggled.NothingToCancel -> context.getString(R.string.nothing_left_to_cancel)
+        Downloads.Toggled.Removed -> context.getString(R.string.removed_from_downloads)
+        Downloads.Toggled.RemoveIncomplete -> context.getString(R.string.download_remove_incomplete)
+        Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
+        Downloads.Toggled.Failed -> context.getString(if (cancelOnly) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)
+        is Downloads.Toggled.Asked -> said(context, done.asked)
     }
 
     /** Songs on their own (a song's menu). */

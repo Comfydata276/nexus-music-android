@@ -1193,6 +1193,10 @@ class DownloadsTest {
         run { engine.download(listOf(s3), own = true) }
         until("all three") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         assertEquals(listOf("s1", "s2", "s3"), DownloadedViews.album(engine.state.value, "al-1")!!.songs.map { it.id })
+        // The same membership and surviving wishes drive the words and the deletion.
+        val remove = engine.groupRemovalImpact("album:al-1", listOf("s1", "s2", "s3"))
+        assertEquals(DownloadImpact(songs = 1, bytes = catalogue.entry("s3")!!.bytes), remove)
+        assertEquals(3, engine.state.value.downloaded.size)
         // The album's button on the Downloads page: Remove from downloads.
         assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup("album:al-1", listOf("s1", "s2", "s3")) })
         until("s3 gone") { !catalogue.has("s3") }
@@ -1207,6 +1211,67 @@ class DownloadsTest {
         // Asked again, there is nothing of the album's own to remove, and it says so.
         assertEquals(Downloads.Toggled.HeldElsewhere, run { engine.removeGroup("album:al-1", listOf("s1", "s2")) })
         assertTrue(catalogue.has("s1") && catalogue.has("s2"))
+    }
+
+    @Test
+    fun confirmingSelectionRemovesOnlyTheIdsNamedWhenItOpened() {
+        val engine = downloads()
+        until("ready") { engine.state.value.settled }
+        run { engine.download(listOf(song("s1"), song("s2")), own = true) }
+        until("both arrived") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
+        val selected = mutableSetOf("s1")
+        val questions = org.medianexus.music.ui.shell.Confirmations()
+        assertTrue(org.medianexus.music.ui.downloads.askSelectedDownloadRemoval(
+            selected,
+            { engine.selectionImpact(it, files = true) },
+            { words, deed -> questions.ask(words, deed = deed) },
+            { ids -> engine.remove(ids) },
+        ))
+        selected.clear()
+        selected += "s2"
+        assertTrue(catalogue.has("s1") && catalogue.has("s2"))
+        questions.answer(checkNotNull(questions.pending), true)
+        until("named copy gone") { !catalogue.has("s1") }
+        assertTrue(catalogue.has("s2") && catalogue.fileOf("s2")!!.isFile)
+    }
+
+    @Test
+    fun confirmingCancelAllStopsThePendingSongsNamedInTheQuestion() {
+        val first = gate("s1")
+        val second = gate("s2")
+        val engine = downloads()
+        run { engine.download(listOf(song("s1", 400_000))) }
+        reached(first)
+        val captured = engine.pendingIds()
+        assertEquals(setOf("s1"), captured)
+        assertEquals(1, engine.cancelAllImpact(captured).pending)
+        run { engine.download(listOf(song("s2", 400_000))) }
+        reached(second)
+
+        var done: Boolean? = null
+        engine.cancelAll(captured) { done = it }
+        until("the confirmed cancel was recorded") { done != null }
+        assertEquals(true, done)
+        assertEquals(setOf("s2"), engine.pendingIds())
+        assertGoneForGood(engine, listOf("s1"))
+        assertTrue(catalogue.has("s2"))
+    }
+
+    @Test
+    fun confirmingGroupRemovalLeavesASongAddedAfterTheQuestion() {
+        val engine = downloads()
+        until("ready") { engine.state.value.settled }
+        run { engine.download(listOf(song("s1")), own = true) }
+        until("first arrived") { engine.state.value.downloaded.size == 1 && !engine.state.value.busy }
+        val captured = engine.membersOf("album:al-1", listOf("s1"))
+        assertEquals(listOf("s1"), captured)
+        run { engine.download(listOf(song("s2")), own = true) }
+        until("second arrived") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
+        assertEquals(Downloads.Toggled.Removed, run {
+            engine.removeGroup("album:al-1", captured, membersCaptured = true)
+        })
+        until("named copy gone") { !catalogue.has("s1") }
+        assertTrue(catalogue.has("s2") && catalogue.fileOf("s2")!!.isFile)
     }
 
     // ---- A group action covers every member, and fails if it can't be recorded (offline hardening 3, item 4)
@@ -1324,6 +1389,9 @@ class DownloadsTest {
         run { engine.toggle(list("album:al-1", songs), songs, Downloads.ListIntent.DOWNLOAD) }
         reached(*gates.toTypedArray())
         until("one arrived") { engine.state.value.downloaded.size == 1 && engine.state.value.active.size == 2 }
+        val stop = engine.cancelAllImpact()
+        assertEquals(DownloadImpact(pending = 2, collections = setOf("album:al-1")), stop)
+        assertEquals(2, engine.state.value.active.size)
         // (What the page's button offers while a song it shows is itself on its way.)
         assertEquals(Downloads.Toggled.Cancelled, run { engine.removeGroup("album:al-1", listOf("s1"), cancelOnly = true) })
         assertGoneForGood(engine, listOf("s2", "s3"))

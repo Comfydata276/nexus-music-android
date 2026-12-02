@@ -401,9 +401,12 @@ class Catalogue(
      * themselves, and those of every other list downloaded whole. A song's file stays while
      * it is one of these.
      */
-    fun wantedBesides(except: String?): Set<String> = synchronized(lock) {
+    fun wantedBesides(except: String?, withoutSingles: Set<String> = emptySet()): Set<String> = synchronized(lock) {
         val out = HashSet<String>()
-        for ((key, list) in lists) if (key != except) out += list.songs
+        for ((key, list) in lists) {
+            if (key == except) continue
+            if (key == SINGLES) list.songs.filterNotTo(out) { it in withoutSingles } else out += list.songs
+        }
         out
     }
 
@@ -542,6 +545,10 @@ class Catalogue(
         publish(removedSongs = was.isNotEmpty())
         if (left.isNotEmpty()) note("downloads: ${left.size} of the files in the downloads' folder could not be removed")
         left.isEmpty()
+    }
+
+    internal fun hasRemovableFiles(): Boolean = synchronized(lock) {
+        leftAfterClear().any { it.isFile || it.walkTopDown().any(File::isFile) }
     }
 
     /** What is in the folder that a clear should have taken. */

@@ -1,5 +1,6 @@
 package org.medianexus.music.ui.lists
 
+import org.medianexus.music.ui.downloads.changeGroupDownloads
 import org.medianexus.music.ui.parts.FastScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -217,21 +218,14 @@ fun SongListPage(
                             state = now.state, done = now.done, total = now.total, progress = now.progress,
                             onClick = {
                                 val account = ui.account ?: return@DownloadButton
-                                val intent = when (now.state) {
-                                    1 -> org.medianexus.music.downloads.Downloads.ListIntent.CANCEL
-                                    2 -> org.medianexus.music.downloads.Downloads.ListIntent.REMOVE
-                                    else -> org.medianexus.music.downloads.Downloads.ListIntent.DOWNLOAD
-                                }
-                                val go = { scope.launch { org.medianexus.music.downloads.DownloadPages.toggle(android, account, key, intent)?.let(ui::toast) }; Unit }
+                                val start = { scope.launch { org.medianexus.music.downloads.DownloadPages.startGroup(android, account, key)?.let(ui::toast) }; Unit }
                                 when {
                                     onDownload != null -> onDownload(now)
-                                    // All of it downloaded: what the button offers, not done
-                                    // at once (a thumb brushes it more easily than a pointer).
-                                    now.state == 2 -> ui.sheet = org.medianexus.music.ui.shell.Sheet.RemoveList(hero.title, hero.cover, go)
-                                    now.state == 1 -> go()
-                                    // The first download asks for the notification it shows
-                                    // progress in.
-                                    else -> ui.askToDownload(go)
+                                    now.state == 1 -> scope.launch {
+                                        org.medianexus.music.downloads.DownloadPages.cancelGroup(android, account, key)?.let(ui::toast)
+                                    }
+                                    now.state == 2 -> ui.changeGroupDownloads(android, key, songs.map { it.id }, cancelOnly = false)
+                                    else -> ui.askToDownload(start)
                                 }
                             },
                         )

@@ -40,8 +40,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
-import org.medianexus.music.ui.parts.Cover
-import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.theme.Theme
@@ -50,7 +48,6 @@ import org.medianexus.music.ui.theme.Theme
 sealed interface Sheet {
     /** A list's download button, with all of it downloaded: what it offers (Windows' button
      *  removes at once; a phone's is easy to brush, so it offers first). */
-    data class RemoveList(val title: String, val cover: String, val onRemove: () -> Unit) : Sheet
 
     /** Where the app stands with the server, and the way out. */
     data object Offline : Sheet
@@ -99,18 +96,6 @@ fun SheetHost(sheet: Sheet, onClose: () -> Unit) {
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
             when (sheet) {
-                is Sheet.RemoveList -> {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Cover(sheet.cover, Modifier.size(48.dp), CoverShape.ROW, R.drawable.ic_list_music)
-                        BasicText(sheet.title, Modifier.weight(1f).semantics { heading() }, style = Theme.type.rowTitle.copy(color = colors.text), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                    Rule()
-                    Entry(R.drawable.ic_circle_arrow_down, stringResource(R.string.remove_from_downloads)) { choose(sheet.onRemove) }
-                }
                 Sheet.Offline -> {
                     val ui = LocalUi.current
                     val reach = org.medianexus.music.ui.downloads.reachNow()

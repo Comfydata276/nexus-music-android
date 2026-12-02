@@ -1,5 +1,6 @@
 package org.medianexus.music.ui.lists
 
+import org.medianexus.music.ui.downloads.askSelectedDownloads
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -167,7 +168,7 @@ private fun Ui.openSelectionMenu(selection: Selection, songs: List<Song>, inPlay
                 }
             }
             if (saved.isNotEmpty()) Entry(R.drawable.ic_circle_arrow_down, stringResource(R.string.remove_downloads)) {
-                done { downloads.remove(saved.map { it.id }) { ok -> ui.toast(res.getString(if (ok) R.string.downloads_removed else R.string.couldnt_change_downloads)) } }
+                choose { ui.askSelectedDownloads(saved.mapTo(HashSet()) { it.id }, selection::clear) }
             }
         }
         if (inPlaylist != null) {

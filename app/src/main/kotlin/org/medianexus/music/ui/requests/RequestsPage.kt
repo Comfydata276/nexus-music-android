@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.requests
 
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.ask
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -131,10 +133,12 @@ fun RequestsPage() {
     // A take-off acts on the row as it was shown: its own entry, and the number of the
     // connection the list was found under then, fixed as the row is drawn, so a menu opened
     // before a reconnect or a new key can't carry the new connection's number when chosen.
-    fun takeOff(album: Pending, under: Long) = asker.takeOff(album, under = under) { done ->
-        if (done) {
-            taken += album.id
-            model.again()
+    fun takeOff(album: Pending, under: Long) = ui.ask(ConfirmWords.request(album.title)) {
+        asker.takeOff(album, under = under) { done ->
+            if (done) {
+                taken += album.id
+                model.again()
+            }
         }
     }
 
