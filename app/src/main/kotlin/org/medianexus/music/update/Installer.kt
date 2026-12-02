@@ -88,11 +88,17 @@ class Installer(private val context: Context, private val gate: InstallGate = In
     /** This app's sessions Android holds now (their numbers). */
     fun sessions(): List<Int> = context.packageManager.packageInstaller.mySessions.map { it.sessionId }
 
-    /** Abandons session `id` where Android allows it; whether Android still holds it after. */
+    /** Abandons session `id` where Android allows it; whether Android still holds it after.
+     *  (Android lets a session waiting for the person's tap go a moment after it is asked: on
+     *  Android 17 its answer, "cancelled", came within half a second. Asked for up to a second.) */
     fun abandon(id: Int): Boolean {
         val installer = context.packageManager.packageInstaller
         runCatching { installer.abandonSession(id) }
-        return runCatching { installer.getSessionInfo(id) != null }.getOrDefault(true)
+        repeat(10) {
+            if (runCatching { installer.getSessionInfo(id) == null }.getOrDefault(false)) return false
+            Thread.sleep(100)
+        }
+        return true
     }
 
     companion object {
