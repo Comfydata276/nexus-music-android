@@ -1,5 +1,8 @@
 package org.medianexus.music.ui.settings
 
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.ask
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -333,6 +336,7 @@ private fun PresetSheet(graph: Graph, settings: Settings, curve: EqCurve, onClos
     var naming by remember { mutableStateOf(false) }
     val name: TextFieldState = rememberTextFieldState()
     val builtIn = PRESET_NAMES.map { stringResource(it) }
+    val ui = LocalUi.current
     fun close(then: () -> Unit = {}) {
         then()
         scope.launch { state.hide() }.invokeOnCompletion { onClose() }
@@ -354,14 +358,21 @@ private fun PresetSheet(graph: Graph, settings: Settings, curve: EqCurve, onClos
                         TextButton(stringResource(R.string.cancel), onClick = { close() })
                         TextButton(stringResource(R.string.save_preset), primary = true, onClick = {
                             val chosen = name.text.toString().trim()
-                            close {
-                                when {
-                                    chosen.isEmpty() -> {}
-                                    chosen in builtIn -> toast(R.string.preset_name_taken to arrayOf())
-                                    else -> {
-                                        graph.settings.update { s -> s.copy(eqSaved = s.eqSaved.filter { it.name != chosen } + SavedCurve(chosen, s.eqGains)) }
-                                        toast(R.string.preset_saved to arrayOf(chosen))
+                            when {
+                                chosen.isEmpty() -> close()
+                                chosen in builtIn -> close { toast(R.string.preset_name_taken to arrayOf()) }
+                                else -> {
+                                    val previous = graph.settings.value.eqSaved.firstOrNull { it.name == chosen }
+                                    val save = {
+                                        var saved = false
+                                        graph.settings.update { s ->
+                                            saved = s.eqSaved.firstOrNull { it.name == chosen } == previous
+                                            if (saved) s.copy(eqSaved = s.eqSaved.filter { it.name != chosen } + SavedCurve(chosen, s.eqGains)) else s
+                                        }
+                                        if (saved) toast(R.string.preset_saved to arrayOf(chosen))
                                     }
+                                    if (previous == null) close(save)
+                                    else ui.ask(ConfirmWords.replacePreset(chosen)) { close(save) }
                                 }
                             }
                         })
@@ -383,7 +394,12 @@ private fun PresetSheet(graph: Graph, settings: Settings, curve: EqCurve, onClos
             Action(R.drawable.ic_list_plus, stringResource(R.string.save_as_preset)) { naming = true }
             if (curve is EqCurve.Saved) {
                 Action(R.drawable.ic_trash_2, stringResource(R.string.delete_preset, curve.name), danger = true) {
-                    close { graph.settings.update { s -> s.copy(eqSaved = s.eqSaved.filter { it.name != curve.name }) } }
+                    close {
+                        val previous = graph.settings.value.eqSaved.firstOrNull { it.name == curve.name }
+                        if (previous != null) ui.ask(ConfirmWords.deletePreset(curve.name)) {
+                            graph.settings.update { s -> s.copy(eqSaved = s.eqSaved.filterNot { it == previous }) }
+                        }
+                    }
                 }
             }
         }

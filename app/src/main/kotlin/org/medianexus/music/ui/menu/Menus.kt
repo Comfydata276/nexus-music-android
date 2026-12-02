@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.menu
 
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.ask
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -335,7 +337,7 @@ fun Ui.askRename(record: Playlist) {
 fun Ui.askDelete(record: Playlist) {
     val res = graph.resources
     if (!said(account?.playlists?.reachableNow())) return
-    sheet = Sheet.Confirm(res.getString(R.string.delete_playlist_title), res.getString(R.string.delete_playlist_detail, record.name), res.getString(R.string.delete_playlist)) {
+    ask(ConfirmWords.playlist(record.name)) {
         said(account?.playlists?.delete(record) { taken ->
             if (!taken) return@delete
             toast(res.getString(R.string.playlist_deleted))

@@ -1,5 +1,8 @@
 package org.medianexus.music.ui.settings
 
+import org.medianexus.music.ui.shell.Confirmations
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.Host
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -88,11 +91,18 @@ internal fun HistorySetting(graph: Graph) {
         if (!deleting && deleteOpen != scope) deleteOpen = null
     }
 
+    val confirmation = remember(nexus) { Confirmations() }
+    confirmation.Host()
     val currentMessage = message?.takeIf { it.scope == scope }
     val waitUntil = currentMessage?.until ?: 0L
     val waiting = retryCountdown(waitUntil)
     SettingRow(stringResource(R.string.nexus_history_title), stringResource(R.string.nexus_history_setting_detail)) {
-        TextButton(StatsWords["delete_history"], onClick = { message = null; deleteOpen = scope },
+        TextButton(StatsWords["delete_history"], onClick = {
+            confirmation.ask(ConfirmWords.history(), valid = { scope != null && nexus.appSession.value?.scope == scope }) {
+                message = null
+                deleteOpen = scope
+            }
+        },
             enabled = session?.verified == true && session?.offline == false && !deleting && waiting == 0L,
             danger = true)
     }
@@ -149,21 +159,18 @@ private fun DeleteHistory(
             clear()
         }
     }
-    ListeningDialogFrame(stringResource(R.string.nexus_history_delete_title), close, actions = {
+    ListeningDialogFrame(ConfirmWords.history().title, close, dismissible = false, scrollAll = true, actions = {
         TextButton(stringResource(R.string.cancel), onClick = close, enabled = !working)
         TextButton(
             if (wait > 0L) remember(wait) { retryButtonWords(wait) }
             else stringResource(if (working) R.string.nexus_history_deleting else R.string.nexus_history_delete),
-            onClick = submit, enabled = !working && wait == 0L && password.text.isNotEmpty(), danger = true, loading = working,
+            onClick = submit, enabled = !working && wait == 0L && password.text.isNotEmpty(), danger = true, loading = working, maxLines = Int.MAX_VALUE,
         )
     }) {
-        ListeningText(stringResource(R.string.nexus_history_delete_detail))
-        ListeningText(stringResource(R.string.nexus_history_delete_copies))
-        ListeningText(stringResource(R.string.nexus_history_delete_password))
+        ListeningText(ConfirmWords.historyPassword())
         val label = stringResource(R.string.nexus_history_password)
         Field(password, label, placeholder = label, secret = true, enabled = !working,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-            onKeyboardAction = { submit() })
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done))
         if (words.isNotEmpty()) ListeningText(words, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }
 }
@@ -174,21 +181,23 @@ internal fun ListeningDialogFrame(
     title: String,
     close: () -> Unit,
     dismissible: Boolean = true,
+    scrollAll: Boolean = false,
     actions: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
     Dialog(onDismissRequest = close, properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissible)) {
+        val scroll = rememberScrollState()
+        val frameScroll = if (scrollAll) Modifier.verticalScroll(scroll) else Modifier
         Column(
             Modifier.fillMaxWidth().heightIn(max = 620.dp)
                 .background(Theme.colors.raised, RoundedCornerShape(12.dp))
+                .then(frameScroll)
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             BasicText(title, Modifier.semantics { heading() }, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
-            Column(
-                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) { content() }
+            val bodyScroll = if (scrollAll) Modifier else Modifier.weight(1f, fill = false).verticalScroll(scroll)
+            Column(bodyScroll, verticalArrangement = Arrangement.spacedBy(12.dp)) { content() }
             FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End),

@@ -49,6 +49,7 @@ class Ui(val graph: Graph, val navigator: Navigator) {
 
     /** A sheet over everything (see [Sheet]); null for none. */
     var sheet: Sheet? by mutableStateOf(null)
+    internal val confirmations = Confirmations()
 
     /**
      * Runs a download the person asked for, having first asked (once, on Android 13 and

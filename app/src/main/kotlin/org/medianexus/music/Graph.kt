@@ -306,6 +306,7 @@ class Graph(
                 front = front,
                 requests = requestsRouter,
                 quality = quality,
+                cacheDatabase = database,
             ).also { wiring ->
                 nexus?.let { driver ->
                     wiring.sharing = SharingWiring(driver, recording, queueSaver) {

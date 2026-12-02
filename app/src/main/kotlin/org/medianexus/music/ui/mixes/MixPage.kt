@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.mixes
 
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.ask
 import android.content.res.Resources
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -211,7 +213,7 @@ fun Ui.mixMenu(title: String, rules: MixRules?, songs: List<Song>) {
             }
             Rule()
             Entry(R.drawable.ic_pencil, stringResource(R.string.mix_rename)) { choose { ui.askRuleText(now, RuleText.NAME) } }
-            Entry(R.drawable.ic_trash_2, stringResource(R.string.mix_delete), danger = true) { choose { ui.deleteMix(now) } }
+            Entry(R.drawable.ic_trash_2, stringResource(R.string.mix_delete), danger = true) { choose { ui.ask(ConfirmWords.mix(now.name)) { ui.deleteMix(now) } } }
         }
     }
 }

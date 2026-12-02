@@ -94,6 +94,29 @@ class KeptSongs(
         return false
     }
 
+    /** Counts the on-disk Media3 spans without opening or sweeping the cache. */
+    fun storedBytes(): Long? {
+        if (!dir.exists()) return 0
+        val entries = dir.listFiles() ?: return null
+        return entries.sumOf { file ->
+            if (file.isDirectory) {
+                val spans = file.listFiles() ?: return null
+                spans.filter { it.name.endsWith(".v3.exo") }.sumOf { it.length() }
+            } else if (file.name.endsWith(".v3.exo")) file.length() else 0L
+        }
+    }
+
+    /** Uses Media3's own span eviction, so an open cache and its index see the deletion. */
+    fun clearSpans(): Boolean {
+        val cache = acquire() ?: return false
+        return try {
+            evictor.trim(cache, 0)
+            cache.cacheSpace == 0L
+        } finally {
+            release()
+        }
+    }
+
     /** The cache, for one read, which must call [release] when it closes. Null if the
      *  account has gone, or the folder isn't free yet: then the read does without. */
     fun acquire(): Cache? = shared.acquire()
@@ -233,13 +256,12 @@ internal class LimitEvictor(private val removed: (String) -> Unit = {}, private 
      * here while holding its own lock, so this takes that lock too: the same one, in the
      * same order, and nothing here has a lock of its own to be taken the other way round.
      */
-    fun trim(cache: Cache) = synchronized(cache) { evict(cache, 0) }
+    fun trim(cache: Cache, limit: Long = limitBytes()) = synchronized(cache) { evict(cache, 0, limit) }
 
     /** How much is kept, by this evictor's count. */
     val kept: Long get() = size
 
-    private fun evict(cache: Cache, required: Long) {
-        val limit = limitBytes()
+    private fun evict(cache: Cache, required: Long, limit: Long = limitBytes()) {
         while (size + required > limit && leastRecentlyUsed.isNotEmpty()) {
             val span = leastRecentlyUsed.first()
             removed(span.key)

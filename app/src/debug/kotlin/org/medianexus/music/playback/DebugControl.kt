@@ -53,8 +53,7 @@ import androidx.media3.session.SessionToken
  *
  *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es download "album:<id>"
  *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es downloads say
- *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es downloads retry|cancel|remove
- *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es downloads "remove <id>,<id>"
+ *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es downloads retry
  *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es spare 999999
  *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es offline on|off
  *
@@ -69,8 +68,8 @@ import androidx.media3.session.SessionToken
  *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es toggle "playlist:<id>"
  *     adb shell am broadcast -n org.medianexus.music/.playback.DebugControl --es inspect two-hours.flac
  *
- * (`toggle` is a list's download button pressed: it downloads the list, cancels it, or, all
- * of it being downloaded, removes it.)
+ * (`toggle` starts a list download. Cancel and remove downloads in the app through their
+ * confirmations.)
  *
  * The copy of the library on the phone (see `DebugLibrary`): how it stands; what a copy costs
  * in memory; how fast it is searched, a keystroke at a time (the words given, separated by
@@ -210,13 +209,13 @@ class DebugControl : BroadcastReceiver() {
             resultData = "offline mode ${if (on == "on") "on" else "off"}"
             return
         }
-        // A list's download button, pressed: downloads it, cancels it, or removes it.
+        // Starts a fixture's list downloads. To cancel or remove, use the phone's question.
         intent.getStringExtra("toggle")?.let { key ->
             val done = goAsync()
             graph.scope.launch(kotlinx.coroutines.Dispatchers.Main) {
                 try {
                     val account = graph.accounts.restored()
-                    done.resultData = account?.let { org.medianexus.music.downloads.DownloadPages.toggle(context, it, key) } ?: "nobody signed in"
+                    done.resultData = account?.let { org.medianexus.music.downloads.DownloadPages.startGroup(context, it, key) } ?: "nobody signed in"
                 } finally {
                     done.finish()
                 }
@@ -238,9 +237,6 @@ class DebugControl : BroadcastReceiver() {
                         download != null -> org.medianexus.music.downloads.DownloadPages.listFor(account, download, "Liked songs")
                             ?.let { (list, songs) -> org.medianexus.music.downloads.DownloadPages.said(context, engine.download(songs, list)) } ?: "no such list"
                         downloads == "retry" -> engine.retryFailed()?.let { org.medianexus.music.downloads.DownloadPages.said(context, it) } ?: "nothing failed"
-                        downloads == "cancel" -> { engine.cancelAll(); "cancelled" }
-                        downloads == "remove" -> { engine.removeAll(); "removed" }
-                        downloads?.startsWith("remove ") == true -> { engine.remove(downloads.removePrefix("remove ").split(',').map { it.trim() }); "removed those" }
                         else -> engine.state.value.let { state ->
                             "downloaded ${state.downloaded.size} (${state.bytes} bytes), on the way ${state.active.size} " +
                                 "(fetching ${state.active.count { it.state is org.medianexus.music.downloads.SongState.Fetching }}), failed ${state.failed.size}" +

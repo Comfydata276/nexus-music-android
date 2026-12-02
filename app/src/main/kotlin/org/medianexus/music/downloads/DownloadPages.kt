@@ -33,27 +33,27 @@ object DownloadPages {
         }
     }
 
-    /** The download button on a list's page: what Windows' `toggle_page_download` does, and
-     *  what to say about it. */
-    suspend fun toggle(context: Context, account: AccountGraph, key: String): String? {
+    /** Starts a list's downloads. Removal and cancellation have their own confirmed path. */
+    suspend fun startGroup(context: Context, account: AccountGraph, key: String): String? {
         val downloads = account.downloads ?: return null
         val (list, songs) = listFor(account, key, context.getString(R.string.liked_songs)) ?: return context.getString(R.string.cant_reach_server)
-        return when (val done = withContext(Dispatchers.Main.immediate) { downloads.toggle(list, songs) }) {
-            Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
-            Downloads.Toggled.Removed -> context.getString(R.string.removed_from_downloads)
-            Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
-            Downloads.Toggled.Failed -> context.getString(R.string.couldnt_change_downloads)
-            is Downloads.Toggled.Asked -> said(context, done.asked)
-        }
+        return said(context, withContext(Dispatchers.Main.immediate) { downloads.download(songs, list) })
     }
 
     /** A group's button on the Downloads page (an album, a playlist, Liked songs, with the
      *  songs shown): removed, all of it, arrived or not; or, with `cancelOnly` (what the
      *  button offers while what is shown is itself on its way), what is on its way stopped.
      *  And what to say. */
-    suspend fun removeGroup(context: Context, account: AccountGraph, key: String, shown: List<String>, cancelOnly: Boolean = false): String? {
+    suspend fun removeGroup(
+        context: Context,
+        account: AccountGraph,
+        key: String,
+        shown: List<String>,
+        cancelOnly: Boolean = false,
+        membersCaptured: Boolean = false,
+    ): String? {
         val downloads = account.downloads ?: return null
-        return when (withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly) }) {
+        return when (withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly, membersCaptured) }) {
             Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
             Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
             Downloads.Toggled.Failed -> context.getString(if (cancelOnly) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)

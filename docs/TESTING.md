@@ -959,15 +959,15 @@ default port, 4534, is the phone's relay port, and 4540 the car's: the same appl
 Debug builds answer to `DebugControl` for downloads (`docs` in `DebugControl.kt`):
 `--es download "album:<id>"` (or `playlist:<id>`, `liked`) downloads a list as its page's
 button does, `--es downloads say` says how they stand (and where the app stands with the
-server, and how many changes are held), `--es downloads retry|cancel|remove` and
-`--es downloads "'remove <id>,<id>'"` (the inner quotes survive adb's shell), `--es spare
+server, and how many changes are held), `--es downloads retry` retries failed transfers,
+`--es spare
 999999` makes the free-space check refuse (`--es spare usual` to undo), `--es offline on|off`,
 and `--es measure availability`. Debug builds log where each song was opened from (tag
 `NexusPlayback`: "from its download", "through the kept songs"), and what each download did
 (tag `NexusDownloads`: "carried on from byte N", "sent the whole file: its part is thrown
 away", "verified and in place", "failed its checks"). For the hard cases: `--es toggle
-"playlist:<id>"` is a list's download button pressed (download, cancel or remove, as it
-stands); `--es like <song id>` and `--es unlike <song id>` are its heart; and `--es killat
+"playlist:<id>"` starts a list download. Cancel and remove downloads through the confirmation
+in the app. `--es like <song id>` and `--es unlike <song id>` are its heart; and `--es killat
 <moment>` has the app kill itself (SIGKILL) at a named moment of a download's last steps
 (`CrashPoints`: `last-write`, `arrived`, `verified`, `renamed`, `placed`, `append-half`,
 `appended`, and in the catalogue's writing of its list whole `compact-written`,
