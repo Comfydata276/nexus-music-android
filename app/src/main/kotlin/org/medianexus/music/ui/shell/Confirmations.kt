@@ -66,7 +66,8 @@ internal fun Ui.ask(question: Question, deed: () -> Unit) {
 @Composable
 internal fun rememberNexusConfirmations(nexus: Nexus, owner: String?): Confirmations {
     val sessions = remember(nexus) { nexus.appSession.map { it?.scope }.distinctUntilChanged() }
-    val scope by sessions.collectAsStateWithLifecycle(nexus.appSession.value?.scope)
+    val initialScope = remember(nexus) { nexus.appSession.value?.scope }
+    val scope by sessions.collectAsStateWithLifecycle(initialScope)
     return remember(nexus, owner, scope) { Confirmations() }
 }
 
