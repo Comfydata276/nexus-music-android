@@ -17,7 +17,6 @@ import android.provider.MediaStore
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -951,10 +950,16 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         }
-        ContextCompat.registerReceiver(this, receiver, IntentFilter().apply {
+        val filter = IntentFilter().apply {
             addAction("android.media.VOLUME_CHANGED_ACTION")
             addAction("android.media.STREAM_DEVICES_CHANGED_ACTION")
-        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            // Both actions are protected system broadcasts on Android 12 and 12L.
+            registerReceiver(receiver, filter)
+        }
         linkVolumeReceiver = receiver
         scope.launch {
             graph.settings.state.map { Triple(it.linkMyDevices, it.offline, it.linkVolume) }
