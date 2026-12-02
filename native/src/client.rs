@@ -33,6 +33,8 @@ use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
 struct Machine {
     client: Client,
     link: Option<LinkMachine>,
+    #[cfg(test)]
+    test_peer: Option<nexus_core::link::device::LivePeer>,
 }
 
 struct LinkMachine {
@@ -61,7 +63,9 @@ pub(crate) fn take_link_ingress(machine: u64) -> Result<VecDeque<Ingress>, ()> {
 pub(crate) fn test_link_machine(one_host: Option<u64>) -> u64 {
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let link = LinkMachine { inbox: Inbox::new(one_host.is_some()), phone: OnceLock::new(), one_host };
-    machines().lock().unwrap().insert(number, Machine { client: Client::default(), link: Some(link) });
+    machines().lock().unwrap().insert(number, Machine {
+        client: Client::default(), link: Some(link), test_peer: None,
+    });
     number
 }
 
@@ -69,6 +73,24 @@ pub(crate) fn test_link_machine(one_host: Option<u64>) -> u64 {
 #[cfg(test)]
 pub(crate) fn test_push_ingress(machine: u64, ingress: Ingress) {
     machines().lock().unwrap().get_mut(&machine).unwrap().link.as_mut().unwrap().inbox.push(ingress);
+}
+
+/// A checked line effect from the fixture's admitted peer, through the real ingress parser.
+#[cfg(test)]
+pub(crate) fn test_dispatch(machine: u64, peer: nexus_core::link::device::LivePeer, frame: &nexus_core::nexus::line::FromPeer) {
+    let output = crate::link_ingress::test_dispatch_output(peer.line, frame);
+    let marked = {
+        let mut all = machines().lock().unwrap();
+        let machine = all.get_mut(&machine).unwrap();
+        machine.test_peer = Some(peer);
+        machine.link.as_mut().unwrap().inbox.mark(&output)
+    };
+    assert!(marked);
+}
+
+#[cfg(test)]
+pub(crate) fn test_close_machine(machine: u64) {
+    machines().lock().unwrap().remove(&machine);
 }
 
 pub(crate) fn link_phone(machine: u64) -> Option<Arc<Mutex<Phone>>> {
@@ -83,9 +105,13 @@ pub(crate) fn link_latest_claim(machine: u64, line: nexus_core::nexus::client::L
 }
 
 pub(crate) fn link_authorized(machine: u64, peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
-    machines().lock().is_ok_and(|all| all.get(&machine).is_some_and(|machine|
+    machines().lock().is_ok_and(|all| all.get(&machine).is_some_and(|machine| {
+        #[cfg(test)]
+        if let Some(test_peer) = machine.test_peer {
+            return peer == test_peer;
+        }
         machine.client.line_has_peer(peer.line, peer.place, peer.device, now_ms)
-    ))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -108,7 +134,11 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusMachine<'l>(env:
         };
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let link = given.link.then(|| LinkMachine { inbox: Inbox::new(one_host.is_some()), phone: OnceLock::new(), one_host });
-        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine { client: Client::default(), link });
+        machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine {
+            client: Client::default(), link,
+            #[cfg(test)]
+            test_peer: None,
+        });
         Ok(number)
     })
 }

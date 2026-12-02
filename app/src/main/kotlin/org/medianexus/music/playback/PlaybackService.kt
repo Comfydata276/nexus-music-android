@@ -3,8 +3,12 @@ package org.medianexus.music.playback
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +17,7 @@ import android.provider.MediaStore
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -110,6 +115,7 @@ class PlaybackService : MediaLibraryService() {
     /** Counted up when a held volume level runs out, so the session is read again then. */
     private val volumeHeld = kotlinx.coroutines.flow.MutableStateFlow(0)
     private val main = Handler(Looper.getMainLooper())
+    private var linkVolumeReceiver: BroadcastReceiver? = null
 
     /**
      * One account's turn at the player: everything that is theirs and must not outlive them.
@@ -370,7 +376,7 @@ class PlaybackService : MediaLibraryService() {
             player.adjustRemoteVolume = { by ->
                 if (!carController(session.controllerForCurrentRequest)) volumeKeys.adjust(by)
             }
-            val volume = LinkVolume(getSystemService(android.media.AudioManager::class.java)) { graph.settings.value.linkVolume }
+            val volume = LinkVolume(getSystemService(AudioManager::class.java)) { graph.settings.value.linkVolume }
             exo.volume = 1f
             linkSide = LinkSide(
                 player, exo, revision = { queueRevision },
@@ -387,6 +393,7 @@ class PlaybackService : MediaLibraryService() {
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)
+                if (!BuildConfig.NEXUS_ONE_HOST) watchSteeredPermissions(side)
             }
         }
         exo.addListener(watcher)
@@ -935,7 +942,28 @@ class PlaybackService : MediaLibraryService() {
         if (holding) standDown()
     }
 
+    private fun watchSteeredPermissions(side: LinkSide) {
+        // AudioService broadcasts changes to the stream even when Media3 stays in the same state.
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1) == AudioManager.STREAM_MUSIC) {
+                    side.publishSteered()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(this, receiver, IntentFilter().apply {
+            addAction("android.media.VOLUME_CHANGED_ACTION")
+            addAction("android.media.STREAM_DEVICES_CHANGED_ACTION")
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        linkVolumeReceiver = receiver
+        scope.launch {
+            graph.settings.state.map { Triple(it.linkMyDevices, it.offline, it.linkVolume) }
+                .distinctUntilChanged().collect { side.publishSteered() }
+        }
+    }
+
     override fun onDestroy() {
+        linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }
         if (::graph.isInitialized) {
             graph.playing = false
@@ -1076,6 +1104,7 @@ class PlaybackService : MediaLibraryService() {
         val next = Era(++eras, now)
         era = next
         current = next
+        linkSide?.publishSteered()
         reload()
         // The like button follows the likes, wherever they're changed.
         next.scope.launch { now.likes.liked.collect { updateButtons() } }
@@ -1293,6 +1322,7 @@ class PlaybackService : MediaLibraryService() {
         outage.clear()
         current = null
         era = null
+        if (!serviceEnding) linkSide?.publishSteered()
         reading.clear()
         triedAgain.clear()
         passing.end()
@@ -1478,13 +1508,14 @@ class PlaybackService : MediaLibraryService() {
         player.refresh()
         updateButtons()
         save()
+        // QueuePlayer calls this for its shuffle/repeat changes, even with no Media3 callback.
+        linkSide?.publishSteered()
         aheadNow()
         // Auto levelling goes by song when shuffled; and the songs held now may need their
         // levelling values from the library copy.
         sound.update(graph.settings.value, queue.shuffle)
         lyricsAhead()
         sound.songsHeld(songsHeld(), era?.account?.copy?.state?.value)
-        linkSide?.publishSteered()
     }
 
     /**

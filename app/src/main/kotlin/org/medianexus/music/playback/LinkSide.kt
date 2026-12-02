@@ -8,6 +8,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import org.medianexus.music.net.Song
@@ -72,7 +73,7 @@ internal class LinkSide(
     // builds and tests: in a test a break fails at once; on a device the next turn fails with
     // the clause named. (Release builds leave it to the bridge, which counts.)
     private var contract: JsonElement = JsonNull
-    private var broken: String? = null
+    private val broken = AtomicReference<String?>(null)
 
     init {
         // A new reporter (round 5, LATER 3b): this service's first word to the bridge. The
@@ -96,11 +97,11 @@ internal class LinkSide(
         val clause = (out["broken"] as? JsonPrimitive)?.contentOrNull ?: return
         android.util.Log.e("NexusHost", "port contract broken: $clause ($event)")
         if (android.os.Build.FINGERPRINT == "robolectric") throw AssertionError("port contract broken: $clause ($event)")
-        broken = broken ?: clause
+        broken.compareAndSet(null, clause)
     }
 
     /** The first clause of the port's contract a report broke since this was last asked. */
-    fun takeBroken(): String? = broken.also { broken = null }
+    fun takeBroken(): String? = broken.getAndSet(null)
 
     /** True only inside an already judged command. The ordinary mayPlay path still checks
      * foreground and actual focus. A remote start has no MediaSession controller identity. */
@@ -377,7 +378,7 @@ internal class LinkSide(
         return Capture(
             gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
             queue.context, list, sample,
-        ).also { if (!oneHost) steered = it }
+        ).holdExpiredPosition(steered).also { if (!oneHost) steered = it }
     }
 
     /** One-host mode: the word stopped this phone and the player has stopped. The disk comes
@@ -554,6 +555,25 @@ internal class LinkSide(
         val list: CapturedQueue,
         val steer: SteeredSample? = null,
     ) {
+        fun holdExpiredPosition(previous: Capture?): Capture {
+            val sample = steer ?: return this
+            val deadline = sample.state.deadline ?: return this
+            val before = previous ?: return this
+            if (sample.at < deadline || before.steer?.state?.deadline != deadline ||
+                before.queueNumber != queueNumber || before.gate.current != gate.current
+            ) return this
+            // A new callback may still read a moving Media3 clock after the PC shows Pause.
+            return copy(position = before.positionAt(deadline))
+        }
+
+        private fun positionAt(now: Long): Double {
+            val sample = steer ?: return position
+            val until = sample.state.deadline?.let { minOf(now, it) } ?: now
+            val elapsed = if (sample.state.advancing) (until - sample.at).coerceAtLeast(0) else 0
+            val at = position + elapsed / 1000.0 * sample.speed
+            return sample.duration?.let(at::coerceAtMost) ?: at
+        }
+
         fun wire(now: Long = android.os.SystemClock.elapsedRealtime()): JsonObject = buildJsonObject {
             val rows = list.wire
             put("queue_number", queueNumber)
@@ -576,11 +596,7 @@ internal class LinkSide(
             put("full", buildJsonObject {
                 put("now", rows.now)
                 put("queue", rows.upcoming)
-                val sample = steer
-                val at = if (sample?.state?.advancing == true) {
-                    position + (now - sample.at).coerceAtLeast(0) / 1000.0 * sample.speed
-                } else position
-                put("position", sample?.duration?.let(at::coerceAtMost) ?: at)
+                put("position", positionAt(now))
                 put("context", context)
                 put("shuffle", gate.shuffle)
                 put("repeat", gate.repeat)

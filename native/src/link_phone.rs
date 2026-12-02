@@ -1417,12 +1417,15 @@ fn read_steered_player(vm: &JavaVM, port: &GlobalRef) -> Option<PlayerState> {
     let mut env = vm.get_env().ok()?;
     let outcome = env.with_local_frame(4, |env| {
         let output = env.call_method(port.as_obj(), "readSteeredPlayer", "()[B", &[])?.l()?;
-        env.convert_byte_array(JByteArray::from(output))
+        if output.is_null() {
+            return Ok(None);
+        }
+        env.convert_byte_array(JByteArray::from(output)).map(Some)
     });
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
-    serde_json::from_slice(&outcome.ok()?).ok()
+    serde_json::from_slice(&outcome.ok()??).ok()
 }
 
 fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool) -> Option<ApplyResult> {
@@ -1464,6 +1467,10 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
 #[cfg(test)]
 #[path = "link_search.rs"]
 mod search;
+
+#[cfg(test)]
+#[path = "link_steer_tests.rs"]
+mod steer_tests;
 
 #[cfg(test)]
 mod tests {

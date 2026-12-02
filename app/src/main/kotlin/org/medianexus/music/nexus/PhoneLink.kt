@@ -730,7 +730,10 @@ internal class PhoneLink(
         val before = shown.value
         val oldFence = fence.get()
         val capture = if (!oneHost) {
-            oldSide?.takeIf { it === player && playerTurns() }?.latestSteered()
+            oldSide?.takeIf { it === player && playerTurns() }?.let { side ->
+                side.takeBroken()?.let { clause -> error("port contract broken: $clause") }
+                side.latestSteered()
+            }
         } else if (oldSide != null && playerTurns()) withContext(Dispatchers.Main.immediate) {
             oldSide.takeIf { it === player && playerTurns() }?.let { side ->
                 // The retired account's music stops before the bridge looks (brief P34, R4), and
@@ -1037,9 +1040,9 @@ internal class PhoneLink(
         /** A steer-mode look takes the last callback's capture this late in the native turn,
          * including when several looks arrive together. It never posts to the player looper. */
         @Keep
-        fun readSteeredPlayer(): ByteArray {
+        fun readSteeredPlayer(): ByteArray? {
             val latest = side?.takeIf { it === player && fence.get() == expectedFence && wanted() }?.latestSteered()
-            return (latest?.wire(clock()) ?: JsonObject(emptyMap())).toString().encodeToByteArray()
+            return latest?.wire(clock())?.toString()?.encodeToByteArray()
         }
 
         /** One-host mode, on the link's turn and before the player is stopped: the writer's fence. */

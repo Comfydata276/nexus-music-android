@@ -213,6 +213,11 @@ impl Inbox {
 }
 
 #[cfg(test)]
+pub(crate) fn test_dispatch_output(line: LineId, frame: &nexus_core::nexus::line::FromPeer) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({"line": {"effects": [{"dispatch": {"line": line, "peer": frame}}]}})).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use nexus_core::link::host::Heard;
@@ -290,5 +295,33 @@ mod tests {
         assert!(!inbox.wakes("host"));
         assert!(!inbox.mark(format!(r#"{{"line":{{"effects":[{WORD}]}}}}"#).as_bytes()));
         assert!(inbox.take().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_host_inbox_never_marks_a_dispatch_as_a_late_look() {
+        use nexus_core::link::message::Want;
+        use nexus_core::nexus::{
+            account::{DeviceId, RequestId},
+            line::{FromPeer, Nonce, PlaceId},
+        };
+
+        let line = LineId { account_generation: 1, line_generation: 2 };
+        for want in [Want::Brief, Want::Full, Want::Queue] {
+            let frame = FromPeer {
+                from: PlaceId::from_bytes([1; 16]),
+                device: DeviceId::new(1).unwrap(),
+                nonce: Nonce::from_bytes([2; 16]),
+                kind: PeerKind::Ask,
+                number: RequestId::new(1),
+                payload: LiveAsk::Look(want).payload().unwrap(),
+            };
+            let output = test_dispatch_output(line, &frame);
+            for one_host in [true, false] {
+                let mut inbox = Inbox::new(one_host);
+                assert!(inbox.mark(&output));
+                assert!(matches!(inbox.take().unwrap().pop_front(),
+                    Some(Ingress::Dispatch { look, .. }) if look != one_host));
+            }
+        }
     }
 }
