@@ -95,8 +95,14 @@ fun DownloadedListPage(route: Route.Downloaded) {
     // kept until what it rests on changes). The same list while its songs are the same: a
     // download of another song finishing does not arrange it again (review of P37 round 2, 3).
     val listed = remember(songs.size, songs.hashCode()) { songs }
-    val arranged = org.medianexus.music.ui.lists.rememberShown(listed, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { account?.addedDates(route.list, it) ?: LongArray(it.size) }
-    val order = arranged?.order?.takeIf { !view.isDefault }
+    val fresh = org.medianexus.music.ui.lists.rememberShown(listed, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { account?.addedDates(route.list, it) ?: LongArray(it.size) }
+    // While a long list is arranged again (one of its own songs finished downloading), the
+    // arrangement before stays on screen, rows and place scrolled to with it, until the new one
+    // is ready. Rows, taps and Play all read that arrangement's own list, never `listed`.
+    val held = remember { arrayOfNulls<org.medianexus.music.library.Shown<List<Song>>>(1) }
+    val arranged = fresh?.also { held[0] = it } ?: held[0]
+    val shownList = arranged?.list.orEmpty()
+    val order = arranged?.takeIf { !it.view.isDefault }?.order
     val rows = remember(arranged) { arranged?.order?.asList().orEmpty() }
     val list = rememberLazyListState()
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
@@ -116,7 +122,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 title = name,
                 canPlay = true,
                 playing = from.isList(key) && !from.paused,
-                onPlay = { if (from.isList(key)) player.playPause() else arranged?.let { a -> ui.play(a.list, rows.firstOrNull() ?: 0, name, key, anyStart = true, view = view, shown = order) } },
+                onPlay = { if (from.isList(key)) player.playPause() else arranged?.let { a -> ui.play(a.list, rows.firstOrNull() ?: 0, name, key, anyStart = true, view = a.view, shown = order) } },
                 shuffle = if (key == from.source) queueShuffle else settings.lists[key]?.shuffle ?: false,
                 onShuffle = { ui.toggleListShuffle(key, from.source, queueShuffle) },
                 inline = inline,
@@ -140,8 +146,8 @@ fun DownloadedListPage(route: Route.Downloaded) {
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "hero", contentType = "hero") { Hero(hero, actions = if (sideways) ({ actions(true) }) else null) }
             if (!sideways) item(key = "actions", contentType = "actions") { actions(false) }
-            itemsIndexed(rows, key = { _, place -> "$place/${listed[place].id}" }, contentType = { _, _ -> "song" }) { row, index ->
-                val song = listed[index]
+            itemsIndexed(rows, key = { _, place -> "$place/${shownList[place].id}" }, contentType = { _, _ -> "song" }) { row, index ->
+                val song = shownList[index]
                 val base = remember(song, index, row, isAlbum) {
                     val detail = if (!isAlbum && song.album.isNotEmpty()) "${song.artistLabel} • ${song.album}" else song.artistLabel
                     TrackRowData(song.id, song.title, detail, song.coverArt, if (isAlbum && song.track > 0) song.track.toString() else (row + 1).toString(), clock(song.duration))
@@ -149,7 +155,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 val current = from.isRow(key, index, song.id)
                 TrackRow(
                     base.copy(liked = song.id in liked, current = current, paused = current && from.paused),
-                    onClick = { ui.play(listed, index, name, key, view = view, shown = order) },
+                    onClick = { ui.play(shownList, index, name, key, view = arranged?.view ?: view, shown = order) },
                     queueSong = song,
                     onMore = { ui.menu = SongMenu(song) },
                     showCover = !isAlbum,
