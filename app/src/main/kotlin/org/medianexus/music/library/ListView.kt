@@ -87,6 +87,31 @@ data class ListView(val sort: Int = OWN, val descending: Boolean = false, val fi
 }
 
 /**
+ * **The one place a list's order is decided**, wherever the list is shown or played: the
+ * phone's own page of it, the car, and a queue that follows its list as it changes. A list
+ * the phone lets the person sort (a playlist, Liked songs, the Songs page) is in the order
+ * chosen for it (or, never chosen, the one it opens in: date added, newest first, for a
+ * playlist or Liked songs); any other list is as it comes. The order itself is
+ * [Arrange.arrange]'s; nothing else sorts a list's songs (P37: the car showed playlists in
+ * the server's order while the phone showed the order chosen).
+ */
+object ListOrder {
+    /** Places of `songs` in the order `view` shows them; null: as they come. `dates` is
+     *  asked (once) only for an order by date added. */
+    fun places(songs: List<Song>, view: ListView, dates: (List<Song>) -> LongArray, cancelled: () -> Boolean = { false }): IntArray? {
+        if (view.isDefault) return null
+        val added = if (view.sort == ListView.ADDED) dates(songs) else null
+        return Arrange.arrange(songs.columns(), view, cancelled) { added?.get(it) ?: 0 }
+    }
+
+    /** The list under `key` in the order chosen for it (`prefs`, the list's own in
+     *  Settings), where nothing narrows it (the car; a queue started without a find):
+     *  places, or null for as it comes. */
+    fun chosen(key: String, prefs: ListPrefs?, songs: List<Song>, dates: (List<Song>) -> LongArray): IntArray? =
+        places(songs, ListView.following(key, prefs, ""), dates)
+}
+
+/**
  * One arrangement of a list as a screen shows it: which list (`list`, the very copy it was
  * worked out from), how (`view`), and the result (`order`, places in the list). A screen
  * keeps showing the last arrangement while a newer one is worked out off the main thread,

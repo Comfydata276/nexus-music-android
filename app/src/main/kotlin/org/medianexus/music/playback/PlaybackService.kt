@@ -138,6 +138,8 @@ class PlaybackService : MediaLibraryService() {
                 line = { graph.nexus?.shown?.value?.car },
             ),
             mixes = { account.mixes.state.value },
+            // The order chosen for a list on the phone: the very order its page shows (P37).
+            order = { key, songs -> org.medianexus.music.library.ListOrder.chosen(key, graph.settings.value.lists[key], songs) { account.addedDates(key, it) } },
         )
         val kept = KeptSongs(
             account.keptSongsDir, graph.database,
@@ -1081,6 +1083,29 @@ class PlaybackService : MediaLibraryService() {
                 for (id in next.tree.stale(asked.toList(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
             }
         }
+        // A list's order chosen on the phone, or arriving from another device: a list the car
+        // has open is in that order, so it (and every range of it) is told to read again, as
+        // for any other change (P37). A queue already playing is left as it is. And a list in
+        // order of date added, when a date arrives (as its page on the phone is arranged again).
+        next.scope.launch {
+            var before = graph.settings.value.lists
+            graph.settings.state.map { it.lists }.distinctUntilChanged().collect { lists ->
+                val was = before
+                before = lists
+                for (key in (was.keys + lists.keys)) {
+                    if (org.medianexus.music.library.ListView.opening(key, was[key]) == org.medianexus.music.library.ListView.opening(key, lists[key])) continue
+                    for (id in next.tree.reordered(asked.toList(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+                }
+            }
+        }
+        next.scope.launch {
+            now.added.version.drop(1).collect {
+                for (key in asked.mapNotNull { id -> CarIds.parse(id)?.let(next.tree::orderedBy) }.distinct()) {
+                    if (org.medianexus.music.library.ListView.opening(key, graph.settings.value.lists[key]).sort != org.medianexus.music.library.ListView.ADDED) continue
+                    for (id in next.tree.reordered(asked.toList(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+                }
+            }
+        }
         next.scope.launch { restore(next) }
         // The person's other devices: this is the player whose queue is shared with them.
         queueStamp = 0
@@ -1292,9 +1317,7 @@ class PlaybackService : MediaLibraryService() {
     private fun orderOf(key: String, songs: List<Song>, filter: String): List<Int> {
         // Narrowed as it was when the queue was started from it (ListView.following).
         val view = org.medianexus.music.library.ListView.following(key, graph.settings.value.lists[key], filter)
-        if (view.isDefault) return songs.indices.toList()
-        val added = if (view.sort == org.medianexus.music.library.ListView.ADDED) addedDates(key, songs) else null
-        return org.medianexus.music.library.Arrange.arrange(songs.columns(), view) { added?.get(it) ?: 0 }.toList()
+        return org.medianexus.music.library.ListOrder.places(songs, view, { addedDates(key, it) })?.toList() ?: songs.indices.toList()
     }
 
     /** Whether a list holds these songs, in this order (by id). */
@@ -3414,9 +3437,11 @@ class PlaybackService : MediaLibraryService() {
             // chosen that isn't starts nothing, not its neighbour.
             val cut = plays?.let { playableFrom(list.songs, list.start, list.chosen, it) }
             if (plays != null && cut == null) return@withContext null
-            // A list with a source is that page's whole list, so each song's place is its origin.
-            val origins = if (list.source.isNotEmpty()) cut?.origins ?: list.songs.indices.toList() else null
-            player.prepare(cut?.songs ?: list.songs, cut?.start ?: list.start, list.context, list.source, origins, list.songs.map { it.id }, shuffle, list.anyStart)
+            // A list with a source is that page's whole list, so each song's place is its origin
+            // (in the order it is shown, each its own place in the list: see PlayList.places).
+            val places = list.places ?: list.songs.indices.toList()
+            val origins = if (list.source.isNotEmpty()) cut?.origins?.map { places[it] } ?: places else null
+            player.prepare(cut?.songs ?: list.songs, cut?.start ?: list.start, list.context, list.source, origins, list.sourceIds ?: list.songs.map { it.id }, shuffle, list.anyStart)
         } ?: throw UnsupportedOperationException(getString(R.string.cant_play_offline)).also {
             session.controllerForCurrentRequest?.let { who -> session.sendError(who, SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.cant_play_offline))) }
         }

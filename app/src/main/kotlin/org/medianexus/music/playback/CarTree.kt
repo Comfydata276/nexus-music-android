@@ -85,6 +85,12 @@ data class PlayList(
     /** `shuffle` is the person's own choice for this list ("Shuffle" at its top), which the
      *  list then remembers; not the app's (a spoken request for an artist is shuffled). */
     val shuffleChosen: Boolean = false,
+    /** Each song's place in the whole list, when `songs` is that list in another order (the
+     *  order chosen for it on the phone: see [org.medianexus.music.library.ListOrder]); null:
+     *  `songs` is the list as it comes. */
+    val places: List<Int>? = null,
+    /** The list's songs as it comes (by id), when `songs` is in another order. */
+    val sourceIds: List<String>? = null,
 )
 
 /**
@@ -138,6 +144,10 @@ class CarTree(
     private val offline: CarOffline? = null,
     /** The "Made for you" mixes as they stand (see `MixBook`): under Home, as lists of songs. */
     private val mixes: () -> org.medianexus.music.library.MixSet? = { null },
+    /** The order chosen on the phone for the list under a key ("playlist:<id>", "liked"):
+     *  places, or null for as it comes. The app's is ListOrder's, with the list's own choice
+     *  in the settings: the very order the phone's page of the list shows (P37). */
+    private val order: (key: String, songs: List<Song>) -> IntArray? = { _, _ -> null },
 ) {
     /** The tabs. */
     fun tabs(): List<CarEntry> = listOf(
@@ -355,7 +365,7 @@ class CarTree(
      *  ranges of a long list one after another lays it out once, not once for each. (Read
      *  and written from whichever thread is answering the car; the latest wins.) */
     @Volatile
-    private var laidOut: Triple<ListRef, List<Song>, Listing>? = null
+    private var laidOut: Triple<Pair<ListRef, List<Int>>, List<Song>, Listing>? = null
 
     /**
      * A page for a folder: as [Library.quick] gives it, or, for one range of a long list
@@ -582,20 +592,51 @@ class CarTree(
      *  play), then the songs, each of which plays the whole list from itself. Offline, only the songs that
      *  play (each still named by its place in the whole list). */
     private fun songs(songs: List<Song>, list: ListRef, offlineOnly: Boolean = true): Listing {
+        // In the order chosen for the list on the phone (P37). Each song keeps its place in the
+        // list itself, which is what its id names.
+        val rows = shownOf(list, songs)
         if (offlineOnly && isOffline) {
-            val body = songs.withIndex().filter { plays(it.value) }.map { (i, song) -> songEntry(song, list, i) }
+            val body = rows.filter { plays(songs[it]) }.map { i -> songEntry(songs[i], list, i) }
             return Listing(body, head = heads(list, body.size))
         }
-        // The same kept list as last time (the very same one, not one that reads the same):
-        // it is laid out already.
-        laidOut?.let { (was, from, listing) -> if (was == list && from === songs) return listing }
+        // The same kept list as last time, in the same order (the very same list, not one that
+        // reads the same): it is laid out already.
+        laidOut?.let { (was, from, listing) -> if (was.first == list && was.second == rows && from === songs) return listing }
         val listing = Listing(
-            body = songs.mapIndexed { i, song -> songEntry(song, list, i) },
+            body = rows.map { i -> songEntry(songs[i], list, i) },
             head = heads(list, songs.size),
         )
         // Only worth holding on to when it is long enough to be opened in ranges.
-        laidOut = if (songs.size > LONG_LIST) Triple(list, songs, listing) else null
+        laidOut = if (songs.size > LONG_LIST) Triple(list to rows, songs, listing) else null
         return listing
+    }
+
+    /** The list under its key for the order chosen on the phone ("playlist:<id>", "liked"; a
+     *  downloaded one under its own list's key); null for a list with no such choice (an
+     *  album, the radio, a mix, the downloaded songs: as they come, as on the phone). */
+    fun orderKey(list: ListRef): String? = when (list) {
+        is ListRef.Playlist -> "playlist:${list.id}"
+        ListRef.Liked -> "liked"
+        is ListRef.DownloadedList -> list.key.takeIf { it.startsWith("playlist:") || it == "liked" }
+        else -> null
+    }
+
+    /** The places of a list's songs in the order it is shown and played in. */
+    private fun shownOf(list: ListRef, songs: List<Song>): List<Int> =
+        orderKey(list)?.let { order(it, songs) }?.asList() ?: songs.indices.toList()
+
+    /** The key whose chosen order a folder of the car shows (see [orderKey]): when that order
+     *  changes, the folder, and every range of it, is to be read again. */
+    fun orderedBy(node: CarNode): String? = when (node) {
+        is CarNode.Part -> orderedBy(node.parent)
+        else -> folderList(node)?.let(::orderKey)
+    }
+
+    /** The folders the car holds whose order is the one chosen for `key`, which has just
+     *  changed (see [stale]). */
+    fun reordered(asked: Collection<String>, key: String): List<String> {
+        val ranges = synchronized(split) { split.remove(key).orEmpty().toList() }
+        return (asked.filter { id -> CarIds.parse(id)?.let(::orderedBy) == key } + ranges).distinct()
     }
 
     /**
@@ -894,7 +935,18 @@ class CarTree(
      *  Null if the list is empty. */
     suspend fun shuffled(list: ListRef): PlayList? {
         val (songs, context, source) = songsOf(list) ?: return null
-        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source, shuffle = true, anyStart = true, shuffleChosen = true)
+        return if (songs.isEmpty()) null else inShownOrder(list, songs, 0, PlayList(songs, 0, context, source, shuffle = true, anyStart = true, shuffleChosen = true))
+    }
+
+    /**
+     * A list to play (`plain`, whose songs are the list as it comes, from place `place`) in the
+     * order it is shown in: the order chosen for it on the phone (P37), each song still knowing
+     * its place in the list. Unchanged for a list with no such order.
+     */
+    private fun inShownOrder(list: ListRef, songs: List<Song>, place: Int, plain: PlayList): PlayList {
+        val rows = orderKey(list)?.let { order(it, songs) } ?: return plain
+        val row = rows.indexOf(place).coerceAtLeast(0)
+        return plain.copy(songs = rows.map { songs[it] }, start = row, places = rows.asList(), sourceIds = songs.map { it.id })
     }
 
     /** What "Play all" at the top of a list plays: the whole list, in its order, from its
@@ -902,14 +954,16 @@ class CarTree(
      *  in order, as "Shuffle" makes it remember the other. Null if the list is empty. */
     suspend fun inOrder(list: ListRef): PlayList? {
         val (songs, context, source) = songsOf(list) ?: return null
-        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source, shuffle = false, shuffleChosen = true)
+        if (songs.isEmpty()) return null
+        // (From the top of the list as shown: the first of its order.)
+        return inShownOrder(list, songs, -1, PlayList(songs, 0, context, source, shuffle = false, shuffleChosen = true))
     }
 
     /** What a list's own Play plays: the whole list from its first song, as the list is set
      *  to play (shuffled or not), choosing nothing. Null if the list is empty. */
     suspend fun whole(list: ListRef): PlayList? {
         val (songs, context, source) = songsOf(list) ?: return null
-        return if (songs.isEmpty()) null else PlayList(songs, 0, context, source)
+        return if (songs.isEmpty()) null else inShownOrder(list, songs, -1, PlayList(songs, 0, context, source))
     }
 
     /** What choosing a song plays: its list, from it. Null if the song can't be found. */
@@ -930,7 +984,8 @@ class CarTree(
             return PlayList(listOf(song), 0, song.title, "", chosen = true)
         }
         val (songs, context, source) = known
-        return PlayList(songs, start, context, source, chosen = true)
+        // The whole list from that song, in the order it is shown (P37).
+        return inShownOrder(track.list, songs, start, PlayList(songs, start, context, source, chosen = true))
     }
 
     /** Whether a song is liked now, for searches of what is on the phone (see [CarOffline.liked]). */

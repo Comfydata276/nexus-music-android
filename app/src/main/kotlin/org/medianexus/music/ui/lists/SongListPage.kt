@@ -344,8 +344,10 @@ fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListVie
     if (songs == null) return null
     if (view.isDefault) return remember(songs, view) { org.medianexus.music.library.Shown(songs, view, IntArray(songs.size) { it }) }
     val work = { cancelled: () -> Boolean ->
-        val added = if (view.sort == org.medianexus.music.library.ListView.ADDED) dates(songs) else null
-        org.medianexus.music.library.Shown(songs, view, org.medianexus.music.library.Arrange.arrange(songs.columns(), view, cancelled) { i -> added?.get(i) ?: 0L }, added)
+        // (Ordered where every list is: ListOrder, which the car uses too.)
+        var added: LongArray? = null
+        val order = org.medianexus.music.library.ListOrder.places(songs, view, { list -> dates(list).also { added = it } }, cancelled)
+        org.medianexus.music.library.Shown(songs, view, order ?: IntArray(songs.size) { it }, added)
     }
     // (`dated`: which reading of the dates this arrangement is for. See ListView.datesKey.)
     if (songs.size <= ARRANGED_AT_ONCE) return remember(songs, view, dated) { work { false } }
