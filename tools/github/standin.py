@@ -278,7 +278,9 @@ class AdminHandler(Handler):
 
 def serve(kind, port, tls):
     handler = AdminHandler if kind == "admin" else type(kind.title() + "Handler", (Handler,), {"kind": kind})
-    server = ThreadingHTTPServer(("127.0.0.1" if kind == "admin" else "0.0.0.0", port), handler)
+    # (Reached by the emulator through adb reverse, the stand-in listens on this machine only.)
+    local = kind == "admin" or args.host in ("127.0.0.1", "localhost")
+    server = ThreadingHTTPServer(("127.0.0.1" if local else "0.0.0.0", port), handler)
     if tls:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(args.cert, args.key)
