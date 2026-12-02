@@ -1,0 +1,253 @@
+use super::*;
+use crate::client::{test_close_machine, test_dispatch, test_link_machine, test_push_ingress};
+use nexus_core::{
+    link::{
+        command::Adopt,
+        message::{Against, At, Entry, LiveAnswer, Why},
+        moving::{MOVE_MS, START_MS},
+    },
+    nexus::{
+        account::{Name, RequestId},
+        line::{self, FromPeer, Payload, ToPeer},
+        proto::Speaks,
+    },
+};
+
+const LINE: LineId = LineId { account_generation: 1, line_generation: 1 };
+const SONG: &str = "north";
+const LOADED: u64 = 7;
+
+struct Rig {
+    machine: u64,
+    phone: Phone,
+    den: line::Place,
+    nonce: u8,
+}
+
+impl Rig {
+    fn new(one_host: Option<u64>) -> Self {
+        let place = |id, name, kind| line::Place {
+            place: PlaceId::from_bytes([id; 16]),
+            device: DeviceId::new(u64::from(id)).unwrap(),
+            name: Name::new(name).unwrap(),
+            kind,
+            speaks: Speaks::new(1, 1).unwrap(),
+        };
+        let own = place(1, "Phone", DeviceKind::Phone);
+        let den = place(2, "Den", DeviceKind::Pc);
+        let machine = test_link_machine(one_host);
+        test_push_ingress(machine, Ingress::Ready { line: LINE, ready: line::Ready {
+            place: own.place,
+            places: PlaceList::new(vec![own, den.clone()]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        } });
+        Self { machine, phone: Phone::new(one_host), den, nonce: 100 }
+    }
+
+    fn dispatch(&self, kind: PeerKind, nonce: Nonce, number: Option<RequestId>, payload: Payload) {
+        let peer = LivePeer { line: LINE, place: self.den.place, device: self.den.device };
+        test_dispatch(self.machine, peer, &FromPeer {
+            from: peer.place, device: peer.device, kind, nonce, number, payload,
+        });
+    }
+
+    fn ask(&self, id: u8, ask: LiveAsk) -> Nonce {
+        let nonce = Nonce::from_bytes([id; 16]);
+        let payload = ask.payload_speaking(self.phone.device.mode().speaks()).unwrap();
+        self.dispatch(PeerKind::Ask, nonce, RequestId::new(id.into()), payload);
+        nonce
+    }
+
+    fn turn(&mut self, at: u64, event: Event, player: PlayerState,
+        apply: &dyn Fn(&Command) -> ApplyResult, read: &dyn Fn() -> Option<PlayerState>,
+    ) -> Output {
+        let nonces = (self.nonce..self.nonce + 4).map(|n| format!("{n:02x}").repeat(16)).collect();
+        self.nonce += 4;
+        let out = self.phone.turn_with_player_read(Input {
+            machine: self.machine, now_ms: at, event, player, nonces,
+            choices: vec![], car: None, line_status: None, forget_host: false, events: vec![],
+        }, &|command, _, _, _, _, _| Some(apply(command)), &|_, _| {}, read);
+        assert!(!out.ingress_fault);
+        assert!(out.contract_broken.is_empty());
+        out
+    }
+
+    fn brief(&mut self, at: u64) -> LiveState {
+        let nonce = self.ask(1, LiveAsk::Look(Want::Brief));
+        let out = self.turn(at, Event::Ingress, stopped(), &no_command, &|| Some(stopped()));
+        LiveState::read(&answer(&out, nonce).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        test_close_machine(self.machine);
+    }
+}
+
+fn no_command(command: &Command) -> ApplyResult {
+    panic!("unexpected player command: {command:?}");
+}
+
+fn sends(out: &Output) -> impl Iterator<Item = ToPeer> + '_ {
+    out.effects.iter().filter_map(|effect| effect["send"]["frame"].as_str()).map(|frame| {
+        let ClientFrame::Peer(peer) = ClientFrame::read(frame.as_bytes()).unwrap() else {
+            panic!("expected a peer frame");
+        };
+        peer
+    })
+}
+
+fn answer(out: &Output, nonce: Nonce) -> Option<Payload> {
+    sends(out).find(|peer| peer.kind == PeerKind::Answer && peer.nonce == nonce).map(|peer| peer.payload)
+}
+
+fn state(queue: u64, position: f64, playing: bool, sounding: bool, steer_playing: bool) -> PlayerState {
+    PlayerState {
+        queue_number: queue, playing, sounding_queue: sounding.then_some(queue),
+        steer_playing: Some(steer_playing), accepts_control: true,
+        full: Full {
+            position,
+            now: Some(Entry { id: SONG.into(), title: "North Arcade".into(), duration: 230, ..Default::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn stopped() -> PlayerState { state(5, 0.0, false, false, false) }
+fn starting() -> PlayerState { state(LOADED, 0.0, true, false, true) }
+// Supply the opposite projection to catch anyone accidentally using it to judge a handover.
+fn sounded() -> PlayerState { state(LOADED, 0.05, true, true, false) }
+
+fn load(command: &Command) -> ApplyResult {
+    assert!(matches!(command, Command::Adopt(_)), "{command:?}");
+    ApplyResult { changed: 1, player: starting() }
+}
+
+#[test]
+fn one_host_reports_and_news_ignore_stray_steer_intent() {
+    let mut rig = Rig::new(Some(0x5eed));
+    let out = rig.turn(900, Event::Tick, sounded(), &no_command, &|| None);
+    let report = out.effects.iter().find_map(|effect| effect.get("host_report")).unwrap();
+    assert_eq!(report["sounding"], true);
+    let act = &report["act"];
+    let nonce = rig.ask(1, LiveAsk::Look(Want::Brief));
+    let out = rig.turn(1_000, Event::Ingress, starting(), &no_command, &|| panic!("one-host late read"));
+    let state = LiveState::read(&answer(&out, nonce).unwrap()).unwrap();
+    assert_eq!(state.intends, Some(true));
+    assert!(!state.playing);
+    let report = out.effects.iter().find_map(|effect| effect.get("host_report")).unwrap();
+    assert_eq!(&report["act"], act);
+    assert_eq!(report["sounding"], false);
+
+    // The first turn may send a discovery look. On the next turn news has the floor.
+    let out = rig.turn(1_050, Event::Tick, starting(), &no_command, &|| None);
+    assert!(!sends(&out).any(|peer| peer.kind == PeerKind::State));
+    let mut player = Player::new(starting(), &|_, _, _, _, _| unreachable!());
+    let turn = LiveTurn { now_ms: 1_050, authorized: &|_, _| true, player: &mut player };
+    assert_eq!(rig.phone.news_stamp(&turn, None), None);
+}
+
+#[test]
+fn steer_look_uses_a_fresh_capture_and_skips_an_unavailable_reading() {
+    let mut rig = Rig::new(None);
+    let nonce = rig.ask(1, LiveAsk::Look(Want::Full));
+    let out = rig.turn(1_050, Event::Ingress, stopped(), &no_command, &|| {
+        Some(state(LOADED, 0.05, true, true, true))
+    });
+    let reply = LiveState::read(&answer(&out, nonce).unwrap()).unwrap();
+    assert!(reply.playing);
+    assert_eq!(reply.against.queue_number, LOADED);
+    assert_eq!(reply.full.unwrap().position, 0.05);
+
+    let nonce = rig.ask(2, LiveAsk::Look(Want::Full));
+    let read = Cell::new(false);
+    let out = rig.turn(1_100, Event::Ingress, starting(), &no_command, &|| {
+        read.set(true);
+        None
+    });
+    assert!(read.get());
+    assert!(answer(&out, nonce).is_none());
+}
+
+#[test]
+fn steer_adopt_waits_for_real_sound_before_answering_changed() {
+    for real_sound in [false, true] {
+        let mut rig = Rig::new(None);
+        let against = rig.brief(1_000).against;
+        let command = Command::Adopt(Adopt {
+            songs: vec![SONG.into()], index: 0, queued: 0, position: 0.0, context: String::new(),
+        });
+        let nonce = rig.ask(2, LiveAsk::Do { command, against });
+        let out = rig.turn(1_050, Event::Ingress, stopped(), &no_command, &|| None);
+        let work = out.effects.iter().find_map(|effect| effect["work"]["handle"].as_u64()).unwrap();
+        let loaded_at = 1_100;
+        let out = rig.turn(loaded_at, Event::FinishWork { work, found: vec![SONG.into()] }, stopped(), &load, &|| None);
+        assert!(answer(&out, nonce).is_none());
+        let out = rig.turn(loaded_at + 50, Event::Tick, starting(), &no_command, &|| None);
+        assert!(answer(&out, nonce).is_none());
+
+        if real_sound {
+            let out = rig.turn(loaded_at + 100, Event::Tick, sounded(), &no_command, &|| None);
+            assert_eq!(LiveAnswer::read(&answer(&out, nonce).unwrap()), Some(LiveAnswer::Changed));
+        } else {
+            let pauses = Cell::new(0);
+            let out = rig.turn(loaded_at + START_MS, Event::Tick, starting(), &|command| {
+                assert_eq!(*command, Command::Pause);
+                pauses.set(pauses.get() + 1);
+                ApplyResult { changed: 1, player: state(LOADED, 0.0, false, false, false) }
+            }, &|| None);
+            assert_eq!(pauses.get(), 1);
+            assert_eq!(LiveAnswer::read(&answer(&out, nonce).unwrap()), Some(LiveAnswer::Refused(Why::Cannot)));
+        }
+    }
+}
+
+#[test]
+fn steer_pull_waits_for_real_sound_before_sending_moved() {
+    let moved = |out: &Output| sends(out).any(|peer| {
+        peer.kind == PeerKind::Ask &&
+            matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Do { command: Command::Moved, .. }, _)))
+    });
+    for real_sound in [false, true] {
+        let mut rig = Rig::new(None);
+        rig.brief(1_000);
+        let pressed_at = 1_050;
+        let out = rig.turn(pressed_at, Event::ContinueHere { press: 1, device: rig.den.device.get() },
+            stopped(), &no_command, &|| None);
+        let ask = sends(&out).find(|peer| {
+            matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Queue), _)))
+        }).unwrap();
+        let queue = LiveState {
+            speaks: SPEAKS, against: Against { at: At { generation: 1, minute: 0 }, queue_number: 23 },
+            busy: false, playing: true, title: "North Arcade".into(), artist: String::new(),
+            steering: String::new(), can_set_volume: false, full: None,
+            queue: Some(Handed::fitted(&[SONG.into()], 0, 0.0, "")),
+            can_start: None, intends: None,
+        };
+        rig.dispatch(PeerKind::Answer, ask.nonce, ask.number, queue.payload().unwrap());
+        let out = rig.turn(1_100, Event::Ingress, stopped(), &no_command, &|| None);
+        let work = out.effects.iter().find_map(|effect| effect["load_pull"]["handle"].as_u64()).unwrap();
+        let out = rig.turn(1_150, Event::FinishPull { work, found: vec![SONG.into()] }, stopped(), &load, &|| None);
+        assert!(!moved(&out));
+        let out = rig.turn(1_200, Event::Tick, starting(), &no_command, &|| None);
+        assert!(!moved(&out));
+
+        if real_sound {
+            let out = rig.turn(1_250, Event::Tick, sounded(), &no_command, &|| None);
+            assert!(moved(&out));
+        } else {
+            let pauses = Cell::new(0);
+            let out = rig.turn(pressed_at + MOVE_MS + 1, Event::Tick, starting(), &|command| {
+                assert_eq!(*command, Command::Pause);
+                pauses.set(pauses.get() + 1);
+                ApplyResult { changed: 1, player: state(LOADED, 0.0, false, false, false) }
+            }, &|| None);
+            assert_eq!(pauses.get(), 1);
+            assert!(!moved(&out));
+            assert!(out.effects.iter().any(|effect| effect["refusal"].as_str()
+                .is_some_and(|text| text.ends_with("cause did-not-start"))));
+        }
+    }
+}

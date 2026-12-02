@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nexus_core::{
-    link::{bind::MarkedPeer, device::LivePeer, host::Heard, message::LiveState},
+    link::{bind::MarkedPeer, device::LivePeer, host::Heard, message::{LiveAsk, LiveState}},
     nexus::{
         client::{HostLineEffect, LineId, LineJudging},
         line::{PeerKind, PlaceList, Ready, Reply, ServerFrame},
@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
-    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)> },
+    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
     /// One-host mode only: what the line hands up for the rule (C21's `HostLineEffect`).
@@ -80,7 +80,7 @@ struct LineOutput<'a> {
 }
 
 impl WireEffect<'_> {
-    fn marked(self) -> Result<Ingress, ()> {
+    fn marked(self, one_host: bool) -> Result<Ingress, ()> {
         use ServerFrame as Frame;
 
         fn frame(kind: &str, body: &RawValue) -> Result<Frame, ()> {
@@ -107,7 +107,9 @@ impl WireEffect<'_> {
                         .flatten()
                         .filter(|state| state.queue.is_none())
                         .map(|state| (LivePeer { line, place: peer.from, device: peer.device }, state));
-                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview }
+                    let look = !one_host && peer.kind == PeerKind::Ask &&
+                        matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(_), _)));
+                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview, look }
                 },
                 _ => return Err(()),
             },
@@ -178,7 +180,7 @@ impl Inbox {
                 }
             } else {
                 let effect = format!(r#"{{"{kind}":{}}}"#, body.get());
-                serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked()?
+                serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked(self.one_host)?
             };
             if matches!((&marked, self.marked.back()),
                 (Ingress::Places { line: next, .. }, Some(Ingress::Places { line: previous, .. })) if next == previous)
@@ -208,6 +210,11 @@ impl Inbox {
             Ok(marked)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_dispatch_output(line: LineId, frame: &nexus_core::nexus::line::FromPeer) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({"line": {"effects": [{"dispatch": {"line": line, "peer": frame}}]}})).unwrap()
 }
 
 #[cfg(test)]
@@ -288,5 +295,33 @@ mod tests {
         assert!(!inbox.wakes("host"));
         assert!(!inbox.mark(format!(r#"{{"line":{{"effects":[{WORD}]}}}}"#).as_bytes()));
         assert!(inbox.take().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_host_inbox_never_marks_a_dispatch_as_a_late_look() {
+        use nexus_core::link::message::Want;
+        use nexus_core::nexus::{
+            account::{DeviceId, RequestId},
+            line::{FromPeer, Nonce, PlaceId},
+        };
+
+        let line = LineId { account_generation: 1, line_generation: 2 };
+        for want in [Want::Brief, Want::Full, Want::Queue] {
+            let frame = FromPeer {
+                from: PlaceId::from_bytes([1; 16]),
+                device: DeviceId::new(1).unwrap(),
+                nonce: Nonce::from_bytes([2; 16]),
+                kind: PeerKind::Ask,
+                number: RequestId::new(1),
+                payload: LiveAsk::Look(want).payload().unwrap(),
+            };
+            let output = test_dispatch_output(line, &frame);
+            for one_host in [true, false] {
+                let mut inbox = Inbox::new(one_host);
+                assert!(inbox.mark(&output));
+                assert!(matches!(inbox.take().unwrap().pop_front(),
+                    Some(Ingress::Dispatch { look, .. }) if look != one_host));
+            }
+        }
     }
 }
