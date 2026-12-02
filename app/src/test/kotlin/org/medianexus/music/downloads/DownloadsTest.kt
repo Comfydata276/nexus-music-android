@@ -420,9 +420,17 @@ class DownloadsTest {
         catalogue.keep(original)
         idle()
         assertEquals("A", engine.state.value.collections.single().name)
-        assertEquals(revision, engine.browseChanges.value)
         clock.idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
         assertEquals(revision + 2, engine.browseChanges.value)
+
+        // The mix watcher reads the catalogue directly. Even if both edits occur on
+        // one main turn and the engine never publishes B, that read must be invalidated.
+        catalogue.keep(original.copy(name = "B"))
+        assertEquals("B", catalogue.collection(original.key)?.name)
+        catalogue.keep(original)
+        assertEquals(revision + 2, engine.browseChanges.value)
+        clock.idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
+        assertEquals(revision + 4, engine.browseChanges.value)
     }
 
     @Test
