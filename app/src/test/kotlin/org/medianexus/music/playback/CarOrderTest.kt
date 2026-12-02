@@ -48,6 +48,14 @@ class CarOrderTest {
     /** When a song was added, as the account's dates have it: here, its `created` day. */
     private fun dates(songs: List<Song>) = LongArray(songs.size) { Arrange.dayStart(Arrange.parseTime(songs[it].created)) }
 
+    /** The account's own dates for a list (`ListOrder.dates`, what `AccountGraph.addedDates`
+     *  is), with no playlist notes noted: a playlist's songs by the day they joined the
+     *  library, Liked songs by when each was liked. */
+    private fun datesFor(key: String, songs: List<Song>) = ListOrder.dates(key, songs) { _, list -> LongArray(list.size) }
+
+    /** What is downloaded, as the car's tree is given it. */
+    private var downloads = org.medianexus.music.downloads.DownloadsState()
+
     private fun song(i: Int) = Song(
         id = "s$i",
         // Titles, artists, albums and lengths that each sort differently from the list's own
@@ -77,8 +85,10 @@ class CarOrderTest {
         // server is not known to be there yet: what is kept is shown at once, never waited on.
         tree = CarTree(
             library,
-            offline = CarOffline(now = { false }, availability = availability, downloads = { org.medianexus.music.downloads.DownloadsState() }, unsure = { true }, settle = { }),
-            order = { key, songs -> ListOrder.chosen(key, prefs[key], songs, ::dates) },
+            offline = CarOffline(now = { false }, availability = availability, downloads = { downloads }, unsure = { true }, settle = { }),
+            order = { key, songs -> ListOrder.chosen(key, prefs[key], songs) { datesFor(key, it) } },
+            orderStamp = { key -> ListView.opening(key, prefs[key]) },
+            view = { key -> ListView.opening(key, prefs[key]) },
         )
     }
 
@@ -89,9 +99,10 @@ class CarOrderTest {
 
     /** The ids a list's page on the phone shows, in order: the arrangement it draws. */
     private fun onThePhone(key: String, songs: List<Song>): List<String> {
+        // (The page's own path: the order it opens in, with an empty find box, arranged as
+        // SongListPage.rememberShown arranges it.)
         val view = ListView.opening(key, prefs[key])
-        val order = ListOrder.places(songs, view, ::dates) ?: IntArray(songs.size) { it }
-        return order.map { songs[it].id }
+        return ListOrder.shown(songs, view, { datesFor(key, it) }).order.map { songs[it].id }
     }
 
     @Test
@@ -216,5 +227,121 @@ class CarOrderTest {
         assertEquals(key, tree.orderKey(ListRef.DownloadedList(key)))
         assertNull(tree.orderKey(ListRef.Album("al-1")))
         assertNotNull(tree.orderedBy(CarNode.Part(CarNode.Playlist("p2000"), 0, 10)))
+    }
+
+    // ---- Round 2 (review of P37) ---------------------------------------------------------------
+
+    @Test
+    fun aPlaylistAskedForByVoicePlaysInTheOrderChosenForIt() = runBlocking {
+        // MUST 1: "play List p223" played the server's order, by the most hands-free way in.
+        library.pages.put(library.playlists(), listOf(Playlist(id = "p223", name = "List p223", songCount = 223)))
+        val key = "playlist:p223"
+        val list = playlist("p223", 223).songs
+        for (choice in listOf(null, ListPrefs(sort = ListView.TITLE, sortChosen = true), ListPrefs(sort = ListView.DURATION, descending = true, sortChosen = true))) {
+            if (choice == null) prefs.remove(key) else prefs[key] = choice
+            val played = tree.forVoice(VoiceRequest(query = "List p223", focus = VoiceRequest.Focus.PLAYLIST, playlist = "List p223"))!!
+            assertEquals("$choice", onThePhone(key, list), played.songs.map { it.id })
+            assertEquals(0, played.start)
+            assertEquals(key, played.source)
+            assertEquals(played.songs.map { s -> list.indexOfFirst { it.id == s.id } }, played.places)
+        }
+    }
+
+    /** Songs that tie: equal titles, artists, albums and lengths, added the same day, or with
+     *  no date at all. */
+    private val ties = listOf(
+        Song(id = "t1", title = "Same", artist = "B", album = "X", duration = 100, created = "2024-05-01T10:00:00Z", starred = "2024-06-01T10:00:00Z"),
+        Song(id = "t2", title = "same", artist = "a", album = "x", duration = 100, created = "2024-05-01T23:00:00Z", starred = "2024-06-01T10:00:00Z"),
+        Song(id = "t3", title = "Other", artist = "B", album = "Y", duration = 90, created = "", starred = ""),
+        Song(id = "t4", title = "Same", artist = "A", album = "X", duration = 100, created = "2024-04-01T10:00:00Z", starred = "2024-07-01T10:00:00Z"),
+        Song(id = "t5", title = "Ünder", artist = "C", album = "Z", duration = 90, created = "", starred = ""),
+        Song(id = "t6", title = "Other", artist = "b", album = "y", duration = 300, created = "2024-05-01T08:00:00Z", starred = "2024-06-01T10:00:00Z"),
+    )
+
+    @Test
+    fun tiesInEveryOrderAndEachDirectionAreTheSameOnThePhonesPageAndInTheCar() = runBlocking {
+        library.pages.put(library.playlist("ties"), Playlist(id = "ties", name = "Ties", songs = ties, songCount = ties.size))
+        library.pages.put(library.liked(), org.medianexus.music.net.Found(songs = ties))
+        for ((key, node) in listOf("playlist:ties" to CarNode.Playlist("ties"), "liked" to CarNode.Liked)) {
+            for (sort in 0 until ListView.SORTS) for (descending in listOf(false, true)) {
+                if (sort == ListView.OWN && descending) continue
+                prefs[key] = ListPrefs(sort = sort, descending = descending, sortChosen = true)
+                assertEquals("$key order $sort descending $descending", onThePhone(key, ties), shown(node).map { it.song!!.id })
+            }
+            // Never chosen: newest first, by the playlist's days or the likes' dates; a song with
+            // no date at all last, the ties in the list's own order, turned round whole.
+            prefs.remove(key)
+            assertEquals(onThePhone(key, ties), shown(node).map { it.song!!.id })
+        }
+        // Pinned, not only the same as the page: by title, A to Z, whatever the case, the ties
+        // in the list's own order; "Ü" after the Latin letters, as the phone has always put it.
+        prefs["playlist:ties"] = ListPrefs(sort = ListView.TITLE, sortChosen = true)
+        assertEquals(listOf("t3", "t6", "t1", "t2", "t4", "t5"), shown(CarNode.Playlist("ties")).map { it.song!!.id })
+        prefs.remove("liked")
+        // By the liked date, newest first (t4 liked last), no date (t3, t5) last.
+        assertEquals(listOf("t4", "t6", "t2", "t1", "t5", "t3"), shown(CarNode.Liked).map { it.song!!.id })
+    }
+
+    @Test
+    fun aDownloadedPlaylistIsInTheSameOrderInTheCarAndOnThePhonesDownloadedPage() {
+        // MUST 2: the phone's page of a downloaded list (DownloadedListPage) showed the
+        // download's own order, the car the chosen one. Both now: the chosen one.
+        val list = playlist("p9", 9).songs
+        downloads = org.medianexus.music.downloads.DownloadsState(
+            downloaded = list.associate { it.id to org.medianexus.music.downloads.Downloaded(it, "${it.id}.flac", 4, at = 1, suffix = "flac") },
+            collections = listOf(org.medianexus.music.downloads.DownloadedList("playlist:p9", "List p9", songs = list.map { it.id })),
+        )
+        val key = "playlist:p9"
+        for (choice in listOf(null, ListPrefs(sort = ListView.ALBUM, sortChosen = true), ListPrefs(sort = ListView.OWN, sortChosen = true))) {
+            if (choice == null) prefs.remove(key) else prefs[key] = choice
+            // The phone's downloaded page: ListOrder.places with the list's own choice, as the page has it.
+            val page = ListOrder.places(list, ListView.following(key, prefs[key], ""), { datesFor(key, it) })?.map { list[it].id } ?: list.map { it.id }
+            assertEquals("$choice", page, shown(CarNode.DownloadedList(key)).map { it.song!!.id })
+        }
+    }
+
+    @Test
+    fun theTilesCarryTheOrderActionsAndEachChoosesAnOrderForItsList() = runBlocking {
+        library.pages.put(library.playlists(), listOf(Playlist(id = "p9", name = "List p9", songCount = 9)))
+        val tile = tree.children(CarNode.Playlists)!!.first { CarIds.parse(it.id) == CarNode.Playlist("p9") }
+        assertEquals(CarTree.ORDER_ACTIONS, tile.actions)
+        assertEquals("playlist:p9" to ListView(ListView.ADDED, true), tree.orderFor(tile.id, CarTree.ORDER_NEWEST))
+        assertEquals("playlist:p9" to ListView(ListView.OWN), tree.orderFor(tile.id, CarTree.ORDER_OWN))
+        assertEquals("playlist:p9" to ListView(ListView.TITLE, false), tree.orderFor(tile.id, CarTree.ORDER_TITLE))
+        assertEquals("liked" to ListView(ListView.TITLE, false), tree.orderFor(CarIds.format(CarNode.Liked), CarTree.ORDER_TITLE))
+        assertEquals("playlist:p9", tree.orderFor(CarIds.format(CarNode.DownloadedList("playlist:p9")), CarTree.ORDER_OWN)?.first)
+        assertNull(tree.orderFor(CarIds.format(CarNode.Album("al-1")), CarTree.ORDER_TITLE))
+        assertNull(tree.orderFor(tile.id, "org.medianexus.music.LIKE"))
+        // No song row, no album, carries them.
+        assertTrue(tree.children(CarNode.Playlist("p9"))!!.all { it.actions.isEmpty() })
+    }
+
+    @Test
+    fun playAllSaysTheOrderTheListIsIn() = runBlocking {
+        val key = "playlist:p9"
+        prefs.remove(key)
+        assertEquals("9 songs, newest first", tree.children(CarNode.Playlist("p9"))!!.first().subtitle)
+        prefs[key] = ListPrefs(sort = ListView.TITLE, descending = true, sortChosen = true)
+        assertEquals("9 songs, by title, Z to A", tree.children(CarNode.Playlist("p9"))!!.first().subtitle)
+        prefs[key] = ListPrefs(sort = ListView.OWN, sortChosen = true)
+        assertEquals("9 songs, Custom order", tree.children(CarNode.Playlist("p9"))!!.first().subtitle)
+        // "Shuffle", and an album's "Play all", as they were.
+        assertEquals("9 songs", tree.children(CarNode.Playlist("p9"))!![1].subtitle)
+        assertEquals("5 songs", tree.children(CarNode.Album("al-1"))!!.first().subtitle)
+    }
+
+    @Test
+    fun aDateChangeReadsAgainOnlyAListWhoseOrderMoved() = runBlocking {
+        val key = "playlist:p9"
+        prefs.remove(key)
+        shown(CarNode.Playlist("p9"))
+        // Nothing moved: not read again.
+        assertEquals(false, tree.orderMoved(key))
+        // A list never shown in the car: nothing to read again.
+        assertEquals(false, tree.orderMoved("playlist:p223"))
+        // Its order moved (here, chosen otherwise, as new dates would move it): read again, once.
+        prefs[key] = ListPrefs(sort = ListView.ADDED, descending = false, sortChosen = true)
+        assertEquals(true, tree.orderMoved(key))
+        assertEquals(false, tree.orderMoved(key))
     }
 }

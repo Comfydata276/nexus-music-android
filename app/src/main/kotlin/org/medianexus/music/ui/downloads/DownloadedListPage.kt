@@ -83,6 +83,18 @@ fun DownloadedListPage(route: Route.Downloaded) {
     val from by player.from.collectAsStateWithLifecycle()
     val queueShuffle by player.shuffle.collectAsStateWithLifecycle()
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
+    // A playlist or Liked songs: in the order chosen for it, as its page online and the car
+    // show it (ListOrder; P37 round 2). Every field an order needs is kept with the download.
+    // An album: as it comes, disc and track.
+    val account = ui.account
+    val dated by (account?.added?.version ?: org.medianexus.music.ui.lists.NO_DATES).collectAsStateWithLifecycle()
+    val view = remember(settings.lists[route.list], route.list, isAlbum) {
+        if (isAlbum) org.medianexus.music.library.ListView() else org.medianexus.music.library.ListView.following(route.list, settings.lists[route.list], "")
+    }
+    val order = remember(songs, view, org.medianexus.music.library.ListView.datesKey(view, dated)) {
+        org.medianexus.music.library.ListOrder.places(songs, view, { account?.addedDates(route.list, it) ?: LongArray(it.size) })
+    }
+    val rows = remember(order, songs) { order?.asList() ?: songs.indices.toList() }
     val list = rememberLazyListState()
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     val ids = remember(songs) { songs.mapTo(HashSet()) { it.id } }
@@ -101,7 +113,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 title = name,
                 canPlay = true,
                 playing = from.isList(key) && !from.paused,
-                onPlay = { if (from.isList(key)) player.playPause() else ui.play(songs, 0, name, key, anyStart = true) },
+                onPlay = { if (from.isList(key)) player.playPause() else ui.play(songs, rows.firstOrNull() ?: 0, name, key, anyStart = true, view = view, shown = order) },
                 shuffle = if (key == from.source) queueShuffle else settings.lists[key]?.shuffle ?: false,
                 onShuffle = { ui.toggleListShuffle(key, from.source, queueShuffle) },
                 inline = inline,
@@ -125,15 +137,16 @@ fun DownloadedListPage(route: Route.Downloaded) {
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "hero", contentType = "hero") { Hero(hero, actions = if (sideways) ({ actions(true) }) else null) }
             if (!sideways) item(key = "actions", contentType = "actions") { actions(false) }
-            itemsIndexed(songs, key = { index, song -> "$index/${song.id}" }, contentType = { _, _ -> "song" }) { index, song ->
-                val base = remember(song, index, isAlbum) {
+            itemsIndexed(rows, key = { _, place -> "$place/${songs[place].id}" }, contentType = { _, _ -> "song" }) { row, index ->
+                val song = songs[index]
+                val base = remember(song, index, row, isAlbum) {
                     val detail = if (!isAlbum && song.album.isNotEmpty()) "${song.artistLabel} • ${song.album}" else song.artistLabel
-                    TrackRowData(song.id, song.title, detail, song.coverArt, if (isAlbum && song.track > 0) song.track.toString() else (index + 1).toString(), clock(song.duration))
+                    TrackRowData(song.id, song.title, detail, song.coverArt, if (isAlbum && song.track > 0) song.track.toString() else (row + 1).toString(), clock(song.duration))
                 }
                 val current = from.isRow(key, index, song.id)
                 TrackRow(
                     base.copy(liked = song.id in liked, current = current, paused = current && from.paused),
-                    onClick = { ui.play(songs, index, name, key) },
+                    onClick = { ui.play(songs, index, name, key, view = view, shown = order) },
                     queueSong = song,
                     onMore = { ui.menu = SongMenu(song) },
                     showCover = !isAlbum,

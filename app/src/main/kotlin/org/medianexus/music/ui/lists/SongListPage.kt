@@ -343,12 +343,8 @@ fun SongListPage(
 fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListView, dated: Long = 0, dates: (List<Song>) -> LongArray): org.medianexus.music.library.Shown<List<Song>>? {
     if (songs == null) return null
     if (view.isDefault) return remember(songs, view) { org.medianexus.music.library.Shown(songs, view, IntArray(songs.size) { it }) }
-    val work = { cancelled: () -> Boolean ->
-        // (Ordered where every list is: ListOrder, which the car uses too.)
-        var added: LongArray? = null
-        val order = org.medianexus.music.library.ListOrder.places(songs, view, { list -> dates(list).also { added = it } }, cancelled)
-        org.medianexus.music.library.Shown(songs, view, order ?: IntArray(songs.size) { it }, added)
-    }
+    // (Ordered where every list is: ListOrder, which the car uses too.)
+    val work = { cancelled: () -> Boolean -> org.medianexus.music.library.ListOrder.shown(songs, view, dates, cancelled) }
     // (`dated`: which reading of the dates this arrangement is for. See ListView.datesKey.)
     if (songs.size <= ARRANGED_AT_ONCE) return remember(songs, view, dated) { work { false } }
     val arranged by androidx.compose.runtime.produceState<org.medianexus.music.library.Shown<List<Song>>?>(null, songs, view, dated) {
@@ -363,7 +359,7 @@ fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListVie
 }
 
 /** Where no dates are kept (no account): they never change. */
-private val NO_DATES = kotlinx.coroutines.flow.MutableStateFlow(0L)
+internal val NO_DATES = kotlinx.coroutines.flow.MutableStateFlow(0L)
 
 /** A list this long or shorter is arranged as it is drawn: well under a frame's time. */
 private const val ARRANGED_AT_ONCE = 600

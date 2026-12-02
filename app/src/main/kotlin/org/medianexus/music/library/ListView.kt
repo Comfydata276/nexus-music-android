@@ -109,6 +109,38 @@ object ListOrder {
      *  places, or null for as it comes. */
     fun chosen(key: String, prefs: ListPrefs?, songs: List<Song>, dates: (List<Song>) -> LongArray): IntArray? =
         places(songs, ListView.following(key, prefs, ""), dates)
+
+    /**
+     * When each of a list's songs was added to it, in seconds (0 where that isn't known), for
+     * "Date added" (Windows' `added_dates`): a playlist's own notes (`noted`, by the
+     * playlist's id), else the day the song joined the library, the nearest thing the server
+     * knows; Liked songs, when each was liked; the Songs page, the day each joined the
+     * library. All of it is kept with a download too (the song's own record), so a list
+     * downloaded and played with no signal is in the same order.
+     */
+    fun dates(key: String, songs: List<Song>, noted: (String, List<Song>) -> LongArray): LongArray {
+        val day = { song: Song -> Arrange.dayStart(Arrange.parseTime(song.created)) }
+        return when {
+            key.startsWith("playlist:") -> {
+                val notes = noted(key.removePrefix("playlist:"), songs)
+                LongArray(songs.size) { if (notes[it] > 0) notes[it] else day(songs[it]) }
+            }
+            key == "liked" -> LongArray(songs.size) { Arrange.parseTime(songs[it].starred) }
+            // (The Songs page's list is places in the copy: read without making each a song.)
+            key == Library.SONGS && songs is PlacedSongs -> LongArray(songs.size) { Arrange.dayStart(songs.createdSeconds(it)) }
+            key == Library.SONGS -> LongArray(songs.size) { day(songs[it]) }
+            else -> LongArray(songs.size)
+        }
+    }
+
+    /** The arrangement a list's page draws (its order and find box, `view`), as the page
+     *  works it out: [Shown] with the list as it comes when nothing changes it. The phone's
+     *  page and the tests use this one path. */
+    fun shown(songs: List<Song>, view: ListView, dates: (List<Song>) -> LongArray, cancelled: () -> Boolean = { false }): Shown<List<Song>> {
+        var added: LongArray? = null
+        val order = places(songs, view, { list -> dates(list).also { added = it } }, cancelled)
+        return Shown(songs, view, order ?: IntArray(songs.size) { it }, added)
+    }
 }
 
 /**

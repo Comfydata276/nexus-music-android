@@ -64,6 +64,8 @@ object CarMedia {
                 },
             )
             .setExtras(extras)
+        // (The car's own actions on it, among the session's: see CarTree.ORDER_ACTIONS.)
+        if (entry.actions.isNotEmpty()) metadata.setSupportedCommands(entry.actions)
         entry.song?.let { song ->
             metadata.setArtist(song.artistLabel).setAlbumTitle(song.album.ifEmpty { null })
                 .setDurationMs(song.duration.takeIf { it > 0 }?.let { it * 1000L })
