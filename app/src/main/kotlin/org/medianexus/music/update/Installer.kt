@@ -66,6 +66,8 @@ class Installer(private val context: Context) {
 class InstallResult : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        // (Every answer is a line in Diagnostics, whether or not an updater is running to act on it.)
+        context.graph.diagnostics.note("Update: Android's answer to the install: ${statusName(status)}", now = true)
         val confirm = if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
             else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
@@ -76,10 +78,28 @@ class InstallResult : BroadcastReceiver() {
     }
 }
 
+/** PackageInstaller's statuses, by name. */
+internal fun statusName(status: Int): String = when (status) {
+    PackageInstaller.STATUS_SUCCESS -> "installed"
+    PackageInstaller.STATUS_PENDING_USER_ACTION -> "asks the person to confirm"
+    PackageInstaller.STATUS_FAILURE_ABORTED -> "cancelled"
+    PackageInstaller.STATUS_FAILURE_BLOCKED -> "blocked"
+    PackageInstaller.STATUS_FAILURE_CONFLICT -> "conflict"
+    PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "incompatible"
+    PackageInstaller.STATUS_FAILURE_INVALID -> "invalid"
+    PackageInstaller.STATUS_FAILURE_STORAGE -> "no storage"
+    else -> "failed ($status)"
+}
+
 /** The new build has replaced the old: Android wakes it with this. The updater notes the
  *  install as it starts (it compares the version it was installing with its own). */
 class Replaced : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) context.graph.updates?.replaced()
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        context.graph.diagnostics.note("Update: Android put ${org.medianexus.music.BuildConfig.VERSION_NAME} in place", now = true)
+        context.graph.updates?.replaced()
+        // (A debug build can be told to try opening itself here, to find out whether Android
+        // lets it: update/DebugUpdates.kt. A release build never does.)
+        DebugUpdates.afterReplaced(context)
     }
 }

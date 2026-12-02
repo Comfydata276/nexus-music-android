@@ -104,6 +104,20 @@ class DebugControl : BroadcastReceiver() {
             resultData = DebugHosts.set(context.applicationContext, entry)
             return
         }
+        // The updater's installer by itself (update/Installer.kt), for finding out what Android
+        // does with a self-update on each version: an APK the rig put in the app's files
+        // (run-as ... cp), read as the updater reads one, then handed to Android as it hands
+        // one. Android's answer goes to Diagnostics ("Update: Android's answer ...").
+        intent.getStringExtra("update_install")?.let { name ->
+            val file = java.io.File(context.filesDir, name)
+            val read = org.medianexus.music.update.Apk.read(context, file)
+            val same = read.signers != null && read.signers == org.medianexus.music.update.Apk.own(context)
+            resultData = runCatching {
+                org.medianexus.music.update.Installer(context).commit(file)
+                "handed to Android: ${read.packageName} ${read.versionName} (${read.versionCode}), same signer $same, installed ${org.medianexus.music.update.Apk.installedCode(context)}"
+            }.getOrElse { "failed: $it" }
+            return
+        }
         // The updater's stand-in for GitHub (update/DebugUpdates.kt), or "" for GitHub.
         intent.getStringExtra("updates")?.let { origins ->
             resultData = org.medianexus.music.update.DebugUpdates.set(context.applicationContext, origins)

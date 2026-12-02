@@ -171,17 +171,24 @@ cp "$reference" "$out/reference.apk"
 # Signed by the same certificate as the last build delivered, and by nothing else; and the
 # package and version the updater will check.
 tool() { (cd "$checkout" && NEXUS_ROLE=release-tools scripts/dx "$@"); }
-certs() { tool "$build_tools/apksigner" verify --print-certs "/work/build/release-beta/$1" | sed -n 's/^Signer #\([0-9]*\) certificate SHA-256 digest: \([0-9a-f]*\)$/\1 \2/p'; }
+# The distinct certificates a file is signed with, whatever apksigner calls its signers
+# ("Signer #1" with v1 signing, "V2 Signer"/"V3 Signer" without): one line each.
+certs() {
+  local said
+  said="$(tool "$build_tools/apksigner" verify --print-certs "/work/build/release-beta/$1")" || return 1
+  sed -n 's/^.*Signer.* certificate SHA-256 digest: \([0-9a-f]\{64\}\)$/\1/p' <<<"$said" | sort -u
+}
 mine="$(certs "$apk_name")" || fail "apksigner couldn't verify $apk_name. Nothing was published."
 theirs="$(certs reference.apk)" || fail "apksigner couldn't read the reference build. Nothing was published."
 rm -f "$out/reference.apk"
-[ "$(wc -l <<<"$mine")" = 1 ] && [ -n "$mine" ] || fail "$apk_name has $(wc -l <<<"$mine") signers, not one. Nothing was published."
-[ "$mine" = "$theirs" ] || fail "$apk_name is not signed by the certificate of $(basename "$reference") (${mine#1 } against ${theirs#1 }). Phones would refuse it as an update. Nothing was published."
-badging="$(tool "$build_tools/aapt2" dump badging "/work/build/release-beta/$apk_name" | head -n 1)"
+[ -n "$mine" ] && [ "$(wc -l <<<"$mine")" = 1 ] || fail "$apk_name is signed by $(grep -c . <<<"$mine") certificates, not one. Nothing was published."
+[ "$mine" = "$theirs" ] || fail "$apk_name is not signed by the certificate of $(basename "$reference") ($mine against $(tr '\n' ' ' <<<"$theirs")). Phones would refuse it as an update. Nothing was published."
+badging="$(tool "$build_tools/aapt2" dump badging "/work/build/release-beta/$apk_name")" || fail "aapt2 couldn't read $apk_name. Nothing was published."
+badging="$(head -n 1 <<<"$badging")"
 grep -q "^package: name='org.medianexus.music' versionCode='$code' versionName='$version'" <<<"$badging" \
   || fail "$apk_name is not org.medianexus.music $version ($code): $badging. Nothing was published."
 sha="$(sha256sum "$out/$apk_name" | cut -d' ' -f1)"
-echo "Built $version ($code): one-host linking OFF, the updater ON, signed by ${mine#1 }; SHA-256 $sha."
+echo "Built $version ($code): one-host linking OFF, the updater ON, signed by $mine; SHA-256 $sha."
 
 # The tag is made on the remote only if there is none, at this commit; if one appeared during
 # the build, nothing is published. (Only a tag this push created counts: "*" in git's report.)

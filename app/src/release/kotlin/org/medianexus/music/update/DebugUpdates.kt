@@ -9,4 +9,7 @@ import android.content.Context
 object DebugUpdates {
     @Suppress("UNUSED_PARAMETER")
     fun standIn(context: Context): StandIn? = null
+
+    @Suppress("UNUSED_PARAMETER")
+    fun afterReplaced(context: Context) = Unit
 }

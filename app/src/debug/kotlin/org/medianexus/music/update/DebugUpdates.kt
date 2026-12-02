@@ -2,6 +2,7 @@ package org.medianexus.music.update
 
 import android.content.Context
 import java.io.File
+import org.medianexus.music.graph
 
 /**
  * Debug builds only: the test rig's stand-in for GitHub on devbox (P41's `nexus-p41-github`),
@@ -23,6 +24,19 @@ object DebugUpdates {
         val made = parse(text)
         runCatching { if (made == null) file(context).delete() else file(context).writeText(text.trim()) }
         return if (made == null) "updates: GitHub" else "updates: stand-in ${made.api} (applies at the next start)"
+    }
+
+    /**
+     * The rig's question (P41): may the app open itself right after Android replaced it? With
+     * `debug-relaunch.txt` in the app's files, the new build tries to start its screen from
+     * Android's word that it is in place, and notes what Android let it do. Nothing else does.
+     */
+    fun afterReplaced(context: Context) {
+        if (!File(context.filesDir, "debug-relaunch.txt").exists()) return
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+        val outcome = runCatching { context.startActivity(launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        android.util.Log.i("NexusUpdate", "relaunch after replace: ${outcome.exceptionOrNull() ?: "asked"}")
+        context.graph.diagnostics.note("Update: (debug) asked to open the app after the install: ${outcome.exceptionOrNull()?.javaClass?.simpleName ?: "asked"}", now = true)
     }
 
     private fun parse(text: String): StandIn? {
