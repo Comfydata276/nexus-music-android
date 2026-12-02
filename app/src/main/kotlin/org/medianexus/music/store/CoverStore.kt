@@ -302,6 +302,20 @@ class CoverStore(
     /** The server can be reached again: try the covers that failed straight away. */
     fun retryFailed() = synchronized(failedAt) { failedAt.clear() }
 
+    internal suspend fun bytes(): Long? = withContext(io) {
+        if (!dir.exists()) 0L else dir.listFiles()?.filter { it.isFile }?.sumOf { it.length() }
+    }
+
+    /** Downloaded covers are pinned in a different folder. */
+    internal suspend fun clearCovers(): Boolean = withContext(io) {
+        folder.withLock {
+            val files = dir.listFiles() ?: return@withLock !dir.exists()
+            val left = files.filter { it.isFile && !it.delete() && it.exists() }
+            total = -1
+            left.isEmpty()
+        }
+    }
+
     /** Deletes the least lately written covers once they take more than `budget` bytes, down
      *  to three quarters of it, as Windows does. The covers of kept songs are neither trimmed
      *  nor counted: they stay while their songs do and are held by the kept songs' own limit,

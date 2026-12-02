@@ -1,5 +1,8 @@
 package org.medianexus.music.ui.settings
 
+import org.medianexus.music.ui.shell.Confirmations
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.Host
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -73,8 +76,23 @@ internal fun NexusAccount(graph: Graph) {
     val shown = nexusShown(graph) ?: return
     val nexus = graph.nexus ?: return
     val colors = Theme.colors
+    val appSession by nexus.appSession.collectAsStateWithLifecycle()
+    val confirmation = remember(nexus, shown.who, appSession?.scope) { Confirmations() }
+    fun askAccount(question: org.medianexus.music.ui.shell.Question, deed: () -> Unit) {
+        val session = nexus.appSession.value?.scope
+        val owner = nexus.shown.value?.who
+        confirmation.ask(question, valid = {
+            nexus.shown.value?.screen == "signed_in" && nexus.shown.value?.who == owner &&
+                nexus.appSession.value?.scope == session
+        }, deed = deed)
+    }
     SettingRow(shown.who.orEmpty(), shown.row) {
-        TextButton(stringResource(R.string.sign_out), onClick = { nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) }) })
+        TextButton(stringResource(R.string.sign_out), onClick = {
+            val pending = graph.accounts.state.value?.downloads?.pendingCount() ?: 0
+            askAccount(ConfirmWords.signOut(pending)) {
+                nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+            }
+        })
     }
     shown.music?.let { said ->
         BasicText(said, Modifier.padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.rowDetail.copy(color = colors.warm))
@@ -128,7 +146,12 @@ internal fun NexusAccount(graph: Graph) {
                 if (row.canForceOut) {
                     TextButton(
                         stringResource(if (row.working) R.string.forcing_out else R.string.force_out),
-                        onClick = { nexus.waitingForServer(); nexus.press(buildJsonObject { put("force_out", buildJsonObject { put("device", row.id) }) }) },
+                        onClick = {
+                            askAccount(ConfirmWords.device(row.name)) {
+                                nexus.waitingForServer()
+                                nexus.press(buildJsonObject { put("force_out", buildJsonObject { put("device", row.id) }) })
+                            }
+                        },
                         danger = true,
                         enabled = !row.working,
                         loading = row.working,
@@ -149,6 +172,7 @@ internal fun NexusAccount(graph: Graph) {
     // ---- Change password ----------------------------------------------------------------
     SettingHeading(stringResource(R.string.change_password))
     ChangePassword(graph, shown.password)
+    confirmation.Host()
 }
 
 @Composable
@@ -279,6 +303,7 @@ private fun ChangePassword(graph: Graph, said: NexusShown.Said) {
         Field(again, stringResource(R.string.password_again), secret = true, keyboardOptions = password.copy(imeAction = ImeAction.Done),
             onKeyboardAction = { submit() }, enabled = !working)
         PasswordMatch(confirmation)
+        BasicText(ConfirmWords.passwordChange(), style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
         if (wait > 0L) {
             BasicText(said.words, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.rowDetail.copy(color = Theme.colors.danger))
         }

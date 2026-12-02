@@ -34,6 +34,7 @@ internal data class Steered(
             val upcoming = (full["queue"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             val songs = upcoming.map(::songOf)
             val more = full.value("more")?.intOrNull ?: 0
+            val manual = upcoming.takeWhile { it.value("queued")?.booleanOrNull == true }.size
             val stale = view.value("stale")?.booleanOrNull == true
             val projected = !stale && player.value("playing")?.booleanOrNull == true
             return Steered(
@@ -43,11 +44,12 @@ internal data class Steered(
                     ?: (against["at"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.longOrNull ?: 0,
                 song = now,
                 queue = UpNext(
-                    songs, upcoming.takeWhile { it.value("queued")?.booleanOrNull == true }.size,
+                    songs, manual,
                     full.value("context")?.content.orEmpty(), songs.size + more,
                     // These row keys belong only to the captured Full. The remote move
                     // goes back with that view's handle, so it can't edit a newer queue.
                     songs.indices.map(Int::toLong),
+                    totalQueuedAhead = manual.takeIf { more == 0 || it < songs.size },
                 ),
                 positionMs = envelope.value("position_ms")?.longOrNull ?: 0,
                 durationMs = now?.duration?.times(1_000L) ?: 0,

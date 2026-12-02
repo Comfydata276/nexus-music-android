@@ -218,6 +218,7 @@ fun Shell(graph: Graph) {
         // Each sheet its own: one opened from another's choice (a menu's "Save as playlist")
         // would otherwise take on the state of the one closing, and open hidden.
         ui.sheet?.let { sheet -> androidx.compose.runtime.key(sheet) { SheetHost(sheet, onClose = { if (ui.sheet === sheet) ui.sheet = null }) } }
+        ui.confirmations.Host()
       }
     }
 }

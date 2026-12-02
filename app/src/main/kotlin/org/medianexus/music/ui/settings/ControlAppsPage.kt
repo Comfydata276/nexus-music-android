@@ -1,5 +1,8 @@
 package org.medianexus.music.ui.settings
 
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.ask
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -42,6 +45,7 @@ import org.medianexus.music.ui.theme.Theme
 fun ControlAppsPage(graph: Graph, onBack: () -> Unit) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val apps = settings.playbackApps
+    val ui = LocalUi.current
     LaunchedEffect(apps.size) { graph.controlApps.seen() }
     val colors = Theme.colors
     Column(Modifier.fillMaxSize()) {
@@ -61,7 +65,9 @@ fun ControlAppsPage(graph: Graph, onBack: () -> Unit) {
                 }
             }
             items(apps, key = { it.packageName + "/" + it.certificate }) { app ->
-                ControlApp(app, onAllow = { on -> graph.controlApps.allow(app, on) }, onForget = { graph.controlApps.forget(app) })
+                ControlApp(app, onAllow = { on -> graph.controlApps.allow(app, on) }, onForget = {
+                    ui.ask(ConfirmWords.forgetApp(app.label.ifEmpty { app.packageName }, app.allowed)) { graph.controlApps.forget(app) }
+                })
             }
         }
     }

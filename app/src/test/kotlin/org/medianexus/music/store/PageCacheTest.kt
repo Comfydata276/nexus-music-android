@@ -37,6 +37,28 @@ class PageCacheTest {
     private fun spec(key: String = "playlists", fetch: suspend () -> List<String>) = PageSpec(key, ListSerializer(String.serializer()), fetch)
 
     @Test
+    fun clearRemovesDiskAndMemoryAndFencesAnOlderWrite() = runBlocking {
+        val cache = cache()
+        val spec = spec { listOf("fresh") }
+        cache.fresh(spec)
+        val gate = CompletableDeferred<Unit>()
+        val waiting = CompletableDeferred<Unit>()
+        cache.beforeWrite = {
+            waiting.complete(Unit)
+            gate.await()
+        }
+        val late = async { cache.fresh(spec) }
+        withTimeout(2_000) { waiting.await() }
+        assertTrue(cache.clearPages())
+        gate.complete(Unit)
+        late.await()
+        assertEquals(0L, cache.bytes())
+        assertNull(cache.kept(spec))
+        assertNull(cache().kept(spec))
+        assertEquals(listOf("fresh"), cache.fresh(spec))
+    }
+
+    @Test
     fun showsTheKeptCopyAtOnceThenTheServers() = runBlocking {
         cache().fresh(spec { listOf("old") })
         now += 60_000

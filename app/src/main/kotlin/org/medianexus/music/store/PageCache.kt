@@ -108,6 +108,7 @@ class PageCache(
     /** Guards `memory`, `held` and every slot. */
     private val state = Any()
     private val slots = HashMap<String, Slot>()
+    private val diskWrites = Mutex()
 
     /** The pages held in memory, least lately used first, and what they weigh together. */
     private val memory = LinkedHashMap<String, Slot>(32, 0.75f, true)
@@ -180,7 +181,7 @@ class PageCache(
             // Changed meanwhile, and not held: read it again after the newer write.
             slot.disk.withLock { }
         }
-        return withContext(io) { readFile(spec) }
+        return diskWrites.withLock { withContext(io) { readFile(spec) } }
     }
 
     /**
@@ -390,13 +391,14 @@ class PageCache(
         beforeWrite(spec.key)
         slot.disk.withLock {
             // A newer write that got here first has made this one pointless.
-            if (slot.written < mine) {
-                val safe = withContext(io) { writeFile(spec, value) || fileFor(spec.key).let { !it.exists() || it.delete() } }
-                synchronized(state) {
-                    // Written, or at least no older copy left on disk to be read back: it may
-                    // be let go of now. Otherwise it stays held until a write succeeds.
-                    if (safe && slot.written < mine) slot.written = mine
-                    trim(keep = null)
+            diskWrites.withLock {
+                if (slot.written < mine) {
+                    val safe = withContext(io) { writeFile(spec, value) || fileFor(spec.key).let { !it.exists() || it.delete() } }
+                    synchronized(state) {
+                        // With no older copy on disk, the page can be let go of.
+                        if (safe && slot.written < mine) slot.written = mine
+                        trim(keep = null)
+                    }
                 }
             }
         }
@@ -427,8 +429,37 @@ class PageCache(
             slot.version
         }
         slot.disk.withLock {
-            val gone = withContext(io) { fileFor(key).let { !it.exists() || it.delete() } }
-            synchronized(state) { if (gone && slot.written < mine) slot.written = mine }
+            diskWrites.withLock {
+                val gone = withContext(io) { fileFor(key).let { !it.exists() || it.delete() } }
+                synchronized(state) { if (gone && slot.written < mine) slot.written = mine }
+            }
+        }
+    }
+
+    internal suspend fun bytes(): Long? = withContext(io) {
+        if (!dir.exists()) 0L else dir.listFiles()?.filter { it.isFile }?.sumOf { it.length() }
+    }
+
+    /** Invalidates memory and reads in flight before clearing the files. A page fetched
+     * after this point can refill the cache once the disk turn is released. */
+    internal suspend fun clearPages(): Boolean = withContext(io) {
+        diskWrites.withLock {
+            val cleared = synchronized(state) {
+                memory.clear()
+                held = 0
+                slots.values.associateWith { slot ->
+                    slot.version++
+                    slot.weight = 0
+                    slot.current.value = Current(slot.version, held = false, value = null, fresh = false, at = 0)
+                    slot.version
+                }
+            }
+            val files = dir.listFiles()
+            val done = files?.filter { it.isFile }?.map { it.delete() || !it.exists() }?.all { it } ?: !dir.exists()
+            synchronized(state) {
+                for ((slot, version) in cleared) slot.written = maxOf(slot.written, version)
+            }
+            done
         }
     }
 

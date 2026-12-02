@@ -54,6 +54,10 @@ data class UpNext(
     val uids: List<Long> = List(songs.size) { AppCommands.NONE },
     /** In a jam: who queued each row ("you", a guest's name, or empty). */
     val by: List<String> = emptyList(),
+    /** The full manual segment, including entries outside the controller's window. */
+    val totalQueuedAhead: Int? = queuedAhead,
+    /** Local service revision; remote clear goes back with its separate view handle. */
+    val revision: Long = 0L,
 )
 
 /**
@@ -301,6 +305,8 @@ class PlayerConnection(
                 songs, ahead.coerceAtMost(songs.size), c.playlistMetadata.title?.toString().orEmpty(),
                 total = extras.getInt(PlaybackService.EXTRA_AHEAD, songs.size).coerceAtLeast(songs.size),
                 uids = items.map { (it.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid ?: AppCommands.NONE },
+                totalQueuedAhead = ahead,
+                revision = extras.getLong(PlaybackService.EXTRA_QUEUE_REVISION),
             )
         }
         shuffleNow.value = c.shuffleModeEnabled
@@ -467,10 +473,20 @@ class PlayerConnection(
     }
 
     /** Empties "Next in queue" (`queued`), or the rest of the list after it. */
-    fun clear(queued: Boolean) {
+    fun clear(queued: Boolean, revision: Long = queue.value.revision, entry: Long = this.entry.value, changed: () -> Unit = {}) {
         // (A choice, at the tap: see [move].)
         Choices.take()
-        send(AppCommands.CLEAR, Bundle().apply { putBoolean("queued", queued) })
+        val args = Bundle().apply {
+            putBoolean("queued", queued)
+            putLong(AppCommands.CLEAR_REVISION, revision)
+            putLong(AppCommands.CLEAR_ENTRY, entry)
+        }
+        withController { controller ->
+            val sent = controller.sendCustomCommand(AppCommands.CLEAR, args)
+            sent.addListener({
+                if (runCatching { sent.get().resultCode }.getOrNull() != androidx.media3.session.SessionResult.RESULT_SUCCESS) changed()
+            }, ContextCompat.getMainExecutor(context))
+        }
     }
 
     /** Plays the entry `uid` now. */

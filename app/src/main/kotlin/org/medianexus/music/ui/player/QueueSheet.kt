@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.player
 
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.ask
 import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -142,6 +144,7 @@ private fun QueueList() {
     val remote = snapshot?.remote?.takeIf { !oneHost || steering }
     val localQueue by player.queue.collectAsStateWithLifecycle()
     val localSong by player.song.collectAsStateWithLifecycle()
+    val localEntry by player.entry.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
     val upNext = if (steering) remote?.queue ?: org.medianexus.music.playback.UpNext() else localQueue
     val song = if (steering) remote?.song else localSong
@@ -195,7 +198,32 @@ private fun QueueList() {
     }
 
     fun clear(queued: Boolean) {
-        if (!steering) player.clear(queued) else shownRemote?.let { player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), it.handle) }
+        val captured = if (steering) shownRemote ?: return else null
+        val expected = captured?.queue ?: upNext
+        val manual = expected.totalQueuedAhead
+        val count = manual?.let { if (queued) it else expected.total - it }
+        if (count != null && count <= 0) return
+        val entry = localEntry
+        val link = ui.graph.phoneLink
+        val device = snapshot?.steering ?: host?.hostName.orEmpty()
+        ui.ask(ConfirmWords.queue(queued, count)) {
+            val latest = link?.state?.value
+            val another = if (oneHost) link?.host?.value?.another == true else latest?.steering != null
+            if (captured == null) {
+                if (another || player.queue.value != expected || player.entry.value != entry) {
+                    ui.toast(ConfirmWords.queueChanged())
+                } else {
+                    player.clear(queued, expected.revision, entry) { ui.toast(ConfirmWords.queueChanged()) }
+                }
+            } else {
+                val view = latest?.remote
+                when {
+                    !another || view == null || view.stale -> ui.toast(ConfirmWords.deviceUnavailable(device))
+                    view.handle != captured.handle -> ui.toast(ConfirmWords.queueChanged())
+                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), captured.handle)
+                }
+            }
+        }
     }
 
     fun dragBy(amount: Float) {

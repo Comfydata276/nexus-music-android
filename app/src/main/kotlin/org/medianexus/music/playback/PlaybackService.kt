@@ -87,7 +87,6 @@ import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Http
 import org.medianexus.music.library.columns
 import org.medianexus.music.net.Song
-import org.medianexus.music.store.KeptSongs
 
 /**
  * The playback service: one ExoPlayer in a Media3 `MediaLibraryService`. The app's screens,
@@ -146,14 +145,7 @@ class PlaybackService : MediaLibraryService() {
                 view to org.medianexus.music.library.ListView.datesKey(view, account.added.version.value)
             },
         )
-        val kept = KeptSongs(
-            account.keptSongsDir, graph.database,
-            limitBytes = { graph.settings.value.cacheLimitMb * 1024L * 1024L },
-            // What is kept whole, told to the account's index as the cache opens and as songs
-            // are cleared away for the limit (see KeptIndex).
-            opened = { cache -> account.keptIndex.reconcile(org.medianexus.music.store.WholeMark.wholeKeys(cache)) { key -> Song(id = songIdOfKey(key)) } },
-            removed = { key -> account.keptIndex.gone(key) },
-        )
+        val kept = checkNotNull(account.keptSongs)
         val searches = SearchResults()
         /** What this account's conversions have been found to be, and the songs of its the
          *  phone turned out not to play as they are. By song id, which is only this server's
@@ -1299,7 +1291,6 @@ class PlaybackService : MediaLibraryService() {
         // is not going to be. (Each such wait then looks, and finds the account gone.)
         old.restoring.complete(Unit)
         // Off the main thread: closing writes the cache's index.
-        graph.scope.launch(Dispatchers.IO) { old.kept.close() }
     }
 
     /** Gives the player's reads what they need from the account they were made for. */
@@ -1495,6 +1486,7 @@ class PlaybackService : MediaLibraryService() {
         val extras = Bundle().apply {
             putInt(EXTRA_QUEUED_AHEAD, queue.queuedAhead())
             putInt(EXTRA_AHEAD, player.ahead)
+            putLong(EXTRA_QUEUE_REVISION, queue.revision)
             putString(EXTRA_SOURCE, queue.source)
             putInt(EXTRA_ORIGIN, queue.currentOrigin() ?: -1)
             putBoolean(EXTRA_CONVERTED, queue.current()?.id?.let { id -> era?.needsConverting?.let { id in it } } == true)
@@ -3146,6 +3138,9 @@ class PlaybackService : MediaLibraryService() {
             if (!Access.mayCustom(caller, customCommand.customAction)) {
                 return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             }
+            if (customCommand.customAction == AppActions.CLEAR && !AppCommands.clearMatches(player.queue, args)) {
+                return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+            }
             val input = customControl(customCommand.customAction)
             if (input != null && caller != Caller.OWN_INTERFACE &&
                 !localRoute(Access.linkOrigin(caller), input)
@@ -3840,6 +3835,7 @@ class PlaybackService : MediaLibraryService() {
          *  of the song playing (-1 for none); whether the server is converting that song. */
         const val EXTRA_QUEUED_AHEAD = "org.medianexus.music.QUEUED_AHEAD"
         const val EXTRA_AHEAD = "org.medianexus.music.AHEAD"
+        const val EXTRA_QUEUE_REVISION = "org.medianexus.music.QUEUE_REVISION"
         const val EXTRA_SOURCE = "org.medianexus.music.SOURCE"
         const val EXTRA_ORIGIN = "org.medianexus.music.ORIGIN"
         const val EXTRA_CONVERTED = "org.medianexus.music.CONVERTED"

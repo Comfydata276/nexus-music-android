@@ -521,9 +521,14 @@
     <string name="nothing_queued_after">Nothing queued after this</string>
     <string name="downloaded_songs">Downloaded songs</string>
     <string name="downloaded_songs_detail">%1$s. They play without the server, and from the phone even when it\'s reachable.</string>
+    <string name="cache">Cache</string>
+    <string name="cover_art_and_pages">Cover art and pages</string>
+    <string name="cache_detail">Cached cover art, pages and kept streaming copies.</string>
+    <string name="clear_cache">Clear cache</string>
+    <string name="cache_cleared">Cache cleared</string>
+    <string name="cache_not_cleared">Some cached files couldn\'t be removed. Try again.</string>
+    <string name="downloads_changed_try_again">Downloads changed. Check them and try again.</string>
     <string name="remove_all">Remove all</string>
-    <string name="remove_all_title">Remove all downloads?</string>
-    <string name="remove_all_detail">%1$s will be deleted from this phone, and the albums and playlists downloaded whole won\'t be kept up to date any more.</string>
     <string name="cancel">Cancel</string>
     <string name="app_version">Nexus Music %1$s</string>
     <string name="about_detail">A native player for Navidrome. Fonts: Bricolage Grotesque and Hanken Grotesk (SIL Open Font License). Icons: Lucide (ISC License).</string>
@@ -624,8 +629,6 @@
     <string name="rename_playlist">Rename playlist</string>
     <string name="save">Save</string>
     <string name="delete_playlist">Delete playlist</string>
-    <string name="delete_playlist_title">Delete this playlist?</string>
-    <string name="delete_playlist_detail">“%1$s” will be deleted from your Navidrome server. This can\'t be undone.</string>
     <string name="playlist_deleted">Playlist deleted</string>
     <string name="pin_to_top">Pin to top</string>
     <string name="unpin">Unpin</string>
@@ -789,10 +792,6 @@
     <string name="like_named">Like %1$s</string>
     <string name="diagnostics_send">Send diagnostics to your Nexus server</string>
     <string name="diagnostics_send_detail">Sends app and Android versions, settings, timings and counts of what went wrong.</string>
-    <string name="nexus_history_delete_title">Delete my listening history</string>
-    <string name="nexus_history_delete_detail">This deletes the listening and app activity your Nexus server recorded for this account across all your devices, including search words. You can\'t undo it.</string>
-    <string name="nexus_history_delete_copies">Nightly backups can retain this history for seven nights. Your server\'s admin may also have an earlier copy.</string>
-    <string name="nexus_history_delete_password">Enter your Nexus password to confirm.</string>
     <string name="nexus_history_password">Nexus password</string>
     <string name="device_name">Device name</string>
     <string name="device_name_detail">The name in your list of devices. It is sent when you start the app again and sign in.</string>

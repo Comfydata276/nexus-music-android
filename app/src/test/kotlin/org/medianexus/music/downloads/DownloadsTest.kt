@@ -790,6 +790,10 @@ class DownloadsTest {
         run { engine.download(listOf(s3), own = true) }
         until("all three") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         assertEquals(listOf("s1", "s2", "s3"), DownloadedViews.album(engine.state.value, "al-1")!!.songs.map { it.id })
+        // The same membership and surviving wishes drive the words and the deletion.
+        val remove = engine.groupRemovalImpact("album:al-1", listOf("s1", "s2", "s3"))
+        assertEquals(DownloadImpact(songs = 1, bytes = catalogue.entry("s3")!!.bytes), remove)
+        assertEquals(3, engine.state.value.downloaded.size)
         // The album's button on the Downloads page: Remove from downloads.
         assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup("album:al-1", listOf("s1", "s2", "s3")) })
         until("s3 gone") { !catalogue.has("s3") }
@@ -921,6 +925,9 @@ class DownloadsTest {
         run { engine.toggle(list("album:al-1", songs), songs) }
         reached(*gates.toTypedArray())
         until("one arrived") { engine.state.value.downloaded.size == 1 && engine.state.value.active.size == 2 }
+        val stop = engine.cancelAllImpact()
+        assertEquals(DownloadImpact(pending = 2, collections = setOf("album:al-1")), stop)
+        assertEquals(2, engine.state.value.active.size)
         // (What the page's button offers while a song it shows is itself on its way.)
         assertEquals(Downloads.Toggled.Cancelled, run { engine.removeGroup("album:al-1", listOf("s1"), cancelOnly = true) })
         assertGoneForGood(engine, listOf("s2", "s3"))
