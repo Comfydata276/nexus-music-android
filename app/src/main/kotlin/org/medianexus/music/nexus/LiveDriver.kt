@@ -159,8 +159,17 @@ internal class LiveDriver(
         } else if (pausedServiceCheck == null) {
             pausedServiceCheck = worker.schedule({
                 pausedServiceCheck = null
-                if (attempt.keepsSteeredPause(use())) watchPausedService(attempt)
-                else pausedServiceExited()
+                if (attempt.keepsSteeredPause(use())) {
+                    watchPausedService(attempt)
+                } else {
+                    // Drop this socket before the next core turn. Otherwise its peer can
+                    // keep asking until the server's silence timeout after the service exits.
+                    if (active === attempt && !allowed(attempt)) {
+                        LinkTrace.stamp("closing the line at the end of the peer pause")
+                        attempt.line.cancel()
+                    }
+                    pausedServiceExited()
+                }
             }, FOREGROUND_CHECK_MS, MILLISECONDS)
         }
     }

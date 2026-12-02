@@ -747,6 +747,7 @@ class LiveDriverTest {
             foreground.set(false)
             assertEquals(true, rig.serviceChecks.poll(EVENT_SECONDS, TimeUnit.SECONDS))
             assertEquals(JsonNull, rig.deadline())
+            assertEquals(rig.line, rig.closed.poll(EVENT_SECONDS, TimeUnit.SECONDS))
             assertFalse(rig.live.canStartSteeredPause(rig.line))
             foreground.set(true)
             assertFalse(rig.live.canStartSteeredPause(rig.line))
@@ -816,6 +817,7 @@ class LiveDriverTest {
         private val upgraded = LinkedBlockingQueue<JsonObject>()
         private val configured = AtomicReference<JsonObject>()
         val heard = LinkedBlockingQueue<String>()
+        val closed = LinkedBlockingQueue<JsonObject>()
         val serviceChecks = LinkedBlockingQueue<Boolean>()
         val answer = """{"peer":{"to":"${"01".repeat(16)}","nonce":"${"02".repeat(16)}","kind":"answer","number":7,"payload":{"changed":true}}}"""
         @Volatile var now = 100_000L
@@ -837,6 +839,7 @@ class LiveDriverTest {
             event = { event ->
                 event["configure"]?.jsonObject?.let(configured::set)
                 event["upgraded"]?.jsonObject?.get("line")?.jsonObject?.let(upgraded::add)
+                event["closed"]?.jsonObject?.get("line")?.jsonObject?.let(closed::add)
             },
             grant = { permit ->
                 if (permit["serial"] == JsonPrimitive(1)) Json.parseToJsonElement(
