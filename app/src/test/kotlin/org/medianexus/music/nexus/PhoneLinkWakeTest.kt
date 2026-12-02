@@ -123,6 +123,27 @@ class PhoneLinkWakeTest {
         assertFalse(front.copy(steering = false).recoverLink(liveSupported = false))
     }
 
+    /** P43 item 3: a refused move's line from the bridge goes to the account's record, and its
+     *  words are said as before; a notice with no refusal records nothing. */
+    @Test
+    fun aRefusalFromTheBridgeGoesToTheRecordAndItsWordsAreSaid() = runTest {
+        val said = mutableListOf<String>()
+        val refused = mutableListOf<String>()
+        var effects = """[{"say":"Pocket is busy.","refusal":"refused: \"Pocket\"; decided by the other device; cause busy"},{"say":"Plain words."}]"""
+        val link = PhoneLink(backgroundScope, { true }, { said += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), """{"effects":$effects,"next_ms":null}""").also { effects = "[]" }
+            },
+            refused = { refused += it })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":{"account_generation":1,"line_generation":2},"ready":{"places":[]}}}"""))
+        runCurrent()
+        advanceTimeBy(1_000)
+        assertEquals(listOf("refused: \"Pocket\"; decided by the other device; cause busy"), refused)
+        assertTrue("its words said: $said", "Pocket is busy." in said)
+    }
+
     private fun wire(effect: String, paused: Boolean = false) = kotlinx.serialization.json.Json.decodeFromString(
         JsonObject.serializer(), """{"line":{"effects":[$effect]},"link_ready":true,"link_pause_reader":$paused}""",
     )

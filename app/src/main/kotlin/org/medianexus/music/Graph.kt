@@ -215,6 +215,13 @@ class Graph(
      *  off: nothing about the car is observed then. */
     internal val car = if (BuildConfig.NEXUS_ONE_HOST && liveForeground != null) org.medianexus.music.playback.CarPresence() else null
 
+    /** The signed-in account's refused moves, kept in its own folder (P43 item 3, C36). Written
+     *  off the link's worker, in order. */
+    internal val linkRefusals = org.medianexus.music.nexus.LinkRefusals(
+        { key -> accountDirs(context.filesDir, context.cacheDir, key).data },
+        write = java.util.concurrent.Executors.newSingleThreadExecutor { work -> Thread(work, "link-refusals").apply { isDaemon = true } }::execute,
+    )
+
     internal val phoneLink = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
@@ -226,6 +233,7 @@ class Graph(
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
+            refused = linkRefusals::record,
             car = { car?.state?.value },
         )
     }
@@ -416,6 +424,9 @@ class Graph(
                 if (next != now.requestsAccount) settings.update { it.copy(requestsAccount = next) }
             }.collect {}
         }
+        // The record of refused moves is the signed-in account's own, read from its folder; none
+        // signed out (P43 item 3, C36 M1).
+        scope.launch(Dispatchers.IO) { accounts.state.map { it?.account?.key }.distinctUntilChanged().collect(linkRefusals::account) }
         // Keep the process available while the Nexus sign-in completes.
         scope.launch {
             var held: org.medianexus.music.requests.SignInService.Hold? = null

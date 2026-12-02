@@ -45,6 +45,9 @@ internal class PhoneLink(
     val oneHost: Boolean = false,
     /** One-host mode: the car as last seen (design D2 4.9); handed to core raw each turn. */
     private val car: () -> org.medianexus.music.playback.CarPresence.Seen? = { null },
+    /** A move refused (core's one line of who decided and why, C36): for the account's own
+     *  record of refusals (P43 item 3). */
+    private val refused: (String) -> Unit = {},
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -825,6 +828,7 @@ internal class PhoneLink(
                 val side = oldSide ?: return@let
                 scope.launch(Dispatchers.Main) { if (side === player) side.handedOn(owner) }
             }
+            effect.text("refusal")?.let(refused)
             effect.text("say")?.let {
                 note = it
                 speak(it)

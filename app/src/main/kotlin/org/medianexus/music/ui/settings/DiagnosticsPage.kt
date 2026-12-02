@@ -52,6 +52,13 @@ fun DiagnosticsPage(graph: Graph, onBack: () -> Unit) {
                     if (fallbacks > 0) {
                         BasicText(stringResource(R.string.diagnostics_link_fallbacks, fallbacks), Modifier.padding(bottom = 12.dp), style = style)
                     }
+                    // The signed-in account's last refused moves (P43 item 3, C36): kept on this
+                    // phone, in the account's own folder.
+                    val refusals by graph.linkRefusals.lines.collectAsStateWithLifecycle()
+                    if (refusals.isNotEmpty()) {
+                        BasicText((listOf(stringResource(R.string.diagnostics_link_refusals)) + refusals).joinToString("\n"),
+                            Modifier.padding(bottom = 12.dp), style = style)
+                    }
                 }
                 BasicText(report ?: stringResource(R.string.diagnostics_loading_report), style = style)
             }
