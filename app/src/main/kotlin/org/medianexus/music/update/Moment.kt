@@ -16,6 +16,11 @@ package org.medianexus.music.update
  *   screen, once by itself and then only when he presses "Update now"; refused, nothing nags.
  * - If Android has said the person must confirm the install: only on screen, never over
  *   whatever else he is doing or the lock screen.
+ * - After an install that failed or that he declined: not again by itself until the app's next
+ *   start or a press of "Update now" (review of P41, M3: no nagging).
+ *
+ * The decision is taken again, from live facts, after the file is checked and immediately
+ * before it is handed to Android (`Updater.install`, `Installer.commit`): seconds pass between.
  */
 object Moment {
     /** How long after the music stops the app waits before installing by itself. */
@@ -44,6 +49,8 @@ object Moment {
         val needsConfirming: Boolean,
         /** Since the music last stopped, or null if none has played since the app started. */
         val quietForMs: Long?,
+        /** An install failed or was declined since the app started. */
+        val blocked: Boolean = false,
     )
 
     /** What to do now. */
@@ -58,11 +65,12 @@ object Moment {
         data class Wait(val why: Why) : Decision
     }
 
-    enum class Why { NOTHING_READY, SOUNDING, IN_CAR, DOWNLOADING, WRITING, NO_PERMISSION, ON_SCREEN, JUST_STOPPED, NEEDS_CONFIRMING }
+    enum class Why { NOTHING_READY, SOUNDING, IN_CAR, DOWNLOADING, WRITING, NO_PERMISSION, ON_SCREEN, JUST_STOPPED, NEEDS_CONFIRMING, DECLINED }
 
     fun decide(now: Now): Decision = with(now) {
         when {
             !ready -> Decision.Wait(Why.NOTHING_READY)
+            blocked && !asked -> Decision.Wait(Why.DECLINED)
             sounding -> Decision.Wait(Why.SOUNDING)
             car -> Decision.Wait(Why.IN_CAR)
             downloading -> Decision.Wait(Why.DOWNLOADING)

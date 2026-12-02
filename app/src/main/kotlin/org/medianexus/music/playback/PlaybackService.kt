@@ -932,8 +932,10 @@ class PlaybackService : MediaLibraryService() {
         if (holding) standDown()
     }
 
-    /** Music is sounding here, or buffering to (the updater never installs then). */
-    private fun sounding(): Boolean = exo.playWhenReady && (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING)
+    /** Music is sounding here, buffering to, or asked to play and not yet past idle (a Play
+     *  from a headset or the car that has only just started the player): the updater never
+     *  installs then (review of P41, M1). Not at the end of the queue. */
+    private fun sounding(): Boolean = exo.playWhenReady && exo.playbackState != Player.STATE_ENDED
 
     override fun onDestroy() {
         linkSide?.let { graph.phoneLink?.detach(it) }

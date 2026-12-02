@@ -10,8 +10,8 @@ class MomentTest {
     private fun now(
         ready: Boolean = true, sounding: Boolean = false, car: Boolean = false, downloading: Boolean = false,
         writing: Boolean = false, onScreen: Boolean = false, asked: Boolean = false, mayInstall: Boolean = true,
-        permissionAsked: Boolean = true, needsConfirming: Boolean = false, quietForMs: Long? = null,
-    ) = Moment.Now(ready, sounding, car, downloading, writing, onScreen, asked, mayInstall, permissionAsked, needsConfirming, quietForMs)
+        permissionAsked: Boolean = true, needsConfirming: Boolean = false, quietForMs: Long? = null, blocked: Boolean = false,
+    ) = Moment.Now(ready, sounding, car, downloading, writing, onScreen, asked, mayInstall, permissionAsked, needsConfirming, quietForMs, blocked)
 
     /** Every one of the 32 combinations of sounding, car, song downloads, writes and on screen,
      *  each by itself and pressed "Update now": an install only when none of the first four
@@ -68,6 +68,13 @@ class MomentTest {
         assertEquals(Decision.AskPermission, Moment.decide(now(mayInstall = false, permissionAsked = true, onScreen = true, asked = true)))
         // Music sounding: not even the question.
         assertEquals(Decision.Wait(Why.SOUNDING), Moment.decide(now(mayInstall = false, permissionAsked = false, onScreen = true, sounding = true)))
+    }
+
+    @Test
+    fun after_a_failed_or_declined_install_only_update_now_installs() {
+        assertEquals(Decision.Wait(Why.DECLINED), Moment.decide(now(blocked = true)))
+        assertEquals(Decision.Wait(Why.DECLINED), Moment.decide(now(blocked = true, onScreen = true)))
+        assertEquals(Decision.Install(byHand = true), Moment.decide(now(blocked = true, onScreen = true, asked = true)))
     }
 
     @Test

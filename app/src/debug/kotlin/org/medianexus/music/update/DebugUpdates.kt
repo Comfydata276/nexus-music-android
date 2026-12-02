@@ -39,6 +39,12 @@ object DebugUpdates {
         context.graph.diagnostics.note("Update: (debug) asked to open the app after the install: ${outcome.exceptionOrNull()?.javaClass?.simpleName ?: "asked"}", now = true)
     }
 
+    /** The rig's widened window (review of P41, M1's walk): with `debug-update-window.txt`
+     *  holding milliseconds, the updater pauses that long after its check of the file and
+     *  before its look again, so that a car or a Play can be made to land inside it. */
+    fun windowDelayMs(context: Context): Long =
+        runCatching { File(context.filesDir, "debug-update-window.txt").readText().trim().toLong().coerceIn(0, 60_000) }.getOrDefault(0)
+
     private fun parse(text: String): StandIn? {
         val parts = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (parts.size < 3 || parts.any { !it.startsWith("https://") }) return null

@@ -109,12 +109,23 @@ class DebugControl : BroadcastReceiver() {
         // (run-as ... cp), read as the updater reads one, then handed to Android as it hands
         // one. Android's answer goes to Diagnostics ("Update: Android's answer ...").
         intent.getStringExtra("update_install")?.let { name ->
+            // (Review of P41, LATER 5: a plain name in the app's files only, and only a file
+            // signed as this app is: any app can send this receiver a broadcast.)
+            if (name.isEmpty() || '/' in name || name.startsWith(".")) {
+                resultData = "refused: a plain file name in the app's files, please"
+                return
+            }
             val file = java.io.File(context.filesDir, name)
             val read = org.medianexus.music.update.Apk.read(context, file)
             val same = read.signers != null && read.signers == org.medianexus.music.update.Apk.own(context)
+            if (!same) {
+                resultData = "refused: not signed as this app"
+                return
+            }
             resultData = runCatching {
-                org.medianexus.music.update.Installer(context).commit(file)
-                "handed to Android: ${read.packageName} ${read.versionName} (${read.versionCode}), same signer $same, installed ${org.medianexus.music.update.Apk.installedCode(context)}"
+                val sha = org.medianexus.music.update.Updater.hash(file)
+                val done = org.medianexus.music.update.Installer(context).commit(file, sha) { null }
+                "handed to Android ($done): ${read.packageName} ${read.versionName} (${read.versionCode}), installed ${org.medianexus.music.update.Apk.installedCode(context)}"
             }.getOrElse { "failed: $it" }
             return
         }

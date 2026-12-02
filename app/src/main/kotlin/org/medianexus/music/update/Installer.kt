@@ -23,9 +23,14 @@ import org.medianexus.music.graph
  * build's first word is [Replaced].
  */
 class Installer(private val context: Context) {
-    /** Commits `file` as an update of this app; the session's number. */
+    /**
+     * Copies `file` into a session as an update of this app, hashing the bytes as they go in
+     * (review of P41, M2: the bytes verified are the bytes installed); if they are not
+     * `sha256`, or `lastLook` (the moment decided again, live) gives a reason not to, the session
+     * is abandoned and nothing is committed. Otherwise commits it.
+     */
     @Throws(IOException::class)
-    fun commit(file: File): Int {
+    fun commit(file: File, sha256: String, lastLook: () -> String?): Updater.Committed {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)
@@ -37,11 +42,19 @@ class Installer(private val context: Context) {
         val id = installer.createSession(params)
         try {
             installer.openSession(id).use { session ->
-                file.inputStream().use { input ->
+                val copied = file.inputStream().use { input ->
                     session.openWrite("base.apk", 0, file.length()).use { out ->
-                        input.copyTo(out, 64 * 1024)
-                        session.fsync(out)
+                        copyHashing(input, out).also { session.fsync(out) }
                     }
+                }
+                if (!copied.equals(sha256, ignoreCase = true)) {
+                    installer.abandonSession(id)
+                    return Updater.Committed.NOT_THE_BYTES
+                }
+                // The last look, immediately before Android is given it.
+                if (lastLook() != null) {
+                    installer.abandonSession(id)
+                    return Updater.Committed.NOT_NOW
                 }
                 val answer = Intent(context, InstallResult::class.java).setPackage(context.packageName)
                 // (Mutable: Android writes the outcome into it.)
@@ -52,7 +65,22 @@ class Installer(private val context: Context) {
             runCatching { installer.abandonSession(id) }
             throw e as? IOException ?: IOException(e)
         }
-        return id
+        return Updater.Committed.COMMITTED
+    }
+
+    companion object {
+        /** Copies `input` to `output`, and gives the SHA-256 of what was written, as hex. */
+        fun copyHashing(input: java.io.InputStream, output: java.io.OutputStream): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                output.write(buffer, 0, n)
+                digest.update(buffer, 0, n)
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
     }
 
     /** Sessions of this app's left from before (a process that died with one open). */

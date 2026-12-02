@@ -12,4 +12,7 @@ object DebugUpdates {
 
     @Suppress("UNUSED_PARAMETER")
     fun afterReplaced(context: Context) = Unit
+
+    @Suppress("UNUSED_PARAMETER")
+    fun windowDelayMs(context: Context): Long = 0
 }

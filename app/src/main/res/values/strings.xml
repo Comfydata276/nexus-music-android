@@ -871,6 +871,8 @@
     <string name="update_held_downloading">It installs once the songs downloading now are done.</string>
     <string name="update_held_writing">It installs in a moment, once what is being saved is saved.</string>
     <string name="update_held_permission">Nexus Music isn\'t allowed to install apps. Update now asks again.</string>
+    <string name="update_held_declined">It isn\'t tried again by itself until the app next starts. Update now tries again.</string>
+    <string name="update_refused_too_large">it is larger than any build could be</string>
     <string name="update_held_confirm">Android asks you to confirm it. Update now shows its question.</string>
     <string name="update_download_now">Download now</string>
     <string name="update_now_closes">Nexus Music closes to update. Open it again when it has finished.</string>

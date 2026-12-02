@@ -86,12 +86,28 @@ class UpdaterTest {
         val told = mutableListOf<String>()
         var cleared = 0
         val committed = mutableListOf<String>()
+        /** Live facts: null is "as last reported". */
+        var liveSounding: Boolean? = null
+        var liveCar: Boolean? = null
+        var liveOnScreen: Boolean? = null
+        /** Runs inside the check of the file, and inside the copy into the session. */
+        var duringCheck: (() -> Unit)? = null
+        var duringCopy: (() -> Unit)? = null
+        /** The bytes the copy into the session saw, if not the file's. */
+        var copiedSha: String? = null
+        var sessions = 0
         override fun installedCode() = 9000L
         override fun signers() = ours
-        override fun read(file: File) = read
+        override fun read(file: File) = read.also { duringCheck?.invoke() }
         override fun mayInstall() = may
-        override fun commit(file: File) {
+        override fun live() = Updater.Live(liveSounding, liveCar, downloadingSongs, writingNow, liveOnScreen)
+        override fun commit(file: File, sha256: String, lastLook: () -> String?): Updater.Committed {
+            sessions++
+            duringCopy?.invoke()
+            if ((copiedSha ?: sha256(file.readBytes())) != sha256) return Updater.Committed.NOT_THE_BYTES
+            if (lastLook() != null) return Updater.Committed.NOT_NOW
             committed += file.name
+            return Updater.Committed.COMMITTED
         }
         override fun abandonLeftOver() = Unit
         override fun downloading() = downloadingSongs
@@ -121,7 +137,9 @@ class UpdaterTest {
         return Updater(
             rules = Answers(), offers = offers, source = github, store = UpdateStore(store), folder = folder, app = phone,
             scope = this, clock = { testScheduler.currentTime + 1_700_000_000_000 }, elapsed = { testScheduler.currentTime * 1_000_000 },
-            note = { notes += it }, io = dispatcher, confined = dispatcher,
+            // (The check and the copy on a dispatcher of their own, as on the phone: whatever is
+            // asked of the updater meanwhile runs between, as the review of P41 asked.)
+            note = { notes += it }, io = StandardTestDispatcher(testScheduler), confined = dispatcher,
         )
     }
 
@@ -365,6 +383,165 @@ class UpdaterTest {
         advanceUntilIdle()
         assertEquals(4, github.downloads)
         assertTrue(updater.view.value.status is Updater.Status.Ready)
+    }
+
+    /** Review of P41, M1: music that starts, the car that connects, a download that begins or
+     *  Stable chosen while the file is being checked (seconds on a phone) stops the install. */
+    @Test
+    fun what_changes_while_the_file_is_checked_is_seen_before_anything_is_handed_to_android() = runTest {
+        val changes = listOf<Pair<String, (Phone) -> Unit>>(
+            "music started" to { it.liveSounding = true },
+            "a Play pressed, the player not yet past idle" to { it.liveSounding = true },
+            "the car connected" to { it.liveCar = true },
+            "a song download began" to { it.downloadingSongs = true },
+            "a write began" to { it.writingNow = true },
+            "the app came on screen" to { it.liveOnScreen = true },
+        )
+        for ((what, change) in changes) {
+            notes.clear()
+            val root = temp.newFolder()
+            val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+            val phone = Phone()
+            val updater = updater(github, phone, File(root, "state.json"), File(root, "update"))
+            updater.around(onScreenWifi)
+            updater.start()
+            advanceUntilIdle()
+            // Ready; the app leaves the screen: the install begins, and the check runs...
+            phone.duringCheck = { change(phone) }
+            updater.around(offScreenWifi)
+            advanceUntilIdle()
+            assertTrue(what, phone.committed.isEmpty())
+            assertEquals(what, 0, phone.sessions)
+            assertTrue(what + notes, notes.any { it.startsWith("Update: not installed after all:") })
+            assertTrue(what, updater.view.value.status is Updater.Status.Ready)
+        }
+    }
+
+    @Test
+    fun what_changes_while_the_file_is_copied_into_android_s_session_is_seen_before_the_commit() = runTest {
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val phone = Phone()
+        val updater = updater(github, phone)
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        phone.duringCopy = { phone.liveCar = true }
+        updater.around(offScreenWifi)
+        advanceUntilIdle()
+        assertEquals(1, phone.sessions)
+        assertTrue(phone.committed.isEmpty())
+        assertTrue(notes.toString(), notes.any { it.startsWith("Update: not installed after all: in car") && it.endsWith("(looked again before handing it to Android)") })
+        assertTrue(updater.view.value.status is Updater.Status.Ready)
+        // The car gone, the next moment installs.
+        phone.duringCopy = null
+        phone.liveCar = false
+        updater.around(offScreenWifi.copy(connected = false))
+        updater.around(offScreenWifi)
+        advanceUntilIdle()
+        assertEquals(1, phone.committed.size)
+    }
+
+    @Test
+    fun a_beta_is_not_installed_when_stable_is_chosen_while_it_is_checked() = runTest {
+        val github = GitHub().apply { listed[true] = Fetched.Ok(listOf(release("0.9.1", true))) }
+        val phone = Phone(prerelease = true)
+        val updater = updater(github, phone)
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertTrue(updater.view.value.status is Updater.Status.Ready)
+        // Stable chosen while the check runs (the core takes the beta back at once).
+        phone.duringCheck = { made.last().channelChanged(false) }
+        updater.around(offScreenWifi)
+        advanceUntilIdle()
+        assertTrue(phone.committed.isEmpty())
+        assertEquals(0, phone.sessions)
+    }
+
+    @Test
+    fun a_second_trigger_during_the_check_starts_no_second_check_or_session() = runTest {
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val phone = Phone()
+        val updater = updater(github, phone)
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        var checks = 0
+        phone.duringCheck = {
+            checks++
+            updater.updateNow()
+            updater.around(offScreenWifi.copy(unmetered = false))
+            updater.around(offScreenWifi)
+        }
+        updater.around(offScreenWifi)
+        advanceUntilIdle()
+        assertEquals(1, checks)
+        assertEquals(1, phone.sessions)
+        assertEquals(1, phone.committed.size)
+    }
+
+    /** Review of P41, M2: the bytes copied into the session are the bytes checked. */
+    @Test
+    fun bytes_that_change_between_the_check_and_the_session_are_refused_and_deleted() = runTest {
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val phone = Phone().apply { copiedSha = "00".repeat(32) }
+        val updater = updater(github, phone)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertTrue(phone.committed.isEmpty())
+        assertTrue(notes.contains("Update: 0.9.1 refused: the bytes handed to Android were not the bytes checked; the file was deleted"))
+        assertEquals(emptyList<String>(), File(temp.root, "update").list().orEmpty().toList())
+    }
+
+    /** Review of P41, M3: a declined or failed install is not tried again by itself. */
+    @Test
+    fun a_declined_install_is_not_tried_again_by_itself_until_update_now() = runTest {
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val phone = Phone()
+        val updater = updater(github, phone)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertEquals(1, phone.committed.size)
+        updater.installAnswered(Updater.STATUS_FAILURE_ABORTED, null)
+        advanceUntilIdle()
+        for (i in 1..3) {
+            updater.around(onScreenWifi)
+            updater.around(offScreenWifi)
+            advanceTimeBy(Updater.BUSY_RECHECK_MS * 2)
+        }
+        advanceUntilIdle()
+        assertEquals("nothing again by itself", 1, phone.committed.size)
+        assertEquals(Moment.Why.DECLINED, (updater.view.value.status as Updater.Status.Ready).why)
+        updater.around(onScreenWifi)
+        updater.updateNow()
+        advanceUntilIdle()
+        assertEquals(2, phone.committed.size)
+    }
+
+    @Test
+    fun a_release_stating_more_than_any_build_could_be_is_not_downloaded() = runTest {
+        val github = GitHub().apply {
+            listed[false] = Fetched.Ok(listOf(release("0.9.1", false).let { it.copy(assets = it.assets.map { a -> a.copy(size = Updater.MAX_APK_BYTES + 1) }) }))
+        }
+        val updater = updater(github, Phone())
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertEquals(0, github.downloads)
+        assertTrue(notes.contains("Update: 0.9.1 refused: larger than any build could be (over 200 MB); the file was deleted"))
+    }
+
+    @Test
+    fun a_version_whose_code_android_cannot_hold_is_never_offered() = runTest {
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("2200.0.0", false))) }
+        val updater = updater(github, Phone())
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertEquals(0, github.downloads)
+        assertTrue(notes.contains("Update: 2200.0.0 passed over: no version code Android can hold"))
     }
 
     @Test

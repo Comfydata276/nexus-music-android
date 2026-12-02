@@ -36,7 +36,12 @@ internal fun UpdateRows(updater: Updater) {
         add(statusWords(status))
         view.heldBy?.let { add(heldWords(it)) }
         if (status is Updater.Status.Ready && view.heldBy == null) {
-            add(stringResource(if (status.why == Moment.Why.NO_PERMISSION) R.string.update_held_permission else if (status.why == Moment.Why.NEEDS_CONFIRMING) R.string.update_held_confirm else R.string.update_ready_when))
+            add(stringResource(when (status.why) {
+                Moment.Why.NO_PERMISSION -> R.string.update_held_permission
+                Moment.Why.NEEDS_CONFIRMING -> R.string.update_held_confirm
+                Moment.Why.DECLINED -> R.string.update_held_declined
+                else -> R.string.update_ready_when
+            }))
         }
         view.trouble?.let { add(troubleWords(it)) }
     }.filter { it.isNotEmpty() }.joinToString("\n")
@@ -100,6 +105,7 @@ private fun heldWords(why: Moment.Why): String = when (why) {
     Moment.Why.WRITING -> stringResource(R.string.update_held_writing)
     Moment.Why.NO_PERMISSION -> stringResource(R.string.update_held_permission)
     Moment.Why.NEEDS_CONFIRMING -> stringResource(R.string.update_held_confirm)
+    Moment.Why.DECLINED -> stringResource(R.string.update_held_declined)
     Moment.Why.NOTHING_READY, Moment.Why.ON_SCREEN, Moment.Why.JUST_STOPPED -> ""
 }
 
@@ -128,6 +134,7 @@ private fun refusalWords(why: Verdict.Refusal): String = stringResource(
     when (why) {
         Verdict.Refusal.ADDRESS -> R.string.update_refused_address
         Verdict.Refusal.SIZE -> R.string.update_refused_size
+        Verdict.Refusal.TOO_LARGE -> R.string.update_refused_too_large
         Verdict.Refusal.NO_CHECKSUM -> R.string.update_refused_no_checksum
         Verdict.Refusal.CHECKSUM -> R.string.update_refused_checksum
         Verdict.Refusal.UNREADABLE -> R.string.update_refused_unreadable
