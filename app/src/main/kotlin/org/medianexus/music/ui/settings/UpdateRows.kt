@@ -34,9 +34,12 @@ internal fun UpdateRows(updater: Updater) {
     val status = view.status
     val words = buildList {
         add(statusWords(status))
-        view.heldBy?.let { add(heldWords(it)) }
-        if (status is Updater.Status.Ready && view.heldBy == null) {
+        (view.sessionHold ?: view.heldBy)?.let { add(heldWords(it)) }
+        if (status is Updater.Status.Ready && view.heldBy == null && view.sessionHold == null) {
             add(stringResource(when (status.why) {
+                Moment.Why.CAR_UNKNOWN -> R.string.update_held_car_unknown
+                Moment.Why.IN_CAR -> R.string.update_held_car
+                Moment.Why.SOUNDING -> R.string.update_held_sounding
                 Moment.Why.NO_PERMISSION -> R.string.update_held_permission
                 Moment.Why.NEEDS_CONFIRMING -> R.string.update_held_confirm
                 Moment.Why.DECLINED -> R.string.update_held_declined
@@ -47,7 +50,10 @@ internal fun UpdateRows(updater: Updater) {
     }.filter { it.isNotEmpty() }.joinToString("\n")
     SettingRow(stringResource(R.string.updates), words, stacked = true) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            when (status) {
+            if (view.sessionHold != null) {
+                TextButton(stringResource(R.string.update_now), onClick = updater::updateNow, primary = true)
+                TextButton(stringResource(R.string.update_check), onClick = updater::checkNow)
+            } else when (status) {
                 is Updater.Status.Found -> if (status.waitingFor != Updater.Waiting.NETWORK) {
                     TextButton(stringResource(R.string.update_download_now), onClick = updater::downloadNow, primary = true)
                 } else {
@@ -102,6 +108,8 @@ private fun heldWords(why: Moment.Why): String = when (why) {
     Moment.Why.SOUNDING -> stringResource(R.string.update_held_sounding)
     Moment.Why.IN_CAR -> stringResource(R.string.update_held_car)
     Moment.Why.CAR_UNKNOWN -> stringResource(R.string.update_held_car_unknown)
+    Moment.Why.SESSION_HELD -> stringResource(R.string.update_session_held)
+    Moment.Why.SESSIONS_UNKNOWN -> stringResource(R.string.update_sessions_unknown)
     Moment.Why.DOWNLOADING -> stringResource(R.string.update_held_downloading)
     Moment.Why.WRITING -> stringResource(R.string.update_held_writing)
     Moment.Why.NO_PERMISSION -> stringResource(R.string.update_held_permission)
@@ -185,9 +193,14 @@ fun UpdateQuestions(graph: Graph) {
             val resumed by graph.resumed.collectAsStateWithLifecycle()
             LaunchedEffect(asked, resumed) {
                 if (!resumed) return@LaunchedEffect
-                updater.questionTaken()
-                val unlocked = context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != true
-                updater.confirmation(asked.session, unlocked)?.let { intent -> runCatching { context.startActivity(intent) } }
+                updater.launchConfirmation(asked.session, resumedAndUnlocked = {
+                    graph.resumed.value && context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
+                }, launch = {
+                    if (org.medianexus.music.update.DebugUpdates.installerFault(context) == "deny-confirmation") {
+                        throw android.content.ActivityNotFoundException("Debug confirmation fault")
+                    }
+                    context.startActivity(it)
+                })
             }
         }
     }

@@ -870,7 +870,9 @@
     <string name="update_installing">Installing %1$s… The app closes while it does.</string>
     <string name="update_held_sounding">It installs once the music stops and you leave the app.</string>
     <string name="update_held_car">It installs once the phone is out of the car.</string>
-    <string name="update_held_car_unknown">It installs once Android Auto says the phone is not in the car.</string>
+    <string name="update_held_car_unknown">Waiting to install: can’t tell whether the phone is connected to a car.</string>
+    <string name="update_session_held">Waiting for Android to release an earlier install. Update now tries again.</string>
+    <string name="update_sessions_unknown">Waiting to install: Android hasn’t answered about earlier installs.</string>
     <string name="update_held_downloading">It installs once the songs downloading now are done.</string>
     <string name="update_held_writing">It installs in a moment, once what is being saved is saved.</string>
     <string name="update_held_permission">Nexus Music isn\'t allowed to install apps. Update now asks again.</string>

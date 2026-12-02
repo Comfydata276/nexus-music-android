@@ -82,6 +82,8 @@ class QueuePlayer(
      *  request, Play with nothing loaded), has come back and is carried on with: that
      *  request's ticket. */
     private val carried: (Long) -> Unit = {},
+    /** Reserve before ExoPlayer starts, and publish its state before releasing. */
+    private val reservePlay: () -> (() -> Unit) = { {} },
 ) : ForwardingSimpleBasePlayer(exo) {
     /** The media items of the entries the player holds, by entry number. */
     private val items = HashMap<Long, MediaItem>()
@@ -338,29 +340,35 @@ class QueuePlayer(
         placeTakenAtTap = false
         if (!routePlayPause(playWhenReady)) return Futures.immediateVoidFuture()
         if (!playWhenReady && !tapped) moved()
-        if (playWhenReady) {
-            if (!mayPlay()) return Futures.immediateVoidFuture()
-            // A start that was refused left the player stopped (see refuseStart): a Play that
-            // is allowed makes it ready again, whether or not whoever pressed it thought to.
-            if (refused) {
-                refused = false
-                if (exo.playbackState == STATE_IDLE) exo.prepare()
-            }
-        }
-        asking = true
+        val settle = if (playWhenReady) reservePlay() else null
         try {
+            if (playWhenReady) {
+                if (!mayPlay()) return Futures.immediateVoidFuture()
+                // A start that was refused left the player stopped (see refuseStart).
+                if (refused) {
+                    refused = false
+                    if (exo.playbackState == STATE_IDLE) exo.prepare()
+                }
+            }
+            asking = true
             return super.handleSetPlayWhenReady(playWhenReady)
         } finally {
             asking = false
+            settle?.invoke()
         }
     }
 
     /** Starts the player playing what it holds, from this class's own doing. */
     private fun startPlaying() {
-        if (!mayPlay()) return
-        refused = false
-        exo.prepare()
-        exo.play()
+        val settle = reservePlay()
+        try {
+            if (!mayPlay()) return
+            refused = false
+            exo.prepare()
+            exo.play()
+        } finally {
+            settle()
+        }
     }
 
     /** Whether the player was stopped by [refuseStart] and has not been started since. */
@@ -503,7 +511,10 @@ class QueuePlayer(
         return Futures.immediateVoidFuture()
     }
 
-    override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+    override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> =
+        mayResumeEnded { seek(mediaItemIndex, positionMs, seekCommand) }
+
+    private fun seek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         val here = exo.currentMediaItemIndex
         when (seekCommand) {
             COMMAND_SEEK_TO_NEXT, COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> {
@@ -785,9 +796,11 @@ class QueuePlayer(
 
     /** Puts the queue to ExoPlayer afresh, at the current song. */
     private fun load(positionMs: Long, another: Boolean = true) {
-        QueueSync.load(queue, playlist, positionMs)
-        if (another) whole++
-        settled()
+        mayResumeEnded {
+            QueueSync.load(queue, playlist, positionMs)
+            if (another) whole++
+            settled()
+        }
     }
 
     // ---- Shuffle and repeat ---------------------------------------------------------------
@@ -890,8 +903,10 @@ class QueuePlayer(
         later(wait) {
             // Nothing done since: no pause, no stop, no other choice.
             if (queue.currentUid() != uid || intent != asked || !exo.playWhenReady) return@later
-            exo.seekToDefaultPosition()
-            startPlaying()
+            mayResumeEnded {
+                exo.seekToDefaultPosition()
+                startPlaying()
+            }
         }
         return true
     }
@@ -987,8 +1002,20 @@ class QueuePlayer(
     /** Makes ExoPlayer's playlist match the queue (see [QueueSync.sync]), after a change to
      *  the queue. */
     private fun sync(positionMs: Long = 0) {
-        QueueSync.sync(queue, playlist, positionMs)
-        settled()
+        mayResumeEnded {
+            QueueSync.sync(queue, playlist, positionMs)
+            settled()
+        }
+    }
+
+    /** A seek or replacement can resume ExoPlayer without a new playWhenReady command. */
+    private inline fun <T> mayResumeEnded(prepare: () -> T): T {
+        val settle = if (exo.playWhenReady && exo.playbackState == STATE_ENDED) reservePlay() else null
+        try {
+            return prepare()
+        } finally {
+            settle?.invoke()
+        }
     }
 
     /** Lets go of the media items (and the songs, for the loading threads) of everything the

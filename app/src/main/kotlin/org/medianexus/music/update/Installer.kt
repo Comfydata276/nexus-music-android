@@ -36,7 +36,7 @@ class Installer(private val context: Context, private val gate: InstallGate = In
      * nothing is committed.
      */
     @Throws(IOException::class)
-    fun commit(file: File, sha256: String, opened: (Int) -> Unit, slow: () -> Updater.Slow, lastLook: (Updater.Slow) -> String?): Updater.Committed {
+    fun commit(file: File, sha256: String, opened: (Int) -> Unit, committed: (Int) -> Unit, slow: () -> Updater.Slow, lastLook: (Updater.Slow) -> String?): Updater.Committed {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)
@@ -48,8 +48,9 @@ class Installer(private val context: Context, private val gate: InstallGate = In
             if (Build.VERSION.SDK_INT >= 34) setPackageSource(PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE)
         }
         val id = installer.createSession(params)
-        opened(id)
+        var handedOff = false
         try {
+            opened(id)
             installer.openSession(id).use { session ->
                 val copied = file.inputStream().use { input ->
                     session.openWrite("base.apk", 0, file.length()).use { out ->
@@ -70,6 +71,8 @@ class Installer(private val context: Context, private val gate: InstallGate = In
                 val why = gate.commit {
                     lastLook(facts) ?: run {
                         session.commit(sender)
+                        handedOff = true
+                        committed(id)
                         null
                     }
                 }
@@ -79,7 +82,7 @@ class Installer(private val context: Context, private val gate: InstallGate = In
                 }
             }
         } catch (e: Exception) {
-            runCatching { installer.abandonSession(id) }
+            if (!handedOff) runCatching { installer.abandonSession(id) }
             throw e as? IOException ?: IOException(e)
         }
         return Updater.Committed.Done(id, gate.lastHeldMs)
@@ -132,7 +135,11 @@ class InstallResult : BroadcastReceiver() {
         // (The session it is about: the updater acts only on its own attempt's, review of P41,
         // round 2, M3.)
         val session = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
-        context.graph.updates?.installAnswered(session, status, confirm)
+        if (DebugUpdates.installerFault(context) == "drop-results") {
+            context.graph.diagnostics.note("Update: (debug) withheld Android's result for session $session", now = true)
+            return
+        }
+        InstallReplies.receive(session, status, confirm)
     }
 }
 

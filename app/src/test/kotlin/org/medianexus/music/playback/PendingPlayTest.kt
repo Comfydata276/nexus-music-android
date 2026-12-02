@@ -57,7 +57,6 @@ class PendingPlayTest {
 
     @Before
     fun start() {
-        gate.playsSettled()
         kotlinx.coroutines.runBlocking { app.graph.session.restored() }
         shadowOf(app.packageManager).installPackage(PackageInfo().apply {
             packageName = "com.example.headset"
@@ -84,7 +83,6 @@ class PendingPlayTest {
         service.onDestroy()
         settle()
         server.stop()
-        gate.playsSettled()
     }
 
     private fun settle() = shadowOf(Looper.getMainLooper()).idle()
@@ -104,7 +102,6 @@ class PendingPlayTest {
         until("the list played") { inside.exo.playWhenReady }
         controller.pause()
         settle()
-        gate.playsSettled()
         assertFalse(gate.playPending())
         // The saved queue is slow to come: the Play is on its way, the player not yet asked.
         val loaded = CompletableDeferred<Unit>()
@@ -122,6 +119,7 @@ class PendingPlayTest {
         inside.player.play()
         until("it plays again") { inside.exo.playWhenReady }
         assertTrue(app.graph.sounding.value)
+        inside.callback.onPlayerInteractionFinished(inside.session, headset, androidx.media3.common.Player.Commands.Builder().add(androidx.media3.common.Player.COMMAND_PLAY_PAUSE).build())
         assertFalse("settled once it sounds", gate.playPending())
     }
 
@@ -136,9 +134,27 @@ class PendingPlayTest {
     }
 
     @Test
+    fun named_list_reserves_during_preparation_and_releases_only_its_own_play() {
+        val building = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        service.beforeNamedStart = { started.complete(Unit); building.await() }
+        app.graph.player.play(PlayerConnection.pageArgs("playlist:nothing-kept", 0, null, "A list"))
+        until("preparing the list") { started.isCompleted }
+        assertTrue("reserved before the list is prepared", gate.playPending())
+        val unrelated = gate.playAsked()
+        building.complete(Unit)
+        settle()
+        assertTrue("a different request still owns its reservation", gate.playPending())
+        gate.playSettled(unrelated)
+        until("the empty list settled its own reservation") { !gate.playPending() }
+    }
+
+    @Test
     fun a_headset_play_counts_as_it_arrives_before_media3_dispatches_it() {
         val press = Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
         inside.callback.onMediaButtonEvent(inside.session, headset, press)
         assertTrue(gate.playPending())
+        inside.callback.onDisconnected(inside.session, headset)
+        assertFalse(gate.playPending())
     }
 }

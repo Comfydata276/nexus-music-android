@@ -1,8 +1,6 @@
 package org.medianexus.music.update
 
 import java.util.concurrent.Callable
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -17,30 +15,40 @@ enum class Car {
 }
 
 /**
- * Android Auto's provider, asked **on a thread of its own and with a deadline**: never on the
- * updater's thread, never without an end. No answer within [deadlineMs] is [Car.UNKNOWN]; a
- * question still stuck is not asked again on top of it (the next asks are [Car.UNKNOWN] until
- * it ends), so a provider that hangs costs one thread, not one per look.
+ * Bounded caller wait and at most two outstanding provider calls. Concurrent readers share a
+ * live query. A timed-out query relinquishes that slot for the next reader, but still occupies
+ * its worker until Android returns. If both workers are stuck the answer stays Unknown.
  */
 class CarAsk(private val read: () -> Car, private val deadlineMs: Long = DEADLINE_MS) {
-    private val threads: ExecutorService = Executors.newCachedThreadPool { Thread(it, "update-car").apply { isDaemon = true } }
-    @Volatile private var stuck: Future<Car>? = null
+    private val threads = java.util.concurrent.ThreadPoolExecutor(
+        0, MAX_WORKERS, 30, TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue(),
+    ) { work -> Thread(work, "update-car").apply { isDaemon = true } }
+    private val lock = Any()
+    private var latest: Future<Car>? = null
 
     fun now(): Car {
-        stuck?.let { if (!it.isDone) return Car.UNKNOWN }
-        stuck = null
-        val asked = threads.submit(Callable { runCatching(read).getOrDefault(Car.UNKNOWN) })
+        val query = synchronized(lock) {
+            latest?.takeUnless { it.isDone } ?: try {
+                threads.submit(Callable { runCatching(read).getOrDefault(Car.UNKNOWN) }).also { latest = it }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                return Car.UNKNOWN
+            }
+        }
         return try {
-            asked.get(deadlineMs, TimeUnit.MILLISECONDS)
+            query.get(deadlineMs, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
-            stuck = asked
+            synchronized(lock) { if (latest === query) latest = null }
             Car.UNKNOWN
-        } catch (_: Exception) {
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Car.UNKNOWN
+        } catch (_: java.util.concurrent.ExecutionException) {
             Car.UNKNOWN
         }
     }
 
     companion object {
         const val DEADLINE_MS = 2_000L
+        const val MAX_WORKERS = 2
     }
 }

@@ -332,14 +332,16 @@ class Graph(
         if (!startedOnce.compareAndSet(false, true)) return
         // The updater: made, told how things stand, then it checks (off the main thread).
         if (BuildConfig.NEXUS_UPDATER) scope.launch {
+            val updateCar = car ?: org.medianexus.music.playback.CarPresence()
             val made = try {
-                org.medianexus.music.update.Updates.make(app, this@Graph)
+                org.medianexus.music.update.Updates.make(app, this@Graph, updateCar)
             } catch (e: Exception) {
                 diagnostics.note("Update: the updater couldn't be made (${e.javaClass.simpleName})")
                 null
             } ?: return@launch
+            if (car == null) updateCar.listen(app)
             updates = made
-            org.medianexus.music.update.Updates.follow(app, this@Graph, made)
+            org.medianexus.music.update.Updates.follow(this@Graph, made, updateCar)
         }
         scope.launch(Dispatchers.IO) {
             try {

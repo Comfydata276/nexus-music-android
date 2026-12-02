@@ -10,9 +10,9 @@ import android.content.Intent
  * it is put to it (a Play, the car, a download or write, the screens, the channel, a new answer
  * from GitHub, Android's answers, the app starting again), and only the updater ends it.
  *
- * Its state is the updater's (changed on its own thread), except the session's number, set on
- * the installer's thread as soon as Android gives it so that an answer can never arrive for a
- * session the attempt does not know yet.
+ * The updater changes its phase under the gate. The installer records the session as soon as
+ * it opens and the handoff under the same gate as commit. Ending retains ownership until
+ * both the worker and Android have let go.
  */
 class Attempt(
     /** The core's offer it is for. */
@@ -38,6 +38,8 @@ class Attempt(
         COMMITTED,
         /** Android asks the person to confirm: its screen, shown only on ours, unlocked. */
         AWAITING_CONFIRMATION,
+        /** Revoked or finished, while the worker or Android can still own the session. */
+        ENDING,
         /** Over (installed, declined, failed, vetoed or superseded). */
         ENDED,
     }
@@ -60,7 +62,16 @@ class Attempt(
     fun authorises(sha256: String?, size: Long): Boolean =
         sha256 != null && sha256.removePrefix("sha256:").equals(this.sha256, ignoreCase = true) && size == this.size
 
-    val holdsSession: Boolean get() = state == State.COMMITTED || state == State.AWAITING_CONFIRMATION
+    var workerActive = true
+    var sessionGone = false
+    var ending: End? = null
+
+    sealed interface End {
+        data object Retry : End
+        data class Failed(val status: Int = -1) : End
+        data object Refused : End
+        data object Installed : End
+    }
 
     override fun toString(): String = "attempt $version (${state.name.lowercase()}${if (session >= 0) ", session $session" else ""})"
 }

@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import org.medianexus.music.graph
 
 /**
  * Debug builds only: lets the test rig do what a car or the app's screens would, from adb,
@@ -124,9 +125,22 @@ class DebugControl : BroadcastReceiver() {
             }
             resultData = runCatching {
                 val sha = org.medianexus.music.update.Updater.hash(file)
-                val done = org.medianexus.music.update.Installer(context).commit(file, sha, opened = {}, slow = { org.medianexus.music.update.Updater.Slow(org.medianexus.music.update.Car.NOT_CONNECTED, true) }) { null }
+                val done = org.medianexus.music.update.Installer(context).commit(file, sha, opened = {}, committed = {}, slow = { org.medianexus.music.update.Updater.Slow(org.medianexus.music.update.Car.NOT_CONNECTED, true) }) { null }
                 "handed to Android ($done): ${read.packageName} ${read.versionName} (${read.versionCode}), installed ${org.medianexus.music.update.Apk.installedCode(context)}"
             }.getOrElse { "failed: $it" }
+            return
+        }
+        if (intent.hasExtra("update_abandon")) {
+            val id = intent.getIntExtra("update_abandon", -1)
+            val reply = goAsync()
+            context.graph.scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val installer = org.medianexus.music.update.Installer(context)
+                    reply.resultData = if (id in installer.sessions()) "held after abandon: ${installer.abandon(id)}" else "no session $id"
+                } finally {
+                    reply.finish()
+                }
+            }
             return
         }
         // The updater's stand-in for GitHub (update/DebugUpdates.kt), or "" for GitHub.

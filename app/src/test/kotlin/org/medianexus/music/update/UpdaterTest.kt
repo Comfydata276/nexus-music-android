@@ -94,6 +94,7 @@ class UpdaterTest {
         /** Facts read now: the player (with a Play on its way), the car's provider, the screens. */
         var liveSounding = false
         var liveCar = Car.NOT_CONNECTED
+        var collectorCar = false
         var liveOnScreen = false
         /** The gate whose Plays on their way count as sounding (the app's [InstallGate]). */
         var gate: InstallGate? = null
@@ -105,40 +106,62 @@ class UpdaterTest {
         var sessions = 0
         /** Android's sessions of this app (committed, not yet answered), and the ones it keeps
          *  when asked to abandon them. */
-        val held = mutableListOf<Int>()
+        val held = java.util.Collections.synchronizedList(mutableListOf<Int>())
         val keeps = mutableSetOf<Int>()
         val abandoned = mutableListOf<Int>()
         var lastSession = -1
         var slowReads = 0
+        var modelSessions = false
+        var listingFails = false
+        var mostHeld = 0
+        var afterCommit: (() -> Unit)? = null
+        var beforeRecord: (() -> Unit)? = null
         override fun installedCode() = 9000L
         override fun signers() = ours
         override fun read(file: File) = read.also { duringCheck?.invoke() }
         override fun mayInstall() = may
         override fun slow() = Updater.Slow(liveCar, may).also { slowReads++ }
-        override fun quick() = Updater.Quick(liveSounding || gate?.playPending() == true, downloadingSongs, writingNow, liveOnScreen)
+        override fun quick() = Updater.Quick(liveSounding || gate?.playPending() == true, downloadingSongs, writingNow, liveOnScreen, collectorCar)
         /** As the installer: the session, the copy, the slow facts, then the last look and the
          *  commit under the gate. */
-        override fun commit(file: File, sha256: String, opened: (Int) -> Unit, lastLook: (Updater.Slow) -> String?): Updater.Committed {
+        override fun commit(file: File, sha256: String, opened: (Int) -> Unit, handedOff: (Int) -> Unit, lastLook: (Updater.Slow) -> String?): Updater.Committed {
             sessions++
             val id = 100 + sessions
             lastSession = id
+            if (modelSessions) {
+                held += id
+                mostHeld = maxOf(mostHeld, held.size)
+            }
+            beforeRecord?.invoke()
             opened(id)
             // (The bytes are read into the session first, as the installer does, then the rest.)
             val copied = copiedSha ?: sha256(file.readBytes())
             duringCopy?.invoke()
-            if (copied != sha256) return Updater.Committed.NotTheBytes
+            if (copied != sha256) {
+                if (modelSessions) abandon(id)
+                return Updater.Committed.NotTheBytes
+            }
             val facts = slow()
             val why = (gate ?: InstallGate()).commit {
                 lastLook(facts) ?: run {
                     committed += file.name
                     committedSha += copied
-                    held += id
+                    if (!modelSessions) held += id
+                    handedOff(id)
                     null
                 }
             }
-            return if (why != null) Updater.Committed.NotNow(why) else Updater.Committed.Done(id, 0)
+            if (why != null) {
+                if (modelSessions) abandon(id)
+                return Updater.Committed.NotNow(why)
+            }
+            afterCommit?.invoke()
+            return Updater.Committed.Done(id, 0)
         }
-        override fun sessions() = held.toList()
+        override fun sessions(): List<Int> {
+            if (listingFails) throw java.io.IOException("The installer did not answer")
+            return synchronized(held) { held.toList() }
+        }
         override fun abandon(session: Int): Boolean {
             abandoned += session
             if (session in keeps) return true
@@ -176,7 +199,7 @@ class UpdaterTest {
             scope = scope, clock = { testScheduler.currentTime + 1_700_000_000_000 }, elapsed = { testScheduler.currentTime * 1_000_000 },
             // (The check and the copy on a dispatcher of their own, as on the phone: whatever is
             // asked of the updater meanwhile runs between, as the review of P41 asked.)
-            note = { notes += it }, io = StandardTestDispatcher(testScheduler), confined = dispatcher,
+            note = { notes += it }, reconcileScope = backgroundScope, io = StandardTestDispatcher(testScheduler), confined = dispatcher,
         )
     }
 
@@ -379,6 +402,26 @@ class UpdaterTest {
     }
 
     @Test
+    fun a_refused_asset_does_not_suppress_a_corrected_size_at_the_same_version_and_digest() = runTest {
+        val corrected = release("0.9.1", false)
+        val wrongSize = corrected.copy(assets = corrected.assets.map { it.copy(size = it.size + 1) })
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(wrongSize)) }
+        val phone = Phone()
+        val updater = updater(github, phone)
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertEquals(Updater.Waiting.REFUSED_BEFORE, (updater.view.value.status as Updater.Status.Found).waitingFor)
+
+        github.listed[false] = Fetched.Ok(listOf(corrected))
+        updater.checkNow()
+        advanceUntilIdle()
+
+        assertEquals(2, github.downloads)
+        assertTrue(updater.view.value.status is Updater.Status.Ready)
+    }
+
+    @Test
     fun a_cut_download_never_leaves_a_file_and_starts_again_when_the_network_returns() = runTest {
         val github = GitHub().apply {
             listed[false] = Fetched.Ok(listOf(release("0.9.1", false)))
@@ -574,7 +617,7 @@ class UpdaterTest {
         updater.start()
         advanceUntilIdle()
         assertEquals(0, github.downloads)
-        assertTrue(notes.toString(), notes.contains("Update: v0.9.1 passed over: its APK is larger than any build"))
+        assertTrue(notes.toString(), notes.contains("Update: a release was passed over: its APK is larger than any build"))
     }
 
     /** Review of P41, round 2: what can never be installed is taken out before the choice, so a
@@ -852,16 +895,18 @@ class UpdaterTest {
     fun a_play_on_its_way_is_never_installed_over_and_counts_until_it_sounds_fails_or_runs_out() = runTest {
         val phone = Phone()
         val updater = readyOffScreenWaiting(phone)
-        val play = phone.gate!!.let { gate -> phone.duringCopy = { gate.playAsked(); phone.duringCopy = null }; gate }
+        val play = phone.gate!!
+        var token = -1L
+        phone.duringCopy = { token = play.playAsked(); phone.duringCopy = null }
         updater.around(offScreenWifi)
         advanceTimeBy(1_000)
         assertTrue(phone.committed.isEmpty())
         assertTrue(notes.toString(), notes.any { it == "Update: not installed after all: sounding (looked again before handing it to Android)" })
         // It came to nothing (the saved queue could not be read): the moment is looked at
         // again by itself; still counted until it is settled or runs out.
-        advanceTimeBy(InstallGate.PLAY_HELD_MS - 3_000)
+        advanceTimeBy(25_000)
         assertTrue(phone.committed.isEmpty())
-        play.playsSettled()
+        play.playSettled(token)
         advanceTimeBy(Updater.BUSY_RECHECK_MS + Moment.QUIET_MS + 1_000)
         advanceUntilIdle()
         assertEquals(1, phone.committed.size)
@@ -892,6 +937,26 @@ class UpdaterTest {
         assertTrue(gate.playPending())
     }
 
+    @Test
+    fun a_preparing_play_outlives_the_leak_guard_and_another_plays_outcome() {
+        var now = 0L
+        val gate = InstallGate { now }
+        var leaks = 0
+        gate.playLeak = { leaks++ }
+        val stillPreparing = gate.playAsked()
+        gate.preparingPlay(stillPreparing) { true }
+        val overtaken = gate.playAsked()
+        gate.playSettled(overtaken)
+        val leaked = gate.playAsked()
+        now += InstallGate.PLAY_HELD_MS + 1
+        assertTrue(gate.playPending())
+        assertEquals(1, leaks)
+        gate.playSettled(leaked)
+        assertTrue(gate.playPending())
+        gate.playSettled(stillPreparing)
+        assertFalse(gate.playPending())
+    }
+
     /** M2: Android Auto that cannot be asked is not "not connected": the install waits and the
      *  car is asked again, at the decision and at both looks after it. */
     @Test
@@ -915,15 +980,19 @@ class UpdaterTest {
     }
 
     @Test
-    fun a_car_provider_that_hangs_answers_unknown_within_its_deadline_and_holds_no_thread_per_look() {
+    fun a_car_provider_that_hangs_allows_a_fresh_query_with_a_worker_cap() {
         val stuck = java.util.concurrent.CountDownLatch(1)
-        var calls = 0
-        val ask = CarAsk({ calls++; stuck.await(); Car.NOT_CONNECTED }, deadlineMs = 100)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val ask = CarAsk({
+            if (calls.incrementAndGet() <= CarAsk.MAX_WORKERS) stuck.await()
+            Car.NOT_CONNECTED
+        }, deadlineMs = 100)
         val began = System.nanoTime()
         assertEquals(Car.UNKNOWN, ask.now())
         assertTrue((System.nanoTime() - began) / 1_000_000 < 2_000)
-        assertEquals("not asked again on top of a stuck question", Car.UNKNOWN, ask.now())
-        assertEquals(1, calls)
+        assertEquals("a second query has a bounded wait", Car.UNKNOWN, ask.now())
+        repeat(3) { assertEquals(Car.UNKNOWN, ask.now()) }
+        assertEquals(CarAsk.MAX_WORKERS, calls.get())
         stuck.countDown()
         Thread.sleep(100)
         assertEquals(Car.NOT_CONNECTED, ask.now())
@@ -953,7 +1022,7 @@ class UpdaterTest {
         // A late answer for some other session: nothing.
         updater.installAnswered(session + 7, Updater.STATUS_FAILURE_ABORTED, null)
         advanceUntilIdle()
-        assertEquals(Moment.Why.NEEDS_CONFIRMING, (updater.view.value.status as Updater.Status.Ready).why)
+        assertEquals(Moment.Why.SESSION_HELD, updater.view.value.sessionHold)
         assertTrue(notes.contains("Update: Android's answer for session ${session + 7} is not the attempt's (attempt 0.9.1 (awaiting_confirmation, session $session)); nothing done"))
         // The person's record survives the wait (Update now's notification after success).
         assertEquals(session, UpdateStore(File(temp.root, "state.json")).kept.installing?.session)
@@ -977,9 +1046,9 @@ class UpdaterTest {
         phone.liveSounding = true
         assertNull(updater.confirmation(session, unlocked = true))
         phone.liveSounding = false
-        phone.gate!!.playAsked()
+        val play = phone.gate!!.playAsked()
         assertNull(updater.confirmation(session, unlocked = true))
-        phone.gate!!.playsSettled()
+        phone.gate!!.playSettled(play)
         // Stable chosen: the beta's attempt ends, its session abandoned; nothing to confirm.
         updater.choose(false)
         advanceUntilIdle()
@@ -1068,7 +1137,7 @@ class UpdaterTest {
         advanceTimeBy(Updater.OVERDUE_MS / 2)
         assertEquals(0, phone.sessions)
         assertTrue(55 in phone.abandoned)
-        assertTrue(notes.toString(), notes.any { it.contains("Android keeps 55") })
+        assertEquals(Moment.Why.SESSION_HELD, updater.view.value.sessionHold)
         // Android lets go of it: the next look installs.
         phone.keeps.clear()
         phone.held.clear()
@@ -1117,7 +1186,7 @@ class UpdaterTest {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + confined)
         var now = 1_700_000_000_000L
         val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
-        val phone = Phone()
+        val phone = Phone().apply { modelSessions = true }
         val gate = InstallGate().also { phone.gate = it }
         val said = java.util.Collections.synchronizedList(mutableListOf<String>())
         val updater = Updater(
@@ -1153,6 +1222,7 @@ class UpdaterTest {
             updater.around(offScreenWifi)
             until("the new file installed") { phone.committedSha.isNotEmpty() }
             assertEquals("the old file's session was made, and not committed", 2, phone.sessions)
+            assertEquals("the new file waited for the old open session to finish", 1, phone.mostHeld)
             assertEquals("only the new file is handed to Android", listOf(sha256(corrected)), phone.committedSha.toList())
             assertEquals(2, github.downloads)
         } finally {
@@ -1176,6 +1246,280 @@ class UpdaterTest {
         advanceTimeBy(Updater.BUSY_RECHECK_MS * 3)
         advanceUntilIdle()
         assertEquals(1, phone.committed.size)
+    }
+
+    @Test
+    fun attempt_model_a_failed_list_never_permits_a_second_session() = runTest {
+        val phone = Phone().apply { modelSessions = true; held += 17; keeps += 17; listingFails = true }
+        val updater = updater(GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }, phone, scope = backgroundScope)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceTimeBy(1_000)
+        assertEquals("P1: unknown is not an empty Android session list", 0, phone.sessions)
+        assertTrue("P4: the wait has a reason", (updater.view.value.status as? Updater.Status.Ready)?.why != null)
+        phone.listingFails = false
+        phone.held.clear()
+        advanceTimeBy(Updater.OVERDUE_MS * 2)
+        assertEquals("P3: installation can resume", 1, phone.sessions)
+        assertEquals("P2: the authorised digest", listOf(sha), phone.committedSha.toList())
+    }
+
+    @Test
+    fun attempt_model_a_commit_handoff_owns_the_session_before_io_returns() = runTest {
+        val phone = Phone(prerelease = true).apply { modelSessions = true }
+        val github = GitHub().apply { listed[true] = Fetched.Ok(listOf(release("0.9.1", true))) }
+        val updater = updater(github, phone, scope = backgroundScope)
+        phone.afterCommit = { updater.choose(false) }
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceTimeBy(1_000)
+        assertEquals("P2: the authorised digest at handoff", listOf(sha), phone.committedSha.toList())
+        advanceTimeBy(Updater.BUSY_RECHECK_MS + 1)
+        assertEquals("the attempt must know that Android accepted before processing the withdrawal", listOf(phone.lastSession), phone.abandoned)
+        assertTrue(phone.held.isEmpty())
+    }
+
+    @Test
+    fun attempt_model_lost_result_recovers_even_after_the_last_poll() = runTest {
+        val phone = Phone().apply { modelSessions = true }
+        val updater = updater(GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }, phone, scope = backgroundScope)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceTimeBy(1_000)
+        assertEquals(listOf(sha), phone.committedSha.toList())
+        phone.keeps += phone.lastSession
+        advanceTimeBy(Updater.OVERDUE_MS * 5)
+        assertEquals("P1: Android still holds this session", 1, phone.mostHeld)
+        assertEquals("P4: a retained session explains its hold", Moment.Why.SESSION_HELD, updater.view.value.sessionHold)
+        phone.liveOnScreen = true
+        updater.around(onScreenWifi)
+        advanceTimeBy(1_000)
+        // Android loses the callback and later deletes the session on its own.
+        phone.held.clear()
+        advanceTimeBy(Updater.OVERDUE_MS * 3)
+        assertTrue("P3: the lost result cannot leave Installing forever: ${updater.view.value}", updater.view.value.status is Updater.Status.Ready)
+    }
+
+    @Test
+    fun attempt_model_seeded_restarts_and_delayed_abandons() = runTest {
+        for (seed in 0 until 64) {
+            val random = kotlin.random.Random(seed)
+            val phone = Phone().apply { modelSessions = true }
+            val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+            val root = temp.newFolder()
+            val store = File(root, "state.json")
+            val folder = File(root, "update")
+            var process = kotlinx.coroutines.Job(backgroundScope.coroutineContext[kotlinx.coroutines.Job])
+            fun start(): Updater = updater(github, phone, store, folder, kotlinx.coroutines.CoroutineScope(backgroundScope.coroutineContext + process)).also {
+                phone.liveOnScreen = false
+                it.around(offScreenWifi)
+                it.start()
+            }
+            var updater = start()
+            advanceTimeBy(1_000)
+            repeat(random.nextInt(4, 20)) {
+                when (random.nextInt(7)) {
+                    0 -> phone.listingFails = !phone.listingFails
+                    1 -> phone.keeps += phone.held
+                    2 -> phone.held.firstOrNull()?.let { id -> phone.held.remove(id) }
+                    3 -> updater.checkNow()
+                    4 -> updater.updateNow()
+                    5 -> {
+                        process.cancel()
+                        advanceTimeBy(1)
+                        process = kotlinx.coroutines.Job(backgroundScope.coroutineContext[kotlinx.coroutines.Job])
+                        updater = start()
+                    }
+                    6 -> updater.inFront()
+                }
+                advanceTimeBy(random.nextLong(1_000, 110_000))
+            }
+            assertTrue("P1 seed $seed: ${phone.mostHeld} sessions", phone.mostHeld <= 1)
+            assertTrue("P2 seed $seed: ${phone.committedSha}", phone.committedSha.all { it == sha })
+            phone.listingFails = false
+            phone.liveOnScreen = true
+            updater.around(onScreenWifi)
+            advanceTimeBy(1_000)
+            val faultedSession = phone.lastSession
+            phone.keeps.clear()
+            phone.held.clear()
+            advanceTimeBy(Updater.OVERDUE_MS * 6)
+            // A manual request queued behind the retained session can start a fresh attempt.
+            // Once faults stop, Android answers for that fresh session instead of losing it too.
+            val fresh = phone.lastSession > faultedSession && phone.held.singleOrNull() == phone.lastSession
+            if (fresh) {
+                phone.held.clear()
+                updater.installAnswered(phone.lastSession, Updater.STATUS_SUCCESS, null)
+                advanceTimeBy(1_000)
+            }
+            val status = updater.view.value.status
+            assertTrue("P3 seed $seed, faulted $faultedSession, latest ${phone.lastSession}: ${updater.view.value}",
+                status is Updater.Status.Ready || fresh && status is Updater.Status.Idle)
+            assertNull("P4 seed $seed: previous session hold released", updater.view.value.sessionHold)
+            process.cancel()
+        }
+    }
+
+    @Test
+    fun attempt_model_restart_between_session_creation_and_record() = runTest {
+        val phone = Phone().apply { modelSessions = true }
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val store = File(temp.root, "state.json")
+        val process = kotlinx.coroutines.Job(backgroundScope.coroutineContext[kotlinx.coroutines.Job])
+        val killed = updater(github, phone, store = store, scope = kotlinx.coroutines.CoroutineScope(backgroundScope.coroutineContext + process))
+        phone.beforeRecord = {
+            phone.keeps += phone.lastSession
+            process.cancel()
+            throw kotlinx.coroutines.CancellationException("simulated process death before writing the record")
+        }
+        killed.around(offScreenWifi)
+        killed.start()
+        advanceTimeBy(1_000)
+        assertTrue(UpdateStore(store).kept.installing == null)
+        val orphan = phone.held.single()
+        phone.beforeRecord = null
+        val restarted = updater(github, phone, store = store, scope = backgroundScope)
+        restarted.around(offScreenWifi)
+        restarted.start()
+        advanceTimeBy(1_000)
+        assertEquals("P4: retained orphan has a reason", Moment.Why.SESSION_HELD, restarted.view.value.sessionHold)
+        assertEquals("P1: no second session", listOf(orphan), phone.held)
+        assertTrue(orphan in phone.abandoned)
+        phone.held.clear()
+        advanceTimeBy(Updater.OVERDUE_MS * 2)
+        assertEquals("P2/P3: the next session commits the authorised file", listOf(sha), phone.committedSha.toList())
+        assertEquals(1, phone.mostHeld)
+    }
+
+    @Test
+    fun attempt_model_restart_with_record_during_copy_after_commit_and_at_confirmation() = runTest {
+        for (phase in listOf("copying", "committed", "confirmation")) {
+            val phone = Phone().apply { modelSessions = true }
+            val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+            val root = temp.newFolder()
+            val store = File(root, "state.json")
+            val folder = File(root, "update")
+            val process = kotlinx.coroutines.Job(backgroundScope.coroutineContext[kotlinx.coroutines.Job])
+            fun die() {
+                phone.keeps += phone.lastSession
+                process.cancel()
+            }
+            if (phase == "copying") phone.duringCopy = {
+                die()
+                throw kotlinx.coroutines.CancellationException("process died during copy")
+            }
+            if (phase == "committed") phone.afterCommit = ::die
+            val previous = updater(github, phone, store, folder, kotlinx.coroutines.CoroutineScope(backgroundScope.coroutineContext + process))
+            previous.around(offScreenWifi)
+            previous.start()
+            advanceTimeBy(1_000)
+            val orphan = phone.held.single()
+            if (phase == "confirmation") {
+                previous.installAnswered(orphan, Updater.STATUS_PENDING_USER_ACTION, android.content.Intent())
+                advanceTimeBy(1_000)
+                die()
+            }
+            assertEquals(phase, orphan, UpdateStore(store).kept.installing?.session)
+            assertEquals(phase, sha, UpdateStore(store).kept.installing?.sha256)
+            phone.duringCopy = null
+            phone.afterCommit = null
+            phone.liveOnScreen = true
+            val next = updater(github, phone, store, folder, backgroundScope)
+            next.around(onScreenWifi)
+            next.start()
+            advanceTimeBy(1_000)
+            assertEquals("P4 $phase", Moment.Why.SESSION_HELD, next.view.value.sessionHold)
+            assertEquals("P1 $phase", listOf(orphan), phone.held.toList())
+            phone.held.clear()
+            advanceTimeBy(Updater.OVERDUE_MS * 2)
+            assertTrue("P3 $phase: ${next.view.value}", next.view.value.status is Updater.Status.Ready)
+            assertNull(UpdateStore(store).kept.installing)
+            next.updateNow()
+            advanceTimeBy(1_000)
+            assertEquals("P2 $phase", sha, phone.committedSha.last())
+            assertEquals("P1 $phase", 1, phone.mostHeld)
+        }
+    }
+
+    @Test
+    fun manual_update_waits_for_a_known_car_but_accepts_an_unknown_read() = runTest {
+        val phone = Phone().apply { liveOnScreen = true }
+        val updater = readyOffScreenWaiting(phone)
+        phone.liveCar = Car.CONNECTED
+        updater.updateNow()
+        advanceTimeBy(1_000)
+        assertEquals(Moment.Why.IN_CAR, updater.view.value.heldBy)
+        assertTrue(phone.committed.isEmpty())
+        phone.liveCar = Car.UNKNOWN
+        updater.updateNow()
+        advanceTimeBy(1_000)
+        assertEquals(listOf(sha), phone.committedSha.toList())
+    }
+
+    @Test
+    fun the_live_car_collector_vetoes_a_negative_provider_sample_at_commit() = runTest {
+        val phone = Phone().apply { liveOnScreen = true }
+        val updater = readyOffScreenWaiting(phone)
+        phone.duringCopy = { phone.collectorCar = true }
+        updater.updateNow()
+        advanceTimeBy(1_000)
+        assertEquals(1, phone.sessions)
+        assertTrue(phone.committed.isEmpty())
+        assertTrue(notes.toString(), notes.any { it == "Update: not installed after all: in car (looked again before handing it to Android)" })
+        phone.collectorCar = false
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun refused_confirmation_launch_can_be_requested_again_and_pending_play_revokes_it() = runTest {
+        val phone = Phone()
+        val updater = updater(GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }, phone)
+        updater.around(offScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        val session = phone.lastSession
+        updater.installAnswered(session, Updater.STATUS_PENDING_USER_ACTION, android.content.Intent())
+        phone.liveOnScreen = true
+        updater.around(onScreenWifi)
+        advanceUntilIdle()
+        assertFalse(updater.launchConfirmation(session, { true }) { throw SecurityException("simulated launch denial") })
+        advanceTimeBy(Updater.BUSY_RECHECK_MS + 1)
+        assertEquals(Updater.Question.Confirm(session), updater.questions.value)
+        assertTrue(updater.launchConfirmation(session, { true }) {})
+        phone.liveCar = Car.UNKNOWN
+        phone.downloadingSongs = true
+        phone.writingNow = true
+        updater.around(onScreenWifi)
+        advanceTimeBy(1_000)
+        assertTrue("Unknown, downloads and writes leave an open confirmation alone", phone.abandoned.isEmpty())
+        updater.around(onScreenWifi.copy(startingPlayback = true))
+        advanceTimeBy(1_000)
+        assertTrue(session in phone.abandoned)
+        assertEquals(1, phone.sessions)
+        assertEquals(null, updater.questions.value)
+        phone.liveCar = Car.NOT_CONNECTED
+        phone.downloadingSongs = false
+        phone.writingNow = false
+        updater.around(onScreenWifi)
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun attempt_model_an_early_result_arrives_when_the_updater_attaches() {
+        val inbox = InstallReplyInbox()
+        val results = mutableListOf<Pair<Int, Int>>()
+        inbox.receive(17, Updater.STATUS_PENDING_USER_ACTION, null)
+        inbox.receive(17, Updater.STATUS_FAILURE_ABORTED, null)
+        assertTrue(results.isEmpty())
+        inbox.attach { session, status, _ -> results += session to status }
+        inbox.receive(18, Updater.STATUS_SUCCESS, null)
+        assertEquals(listOf(17 to Updater.STATUS_PENDING_USER_ACTION, 17 to Updater.STATUS_FAILURE_ABORTED, 18 to Updater.STATUS_SUCCESS), results)
+    }
+
+    private fun Updater.confirmation(session: Int, unlocked: Boolean): android.content.Intent? {
+        var shown: android.content.Intent? = null
+        launchConfirmation(session, { unlocked }) { shown = it }
+        return shown
     }
 
     private fun TestScope.afterInstall(phone: Phone, installing: UpdateStore.Installing): Updater {

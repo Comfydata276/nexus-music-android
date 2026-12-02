@@ -25,7 +25,7 @@ class UpdateStore(private val file: File) {
 
     /** A release whose file was refused: not downloaded again by itself (Download now does). */
     @Serializable
-    data class Refused(val version: String, val sha256: String)
+    data class Refused(val version: String, val assetKey: String = "")
 
     @Serializable
     data class Kept(

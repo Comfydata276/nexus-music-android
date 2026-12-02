@@ -35,7 +35,10 @@ class InstallerTest {
         val order = mutableListOf<String>()
         val played = AtomicBoolean(false)
         var player: Thread? = null
-        val done = Installer(app, gate).commit(apk(), sha, opened = { order += "opened" }, slow = {
+        val done = Installer(app, gate).commit(apk(), sha, opened = { order += "opened" }, committed = {
+            assertTrue(gate.lockedHere())
+            order += "committed"
+        }, slow = {
             assertFalse("not under the gate", gate.lockedHere())
             order += "slow"
             Updater.Slow(Car.NOT_CONNECTED, true)
@@ -53,19 +56,19 @@ class InstallerTest {
         assertTrue(played.get())
         assertTrue(gate.playWaited)
         assertTrue(done.toString(), done is Updater.Committed.Done)
-        assertEquals(listOf("opened", "slow", "last look"), order)
+        assertEquals(listOf("opened", "slow", "last look", "committed"), order)
     }
 
     @Test
     fun a_reason_at_the_last_look_commits_nothing() {
-        val done = Installer(app, InstallGate()).commit(apk(), sha, opened = {}, slow = { Updater.Slow(Car.UNKNOWN, true) }) { "car unknown" }
+        val done = Installer(app, InstallGate()).commit(apk(), sha, opened = {}, committed = {}, slow = { Updater.Slow(Car.UNKNOWN, true) }) { "car unknown" }
         assertEquals(Updater.Committed.NotNow("car unknown"), done)
     }
 
     @Test
     fun other_bytes_are_never_looked_at_or_committed() {
         var looked = false
-        val done = Installer(app, InstallGate()).commit(apk(), "00".repeat(32), opened = {}, slow = { Updater.Slow(Car.NOT_CONNECTED, true) }) { looked = true; null }
+        val done = Installer(app, InstallGate()).commit(apk(), "00".repeat(32), opened = {}, committed = {}, slow = { Updater.Slow(Car.NOT_CONNECTED, true) }) { looked = true; null }
         assertEquals(Updater.Committed.NotTheBytes, done)
         assertFalse(looked)
     }

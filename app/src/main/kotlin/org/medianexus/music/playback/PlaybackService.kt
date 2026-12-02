@@ -237,9 +237,36 @@ class PlaybackService : MediaLibraryService() {
      *  number there, to settle it if it comes to nothing; one that plays is settled by the
      *  music sounding. */
     private val playsAsked = java.util.concurrent.ConcurrentHashMap<PlayRequests.Request<MediaSession.ControllerInfo>, Long>()
+    private val playGate = org.medianexus.music.update.InstallGate.app
+    private var coldPlay: Long? = null
+    private val handedPlays = ArrayDeque<PlayRequests.Request<MediaSession.ControllerInfo>>()
+
+    private fun releaseColdPlay() {
+        coldPlay?.let(playGate::playSettled)
+        coldPlay = null
+    }
+
+    private fun reservePlayerStart(): () -> Unit {
+        val token = playGate.playAsked()
+        return {
+            publishSounding()
+            playGate.playSettled(token)
+        }
+    }
+
+    private fun releasePlay(controller: MediaSession.ControllerInfo) {
+        val answered = handedPlays.firstOrNull { it.from == controller } ?: return
+        handedPlays.remove(answered)
+        playsAsked.remove(answered)?.let(playGate::playSettled)
+    }
 
     private fun beginPlay(controller: MediaSession.ControllerInfo, start: Long?): PlayRequests.Request<MediaSession.ControllerInfo> =
-        requests.begin(controller, start).also { playsAsked[it] = org.medianexus.music.update.InstallGate.app.playAsked() }
+        requests.begin(controller, start).also {
+            val token = playGate.playAsked()
+            playsAsked[it] = token
+            playGate.preparingPlay(token) { it.preparing }
+            releaseColdPlay()
+        }
 
     /** When Play was last asked for, on [clock]. */
     private var askedToPlayAt = 0L
@@ -343,6 +370,7 @@ class PlaybackService : MediaLibraryService() {
             byPlace = { session.controllerForCurrentRequest?.let { callerOf(session, it) != Caller.OWN_INTERFACE } ?: false },
             // In the foreground before the player asks for the sound, whoever pressed Play.
             mayPlay = ::mayPlay,
+            reservePlay = ::reservePlayerStart,
             notice = ::notice,
             // What Media3 sends after a hand-over that came to nothing does nothing: noted
             // against whoever's commands are being carried out, until Media3 says they are
@@ -687,7 +715,8 @@ class PlaybackService : MediaLibraryService() {
      *  once Media3 has done with what was handed over. */
     private fun requestEnded(request: PlayRequests.Request<MediaSession.ControllerInfo>, failed: Boolean = false) {
         requests.end(request)
-        playsAsked.remove(request)?.let { if (failed) org.medianexus.music.update.InstallGate.app.playSettled(it) }
+        if (failed) playsAsked.remove(request)?.let(playGate::playSettled)
+        else if (playsAsked.containsKey(request)) handedPlays.addLast(request)
         // (Carried out, its queue is handed to the player after this, by Media3: the start's
         // ticket ends there, `loaded`; failed or overtaken, it ends here, `dropped`.)
         request.start?.let { linkSide?.startEnded(it, failed) }
@@ -705,7 +734,13 @@ class PlaybackService : MediaLibraryService() {
                 else -> "a start request (other)"
             },
         )
-        if (intent?.action == Intent.ACTION_MEDIA_BUTTON) holdForeground(why = "for a media button")
+        if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+            PlayButtonReceiver.takePlay(intent)?.let { token ->
+                releaseColdPlay()
+                coldPlay = token
+            }
+            holdForeground(why = "for a media button")
+        }
         return super.onStartCommand(intent, flags, startId)
     }
 
@@ -955,6 +990,11 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         linkSide?.let { graph.phoneLink?.detach(it) }
+        releaseColdPlay()
+        for (token in playsAsked.values) playGate.playSettled(token)
+        playsAsked.clear()
+        handedPlays.clear()
+        callback.releaseTransportPlays()
         if (::graph.isInitialized) {
             graph.playing = false
             graph.sounding.value = false
@@ -1791,26 +1831,33 @@ class PlaybackService : MediaLibraryService() {
         override suspend fun pickUpSharing(
             songs: List<Song>, index: Int, position: Long, context: String, queued: Int, choice: Long, still: () -> Boolean, accepted: () -> Unit,
         ): Boolean {
-            era.restoring.await()
-            if (this@PlaybackService.era !== era || !still()) return false
-            val next = withContext(Dispatchers.Default) {
-                val marked = songs.mapIndexed { i, song -> song.copy(queued = i > index && i <= index + queued) }
-                player.prepare(marked, index, context, shuffle = false)
+            val owner = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+            val play = playGate.playAsked()
+            playGate.preparingPlay(play) { owner?.isActive == true }
+            try {
+                era.restoring.await()
+                if (this@PlaybackService.era !== era || !still()) return false
+                val next = withContext(Dispatchers.Default) {
+                    val marked = songs.mapIndexed { i, song -> song.copy(queued = i > index && i <= index + queued) }
+                    player.prepare(marked, index, context, shuffle = false)
+                }
+                if (this@PlaybackService.era !== era || !Choices.stands(choice) || !still()) return false
+                if (graph.watch.offline && !era.account.availability.plays(songs[index])) return false
+                holdForeground(why = "to carry on from another device")
+                var done = false
+                quietly { done = player.playFor(choice, next, position, press = PlaybackPress.ContinueHere) }
+                if (done) {
+                    queueTaken = null
+                    queueStamp = System.currentTimeMillis() / 1000
+                    queueRevision++
+                    queueSharingClaim = null
+                    accepted()
+                    save()
+                }
+                return done
+            } finally {
+                playGate.playSettled(play)
             }
-            if (this@PlaybackService.era !== era || !Choices.stands(choice) || !still()) return false
-            if (graph.watch.offline && !era.account.availability.plays(songs[index])) return false
-            holdForeground(why = "to carry on from another device")
-            var done = false
-            quietly { done = player.playFor(choice, next, position, press = PlaybackPress.ContinueHere) }
-            if (done) {
-                queueTaken = null
-                queueStamp = System.currentTimeMillis() / 1000
-                queueRevision++
-                queueSharingClaim = null
-                accepted()
-                save()
-            }
-            return done
         }
 
         override fun queue(): org.medianexus.music.sync.QueueNow? {
@@ -1829,59 +1876,66 @@ class PlaybackService : MediaLibraryService() {
         override fun revision(): Long = queueRevision
 
         override suspend fun replace(songs: List<Song>, cursor: Int, positionMs: Long, stamp: Long, taken: String, choice: Long?, asOf: Long, stampThen: Long, still: () -> Boolean): Boolean {
-            // Not before this phone's own queue from its last run is back: that comes first,
-            // and what another device saved takes its place only if it is the newer.
-            era.restoring.await()
-            if (this@PlaybackService.era !== era || songs.isEmpty()) return false
-            // (Looked at again: something may have been started here, or done to the queue,
-            // since it was decided to take this one up. Whether the other device's is the
-            // newer was the shared core's to say, from the stamp as it was then.)
-            if (choice == null && (exo.playWhenReady && !player.queue.isEmpty || queueStamp != stampThen || !Choices.stands(asOf))) return false
-            // (The queue as it is at this moment, by number: looked at once more when the
-            // one to take up is ready.)
-            val was = queueRevision
-            // The place it acts for in the order of choices. "Continue here" took its own, at
-            // the tap. A queue taken up without being asked is nobody's choice and takes
-            // none: it acts for the newest there was when it was decided on, so a start the
-            // person made just before it, still being made ready, is not overtaken by it and
-            // plays over it; and anything the person does after it was decided on, to the
-            // queue too, stands.
-            val place = choice ?: asOf
-            val next = withContext(Dispatchers.Default) { player.prepare(songs, cursor.coerceIn(0, songs.size - 1), context = "", shuffle = false) }
-            if (this@PlaybackService.era !== era) return false
-            // Not once sharing has been switched off. And it gives way to anything the person
-            // chose meanwhile (a pause, a stop, something else to play): since the tap, for
-            // "Continue here"; while it was being made ready, taken up unasked.
-            if (!still() || !Choices.stands(place)) return false
-            if (choice == null && exo.playWhenReady && !player.queue.isEmpty) return false
-            // Immediately before it goes in, once more: nothing has been done here to the
-            // queue, or to playing it, while this one was being made ready. Another queue
-            // taken up meanwhile is such a thing: of two made ready at once, only the first
-            // to be ready goes in, and the other gives way to it.
-            if (choice == null && (queueRevision != was || queueStamp != stampThen)) return false
-            if (choice != null) holdForeground(why = "to carry on from another device")
-            val before = queueStamp
-            queueStamp = stamp
-            var done = false
-            if (choice != null) linkSide?.continuedHere()
-            quietly {
-                val press = if (choice != null) PlaybackPress.ContinueHere
-                else PlaybackPress(PlaybackPress.Kind.Pickup, PlaybackPress.Origin.HANDOFF)
-                done = player.playFor(place, next, positionMs, playNow = choice != null, press = press)
+            val owner = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+            val play = choice?.let { playGate.playAsked() }
+            play?.let { playGate.preparingPlay(it) { owner?.isActive == true } }
+            try {
+                // Not before this phone's own queue from its last run is back: that comes first,
+                // and what another device saved takes its place only if it is the newer.
+                era.restoring.await()
+                if (this@PlaybackService.era !== era || songs.isEmpty()) return false
+                // (Looked at again: something may have been started here, or done to the queue,
+                // since it was decided to take this one up. Whether the other device's is the
+                // newer was the shared core's to say, from the stamp as it was then.)
+                if (choice == null && (exo.playWhenReady && !player.queue.isEmpty || queueStamp != stampThen || !Choices.stands(asOf))) return false
+                // (The queue as it is at this moment, by number: looked at once more when the
+                // one to take up is ready.)
+                val was = queueRevision
+                // The place it acts for in the order of choices. "Continue here" took its own, at
+                // the tap. A queue taken up without being asked is nobody's choice and takes
+                // none: it acts for the newest there was when it was decided on, so a start the
+                // person made just before it, still being made ready, is not overtaken by it and
+                // plays over it; and anything the person does after it was decided on, to the
+                // queue too, stands.
+                val place = choice ?: asOf
+                val next = withContext(Dispatchers.Default) { player.prepare(songs, cursor.coerceIn(0, songs.size - 1), context = "", shuffle = false) }
+                if (this@PlaybackService.era !== era) return false
+                // Not once sharing has been switched off. And it gives way to anything the person
+                // chose meanwhile (a pause, a stop, something else to play): since the tap, for
+                // "Continue here"; while it was being made ready, taken up unasked.
+                if (!still() || !Choices.stands(place)) return false
+                if (choice == null && exo.playWhenReady && !player.queue.isEmpty) return false
+                // Immediately before it goes in, once more: nothing has been done here to the
+                // queue, or to playing it, while this one was being made ready. Another queue
+                // taken up meanwhile is such a thing: of two made ready at once, only the first
+                // to be ready goes in, and the other gives way to it.
+                if (choice == null && (queueRevision != was || queueStamp != stampThen)) return false
+                if (choice != null) holdForeground(why = "to carry on from another device")
+                val before = queueStamp
+                queueStamp = stamp
+                var done = false
+                if (choice != null) linkSide?.continuedHere()
+                quietly {
+                    val press = if (choice != null) PlaybackPress.ContinueHere
+                    else PlaybackPress(PlaybackPress.Kind.Pickup, PlaybackPress.Origin.HANDOFF)
+                    done = player.playFor(place, next, positionMs, playNow = choice != null, press = press)
+                }
+                if (!done) queueStamp = before
+                // It is that device's queue, and not this phone's to save, until something is
+                // done to it here.
+                if (done) {
+                    queueTaken = taken.takeIf { choice == null }
+                    graph.diagnostics.note("listening: released device queue replaced at row ${player.queue.cursor + 1}; " +
+                        "requested playback=${choice != null}")
+                    save()
+                }
+                // "Continue here", once taken, is the person's own choice: this phone's own
+                // queue from this moment, by its own clock.
+                if (done && choice != null) claimQueue(PlaybackPress.ContinueHere)
+                return done
+            } finally {
+                play?.let(playGate::playSettled)
             }
-            if (!done) queueStamp = before
-            // It is that device's queue, and not this phone's to save, until something is
-            // done to it here.
-            if (done) {
-                queueTaken = taken.takeIf { choice == null }
-                graph.diagnostics.note("listening: released device queue replaced at row ${player.queue.cursor + 1}; " +
-                    "requested playback=${choice != null}")
-                save()
-            }
-            // "Continue here", once taken, is the person's own choice: this phone's own
-            // queue from this moment, by its own clock.
-            if (done && choice != null) claimQueue(PlaybackPress.ContinueHere)
-            return done
         }
     }
 
@@ -2135,9 +2189,6 @@ class PlaybackService : MediaLibraryService() {
             // back, and to ask now if it is out of reach (see ServerWatch).
             graph.playing = playWhenReady
             publishSounding()
-            // (Playing now, or paused or stopped on purpose: a Play that was on its way is
-            // settled either way.)
-            org.medianexus.music.update.InstallGate.app.playsSettled()
             graph.recording.diagnostics.playing(playWhenReady)
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 listening.pause(entryOf(exo.currentMediaItem), exo.currentPosition)
@@ -2761,6 +2812,18 @@ class PlaybackService : MediaLibraryService() {
          * becoming that controller's commands (see OwnButtons).
          */
         private var mediaButton: Pair<MediaSession.ControllerInfo, Origin>? = null
+        private val transportPlays = mutableMapOf<MediaSession.ControllerInfo, Long>()
+
+        private fun reserveTransport(controller: MediaSession.ControllerInfo) {
+            val token = playGate.playAsked()
+            transportPlays.put(controller, token)?.let(playGate::playSettled)
+            releaseColdPlay()
+        }
+
+        fun releaseTransportPlays() {
+            for (token in transportPlays.values) playGate.playSettled(token)
+            transportPlays.clear()
+        }
 
         override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent): Boolean {
             val key = mediaKey(intent)
@@ -2778,7 +2841,7 @@ class PlaybackService : MediaLibraryService() {
                 mediaButton = button
                 // A Play pressed (or a toggle with nothing sounding): on its way from now, for
                 // the updater, before Media3 dispatches it.
-                if (key.keyCode in PLAY_KEYS && !sounding()) org.medianexus.music.update.InstallGate.app.playAsked()
+                if (key.keyCode in PLAY_KEYS && !sounding()) reserveTransport(sender)
                 // Legacy toggles can be handled at the end of Media3's double-tap
                 // interval. The identity is only used for matching session requests.
                 val delay = if (linkRouting?.steering == true && fromKey && key.keyCode in TOGGLE_KEYS &&
@@ -2848,7 +2911,7 @@ class PlaybackService : MediaLibraryService() {
                 main.post { player.placeTakenAtTap = false }
             }
             // A Play about to be carried out: on its way for the updater until it sounds.
-            if (playerCommand == Player.COMMAND_PLAY_PAUSE && !exo.playWhenReady) org.medianexus.music.update.InstallGate.app.playAsked()
+            if (playerCommand == Player.COMMAND_PLAY_PAUSE && !exo.playWhenReady) reserveTransport(controller)
             return SessionResult.RESULT_SUCCESS
         }
 
@@ -3114,6 +3177,7 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
             val request = if (isForPlayback) beginPlay(controller, start = null) else null
+            if (request != null) transportPlays.remove(controller)?.let(playGate::playSettled)
             if (request != null) holdForeground(why = "for Play with nothing loaded")
             // A Play: its place in the order of choices is taken as it arrives; if anything
             // takes a later one while the saved queue is waited for (a Stop, a choice), it is
@@ -3141,6 +3205,9 @@ class PlaybackService : MediaLibraryService() {
             val era = withTimeoutOrNull(RESUME_WAIT_MILLIS) { eraOrNull() }
             val ready = era != null && withTimeoutOrNull(RESUME_WAIT_MILLIS) { era.restoring.await() } != null && era === this@PlaybackService.era
             resumptionWaited()
+            if (BuildConfig.DEBUG && withContext(Dispatchers.IO) {
+                    org.medianexus.music.update.DebugUpdates.installerFault(this@PlaybackService) == "hold-play"
+                }) kotlinx.coroutines.delay(3_000)
             if (place != null && !Choices.stands(place)) {
                 main.post { if (holding) standDown() }
                 throw UnsupportedOperationException("Overtaken by a newer choice")
@@ -3163,12 +3230,19 @@ class PlaybackService : MediaLibraryService() {
         /** Media3 has carried out everything a controller sent in one go (see [PlayRequests]). */
         override fun onPlayerInteractionFinished(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, playerCommands: Player.Commands) {
             requests.finished(controllerInfo)
+            if (sounding() || Player.COMMAND_PLAY_PAUSE in playerCommands) releasePlay(controllerInfo)
+            transportPlays.remove(controllerInfo)?.let(playGate::playSettled)
         }
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
             graph.car?.controller(controller, false)
             forgetPermission(controller)
             requests.gone(controller)
+            handedPlays.removeAll { it.from == controller }
+            playsAsked.keys.filter { it.from == controller }.forEach { request ->
+                playsAsked.remove(request)?.let(playGate::playSettled)
+            }
+            transportPlays.remove(controller)?.let(playGate::playSettled)
         }
 
         override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
@@ -3177,6 +3251,12 @@ class PlaybackService : MediaLibraryService() {
             val caller = callerOf(session, controller)
             if (!Access.mayCustom(caller, customCommand.customAction)) {
                 return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+            }
+            // The Activity sent a Media3 transport Play just before this command. The service
+            // has received it and owns any pending preparation, so the Activity can release
+            // its reservation without guessing whether it was carried out.
+            if (customCommand.customAction == AppActions.PLAY_SENT) {
+                return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
             }
             val input = customControl(customCommand.customAction)
             if (input != null && caller != Caller.OWN_INTERFACE &&
@@ -3208,26 +3288,35 @@ class PlaybackService : MediaLibraryService() {
                     return answer
                 }
                 AppActions.PLAY -> {
-                    // A choice made on the phone: anything still being looked up for the car
-                    // has been overtaken. In the foreground first, as for any request that
-                    // is to end in playing (the app is in front, so Android allows it).
-                    holdForeground(why = "for a list chosen in the app")
-                    // The list as the screen drew it, left for the player (see Drawn).
-                    val drawn = Drawn.take(AppCommands.drawnOf(args))
-                    // Its place in the order of choices is the tap's, carried with it: if
-                    // anything has taken a later place since (the sound taken away, a choice
-                    // in the car, offline mode switched on), it is dropped (order of choices).
-                    val place = AppCommands.placeOf(args) { player.beginStart() }
-                    // A start asked for at the tap (P34 round 3): its ticket is its place, its
-                    // time the tap's, which for a menu's Play came before its lookup.
-                    // (One-host mode only, and only a report: see LinkSide.playAsked.)
-                    linkSide?.playAsked(place, AppCommands.tappedAtOf(args))
-                    if (AppCommands.byPage(args)) {
-                        playPage(place, args, drawn).also { if (!it) linkSide?.ticketEnded(place) }
-                    } else {
-                        // A short list, sent whole: the same arrangement and song as by page.
-                        (started(AppCommands.queueFor(player, args, drawn?.songs ?: AppCommands.songsOf(args), AppCommands.shuffleOf(args, ::shuffleFor), playsOffline(), ::addedDates, drawn), args.getString("source").orEmpty())
-                            ?.let { player.playFor(place, it) } ?: false).also { linkSide?.ticketEnded(place) }
+                    val token = playGate.playAsked()
+                    var handedToPage = false
+                    try {
+                        // A choice made on the phone: anything still being looked up for the car
+                        // has been overtaken. In the foreground first, as for any request that
+                        // is to end in playing (the app is in front, so Android allows it).
+                        holdForeground(why = "for a list chosen in the app")
+                        // The list as the screen drew it, left for the player (see Drawn).
+                        val drawn = Drawn.take(AppCommands.drawnOf(args))
+                        // Its place in the order of choices is the tap's, carried with it: if
+                        // anything has taken a later place since (the sound taken away, a choice
+                        // in the car, offline mode switched on), it is dropped (order of choices).
+                        val place = AppCommands.placeOf(args) { player.beginStart() }
+                        // A start asked for at the tap (P34 round 3): its ticket is its place, its
+                        // time the tap's, which for a menu's Play came before its lookup.
+                        // (One-host mode only, and only a report: see LinkSide.playAsked.)
+                        linkSide?.playAsked(place, AppCommands.tappedAtOf(args))
+                        if (AppCommands.byPage(args)) {
+                            playPage(place, args, drawn, token).also {
+                                handedToPage = it
+                                if (!it) linkSide?.ticketEnded(place)
+                            }
+                        } else {
+                            // A short list, sent whole: the same arrangement and song as by page.
+                            (started(AppCommands.queueFor(player, args, drawn?.songs ?: AppCommands.songsOf(args), AppCommands.shuffleOf(args, ::shuffleFor), playsOffline(), ::addedDates, drawn), args.getString("source").orEmpty())
+                                ?.let { player.playFor(place, it) } ?: false).also { linkSide?.ticketEnded(place) }
+                        }
+                    } finally {
+                        if (!handedToPage) playGate.playSettled(token)
                     }
                 }
                 else -> AppCommands.handle(player, customCommand, args, ::shuffleFor)
@@ -3280,10 +3369,10 @@ class PlaybackService : MediaLibraryService() {
      * for the player (`drawn`); failing that, its songs as the library keeps them, where the
      * screen read them. Dropped if something else is chosen meanwhile.
      */
-    private fun playPage(mine: Long, args: Bundle, drawn: DrawnList?): Boolean {
+    private fun playPage(mine: Long, args: Bundle, drawn: DrawnList?, play: Long): Boolean {
         val era = era ?: return false
         val source = args.getString("source").orEmpty()
-        era.scope.launch {
+        val preparation = era.scope.launch {
             // (The PLAY's ticket ends whatever comes of it: `loaded` if it played, else dropped.)
             try {
                 pagePlay(mine, args, drawn, era, source)
@@ -3291,6 +3380,8 @@ class PlaybackService : MediaLibraryService() {
                 linkSide?.ticketEnded(mine)
             }
         }
+        playGate.preparingPlay(play) { preparation.isActive }
+        preparation.invokeOnCompletion { playGate.playSettled(play) }
         return true
     }
 

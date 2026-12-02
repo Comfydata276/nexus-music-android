@@ -24,13 +24,14 @@ import org.medianexus.music.net.Song
 @OptIn(UnstableApi::class)
 object AppCommands {
     val PLAY = SessionCommand(AppActions.PLAY, Bundle.EMPTY)
+    val PLAY_SENT = SessionCommand(AppActions.PLAY_SENT, Bundle.EMPTY)
     val ENQUEUE = SessionCommand(AppActions.ENQUEUE, Bundle.EMPTY)
     val MOVE = SessionCommand(AppActions.MOVE, Bundle.EMPTY)
     val REMOVE = SessionCommand(AppActions.REMOVE, Bundle.EMPTY)
     val CLEAR = SessionCommand(AppActions.CLEAR, Bundle.EMPTY)
     val JUMP = SessionCommand(AppActions.JUMP, Bundle.EMPTY)
 
-    val all = listOf(PLAY, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP)
+    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP)
 
     /** No entry: entry numbers start at 1. */
     const val NONE = -1L

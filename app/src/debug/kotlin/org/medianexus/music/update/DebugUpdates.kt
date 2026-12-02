@@ -55,6 +55,9 @@ object DebugUpdates {
      *  asks Android for the person's tap (USER_ACTION_REQUIRED) instead of asking for none. */
     fun requireConfirm(context: Context): Boolean = File(context.filesDir, "debug-update-confirm.txt").exists()
 
+    fun installerFault(context: Context): String? =
+        runCatching { File(context.filesDir, "debug-installer-fault.txt").readText().trim() }.getOrNull()
+
     private fun parse(text: String): StandIn? {
         val parts = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (parts.size < 3 || parts.any { !it.startsWith("https://") }) return null

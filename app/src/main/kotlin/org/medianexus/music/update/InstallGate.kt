@@ -25,9 +25,13 @@ import kotlin.concurrent.withLock
 class InstallGate(private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000 }) {
     private val lock = ReentrantLock()
     /** Plays asked for and not yet settled: their number, and until when each counts. */
-    private val plays = HashMap<Long, Long>()
+    private class Play(val deadline: Long, var preparing: () -> Boolean = { false })
+    private val plays = HashMap<Long, Play>()
     private var next = 1L
     private var writes = 0
+    private val playingSoon = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val pendingPlay: kotlinx.coroutines.flow.StateFlow<Boolean> = playingSoon
+    @Volatile var playLeak: (() -> Unit)? = null
     /** How long the lock was last held for a commit (ms), for Diagnostics. */
     @Volatile var lastHeldMs: Long = 0
         private set
@@ -59,23 +63,28 @@ class InstallGate(private val elapsedMs: () -> Long = { System.nanoTime() / 1_00
         if (committing) playWaited = true
         return lock.withLock {
             val id = next++
-            plays[id] = elapsedMs() + PLAY_HELD_MS
+            plays[id] = Play(elapsedMs() + PLAY_HELD_MS)
+            playingSoon.value = true
             id
         }
     }
 
+    /** An active preparation keeps its own reservation even past the leak deadline. */
+    fun preparingPlay(id: Long, preparing: () -> Boolean) = lock.withLock {
+        plays[id]?.preparing = preparing
+    }
+
     /** That Play came to nothing (refused, failed, overtaken). */
-    fun playSettled(id: Long) = lock.withLock { plays.remove(id); Unit }
+    fun playSettled(id: Long) = lock.withLock {
+        plays.remove(id)
+        playingSoon.value = plays.isNotEmpty()
+    }
 
-    /** The music is sounding, or was stopped or paused on purpose: every Play asked for is
-     *  settled (sounding itself is then the player's own fact). */
-    fun playsSettled() = lock.withLock { plays.clear() }
-
-    /** A Play is asked for and not yet sounding. */
+    /** A Play is asked for and not yet sounding. The deadline is a leak guard. */
     fun playPending(): Boolean = lock.withLock {
         val now = elapsedMs()
-        plays.values.removeAll { it <= now }
-        plays.isNotEmpty()
+        if (plays.values.removeAll { it.deadline <= now && !it.preparing() }) playLeak?.invoke()
+        (plays.isNotEmpty()).also { playingSoon.value = it }
     }
 
     /** A write of the person's things begins: counted from now, under the lock. */
@@ -86,9 +95,8 @@ class InstallGate(private val elapsedMs: () -> Long = { System.nanoTime() / 1_00
     val writing: Boolean get() = lock.withLock { writes > 0 }
 
     companion object {
-        /** A Play asked for counts this long at the most, if nothing settles it (the service
-         *  waits three seconds each for the sign-in and the saved queue). */
-        const val PLAY_HELD_MS = 20_000L
+        /** Every normal completion releases its own reservation. This bounds a leaked one. */
+        const val PLAY_HELD_MS = 5 * 60_000L
 
         /** The app's one gate. */
         val app = InstallGate()

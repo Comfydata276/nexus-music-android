@@ -2,7 +2,7 @@ package org.medianexus.music.update
 
 import android.content.Context
 import java.io.File
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -29,7 +29,7 @@ object Updates {
      *  release is offered, which addresses may be fetched, a version's code. */
     private fun rules(standIn: StandIn?): UpdateRules = CoreRules(standIn)
 
-    fun make(context: Context, graph: Graph): Updater? {
+    internal fun make(context: Context, graph: Graph, carPresence: CarPresence): Updater? {
         // The JVM tests boot the real app hundreds of times: none of them makes an updater, which
         // would ask GitHub (on 2 Dec a test run spent the owner's GitHub allowance this way). The
         // updater's own tests make theirs with a stand-in for GitHub. (A debug build only: the
@@ -39,6 +39,7 @@ object Updates {
         val rules = rules(standIn)
         val offers = CoreOffers()
         val gate = InstallGate.app
+        gate.playLeak = { graph.scope.launch { graph.diagnostics.note("Update: an unfinished Play reservation reached its leak guard") } }
         val installer = Installer(context, gate)
         val car = CarAsk({ carNow(context) })
         val app = object : Updater.AppSide {
@@ -50,9 +51,18 @@ object Updates {
             override fun signers(): Set<String> = own
             override fun read(file: File): Apk.Read = Apk.read(context, file)
             override fun mayInstall(): Boolean = context.packageManager.canRequestPackageInstalls()
-            override fun commit(file: File, sha256: String, opened: (Int) -> Unit, lastLook: (Updater.Slow) -> String?): Updater.Committed =
-                installer.commit(file, sha256, opened, ::slow, lastLook)
-            override fun slow(): Updater.Slow = Updater.Slow(car = car.now(), mayInstall = mayInstall())
+            override fun commit(file: File, sha256: String, opened: (Int) -> Unit, committed: (Int) -> Unit, lastLook: (Updater.Slow) -> String?): Updater.Committed =
+                installer.commit(file, sha256, opened = { id ->
+                    if (DebugUpdates.installerFault(context) == "pause-before-record") {
+                        graph.diagnostics.note("Update: (debug) Android opened session $id before the record", now = true)
+                        Thread.sleep(15_000)
+                    }
+                    opened(id)
+                }, committed = committed, slow = ::slow, lastLook = lastLook)
+            override fun slow(): Updater.Slow {
+                val permission = mayInstall()
+                return Updater.Slow(car = car.now(), mayInstall = permission)
+            }
             override fun quick(): Updater.Quick = Updater.Quick(
                 // Sounding, or asked to play and not yet sounding (playWhenReady before the player
                 // has left idle counts: PlaybackService), or a Play on its way (InstallGate).
@@ -60,6 +70,7 @@ object Updates {
                 downloading = downloading(),
                 writing = writing(),
                 onScreen = graph.front.value,
+                car = carPresence.state.value.connected,
             )
             override fun windowDelayMs(): Long = DebugUpdates.windowDelayMs(context)
             override fun sessions(): List<Int> = installer.sessions()
@@ -112,11 +123,12 @@ object Updates {
 
     /** Tells the updater how things stand from now on (the music, the car, the screens, the
      *  network, offline mode), then starts it. */
-    suspend fun follow(context: Context, graph: Graph, updater: Updater) {
-        val car: StateFlow<CarPresence.Seen> = graph.car?.state ?: CarPresence().also { it.listen(context) }.state
+    internal suspend fun follow(graph: Graph, updater: Updater, carPresence: CarPresence) {
+        val car = carPresence.state
+        val playback = combine(graph.sounding, InstallGate.app.pendingPlay) { sounding, pending -> sounding to pending }
         val offline: kotlinx.coroutines.flow.Flow<Boolean> = graph.settings.state.map { it.offline }
-        val facts = combine(graph.sounding, car, graph.front, graph.network.state, offline) { sounding, inCar, front, network, off ->
-            Updater.Around(sounding = sounding, car = inCar.connected, onScreen = front, connected = network.connected, unmetered = network.unmetered, offline = off)
+        val facts = combine(playback, car, graph.front, graph.network.state, offline) { (sounding, pending), inCar, front, network, off ->
+            Updater.Around(sounding = sounding, car = inCar.connected, onScreen = front, connected = network.connected, unmetered = network.unmetered, offline = off, startingPlayback = pending)
         }.distinctUntilChanged()
         var first = true
         facts.collect { now ->
@@ -124,6 +136,7 @@ object Updates {
             if (first) {
                 first = false
                 updater.start()
+                InstallReplies.attach { session, status, confirm -> updater.installAnswered(session, status, confirm) }
             }
         }
     }

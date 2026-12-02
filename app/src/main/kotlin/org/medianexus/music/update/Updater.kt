@@ -7,7 +7,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +49,7 @@ class Updater(
     private val confined: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
     /** The lock between the last look and whatever makes it the wrong moment ([InstallGate]). */
     private val gate: InstallGate = InstallGate(),
+    private val reconcileScope: CoroutineScope = scope,
 ) {
     /** What the updater needs of the app and of Android. */
     interface AppSide {
@@ -69,7 +69,7 @@ class Updater(
          * nothing between. If the bytes are not `sha256`, or `lastLook` says no, the session is
          * abandoned and nothing is committed.
          */
-        fun commit(file: File, sha256: String, opened: (Int) -> Unit, lastLook: (Slow) -> String?): Committed
+        fun commit(file: File, sha256: String, opened: (Int) -> Unit, committed: (Int) -> Unit, lastLook: (Slow) -> String?): Committed
         /** The facts that take Android a while to give: read before the last look, never under
          *  the gate, never on the updater's thread. */
         fun slow(): Slow
@@ -100,7 +100,7 @@ class Updater(
 
     /** Read in the last look, under the gate: the player (sounding, or a Play asked for and not
      *  yet sounding: [InstallGate]), song downloads and writes in flight, the screens in front. */
-    data class Quick(val sounding: Boolean, val downloading: Boolean, val writing: Boolean, val onScreen: Boolean)
+    data class Quick(val sounding: Boolean, val downloading: Boolean, val writing: Boolean, val onScreen: Boolean, val car: Boolean = false)
 
     /** What became of handing the file to Android. */
     sealed interface Committed {
@@ -122,6 +122,7 @@ class Updater(
         val unmetered: Boolean = true,
         /** Offline mode: no check goes out by itself. */
         val offline: Boolean = false,
+        val startingPlayback: Boolean = false,
     )
 
     /** Where the update stands, for Settings, About. */
@@ -156,6 +157,7 @@ class Updater(
         val trouble: Trouble? = null,
         /** A press of "Update now" waits for this (the music, the car...). */
         val heldBy: Moment.Why? = null,
+        val sessionHold: Moment.Why? = null,
     )
 
     /** What the screens must put to the person: the app's question about the permission, or
@@ -169,11 +171,12 @@ class Updater(
 
     /** The channel: chosen here, or the build's own (a pre-release starts on Beta, else it
      *  could never be updated; a stable build on Stable). */
-    val beta: Boolean get() = when (store.kept.channel) {
+    @Volatile var beta: Boolean = when (store.kept.channel) {
         "beta" -> true
         "stable" -> false
         else -> app.builtAsBeta
     }
+        private set
 
     private val shown = MutableStateFlow(View(beta, app.installed, Status.Idle(store.kept.upToDateAt)))
     val view: StateFlow<View> = shown.asStateFlow()
@@ -182,7 +185,16 @@ class Updater(
     val questions: StateFlow<Question?> = asking.asStateFlow()
 
     /** The offer the core made and the APK the chosen release lists. */
-    private class Current(val offer: Offer, val asset: Asset)
+    private class Current(val offer: Offer, val asset: Asset) {
+        val digest: String? get() = asset.digest?.removePrefix("sha256:")?.lowercase()
+        val refusalKey: String by lazy {
+            // Store an identity rather than the URL. A refreshed asset may correct its size
+            // or address without changing its version or digest.
+            val fields = listOf(asset.name, asset.url, asset.size.toString(), digest.orEmpty())
+            MessageDigest.getInstance("SHA-256").digest(fields.joinToString("") { "${it.length}:$it" }.encodeToByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }
+    }
 
     /** (Read by the last look on the installer's thread; set under the gate.) */
     @Volatile private var current: Current? = null
@@ -202,7 +214,11 @@ class Updater(
     /** Android Auto as last asked (for the hand-over to Android's confirmation, which may not
      *  wait on the provider). */
     @Volatile private var lastCar: Car = Car.UNKNOWN
-    private var overdue: Job? = null
+    private var reconcileTimer: Job? = null
+    private var reconciling = false
+    private var reconcileAgain = false
+    private var reconcileDelay = BUSY_RECHECK_MS
+    private var sessionHold: Moment.Why? = null
     private var limitCheck: Job? = null
     private var confirmAgain: Job? = null
     /** The last check failed: it is tried again when the network returns or the app comes to
@@ -218,7 +234,7 @@ class Updater(
     private var downloadRetry: Job? = null
 
     private fun set(status: Status, trouble: Trouble? = shown.value.trouble, heldBy: Moment.Why? = shown.value.heldBy) {
-        shown.value = View(beta, app.installed, status, trouble, heldBy)
+        shown.value = View(beta, app.installed, status, trouble, heldBy, sessionHold)
     }
 
     private fun on(work: suspend () -> Unit) = scope.launch(confined) { work() }
@@ -248,8 +264,8 @@ class Updater(
                         note("Update: not told that ${was.version} is in place (notifications are not allowed)")
                     }
                 }
-            } else note("Update: the install of ${was.version} did not go in (still ${app.installed})")
-            store.change { it.copy(installing = null) }
+                store.change { it.copy(installing = null) }
+            }
         }
         // A kept update that is now the installed version (or older) is done with.
         kept.ready?.let { ready ->
@@ -260,7 +276,7 @@ class Updater(
         // This process has no attempt: every session Android holds of this app's is a past
         // one's (a process killed with it open). Abandoned where Android allows; one it keeps
         // is waited for, and no new one is made while it is held (install()).
-        leftOvers("at start")
+        reconcile()
         withContext(io) {
             // Nothing but the verified file is ever installed: whatever else a killed process
             // left is deleted, except a download cut short and what was kept of it, which the
@@ -272,21 +288,15 @@ class Updater(
         check(manual = false)
     }
 
-    /** The app's screens came to the front: a check if the last was [RECHECK_MS] ago; an
-     *  attempt waiting for the person's tap is put to Android's list of sessions. */
+    /** The app's screens came to the front. Android may have lost an installer result. */
     fun inFront() = on {
-        attempt?.takeIf { it.state == Attempt.State.AWAITING_CONFIRMATION }?.let { mine ->
-            if (withContext(io) { runCatching { mine.session !in app.sessions() }.getOrDefault(false) } && attempt === mine) {
-                end(mine, "Update: Android no longer holds session ${mine.session}, which waited for a tap; the attempt ended")
-                again()
-            }
-        }
+        reconcile()
         if (checkFailed || clock() - store.kept.lastCheckAt >= RECHECK_MS) check(manual = false)
         else if (downloadFailures > 0 && download == null && store.kept.ready == null) fetch(force = false)
     }
 
     /** "Check for updates". */
-    fun checkNow() = on { check(manual = true) }
+    fun checkNow() = on { reconcile(); check(manual = true) }
 
     /** "Update channel": Stable takes back a beta on offer at once (even one downloading,
      *  downloaded, being installed or waiting for Android's confirmation); either drops checks
@@ -294,16 +304,14 @@ class Updater(
      *  last look before a commit sees it, or the commit came first. */
     fun choose(beta: Boolean) = on {
         val withdrawn = gate.locked {
-            store.change { it.copy(channel = if (beta) "beta" else "stable") }
-            offers.channelChanged(beta)
+            this.beta = beta
+            offers.channelChanged(beta).also { if (it) authoriseLocked(null) }
         }
+        store.change { it.copy(channel = if (beta) "beta" else "stable") }
         note("Update: channel ${if (beta) "Beta" else "Stable"}")
         if (withdrawn) {
             note("Update: the beta on offer was taken back")
-            withdraw()
-        }
-        attempt?.let { mine ->
-            if (!offers.allowed(mine.offer, beta)) end(mine, "Update: ${mine.version} is no longer allowed on ${channel(beta)}; the attempt ended")
+            withdrawFiles(null)
         }
         set(shown.value.status)
         check(manual = true)
@@ -316,6 +324,11 @@ class Updater(
     fun updateNow() = on {
         asked = true
         blocked = false
+        val mine = attempt
+        if (mine != null && sessionHold != null) {
+            end(mine, "Update: trying session ${mine.session} again at the owner's request")
+        }
+        reconcile()
         decide()
     }
 
@@ -333,8 +346,8 @@ class Updater(
         attempt?.takeIf { it.state == Attempt.State.AWAITING_CONFIRMATION }?.let { mine ->
             // Android's confirmation is up and the music starts, or the car connects: the
             // session is abandoned where Android allows (a tap on it then installs nothing).
-            if (mine.confirmShown && (now.sounding || now.car)) {
-                end(mine, "Update: ${if (now.sounding) "music started" else "Android Auto connected"} while Android's confirmation was up; session ${mine.session} abandoned")
+            if (mine.confirmShown && (now.sounding || now.car || now.startingPlayback)) {
+                end(mine, "Update: ${when { now.sounding -> "music started"; now.startingPlayback -> "a Play arrived"; else -> "Android Auto connected" }} while Android's confirmation was up; session ${mine.session} abandoned")
                 return@on again()
             }
             // Back on screen with the confirmation not answered (he went elsewhere): shown
@@ -374,41 +387,49 @@ class Updater(
         asking.value = null
     }
 
-    /**
-     * The screens are about to show Android's confirmation for `session`, with the app resumed
-     * and in front: its screen, if it may be shown now. **The moment and the channel are looked
-     * at again here** (the music, a Play on its way, the car, downloads and writes, Stable
-     * chosen meanwhile, another file offered), and the phone must be unlocked. Null: not now
-     * (asked again when it may be). Any thread.
-     */
-    fun confirmation(session: Int, unlocked: Boolean): Intent? {
-        val mine = attempt ?: return null
-        if (mine.session != session || mine.state != Attempt.State.AWAITING_CONFIRMATION || mine.confirmShown) return null
-        val intent = mine.confirm ?: return null
-        val why = if (!unlocked) "the phone is locked" else gate.locked { handOver(mine) }
-        if (why != null) {
-            on { note("Update: Android's confirmation not shown: $why") }
-            return null
+    /** The Activity acknowledges the handoff only once Android accepted the launch. */
+    fun launchConfirmation(session: Int, resumedAndUnlocked: () -> Boolean, launch: (Intent) -> Unit): Boolean {
+        val mine = attempt ?: return false
+        if (mine.session != session || mine.state != Attempt.State.AWAITING_CONFIRMATION || mine.confirmShown) return false
+        val intent = mine.confirm ?: return false
+        val why = gate.locked { handOver(mine) }
+        val launched = why == null && runCatching {
+            if (resumedAndUnlocked()) {
+                launch(intent)
+                true
+            } else false
+        }.getOrDefault(false)
+        if (launched) gate.locked {
+            if (attempt === mine && mine.state == Attempt.State.AWAITING_CONFIRMATION) mine.confirmShown = true
         }
-        mine.confirmShown = true
         on {
-            note("Update: showing Android's confirmation (session $session)")
-            // (Tapped, it is the person's install: told after, as after "Update now".)
-            store.change { kept -> kept.copy(installing = kept.installing?.takeIf { it.session == session }?.copy(byHand = true) ?: kept.installing) }
+            if ((asking.value as? Question.Confirm)?.session == session) asking.value = null
+            if (attempt !== mine || mine.state != Attempt.State.AWAITING_CONFIRMATION) return@on
+            if (!launched) {
+                note("Update: Android's confirmation not shown: ${why ?: "the Activity was not ready or Android refused the launch"}")
+                later(BUSY_RECHECK_MS)
+            } else {
+                note("Update: showing Android's confirmation (session $session)")
+                store.change { kept -> kept.copy(installing = kept.installing?.let { if (it.session == session) it.copy(byHand = true) else it }) }
+                val latest = around
+                if (app.quick().sounding || latest?.car == true || latest?.startingPlayback == true) {
+                    end(mine, "Update: Android's confirmation was overtaken by Play or Android Auto")
+                }
+            }
         }
-        return intent
+        return launched
     }
 
     /** Why Android's confirmation may not be shown now, from what is held in memory. */
     private fun handOver(mine: Attempt): String? {
-        if (attempt !== mine) return "the attempt ended"
+        if (attempt !== mine || mine.state != Attempt.State.AWAITING_CONFIRMATION) return "the attempt ended"
         val now = current ?: return "no longer offered"
         if (now.offer != mine.offer || !mine.authorises(now.asset.digest, now.asset.size)) return "a different file is now offered for ${mine.version}"
         if (!offers.allowed(mine.offer, beta)) return "no longer allowed on ${channel(beta)}"
         val quick = app.quick()
         return when {
             quick.sounding -> "music is playing or about to"
-            lastCar != Car.NOT_CONNECTED || around?.car == true -> if (lastCar == Car.UNKNOWN) "Android Auto could not be asked" else "Android Auto is connected"
+            lastCar == Car.CONNECTED || quick.car || around?.car == true -> "Android Auto is connected"
             quick.downloading -> "a song is downloading"
             quick.writing -> "a write is under way"
             !quick.onScreen -> "the app is not on screen"
@@ -416,45 +437,36 @@ class Updater(
         }
     }
 
-    /** Android's answer to an install, for `session`. Acted on only if it is the attempt's
-     *  session: a late or foreign answer touches nothing (review of P41, round 2, M3). */
+    /** Android's answer belongs to the live attempt or to the matching record from a prior process. */
     fun installAnswered(session: Int, status: Int, confirm: Intent?) = on {
         val mine = attempt
-        if (mine == null || mine.session != session || mine.state == Attempt.State.ENDED) {
+        if (mine == null || mine.session != session) {
             note("Update: Android's answer for session $session is not the attempt's${mine?.let { " ($it)" } ?: ""}; nothing done")
-            // (A confirmation nobody will show: abandoned where Android allows.)
-            if (status == STATUS_PENDING_USER_ACTION && session >= 0) withContext(io) { runCatching { app.abandon(session) } }
+            if (store.kept.installing?.session == session || status == STATUS_PENDING_USER_ACTION) reconcile()
             return@on
         }
-        overdue?.cancel()
-        when (status) {
-            STATUS_SUCCESS -> {
-                // (Android replaces the app now; the new build's start notes it.)
-                note("Update: Android installed it")
+        if (status == STATUS_SUCCESS) {
+            end(mine, "Update: Android installed it", Attempt.End.Installed, gone = true)
+            return@on
+        }
+        if (mine.state == Attempt.State.ENDING) {
+            if (status != STATUS_PENDING_USER_ACTION) end(mine, "", gone = true)
+            return@on
+        }
+        when {
+            status == STATUS_PENDING_USER_ACTION && confirm != null -> {
                 gate.locked {
-                    mine.state = Attempt.State.ENDED
-                    attempt = null
-                }
-            }
-            STATUS_PENDING_USER_ACTION -> {
-                if (confirm == null) {
-                    end(mine, "Update: Android asks for a tap but gave no screen for it; session $session abandoned")
-                    blocked = true
-                    set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.DECLINED), Trouble.Install(status))
-                    return@on
+                    mine.confirm = confirm
+                    mine.confirmShown = false
+                    mine.state = Attempt.State.AWAITING_CONFIRMATION
                 }
                 note("Update: Android asks for a tap to install (session $session); shown only on the app's screen, unlocked")
-                mine.confirm = confirm
-                mine.confirmShown = false
-                mine.state = Attempt.State.AWAITING_CONFIRMATION
                 set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.NEEDS_CONFIRMING), heldBy = null)
+                scheduleReconcile()
                 decide()
             }
-            else -> {
-                end(mine, "Update: the install ${if (status == STATUS_FAILURE_ABORTED) "was declined" else "failed (Android's status $status)"} (session $session); not tried again by itself until the app's next start or Update now")
-                blocked = true
-                set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.DECLINED), Trouble.Install(status))
-            }
+            status == STATUS_PENDING_USER_ACTION -> end(mine, "Update: Android asks for a tap but gave no screen for it", Attempt.End.Failed())
+            else -> end(mine, "Update: the install ${if (status == STATUS_FAILURE_ABORTED) "was declined" else "failed (Android's status $status)"} (session $session); not tried again by itself until the app's next start or Update now", Attempt.End.Failed(status), gone = true)
         }
     }
 
@@ -469,7 +481,7 @@ class Updater(
         // to Android; while Android waits for the person's tap it is: an answer then can end
         // the attempt, M4.)
         if (download != null) return
-        if (attempt?.let { it.state != Attempt.State.AWAITING_CONFIRMATION } == true) return
+        if (attempt?.state.let { it == Attempt.State.VERIFYING || it == Attempt.State.COPYING || it == Attempt.State.COMMITTED }) return
         // GitHub's rate limit: nothing is asked before the time it gave, by itself or by
         // "Check for updates", which then answers from what is known (RateLimit: the seam).
         val limitedUntil = store.kept.limitedUntil
@@ -517,44 +529,44 @@ class Updater(
                 val chosen = rules.choose(listed, app.installed, beta)
                 val asset = chosen?.asset?.let { listed.getOrNull(chosen.index)?.assets?.getOrNull(it) }
                 val found = if (chosen != null && asset != null) chosen.version to chosen.beta else null
-                when (val answered = offers.answered(ticket, found)) {
-                    Answered.Stale -> {
-                        if (shown.value.status is Status.Checking) set(restore(before))
+                val (answered, previous) = gate.locked {
+                    val was = current
+                    val answerForOffer = offers.answered(ticket, found)
+                    when (answerForOffer) {
+                        Answered.Latest -> authoriseLocked(null)
+                        is Answered.Offered -> {
+                            val next = Current(answerForOffer.offer, checkNotNull(asset))
+                            if (was == null || was.offer != next.offer || was.asset != next.asset) authoriseLocked(next)
+                        }
+                        Answered.Stale -> Unit
                     }
+                    answerForOffer to was
+                }
+                when (answered) {
+                    Answered.Stale -> if (shown.value.status is Status.Checking) set(restore(before)) else Unit
                     Answered.Latest -> {
                         store.change { it.copy(lastCheckAt = clock(), upToDateAt = clock()) }
                         note("Update: checked ${channel(beta)}: up to date (${app.installed})")
-                        withdraw()
+                        withdrawFiles(null)
                         set(Status.Idle(store.kept.upToDateAt), trouble = null)
                     }
                     is Answered.Offered -> {
                         store.change { it.copy(lastCheckAt = clock()) }
-                        val offer = answered.offer
-                        val file = asset!!
-                        if (answered.new) note("Update: checked ${channel(beta)}: ${if (offer.beta) "beta " else ""}${offer.version} found")
-                        val was = current
-                        if (was?.offer != offer) {
-                            withdraw(keepReadyFor = offer.version to file.digest)
-                        } else if (was.asset.digest != file.digest || was.asset.size != file.size) {
-                            // The same version, another file (a release corrected in place):
-                            // whatever was authorised for the old one ends, its file goes, and
-                            // the new one is downloaded and checked before anything is
-                            // installed (review of P41, round 2, M4).
-                            note("Update: ${offer.version} is now another file; the one kept is dropped")
-                            attempt?.let { end(it, "Update: the attempt for ${it.version} ended: GitHub now gives another file for it") }
-                            download?.cancel()
-                            download = null
-                            dropReady()
-                            if (shown.value.status is Status.Ready || shown.value.status is Status.Installing) set(Status.Found(offer.version, offer.beta, Waiting.NOTHING), heldBy = null)
-                        }
-                        // (Under the gate: the last look before a commit sees the file now
-                        // offered, or the commit came first.)
-                        gate.locked { current = Current(offer, file) }
-                        attempt?.let { mine ->
-                            if (mine.offer != offer || !mine.authorises(file.digest, file.size)) end(mine, "Update: the attempt for ${mine.version} ended: it is no longer the file offered")
+                        val next = checkNotNull(current)
+                        if (answered.new) note("Update: checked ${channel(beta)}: ${if (next.offer.beta) "beta " else ""}${next.offer.version} found")
+                        if (next !== previous) {
+                            if (previous?.offer == next.offer) note("Update: ${next.offer.version} is now another file; the one kept is dropped")
+                            withdrawFiles(next)
                         }
                         if (shown.value.trouble is Trouble.Check) set(shown.value.status, trouble = null)
-                        if (download == null) fetch(force = false) else set(shown.value.status)
+                        val mine = attempt
+                        if (mine?.state == Attempt.State.AWAITING_CONFIRMATION) {
+                            set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.NEEDS_CONFIRMING))
+                        } else if (download == null) {
+                            fetch(force = false)
+                        } else {
+                            set(shown.value.status)
+                        }
                     }
                 }
             }
@@ -572,20 +584,31 @@ class Updater(
         val codeOk = version == null || (code != null && code <= MAX_VERSION_CODE)
         val sizeOk = release.assets.none { it.name.endsWith(".apk") && it.size > MAX_APK_BYTES }
         if (!codeOk) note("Update: ${release.tag} passed over: no version code Android can hold")
-        if (!sizeOk) note("Update: ${release.tag} passed over: its APK is larger than any build")
+        if (!sizeOk) note("Update: a release was passed over: its APK is larger than any build")
         codeOk && sizeOk
     }
 
-    /** No offer any more (or another): a download for it is stopped, a file for it deleted,
-     *  an attempt for it ended. */
-    private suspend fun withdraw(keepReadyFor: Pair<Version, String?>? = null) {
-        gate.locked { current = null }
-        attempt?.let { end(it, "Update: the attempt for ${it.version} ended: it is no longer on offer") }
+    /** Publish the new authorisation and invalidate the old attempt in one gate turn. */
+    private fun authoriseLocked(next: Current?) {
+        current = next
+        val mine = attempt ?: return
+        if (next == null || mine.offer != next.offer || !mine.authorises(next.asset.digest, next.asset.size)) {
+            if (mine.ending == null) mine.ending = Attempt.End.Retry
+            mine.state = Attempt.State.ENDING
+        }
+    }
+
+    private fun withdrawFiles(next: Current?) {
         download?.cancel()
-        download = null
+        downloadRetry?.cancel()
+        downloadFailures = 0
         val ready = store.kept.ready
-        if (ready != null && (keepReadyFor == null || ready.version != keepReadyFor.first.toString() || ready.sha256 != keepReadyFor.second?.removePrefix("sha256:")?.lowercase())) dropReady()
+        if (ready != null && (next == null || ready.version != next.offer.version.toString() ||
+                ready.sha256 != next.digest || ready.size != next.asset.size)) dropReady()
         asked = false
+        attempt?.takeIf { it.state == Attempt.State.ENDING }?.let {
+            end(it, "Update: the attempt for ${it.version} ended: it is no longer the file offered")
+        }
     }
 
     private fun dropReady() {
@@ -595,114 +618,100 @@ class Updater(
 
     // ---- downloading ------------------------------------------------------------------------
 
-    private suspend fun fetch(force: Boolean) {
+    private fun fetch(force: Boolean) {
         val now = current ?: return
         if (download != null || attempt != null) return
-        val digest = now.asset.digest?.removePrefix("sha256:")?.lowercase()
-        // Downloaded and verified before (this start or an earlier one): the same file stands.
-        store.kept.ready?.let { ready ->
-            if (ready.version == now.offer.version.toString() && ready.sha256 == digest && File(folder, ready.file).isFile) {
-                val started = offers.startDownload(beta) ?: return
-                val file = File(folder, ready.file)
-                val refusal = withContext(io) { verify(file, now, started) }
-                if (refusal != null) {
-                    dropReady()
-                    refused(started, refusal)
-                    return
-                }
-                finished(started, file)
+        val ready = store.kept.ready
+        val kept = ready?.takeIf {
+            it.version == now.offer.version.toString() && it.sha256 == now.digest &&
+                it.size == now.asset.size && File(folder, it.file).isFile
+        }
+        val network = around ?: Around(unmetered = false)
+        val refusedBefore = store.kept.refused == UpdateStore.Refused(now.offer.version.toString(), now.refusalKey)
+        if (kept == null) {
+            val waiting = when {
+                !network.connected -> Waiting.NETWORK
+                refusedBefore && !force -> Waiting.REFUSED_BEFORE
+                !network.unmetered && !force -> Waiting.WIFI
+                else -> Waiting.NOTHING
+            }
+            if (waiting != Waiting.NOTHING) {
+                if (waiting == Waiting.WIFI && shown.value.status !is Status.Found) note("Update: ${now.offer.version} waits for Wi-Fi to download")
+                set(Status.Found(now.offer.version, now.offer.beta, waiting))
                 return
             }
         }
-        if (now.asset.size > MAX_APK_BYTES) {
-            val started = offers.startDownload(beta) ?: return
-            offers.downloadDone(started, beta)
-            return refused(started, Verdict.Refusal.TOO_LARGE)
-        }
-        val refusedBefore = store.kept.refused?.let { it.version == now.offer.version.toString() && it.sha256 == digest } == true
-        // (Not yet told how the network stands: taken as mobile data, so nothing is spent on it.)
-        val network = around ?: Around(unmetered = false)
-        val waiting = when {
-            !network.connected -> Waiting.NETWORK
-            refusedBefore && !force -> Waiting.REFUSED_BEFORE
-            !network.unmetered && !force -> Waiting.WIFI
-            else -> Waiting.NOTHING
-        }
-        if (waiting != Waiting.NOTHING) {
-            if (waiting == Waiting.WIFI && shown.value.status !is Status.Found) note("Update: ${now.offer.version} waits for Wi-Fi to download")
-            set(Status.Found(now.offer.version, now.offer.beta, waiting))
-            return
-        }
         val started = offers.startDownload(beta) ?: return
+        val job = on {
+            if (kept == null) {
+                downloadFile(now, started, network)
+            } else {
+                val file = File(folder, kept.file)
+                val refusal = withContext(io) { verify(file, now, started) }
+                if (current !== now) return@on
+                if (refusal == null) finished(started, file)
+                else {
+                    dropReady()
+                    refused(now, refusal)
+                }
+            }
+        }
+        download = job
+        job.invokeOnCompletion {
+            on {
+                if (offers.busy()) offers.downloadDone(started, beta)
+                download = null
+                if (current !== now) fetch(force = false)
+            }
+        }
+    }
+
+    private suspend fun downloadFile(now: Current, started: Offer, network: Around) {
         val asset = now.asset
-        if (withContext(io) { folder.mkdirs(); app.spaceFor(folder) } < asset.size + SPACE_MARGIN) {
+        if (asset.size > MAX_APK_BYTES) return refused(now, Verdict.Refusal.TOO_LARGE)
+        val space = withContext(io) { folder.mkdirs(); app.spaceFor(folder) }
+        if (current !== now) return
+        if (space < asset.size + SPACE_MARGIN) {
             note("Update: no space to download ${started.version} (${asset.size / 1_000_000} MB)")
-            offers.downloadDone(started, beta)
             set(Status.Found(started.version, started.beta, Waiting.NOTHING), Trouble.Download(Failure.NO_SPACE, 0))
             return
         }
         note("Update: downloading ${started.version}${if (!network.unmetered) " (on mobile data, asked)" else ""}")
         set(Status.Downloading(started.version, started.beta, 0), trouble = null)
-        download = scope.launch(confined) {
-            val part = File(folder, "NexusMusic-Android-${started.version}.apk.part")
-            var lastPercent = -1
-            val got = try {
-                withContext(io) {
-                    // (A part of another version is no use.)
-                    folder.listFiles()?.filter { (it.name.endsWith(".apk.part") || it.name.endsWith(".apk.part.meta")) && !it.name.startsWith(part.name) }?.forEach { it.delete() }
-                    source.download(asset, part) { bytes ->
-                        val percent = if (asset.size > 0) (bytes * 100 / asset.size).toInt() else 0
-                        if (percent != lastPercent) {
-                            lastPercent = percent
-                            scope.launch(confined) { if (shown.value.status is Status.Downloading && current?.offer == started) set(Status.Downloading(started.version, started.beta, percent)) }
-                        }
+        val part = File(folder, "NexusMusic-Android-${started.version}.apk.part")
+        var lastPercent = -1
+        try {
+            val got = withContext(io) {
+                folder.listFiles()?.filter { (it.name.endsWith(".apk.part") || it.name.endsWith(".apk.part.meta")) && !it.name.startsWith(part.name) }?.forEach { it.delete() }
+                source.download(asset, part) { bytes ->
+                    val percent = if (asset.size > 0) (bytes * 100 / asset.size).toInt() else 0
+                    if (percent != lastPercent) {
+                        lastPercent = percent
+                        on { if (shown.value.status is Status.Downloading && current === now) set(Status.Downloading(started.version, started.beta, percent)) }
                     }
                 }
-            } catch (stopped: kotlinx.coroutines.CancellationException) {
-                // Withdrawn: the core is told the download ended, the part file goes.
-                dropPart(part)
-                offers.downloadDone(started, beta)
-                throw stopped
             }
-            download = null
+            if (current !== now) {
+                dropPart(part)
+                return
+            }
             when (got) {
-                is Fetched.Failed -> {
-                    // Cut short (the network, a timeout, the server): the bytes so far are kept,
-                    // and the next try carries on from them (GitHubSource.download). Anything
-                    // else, they go.
-                    if (got.refusal != null || got.why !in RESUMABLE) dropPart(part)
-                    offers.downloadDone(started, beta)
-                    if (got.refusal != null) return@launch refused(started, got.refusal)
-                    note("Update: the download of ${started.version} failed (${got.why.noted}${if (got.status != 0) " ${got.status}" else ""}${if (got.detail.isNotEmpty()) ", ${got.detail}" else ""})")
-                    // Tried again while the app runs, after 30 s and then 2 min (a network just
-                    // back is often not ready yet); after that when the network returns or the
-                    // app comes to the front. Nothing wakes the phone for it.
-                    downloadFailures++
-                    if (got.why != Failure.NO_SPACE && downloadFailures <= RETRIES_MS.size) {
-                        val wait = RETRIES_MS[downloadFailures - 1]
-                        downloadRetry?.cancel()
-                        downloadRetry = scope.launch(confined) {
-                            delay(wait)
-                            if (current?.offer?.version == started.version && download == null && store.kept.ready == null) fetch(force = false)
-                        }
-                    }
-                    if (current?.offer == started) set(Status.Found(started.version, started.beta, if (around?.connected != false) Waiting.NOTHING else Waiting.NETWORK), Trouble.Download(got.why, got.status))
-                }
+                is Fetched.Failed -> downloadFailed(now, part, got)
                 is Fetched.Ok -> {
-                    val refusal = withContext(io) { verify(part, Current(started, asset), started, sha256 = got.value) }
-                    if (refusal != null) {
+                    val refusal = withContext(io) { verify(part, now, started, sha256 = got.value) }
+                    if (current !== now || refusal != null) {
                         dropPart(part)
-                        offers.downloadDone(started, beta)
-                        return@launch refused(started, refusal)
+                        if (current === now && refusal != null) refused(now, refusal)
+                        return
                     }
                     val file = File(folder, "NexusMusic-Android-${started.version}.apk")
                     file.delete()
                     File(part.path + ".meta").delete()
                     if (!part.renameTo(file)) {
                         dropPart(part)
-                        offers.downloadDone(started, beta)
                         note("Update: the download of ${started.version} couldn't be kept")
-                        return@launch set(Status.Found(started.version, started.beta, Waiting.NOTHING), Trouble.Download(Failure.WRITE, 0))
+                        set(Status.Found(started.version, started.beta, Waiting.NOTHING), Trouble.Download(Failure.WRITE, 0))
+                        return
                     }
                     downloadFailures = 0
                     store.change { it.copy(ready = UpdateStore.Ready(started.version.toString(), got.value, asset.size, file.name), refused = null) }
@@ -710,7 +719,27 @@ class Updater(
                     finished(started, file)
                 }
             }
+        } catch (stopped: kotlinx.coroutines.CancellationException) {
+            dropPart(part)
+            throw stopped
         }
+    }
+
+    private fun downloadFailed(now: Current, part: File, got: Fetched.Failed) {
+        val started = now.offer
+        if (got.refusal != null || got.why !in RESUMABLE) dropPart(part)
+        if (got.refusal != null) return refused(now, got.refusal)
+        note("Update: the download of ${started.version} failed (${got.why.noted}${if (got.status != 0) " ${got.status}" else ""}${if (got.detail.isNotEmpty()) ", ${got.detail}" else ""})")
+        downloadFailures++
+        if (got.why != Failure.NO_SPACE && downloadFailures <= RETRIES_MS.size) {
+            val wait = RETRIES_MS[downloadFailures - 1]
+            downloadRetry?.cancel()
+            downloadRetry = scope.launch(confined) {
+                delay(wait)
+                if (current === now && download == null && store.kept.ready == null) fetch(force = false)
+            }
+        }
+        set(Status.Found(started.version, started.beta, if (around?.connected != false) Waiting.NOTHING else Waiting.NETWORK), Trouble.Download(got.why, got.status))
     }
 
     private fun dropPart(part: File) {
@@ -719,11 +748,11 @@ class Updater(
     }
 
     /** A verified file for `started`: still the offer, on this channel? Then it is ready. */
-    private suspend fun finished(started: Offer, file: File) {
+    private fun finished(started: Offer, file: File) {
         when (val done = offers.downloadDone(started, beta)) {
             Downloaded.Install -> {
-                set(Status.Ready(started.version, started.beta, null), trouble = null)
-                decide()
+                set(Status.Ready(started.version, started.beta, sessionHold), trouble = null)
+                on { decide() }
             }
             is Downloaded.Superseded -> {
                 file.delete()
@@ -734,21 +763,27 @@ class Updater(
         }
     }
 
-    private fun refused(started: Offer, refusal: Verdict.Refusal) {
-        note("Update: ${started.version} refused: ${refusal.noted}; the file was deleted")
-        store.change { it.copy(refused = UpdateStore.Refused(started.version.toString(), current?.asset?.digest?.removePrefix("sha256:")?.lowercase().orEmpty())) }
-        if (current?.offer == started) set(Status.Found(started.version, started.beta, Waiting.REFUSED_BEFORE), Trouble.Refused(refusal))
+    private fun refused(fetched: Current, refusal: Verdict.Refusal) {
+        note("Update: ${fetched.offer.version} refused: ${refusal.noted}; the file was deleted")
+        if (current !== fetched) return
+        store.change { it.copy(refused = UpdateStore.Refused(fetched.offer.version.toString(), fetched.refusalKey)) }
+        set(Status.Found(fetched.offer.version, fetched.offer.beta, Waiting.REFUSED_BEFORE), Trouble.Refused(refusal))
     }
 
     /** [Verdict] on `file`, downloaded for `offer`. `sha256` when the download measured it. */
     private fun verify(file: File, now: Current, offer: Offer, sha256: String? = null): Verdict.Refusal? {
         val code = rules.versionCode(offer.version) ?: return Verdict.Refusal.NOT_THE_OFFER
+        val digest = sha256 ?: try {
+            hash(file)
+        } catch (_: java.io.IOException) {
+            return Verdict.Refusal.SIZE
+        }
         val read = app.read(file)
         val facts = Verdict.Facts(
             statedSize = now.asset.size,
             statedSha256 = now.asset.digest?.takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:"),
             size = file.length(),
-            sha256 = sha256 ?: hash(file),
+            sha256 = digest,
             packageName = read.packageName,
             versionCode = read.versionCode,
             versionName = read.versionName,
@@ -768,15 +803,17 @@ class Updater(
         if (mine != null && (mine.state != Attempt.State.AWAITING_CONFIRMATION || mine.confirmShown)) return
         val ready = status != null && store.kept.ready != null
         if (!ready && mine == null) return
+        if (mine == null && sessionHold != null) return
         // (Android Auto asked now, with its deadline, off this thread: M2.)
         val slow = withContext(io) { app.slow() }
+        if (attempt !== mine || (mine != null && mine.state != Attempt.State.AWAITING_CONFIRMATION)) return
         lastCar = slow.car
         val quick = app.quick()
         val awaiting = mine != null
         val now = Moment.Now(
             ready = ready || awaiting,
             sounding = around.sounding || quick.sounding,
-            car = around.car || slow.car == Car.CONNECTED,
+            car = quick.car || this.around?.car == true || slow.car == Car.CONNECTED,
             carUnknown = slow.car == Car.UNKNOWN,
             downloading = quick.downloading,
             writing = quick.writing,
@@ -841,186 +878,238 @@ class Updater(
         }
     }
 
-    /**
-     * Ends `mine`: its session is abandoned where Android allows (one it keeps is waited for:
-     * no new session is made while Android holds one, [install]), and its record cleared.
-     * Under the gate, so that a last look in flight sees it ended. Nothing outside this ends an
-     * attempt.
-     */
-    private suspend fun end(mine: Attempt, why: String) {
-        val had = mine.state
-        val session = mine.session
-        gate.locked {
+    /** End once, retaining the attempt while a worker or an Android session can still own it. */
+    private fun end(mine: Attempt, why: String, result: Attempt.End = Attempt.End.Retry, gone: Boolean = false) {
+        val ended = gate.locked {
+            if (attempt !== mine) return@locked false
+            if (mine.ending == null || result == Attempt.End.Installed) mine.ending = result
+            mine.state = Attempt.State.ENDING
+            if (gone) mine.sessionGone = true
+            if (mine.workerActive || (mine.session >= 0 && !mine.sessionGone)) return@locked false
             mine.state = Attempt.State.ENDED
-            if (attempt === mine) attempt = null
+            attempt = null
+            true
         }
-        // (Not the job ending it, if it is one of them: it goes on to decide again.)
-        val me = currentCoroutineContext()[Job]
-        if (overdue !== me) overdue?.cancel()
-        if (confirmAgain !== me) confirmAgain?.cancel()
-        // (A session being copied is the installer's to abandon, and it does.)
-        val kept = if (session >= 0 && (had == Attempt.State.COMMITTED || had == Attempt.State.AWAITING_CONFIRMATION)) {
-            withContext(io) { runCatching { app.abandon(session) }.getOrDefault(true) }
-        } else false
-        store.change { it.copy(installing = it.installing?.takeIf { was -> session < 0 || was.session != session }) }
-        noteNow(why + if (kept) " (Android keeps session $session: no new install until it ends)" else "")
-        if (shown.value.status is Status.Installing) store.kept.ready?.let { set(Status.Ready(Version.of(it.version) ?: mine.offer.version, mine.offer.beta, null), heldBy = null) }
-    }
-
-    /**
-     * After an attempt ended without installing, **the decision is taken again with the offer as
-     * it is now** (review of P41, round 2: a veto never strands an update): the new file is
-     * fetched if the old one went, otherwise the moment is looked at again shortly (a write or a
-     * download finishing is seen without anything else happening).
-     */
-    private suspend fun again() {
-        val now = current ?: return
-        if (store.kept.ready == null) {
-            if (download == null) fetch(force = false)
+        if (attempt !== mine && !ended) return
+        if (why.isNotEmpty()) noteNow(why)
+        if (!ended) {
+            if (mine.session >= 0 && !mine.sessionGone) {
+                holdSessions(Moment.Why.SESSION_HELD)
+                if (!mine.workerActive && !reconciling) on { reconcile() }
+                else scheduleReconcile()
+            } else {
+                scheduleReconcile()
+            }
             return
         }
-        if (shown.value.status !is Status.Ready) set(Status.Ready(now.offer.version, now.offer.beta, null), heldBy = null)
-        later(BUSY_RECHECK_MS)
+        confirmAgain?.cancel()
+        if ((asking.value as? Question.Confirm)?.session == mine.session) asking.value = null
+        val outcome = mine.ending
+        if (outcome == Attempt.End.Installed) {
+            dropReady()
+            set(Status.Idle(store.kept.upToDateAt), trouble = null, heldBy = null)
+            return
+        }
+        store.change { it.copy(installing = it.installing?.takeUnless { was -> was.session == mine.session }) }
+        val now = current
+        when (outcome) {
+            is Attempt.End.Failed -> {
+                blocked = true
+                if (now?.offer == mine.offer) set(Status.Ready(mine.offer.version, mine.offer.beta, Moment.Why.DECLINED), Trouble.Install(outcome.status))
+            }
+            Attempt.End.Retry -> again()
+            else -> Unit
+        }
     }
 
-    /** Android's sessions of this app that are not the attempt's: abandoned where Android
-     *  allows. The ones it keeps. */
-    private suspend fun leftOvers(why: String): List<Int> {
-        val mine = attempt
-        val held = withContext(io) { runCatching { app.sessions() }.getOrDefault(emptyList()) }
-        val others = held.filter { mine == null || it != mine.session }
-        if (others.isEmpty()) return emptyList()
-        val kept = withContext(io) { others.filter { runCatching { app.abandon(it) }.getOrDefault(true) } }
-        note("Update: Android held ${others.size} session(s) of this app's from before ($why): ${if (kept.isEmpty()) "abandoned" else "Android keeps ${kept.joinToString()}"}")
-        return kept
+    private fun again() {
+        val now = current ?: return
+        if (attempt != null) return
+        val ready = store.kept.ready
+        if (ready == null || ready.sha256 != now.digest || ready.size != now.asset.size) {
+            fetch(force = false)
+            return
+        }
+        set(Status.Ready(now.offer.version, now.offer.beta, sessionHold), heldBy = null)
+        if (sessionHold == null) later(if (asked) 0 else BUSY_RECHECK_MS)
+    }
+
+    private fun holdSessions(reason: Moment.Why?) {
+        if (reason == sessionHold) return
+        val old = sessionHold
+        sessionHold = reason
+        val status = shown.value.status
+        if (status is Status.Ready && (reason != null || status.why == old)) {
+            val waitingForTap = attempt?.state == Attempt.State.AWAITING_CONFIRMATION
+            set(status.copy(why = reason ?: Moment.Why.NEEDS_CONFIRMING.takeIf { waitingForTap }))
+        } else {
+            set(status)
+        }
+    }
+
+    private fun scheduleReconcile() {
+        if (reconcileTimer?.isActive == true) return
+        val wait = reconcileDelay
+        reconcileTimer = reconcileScope.launch(confined) {
+            delay(wait)
+            on {
+                reconcileTimer = null
+                reconcile()
+            }
+        }
     }
 
     /**
-     * **The attempt**: decided on, the file checked again, the moment looked at again, then the
-     * copy into Android's session and, under the gate, the last look and the commit with nothing
-     * between (update/Installer.kt). Only one at a time, and none while Android holds a session
-     * of this app's from before.
+     * One observer for the current attempt and Android's sessions, including sessions left by a
+     * previous process. Only an empty, successful observation can open admission to the installer.
      */
+    private suspend fun reconcile(preflight: Attempt? = null): Boolean {
+        if (reconciling) {
+            reconcileAgain = true
+            return false
+        }
+        val mine = attempt
+        val state = mine?.state
+        val session = mine?.session
+        if (mine != preflight && (state == Attempt.State.VERIFYING || state == Attempt.State.COPYING || mine?.workerActive == true)) {
+            scheduleReconcile()
+            return false
+        }
+        fun stillHere() = attempt === mine && mine?.state == state && mine?.session == session
+        reconciling = true
+        try {
+            val held = withContext(io) { runCatching { app.sessions() }.getOrNull() }
+            if (!stillHere()) {
+                scheduleReconcile()
+                return false
+            }
+            if (held == null) {
+                holdSessions(Moment.Why.SESSIONS_UNKNOWN)
+                scheduleReconcile()
+                return false
+            }
+            val possible = held.toMutableSet()
+            for (id in held) {
+                if (id == session && state != Attempt.State.ENDING) continue
+                val kept = withContext(io) { runCatching { app.abandon(id) }.getOrDefault(true) }
+                if (!stillHere()) {
+                    scheduleReconcile()
+                    return false
+                }
+                if (!kept) possible.remove(id)
+            }
+            val waiting = possible.any { it != session || state == Attempt.State.ENDING } ||
+                (mine != null && session != null && session in possible && state != Attempt.State.VERIFYING &&
+                    elapsed() / 1_000_000 - mine.committedAt >= OVERDUE_MS)
+            val wasHeld = sessionHold != null
+            holdSessions(if (waiting) Moment.Why.SESSION_HELD else null)
+            if (mine != null && session != null && session >= 0 && session !in possible) {
+                end(mine, if (state == Attempt.State.COMMITTED) "Update: Android gave no answer for session $session and no longer holds it; the attempt ended" else "Update: Android no longer holds session $session; the attempt ended", gone = true)
+            }
+            if (possible.isEmpty() && attempt == null) {
+                store.kept.installing?.takeIf { it.version != app.installed }?.let { was ->
+                    store.change { it.copy(installing = it.installing?.takeUnless { kept -> kept.session == was.session }) }
+                }
+                if (wasHeld) again()
+            }
+            if (possible.isNotEmpty() || attempt?.state == Attempt.State.ENDING) {
+                scheduleReconcile()
+            } else {
+                reconcileTimer?.cancel()
+                reconcileTimer = null
+                reconcileDelay = BUSY_RECHECK_MS
+            }
+            return possible.isEmpty() && (preflight == null || attempt === preflight)
+        } finally {
+            reconciling = false
+            if (reconcileTimer != null) reconcileDelay = (reconcileDelay * 2).coerceAtMost(OVERDUE_MS)
+            if (reconcileAgain) {
+                reconcileAgain = false
+                scheduleReconcile()
+            }
+        }
+    }
+
     private suspend fun install(byHand: Boolean) {
-        if (attempt != null) return
+        if (attempt != null || sessionHold != null) return
+        if (reconciling) return later(BUSY_RECHECK_MS)
         val now = current ?: return
         val ready = store.kept.ready ?: return
         val mine = Attempt(now.offer, ready.sha256, ready.size, ready.file, byHand)
-        // The file kept is the one now offered (its digest and size), or it is not installed.
         if (now.offer.version.toString() != ready.version || !mine.authorises(now.asset.digest, now.asset.size)) {
-            note("Update: the file kept for ${ready.version} is not the one now offered; dropped")
             dropReady()
             return fetch(force = false)
         }
-        // The attempt from here, before anything waits: a second decision meanwhile finds it.
         gate.locked { attempt = mine }
         asked = false
         val file = File(folder, ready.file)
         try {
-            // At most one session: Android holds no other of this app's.
-            if (leftOvers("before an install").isNotEmpty()) {
-                end(mine, "Update: not installed yet: Android still holds a session of this app's")
-                later(OVERDUE_MS)
-                return
-            }
-            // The core's word: still the offer, and a beta only while Beta is chosen.
-            if (!offers.allowed(now.offer, beta)) {
-                end(mine, "Update: ${now.offer.version} is no longer allowed on ${channel(beta)}; not installed")
-                withdraw()
+            if (!reconcile(preflight = mine) || mine.state == Attempt.State.ENDING) return
+            if (!offers.allowed(mine.offer, beta)) {
+                gate.locked { if (current === now) authoriseLocked(null) }
+                withdrawFiles(null)
                 set(Status.Idle(store.kept.upToDateAt))
                 return
             }
-            // The file is still the one verified.
             val refusal = withContext(io) {
                 (if (file.isFile) verify(file, now, now.offer) else Verdict.Refusal.SIZE).also { app.windowDelayMs().takeIf { it > 0 }?.let { Thread.sleep(it) } }
             }
-            if (attempt !== mine) return
+            if (mine.state == Attempt.State.ENDING || mine.state == Attempt.State.ENDED) return
             if (refusal != null) {
-                end(mine, "Update: ${now.offer.version} failed its check again before the install")
-                dropReady()
-                refused(now.offer, refusal)
-                return
+                if (current === now) {
+                    dropReady()
+                    refused(now, refusal)
+                }
+                return end(mine, "Update: the file failed its check before the install", Attempt.End.Refused)
             }
-            // The moment again, as things are now (and once more under the gate, at the end).
             val facts = withContext(io) { app.slow() }
-            lastLook(mine, facts)?.let { why ->
-                end(mine, "Update: not installed after all: $why (looked again after the check)")
-                return again()
-            }
+            val waiting = lastLook(mine, facts)
+            if (waiting != null) return end(mine, "Update: not installed after all: $waiting (looked again after the check)")
             noteNow("Update: installing ${now.offer.version} (${if (byHand) "Update now" else "by itself"})")
             set(Status.Installing(now.offer.version), trouble = null, heldBy = null)
-            mine.state = Attempt.State.COPYING
+            gate.locked { mine.state = Attempt.State.COPYING }
             val outcome = withContext(io) {
-                runCatching {
-                    app.commit(file, ready.sha256, opened = { session ->
-                        // (Known to the attempt before anything can be answered for it, and kept
-                        // in case the process dies with it open.)
-                        mine.session = session
-                        store.change { it.copy(installing = UpdateStore.Installing(now.offer.version.toString(), app.installed, clock(), byHand, session, ready.sha256)) }
-                    }) { slow ->
-                        lastCar = slow.car
-                        lastLook(mine, slow)
-                    }
-                }
-            }
-            if (attempt !== mine) return
-            outcome.exceptionOrNull()?.let { failed ->
-                end(mine, "Update: the install couldn't be started (${failed.javaClass.simpleName}); not tried again by itself until the app's next start or Update now")
-                blocked = true
-                set(Status.Ready(now.offer.version, now.offer.beta, Moment.Why.DECLINED), Trouble.Install(-1))
-                return
-            }
-            when (val done = outcome.getOrThrow()) {
-                is Committed.Done -> {
-                    // (Android's answer may already have moved it on.)
-                    if (mine.state == Attempt.State.COPYING) mine.state = Attempt.State.COMMITTED
+                app.commit(file, ready.sha256, opened = { session ->
+                    gate.locked { mine.session = session }
+                    store.change { it.copy(installing = UpdateStore.Installing(mine.version, app.installed, clock(), byHand, session, mine.sha256)) }
+                }, committed = {
+                    mine.state = Attempt.State.COMMITTED
                     mine.committedAt = elapsed() / 1_000_000
-                    noteNow("Update: handed to Android (session ${done.session}; the last look and the commit held the gate ${done.heldMs} ms)")
+                }) { slow ->
+                    lastCar = slow.car
+                    lastLook(mine, slow)
+                }
+            }
+            if (mine.state == Attempt.State.ENDING || mine.state == Attempt.State.ENDED) return
+            when (outcome) {
+                is Committed.Done -> {
+                    noteNow("Update: handed to Android (session ${outcome.session}; the last look and the commit held the gate ${outcome.heldMs} ms)")
                     if (gate.playWaited) note("Update: a Play arrived while the gate was held; it was carried out after")
-                    watchOverdue(mine)
+                    scheduleReconcile()
                 }
-                is Committed.NotNow -> {
-                    end(mine, "Update: not installed after all: ${done.why} (looked again before handing it to Android)")
-                    again()
-                }
+                is Committed.NotNow -> end(mine, "Update: not installed after all: ${outcome.why} (looked again before handing it to Android)")
                 Committed.NotTheBytes -> {
-                    end(mine, "Update: ${now.offer.version} refused: the bytes handed to Android were not the bytes checked; the file was deleted")
-                    dropReady()
-                    store.change { it.copy(refused = UpdateStore.Refused(now.offer.version.toString(), ready.sha256)) }
-                    set(Status.Found(now.offer.version, now.offer.beta, Waiting.REFUSED_BEFORE), Trouble.Refused(Verdict.Refusal.CHECKSUM))
+                    if (current === now) {
+                        dropReady()
+                        refused(now, Verdict.Refusal.CHECKSUM)
+                    }
+                    end(mine, "Update: ${mine.version} refused: the bytes handed to Android were not the bytes checked; the file was deleted", Attempt.End.Refused)
                 }
+            }
+        } catch (stopped: kotlinx.coroutines.CancellationException) {
+            throw stopped
+        } catch (failed: Exception) {
+            if (mine.state != Attempt.State.COMMITTED && mine.state != Attempt.State.AWAITING_CONFIRMATION) {
+                end(mine, "Update: the install couldn't be started (${failed.javaClass.simpleName}); not tried again by itself until the app's next start or Update now", Attempt.End.Failed())
+            } else {
+                scheduleReconcile()
             }
         } finally {
-            // (Cancelled while checking or copying: over, with nothing committed.)
-            if (attempt === mine && (mine.state == Attempt.State.VERIFYING || mine.state == Attempt.State.COPYING)) {
-                gate.locked {
-                    mine.state = Attempt.State.ENDED
-                    attempt = null
-                }
-                store.change { it.copy(installing = it.installing?.takeIf { was -> was.session != mine.session }) }
+            val done = gate.locked {
+                mine.workerActive = false
+                mine.state
             }
-        }
-    }
-
-    /** Committed and not answered: after [OVERDUE_MS], put to Android's list of sessions. Gone
-     *  without an answer (and the app not replaced), the attempt is over and the decision is
-     *  taken again; still held, it is looked at again later. */
-    private fun watchOverdue(mine: Attempt) {
-        overdue?.cancel()
-        overdue = scope.launch(confined) {
-            // (A few times; after that the next start or front, and the next install, ask.)
-            repeat(OVERDUE_ROUNDS) {
-                if (attempt !== mine || mine.state != Attempt.State.COMMITTED) return@launch
-                delay(OVERDUE_MS)
-                if (attempt !== mine || mine.state != Attempt.State.COMMITTED) return@launch
-                val held = withContext(io) { runCatching { app.sessions() }.getOrNull() } ?: return@repeat
-                if (mine.session !in held) {
-                    end(mine, "Update: Android gave no answer for session ${mine.session} and no longer holds it; the attempt ended")
-                    again()
-                    return@launch
-                }
-                note("Update: Android has not answered for session ${mine.session} yet; still waiting")
-            }
+            if (done == Attempt.State.ENDING || done == Attempt.State.VERIFYING || done == Attempt.State.COPYING) end(mine, "")
         }
     }
 
@@ -1032,15 +1121,15 @@ class Updater(
      * held in memory, and `slow`, read before.
      */
     private fun lastLook(mine: Attempt, slow: Slow): String? {
-        if (attempt !== mine || mine.state == Attempt.State.ENDED) return "the attempt was ended"
+        if (attempt !== mine || mine.state == Attempt.State.ENDING || mine.state == Attempt.State.ENDED) return "the attempt was ended"
         val now = current ?: return "no longer offered"
         if (now.offer != mine.offer || !mine.authorises(now.asset.digest, now.asset.size)) return "a different file is now offered for ${mine.version}"
         if (!offers.allowed(mine.offer, beta)) return "no longer allowed on ${channel(beta)}"
         val quick = app.quick()
         val reported = around
-        val car = slow.car == Car.CONNECTED || reported?.car == true
+        val car = slow.car == Car.CONNECTED || quick.car || reported?.car == true
         val decided = Moment.decide(Moment.Now(
-            ready = true, sounding = quick.sounding, car = car, carUnknown = slow.car == Car.UNKNOWN,
+            ready = true, sounding = quick.sounding, car = car, carUnknown = slow.car == Car.UNKNOWN && !mine.byHand,
             downloading = quick.downloading, writing = quick.writing,
             onScreen = quick.onScreen || reported?.onScreen == true, asked = mine.byHand, mayInstall = slow.mayInstall, permissionAsked = true,
             needsConfirming = false, quietForMs = if (quick.sounding) 0 else quietSince?.let { (elapsed() - it) / 1_000_000 },
@@ -1070,7 +1159,6 @@ class Updater(
         /** Android's answer to a commit not come after this long: its list of sessions is
          *  asked whether it still holds it. */
         const val OVERDUE_MS = 90_000L
-        const val OVERDUE_ROUNDS = 4
         /** After GitHub's limit runs out, the check by itself comes this much later. */
         const val LIMIT_MARGIN_MS = 5_000L
         /** A download that failed so is carried on from its bytes so far. */

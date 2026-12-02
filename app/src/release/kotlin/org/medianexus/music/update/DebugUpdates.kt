@@ -21,4 +21,6 @@ object DebugUpdates {
 
     @Suppress("UNUSED_PARAMETER")
     fun requireConfirm(context: Context): Boolean = false
+    @Suppress("UNUSED_PARAMETER")
+    fun installerFault(context: Context): String? = null
 }
