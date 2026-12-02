@@ -79,7 +79,8 @@ internal fun Running(here: RequestsHere, model: Any, run: suspend () -> Unit, ag
 @Composable
 fun OutsideArtistPage(route: Route.OutsideArtist) {
     val ui = LocalUi.current
-    val here = requestsHere() ?: return
+    // (Restored with no decision yet: say so, not a blank page. Review of P39, M2.)
+    val here = requestsHere() ?: run { RequestsNotHere(route.name); return }
     val pages = here.pages
     val model = remember(here.key, route.id) { OutsideArtistModel({ pages.artist(route.id) }, { name -> pages.popular(route.id, name) }) }
     Running(here, model, model::run, model::again)
@@ -95,7 +96,7 @@ fun OutsideArtistPage(route: Route.OutsideArtist) {
     // (A song carries no picture: its album's, where the page has that album.)
     val covers = remember(artist) { artist?.let { (it.albums + it.smaller).associate { release -> release.offer.album to release.offer.cover } }.orEmpty() }
     Column(Modifier.fillMaxSize()) {
-        TitleBar(if (scrolled) name else "", onBack = ui.navigator::back)
+        TitleBar(if (scrolled) name else "", onBack = ui.navigator::backPressed)
         Refreshable(state.asking && artist != null, model::again) {
             val width = with(androidx.compose.ui.platform.LocalDensity.current) { androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp() }
             val columns = gridColumns(width)
@@ -197,7 +198,7 @@ private fun LazyListScope.releases(name: String, title: String, releases: List<R
 @Composable
 fun OutsideAlbumPage(route: Route.OutsideAlbum) {
     val ui = LocalUi.current
-    val here = requestsHere() ?: return
+    val here = requestsHere() ?: run { RequestsNotHere(route.title); return }
     val pages = here.pages
     val model = remember(here.key, route.id) { PageLoad { pages.album(route.id) } }
     Running(here, model, model::run, model::again)
@@ -217,7 +218,7 @@ fun OutsideAlbumPage(route: Route.OutsideAlbum) {
         },
     )
     Column(Modifier.fillMaxSize()) {
-        TitleBar(if (scrolled) title else "", onBack = ui.navigator::back)
+        TitleBar(if (scrolled) title else "", onBack = ui.navigator::backPressed)
         Refreshable(state.asking && page != null, model::again) {
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
                 item(key = "hero", contentType = "hero") {
@@ -282,6 +283,10 @@ internal fun Said(text: String, onRetry: (() -> Unit)? = null) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         BasicText(text, Modifier.fillMaxWidth(), style = Theme.type.body.copy(color = Theme.colors.muted, textAlign = TextAlign.Center))
-        if (onRetry != null) TextButton(stringResource(R.string.try_again), onRetry)
+        // (Try again is the person waiting for the server: P39.)
+        if (onRetry != null) {
+            val ui = LocalUi.current
+            TextButton(stringResource(R.string.try_again), { ui.waitingForServer(); onRetry() })
+        }
     }
 }

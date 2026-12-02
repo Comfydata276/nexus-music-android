@@ -154,7 +154,9 @@ fun PageStatus(
                     style = Theme.type.title.copy(fontSize = Theme.type.section.fontSize, color = colors.text, textAlign = TextAlign.Center),
                 )
                 BasicText(state.message, centred, style = Theme.type.body.copy(color = colors.muted, textAlign = TextAlign.Center))
-                TextButton(stringResource(R.string.try_again), onRetry)
+                // (Try again is the person waiting for the server: P39.)
+                val ui = org.medianexus.music.ui.shell.LocalUi.current
+                TextButton(stringResource(R.string.try_again), { ui.waitingForServer(); onRetry() })
             }
         }
     }

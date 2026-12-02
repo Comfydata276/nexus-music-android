@@ -414,14 +414,14 @@ fun GenrePage(route: Route.Genre) {
     if (phone != null) {
         val cards = remember(phone, route.name) { org.medianexus.music.library.OnThePhone.albums(phone.filter { it.genre.equals(route.name, ignoreCase = true) }).map { it.card() } }
         Column(Modifier.fillMaxSize()) {
-            TitleBar(route.name, onBack = ui.navigator::back)
+            TitleBar(route.name, onBack = ui.navigator::backPressed)
             if (cards.isEmpty()) PageStatus(PageState.Empty(stringResource(R.string.not_on_phone), stringResource(R.string.not_on_phone_detail), R.drawable.ic_wifi_off))
             else CardGrid(cards, card = { it }, key = { it.id }, onOpen = { ui.open(it) })
         }
         return
     }
     Column(Modifier.fillMaxSize()) {
-        TitleBar(route.name, onBack = ui.navigator::back)
+        TitleBar(route.name, onBack = ui.navigator::backPressed)
         Refreshable(feed.refreshing, {
             pages.refresh()
             feed.refresh()

@@ -59,15 +59,7 @@ fun RequestsPage() {
     val access by router.access.collectAsStateWithLifecycle()
     val here = requestsHere()
     if (here == null) {
-        val words = when {
-            access.disabled -> RequestsWords["disabled"]
-            access.observation != null -> RequestsWords["unavailable"]
-            else -> RequestsWords["checking"]
-        }
-        Column(Modifier.fillMaxSize()) {
-            TitleBar(stringResource(R.string.requests), onBack = ui.navigator::back)
-            Said(words, onRetry = router::refresh)
-        }
+        RequestsNotHere(stringResource(R.string.requests))
         return
     }
 
@@ -147,7 +139,7 @@ fun RequestsPage() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        TitleBar(stringResource(R.string.requests), onBack = ui.navigator::back)
+        TitleBar(stringResource(R.string.requests), onBack = ui.navigator::backPressed)
         Refreshable(state.asking && waiting != null, { router.refresh(); if (here.connected) model.again() }) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
                 if (!here.connected) {
@@ -347,4 +339,38 @@ private fun MenuEntry(text: String, onClick: () -> Unit) {
         org.medianexus.music.ui.parts.Icon(R.drawable.ic_x, size = 20.dp, tint = Theme.colors.muted)
         BasicText(text, style = Theme.type.body.copy(color = Theme.colors.text, fontSize = Theme.type.rowTitle.fontSize))
     }
+}
+
+/**
+ * A Requests page with no decision yet (P39, review M2): Requests itself, or an outside artist or
+ * album, opened before, kept through the process being stopped and restored with the server
+ * out. While the session is not verified (and not Offline) it says what core's re-check says:
+ * "checking" exactly while `app_session.checking` is true, "can't be reached" once it is false
+ * (the long phase's gaps), and it fills in by itself when the session verifies.
+ */
+@Composable
+internal fun RequestsNotHere(title: String) {
+    val ui = LocalUi.current
+    val router = ui.graph.requestsRouter
+    val access by router.access.collectAsStateWithLifecycle()
+    val session = ui.graph.nexus?.appSession?.collectAsStateWithLifecycle()?.value
+    RequestsNotHereView(title, requestsWaitingWords(access.disabled, access.observation != null, session), ui.navigator::backPressed, router::refresh)
+}
+
+@Composable
+internal fun RequestsNotHereView(title: String, words: String, onBack: () -> Unit, onRetry: (() -> Unit)?) {
+    Column(Modifier.fillMaxSize()) {
+        TitleBar(title, onBack = onBack)
+        Said(words, onRetry = onRetry)
+    }
+}
+
+/** The words of a Requests page with no decision: Requests switched off says so; an unverified
+ *  session follows core's `checking`; otherwise as before (a decision observed and lost is
+ *  "can't be reached", none yet is "checking"). */
+internal fun requestsWaitingWords(disabled: Boolean, observed: Boolean, session: org.medianexus.music.nexus.AppSession?): String = when {
+    disabled -> RequestsWords["disabled"]
+    session != null && !session.verified && !session.offline -> RequestsWords[if (session.checking) "checking" else "unavailable"]
+    observed -> RequestsWords["unavailable"]
+    else -> RequestsWords["checking"]
 }

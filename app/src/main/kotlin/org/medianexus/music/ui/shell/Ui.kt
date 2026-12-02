@@ -35,6 +35,10 @@ data class InPlaylist(val playlist: org.medianexus.music.net.Playlist, val index
  */
 @Stable
 class Ui(val graph: Graph, val navigator: Navigator) {
+    init {
+        navigator.pressed = ::waitingForServer
+    }
+
     /** The signed-in account's objects; null for a moment while signing out. */
     var account: AccountGraph? by mutableStateOf(null)
         internal set
@@ -58,11 +62,24 @@ class Ui(val graph: Graph, val navigator: Navigator) {
     val player get() = graph.player
 
 
-    /** Opens a page, closing Now Playing if it's over it (its artist, say). */
+    /** Opens a page, closing Now Playing if it's over it (its artist, say). (Every page the
+     *  person opens, goes back to or switches tab to is the person waiting for the server:
+     *  `Navigator.pressed`, set below.) */
     fun open(route: Route) {
         queueOpen = false
         nowPlaying = false
         navigator.open(route)
+    }
+
+    /**
+     * The person is waiting for the Nexus server (core C32, `Press::WaitingForServer`): said
+     * at a press that needs it, before the call the press makes. ONLY from a person's press
+     * (a tap, a pull, Try again, a key): never from a timer, a poll, a recomposition or a
+     * worker (P39; its report lists every caller). Core asks nothing when the session is
+     * verified, signed out or Offline, and at most once in 15 s otherwise.
+     */
+    fun waitingForServer() {
+        graph.nexus?.waitingForServer()
     }
 
     fun toast(text: String) = graph.toasts.show(text)

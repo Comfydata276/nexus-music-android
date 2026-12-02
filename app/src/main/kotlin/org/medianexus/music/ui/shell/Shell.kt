@@ -239,7 +239,7 @@ private fun Pages(graph: Graph, navigator: Navigator) {
     val shown = if (navigator.tab == Tab.HOME) home else home + entries.getValue(navigator.tab)
     NavDisplay(
         entries = shown,
-        onBack = navigator::back,
+        onBack = navigator::backPressed,
         transitionSpec = { if (navigator.motion == Motion.SWITCH) fade() else slide(forward = true) },
         popTransitionSpec = { if (navigator.motion == Motion.SWITCH) fade() else slide(forward = false) },
         predictivePopTransitionSpec = { slide(forward = false) },
@@ -262,11 +262,11 @@ private fun Page(graph: Graph, navigator: Navigator, route: Route) {
         Route.Search -> SearchPage()
         Route.Library -> LibraryPage()
         Route.Settings -> SettingsPage(
-            graph, onBack = navigator::back, onDiagnostics = { navigator.open(Route.Diagnostics) }, onLicences = { navigator.open(Route.Licences) },
+            graph, onBack = navigator::backPressed, onDiagnostics = { navigator.open(Route.Diagnostics) }, onLicences = { navigator.open(Route.Licences) },
             onControlApps = { navigator.open(Route.ControlApps) },
         )
-        Route.ControlApps -> org.medianexus.music.ui.settings.ControlAppsPage(graph, onBack = navigator::back)
-        Route.Diagnostics -> DiagnosticsPage(graph, onBack = navigator::back)
+        Route.ControlApps -> org.medianexus.music.ui.settings.ControlAppsPage(graph, onBack = navigator::backPressed)
+        Route.Diagnostics -> DiagnosticsPage(graph, onBack = navigator::backPressed)
         is Route.Album -> AlbumPage(route)
         is Route.Artist -> ArtistPage(route)
         is Route.Playlist -> PlaylistPage(route)
@@ -280,7 +280,7 @@ private fun Page(graph: Graph, navigator: Navigator, route: Route) {
         is Route.Mix -> org.medianexus.music.ui.mixes.MixPage(route)
         is Route.Stats -> org.medianexus.music.ui.stats.StatsPage(route)
         is Route.Downloaded -> org.medianexus.music.ui.downloads.DownloadedListPage(route)
-        Route.Licences -> org.medianexus.music.ui.settings.LicencesPage(onBack = navigator::back)
+        Route.Licences -> org.medianexus.music.ui.settings.LicencesPage(onBack = navigator::backPressed)
         // (The same for requests: requests/RequestsBuild.)
         is Route.OutsideArtist -> org.medianexus.music.ui.requests.OutsideArtistPage(route)
         is Route.OutsideAlbum -> org.medianexus.music.ui.requests.OutsideAlbumPage(route)
