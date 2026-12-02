@@ -65,6 +65,18 @@ class SheetOnceTest {
     }
 
     @Test
+    fun aQuestionFocusesCancelWhenItOpens() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val questions = Confirmations()
+        activity.setContent { questions.Host() }
+        frames()
+        questions.ask(Question("Remove downloads?", "The copy is removed.", "Remove")) {}
+        frames(500)
+        assertEquals(true, button("Cancel").config.getOrNull(SemanticsProperties.Focused))
+        assertEquals(false, button("Remove").config.getOrNull(SemanticsProperties.Focused))
+    }
+
+    @Test
     fun aDrawnSheetsChoiceIsUsedOnce() {
         // The name sheet's way: its content is given `choose`, and "Create" and the keyboard's
         // tick each call it.

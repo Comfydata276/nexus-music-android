@@ -358,22 +358,21 @@ private fun PresetSheet(graph: Graph, settings: Settings, curve: EqCurve, onClos
                         TextButton(stringResource(R.string.cancel), onClick = { close() })
                         TextButton(stringResource(R.string.save_preset), primary = true, onClick = {
                             val chosen = name.text.toString().trim()
-                            close {
-                                when {
-                                    chosen.isEmpty() -> {}
-                                    chosen in builtIn -> toast(R.string.preset_name_taken to arrayOf())
-                                    else -> {
-                                        val previous = graph.settings.value.eqSaved.firstOrNull { it.name == chosen }
-                                        val save = {
-                                            var saved = false
-                                            graph.settings.update { s ->
-                                                saved = s.eqSaved.firstOrNull { it.name == chosen } == previous
-                                                if (saved) s.copy(eqSaved = s.eqSaved.filter { it.name != chosen } + SavedCurve(chosen, s.eqGains)) else s
-                                            }
-                                            if (saved) toast(R.string.preset_saved to arrayOf(chosen))
+                            when {
+                                chosen.isEmpty() -> close()
+                                chosen in builtIn -> close { toast(R.string.preset_name_taken to arrayOf()) }
+                                else -> {
+                                    val previous = graph.settings.value.eqSaved.firstOrNull { it.name == chosen }
+                                    val save = {
+                                        var saved = false
+                                        graph.settings.update { s ->
+                                            saved = s.eqSaved.firstOrNull { it.name == chosen } == previous
+                                            if (saved) s.copy(eqSaved = s.eqSaved.filter { it.name != chosen } + SavedCurve(chosen, s.eqGains)) else s
                                         }
-                                        if (previous == null) save() else ui.ask(ConfirmWords.replacePreset(chosen), save)
+                                        if (saved) toast(R.string.preset_saved to arrayOf(chosen))
                                     }
+                                    if (previous == null) close(save)
+                                    else ui.ask(ConfirmWords.replacePreset(chosen)) { close(save) }
                                 }
                             }
                         })

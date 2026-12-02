@@ -8,6 +8,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -48,7 +51,9 @@ internal fun Confirmations.Host() {
     }
     key(question) {
         ListeningDialogFrame(question.words.title, close = { answer(question, false) }, scrollAll = true, actions = {
-            TextButton(stringResource(R.string.cancel), onClick = { answer(question, false) })
+            val cancel = remember { FocusRequester() }
+            TextButton(stringResource(R.string.cancel), onClick = { answer(question, false) }, modifier = Modifier.focusRequester(cancel))
+            LaunchedEffect(cancel) { cancel.requestFocus() }
             TextButton(question.words.action, danger = true, wrapText = true, onClick = { answer(question, true) })
         }) {
             ListeningText(question.words.detail)
@@ -139,7 +144,7 @@ internal object ConfirmWords {
     }
 
     fun cache(artAndPages: Long?, songs: Long?): Question {
-        fun size(bytes: Long?) = bytes?.let { " (${sizeLabel(it)})" }.orEmpty()
+        fun size(bytes: Long?) = bytes?.let { " (about ${sizeLabel(it)})" }.orEmpty()
         return Question("Clear the cache?",
             "This clears cached cover art and pages${size(artAndPages)} and kept songs${size(songs)}. Downloaded songs stay on this phone and the cache fills again as you use the app.",
             "Clear cache")
@@ -148,9 +153,9 @@ internal object ConfirmWords {
     fun limit(current: Long, limit: Long): Question? {
         if (current <= limit) return null
         val detail = if (limit == 0L) {
-            "This turns off keeping songs and removes ${sizeLabel(current)} of streaming copies."
+            "This turns off keeping songs and removes about ${sizeLabel(current)} of streaming copies."
         } else {
-            "This reduces the kept songs cache from ${sizeLabel(current)} to ${sizeLabel(limit)}, removing streaming copies."
+            "This reduces the kept songs cache from about ${sizeLabel(current)} to at most ${sizeLabel(limit)}, removing streaming copies."
         }
         return Question("Reduce space for kept songs?", "$detail Downloaded songs stay on this phone.", "Reduce space")
     }
@@ -159,16 +164,16 @@ internal object ConfirmWords {
         val detail = if (limit == 0L) {
             "This turns off keeping songs and removes streaming copies."
         } else {
-            "This reduces the kept songs cache to ${sizeLabel(limit)} and may remove streaming copies."
+            "This reduces the kept songs cache to at most ${sizeLabel(limit)} and may remove streaming copies."
         }
         return Question("Reduce space for kept songs?", "$detail Downloaded songs stay on this phone.", "Reduce space")
     }
 
-    fun signOut(pending: Int): Question {
-        val changes = when (pending) {
-            0 -> "Your saved queue and local recent history are cleared, and playback stops."
-            1 -> "Your saved queue and local recent history are cleared, playback stops, and 1 pending download pauses until you sign back in."
-            else -> "Your saved queue and local recent history are cleared, playback stops, and $pending pending downloads pause until you sign back in."
+    fun signOut(hasPending: Boolean): Question {
+        val changes = if (hasPending) {
+            "Your saved queue and local recent history are cleared, playback stops, and downloads still in progress pause until you sign in again."
+        } else {
+            "Your saved queue and local recent history are cleared, and playback stops."
         }
         return Question("Sign out of this phone?",
             "$changes Completed downloads stay on this phone, and pending play uploads can resume when you sign back in.", "Sign out")

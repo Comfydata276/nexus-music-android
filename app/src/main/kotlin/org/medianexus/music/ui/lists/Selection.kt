@@ -168,7 +168,7 @@ private fun Ui.openSelectionMenu(selection: Selection, songs: List<Song>, inPlay
                 }
             }
             if (saved.isNotEmpty()) Entry(R.drawable.ic_circle_arrow_down, stringResource(R.string.remove_downloads)) {
-                done { ui.askSelectedDownloads(saved.mapTo(HashSet()) { it.id }) }
+                choose { ui.askSelectedDownloads(saved.mapTo(HashSet()) { it.id }, selection::clear) }
             }
         }
         if (inPlaylist != null) {

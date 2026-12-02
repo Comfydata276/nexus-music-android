@@ -44,9 +44,16 @@ object DownloadPages {
      *  songs shown): removed, all of it, arrived or not; or, with `cancelOnly` (what the
      *  button offers while what is shown is itself on its way), what is on its way stopped.
      *  And what to say. */
-    suspend fun removeGroup(context: Context, account: AccountGraph, key: String, shown: List<String>, cancelOnly: Boolean = false): String? {
+    suspend fun removeGroup(
+        context: Context,
+        account: AccountGraph,
+        key: String,
+        shown: List<String>,
+        cancelOnly: Boolean = false,
+        membersCaptured: Boolean = false,
+    ): String? {
         val downloads = account.downloads ?: return null
-        return when (withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly) }) {
+        return when (withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly, membersCaptured) }) {
             Downloads.Toggled.Cancelled -> context.getString(R.string.download_cancelled)
             Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
             Downloads.Toggled.Failed -> context.getString(if (cancelOnly) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)

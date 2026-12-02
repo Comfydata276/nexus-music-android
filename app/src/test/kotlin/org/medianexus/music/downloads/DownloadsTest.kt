@@ -810,6 +810,45 @@ class DownloadsTest {
         assertTrue(catalogue.has("s1") && catalogue.has("s2"))
     }
 
+    @Test
+    fun confirmingSelectionRemovesOnlyTheIdsNamedWhenItOpened() {
+        val engine = downloads()
+        until("ready") { engine.state.value.settled }
+        run { engine.download(listOf(song("s1"), song("s2")), own = true) }
+        until("both arrived") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
+        val selected = mutableSetOf("s1")
+        val questions = org.medianexus.music.ui.shell.Confirmations()
+        assertTrue(org.medianexus.music.ui.downloads.askSelectedDownloadRemoval(
+            selected,
+            { engine.selectionImpact(it, files = true) },
+            { words, deed -> questions.ask(words, deed = deed) },
+            { ids -> engine.remove(ids) },
+        ))
+        selected.clear()
+        selected += "s2"
+        assertTrue(catalogue.has("s1") && catalogue.has("s2"))
+        questions.answer(checkNotNull(questions.pending), true)
+        until("named copy gone") { !catalogue.has("s1") }
+        assertTrue(catalogue.has("s2") && catalogue.fileOf("s2")!!.isFile)
+    }
+
+    @Test
+    fun confirmingGroupRemovalLeavesASongAddedAfterTheQuestion() {
+        val engine = downloads()
+        until("ready") { engine.state.value.settled }
+        run { engine.download(listOf(song("s1")), own = true) }
+        until("first arrived") { engine.state.value.downloaded.size == 1 && !engine.state.value.busy }
+        val captured = engine.membersOf("album:al-1", listOf("s1"))
+        assertEquals(listOf("s1"), captured)
+        run { engine.download(listOf(song("s2")), own = true) }
+        until("second arrived") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
+        assertEquals(Downloads.Toggled.Removed, run {
+            engine.removeGroup("album:al-1", captured, membersCaptured = true)
+        })
+        until("named copy gone") { !catalogue.has("s1") }
+        assertTrue(catalogue.has("s2") && catalogue.fileOf("s2")!!.isFile)
+    }
+
     // ---- A group action covers every member, and fails if it can't be recorded (offline hardening 3, item 4)
 
     /** Nothing of these songs is on the phone or on its way, and nothing arrives later. */

@@ -594,10 +594,17 @@ class Downloads(
      * album removed with one of its ten songs arrived lost that one, and the other nine
      * went on arriving, for a list that had just been forgotten.)
      */
-    suspend fun removeGroup(key: String, shown: List<String>, cancelOnly: Boolean = false): Toggled = asking.withLock {
+    suspend fun removeGroup(
+        key: String,
+        shown: List<String>,
+        cancelOnly: Boolean = false,
+        membersCaptured: Boolean = false,
+    ): Toggled = asking.withLock {
         ready.await()
         onDisk {}
-        withdrawGroup(key, shown, cancelOnly)
+        // A question already expanded the group. Songs added since then were outside it.
+        if (membersCaptured && !cancelOnly) withdraw(key, shown, files = true)
+        else withdrawGroup(key, shown, cancelOnly)
     }
 
     /** [removeGroup], and a list's own button ([toggle]): under [asking]. */
@@ -611,7 +618,7 @@ class Downloads(
      * recorded; an album that is no such list is every song of that album that is
      * downloaded or on its way; and whatever the page showed of it besides.
      */
-    private fun membersOf(key: String, shown: List<String>): List<String> {
+    internal fun membersOf(key: String, shown: List<String>): List<String> {
         val out = LinkedHashSet<String>(shown)
         catalogue.collection(key)?.let { out += it.songs }
         if (key.startsWith("album:")) {
@@ -738,9 +745,9 @@ class Downloads(
 
     internal fun cancelAllImpact(): DownloadImpact = selectionImpact(pendingIds(), files = false)
 
-    internal fun groupRemovalImpact(key: String, shown: List<String>): DownloadImpact {
+    internal fun groupRemovalImpact(key: String, captured: List<String>): DownloadImpact {
         val kept = catalogue.collection(key) != null
-        val members = membersOf(key, shown).toSet()
+        val members = captured.toSet()
         // withdraw first forgets the group, or takes its individual wishes away for an
         // unkept album. Preview the same remaining wishes without changing the catalogue.
         val others = catalogue.wantedBesides(key, if (kept) emptySet() else members)

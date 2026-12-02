@@ -13,11 +13,11 @@ class ConfirmationsTest {
     fun cacheSizesAreIndependentlyOptional() {
         val stay = "Downloaded songs stay on this phone and the cache fills again as you use the app."
         val cases = listOf(
-            Triple(2L * mb, 8L * mb, "cached cover art and pages (2 MB) and kept songs (8 MB)"),
-            Triple(null, 8L * mb, "cached cover art and pages and kept songs (8 MB)"),
-            Triple(2L * mb, null, "cached cover art and pages (2 MB) and kept songs"),
+            Triple(2L * mb, 8L * mb, "cached cover art and pages (about 2 MB) and kept songs (about 8 MB)"),
+            Triple(null, 8L * mb, "cached cover art and pages and kept songs (about 8 MB)"),
+            Triple(2L * mb, null, "cached cover art and pages (about 2 MB) and kept songs"),
             Triple(null, null, "cached cover art and pages and kept songs"),
-            Triple(1024L, 0L, "cached cover art and pages (1 KB) and kept songs (0 MB)"),
+            Triple(1024L, 0L, "cached cover art and pages (about 1 KB) and kept songs (about 0 MB)"),
         )
         for ((browsing, songs, cleared) in cases) {
             assertEquals(Question("Clear the cache?", "This clears $cleared. $stay", "Clear cache"), ConfirmWords.cache(browsing, songs))
@@ -80,19 +80,18 @@ class ConfirmationsTest {
         assertNull(ConfirmWords.limit(2 * mb, 2 * mb))
         assertNull(ConfirmWords.limit(2 * mb, 3 * mb))
         assertEquals(Question("Reduce space for kept songs?",
-            "This reduces the kept songs cache from 2 MB to 1 MB, removing streaming copies. $stay", "Reduce space"),
+            "This reduces the kept songs cache from about 2 MB to at most 1 MB, removing streaming copies. $stay", "Reduce space"),
             ConfirmWords.limit(2 * mb, mb))
-        assertEquals("This turns off keeping songs and removes 2 MB of streaming copies. $stay", ConfirmWords.limit(2 * mb, 0)?.detail)
+        assertEquals("This turns off keeping songs and removes about 2 MB of streaming copies. $stay", ConfirmWords.limit(2 * mb, 0)?.detail)
         assertEquals("This turns off keeping songs and removes streaming copies. $stay", ConfirmWords.limitUnknown(0).detail)
-        assertEquals("This reduces the kept songs cache to 1 MB and may remove streaming copies. $stay", ConfirmWords.limitUnknown(mb).detail)
+        assertEquals("This reduces the kept songs cache to at most 1 MB and may remove streaming copies. $stay", ConfirmWords.limitUnknown(mb).detail)
     }
 
     @Test
     fun signOutSaysWhatHappensToTransfers() {
         val stay = "Completed downloads stay on this phone, and pending play uploads can resume when you sign back in."
-        assertEquals(Question("Sign out of this phone?", "Your saved queue and local recent history are cleared, and playback stops. $stay", "Sign out"), ConfirmWords.signOut(0))
-        assertEquals("Your saved queue and local recent history are cleared, playback stops, and 1 pending download pauses until you sign back in. $stay", ConfirmWords.signOut(1).detail)
-        assertEquals("Your saved queue and local recent history are cleared, playback stops, and 2 pending downloads pause until you sign back in. $stay", ConfirmWords.signOut(2).detail)
+        assertEquals(Question("Sign out of this phone?", "Your saved queue and local recent history are cleared, and playback stops. $stay", "Sign out"), ConfirmWords.signOut(false))
+        assertEquals("Your saved queue and local recent history are cleared, playback stops, and downloads still in progress pause until you sign in again. $stay", ConfirmWords.signOut(true).detail)
         assertEquals(Question("Sign out “Paper Phone”?",
             "This ends that device’s session immediately. This phone stays signed in, and the other device can sign in again.", "Sign out"),
             ConfirmWords.device("Paper Phone"))
@@ -140,7 +139,7 @@ class ConfirmationsTest {
         val questions = fixedQuestions().map { it.second } + listOf(
             ConfirmWords.cache(mb, mb),
             ConfirmWords.limit(2 * mb, mb)!!,
-            ConfirmWords.signOut(0),
+            ConfirmWords.signOut(false),
             ConfirmWords.device("Paper Phone"),
             ConfirmWords.downloads(DownloadAction.ALL, DownloadImpact(songs = 1))!!,
             ConfirmWords.downloads(DownloadAction.REMOVE, DownloadImpact(songs = 1))!!,

@@ -527,7 +527,6 @@
     <string name="clear_cache">Clear cache</string>
     <string name="cache_cleared">Cache cleared</string>
     <string name="cache_not_cleared">Some cached files couldn\'t be removed. Try again.</string>
-    <string name="downloads_changed_try_again">Downloads changed. Check them and try again.</string>
     <string name="remove_all">Remove all</string>
     <string name="cancel">Cancel</string>
     <string name="app_version">Nexus Music %1$s</string>

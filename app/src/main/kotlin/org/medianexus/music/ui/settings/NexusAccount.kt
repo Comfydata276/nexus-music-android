@@ -80,8 +80,8 @@ internal fun NexusAccount(graph: Graph) {
     val confirmation = rememberNexusConfirmations(nexus, shown.who)
     SettingRow(shown.who.orEmpty(), shown.row) {
         TextButton(stringResource(R.string.sign_out), onClick = {
-            val pending = graph.accounts.state.value?.downloads?.pendingCount() ?: 0
-            confirmation.askNexus(nexus, ConfirmWords.signOut(pending)) {
+            val hasPending = (graph.accounts.state.value?.downloads?.pendingCount() ?: 0) > 0
+            confirmation.askNexus(nexus, ConfirmWords.signOut(hasPending)) {
                 nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
             }
         })

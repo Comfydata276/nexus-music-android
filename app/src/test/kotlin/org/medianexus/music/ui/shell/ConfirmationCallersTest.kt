@@ -37,7 +37,7 @@ class ConfirmationCallersTest {
             "ui/downloads/DownloadConfirmations.kt" to 1, "ui/menu/SongMenuSheet.kt" to 1)
         calls("""\b(?:downloads|engine)\??\.cancel\s*\(""",
             "ui/downloads/DownloadsPage.kt" to 1, "ui/menu/SongMenuSheet.kt" to 1)
-        calls("""(?:\.|::)removeGroup\s*\(""", "downloads/DownloadPages.kt" to 1, "ui/downloads/DownloadConfirmations.kt" to 1)
+        calls("""(?:\.|::)removeGroup\s*\(""", "downloads/DownloadPages.kt" to 1, "ui/downloads/DownloadConfirmations.kt" to 2)
         calls("""\b(?:downloads|engine)\??\.toggle\s*\(""")
         calls("""put\("(?:sign_out|force_out)"\s*,""", "ui/settings/NexusAccount.kt" to 2)
         calls("""\blistening\??\.delete\s*\(""", "ui/settings/Listening.kt" to 1)
