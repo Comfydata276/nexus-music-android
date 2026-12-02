@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nexus_core::{
-    link::{bind::MarkedPeer, device::LivePeer, host::Heard, message::LiveState},
+    link::{bind::MarkedPeer, device::LivePeer, host::Heard, message::{LiveAsk, LiveState}},
     nexus::{
         client::{HostLineEffect, LineId, LineJudging},
         line::{PeerKind, PlaceList, Ready, Reply, ServerFrame},
@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
-    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)> },
+    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
     /// One-host mode only: what the line hands up for the rule (C21's `HostLineEffect`).
@@ -80,7 +80,7 @@ struct LineOutput<'a> {
 }
 
 impl WireEffect<'_> {
-    fn marked(self) -> Result<Ingress, ()> {
+    fn marked(self, one_host: bool) -> Result<Ingress, ()> {
         use ServerFrame as Frame;
 
         fn frame(kind: &str, body: &RawValue) -> Result<Frame, ()> {
@@ -107,7 +107,9 @@ impl WireEffect<'_> {
                         .flatten()
                         .filter(|state| state.queue.is_none())
                         .map(|state| (LivePeer { line, place: peer.from, device: peer.device }, state));
-                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview }
+                    let look = !one_host && peer.kind == PeerKind::Ask &&
+                        matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(_), _)));
+                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview, look }
                 },
                 _ => return Err(()),
             },
@@ -178,7 +180,7 @@ impl Inbox {
                 }
             } else {
                 let effect = format!(r#"{{"{kind}":{}}}"#, body.get());
-                serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked()?
+                serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked(self.one_host)?
             };
             if matches!((&marked, self.marked.back()),
                 (Ingress::Places { line: next, .. }, Some(Ingress::Places { line: previous, .. })) if next == previous)

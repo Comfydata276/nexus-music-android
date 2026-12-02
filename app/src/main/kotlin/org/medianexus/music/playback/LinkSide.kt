@@ -42,6 +42,9 @@ internal class LinkSide(
     private var gateNumber = 0L
     private var choosing: Long? = null
     private var heardQueue: Long? = null
+    private val steer = SteeredPlayback()
+    private var audioStart = 0L
+    @Volatile private var steered: Capture? = null
     private var heardAt = Long.MIN_VALUE
     private var soundNotBefore = 0L
     private var press: ObservedPress? = null
@@ -136,14 +139,30 @@ internal class LinkSide(
         if (uid != uidAt(slot()) && !(oneHost && uid == queue.following()?.let(::uidAt))) return
         heardQueue = player.whole
         heardAt = event.realtimeMs
-        changed()
+        if (oneHost) changed() else {
+            if (exo.isPlaying) audioStart++
+            publishSteered()
+        }
     }
 
     fun interrupted() {
         soundNotBefore = android.os.SystemClock.elapsedRealtime()
         heardQueue = null
-        changed()
+        if (oneHost) changed() else publishSteered()
     }
+
+    /** Publish before doing other work in a player callback. Only the application looper
+     * touches the player or queue; the worker reads this immutable capture without a hop. */
+    fun publishSteered() {
+        if (oneHost) return
+        val before = steered
+        val next = capture()
+        if (before?.gate != next.gate || before?.steer?.state != next.steer?.state ||
+            before?.steer?.audioStart != next.steer?.audioStart
+        ) changed()
+    }
+
+    fun latestSteered(): Capture? = steered
 
     /** A start asked for here that is looked up before it plays: its ticket, and the time of
      *  the tap that asked for it (`at`: an in-app PLAY carries its tap, made before its
@@ -211,7 +230,7 @@ internal class LinkSide(
         if (applying || !value.origin.local) return null
         val at = android.os.SystemClock.elapsedRealtime()
         press = ObservedPress(numbers.incrementAndGet(), value, at)
-        changed()
+        if (oneHost) changed() else publishSteered()
         return at
     }
 
@@ -280,7 +299,7 @@ internal class LinkSide(
         }
         if (choosing != ticket) return
         choosing = null
-        changed()
+        if (oneHost) changed() else publishSteered()
     }
 
     /** The in-app PLAY, or a resumption, came to nothing (or is over either way): a ticket
@@ -345,10 +364,20 @@ internal class LinkSide(
             listKey = key
             list = CapturedQueue(queue.fromPlaceOn(cursor))
         }
+        val sample = if (oneHost) null else {
+            val now = android.os.SystemClock.elapsedRealtime()
+            SteeredSample(
+                steer.observe(
+                    exo.playbackState, exo.playWhenReady, exo.playbackSuppressionReason,
+                    current.current != null && exo.playerError == null, current.sounds, now,
+                ),
+                now, exo.playbackParameters.speed, exo.duration.takeIf { it >= 0 }?.div(1000.0), audioStart,
+            )
+        }
         return Capture(
             gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
-            queue.context, list,
-        )
+            queue.context, list, sample,
+        ).also { if (!oneHost) steered = it }
     }
 
     /** One-host mode: the word stopped this phone and the player has stopped. The disk comes
@@ -508,6 +537,14 @@ internal class LinkSide(
         return if (uid != uidAt(slot()) || at != exo.currentPosition) CHANGED else REFUSED
     }
 
+    data class SteeredSample(
+        val state: SteeredPlayback.State,
+        val at: Long,
+        val speed: Float,
+        val duration: Double?,
+        val audioStart: Long,
+    )
+
     data class Capture(
         val revision: Long,
         val queueNumber: Long,
@@ -515,13 +552,20 @@ internal class LinkSide(
         val position: Double,
         val context: String,
         val list: CapturedQueue,
+        val steer: SteeredSample? = null,
     ) {
-        fun wire(): JsonObject = buildJsonObject {
+        fun wire(now: Long = android.os.SystemClock.elapsedRealtime()): JsonObject = buildJsonObject {
             val rows = list.wire
             put("queue_number", queueNumber)
             put("revision", revision)
             put("playing", gate.playing)
             put("sounding_queue", if (gate.sounds && gate.playing) JsonPrimitive(queueNumber) else JsonNull)
+            // Private JNI fields. The bridge projects these into the existing peer state,
+            // while giving core actual sound evidence when it decides a handoff.
+            steer?.let {
+                put("steer_playing", it.state.playing(now))
+                put("audio_start", it.audioStart)
+            }
             put("can_set_volume", gate.volumeAllowed)
             put("accepts_control", gate.control)
             gate.mayStart?.let { put("can_start", it) }
@@ -532,7 +576,11 @@ internal class LinkSide(
             put("full", buildJsonObject {
                 put("now", rows.now)
                 put("queue", rows.upcoming)
-                put("position", position)
+                val sample = steer
+                val at = if (sample?.state?.advancing == true) {
+                    position + (now - sample.at).coerceAtLeast(0) / 1000.0 * sample.speed
+                } else position
+                put("position", sample?.duration?.let(at::coerceAtMost) ?: at)
                 put("context", context)
                 put("shuffle", gate.shuffle)
                 put("repeat", gate.repeat)

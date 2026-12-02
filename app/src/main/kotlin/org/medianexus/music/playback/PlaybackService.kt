@@ -384,7 +384,10 @@ class PlaybackService : MediaLibraryService() {
                 acceptedMark = ::finishLinkMark,
                 choice = ::carryLinkChoice,
                 handOn = ::handOnLinkQueue,
-            ).also(link::attach)
+            ).also { side ->
+                side.publishSteered()
+                link.attach(side)
+            }
         }
         exo.addListener(watcher)
         exo.addListener(sleepWatch)
@@ -1481,6 +1484,7 @@ class PlaybackService : MediaLibraryService() {
         sound.update(graph.settings.value, queue.shuffle)
         lyricsAhead()
         sound.songsHeld(songsHeld(), era?.account?.copy?.state?.value)
+        linkSide?.publishSteered()
     }
 
     /**
@@ -1999,11 +2003,14 @@ class PlaybackService : MediaLibraryService() {
         // the per-change callbacks, made as each change is made (`onEvents` comes later, and
         // folds a pause and a play together). Each override below hands it on too.
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            linkSide?.publishSteered()
             linkSide?.playerChanged()
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (isPlaying) graph.phoneLink?.wake() else linkSide?.interrupted()
+            if (isPlaying) {
+                if (BuildConfig.NEXUS_ONE_HOST) graph.phoneLink?.wake() else linkSide?.publishSteered()
+            } else linkSide?.interrupted()
             era?.account?.sharingQueue?.changed()
             if (isPlaying) listening.resumeAlreadySounded(entryOf(exo.currentMediaItem), exo.currentPosition)
             listening.running(isPlaying)
@@ -2032,6 +2039,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            linkSide?.publishSteered()
             linkSide?.playerChanged()
             // Another song: a try at the server put off for the last one is no longer wanted.
             if (waitingFor?.uid != player.queue.currentUid()) stopWaiting()
@@ -2052,6 +2060,7 @@ class PlaybackService : MediaLibraryService() {
             // ending: what a save of the queue would carry has changed (within the same
             // second of the same song too, which the queue's time can't show).
             if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) queueRevision++
+            linkSide?.publishSteered()
             val from = oldPosition.positionMs / 1000.0
             val oldEntry = entryOf(oldPosition.mediaItem)
             val newEntry = entryOf(newPosition.mediaItem)
@@ -2099,7 +2108,16 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            linkSide?.publishSteered()
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
+            linkSide?.publishSteered()
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
+            linkSide?.publishSteered()
             // The end of the queue. The same song started again from the top is a new play.
             if (playbackState == Player.STATE_ENDED) {
                 listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.FINISHED)
@@ -2108,6 +2126,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            linkSide?.publishSteered()
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
             graph.playing = playWhenReady
@@ -2118,6 +2137,7 @@ class PlaybackService : MediaLibraryService() {
             // (Play and pause: a save of the queue prepared before it was decided on what
             // was true then. See `QueueHere.revision`.)
             queueRevision++
+            linkSide?.publishSteered()
             if (playWhenReady) graph.watch.nudge()
             // "Play" with nothing to play is not playing: Media3 presses play all the same
             // when there was nothing to resume, and left like that the next queue to arrive
@@ -2163,6 +2183,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            linkSide?.publishSteered()
             // By kind only: an error's own message can name the server.
             val status = (error.cause as? StreamFailure)?.status?.takeIf { it > 0 }
             val fault = DiagnosticFault(DiagnosticPlace.PLAYBACK, when {
@@ -2575,6 +2596,7 @@ class PlaybackService : MediaLibraryService() {
     /** Once a second: counts listening, and notes where playback has got to now and then. */
     private val ticker = object : Runnable {
         override fun run() {
+            linkSide?.publishSteered()
             if (exo.isPlaying) {
                 listening.checkpoint(entryOf(exo.currentMediaItem), exo.currentPosition)
                 plays.tick(exo.currentPosition / 1000.0, clock())

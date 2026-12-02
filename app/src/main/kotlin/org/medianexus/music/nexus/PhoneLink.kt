@@ -729,7 +729,9 @@ internal class PhoneLink(
         val oldSide = player
         val before = shown.value
         val oldFence = fence.get()
-        val capture = if (oldSide != null && playerTurns()) withContext(Dispatchers.Main.immediate) {
+        val capture = if (!oneHost) {
+            oldSide?.takeIf { it === player && playerTurns() }?.latestSteered()
+        } else if (oldSide != null && playerTurns()) withContext(Dispatchers.Main.immediate) {
             oldSide.takeIf { it === player && playerTurns() }?.let { side ->
                 // The retired account's music stops before the bridge looks (brief P34, R4), and
                 // no start made under it is told.
@@ -741,7 +743,8 @@ internal class PhoneLink(
                 side.capture()
             }
         } else null
-        val snapshot = capture?.wire() ?: JsonObject(emptyMap())
+        val sampledAt = if (oneHost) 0L else clock()
+        val snapshot = capture?.wire(sampledAt) ?: JsonObject(emptyMap())
         val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot, continuing.get())
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
@@ -968,7 +971,9 @@ internal class PhoneLink(
             else out.obj("snapshot")?.let { settings.value = it.obj("host")?.text("settings").orEmpty() }
         }
         offerStart?.invoke()
-        return out["next_ms"]?.jsonPrimitive?.longOrNull
+        val linkWake = out["next_ms"]?.jsonPrimitive?.longOrNull
+        val startDeadline = capture?.steer?.state?.deadline?.takeIf { it > sampledAt }
+        return listOfNotNull(linkWake, startDeadline).minOrNull()
     }
 
     private fun markFinished(handle: Long, written: Boolean) {
@@ -1029,6 +1034,14 @@ internal class PhoneLink(
         var failed = false
             private set
 
+        /** A steer-mode look takes the last callback's capture this late in the native turn,
+         * including when several looks arrive together. It never posts to the player looper. */
+        @Keep
+        fun readSteeredPlayer(): ByteArray {
+            val latest = side?.takeIf { it === player && fence.get() == expectedFence && wanted() }?.latestSteered()
+            return (latest?.wire(clock()) ?: JsonObject(emptyMap())).toString().encodeToByteArray()
+        }
+
         /** One-host mode, on the link's turn and before the player is stopped: the writer's fence. */
         @Keep
         fun fenceActivation(act: Long) {
@@ -1072,7 +1085,7 @@ internal class PhoneLink(
             appliedChoice = updated?.gate?.choice()
             return buildJsonObject {
                 put("changed", applied?.first ?: LinkSide.REFUSED)
-                put("player", updated?.wire() ?: original)
+                put("player", updated?.wire(if (oneHost) 0L else clock()) ?: original)
             }.toString().encodeToByteArray()
         }
     }
