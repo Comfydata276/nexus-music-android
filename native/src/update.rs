@@ -302,7 +302,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_updateRules<'l>(env: 
 mod tests {
     use super::*;
 
-    fn asked(call: &str, edit: impl FnOnce(&mut RulesIn)) -> RulesOut {
+    fn ruled(call: &str, edit: impl FnOnce(&mut RulesIn)) -> RulesOut {
         let mut given: RulesIn = serde_json::from_str(&format!("{{\"call\":\"{call}\"}}")).unwrap();
         edit(&mut given);
         rules(&given).unwrap()
@@ -310,35 +310,35 @@ mod tests {
 
     #[test]
     fn the_phone_asks_its_own_repository_and_follows_only_github_s_origins() {
-        assert_eq!(asked("check_url", |g| g.beta = false).address.unwrap(), "https://api.github.com/repos/Comfydata276/nexus-music-android/releases/latest");
+        assert_eq!(ruled("check_url", |g| g.beta = false).address.unwrap(), "https://api.github.com/repos/Comfydata276/nexus-music-android/releases/latest");
         let link = "https://github.com/Comfydata276/nexus-music-android/releases/download/v0.9.1/NexusMusic-Android-0.9.1.apk";
-        assert_eq!(asked("start", |g| { g.leg = "download".into(); g.address = link.into() }).address.as_deref(), Some(link));
+        assert_eq!(ruled("start", |g| { g.leg = "download".into(); g.address = link.into() }).address.as_deref(), Some(link));
         // Windows' repository's links are not the phone's.
-        assert!(asked("start", |g| { g.leg = "download".into(); g.address = "https://github.com/Comfydata276/nexus-music/releases/download/v0.9.1/x.apk".into() }).address.is_none());
+        assert!(ruled("start", |g| { g.leg = "download".into(); g.address = "https://github.com/Comfydata276/nexus-music/releases/download/v0.9.1/x.apk".into() }).address.is_none());
         let asset = "https://release-assets.githubusercontent.com/file?sig=a%2Fb";
-        assert_eq!(asked("redirect", |g| { g.leg = "download".into(); g.current = link.into(); g.location = asset.into() }).address.as_deref(), Some(asset));
-        assert!(asked("redirect", |g| { g.leg = "download".into(); g.current = link.into(); g.location = "https://example.org/x".into() }).address.is_none());
-        assert_eq!(asked("version_code", |g| g.version = Some((0, 9, 1))).code, Some(9001));
+        assert_eq!(ruled("redirect", |g| { g.leg = "download".into(); g.current = link.into(); g.location = asset.into() }).address.as_deref(), Some(asset));
+        assert!(ruled("redirect", |g| { g.leg = "download".into(); g.current = link.into(); g.location = "https://example.org/x".into() }).address.is_none());
+        assert_eq!(ruled("version_code", |g| g.version = Some((0, 9, 1))).code, Some(9001));
     }
 
     #[test]
     fn a_stand_in_changes_the_origins_and_nothing_else() {
         let stand_in = || Some(StandIn { api: "https://10.0.2.2:5741".into(), site: "https://10.0.2.2:5742".into(), assets: vec!["https://10.0.2.2:5743".into()] });
         let link = "https://10.0.2.2:5742/Comfydata276/nexus-music-android/releases/download/v0.9.1/NexusMusic-Android-0.9.1.apk";
-        assert_eq!(asked("start", |g| { g.stand_in = stand_in(); g.leg = "download".into(); g.address = link.into() }).address.as_deref(), Some(link));
-        assert!(asked("start", |g| { g.leg = "download".into(); g.address = link.into() }).address.is_none(), "GitHub's project refuses the stand-in");
+        assert_eq!(ruled("start", |g| { g.stand_in = stand_in(); g.leg = "download".into(); g.address = link.into() }).address.as_deref(), Some(link));
+        assert!(ruled("start", |g| { g.leg = "download".into(); g.address = link.into() }).address.is_none(), "GitHub's project refuses the stand-in");
         let digest = format!("sha256:{}", "ab".repeat(32));
         let listed = |prerelease| ListedIn {
             tag: "v0.9.1".into(), prerelease, draft: false, page: "https://10.0.2.2:5742/Comfydata276/nexus-music-android/releases/tag/v0.9.1".into(),
             assets: vec![AssetIn { name: "NexusMusic-Android-0.9.1.apk".into(), url: link.into(), size: 9, digest: Some(digest.clone()) }],
         };
-        let chosen = asked("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(false)]; g.installed = "0.9.0".into() }).chosen.unwrap();
+        let chosen = ruled("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(false)]; g.installed = "0.9.0".into() }).chosen.unwrap();
         assert_eq!((chosen.index, chosen.version, chosen.beta, chosen.asset), (0, (0, 9, 1), false, Some(0)));
         // A pre-release only on Beta.
-        assert!(asked("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(true)]; g.installed = "0.9.0".into() }).chosen.is_none());
-        assert!(asked("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(true)]; g.installed = "0.9.0".into(); g.beta = true }).chosen.is_some());
+        assert!(ruled("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(true)]; g.installed = "0.9.0".into() }).chosen.is_none());
+        assert!(ruled("choose", |g| { g.stand_in = stand_in(); g.listed = vec![listed(true)]; g.installed = "0.9.0".into(); g.beta = true }).chosen.is_some());
         // The same listing under GitHub's project: its pages and links are not GitHub's.
-        assert!(asked("choose", |g| { g.listed = vec![listed(false)]; g.installed = "0.9.0".into() }).chosen.is_none());
+        assert!(ruled("choose", |g| { g.listed = vec![listed(false)]; g.installed = "0.9.0".into() }).chosen.is_none());
     }
 
     fn asked(one: &mut Held, call: &str, edit: impl FnOnce(&mut OffersIn)) -> OffersOut {
