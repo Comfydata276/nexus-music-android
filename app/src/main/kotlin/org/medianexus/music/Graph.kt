@@ -319,8 +319,17 @@ class Graph(
      */
     fun started() {
         if (!startedOnce.compareAndSet(false, true)) return
-        // The updater: told how things stand, then it checks (off the main thread).
-        scope.launch { updates?.let { org.medianexus.music.update.Updates.follow(app, this@Graph, it) } }
+        // The updater: made, told how things stand, then it checks (off the main thread).
+        if (BuildConfig.NEXUS_UPDATER) scope.launch {
+            val made = try {
+                org.medianexus.music.update.Updates.make(app, this@Graph)
+            } catch (e: Exception) {
+                diagnostics.note("Update: the updater couldn't be made (${e.javaClass.simpleName})")
+                null
+            } ?: return@launch
+            updates = made
+            org.medianexus.music.update.Updates.follow(app, this@Graph, made)
+        }
         scope.launch(Dispatchers.IO) {
             try {
                 makeNexus()
@@ -586,11 +595,11 @@ class Graph(
     /**
      * The app's own updater (update/Updater.kt): none in a build without it (-PnexusUpdater=
      * false, a Play Store copy), and none until the phone carries the core's rules for its
-     * repository (update/Updates.kt). Started with the app, in [started].
+     * repository (update/Updates.kt). Made and started with the app, off the main thread, in
+     * [started]: null until then.
      */
-    val updates: org.medianexus.music.update.Updater? by lazy {
-        if (BuildConfig.NEXUS_UPDATER) org.medianexus.music.update.Updates.make(app, this) else null
-    }
+    @Volatile var updates: org.medianexus.music.update.Updater? = null
+        private set
 
     companion object {
         /** The longest Sign out holds back a start if the account never goes (review of P34, 7). */

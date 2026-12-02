@@ -1,7 +1,7 @@
 package org.medianexus.music.ui.settings
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
@@ -137,11 +137,12 @@ private fun refusalWords(why: Verdict.Refusal): String = stringResource(
 fun UpdateQuestions(graph: Graph) {
     val updater = graph.updates ?: return
     val question by updater.questions.collectAsStateWithLifecycle()
+    val view by updater.view.collectAsStateWithLifecycle()
     val context = LocalContext.current
     when (val asked = question) {
         null -> {}
         Updater.Question.Permission -> {
-            val version = (updater.view.value.status as? Updater.Status.Ready)?.version?.toString().orEmpty()
+            val version = (view.status as? Updater.Status.Ready)?.version?.toString().orEmpty()
             ListeningDialogFrame(
                 title = stringResource(R.string.update_permission_title),
                 close = updater::questionTaken,
@@ -150,7 +151,7 @@ fun UpdateQuestions(graph: Graph) {
                     TextButton(stringResource(R.string.update_permission_go), primary = true, onClick = {
                         updater.questionTaken()
                         runCatching {
-                            context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
+                            context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
                         }
                     })
                 },

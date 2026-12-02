@@ -64,6 +64,8 @@ class Updater(
         fun downloading(): Boolean
         /** A write of the person's things (a held change being sent, a queue being saved). */
         fun writing(): Boolean
+        /** Bytes that can be had for a file in `folder` (cleared cache counted). */
+        fun spaceFor(folder: File): Long
     }
 
     /** What decides the moment, as it stands ([Moment.Now]'s facts from the app). */
@@ -141,6 +143,8 @@ class Updater(
     private var asked = false
     /** The permission was asked for by a press of "Update now": granted, it installs at once. */
     private var permissionByHand = false
+    /** The app's question about the permission was put, and not yet seen answered. */
+    private var permissionAsking = false
     private var needsConfirming: Intent? = null
     /** When the music last stopped (elapsed ns), or null if none has played. */
     private var quietSince: Long? = null
@@ -226,6 +230,10 @@ class Updater(
 
     /** The person came back from Android's permission screen, or answered our question. */
     fun permissionMaybeChanged() = on {
+        if (permissionAsking) {
+            permissionAsking = false
+            note(if (app.mayInstall()) "Update: permission to install given" else "Update: permission to install not given")
+        }
         if (permissionByHand && app.mayInstall()) asked = true
         permissionByHand = false
         decide()
@@ -362,7 +370,7 @@ class Updater(
         }
         val started = offers.startDownload(beta) ?: return
         val asset = now.asset
-        if (withContext(io) { folder.mkdirs(); folder.usableSpace } < asset.size + SPACE_MARGIN) {
+        if (withContext(io) { folder.mkdirs(); app.spaceFor(folder) } < asset.size + SPACE_MARGIN) {
             note("Update: no space to download ${started.version} (${asset.size / 1_000_000} MB)")
             offers.downloadDone(started, beta)
             set(Status.Found(started.version, started.beta, Waiting.NOTHING), Trouble.Download(Failure.NO_SPACE, 0))
@@ -486,6 +494,7 @@ class Updater(
                 asked = false
                 store.change { it.copy(permissionAsked = true) }
                 note("Update: asking for permission to install")
+                permissionAsking = true
                 asking.value = Question.Permission
             }
             Moment.Decision.Confirm -> {

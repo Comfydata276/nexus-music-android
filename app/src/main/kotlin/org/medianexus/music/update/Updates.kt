@@ -55,6 +55,12 @@ object Updates {
             override fun abandonLeftOver() = installer.abandonLeftOver()
             override fun downloading(): Boolean = graph.accounts.state.value?.downloads?.state?.value?.busy == true
             override fun writing(): Boolean = graph.queueSaver.writing || graph.accounts.state.value?.held?.sending == true
+            override fun spaceFor(folder: File): Long = try {
+                val storage = context.getSystemService(android.os.storage.StorageManager::class.java)
+                storage.getAllocatableBytes(storage.getUuidForPath(folder))
+            } catch (_: java.io.IOException) {
+                0L
+            }
         }
         return Updater(
             rules = rules,

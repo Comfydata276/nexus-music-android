@@ -191,6 +191,7 @@ androidComponents {
         val updater = updaterOn.get()
         if (updater) variant.sources.manifests.addStaticManifestFile(layout.projectDirectory.file("src/updater/AndroidManifest.xml").asFile.path)
         val merged = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.MERGED_MANIFEST)
+        val variantName = variant.name
         val switchChecked = tasks.register("check${named}UpdaterSwitch") {
             description = "Fails unless the merged manifest has the updater's permissions exactly when the updater is in the build."
             inputs.file(merged)
@@ -201,7 +202,7 @@ androidComponents {
                     val has = text.contains("\"$permission\"")
                     if (has != updater) throw GradleException(if (updater) "The updater is on but the manifest lacks $permission." else "The updater is switched out (-PnexusUpdater=false) but the manifest still has $permission.")
                 }
-                println("${variant.name}: updater ${if (updater) "ON, its two permissions in the manifest" else "OUT, neither of its permissions in the manifest"}")
+                println("$variantName: updater ${if (updater) "ON, its two permissions in the manifest" else "OUT, neither of its permissions in the manifest"}")
             }
         }
         tasks.configureEach { if (name == "assemble$named") dependsOn(switchChecked) }

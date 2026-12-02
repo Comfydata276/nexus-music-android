@@ -81,6 +81,7 @@ class UpdaterTest {
         var may = true
         var downloadingSongs = false
         var writingNow = false
+        var space = Long.MAX_VALUE
         val committed = mutableListOf<String>()
         override fun installedCode() = 9000L
         override fun signers() = ours
@@ -92,6 +93,7 @@ class UpdaterTest {
         override fun abandonLeftOver() = Unit
         override fun downloading() = downloadingSongs
         override fun writing() = writingNow
+        override fun spaceFor(folder: File) = space
     }
 
     private fun release(version: String, beta: Boolean, digest: String? = "sha256:$sha") = Listed(
@@ -419,6 +421,24 @@ class UpdaterTest {
         advanceUntilIdle()
         assertTrue(notes.contains("Update: installed 0.9.0 (was 0.8.9; by itself)"))
         assertNull(UpdateStore(store).kept.installing)
+    }
+
+    @Test
+    fun no_space_for_the_file_is_said_and_nothing_is_downloaded() = runTest {
+        val github = GitHub().apply { listed[false] = Fetched.Ok(listOf(release("0.9.1", false))) }
+        val phone = Phone().apply { space = 1_000 }
+        val updater = updater(github, phone)
+        updater.around(onScreenWifi)
+        updater.start()
+        advanceUntilIdle()
+        assertEquals(0, github.downloads)
+        assertEquals(Updater.Trouble.Download(Failure.NO_SPACE, 0), updater.view.value.trouble)
+        assertTrue(notes.toString(), notes.any { it.startsWith("Update: no space to download 0.9.1") })
+        // Room made: Download now goes.
+        phone.space = Long.MAX_VALUE
+        updater.downloadNow()
+        advanceUntilIdle()
+        assertTrue(updater.view.value.status is Updater.Status.Ready)
     }
 
     @Test

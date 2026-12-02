@@ -855,7 +855,6 @@
     <string name="update_channel_beta">Beta</string>
     <string name="update_check">Check for updates</string>
     <string name="update_checking">Checking…</string>
-    <string name="update_latest">You have the latest version.</string>
     <string name="update_latest_at">You have the latest version (checked %1$s).</string>
     <string name="update_found">Version %1$s is available.</string>
     <string name="update_found_beta">Beta %1$s is available.</string>
