@@ -703,45 +703,138 @@ class LiveDriverTest {
     }
 
     @Test
-    fun steerModeKeepsTheLineToAnswerACommandSteeredHereThenLetsItGo() {
-        // P40: a Pause from the PC while the phone was locked left it neither in front nor
-        // playing; the line closed before the Pause's answer was written.
-        val worker = Executors.newSingleThreadScheduledExecutor()
-        val events = mutableListOf<JsonObject>()
-        val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
-        var now = 100_000L
+    fun nineSecondRepeatsOnlyBuyTimeForTheirOwnReply() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.pause()
+            val pausedAt = rig.now
+            rig.now = pausedAt + 9_000
+            rig.noOp()
+            assertEquals(JsonPrimitive(pausedAt + 11_000), rig.deadline())
+            for (seconds in listOf(18L, 27L, 36L)) {
+                rig.now = pausedAt + seconds * 1_000
+                rig.noOp()
+                rig.configure()
+                assertEquals(JsonNull, rig.deadline())
+            }
+        }
+    }
+
+    @Test
+    fun frequentCommandsHitTheCapAndALocalPauseDoesNotArmTheNextLine() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.pause()
+            val pausedAt = rig.now
+            for (seconds in 9L..29L) {
+                rig.now = pausedAt + seconds * 1_000
+                rig.noOp()
+                assertEquals(JsonPrimitive(pausedAt + minOf(seconds + 2, 30) * 1_000), rig.deadline())
+            }
+            rig.now = pausedAt + 30_000
+            rig.noOp()
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+
+            val retired = rig.line
+            rig.playing(true)
+            rig.open(2)
+            rig.live.withSteeredReply(retired, rig::configure) { rig.playing(false); 1 }
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+
+            rig.playing(true)
+            rig.pause()
+            rig.now += 9_000
+            rig.live.withSteeredReply(rig.line, rig::configure) { rig.playing(true); 1 }
+            assertEquals("18446744073709551615", rig.deadline().toString())
+            rig.pause()
+            assertEquals(JsonPrimitive(rig.now + 10_000), rig.deadline())
+            rig.configure(generation = 2)
+            assertEquals(JsonNull, rig.deadline())
+        }
+    }
+
+    internal class ReplyWire(private val backend: BackendStandIn) : AutoCloseable {
+        private val uses = AtomicReference(LiveUse(foreground = false, playing = true, steering = true))
+        private val worker = Executors.newSingleThreadScheduledExecutor()
+        private val upgraded = LinkedBlockingQueue<JsonObject>()
+        private val configured = AtomicReference<JsonObject>()
+        val heard = LinkedBlockingQueue<String>()
+        val answer = """{"peer":{"to":"${"01".repeat(16)}","nonce":"${"02".repeat(16)}","kind":"answer","number":7,"payload":{"changed":true}}}"""
+        @Volatile var now = 100_000L
+        var line = id(1)
+            private set
+        private val origin = backend.address.toHttpUrl()
+
+        init {
+            backend.answer = {
+                MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) { heard.add(text) }
+                }).build()
+            }
+        }
+
         val live = LiveDriver(
-            worker, uses::get, online = { true }, http = { error("Unexpected live opening") },
-            now = { now }, whenReadable = { it() }, event = { events.add(it) }, grant = { null },
+            worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { now },
+            whenReadable = { it() },
+            event = { event ->
+                event["configure"]?.jsonObject?.let(configured::set)
+                event["upgraded"]?.jsonObject?.get("line")?.jsonObject?.let(upgraded::add)
+            },
+            grant = { permit ->
+                if (permit["serial"] == JsonPrimitive(1)) Json.parseToJsonElement(
+                    """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]]}}""",
+                ).jsonObject else buildJsonObject { put("text", answer) }
+            },
         )
-        fun configured() = events.removeFirst().getValue("configure").jsonObject
-        try {
-            uses.set(LiveUse(foreground = false, playing = true, steering = true))
-            live.configure(session, null)
-            assertEquals("18446744073709551615", configured().getValue("eligible_until_ms").toString())
 
-            // Paused by a command steered here: the line stays until its answer time is up, and
-            // still steers.
-            val until = now + LiveUse.STEERED_ANSWER_MILLIS
-            uses.set(LiveUse(foreground = false, playing = false, steering = true, answerUntil = until))
-            assertTrue(uses.get().answering(now))
-            live.configure(session, null)
-            val answering = configured()
-            assertEquals(JsonPrimitive(until), answering.getValue("eligible_until_ms"))
-            assertEquals(JsonPrimitive(true), answering.getValue("steering"))
+        private fun id(number: Int) = buildJsonObject {
+            put("account_generation", 1)
+            put("line_generation", number)
+        }
 
-            // Past it, a phone paused and put away has no line, as before.
-            now = until
-            assertFalse(uses.get().answering(now))
-            uses.set(LiveUse(foreground = false, playing = false, steering = true, answerUntil = until))
-            live.configure(session, null)
-            assertEquals(JsonNull, configured().getValue("eligible_until_ms"))
+        private fun effect(name: String, serial: Int) = buildJsonObject {
+            put("effects", buildJsonArray { add(buildJsonObject {
+                put(name, buildJsonObject { put("permit", buildJsonObject {
+                    put("line", line)
+                    put("serial", serial)
+                }) })
+            }) })
+        }
 
-            // In front or playing it never counts; nor in one-host mode, which has its own deadline.
-            assertFalse(LiveUse(foreground = true, playing = false, steering = true, answerUntil = now + 1).answering(now))
-            assertFalse(LiveUse(foreground = false, playing = false, steering = true, answerUntil = now + 1, oneHost = true).answering(now))
-        } finally {
-            live.stop()
+        fun open(number: Int = 1) {
+            line = id(number)
+            playing(true)
+            configure()
+            worker.submit { live.apply(live.receive(effect("open", 1))) }.get(5, TimeUnit.SECONDS)
+            assertEquals(line, upgraded.poll(5, TimeUnit.SECONDS))
+        }
+
+        fun configure(generation: Int) {
+            worker.submit {
+                live.configure(AppSession(AppScope(buildJsonObject { put("generation", generation) }), false, true), origin)
+            }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun configure() = configure(generation = 1)
+
+        fun sendReply() {
+            worker.submit { live.apply(live.receive(effect("send", 2))) }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun playing(playing: Boolean) {
+            uses.set(LiveUse(foreground = false, playing = playing, steering = true))
+        }
+
+        fun pause() = live.withSteeredReply(line, ::configure) { playing(false); 1 }
+
+        fun noOp() = live.withSteeredReply(line, ::configure) { 2 }
+
+        fun deadline() = configured.get().getValue("eligible_until_ms")
+
+        override fun close() {
+            worker.submit(live::stop).get(5, TimeUnit.SECONDS)
             worker.shutdownNow()
         }
     }

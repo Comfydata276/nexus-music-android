@@ -40,14 +40,6 @@ internal data class LiveUse(
      */
     val quietSince: Long? = null,
     val oneHost: Boolean = false,
-    /**
-     * Steer mode: a command steered here from another device keeps the line until this instant
-     * (the same clock), even when what it did leaves the phone neither in front nor playing: a
-     * Pause from the PC while the phone is locked. Its answer, and the state after it, reach the
-     * PC before the line closes, and a second press in that time still lands (P40: the answer
-     * was lost, and the PC said "Waiting for the device…" and then "didn't answer").
-     */
-    val answerUntil: Long? = null,
 ) {
     /** May hold a line without a deadline: in front, or the player means to play (as today). */
     val eligible get() = foreground || playing
@@ -58,21 +50,10 @@ internal data class LiveUse(
 
     fun recoverLink(liveSupported: Boolean): Boolean = !liveSupported && steering && eligible
 
-    /** Steer mode, not eligible, but still answering what was steered here (see [answerUntil]). */
-    fun answering(at: Long): Boolean = !oneHost && !eligible && answerUntil?.let { at < it } == true
-
     companion object {
         /** The one deadline (design D2 4.8): how long a paused phone not in front keeps its line.
          * A guess at Android's freezer until it is measured on the owner's phone. */
         const val PAUSED_LINE_MILLIS = 30_000L
-
-        /**
-         * Steer mode: how long the line stays after a command steered here, whatever it did
-         * (see [answerUntil]). Long enough for its answer and the state after it on a slow
-         * mobile line, and for a second press (Pause, then Play), and no longer: a phone paused
-         * and put away is otherwise not kept on the line in steer mode (P40).
-         */
-        const val STEERED_ANSWER_MILLIS = 10_000L
     }
 }
 
@@ -103,7 +84,9 @@ internal class LiveDriver(
     private val backstop = WakeBackstop(heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
-    private data class Policy(val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean)
+    private data class Policy(
+        val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean, val replyUntil: Long?,
+    )
     private var configured: Policy? = null
     private var sharingWaiting = false
     private var wasForeground = false
@@ -125,6 +108,22 @@ internal class LiveDriver(
     internal fun sharingPlace(scope: AppScope): String? =
         placed?.takeIf { it.attempt.scope == scope && allowed(it.attempt) }?.place
 
+    /**
+     * Give an incoming command's answer time to write if applying it ends normal eligibility.
+     * Offline, disabled linking, account or session loss, route or permission changes, socket
+     * loss and expiry can still prevent delivery. The hold starts no Android service.
+     */
+    fun withSteeredReply(line: JsonObject, changed: () -> Unit, apply: () -> Int): Int {
+        val attempt = active?.takeIf { !oneHost && it.id == line && allowed(it) } ?: return apply()
+        val wasEligible = attempt.replies.begin(now()) { use().eligible } ?: return apply()
+        return try {
+            apply()
+        } finally {
+            attempt.replies.finish(wasEligible, now()) { use().eligible }
+            if (active === attempt) changed()
+        }
+    }
+
     data class Status(val state: String, val words: String)
     val status = MutableStateFlow<Status?>(null)
 
@@ -139,10 +138,11 @@ internal class LiveDriver(
         val before = configured
         val at = now()
         val policy = session?.let {
+            if (!oneHost && active?.scope?.sameSession(it.scope) == false) retire()
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
-            val answering = current.answerUntil?.takeIf { current.answering(at) }
+            val answering = if (!oneHost && current.steering && online()) active?.answerUntil(at) else null
             if (current.eligible) {
                 // Back in front, or playing, after closing the app: its leave is over too (the
                 // line reopens rather than waiting out the leave's deadline; review LATER 2).
@@ -159,11 +159,13 @@ internal class LiveDriver(
                 paused != null -> paused
                 answering != null -> answering
                 sharing && refresh -> at + WRITE_REFRESH_MILLIS
-                sharing && before?.scope == it.scope -> before.until?.takeIf { end -> end > at && end != Long.MAX_VALUE }
+                sharing && before?.scope == it.scope -> before.until?.takeIf { end ->
+                    end > at && end != Long.MAX_VALUE && end != before.replyUntil
+                }
                 else -> null
             }
             val steer = oneHost || current.steering && (current.eligible || answering != null || until == null)
-            Policy(it.scope, steer, until, sharing)
+            Policy(it.scope, steer, until, sharing, answering)
         }
         if (before != policy) {
             if (before?.scope != policy?.scope) {
@@ -422,7 +424,7 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         // One-host mode: the check before each send keeps the line's own deadline (4.8).
-        val eligible = current.eligible || current.answering(now()) ||
+        val eligible = current.eligible || (!oneHost && attempt.answerUntil(now()) != null) ||
             oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
             current.route == attempt.route && current.localPermission == attempt.localPermission
@@ -442,6 +444,8 @@ internal class LiveDriver(
 
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
         val line = LiveLine(this, clock)
+        val replies = CommandReplies()
+        fun answerUntil(at: Long): Long? = replies.deadline(at) { use().eligible }
         @Volatile private var receiving: CompletableFuture<Boolean>? = null
         @Volatile private var readerRoom: CompletableFuture<Unit>? = null
 
@@ -568,7 +572,49 @@ internal class LiveDriver(
 
     private fun effects(line: JsonObject) = (line["effects"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
 
+    private class CommandReplies {
+        private data class Hold(val until: Long, val cap: Long)
+        private var hold: Hold? = null
+        private var applyingUntil: Long? = null
+
+        @Synchronized
+        fun begin(at: Long, eligible: () -> Boolean): Boolean? {
+            val alreadyEligible = eligible()
+            if (alreadyEligible) {
+                hold = null
+                // Cover synchronous player callbacks until the result of the command is known.
+                applyingUntil = at + FIRST_REPLY_MS
+            } else {
+                val current = hold?.takeIf { at < it.until } ?: return null
+                applyingUntil = minOf(current.cap, at + FOLLOWUP_REPLY_MS)
+            }
+            return alreadyEligible
+        }
+
+        @Synchronized
+        fun finish(wasEligible: Boolean, at: Long, eligible: () -> Boolean) {
+            hold = when {
+                eligible() -> null
+                wasEligible -> Hold(at + FIRST_REPLY_MS, at + MAX_REPLY_HOLD_MS)
+                else -> hold?.let { it.copy(until = maxOf(it.until, minOf(it.cap, at + FOLLOWUP_REPLY_MS))) }
+            }
+            applyingUntil = null
+        }
+
+        @Synchronized
+        fun deadline(at: Long, eligible: () -> Boolean): Long? {
+            if (eligible()) {
+                hold = null
+                return null
+            }
+            return maxOf(hold?.until ?: Long.MIN_VALUE, applyingUntil ?: Long.MIN_VALUE).takeIf { at < it }
+        }
+    }
+
     private companion object {
+        const val FIRST_REPLY_MS = 10_000L
+        const val FOLLOWUP_REPLY_MS = 2_000L
+        const val MAX_REPLY_HOLD_MS = 30_000L
         const val WRITE_REFRESH_MILLIS = 30_000L
         /** Core's line offers "leaving" this long before the deadline (C21's `LEAVE_BEFORE_MS`). */
         const val LEAVE_BEFORE_MILLIS = 2_000L

@@ -461,6 +461,9 @@ class Nexus internal constructor(
         phoneLink?.wake()
     }
 
+    internal fun withSteeredReply(line: JsonObject, apply: () -> Int): Int =
+        live?.withSteeredReply(line, { onWorker { configureLive() } }, apply) ?: apply()
+
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
 
     /** One-host mode: leave now and then, on the machine's thread, `then` (at once without a

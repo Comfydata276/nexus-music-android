@@ -47,8 +47,8 @@ internal fun canConnect(): Boolean {
     val shows by nexus.connectShows.collectAsStateWithLifecycle()
     // Once signed in the button stays (W28, P40 item 2): offline, out of reach, too old or a
     // server without linking, the panel says why. Core says whether there is a Connect at all
-    // (nobody signed in, or a different server answering: none). "Link my devices" switched
-    // off here is the person's own choice, and keeps it away as before.
+    // (nobody signed in, or a different server answering: none). The live app enables
+    // linkMyDevices at startup and has no Settings switch for it.
     return settings.linkMyDevices && shows?.hidden == false
 }
 
@@ -159,7 +159,10 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                 }
                 if (reason.offline) item {
                     Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-                        TextButton(stringResource(R.string.turn_off_offline), primary = true, onClick = { graph.settings.update { it.copy(offline = false) } })
+                        TextButton(
+                            stringResource(R.string.turn_off_offline), primary = true, maxLines = Int.MAX_VALUE,
+                            onClick = { graph.settings.update { it.copy(offline = false) } },
+                        )
                     }
                 }
             } else {

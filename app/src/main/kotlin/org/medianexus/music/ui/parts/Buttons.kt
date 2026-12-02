@@ -132,6 +132,7 @@ fun TextButton(
     danger: Boolean = false,
     enabled: Boolean = true,
     loading: Boolean = false,
+    maxLines: Int = 1,
 ) {
     val colors = Theme.colors
     val source = remember { MutableInteractionSource() }
@@ -163,7 +164,7 @@ fun TextButton(
             if (loading) {
                 CircularProgressIndicator(Modifier.size(16.dp), color = textColor, strokeWidth = 2.dp)
             }
-            BasicText(text, style = Theme.type.button.copy(color = textColor), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BasicText(text, style = Theme.type.button.copy(color = textColor), maxLines = maxLines, overflow = TextOverflow.Ellipsis)
         }
     }
 }

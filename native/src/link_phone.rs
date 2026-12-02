@@ -550,6 +550,7 @@ pub(crate) struct Phone {
     work: Slots<AskId>,
     pulls: Slots<AskId>,
     marks: BTreeMap<u64, MarkRequest>,
+    incoming_mark: Option<MarkKey>,
     installed: BTreeMap<u64, (MarkKey, InstalledMark)>,
     keys: Slots<MarkKey>,
     choosing: Option<(u64, Waiting)>,
@@ -600,6 +601,7 @@ impl Phone {
             work: Slots { next: 0, values: BTreeMap::new() },
             pulls: Slots { next: 0, values: BTreeMap::new() },
             marks: BTreeMap::new(),
+            incoming_mark: None,
             installed: BTreeMap::new(),
             keys: Slots { next: 0, values: BTreeMap::new() },
             choosing: None,
@@ -620,9 +622,19 @@ impl Phone {
         self.turn_with_player_read(input, apply, fence, &|| None)
     }
 
+    #[cfg(test)]
     fn turn_with_player_read(
         &mut self, input: Input,
         apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool) -> Option<ApplyResult>,
+        fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
+    ) -> Output {
+        self.turn_with_reply_read(input, &|command, ready, who, revision, claim, continuing, _|
+            apply(command, ready, who, revision, claim, continuing), fence, read)
+    }
+
+    fn turn_with_reply_read(
+        &mut self, input: Input,
+        apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool, Option<LineId>) -> Option<ApplyResult>,
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
@@ -642,8 +654,9 @@ impl Phone {
             self.device.host_line_status(status);
         }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
+        let reply_line = Cell::new(None);
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
-            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)))
+            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)), reply_line.get())
         };
         let steer = self.host.is_none();
         let presentation = Cell::new(false);
@@ -705,6 +718,9 @@ impl Phone {
                     },
                     Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
                     Ingress::Cancel { line } => {
+                        if self.incoming_mark.is_some_and(|key| key.line == line) {
+                            self.incoming_mark = None;
+                        }
                         if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
                             self.place_kinds = None;
                         }
@@ -737,9 +753,32 @@ impl Phone {
                 // Finish validates identity and applies a command under the ordinary
                 // player fence. Its brief command reply can show intended playback.
                 // Poll (including an adoption's first-sound check) uses real evidence.
-                presentation.set(steer && matches!(event, Event::FinishWork { .. }));
-                effects.extend(self.act(event, nonces.next(), &mut turn));
+                let finishing_work = matches!(event, Event::FinishWork { .. });
+                if steer {
+                    reply_line.set(match &event {
+                        Event::FinishWork { work, .. } => self.work.get(*work).map(|id| id.peer.line),
+                        Event::MarkFinished { mark, .. } => self.marks.get(mark)
+                            .map(MarkRequest::key)
+                            .and_then(|key| self.incoming_mark.take_if(|incoming| *incoming == key))
+                            .map(|key| key.line),
+                        _ => None,
+                    });
+                }
+                presentation.set(steer && finishing_work);
+                let acted = self.act(event, nonces.next(), &mut turn);
+                if finishing_work && reply_line.get().is_some()
+                    && let Some(key) = acted.iter().find_map(|effect| match effect {
+                        LiveEffect::WriteMark(request) => Some(request.key()),
+                        _ => None,
+                    })
+                {
+                    // An incoming Moved still owes an answer after the durable handoff mark.
+                    // A local give also marks before stopping, but owes no peer answer.
+                    self.incoming_mark = Some(key);
+                }
+                effects.extend(acted);
                 presentation.set(false);
+                reply_line.set(None);
             }
             effects.extend(self.device.poll(nonces.next(), &mut turn));
             for (peer, want) in self.device.looks_due(now_ms) {
@@ -1428,9 +1467,9 @@ fn read_steered_player(vm: &JavaVM, port: &GlobalRef) -> Option<PlayerState> {
     serde_json::from_slice(&outcome.ok()??).ok()
 }
 
-fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool) -> Option<ApplyResult> {
+fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_line: Option<LineId>) -> Option<ApplyResult> {
     let input = serde_json::to_vec(&json!({
-        "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing,
+        "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing, "reply_line": reply_line,
     })).ok()?;
     let mut env = vm.get_env().ok()?;
     let outcome = env.with_local_frame(8, |env| {
@@ -1454,11 +1493,11 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let vm = vm.map_err(|_| UNAVAILABLE)?;
         let port = port.map_err(|_| UNAVAILABLE)?;
         let phone = link_phone(input.machine).ok_or(UNAVAILABLE)?;
-        let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing|
-            apply_player(&vm, &port, command, ready, who, revision, claim, continuing);
+        let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing, reply_line|
+            apply_player(&vm, &port, command, ready, who, revision, claim, continuing, reply_line);
         let fence = |act: Act, set: bool| fence_player(&vm, &port, act, set);
         let read = || read_steered_player(&vm, &port);
-        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn_with_player_read(input, &apply, &fence, &read);
+        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn_with_reply_read(input, &apply, &fence, &read);
         Ok(output)
     })
 }

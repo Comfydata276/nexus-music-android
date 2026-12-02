@@ -275,7 +275,7 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    /** A remote command takes the ordinary start path only with existing Android standing. */
+    /** The app admits a steered start in front, or if its foreground player still means to play. */
     private fun canStartFromLink(): Boolean =
         !inCall() && (graph.liveForeground?.visible?.value == true || exo.playWhenReady && inForeground())
 
@@ -389,7 +389,7 @@ class PlaybackService : MediaLibraryService() {
                 acceptedMark = ::finishLinkMark,
                 choice = ::carryLinkChoice,
                 handOn = ::handOnLinkQueue,
-                steeredHere = graph::steeredHere,
+                answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)

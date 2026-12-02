@@ -81,7 +81,7 @@ class Graph(
     val settings: SettingsStore = SettingsStore.open(
         File(context.filesDir, "settings.json"), scope, Dispatchers.IO, folders::test1ClearedLegacySignIn,
     ).also { store ->
-        // Apply the new default before either sharing worker can observe these settings.
+        // Enable linking at every live-app start, including over a saved false value.
         // The cutover still needs a verified capable server and its durable checkpoint.
         if (BuildConfig.NEXUS_LIVE) store.enableDeviceSharing()
     }
@@ -249,15 +249,6 @@ class Graph(
     /** One-host mode: when the phone stopped being in front and meaning to play (4.8). */
     @Volatile private var liveQuietSince: Long? = null
 
-    /** Steer mode: until when the line keeps answering a command steered here (LiveUse.answerUntil). */
-    @Volatile private var liveAnswerUntil: Long? = null
-
-    /** A command steered here from another device is about to act: whatever it does to the
-     *  player, the line stays long enough for its answer and what follows (P40). */
-    fun steeredHere() {
-        if (BuildConfig.NEXUS_ONE_HOST) return
-        liveAnswerUntil = android.os.SystemClock.elapsedRealtime() + org.medianexus.music.nexus.LiveUse.STEERED_ANSWER_MILLIS
-    }
     @Volatile private var playingWithoutLive = false
 
     /** The playback service's existing state write. Connection work observes it off the player. */
@@ -401,7 +392,6 @@ class Graph(
                         visible.value, playing, BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices,
                         network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
                         quietSince = liveQuietSince, oneHost = BuildConfig.NEXUS_ONE_HOST,
-                        answerUntil = liveAnswerUntil,
                     )
                 }
             },
