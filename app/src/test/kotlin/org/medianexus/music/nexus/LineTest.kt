@@ -99,6 +99,32 @@ class LineTest {
     }
 
     @Test
+    fun theValidatedBackendIsReportedAtTheHeadAndKeptWithTheAnswer() {
+        val stamp = "01".repeat(16)
+        server.enqueue(MockResponse.Builder().addHeader("X-Nexus-Backend", stamp).body("{}").build())
+        val heads = mutableListOf<String>()
+        val answer = exchange(
+            http, url, false, "", ByteArray(0), "test", 10_000, 4096, heardBackend = { heads += it },
+        ) as Sent.Answer
+        assertEquals(listOf(stamp), heads)
+        assertEquals(stamp, answer.backend)
+        server.enqueue(MockResponse.Builder().body("{}").build())
+        assertEquals(null, (ask() as Sent.Answer).backend)
+    }
+
+    @Test
+    fun anAmbiguousBackendStampDoesNotReachTheAccountMachineAsAnAnswer() {
+        val stamp = "01".repeat(16)
+        server.enqueue(MockResponse.Builder().addHeader("X-Nexus-Backend", stamp)
+            .addHeader("X-Nexus-Backend", stamp).body("{}").build())
+        server.enqueue(MockResponse.Builder().addHeader("X-Nexus-Backend", "bad").body("{}").build())
+        repeat(2) {
+            val result = ask()
+            assertEquals("cut", (result as? Sent.Failed)?.how)
+        }
+    }
+
+    @Test
     fun aFollowUpOkHttpWouldSendIsNeverWrittenAndTheFirstAnswerIsGiven() {
         server.enqueue(MockResponse.Builder().code(503).setHeader("Retry-After", "0").body("""{"busy":true}""").build())
         server.enqueue(MockResponse.Builder().code(200).body("{}").build())

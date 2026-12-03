@@ -45,10 +45,19 @@ class LiveLineTest {
     private val backend = TaskRunner.RealBackend { Thread(it).apply { isDaemon = true } }
     private val tasks = TaskRunner(backend)
     private val events = LinkedBlockingQueue<String>()
+    private val stamps = LinkedBlockingQueue<String>()
     private val line = LiveLine(object : LiveLine.Listener {
         override fun opened() { events.add("opened") }
+        override fun opened(sample: SharingClock.Sample?, backend: String?) {
+            backend?.let(stamps::add)
+            opened()
+        }
         override fun text(text: String) { events.add(text) }
         override fun rejected(status: Int, body: String) { events.add("rejected $status $body") }
+        override fun rejected(status: Int, body: String, backend: String?) {
+            backend?.let(stamps::add)
+            rejected(status, body)
+        }
         override fun malformed() { events.add("malformed") }
         override fun closed() { events.add("closed") }
     })
@@ -102,6 +111,34 @@ class LiveLineTest {
             assertEquals(-1, it.input.read())
             assertEquals("closed", event())
             assertEquals(1, checks.get())
+        }
+    }
+
+    @Test
+    fun aStampedSuccessfulUpgradeReachesTheListenerWithItsBackend() {
+        open()
+        val stamp = "01".repeat(16)
+        peer().use {
+            it.upgrade("X-Nexus-Backend: $stamp\r\n")
+            assertEquals("opened", event())
+            assertEquals(stamp, stamps.poll(5, SECONDS))
+        }
+    }
+
+    @Test
+    fun aStampedRefusedUpgradeAlsoCarriesItsBackend() {
+        val stamp = "01".repeat(16)
+        refusedOnce(403, "X-Nexus-Backend: $stamp\r\n")
+        assertEquals(stamp, stamps.poll(5, SECONDS))
+    }
+
+    @Test
+    fun anUpgradeWithTwoBackendStampsIsMalformed() {
+        open()
+        val stamp = "01".repeat(16)
+        peer().use {
+            it.upgrade("X-Nexus-Backend: $stamp\r\nX-Nexus-Backend: $stamp\r\n")
+            assertEquals("malformed", event())
         }
     }
 

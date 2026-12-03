@@ -129,7 +129,10 @@ internal class PhoneLink(
     private data class Authority(val line: JsonObject, val peers: List<JsonObject>)
 
     private val fence = AtomicLong()
-    private val reduction = AtomicBoolean()
+    private val reduction = AtomicReference<kotlinx.coroutines.CompletableDeferred<Unit>?>()
+    // Only the account worker enters or leaves a reduction. A nested line turn
+    // is still part of the account turn publishing its fences.
+    private var reducingDepth = 0
     private val clearNote = AtomicBoolean()
     private val wakeQueued = AtomicBoolean()
     private val room = Any()
@@ -301,6 +304,7 @@ internal class PhoneLink(
      *  makes is that account's, whoever is signed in when it arrives (P43 review, 1). Set at a
      *  sign-in; a change of account goes through [retireAccount]. */
     @Volatile private var owner: String? = null
+    @Volatile private var refusalScope: AppScope? = null
 
     fun accountIs(person: String?) {
         owner = person
@@ -309,6 +313,7 @@ internal class PhoneLink(
     fun shut() {
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         door = null
+        refusalScope = null
         detaching.set(null)
         authority = null
         lineAway = false
@@ -323,8 +328,27 @@ internal class PhoneLink(
 
     /** Called around a C12 reduction. It fences the final apply even if an account
      * replacement occurs before Kotlin has received the resulting Cancel. */
-    fun reducing() { reduction.set(true) }
-    fun reduced() { reduction.set(false) }
+    fun reducing() {
+        if (reducingDepth++ == 0) reduction.set(kotlinx.coroutines.CompletableDeferred())
+    }
+
+    fun reduced() {
+        if (--reducingDepth == 0) reduction.getAndSet(null)?.complete(Unit)
+    }
+
+    internal fun playerCommandFence() = fence.get()
+
+    internal suspend fun <T> carryOut(expectedFence: Long, apply: () -> T?): T? {
+        // Suspend the queued callback until the account worker has published the
+        // actual result. A harmless wake leaves the fence and command intact.
+        while (fence.get() == expectedFence) {
+            val pending = reduction.get()
+            if (pending == null) return apply()
+            pending.await()
+        }
+        return null
+    }
+
 
     /** A terminal socket callback can precede C12's turn while the journal is kept. */
     fun transportLost(line: JsonObject) {
@@ -374,6 +398,11 @@ internal class PhoneLink(
     }
 
     fun ingress(out: JsonObject) {
+        // A complete account outcome can change the scope before Ready wakes
+        // the link worker. Permit-only outcomes have no account session.
+        if ("is_signing_in" in out) {
+            refusalScope = out.obj("app_session")?.obj("scope")?.let(::AppScope)
+        }
         var closedActiveLine = false
         val line = out.obj("line")
         for (entry in (line?.get("effects") as? JsonArray).orEmpty()) {
@@ -759,7 +788,7 @@ internal class PhoneLink(
         val forgetting = forgetHost.getAndSet(false)
         val oldSide = player
         val before = shown.value
-        val oldFence = fence.get()
+        val oldFence = playerCommandFence()
         val capture = if (!oneHost) {
             oldSide?.takeIf { it === player && playerTurns() }?.let { side ->
                 side.takeBroken()?.let { clause -> error("port contract broken: $clause") }
@@ -898,8 +927,16 @@ internal class PhoneLink(
                 val side = oldSide ?: return@let
                 scope.launch(Dispatchers.Main) { if (side === player) side.handedOn(owner) }
             }
-            effect.text("refusal")?.let { line -> refused(line, owner) }
-            effect.text("say")?.let {
+            val scoped = effect.obj("scoped_refusal")
+            val notice = scoped ?: effect
+            val noticeOwner = if (scoped == null) owner else {
+                val current = refusalScope ?: continue
+                val generation = current.wire["generation"] ?: continue
+                if (generation != scoped["generation"]) continue
+                current.person ?: continue
+            }
+            notice.text("refusal")?.let { line -> refused(line, noticeOwner) }
+            notice.text("say")?.let {
                 note = it
                 speak(it)
                 said = true
@@ -1105,14 +1142,12 @@ internal class PhoneLink(
             val request = Json.decodeFromString(LinkSide.PlayerCommand.serializer(), input.decodeToString())
             val applied = runBlocking {
                 withContext(Dispatchers.Main.immediate) {
-                    if (side == null || side !== player || fence.get() != expectedFence || reduction.get() || !wanted()) {
-                        return@withContext null
+                    carryOut(expectedFence) {
+                        if (side == null || side !== player || !wanted()) return@carryOut null
+                        if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
+                        val result = side.apply(request, request.revision, songs)
+                        if (result == LinkSide.REFUSED) null else result to side.capture()
                     }
-                    if (request.continuing && continuing?.allowed?.invoke() != true) {
-                        return@withContext null
-                    }
-                    val result = side.apply(request, request.revision, songs)
-                    if (result == LinkSide.REFUSED) null else result to side.capture()
                 }
             }
             val updated = applied?.second

@@ -48,12 +48,17 @@ internal class LiveOpening(
  * One possible live connection. OkHttp makes and checks the opening and reads the frames.
  * Its writer encodes each granted text message directly on the writer's thread.
  */
-internal class LiveLine(private val listener: Listener, private val clock: SharingClock? = null) {
+internal class LiveLine(
+    private val listener: Listener,
+    private val clock: SharingClock? = null,
+    private val wireForTests: ((Socket) -> Socket)? = null,
+) {
     interface Listener {
         fun opened()
-        fun opened(sample: SharingClock.Sample?) = opened()
+        fun opened(sample: SharingClock.Sample?, backend: String?) = opened()
         fun text(text: String)
         fun rejected(status: Int, body: String)
+        fun rejected(status: Int, body: String, backend: String?) = rejected(status, body)
         fun malformed()
         fun closed()
     }
@@ -63,6 +68,7 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
     @Volatile private var wire: LineSocket? = null
     val isOpen: Boolean get() = wire != null && !done.get()
     private var openingSample: SharingClock.Sample? = null
+    private var openingBackend: String? = null
 
     fun open(
         http: OkHttpClient, reader: ExecutorService, url: HttpUrl,
@@ -86,6 +92,15 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
                 val allowed = { !done.get() && stillWanted() }
                 val response = oneUpgrade(chain, opening, allowed, authorize, clock) { openingSample = it }
                 val socket = response.socket
+                openingBackend = try {
+                    response.headers.backendStamp()
+                } catch (bad: ProtocolException) {
+                    socket?.cancel()
+                    runCatching { response.close() }
+                    runCatching { socket?.source?.close() }
+                    runCatching { socket?.sink?.close() }
+                    throw bad
+                }
                 if (response.code != 101 || socket == null) return@addInterceptor response
                 if (response.headers("Sec-WebSocket-Extensions").isNotEmpty() ||
                     response.headers("Sec-WebSocket-Protocol").isNotEmpty()
@@ -95,7 +110,7 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
                     runCatching { socket.sink.close() }
                     throw ProtocolException("Unexpected live line negotiation.")
                 }
-                val wrapped = LineSocket(socket, allowed)
+                val wrapped = LineSocket(wireForTests?.invoke(socket) ?: socket, allowed)
                 wire = wrapped
                 response.newBuilder().socket(wrapped).build()
             }.build()
@@ -139,7 +154,7 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
 
     private val receiver = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            if (!done.get()) listener.opened(openingSample)
+            if (!done.get()) listener.opened(openingSample, openingBackend)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) = finish { listener.malformed() }
@@ -164,7 +179,7 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (response != null && response.code != 101) {
                 val body = readRefusal(response)
-                finish { listener.rejected(response.code, body) }
+                finish { listener.rejected(response.code, body, openingBackend) }
             } else if (t is ProtocolException) {
                 finish { listener.malformed() }
             } else {

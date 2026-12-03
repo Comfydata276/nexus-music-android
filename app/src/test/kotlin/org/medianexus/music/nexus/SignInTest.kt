@@ -1,6 +1,7 @@
 package org.medianexus.music.nexus
 
 import java.io.File
+import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -52,6 +53,7 @@ import org.medianexus.music.store.SecretBox
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 /**
  * **Signing in, through the Nexus server's machine, end to end** (the backend design's 8.5, 6.4,
@@ -255,11 +257,24 @@ class SignInTest {
         }
         shown(driver) { it.screen == "sign_in" }
         until { Unit.takeIf { graph.session.state.value == SessionState.SignedOut && !graph.settings.value.offline } }
-        until { Unit.takeIf { "/nexus/api/signout" in standIn.backendAnswered } }
+        awaitSignOutNote(driver, before)
         assertNull(graph.accounts.state.value)
         assertTrue(account.api.login.isRefused)
-        assertEquals(listOf("POST /nexus/api/signout"), standIn.asked.drop(before))
         assertFalse(graph.nexusKept.load()!!.session)
+    }
+
+    private fun accountNetworkTurn(driver: Nexus) {
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
+        driver.network(true)
+    }
+
+    private fun awaitSignOutNote(driver: Nexus, before: Int) {
+        // A durable note can need its own same-origin confirmation after sign-out.
+        accountNetworkTurn(driver)
+        until { Unit.takeIf { "/nexus/api/signout" in standIn.backendAnswered } }
+        val sent = standIn.asked.drop(before)
+        assertTrue(sent == listOf("POST /nexus/api/signout") ||
+            sent == listOf("GET /nexus/api/hello", "POST /nexus/api/signout"))
     }
 
     @Test
@@ -318,8 +333,7 @@ class SignInTest {
                 }
                 releaseWorker.countDown()
                 shown(driver) { it.screen == "sign_in" }
-                until { Unit.takeIf { "/nexus/api/signout" in standIn.backendAnswered } }
-                assertEquals(listOf("POST /nexus/api/signout"), standIn.asked.drop(before))
+                awaitSignOutNote(driver, before)
             }
         } finally {
             releaseMusic.countDown()
@@ -346,8 +360,22 @@ class SignInTest {
         assertTrue(shown(driver) { it.screen == "signed_in" }.notice != null)
         driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         shown(driver) { it.screen == "signed_in" && it.notice == null }
+        standIn.backendThere = true
         driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
         shown(driver) { it.screen == "sign_in" }
+        accountNetworkTurn(driver)
+        until { Unit.takeIf { "/nexus/api/signout" in standIn.backendAnswered } }
+        // The unstamped reply needs a second hello before the note can be removed.
+        // Let that confirmation finish before restarting the simulated process.
+        var nextAccountTurn = System.nanoTime()
+        until {
+            val retired = graph.nexusKept.load()?.notes?.isEmpty() == true
+            if (!retired && System.nanoTime() >= nextAccountTurn) {
+                nextAccountTurn = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200)
+                accountNetworkTurn(driver)
+            }
+            Unit.takeIf { retired }
+        }
 
         val restarted = plainGraph()
         standIn.signIn(app)
@@ -559,8 +587,10 @@ class SignInTest {
             val before = standIn.asked.count { it == "POST /nexus/api/events/overview" }
             assertTrue(nexus.listening.read(scope, 0) is ListeningResult.Error)
             assertEquals(before, standIn.asked.count { it == "POST /nexus/api/events/overview" })
+            // Returning online rechecks the origin before an account write carries credentials.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
             graph.settings.update { it.copy(offline = false) }
-            withTimeout(30_000) { nexus.appSession.first { it?.offline == false } }
+            withTimeout(30_000) { nexus.appSession.first { it?.offline == false && it.verified } }
             assertEquals(ListeningResult.Error("That password didn't match. Try again."), nexus.listening.delete(scope, "wrong password"))
             assertFalse(standIn.asked.contains("POST /nexus/api/delete-listening-data"))
             allowDeletion = true
@@ -602,6 +632,7 @@ class SignInTest {
         runBlocking {
             assertTrue(nexus.listening.delete(scope, PASSWORD) is ListeningResult.Error)
             assertTrue(spent.get() && history.exists() && damaged.exists())
+            accountNetworkTurn(nexus)
             val retry = nexus.listening.delete(scope, PASSWORD) as ListeningResult.Error
             assertEquals("Your listening history was already deleted.", retry.words)
             assertEquals("2", retry.owner?.life.toString())
@@ -685,6 +716,7 @@ class SignInTest {
         assertTrue(router.access.value.disabled)
         select("failure", "unavailable")
         assertTrue(router.access.value.disabled)
+        accountNetworkTurn(graph.nexus!!)
         select("requests_ready", "server")
         assertFalse(ready.active())
         val current = until { router.forPerson(person) }
@@ -781,15 +813,19 @@ class SignInTest {
         driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         until { graph.recording.scope() }
         assertEquals(1, reads.get())
-        assertTrue(runBlocking { driver.listening.delete(original, PASSWORD) } is ListeningResult.Done)
+        accountNetworkTurn(driver)
+        val deletion = runBlocking { driver.listening.delete(original, PASSWORD) }
+        assertTrue("Could not finish the fixture's deletion: $deletion", deletion is ListeningResult.Done)
         val restored = plainGraph()
         restored.resumed.value = true
         val restoredDriver = nexus(restored)
-        val newScope = until { restoredDriver.appSession.value?.takeIf { it.statsOverview }?.scope }
+        val newScope = until { restoredDriver.appSession.value?.takeIf { it.statsOverview && it.verified }?.scope }
         Thread.sleep(400)
         assertEquals(1, reads.get())
         assertEquals(JsonPrimitive(2), newScope.life)
-        assertTrue(runBlocking { restoredDriver.listening.read(newScope, 0) } is ListeningResult.Done)
+        accountNetworkTurn(restoredDriver)
+        val read = runBlocking { restoredDriver.listening.read(newScope, 0) }
+        assertTrue("Could not read today's overview after the restore: $read", read is ListeningResult.Done)
         assertEquals(2, reads.get())
     }
 
@@ -991,6 +1027,8 @@ class SignInTest {
                 val reopened = ServerBatch(dir)
                 assertEquals("The phone couldn't confirm the previous batch number.", reopened.show(route, null, false))
                 assertEquals(1, begins.size)
+                // The failed exchange retired the previous origin confirmation.
+                accountNetworkTurn(graph.nexus!!)
                 assertEquals("The previous batch finished. Send the changed batch again.",
                     reopened.show(route, "Other Artist | Other Album | Other Song", false))
                 assertEquals(2, begins.size)

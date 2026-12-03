@@ -13,6 +13,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.cancel
@@ -51,6 +52,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 /**
  * **What never waits for the backend** (docs/backend-design.md, 5.3): the phone driven through
@@ -73,7 +75,8 @@ import org.robolectric.annotation.Config
  *
  * Nothing here waits for an event by the clock: the main thread moves only when a test lets it
  * ([settle]), and a test waits for another thread's work by letting the main thread run until
- * that work is done, with the main thread's clock standing still.
+ * that work is done, with the main thread's clock standing still. The account checks that expect
+ * a paced hello advance the fixture clock explicitly.
  */
 @RunWith(ParameterizedRobolectricTestRunner::class)
 @Config(application = App::class)
@@ -194,9 +197,8 @@ class NeverWaitsTest(private val broken: Broken) {
         }
     }
 
-    /** As [until], saying every half second that the network is back: the machine asks what it
-     *  owes only when something says the backend may be reachable (a request still held at the
-     *  stand-in is given up on at its own limit first). */
+    /** Deliver reachable-network turns with an advancing test clock. Core can pace a fresh
+     *  hello before an owed request or before applying an unstamped session-ending answer. */
     private fun nudging(what: String, done: () -> Boolean) {
         var next = 0L
         val end = System.nanoTime() + (LIMIT_SECONDS + 15) * 1_000_000_000L
@@ -205,6 +207,7 @@ class NeverWaitsTest(private val broken: Broken) {
             if (done()) return
             if (System.nanoTime() > next) {
                 next = System.nanoTime() + 500_000_000
+                ShadowSystemClock.advanceBy(Duration.ofMillis(500))
                 app.graph.nexus?.network(true)
             }
             check(System.nanoTime() < end) { "not so within ${LIMIT_SECONDS + 15} seconds: $what" }
@@ -764,6 +767,8 @@ class NeverWaitsTest(private val broken: Broken) {
         timed(test, "next_account") {
             app.graph.nexus!!.press(kotlinx.serialization.json.buildJsonObject { put("sign_out", kotlinx.serialization.json.buildJsonObject {}) })
             until("signed out") { app.graph.session.state.value == SessionState.SignedOut }
+            // A second sign-in to the same origin can start after the hello floor.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
             standIn.signIn(app, username = "another")
             assertEquals("another", account().account.username)
             assertTrue(app.graph.session.state.value is SessionState.SignedIn)
@@ -800,9 +805,10 @@ class NeverWaitsTest(private val broken: Broken) {
         assertEquals(SessionResult.RESULT_SUCCESS, answer(inside.callback.onGetChildren(inside.session, car, "downloads", 0, Int.MAX_VALUE, null)).resultCode)
         answer(inside.callback.onGetChildren(inside.session, car, "home", 0, Int.MAX_VALUE, null))
         assertEquals("the refused login was sent again", refusedBefore, standIn.refusedLogins.get())
-        // The backend asked for the current login once, whatever became of the asking.
-        until("the renewal asked for") { standIn.asked.count { it == "POST /nexus/api/music-login" } >= 1 || broken == Broken.WORKERS_HELD }
-        assertTrue("asked more than once", standIn.asked.count { it == "POST /nexus/api/music-login" } <= 1)
+        // While the origin is unconfirmed, core can owe the renewal behind a fresh hello.
+        // The refusal is already published and further music calls must not multiply the request.
+        fun renewals() = standIn.asked.count { it == "POST /nexus/api/music-login" }
+        assertTrue("asked more than once", renewals() <= 1)
         // Still signed in: a refusal by the music server never signs anyone out.
         assertTrue(app.graph.session.state.value is SessionState.SignedIn)
         // The backend there again, and the network back: the new login is put in place, in
@@ -812,7 +818,7 @@ class NeverWaitsTest(private val broken: Broken) {
             standIn.backendThere = true
             nudging("the new login put in place") { account().api.login.now.count == "2" && !account().api.login.isRefused }
             runBlocking { account().api.ping() }
-            assertTrue(standIn.asked.count { it == "POST /nexus/api/music-login" } <= 2)
+            assertTrue("one renewal after the backend was confirmed", renewals() in 1..2)
         }
     }
 

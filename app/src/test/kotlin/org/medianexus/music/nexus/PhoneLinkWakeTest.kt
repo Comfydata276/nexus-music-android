@@ -19,6 +19,43 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhoneLinkWakeTest {
     @Test
+    fun harmlessAccountWakeLetsAQueuedNextReachThePlayer() = accountWakeAcrossPlayerTurn(cancelLine = false)
+
+    @Test
+    fun anAccountReductionThatCancelsTheLineStillRefusesTheQueuedNext() = accountWakeAcrossPlayerTurn(cancelLine = true)
+
+    @Test
+    fun aHeartbeatOnTheSameLineDoesNotRefuseAQueuedNext() =
+        accountWakeAcrossPlayerTurn(cancelLine = false, heartbeat = true)
+
+    private fun accountWakeAcrossPlayerTurn(cancelLine: Boolean, heartbeat: Boolean = false) = runTest {
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            dispatcher = StandardTestDispatcher(testScheduler), nativeTurn = { _, _ -> JsonObject(emptyMap()) })
+        link.open(1, {}, {})
+        val line = """{"account_generation":1,"line_generation":2}"""
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        val fence = link.playerCommandFence()
+        var song = "Hour One"
+        link.reducing()
+        val next = async { link.carryOut(fence) { song = "Hour Two"; true } }
+        runCurrent()
+        assertEquals("Hour One", song)
+        if (cancelLine) link.ingress(wire("""{"cancel":{"line":$line}}"""))
+        if (heartbeat) {
+            // The heartbeat has no Ready, Cancel or Places effect. The queued Next
+            // must wait for this ordinary ingress reduction to publish that result.
+            link.ingress(wire(""))
+            runCurrent()
+            assertEquals(fence, link.playerCommandFence())
+            assertFalse("Next answered before the heartbeat reduction finished", next.isCompleted)
+        }
+        link.reduced()
+        assertEquals(if (cancelLine) null else true, next.await())
+        assertEquals(if (cancelLine) "Hour One" else "Hour Two", song)
+    }
+
+    @Test
     fun startsTheWorkerOnlyForAReadyLineAndSleepsUntilItsDeadline() = runTest {
         var wanted = false
         var deadline: Long? = null
@@ -170,6 +207,41 @@ class PhoneLinkWakeTest {
         link.ingress(wire("""{"ready":{"line":{"account_generation":2,"line_generation":3},"ready":{"places":[]}}}"""))
         runCurrent()
         assertEquals(listOf("refused: A" to "wren", "refused: B" to "wren", "refused: C" to "gannet"), refused)
+    }
+
+    @Test
+    fun scopedRefusalsUseOnlyTheCurrentAccountGeneration() = runTest {
+        val said = mutableListOf<String>()
+        val refused = mutableListOf<Pair<String, String?>>()
+        val backend = "01".repeat(16)
+        val link = PhoneLink(backgroundScope, { true }, { said += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), """
+                    {"effects":[
+                       {"scoped_refusal":{"generation":5,"say":"Older notice.","refusal":"older"}},
+                       {"scoped_refusal":{"generation":6,"say":"Pocket is busy.","refusal":"Pocket: busy"}}
+                    ]}
+                """.trimIndent())
+            }, refused = { line, person -> refused += line to person })
+        val ready = """{"ready":{"line":{"account_generation":6,"line_generation":2},"ready":{"places":[]}}}"""
+        fun accountOutput(session: String, effect: String = ""): JsonObject =
+            kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), """
+                {"is_signing_in":false,$session"line":{"effects":[$effect]},"link_ready":true}
+            """.trimIndent())
+
+        link.open(1, {}, {})
+        link.ingress(accountOutput("""
+            "app_session":{"scope":{"backend":"$backend","account":7,"generation":6}},
+        """.trimIndent(), ready))
+        runCurrent()
+        link.ingress(wire(""))
+        runCurrent()
+        link.ingress(accountOutput(""))
+        runCurrent()
+        val person = Folders.personOf(KeptAccount("", backend, "7"))
+        assertEquals(listOf("Pocket is busy.", "Pocket is busy."), said)
+        assertEquals(listOf("Pocket: busy" to person, "Pocket: busy" to person), refused)
     }
 
     /** P44: a bridge that leaves its wake due at its own turn, turn after turn (a deadline core

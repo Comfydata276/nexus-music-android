@@ -9,6 +9,7 @@ import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
 import okhttp3.Dispatcher
 import okhttp3.EventListener
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -58,21 +59,25 @@ internal fun nexusHttp(calls: ExecutorService, runner: TaskRunner, sent: AtomicI
             if (!flight.stillWanted()) throw NotWaited()
             sent.incrementAndGet()
             val started = flight.clock?.take()
-            val response = chain.proceed(chain.request())
-            val sample = started?.let { flight.clock?.sample(it, response) }
-            val source = response.body.source()
-            val got = Buffer()
-            flight.reading?.incrementAndGet()
-            try {
-                while (got.size <= flight.most) {
-                    if (source.read(got, flight.most + 1 - got.size) == -1L) break
+            chain.proceed(chain.request()).use { response ->
+                val backend = response.headers.backendStamp()
+                backend?.let(flight.heardBackend)
+                val sample = started?.let { flight.clock?.sample(it, response) }
+                val source = response.body.source()
+                val got = Buffer()
+                flight.reading?.incrementAndGet()
+                try {
+                    while (got.size <= flight.most) {
+                        if (source.read(got, flight.most + 1 - got.size) == -1L) break
+                    }
+                } finally {
+                    flight.reading?.decrementAndGet()
                 }
-            } finally {
-                flight.reading?.decrementAndGet()
+                flight.first = if (got.size > flight.most) Sent.Failed("cut") else {
+                    Sent.Answer(response.code, got.readByteArray(), backend).also { it.clock = sample }
+                }
+                response.newBuilder().body(ByteArray(0).toResponseBody(null)).build()
             }
-            response.close()
-            flight.first = if (got.size > flight.most) Sent.Failed("cut") else Sent.Answer(response.code, got.readByteArray()).also { it.clock = sample }
-            response.newBuilder().body(ByteArray(0).toResponseBody(null)).build()
         }
     sockets?.let { builder.socketFactory(it) }
     // (OkHttp keeps the setter of a client's task runner to itself: see proguard-rules.pro.)
@@ -96,7 +101,13 @@ private fun pool(runner: TaskRunner): ConnectionPool {
 
 /** One ask's request, as the line's interceptor sees it: how many attempts OkHttp made of it,
  *  whether the machine still waits for it (asked at the send), and the first answer, read. */
-internal class Flight(val most: Long, val reading: AtomicInteger?, val clock: SharingClock? = null, val stillWanted: () -> Boolean) {
+internal class Flight(
+    val most: Long,
+    val reading: AtomicInteger?,
+    val clock: SharingClock?,
+    val heardBackend: (String) -> Unit,
+    val stillWanted: () -> Boolean,
+) {
     val attempts = AtomicInteger()
     @Volatile var first: Sent? = null
 }
@@ -110,7 +121,7 @@ internal class NotWaited : IOException("Not waited for.")
 /** What came back from one ask of the backend. */
 sealed interface Sent {
     /** An answer: its status and its body, read whole (what it means is the core's). */
-    class Answer(val status: Int, val body: ByteArray) : Sent {
+    class Answer(val status: Int, val body: ByteArray, val backend: String?) : Sent {
         internal var clock: SharingClock.Sample? = null
     }
 
@@ -122,7 +133,7 @@ sealed interface Sent {
      *  short, or longer than the ask allowed). */
     class Failed(val how: String) : Sent
 
-    /** Not sent at all: the machine no longer waited for it at the send. Nothing is told. */
+    /** No request bytes were written. The driver returns the ask to core. */
     data object Dropped : Sent
 }
 
@@ -132,9 +143,9 @@ sealed interface Sent {
  * whole, to `most` bytes (an answer longer is "cut": never cut to fit and read). `onCall` is
  * handed the call before it is sent, so that it can be cancelled from elsewhere.
  */
-internal fun exchange(http: OkHttpClient, url: HttpUrl, post: Boolean, authorization: String, body: ByteArray, userAgent: String, withinMs: Long, most: Long, reading: AtomicInteger? = null, stillWanted: () -> Boolean = { true }, diagnosticsOff: () -> Boolean = { false }, clock: SharingClock? = null, onCall: (Call) -> Unit = {}): Sent {
+internal fun exchange(http: OkHttpClient, url: HttpUrl, post: Boolean, authorization: String, body: ByteArray, userAgent: String, withinMs: Long, most: Long, reading: AtomicInteger? = null, stillWanted: () -> Boolean = { true }, diagnosticsOff: () -> Boolean = { false }, clock: SharingClock? = null, heardBackend: (String) -> Unit = {}, onCall: (Call) -> Unit = {}): Sent {
     val diagnostics = url.encodedPath == "/nexus/api/diag/send"
-    val flight = Flight(most, reading, clock.takeIf { authorization.isNotEmpty() }) {
+    val flight = Flight(most, reading, clock.takeIf { authorization.isNotEmpty() }, heardBackend) {
         // Check Off after the machine answers. The switch event may have queued behind
         // waits_for, or the person may have switched Off while it was answering.
         stillWanted() && (!diagnostics || !diagnosticsOff())
@@ -182,6 +193,17 @@ internal fun exchange(http: OkHttpClient, url: HttpUrl, post: Boolean, authoriza
             },
         )
     }
+}
+
+/** An absent stamp is a legacy response. Two values or an invalid id are a cut response. */
+internal fun Headers.backendStamp(): String? {
+    val stamps = values("X-Nexus-Backend")
+    if (stamps.isEmpty()) return null
+    val stamp = stamps.singleOrNull()
+    if (stamp == null || stamp.length != 32 || stamp.any { it !in '0'..'9' && it !in 'a'..'f' }) {
+        throw java.net.ProtocolException("Malformed Nexus backend stamp.")
+    }
+    return stamp
 }
 
 private val JSON = "application/json".toMediaType()

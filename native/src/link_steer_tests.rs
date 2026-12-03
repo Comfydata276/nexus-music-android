@@ -132,6 +132,74 @@ fn load(command: &Command) -> ApplyResult {
 }
 
 #[test]
+fn steer_changed_pause_and_play_retry_once_but_next_only_refreshes() {
+    for (press, command, playing) in [
+        (Press::Play(false), Command::Pause, true),
+        (Press::Play(true), Command::Play, false),
+        (Press::Next, Command::Next, true),
+    ] {
+        let mut rig = Rig::new(None);
+        let player = stopped;
+        rig.ask(1, LiveAsk::Look(Want::Brief));
+        let out = rig.turn(1_000, Event::Tick, player(), &no_command, &|| None);
+        let brief = sends(&out).find(|frame| frame.kind == PeerKind::Ask).unwrap();
+        let mut den = LiveState {
+            speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+            busy: false, playing, title: "North Arcade".into(), artist: "Fable".into(),
+            steering: String::new(), can_set_volume: true, full: None, queue: None,
+            can_start: None, intends: None,
+        };
+        rig.dispatch(PeerKind::Answer, brief.nonce, brief.number, den.payload().unwrap());
+        let out = rig.turn(1_025, Event::Ingress, player(), &no_command, &|| None);
+        let row = out.snapshot["rows"][0]["handle"].as_u64().unwrap();
+        let out = rig.turn(1_050, Event::Choose { row }, player(), &no_command, &|| None);
+        let full = sends(&out).find(|frame| frame.kind == PeerKind::Ask).unwrap();
+        den.full = Some(state(9, 1.0, playing, playing, playing).full);
+        rig.dispatch(PeerKind::Answer, full.nonce, full.number, den.payload().unwrap());
+        let out = rig.turn(1_075, Event::Ingress, player(), &no_command, &|| None);
+        let view = out.snapshot["remote"]["handle"].as_u64();
+        assert!(view.is_some());
+        let out = rig.turn(1_100, Event::Press {
+            view, origin: PhoneOrigin::App, input: PhoneInput::Control(press),
+        }, player(), &no_command, &|| None);
+        let sent = sends(&out).find(|frame| matches!(LiveAsk::read(&frame.payload),
+            Some((LiveAsk::Do { command: ref given, .. }, _)) if given == &command)).unwrap();
+
+        let refusal = LiveAnswer::Refused(Why::Changed).payload().unwrap();
+        rig.dispatch(PeerKind::Answer, sent.nonce, sent.number, refusal.clone());
+        let refused = rig.turn(1_125, Event::Ingress, player(), &no_command, &|| None);
+        let look = sends(&refused).find(|frame| matches!(LiveAsk::read(&frame.payload),
+            Some((LiveAsk::Look(Want::Full), _)))).expect("a changed refusal requests a fresh Full");
+
+        den.against.at.generation += 1;
+        rig.dispatch(PeerKind::Answer, look.nonce, look.number, den.payload().unwrap());
+        let updated = rig.turn(1_150, Event::Ingress, player(), &no_command, &|| None);
+        let mut commands = sends(&updated).filter_map(|frame| match LiveAsk::read(&frame.payload) {
+            Some((LiveAsk::Do { command, against }, _)) => Some((frame, command, against)),
+            _ => None,
+        });
+        if command == Command::Next {
+            assert!(commands.next().is_none(), "Next must never resend");
+        } else {
+            let (retry, retried, against) = commands.next().expect("one transport resend after Full");
+            assert_eq!((retried, against), (command, den.against));
+            assert_ne!(sent.nonce, retry.nonce);
+            assert!(commands.next().is_none());
+
+            rig.dispatch(PeerKind::Answer, retry.nonce, retry.number, refusal);
+            let again = rig.turn(1_175, Event::Ingress, player(), &no_command, &|| None);
+            assert!(!sends(&again).any(|frame| matches!(LiveAsk::read(&frame.payload),
+                Some((LiveAsk::Do { .. }, _)))));
+            let scoped = again.effects.iter().find_map(|effect| effect.get("scoped_refusal"))
+                .expect("the second refusal has an account-scoped notice");
+            assert_eq!(scoped["generation"], LINE.account_generation);
+            assert!(scoped["say"].as_str().is_some_and(|said| said.contains("Nothing was done")));
+            assert_eq!(scoped["refusal"], r#"refused: "Den"; decided by the other device; cause changed"#);
+        }
+    }
+}
+
+#[test]
 fn peer_pause_and_incoming_handoff_owe_replies_but_a_local_selection_pause_does_not() {
     let playing = || state(5, 0.0, true, true, true);
     for command in [Command::Pause, Command::Moved] {

@@ -1,5 +1,9 @@
 package org.medianexus.music.nexus
 
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit.MILLISECONDS
+
 /**
  * P44 (C37's review, "what the phone's driver must do"; Windows' M8): **the backstop of a driver's
  * own clock.** Core says when it is to be woken next. A wake at or before the time of the very
@@ -38,5 +42,25 @@ internal class WakeBackstop(private val held: () -> Unit = {}) {
 
     companion object {
         const val HELD_MS = 250L
+    }
+}
+
+/** A deadline belongs to the latest account turn, even when that turn has no line block. */
+internal class WakeTimer(
+    private val worker: ScheduledExecutorService,
+    private val now: () -> Long,
+    heldBack: () -> Unit,
+) {
+    private val backstop = WakeBackstop(heldBack)
+    private var timer: ScheduledFuture<*>? = null
+
+    fun replace(next: Long?, at: Long, wake: (() -> Unit)?) {
+        timer?.cancel(false)
+        if (next == null || wake == null) {
+            timer = null
+            backstop.clear()
+        } else {
+            timer = worker.schedule(wake, backstop.wait(next, at, now()), MILLISECONDS)
+        }
     }
 }

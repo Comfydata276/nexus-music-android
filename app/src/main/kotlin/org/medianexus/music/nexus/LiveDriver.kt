@@ -89,14 +89,16 @@ internal class LiveDriver(
     /** The line client's status as shown, each time it is shown (one-host Settings' line). */
     private val shown: (String) -> Unit = {},
     /** A wake left due was held back (P44): for Diagnostics' own log. */
-    private val heldBack: () -> Unit = {},
+    heldBack: () -> Unit = {},
+    private val wakeAccount: (() -> Unit)? = null,
     private val sameSession: (AppScope) -> Boolean = { true },
     private val pausedServiceExited: () -> Unit = {},
     private val peerPauseChanged: () -> Unit = {},
+    private val wireForTests: ((okio.Socket) -> okio.Socket)? = null,
+    private val reportReceipt: (JsonObject) -> Unit = event,
+    private val beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
 ) {
-    /** The clock's backstop: a wake core leaves due at its own step is driven once at once, then
-     *  held back (P44; see [WakeBackstop]). */
-    private val backstop = WakeBackstop(heldBack)
+    private val wakeTimer = WakeTimer(worker, now, heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
     private data class Policy(
@@ -106,7 +108,6 @@ internal class LiveDriver(
     private var sharingWaiting = false
     private var wasForeground = false
     private var origin: HttpUrl? = null
-    private var timer: ScheduledFuture<*>? = null
     private var pausedServiceCheck: ScheduledFuture<*>? = null
     private var updateSequence = 0L
     private var timerSequence = 0L
@@ -380,13 +381,11 @@ internal class LiveDriver(
         }
         if (update.sequence <= timerSequence) return
         timerSequence = update.sequence
-        timer?.cancel(false)
         val deadline = (line["next_ms"] as? JsonPrimitive)?.longOrNull
-        val scope = configured?.scope
-        if (deadline == null || scope == null) backstop.clear()
-        timer = if (deadline == null || scope == null) null else worker.schedule({
-            event(lineEvent("tick") { put("scope", scope.wire) })
-        }, backstop.wait(deadline, update.at, now()), MILLISECONDS)
+        val wake = wakeAccount ?: configured?.scope?.let { scope ->
+            { event(lineEvent("tick") { put("scope", scope.wire) }) }
+        }
+        wakeTimer.replace(deadline, update.at, wake)
     }
 
     private fun open(effect: JsonObject) {
@@ -447,8 +446,8 @@ internal class LiveDriver(
     }
 
     /** On the writer. A text frame as before; in one-host mode a report grant is written by its
-     * deadline or handed back unwritten, and a written terminal report ("leaving") is said so
-     * that core closes the line at once. A write not finished by its deadline closes the line. */
+     * deadline or handed back unwritten. Every successful report write returns that grant's
+     * permit. A write not finished by its deadline closes the line. */
     private fun write(attempt: Attempt, permit: JsonObject) {
         var report: JsonObject? = null
         var deadline: ScheduledFuture<*>? = null
@@ -474,14 +473,16 @@ internal class LiveDriver(
         val reportPermit = write.obj("permit") ?: return
         when (sent) {
             LiveLine.Sent.NOT_ATTEMPTED -> handBack("not_written", reportPermit)
-            LiveLine.Sent.WRITTEN -> if (write["close_by_ms"].let { it != null && it !is JsonNull }) handBack("written", reportPermit)
+            LiveLine.Sent.WRITTEN -> handBack("written", reportPermit)
             LiveLine.Sent.FAILED -> Unit
         }
     }
 
     private fun handBack(kind: String, permit: JsonObject) {
+        val receipt = hostEvent(kind) { put("permit", permit) }
+        beforeReportReceiptForTests?.invoke(receipt)
         try {
-            worker.execute { event(hostEvent(kind) { put("permit", permit) }) }
+            worker.execute { reportReceipt(receipt) }
         } catch (_: RejectedExecutionException) {
         }
     }
@@ -509,7 +510,7 @@ internal class LiveDriver(
     private class CheckedPermit(val grant: JsonObject?)
 
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
-        val line = LiveLine(this, clock)
+        val line = LiveLine(this, clock, wireForTests)
         val replies = CommandReplies()
         val pausedByPeer = AtomicReference<PausedPlayback?>(null)
 
@@ -552,16 +553,21 @@ internal class LiveDriver(
 
         override fun opened() = read("upgraded")
 
-        override fun opened(sample: SharingClock.Sample?) = read("upgraded", sample)
+        override fun opened(sample: SharingClock.Sample?, backend: String?) = read("upgraded", sample) {
+            backend?.let { put("backend", it) }
+        }
 
         override fun text(text: String) {
             LinkTrace.stamp("line read ${text.length} ${text.take(48).replace('\n', ' ')}")
             read("text") { put("body", text) }
         }
 
-        override fun rejected(status: Int, body: String) = terminal("rejected") {
+        override fun rejected(status: Int, body: String) = rejected(status, body, null)
+
+        override fun rejected(status: Int, body: String, backend: String?) = terminal("rejected") {
             put("status", status)
             put("body", body)
+            backend?.let { put("backend", it) }
         }
 
         override fun malformed() = terminal("malformed")
@@ -667,10 +673,17 @@ internal class LiveDriver(
         active?.line?.cancel()
     }
 
+    /** Socket cancellation unblocks I/O. Keep the account executor available
+     * until the writer has queued the outcome of every transport attempt. */
+    fun finishReportWrites() {
+        writer.shutdown()
+        writer.awaitTermination(Long.MAX_VALUE, SECONDS)
+    }
+
     fun stop() {
         retire()
         watchPausedService(null)
-        timer?.cancel(false)
+        wakeTimer.replace(null, now(), null)
         status.value = null
         reader.shutdownNow()
         writer.shutdownNow()
