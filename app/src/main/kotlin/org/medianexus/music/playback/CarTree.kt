@@ -241,8 +241,7 @@ class CarTree(
             // song keeps its place in it. If it has nothing that plays (it is not there; or
             // it is an old copy, from before the server gave these songs other ids), the
             // downloads' own record, which is always of what is on the phone.
-            val page = kept(spec)
-            return if (page != null && anyPlays(page)) page else here() ?: page
+            return localPage(kept(spec), here)
         }
         if (isUnsure) {
             // What is kept, without waiting; the server is asked behind it, whatever is
@@ -251,15 +250,16 @@ class CarTree(
             // before the server gave its songs other ids), is passed over for the songs on
             // the phone, as it is offline: shown, it was a folder of nothing that would play.
             val page = runCatching { library.later(spec, org.medianexus.music.store.PageCache.FRESH_FOR_MILLIS, again) }.getOrNull()
-            if (page != null && anyPlays(page)) return page
-            here()?.let { return it }
-            if (page != null) return page
+            localPage(page, here)?.let { return it }
             // Nothing of it on the phone: the server it is, once it is known to be there
             // (a few seconds at most); if it turns out not to be, nothing, at once.
             if (settled()) return here()
         }
         return page(spec, part, again)
     }
+
+    private fun <T> localPage(page: T?, here: () -> T?): T? =
+        if (page != null && anyPlays(page)) page else here() ?: page
 
     /** Whether a kept page of songs has any that play with no server (a page of anything
      *  else counts as having). */
@@ -279,7 +279,11 @@ class CarTree(
 
     /** Liked songs: see [first]. Offline with no kept copy, the downloaded ones in their order. */
     private suspend fun likedSongs(part: Boolean, again: (Any?) -> Unit): List<Song> =
-        first(library.liked(), part, again) { DownloadedViews.playlist(downloadsNow(), "liked")?.songs?.takeIf { it.isNotEmpty() }?.let { org.medianexus.music.net.Found(songs = it) } }?.songs.orEmpty()
+        first(library.liked(), part, again, here = ::downloadedLikes)?.songs.orEmpty()
+
+    private fun downloadedLikes(): org.medianexus.music.net.Found? =
+        DownloadedViews.playlist(downloadsNow(), "liked")?.songs?.takeIf { it.isNotEmpty() }
+            ?.let { org.medianexus.music.net.Found(songs = it) }
 
     /** A playlist's songs and its name: see [first]. */
     private suspend fun playlistSongs(id: String, part: Boolean, phoneOnly: Boolean = false, again: (Any?) -> Unit): Pair<List<Song>, String> {
@@ -506,7 +510,11 @@ class CarTree(
      */
     fun stale(asked: Collection<String>, key: String): List<String> {
         val ranges = synchronized(split) { split.remove(key).orEmpty().toList() }
-        return (asked.filter { id -> CarIds.parse(id)?.let(::pageOf) == key } + ranges).distinct()
+        val likesChanged = key == library.liked().key
+        return (asked.filter { id ->
+            val node = CarIds.parse(id)
+            (node == CarNode.Home && likesChanged) || node?.let(::pageOf) == key
+        } + ranges).distinct()
     }
 
     private fun brief(title: String): String = if (title.length <= 24) title else title.take(23).trimEnd() + "…"
@@ -918,8 +926,7 @@ class CarTree(
             // them (the car is told to look again as each lands). It used to wait for all
             // three if any one was not kept.
             val fresh = org.medianexus.music.store.PageCache.FRESH_FOR_MILLIS
-            val l = runCatching { library.later(library.liked(), fresh, again) }.getOrNull()
-                ?: DownloadedViews.playlist(downloadsNow(), "liked")?.songs?.takeIf { it.isNotEmpty() }?.let { org.medianexus.music.net.Found(songs = it) }
+            val l = localPage(runCatching { library.later(library.liked(), fresh, again) }.getOrNull(), ::downloadedLikes)
             val (r, n) = rows.map { runCatching { library.later(it, fresh, again) }.getOrNull() }
             // (With neither row of albums kept, the albums the phone has by itself stand in
             // for them, so the tab is not Liked songs and nothing else.)

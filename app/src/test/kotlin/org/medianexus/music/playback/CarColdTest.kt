@@ -107,6 +107,34 @@ class CarColdTest {
     private fun titles(entries: List<CarEntry>?) = entries!!.map { it.title }
 
     @Test
+    fun likedTileAndPlaylistCountTheSameSongsWhileTheServerIsBeingChecked() = runBlocking {
+        offline = false
+        unsure = true
+        val saved = (10 until 232).map(::song)
+        for (track in saved) {
+            val file = File(catalogue.dir, "${track.id}.flac").apply { writeBytes(ByteArray(4)) }
+            catalogue.add(Downloaded(track, file.name, 4, at = 1, suffix = "flac"))
+        }
+        catalogue.keep(DownloadedList("liked", "Liked songs", songs = saved.map { it.id }))
+        val old = (1_000 until 1_223).map(::song)
+        library.pages.put(library.liked(), org.medianexus.music.net.Found(songs = old))
+        for (order in listOf(org.medianexus.music.net.AlbumList.Recent, org.medianexus.music.net.AlbumList.Newest)) {
+            library.pages.put(library.albums(order, 0, CarTree.HOME_ROW), emptyList())
+        }
+        val car = tree()
+        val inside = car.children(CarNode.Liked)!!
+        val shuffle = inside.single { CarIds.parse(it.id) is CarNode.Shuffle }
+        assertEquals("222 songs", shuffle.subtitle)
+        val tile = car.children(CarNode.Home)!!.single { it.id == "liked" }
+        assertEquals(shuffle.subtitle, tile.subtitle)
+    }
+
+    @Test
+    fun likedPageChangesRefreshTheCountOnTheHomeTile() {
+        assertEquals(listOf("home", "liked"), tree().stale(listOf("home", "liked", "playlists"), library.liked().key))
+    }
+
+    @Test
     fun offlineEveryTabAnswersFromThePhoneWithNoPageKept() {
         val tree = tree()
         // Home: Liked songs (it has something that plays), and the albums that play.
