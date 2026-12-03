@@ -137,6 +137,10 @@ class Probe : Instrumentation() {
             steps(service)
             return
         }
+        if (mode == "order_reconnect") {
+            orderReconnect(service)
+            return
+        }
         if (args.getString("cold") != "false") {
             shell("am force-stop $target")
             SystemClock.sleep(500)
@@ -226,7 +230,7 @@ class Probe : Instrumentation() {
             putInt(ROOT_CHILDREN_LIMIT, 4)
             putInt(ROOT_CHILDREN_SUPPORTED_FLAGS, MediaItem.FLAG_BROWSABLE)
             putInt(MEDIA_ART_SIZE_HINT, 512)
-            putInt(CUSTOM_BROWSER_ACTION_LIMIT, 2)
+            putInt(CUSTOM_BROWSER_ACTION_LIMIT, if (args.getString("mode") == "order_reconnect") 0 else 2)
             if (recent) putBoolean(EXTRA_RECENT, true)
         }
         val connected = CompletableFuture<String>()
@@ -1315,6 +1319,36 @@ class Probe : Instrumentation() {
         val info = context.packageManager.getPackageInfo(context.packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
         val signer = info.signingInfo!!.apkContentsSigners.first().toByteArray()
         return java.security.MessageDigest.getInstance("SHA-256").digest(signer).joinToString("") { "%02x".format(it) }
+    }
+
+    /** Restores an unopened Order choice after reconnecting within the same legacy process. */
+    private fun orderReconnect(service: ComponentName) {
+        val playlist = requireNotNull(args.getString("media_id"))
+        val menu = "order/$playlist"
+        if (!connect(service, "connect", "Connects")) return
+        onMain { controls.playFromMediaId("play/$playlist", null) }
+        if (waitFor { playing() } < 0) {
+            check("order.playing", "Playback keeps the service alive", false, whyNotPlaying())
+            return
+        }
+        fun current(items: List<MediaItem>?) = items?.singleOrNull { it.description.subtitle == "Current" }?.description?.title
+        val choices = children(menu).first
+        val before = current(choices)
+        val unused = choices?.singleOrNull { it.isBrowsable && it.description.title == "Artist" && before != "Artist" }
+        if (before == null || unused == null) {
+            check("order.menu", "The Order menu has a current and an unused choice", false, "current=$before")
+            return
+        }
+        val oldRow = children(playlist).first?.firstOrNull()?.description?.title
+        onMain { browser!!.disconnect() }
+        if (!connect(service, "order.reconnect", "The same legacy process reconnects")) return
+        val stillPlaying = playing()
+        val restored = children(unused.mediaId).first?.firstOrNull()?.description?.title
+        val after = current(children(menu).first)
+        check("order.restore", "The cached choice opens the current playlist without changing it",
+            stillPlaying && oldRow != null && restored == oldRow && before == after,
+            "playing=$stillPlaying, current $before to $after, order row $oldRow to $restored",
+            "playing, $before still Current, $restored")
     }
 
     /**

@@ -294,8 +294,8 @@ class CarTree(
             ?.let { org.medianexus.music.net.Found(songs = it) }
 
     /** A playlist's songs and its name: see [first]. */
-    private suspend fun playlistSongs(id: String, part: Boolean, phoneOnly: Boolean = false, again: (Any?) -> Unit): Pair<List<Song>, String> {
-        val page = first(library.playlist(id), part, again, phoneOnly) {
+    private suspend fun playlistSongs(id: String, part: Boolean, phoneOnly: Boolean = false, reach: Reach = reachNow(), again: (Any?) -> Unit): Pair<List<Song>, String> {
+        val page = first(library.playlist(id), part, again, phoneOnly, reach) {
             DownloadedViews.playlist(downloadsNow(), "playlist:$id")?.takeIf { it.songs.isNotEmpty() }?.let { Playlist(id = id, name = it.list.name, songs = it.songs, songCount = it.songs.size, coverArt = it.list.coverArt) }
         }
         return page?.songs.orEmpty() to page?.name.orEmpty()
@@ -406,7 +406,12 @@ class CarTree(
      * kept copy turns out to differ from the server's, so the car can be asked to look again.
      * Throws `ApiError` when there's no kept copy and the server can't be reached.
      */
-    suspend fun children(node: CarNode, changed: () -> Unit = {}): List<CarEntry>? {
+    suspend fun children(
+        node: CarNode,
+        orderMenu: suspend (ListRef, ListView) -> Pair<ListView, String>? = { _, shown -> shown to java.util.UUID.randomUUID().toString() },
+        changed: () -> Unit = {},
+    ): List<CarEntry>? {
+        if (node is CarNode.Order) return orderChoices(node.list, orderMenu)
         if (node is CarNode.Part) {
             // One range of a long list. The list was looked at with the server when it was
             // opened; its ranges are read from the phone's copy, not fetched again each.
@@ -532,6 +537,13 @@ class CarTree(
         } + ranges).distinct()
     }
 
+    /** Home and Liked songs can both read their count from the playable downloads. */
+    fun likesUsingDownloads(asked: Collection<String>): List<String> {
+        val reach = reachNow()
+        if (reach.sure && !reach.offline) return emptyList()
+        return stale(asked + CarIds.format(CarNode.Home) + CarIds.format(CarNode.Liked), library.liked().key)
+    }
+
     private fun brief(title: String): String = if (title.length <= 24) title else title.take(23).trimEnd() + "…"
 
     private suspend fun listing(node: CarNode, changed: () -> Unit, part: Boolean): Listing? {
@@ -582,7 +594,7 @@ class CarTree(
             CarNode.Liked -> songs(likedSongs(part, again = again), ListRef.Liked)
             // Live stations: nothing to shuffle.
             CarNode.Radio -> songs(stations(part, again), ListRef.Radio).let { Listing(it.body, inside = it.inside) }
-            is CarNode.Album -> songs(albumSongs(node.id, part, again).first, ListRef.Album(node.id))
+            is CarNode.Album -> songs(albumSongs(node.id, part, again = again).first, ListRef.Album(node.id))
             is CarNode.Playlist -> {
                 val (tracks, name) = playlistSongs(node.id, part, again = again)
                 songs(tracks, ListRef.Playlist(node.id), showOrderWhenEmpty = name.isNotEmpty())
@@ -610,8 +622,7 @@ class CarTree(
             is CarNode.DownloadedList -> songs(DownloadedViews.playlist(downloadsNow(), node.key)?.songs.orEmpty(), ListRef.DownloadedList(node.key), offlineOnly = false)
             // (Offline, the songs that play, each named by its place in the whole mix.)
             is CarNode.Mix -> songs(mixOf(node.id)?.songs.orEmpty(), ListRef.Mix(node.id))
-            is CarNode.Order -> orderChoices(node.list)?.let { Listing(it) }
-            is CarNode.Track, is CarNode.Shuffle, is CarNode.PlayAll, is CarNode.Part, is CarNode.OrderChoice -> null
+            is CarNode.Track, is CarNode.Shuffle, is CarNode.PlayAll, is CarNode.Part, is CarNode.Order, is CarNode.OrderChoice -> null
         }
     }
 
@@ -637,9 +648,9 @@ class CarTree(
     /** An album's songs and its name: offline, from the phone ([albumSongsOffline]); not yet
      *  known whether the server is there, the kept page, else what the phone has of the
      *  album (its downloads, anything of it kept), at once; otherwise the page. */
-    private suspend fun albumSongs(id: String, part: Boolean, again: (Any?) -> Unit): Pair<List<Song>, String> {
-        if (isOffline) return albumSongsOffline(id)
-        val page = first(library.album(id), part, again) {
+    private suspend fun albumSongs(id: String, part: Boolean, reach: Reach = reachNow(), again: (Any?) -> Unit): Pair<List<Song>, String> {
+        if (reach.offline) return albumSongsOffline(id)
+        val page = first(library.album(id), part, again, reach = reach) {
             val downloaded = DownloadedViews.album(downloadsNow(), id)
             val songs = downloaded?.songs ?: playable().songs.filter { it.albumId == id }.sortedWith(compareBy({ it.discNumber }, { it.track }))
             if (songs.isEmpty()) null else Album(id = id, name = downloaded?.name ?: songs.first().album, songs = songs, songCount = songs.size)
@@ -702,35 +713,15 @@ class CarTree(
             subtitle = if (choice.sort == current.sort) words.currentOrder else "",
             browsable = true, style = CarStyle.LIST, inside = CarStyle.LIST)
 
-    private data class OrderMenu(val ticket: String, val shown: ListView)
-    private val orderMenus = LinkedHashMap<ListRef, OrderMenu>(16, 0.75f, true)
-
-    private suspend fun orderChoices(list: ListRef): List<CarEntry>? {
-        val key = orderKey(list)?.takeIf { knownOrder(it) } ?: return null
-        val current = view(key)
-        val menu = synchronized(orderMenus) {
-            orderMenus[list]?.takeIf { it.shown == current }
-                ?: OrderMenu(java.util.UUID.randomUUID().toString(), current).also {
-                    orderMenus[list] = it
-                    if (orderMenus.size > 32) orderMenus.remove(orderMenus.keys.first())
-                }
-        }
+    private suspend fun orderChoices(list: ListRef, orderMenu: suspend (ListRef, ListView) -> Pair<ListView, String>?): List<CarEntry>? {
+        val key = knownOrderKey(list) ?: return null
+        val (current, ticket) = orderMenu(list, view(key)) ?: return null
         return (0 until ListView.SORTS).map { sort ->
-            orderChoiceEntry(CarNode.OrderChoice(list, menu.ticket, sort), key, current)
+            orderChoiceEntry(CarNode.OrderChoice(list, ticket, sort), key, current)
         }
     }
 
-    /** An ordinary browse subscription can be repeated. One opening can apply its choice
-     *  once, and a menu overtaken by a phone sort cannot reverse that newer order. */
-    internal suspend fun takeOrder(choice: CarNode.OrderChoice): Pair<String, ListView>? {
-        val key = orderKey(choice.list)?.takeIf { knownOrder(it) } ?: return null
-        return synchronized(orderMenus) {
-            val menu = orderMenus[choice.list] ?: return@synchronized null
-            if (menu.ticket != choice.ticket || menu.shown != view(key)) return@synchronized null
-            orderMenus.remove(choice.list)
-            key to menu.shown.sortedBy(choice.sort)
-        }
-    }
+    internal suspend fun knownOrderKey(list: ListRef): String? = orderKey(list)?.takeIf { knownOrder(it) }
 
     internal fun orderedFolder(list: ListRef): CarNode? = when (list) {
         is ListRef.Playlist -> CarNode.Playlist(list.id)
@@ -1122,8 +1113,8 @@ class CarTree(
      * rather than from the server (which the car used to wait on, the songs on the phone).
      * Null otherwise, and offline (which has its own way: [albumSongsOffline]).
      */
-    private suspend fun downloadedInstead(id: String, with: String? = null): Pair<List<Song>, String>? {
-        if (isOffline || id.isEmpty()) return null
+    private suspend fun downloadedInstead(id: String, with: String? = null, reach: Reach = reachNow()): Pair<List<Song>, String>? {
+        if (reach.offline || id.isEmpty()) return null
         val state = downloadsNow()
         val album = DownloadedViews.album(state, id) ?: return null
         val has = if (with != null) album.songs.any { it.id == with } else album.whole && state.collections.firstOrNull { it.key == "album:$id" }?.songs?.all { s -> album.songs.any { it.id == s } } == true
@@ -1267,13 +1258,16 @@ class CarTree(
             Voice.choose(request, local, lists, genres, exactOnly = true) != VoiceChoice.Nothing ||
                 Voice.choose(request.copy(focus = VoiceRequest.Focus.ANY, query = request.searchWords()), local, lists, genres, exactOnly = true) != VoiceChoice.Nothing
         } || settled().offline))
-        val here = if (offlineNow) playable() else null
+        val searchHere = if (offlineNow) playable() else null
         // Offline, only what is on the phone is looked in.
-        suspend fun find(words: String, limits: SearchLimits) = if (here != null) LocalSearch.find(words, here.songs, limits, likedNow) else library.search.find(words, limits)
-        val found = find(request.searchWords(), SearchLimits(artists = 10, albums = 10, songs = 25))
+        suspend fun find(words: String, limits: SearchLimits, here: Playable?) =
+            if (here != null) LocalSearch.find(words, here.songs, limits, likedNow) else library.search.find(words, limits)
+        val found = find(request.searchWords(), SearchLimits(artists = 10, albums = 10, songs = 25), searchHere)
+        val afterSearch = if (searchHere != null) reach else reachNow()
+        val here = searchHere ?: if (afterSearch.offline) playable() else null
         // (Answered from the phone, the playlists are the phone's too, and so is the list
         // that is then played: nothing waits on a server that has come back meanwhile.)
-        val playlists = runCatching { playlistsKnown(wait = false, phoneOnly = offlineNow) { library.quick(library.playlists()) } }.getOrDefault(emptyList())
+        val playlists = runCatching { playlistsKnown(wait = false, phoneOnly = here != null, reach = afterSearch) { library.quick(library.playlists()) } }.getOrDefault(emptyList())
         val genres = if (request.focus == VoiceRequest.Focus.GENRE || request.focus == VoiceRequest.Focus.ANY) {
             if (here != null) here.songs.filter { it.genre.isNotEmpty() }.map { it.genre }.distinct().map { Genre(name = it) }
             else runCatching { library.quick(library.genres()) }.getOrDefault(emptyList())
@@ -1285,7 +1279,7 @@ class CarTree(
             // The Assistant guessed the kind wrong ("play Slow Rivers" taken for a song when
             // it's an album): any kind will do.
             val any = request.copy(focus = VoiceRequest.Focus.ANY, query = request.searchWords())
-            val more = find(any.searchWords(), SearchLimits(artists = 10, albums = 10, songs = 25))
+            val more = find(any.searchWords(), SearchLimits(artists = 10, albums = 10, songs = 25), here)
             choice = Voice.choose(any, more, playlists, genres)
         }
         val named = Voice.artistNamed(request)
@@ -1295,41 +1289,54 @@ class CarTree(
             // artist's music, if the artist is known; otherwise the words as said, searched
             // as they are.
             val artist = VoiceRequest(query = named, focus = VoiceRequest.Focus.ARTIST, artist = named)
-            choice = Voice.choose(artist, find(named, SearchLimits(artists = 10, albums = 0, songs = 0)), emptyList(), emptyList())
+            choice = Voice.choose(artist, find(named, SearchLimits(artists = 10, albums = 0, songs = 0), here), emptyList(), emptyList())
             if (choice == VoiceChoice.Nothing) {
                 val words = Voice.spoken(request.query).ifBlank { request.searchWords() }
-                choice = Voice.choose(VoiceRequest(query = words), find(words, SearchLimits(artists = 10, albums = 10, songs = 25)), playlists, genres, plain = true)
+                choice = Voice.choose(VoiceRequest(query = words), find(words, SearchLimits(artists = 10, albums = 10, songs = 25), here), playlists, genres, plain = true)
             }
         }
+        // Search and opening the match can be separated by a server response. Take one
+        // observation for opening it, and use it all the way through that branch.
+        val opening = if (here != null) afterSearch else reachNow()
+        val available = here ?: if (opening.offline) playable() else null
+        val phoneOnly = available != null
         return when (choice) {
-            is VoiceChoice.OfAlbum -> if (offlineNow) albumSongsOffline(choice.album.id).let { (songs, name) -> PlayList(songs, 0, name, "album:${choice.album.id}") }
-                else downloadedInstead(choice.album.id)?.let { (songs, name) -> PlayList(songs, 0, name, "album:${choice.album.id}") }
-                    ?: library.quick(library.album(choice.album.id)).let { PlayList(it.songs, 0, it.name, "album:${it.id}") }
+            is VoiceChoice.OfAlbum -> {
+                val (songs, name) = if (phoneOnly) albumSongsOffline(choice.album.id)
+                    else downloadedInstead(choice.album.id, reach = opening)
+                        ?: library.quick(library.album(choice.album.id)).let { it.songs to it.name }
+                PlayList(songs, 0, name, "album:${choice.album.id}")
+            }
             // In the order chosen for it on the phone, as every other start of it (P37 round 2,
             // review MUST 1): it used to play in the server's order.
-            is VoiceChoice.OfPlaylist -> playlistSongs(choice.playlist.id, part = false, phoneOnly = offlineNow) {}.let { (songs, name) ->
+            is VoiceChoice.OfPlaylist -> playlistSongs(choice.playlist.id, part = false, phoneOnly = phoneOnly, reach = opening) {}.let { (songs, name) ->
                 inShownOrder(ListRef.Playlist(choice.playlist.id), songs, -1, PlayList(songs, 0, name.ifEmpty { choice.playlist.name }, "playlist:${choice.playlist.id}"))
             }
             is VoiceChoice.OfSong -> {
                 val song = choice.song
-                val album = if (song.albumId.isEmpty()) null else runCatching { if (offlineNow) albumSongsOffline(song.albumId) else downloadedInstead(song.albumId, song.id) ?: albumSongs(song.albumId, part = false) {} }.getOrNull()
+                val album = if (song.albumId.isEmpty()) null else runCatching {
+                    if (phoneOnly) albumSongsOffline(song.albumId)
+                    else downloadedInstead(song.albumId, song.id, opening) ?: albumSongs(song.albumId, part = false, reach = opening) {}
+                }.getOrNull()
                 val at = album?.first?.indexOfFirst { it.id == song.id } ?: -1
                 if (album != null && at >= 0) PlayList(album.first, at, album.second, "album:${song.albumId}") else PlayList(listOf(song), 0, song.title, "")
             }
-            is VoiceChoice.OfArtist -> if (here != null) {
-                val songs = here.songs.filter { it.artistId == choice.artist.id || it.artists.any { a -> a.id == choice.artist.id } }
-                if (songs.isEmpty()) null else PlayList(songs, 0, choice.artist.name, "artist:${choice.artist.id}", shuffle = true, anyStart = true)
-            } else {
-                val artist = library.quick(library.artist(choice.artist.id))
-                val songs = coroutineScope {
+            is VoiceChoice.OfArtist -> {
+                val artist = if (phoneOnly) choice.artist else library.quick(library.artist(choice.artist.id))
+                // The artist page may itself have taken time. Decide once before opening
+                // any of its albums, just as for an album found by search.
+                val local = available ?: if (reachNow().offline) playable() else null
+                val songs = if (local != null) {
+                    local.songs.filter { it.artistId == artist.id || it.artists.any { credit -> credit.id == artist.id } }
+                } else coroutineScope {
                     artist.albums.take(MOST_ALBUMS_FOR_ARTIST).map { album ->
                         async { runCatching { library.quick(library.album(album.id)).songs }.getOrDefault(emptyList()) }
                     }.awaitAll().flatten()
                 }
-                if (songs.isEmpty()) null else PlayList(songs, 0, artist.name, "artist:${artist.id}", shuffle = true, anyStart = true)
+                if (songs.isEmpty() && local == null) null else PlayList(songs, 0, artist.name, "artist:${artist.id}", shuffle = true, anyStart = true)
             }
             is VoiceChoice.OfGenre -> {
-                val songs = here?.songs?.filter { it.genre.equals(choice.genre, ignoreCase = true) }?.shuffled()?.take(GENRE_SONGS) ?: library.randomSongs(GENRE_SONGS, choice.genre)
+                val songs = available?.songs?.filter { it.genre.equals(choice.genre, ignoreCase = true) }?.shuffled()?.take(GENRE_SONGS) ?: library.randomSongs(GENRE_SONGS, choice.genre)
                 if (songs.isEmpty()) null else PlayList(songs, 0, choice.genre, "genre:${choice.genre}", shuffle = true, anyStart = true)
             }
             VoiceChoice.Nothing -> null

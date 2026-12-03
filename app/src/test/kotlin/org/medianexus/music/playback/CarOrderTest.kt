@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.medianexus.music.Reach
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -24,6 +25,8 @@ import org.medianexus.music.library.Library
 import org.medianexus.music.library.ListOrder
 import org.medianexus.music.library.ListView
 import org.medianexus.music.net.Album
+import org.medianexus.music.net.Artist
+import org.medianexus.music.net.Found
 import org.medianexus.music.net.OfflineSwitch
 import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
@@ -173,9 +176,55 @@ class CarOrderTest {
         val ids = rows.map { it.songId }
         assertEquals(ids, tree.inOrder(list)!!.songs.map { it.id })
         assertEquals(ids, tree.shuffled(list)!!.songs.map { it.id })
-        assertEquals(ids, tree.play(rows[3])!!.songs.map { it.id })
+        val playing = tree.play(rows[3])!!
+        assertEquals(ids, playing.songs.map { it.id })
+        assertEquals(3, playing.start)
         val voice = VoiceRequest(query = "List p9", focus = VoiceRequest.Focus.PLAYLIST, playlist = "List p9")
         assertEquals(ids, tree.forVoice(voice)!!.songs.map { it.id })
+    }
+
+    @Test
+    fun aSpokenAlbumIsNotFetchedIfReachGoesOfflineDuringSearch() = runBlocking {
+        val state = java.util.concurrent.atomic.AtomicReference(Reach())
+        val asked = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val endpoint = request.url.encodedPath.substringAfterLast('/').removeSuffix(".view")
+            asked += endpoint
+            val content = when (endpoint) {
+                "getPlaylists" -> """"playlists":{}"""
+                "getAlbum" -> """"album":{"id":"new","name":"New Album","song":[{"id":"remote","title":"Remote Track"}]}"""
+                "getArtist" -> {
+                    state.set(Reach(unreachable = true))
+                    """"artist":{"id":"ar-new","name":"New Artist","album":[{"id":"new","name":"New Album"}]}"""
+                }
+                else -> error("Unexpected request: $endpoint")
+            }
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(200)
+                .message("OK").body("""{"subsonic-response":{"status":"ok",$content}}""".toResponseBody()).build()
+        }.build()
+        val api = Subsonic("http://127.0.0.1:9", "ada", "sesame", client)
+        val voiceLibrary = Library(api, PageCache(folder.newFolder("voice"), scope, Dispatchers.IO),
+            search = { query, _ ->
+                if (query == "New Artist") Found(artists = listOf(Artist(id = "ar-new", name = "New Artist")))
+                else {
+                    state.set(Reach(unreachable = true))
+                    Found(albums = listOf(Album(id = "new", name = "New Album")))
+                }
+            })
+        val availability = Availability(Catalogue(folder.newFolder("voice-downloads")),
+            KeptIndex(File(folder.root, "voice-kept.json"), scope, Dispatchers.IO),
+            quality = StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
+        val car = CarTree(voiceLibrary, offline = CarOffline(reach = state::get, availability = availability, downloads = { downloads }))
+        val result = car.forVoice(VoiceRequest("New Album", VoiceRequest.Focus.ALBUM, album = "New Album"))
+        assertTrue("the server received $asked", "getAlbum" !in asked)
+        assertTrue(result?.songs.isNullOrEmpty())
+
+        asked.clear()
+        state.set(Reach())
+        val artist = car.forVoice(VoiceRequest("New Artist", VoiceRequest.Focus.ARTIST, artist = "New Artist"))
+        assertTrue("the server received $asked", "getArtist" in asked && "getAlbum" !in asked)
+        assertTrue(artist?.songs.isNullOrEmpty())
     }
 
     @Test
@@ -197,21 +246,33 @@ class CarOrderTest {
     fun aChoiceUsesThePhoneSortOnceAndAnOvertakenMenuCannotChangeIt() = runBlocking {
         val key = "playlist:p9"
         val menu = CarNode.Order(ListRef.Playlist("p9"))
+        var elapsed = 0L
+        val menus = CarOrderMenus { elapsed }
+        val other = CarOrderMenus { elapsed }
+        fun live() = ListView.opening(key, prefs[key])
         suspend fun choice(sort: Int): CarNode.OrderChoice =
-            tree.children(menu)!!.map { CarIds.parse(it.id) as CarNode.OrderChoice }.single { it.sort == sort }
+            tree.children(menu, orderMenu = { list, view -> menus.offer(list, view)?.let { view to it } })!!
+                .map { CarIds.parse(it.id) as CarNode.OrderChoice }.single { it.sort == sort }
         val title = choice(ListView.TITLE)
         assertEquals(title, choice(ListView.TITLE))
-        assertEquals(key to ListView(ListView.TITLE), tree.takeOrder(title))
-        assertNull(tree.takeOrder(title))
+        other.offer(menu.list, live())
+        assertNull(other.take(title, live()))
+        assertEquals(ListView(ListView.TITLE), menus.take(title, live()))
+        assertNull(menus.take(title, live()))
 
         prefs[key] = ListPrefs(sort = ListView.TITLE, sortChosen = true)
         val reverse = choice(ListView.TITLE)
-        assertEquals(key to ListView(ListView.TITLE, descending = true), tree.takeOrder(reverse))
+        assertEquals(ListView(ListView.TITLE, descending = true), menus.take(reverse, live()))
 
         val beforePhoneSort = choice(ListView.ARTIST)
         prefs[key] = ListPrefs(sort = ListView.ALBUM, sortChosen = true)
-        assertNull(tree.takeOrder(beforePhoneSort))
-        assertEquals(key to ListView(ListView.ARTIST), tree.takeOrder(choice(ListView.ARTIST)))
+        assertEquals(listOf(menu.list), menus.changed(live()) { it == menu.list })
+        prefs[key] = ListPrefs(sort = ListView.TITLE, sortChosen = true)
+        assertNull(menus.take(beforePhoneSort, live()))
+        val beforeExpiry = choice(ListView.ARTIST)
+        elapsed = CarOrderMenus.LIFE_MILLIS
+        assertNull(menus.take(beforeExpiry, live()))
+        assertEquals(ListView(ListView.ARTIST), menus.take(choice(ListView.ARTIST), live()))
     }
 
     @Test

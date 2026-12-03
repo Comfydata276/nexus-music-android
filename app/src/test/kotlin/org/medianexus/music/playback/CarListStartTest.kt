@@ -6,7 +6,11 @@ import android.content.pm.PackageInfo
 import android.os.Bundle
 import android.os.Looper
 import androidx.media3.common.MediaItem
+import androidx.media3.session.MediaBrowser
 import androidx.media3.session.MediaController
+import androidx.media3.session.MediaLibraryService.LibraryParams
+import com.google.common.util.concurrent.ListenableFuture
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -16,7 +20,12 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
+import org.medianexus.music.downloads.Downloaded
 import org.medianexus.music.graph
+import org.medianexus.music.library.ListView
+import org.medianexus.music.net.Found
+import org.medianexus.music.net.Song
+import org.medianexus.music.store.ListPrefs
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -38,6 +47,7 @@ class CarListStartTest {
     private lateinit var service: PlaybackService
     private lateinit var inside: PlaybackService.Inside
     private val server = StandInServer()
+    private val browsers = mutableListOf<MediaBrowser>()
 
     private fun songs(prefix: String) = (0 until 4).joinToString(",") { """{"id":"$prefix$it","title":"Song $prefix$it","duration":180}""" }
 
@@ -70,6 +80,8 @@ class CarListStartTest {
 
     @After
     fun stop() {
+        browsers.forEach(MediaBrowser::release)
+        settle()
         service.onDestroy()
         app.graph.settings.update { it.copy(offline = false, lists = emptyMap()) }
         android.provider.Settings.Secure.putString(app.contentResolver, "enabled_notification_listeners", "")
@@ -99,6 +111,91 @@ class CarListStartTest {
     private fun saved(source: String) = app.graph.settings.value.lists[source]
 
     private fun queued(source: String) = until("$source never queued") { inside.player.queue.source == source && inside.exo.playWhenReady }
+
+    private fun <T> answer(future: ListenableFuture<T>): T {
+        until("browser reply") { future.isDone }
+        return future.get()
+    }
+
+    private fun browser(changes: MutableSet<String> = mutableSetOf()): MediaBrowser =
+        answer(MediaBrowser.Builder(app, inside.session.token).setListener(object : MediaBrowser.Listener {
+            override fun onChildrenChanged(browser: MediaBrowser, parentId: String, itemCount: Int, params: LibraryParams?) {
+                changes += parentId
+            }
+        }).buildAsync()).also(browsers::add)
+
+    private fun children(browser: MediaBrowser, id: String): List<MediaItem> =
+        checkNotNull(answer(browser.getChildren(id, 0, 250, null)).value) { id }
+
+    private fun sortFirst(sort: Int) {
+        app.graph.settings.update { it.copy(lists = it.lists + ("playlist:p1" to ListPrefs(sort = sort, sortChosen = true))) }
+        settle()
+    }
+
+    @Test
+    fun aReconnectedBrowserCannotApplyAnUnusedChoiceFromItsPreviousConnection() {
+        car("play/playlist/p1")
+        queued("playlist:p1")
+        sortFirst(ListView.TITLE)
+        val menu = "order/playlist/p1"
+        val first = browser()
+        assertEquals(menu, children(first, "playlist/p1").first().mediaId)
+        val artist = children(first, menu).single { it.mediaMetadata.title == "Artist" }.mediaId
+        first.release()
+        browsers.remove(first)
+        settle()
+        val reconnected = browser()
+        val restored = children(reconnected, artist)
+        assertEquals(ListView.TITLE, saved("playlist:p1")?.sort)
+        assertEquals("Order: by title", restored.first().mediaMetadata.title)
+    }
+
+    @Test
+    fun anOpenOrderMenuHearsPhoneChangesAfterAnotherBrowserFillsTheRecentFolders() {
+        car("play/playlist/p1")
+        queued("playlist:p1")
+        sortFirst(ListView.TITLE)
+        val menu = "order/playlist/p1"
+        val changes = mutableSetOf<String>()
+        val first = browser(changes)
+        answer(first.subscribe(menu, null))
+        assertEquals("Current", children(first, menu).single { it.mediaMetadata.title == "Title" }.mediaMetadata.subtitle)
+        val other = browser()
+        for (n in 1..32) answer(other.getChildren("order/playlist/unknown-$n", 0, 250, null))
+        changes.clear()
+        sortFirst(ListView.ARTIST)
+        until("the open Order menu was not notified") { menu in changes }
+        assertEquals("Current", children(first, menu).single { it.mediaMetadata.title == "Artist" }.mediaMetadata.subtitle)
+    }
+
+    @Test
+    fun removingAPlayableLikeOfflineRefreshesHomeLikedSongsAndItsOpenRange() {
+        val account = checkNotNull(app.graph.accounts.state.value)
+        val downloads = checkNotNull(account.downloads)
+        val songs = listOf(Song(id = "like1", title = "One"), Song(id = "like2", title = "Two"))
+        for (song in songs) {
+            val file = File(account.catalogue.dir, "${song.id}.flac").apply { writeBytes(byteArrayOf(1)) }
+            account.catalogue.add(Downloaded(song, file.name, file.length(), at = 1, suffix = "flac"))
+        }
+        kotlinx.coroutines.runBlocking { account.pages.put(account.library.liked(), Found(songs = songs)) }
+        app.graph.settings.update { it.copy(offline = true) }
+        until("downloads and offline mode") { app.graph.watch.offline && downloads.shown.value.downloaded.size == 2 }
+        val changes = mutableSetOf<String>()
+        val browser = browser(changes)
+        val range = CarIds.format(CarNode.Part(CarNode.Liked, 0, 2))
+        val folders = setOf("home", "liked", range)
+        for (id in folders) {
+            answer(browser.subscribe(id, null))
+            children(browser, id)
+        }
+        assertEquals("2 songs", children(browser, "home").single { it.mediaId == "liked" }.mediaMetadata.subtitle)
+        changes.clear()
+        downloads.remove(listOf("like1"))
+        until("Home was not notified") { "home" in changes }
+        assertEquals("1 song", children(browser, "home").single { it.mediaId == "liked" }.mediaMetadata.subtitle)
+        assertEquals(folders, changes.intersect(folders))
+        assertEquals(listOf("like2"), children(browser, "liked").mapNotNull { (CarIds.parse(it.mediaId) as? CarNode.Track)?.songId })
+    }
 
     @Test
     fun eachRowSavesItsValueForTheListAndItsOtherDevices() {
