@@ -11,6 +11,8 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonArray
@@ -46,9 +48,9 @@ import org.medianexus.music.core.Core
  * made after the app is already usable, by something off every one of those paths, and asks only
  * after that.
  *
- * - **Threads of its own, all of them:** the machine's ("nexus-worker": every call to the core,
- *   every write of what is kept, every thing done), the requests' ("nexus-calls", which also
- *   connect: OkHttp's fast fallback is off), and **its own OkHttp task runner** for its connection
+ * - **Threads of its own, all of them:** the machine's ("nexus-worker": account reductions,
+ *   writes of what is kept and effects), the requests' ("nexus-calls", which connect and grant
+ *   at the first request write), and **its own OkHttp task runner** for its connection
  *   pool ("nexus-okhttp"), where the app's own client uses OkHttp's process-wide one. HTTP/1.1
  *   only. Shared with the rest of the app, and only these: the system's DNS and sockets, OkHttp's
  *   platform (TLS) and Okio's timeout watchdog.
@@ -87,6 +89,7 @@ class Nexus internal constructor(
     beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
     private val lineEventForTests: ((JsonObject) -> Unit)? = null,
     private val accountCallForTests: ((JsonObject) -> Unit)? = null,
+    private val afterHttpPreparedForTests: ((String) -> Unit)? = null,
     private val awake: (() -> Long)? = null,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
@@ -149,7 +152,10 @@ class Nexus internal constructor(
     /** Its HTTP client, once made. (For the tests.) */
     internal val transport: OkHttpClient? get() = http
 
-    /** The machine's number in the core; 0 until it is made. Only touched on [worker]. */
+    /** Serializes account changes with the first physical HTTP write, up to header flush. */
+    private val accountWrite = ReentrantLock()
+
+    /** The machine's number in the core; 0 until it is made. Set on [worker]. */
     private var machine = 0L
 
     /** What is kept, as last put in place. Only touched on [worker]. */
@@ -325,7 +331,9 @@ class Nexus internal constructor(
         // thread waits.)
         Core.warm()
         resumeClock?.resumed()
-        machine = Core.nexusMachine(link = phoneLink != null, oneHost = phoneLink?.oneHost == true)
+        accountWrite.withLock {
+            machine = Core.nexusMachine(link = phoneLink != null, oneHost = phoneLink?.oneHost == true)
+        }
         phoneLink?.open(machine, send = { body ->
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
         }, report = ::hostReport, fault = { line ->
@@ -428,7 +436,7 @@ class Nexus internal constructor(
     }
 
     /** Offline mode was switched on or off. (Told once: the send of an ask may have told it
-     *  first, see [waitsFor].) */
+     *  first, see [prepareHttpWrite].) */
     fun offline(on: Boolean) = onWorker {
         if (machine == 0L || on == toldOffline) return@onWorker
         tellOffline(on)
@@ -588,7 +596,7 @@ class Nexus internal constructor(
         checkResume()
         if (!reportReceipt && criticalKeepFailed) return
         linkReduction {
-            val out = Core.nexusLineEvent(machine, event, lineNow(), given())
+            val out = accountWrite.withLock { Core.nexusLineEvent(machine, event, lineNow(), given()) }
             lineEventForTests?.invoke(event)
             phoneLink?.ingress(out)
             if (!stopped.get() && !criticalKeepFailed) {
@@ -610,7 +618,7 @@ class Nexus internal constructor(
         val line = permit["line"] as? JsonObject ?: return null
         if (line["account_generation"] != app.scope.wire["generation"]) return null
         return linkReduction {
-            val out = Core.nexusLinePermit(machine, permit, lineNow())
+            val out = accountWrite.withLock { Core.nexusLinePermit(machine, permit, lineNow()) }
             phoneLink?.ingress(out)
             (out["line"] as? JsonObject)?.let { line ->
                 live?.let { it.apply(it.receive(line, lineAt)) }
@@ -743,12 +751,12 @@ class Nexus internal constructor(
     }
 
     /**
-     * Lets it go: returns at once. **The machine is stopped** (`{"stop":{}}`: nothing asked for
-     * is acted on afterwards) and its place in the library released; what it is asking is
+     * Stops after any first header write already under way. The machine processes `{"stop":{}}`,
+     * its place in the library is released, and what it is asking is
      * cancelled, its threads ended, and whatever it still brings back dropped.
      */
     fun stop() {
-        if (!stopped.compareAndSet(false, true)) return
+        if (!accountWrite.withLock { stopped.compareAndSet(false, true) }) return
         phoneLink?.shut()
         val closer = {
             live?.cancelSocket()
@@ -764,8 +772,9 @@ class Nexus internal constructor(
                     features.values.forEach { it.continuation.resume(FeatureResult.Stopped) }
                     features.clear()
                     featureResults.clear()
-                    val number = machine
-                    if (number != 0L) {
+                    accountWrite.withLock {
+                        val number = machine
+                        if (number == 0L) return@withLock
                         quiet { Core.nexusCall(buildJsonObject { put("machine", number); put("call", buildJsonObject { put("stop", buildJsonObject {}) }) }) }
                         quiet { Core.nexusCall(buildJsonObject { put("machine", number); put("close", true) }) }
                         machine = 0L
@@ -819,7 +828,9 @@ class Nexus internal constructor(
         if (criticalKeepFailed && !signOut) return
         accountCallForTests?.invoke(envelope)
         linkReduction {
-            val out = Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope); put("offline_here", offlineNow()) })
+            val out = accountWrite.withLock {
+                Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope); put("offline_here", offlineNow()) })
+            }
             phoneLink?.ingress(out)
             applyOut(out, atStart, signOut)
         }
@@ -919,29 +930,45 @@ class Nexus internal constructor(
         }
     }
 
-    /** **Whether the machine still waits for the answer to this ask**: asked on its own thread
-     *  at the send itself (the request's connection made, nothing written yet), and the ask
-     *  dropped unsent if not (C10's contract). Offline switched on or off and not yet told is
-     *  told first, so the answer is never one from before it. */
-    private fun waitsFor(id: JsonPrimitive, request: Long?): Boolean = try {
-        worker.submit<Boolean> {
-            if (machine == 0L || stopped.get() || criticalKeepFailed) return@submit false
+    private data class PreparedHttpWrite(val machine: Long, val feature: FeatureFlight?)
+
+    /** Publish any offline or resume change before the transport reaches its header write. */
+    private fun prepareHttpWrite(request: Long?): PreparedHttpWrite? = try {
+        worker.submit<PreparedHttpWrite?> {
+            if (machine == 0L || stopped.get() || criticalKeepFailed) return@submit null
             checkResume()
-            if (criticalKeepFailed) return@submit false
-            val offlineNow = offlineNow()
-            if (offlineNow != toldOffline) tellOffline(offlineNow)
-            if (request != null) {
-                val flight = features[request] ?: return@submit false
-                if (!flight.continuation.isActive || !flight.allowed() || !canUseFeature(flight.scope)) return@submit false
-            }
+            if (criticalKeepFailed) return@submit null
+            val offline = offlineNow()
+            if (offline != toldOffline) tellOffline(offline)
+            if (offline) return@submit null
+            val feature = if (request == null) null else features[request] ?: return@submit null
+            if (feature != null && (!feature.continuation.isActive || !feature.allowed() || !canUseFeature(feature.scope))) return@submit null
+            PreparedHttpWrite(machine, feature)
+        }.get()
+    } catch (_: Exception) {
+        null
+    }
+
+    /** The transport now owns the first header write and cannot wait for the account worker.
+     * The grant samples core under the same gate all account reductions use. */
+    private fun grantHttpWrite(prepared: PreparedHttpWrite, id: JsonPrimitive): AutoCloseable? {
+        accountWrite.lock()
+        var granted = false
+        try {
+            if (machine != prepared.machine || stopped.get() || criticalKeepFailed || offlineNow()) return null
+            val feature = prepared.feature
+            if (feature != null && (!feature.continuation.isActive || !feature.allowed() ||
+                featureSession.value?.scope != feature.scope)) return null
             val check = buildJsonObject {
-                put("waits_for", buildJsonObject { put("ask", id); put("at_ms", lineNow()) })
+                put("waits_for", buildJsonObject { put("ask", id); put("at_ms", elapsed()) })
             }
             accountCallForTests?.invoke(check)
-            (Core.nexusCall(buildJsonObject { put("machine", machine); put("call", check) })["waits"] as? JsonPrimitive)?.booleanOrNull == true
-        }.get()
-    } catch (e: Exception) {
-        false
+            val answer = Core.nexusCall(buildJsonObject { put("machine", machine); put("call", check) })
+            granted = (answer["waits"] as? JsonPrimitive)?.booleanOrNull == true
+            return if (granted) AutoCloseable { accountWrite.unlock() } else null
+        } finally {
+            if (!granted) accountWrite.unlock()
+        }
     }
 
     private fun given(): JsonObject {
@@ -960,7 +987,7 @@ class Nexus internal constructor(
 
     private fun keepFailed(what: String) {
         writeFailed(what)
-        criticalKeepFailed = true
+        accountWrite.withLock { criticalKeepFailed = true }
         side.notKept()
         showKeepFailure(showing.value ?: NexusShown.of(JsonObject(emptyMap())))
     }
@@ -1238,10 +1265,16 @@ class Nexus internal constructor(
         val client = backendHttp()
         calling.incrementAndGet()
         val key = id.content
+        var prepared: PreparedHttpWrite? = null
         val sent = try {
             exchange(
                 client, url, post, authorization, body, userAgent, within, most, reading,
-                stillWanted = { waitsFor(id, request) },
+                stillWanted = {
+                    prepared = prepareHttpWrite(request)
+                    if (prepared != null) afterHttpPreparedForTests?.invoke(url.encodedPath)
+                    prepared != null
+                },
+                grantWrite = { prepared?.let { grantHttpWrite(it, id) } },
                 diagnosticsOff = { recording?.diagnostics?.explicitlyOff == true },
                 clock = clock.takeIf { request != null },
                 heardBackend = { stamp ->

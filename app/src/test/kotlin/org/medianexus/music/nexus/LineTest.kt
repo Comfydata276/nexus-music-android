@@ -68,6 +68,32 @@ class LineTest {
     }
 
     @Test
+    fun anAccountChangeAfterTheGrantAndBeforeRequestHeadersWritesNothing() {
+        val allowed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val afterGrant = http.newBuilder().addNetworkInterceptor { chain ->
+            allowed.set(false)
+            chain.proceed(chain.request())
+        }.build()
+        server.enqueue(MockResponse.Builder().body("{}").build())
+        val result = exchange(afterGrant, url, false, "", ByteArray(0), "test", 10_000, 4096,
+            stillWanted = allowed::get, grantWrite = { if (allowed.get()) AutoCloseable {} else null })
+        assertEquals(Sent.Dropped, result)
+        assertEquals(0, server.requestCount)
+        assertEquals(0, sent.get())
+    }
+
+    @Test
+    fun thePermitRemainsHeldUntilTheHeadersReachTheSocket() {
+        var request: mockwebserver3.RecordedRequest? = null
+        server.enqueue(MockResponse.Builder().body("{}").build())
+        val result = exchange(http, url, false, "", ByteArray(0), "test", 10_000, 4096,
+            grantWrite = { AutoCloseable { request = server.takeRequest(3, java.util.concurrent.TimeUnit.SECONDS) } })
+        assertTrue(result is Sent.Answer)
+        assertEquals("GET", request?.method)
+        assertEquals(1, sent.get())
+    }
+
+    @Test
     fun diagnosticsOffDropsAnUploadWaitingForTheMachineAtTheSend() {
         val root = java.nio.file.Files.createTempDirectory("diagnostics-send").toFile()
         val diagnostics = CleanDiagnostics(root, "test", System::currentTimeMillis, { JournalLoss() }) { }

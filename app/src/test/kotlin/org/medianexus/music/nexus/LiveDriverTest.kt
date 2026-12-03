@@ -66,6 +66,8 @@ class LiveDriverTest {
     private val askChecks = java.util.concurrent.ConcurrentLinkedQueue<JsonObject>()
     private val accountBoundaries = LinkedBlockingQueue<String>()
     private val droppedAsks = LinkedBlockingQueue<JsonObject>()
+    private val preparedPasswordWrite = AtomicReference<CountDownLatch?>()
+    private val continuePasswordWrite = CountDownLatch(1)
     private val asleep = java.util.concurrent.atomic.AtomicLong()
     private val started = System.nanoTime()
     private fun elapsed() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
@@ -189,6 +191,31 @@ class LiveDriverTest {
         } finally {
             Nexus.beforeAsk = null
         }
+    }
+
+    @Test
+    fun offlineReductionDropsAPasswordPostParkedBeforeItsFirstWrite() {
+        begin(enabled = false)
+        val parked = CountDownLatch(1)
+        preparedPasswordWrite.set(parked)
+        try {
+            driver.press(buildJsonObject {
+                put("change_password", buildJsonObject {
+                    put("current", "a made-up test password")
+                    put("new", "Another made-up password")
+                    put("again", "Another made-up password")
+                })
+            })
+            assertTrue("POST never reached the connected transport", parked.await(5, TimeUnit.SECONDS))
+            offlineMode = true
+            driver.offline(true)
+            driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        } finally {
+            continuePasswordWrite.countDown()
+        }
+        val dropped = droppedAsks.poll(5, TimeUnit.SECONDS)
+        assertTrue("no ask_cancelled reached core", dropped?.long("ask") != null)
+        assertTrue(backend.asked.none { it == "POST /nexus/api/change-password" })
     }
 
     @Test
@@ -1528,6 +1555,12 @@ class LiveDriverTest {
                     ?.get("permit")?.jsonObject?.let(writtenToCore::add)
             },
             awake = if (watchResume) ({ elapsed() - asleep.get() }) else null,
+            afterHttpPreparedForTests = { path ->
+                if (path == "/nexus/api/change-password") preparedPasswordWrite.getAndSet(null)?.let { parked ->
+                    parked.countDown()
+                    check(continuePasswordWrite.await(5, TimeUnit.SECONDS)) { "Test did not release the connected POST" }
+                }
+            },
             accountCallForTests = { call ->
                 (call["waits_for"] as? JsonObject)?.let(askChecks::add)
                 val event = (call["happened"] as? JsonObject)?.get("event") as? JsonObject

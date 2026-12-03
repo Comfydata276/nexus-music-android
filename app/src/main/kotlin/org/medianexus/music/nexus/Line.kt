@@ -3,6 +3,7 @@ package org.medianexus.music.nexus
 import java.io.IOException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -47,9 +48,11 @@ internal fun nexusHttp(calls: ExecutorService, runner: TaskRunner, sent: AtomicI
         .connectTimeout(Nexus.CONNECT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(Nexus.READ_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(Nexus.READ_SECONDS, TimeUnit.SECONDS)
-        // **One ask is one request on the wire, and the machine is asked at the send itself.**
-        // Here, with the connection made and before a byte of the request is written: still
-        // waited for (`waits_for`), or dropped unsent. OkHttp sends a follow-up of its own for
+        .eventListenerFactory { call ->
+            call.request().tag(Flight::class.java)?.let { FirstHeaders(it, sent) } ?: EventListener.NONE
+        }
+        // One ask is one request on the wire. With the connection made, prepare the
+        // account before FirstHeaders acquires the write permit. OkHttp sends a follow-up for
         // some answers whatever is switched off (a 503 with "Retry-After: 0", a 408, a 421, a
         // 401's authenticator): the first answer is read here, whole and bounded, and a second
         // attempt is never written: the first answer is what the ask is given.
@@ -57,12 +60,10 @@ internal fun nexusHttp(calls: ExecutorService, runner: TaskRunner, sent: AtomicI
             val flight = chain.request().tag(Flight::class.java) ?: return@addNetworkInterceptor chain.proceed(chain.request())
             if (flight.attempts.incrementAndGet() > 1) throw FollowedUp()
             if (!flight.stillWanted()) throw NotWaited()
-            sent.incrementAndGet()
-            val started = flight.clock?.take()
             chain.proceed(chain.request()).use { response ->
                 val backend = response.headers.backendStamp()
                 backend?.let(flight.heardBackend)
-                val sample = started?.let { flight.clock?.sample(it, response) }
+                val sample = flight.started?.let { flight.clock?.sample(it, response) }
                 val source = response.body.source()
                 val got = Buffer()
                 flight.reading?.incrementAndGet()
@@ -101,15 +102,76 @@ private fun pool(runner: TaskRunner): ConnectionPool {
 
 /** One ask's request, as the line's interceptor sees it: how many attempts OkHttp made of it,
  *  whether the machine still waits for it (asked at the send), and the first answer, read. */
-internal class Flight(
+private class Flight(
     val most: Long,
     val reading: AtomicInteger?,
     val clock: SharingClock?,
     val heardBackend: (String) -> Unit,
     val stillWanted: () -> Boolean,
+    val grantWrite: (() -> AutoCloseable?)?,
+    val diagnosticsOn: () -> Boolean,
 ) {
     val attempts = AtomicInteger()
+    val opened = AtomicBoolean()
+    val secure = AtomicBoolean()
+    var started: SharingClock.Moment? = null
+    var writePermit: AutoCloseable? = null
+    var droppedBeforeHeaders = false
+        private set
     @Volatile var first: Sent? = null
+
+    fun dropBeforeHeaders(call: Call): Nothing {
+        droppedBeforeHeaders = true
+        // The HTTP codec can look for an early response after a header failure.
+        // Close this attempt so an unsent request never waits for that response.
+        call.cancel()
+        throw NotWaited()
+    }
+
+    fun releaseWrite() {
+        val permit = writePermit
+        writePermit = null
+        permit?.close()
+    }
+}
+
+private class FirstHeaders(private val flight: Flight, private val sent: AtomicInteger) : EventListener() {
+    override fun connectEnd(call: Call, inetSocketAddress: java.net.InetSocketAddress, proxy: java.net.Proxy, protocol: Protocol?) = flight.opened.set(true)
+    override fun secureConnectStart(call: Call) = flight.opened.set(true)
+    override fun secureConnectEnd(call: Call, handshake: okhttp3.Handshake?) = flight.secure.set(true)
+    override fun connectionAcquired(call: Call, connection: okhttp3.Connection) {
+        flight.opened.set(true)
+        flight.secure.set(true)
+    }
+
+    override fun requestHeadersStart(call: Call) {
+        if (!flight.diagnosticsOn()) flight.dropBeforeHeaders(call)
+        val grant = flight.grantWrite
+        if (grant != null) flight.writePermit = grant() ?: flight.dropBeforeHeaders(call)
+        if (!flight.diagnosticsOn()) flight.dropBeforeHeaders(call)
+        flight.started = flight.clock?.take()
+        sent.incrementAndGet()
+    }
+
+    override fun requestHeadersEnd(call: Call, request: Request) {
+        try {
+            // This hook runs after header encoding, which can leave all bytes in Okio.
+            // Flush that exact HTTP/1.1 exchange while the account permit is held.
+            flushHeaders(call)
+        } finally {
+            flight.releaseWrite()
+        }
+    }
+
+    override fun requestFailed(call: Call, ioe: IOException) = flight.releaseWrite()
+}
+
+@OptIn(okhttp3.internal.OkHttpInternalApi::class)
+@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+private fun flushHeaders(call: Call) {
+    val exchange = (call as? okhttp3.internal.connection.RealCall)?.interceptorScopedExchange
+        ?: throw IOException("No active HTTP exchange.")
+    exchange.flushRequest()
 }
 
 /** OkHttp would have sent the ask a second time: it is given the first answer instead. */
@@ -143,24 +205,28 @@ sealed interface Sent {
  * whole, to `most` bytes (an answer longer is "cut": never cut to fit and read). `onCall` is
  * handed the call before it is sent, so that it can be cancelled from elsewhere.
  */
-internal fun exchange(http: OkHttpClient, url: HttpUrl, post: Boolean, authorization: String, body: ByteArray, userAgent: String, withinMs: Long, most: Long, reading: AtomicInteger? = null, stillWanted: () -> Boolean = { true }, diagnosticsOff: () -> Boolean = { false }, clock: SharingClock? = null, heardBackend: (String) -> Unit = {}, onCall: (Call) -> Unit = {}): Sent {
+internal fun exchange(
+    http: OkHttpClient,
+    url: HttpUrl,
+    post: Boolean,
+    authorization: String,
+    body: ByteArray,
+    userAgent: String,
+    withinMs: Long,
+    most: Long,
+    reading: AtomicInteger? = null,
+    stillWanted: () -> Boolean = { true },
+    diagnosticsOff: () -> Boolean = { false },
+    clock: SharingClock? = null,
+    heardBackend: (String) -> Unit = {},
+    grantWrite: (() -> AutoCloseable?)? = null,
+    onCall: (Call) -> Unit = {},
+): Sent {
     val diagnostics = url.encodedPath == "/nexus/api/diag/send"
-    val flight = Flight(most, reading, clock.takeIf { authorization.isNotEmpty() }, heardBackend) {
-        // Check Off after the machine answers. The switch event may have queued behind
-        // waits_for, or the person may have switched Off while it was answering.
-        stillWanted() && (!diagnostics || !diagnosticsOff())
-    }
-    val opened = java.util.concurrent.atomic.AtomicBoolean()
-    val secure = java.util.concurrent.atomic.AtomicBoolean()
-    val watching = http.newBuilder().eventListener(object : EventListener() {
-        override fun connectEnd(call: Call, inetSocketAddress: java.net.InetSocketAddress, proxy: java.net.Proxy, protocol: Protocol?) = opened.set(true)
-        override fun secureConnectStart(call: Call) = opened.set(true)
-        override fun secureConnectEnd(call: Call, handshake: okhttp3.Handshake?) = secure.set(true)
-        override fun connectionAcquired(call: Call, connection: okhttp3.Connection) {
-            opened.set(true)
-            secure.set(true)
-        }
-    }).callTimeout(withinMs, TimeUnit.MILLISECONDS).apply {
+    val diagnosticsOn = { !diagnostics || !diagnosticsOff() }
+    val flight = Flight(most, reading, clock.takeIf { authorization.isNotEmpty() }, heardBackend,
+        { stillWanted() && diagnosticsOn() }, grantWrite, diagnosticsOn)
+    val watching = http.newBuilder().callTimeout(withinMs, TimeUnit.MILLISECONDS).apply {
         // (A test that holds a request for its whole length gives it that long between bytes too.)
         if (withinMs > Nexus.READ_SECONDS * 1000) readTimeout(withinMs, TimeUnit.MILLISECONDS)
     }.build()
@@ -182,16 +248,20 @@ internal fun exchange(http: OkHttpClient, url: HttpUrl, post: Boolean, authoriza
     } catch (e: NotWaited) {
         Sent.Dropped
     } catch (e: IOException) {
+        // OkHttp can wrap a denial from its header callback as an exchange failure.
+        if (flight.droppedBeforeHeaders) return Sent.Dropped
         // OkHttp went to send it again: the first answer is the ask's.
         flight.first?.let { if (flight.attempts.get() > 1) return it }
         Sent.Failed(
             when {
-                secure.get() -> if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) "timeout" else "cut"
-                opened.get() -> "secure"
+                flight.secure.get() -> if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) "timeout" else "cut"
+                flight.opened.get() -> "secure"
                 e is java.net.UnknownHostException -> "name"
                 else -> "connect"
             },
         )
+    } finally {
+        flight.releaseWrite()
     }
 }
 
