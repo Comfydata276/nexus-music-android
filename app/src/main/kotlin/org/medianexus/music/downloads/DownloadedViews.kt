@@ -78,7 +78,8 @@ object DownloadedViews {
     const val SOURCE = "downloads"
 
     /** Every downloaded song, the most lately downloaded first (as Windows' Downloads page). */
-    fun songs(state: DownloadsState): List<Song> = state.downloaded.values.sortedByDescending { it.at }.map { it.song }
+    fun songs(state: DownloadsState): List<Song> =
+        state.overview?.songs ?: state.downloaded.values.sortedByDescending { it.at }.map { it.song }
 
     /** What to keep of a list downloaded whole, from a kept page of it that has just changed:
      *  the list as it now is, and its songs. Null if the page isn't one of those. */

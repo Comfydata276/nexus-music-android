@@ -1,20 +1,9 @@
 package org.medianexus.music.ui.downloads
 
+import org.medianexus.music.downloads.DownloadedGroup
 import org.medianexus.music.downloads.DownloadedViews
 import org.medianexus.music.downloads.DownloadsState
 import org.medianexus.music.net.Song
-
-/** An album or a list downloaded whole, as the Downloads page lists it: what it is, and how
- *  much of it is on the phone. `list` is what opens it (see `Route.Downloaded`). */
-data class DownloadedGroup(
-    val list: String,
-    val title: String,
-    val by: String,
-    val cover: String,
-    val songs: Int,
-    val bytes: Long,
-    val liked: Boolean = false,
-)
 
 /**
  * What the Downloads page shows of what is downloaded, grouped as the car's Downloads tab
@@ -32,6 +21,16 @@ data class DownloadsView(
 ) {
     companion object {
         fun of(state: DownloadsState, likedName: String): DownloadsView {
+            state.overview?.let { overview ->
+                val playlists = object : AbstractList<DownloadedGroup>() {
+                    override val size: Int get() = overview.playlists.size
+                    override fun get(index: Int): DownloadedGroup {
+                        val row = overview.playlists[index]
+                        return if (row.liked) row.copy(title = likedName) else row
+                    }
+                }
+                return DownloadsView(playlists, overview.albums, overview.songs, state.bytes)
+            }
             fun bytesOf(songs: List<Song>) = songs.sumOf { state.downloaded[it.id]?.bytes ?: 0L }
             val playlists = DownloadedViews.playlists(state).filter { it.songs.isNotEmpty() }.map { list ->
                 val liked = list.list.key == "liked"

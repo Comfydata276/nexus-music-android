@@ -338,6 +338,7 @@
         <item quantity="other">%1$s and %2$d other songs</item>
     </plurals>
     <string name="retry_failed">Retry failed</string>
+    <string name="nothing_left_to_retry">No failed downloads to retry</string>
     <string name="cancel_all">Cancel all</string>
     <string name="nothing_downloaded">Nothing downloaded</string>
     <string name="downloads_empty">Songs you download are kept here, ready to play even when your server can\'t be reached. Use the download button on an album or playlist, or a song\'s menu.</string>
