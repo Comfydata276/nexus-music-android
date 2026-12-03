@@ -813,6 +813,80 @@ object Core {
     /** The same, run as something that is seen through once the library says so. */
     internal fun wireProbeSeenThrough(probe: Probe): CoreHttp.Begun<Outcome<Probed>> = CoreHttp.seeingThrough(probing(probe))
 
+    // ---- The app's own updater (update/): the core's `update::Offers`, one per updater ----
+    //
+    // The offer, the checks and the download as one, as the Windows app runs them: which
+    // offer may be downloaded, whether a finished download may be installed, a check that
+    // began before a change of channel dropped. Each updater holds one under a number
+    // (`native/src/update.rs`); an offer is handed out as its place there, and handed back so.
+
+    /** An offer as the core made it: its place (`id`), version and whether it is a beta. */
+    @Serializable
+    data class UpdateOffer(val id: Int, val version: List<Int>, val beta: Boolean)
+
+    @Serializable
+    data class UpdateFound(val version: List<Int>, val beta: Boolean)
+
+    @Serializable
+    internal class UpdateOffersIn(val updater: Long, val call: String, val ticket: Long = 0, val found: UpdateFound? = null, val beta: Boolean = false, val offer: Int = 0)
+
+    /** Each question's answer in the field named for it; `offer` and `busy` as they stand
+     *  after it. */
+    @Serializable
+    data class UpdateOffersOut(
+        val ticket: Long? = null,
+        val answered: String? = null,
+        val new: Boolean? = null,
+        val withdrew: Boolean? = null,
+        val allowed: Boolean? = null,
+        /** `start_download`: present (null when none may start) only for that question. */
+        val started: UpdateOffer? = null,
+        val downloaded: String? = null,
+        val heldBusy: Boolean? = null,
+        val offer: UpdateOffer? = null,
+        val busy: Boolean = false,
+    )
+
+    /** A debug build's stand-in for GitHub's three origins (`update/Updates.kt`). */
+    @Serializable
+    data class UpdateStandIn(val api: String, val site: String, val assets: List<String>)
+
+    @Serializable
+    data class UpdateAsset(val name: String, val url: String, val size: Long, val digest: String? = null)
+
+    @Serializable
+    data class UpdateListed(val tag: String, val prerelease: Boolean, val draft: Boolean, val assets: List<UpdateAsset>, val page: String)
+
+    @Serializable
+    internal class UpdateRulesIn(
+        val standIn: UpdateStandIn?, val call: String, val beta: Boolean = false, val leg: String = "", val address: String = "",
+        val current: String = "", val location: String = "", val followed: Int = 0, val listed: List<UpdateListed> = emptyList(),
+        val installed: String = "", val version: List<Int>? = null,
+    )
+
+    @Serializable
+    data class UpdateChosen(val index: Int, val version: List<Int>, val beta: Boolean, val asset: Int? = null)
+
+    @Serializable
+    data class UpdateRulesOut(val address: String? = null, val chosen: UpdateChosen? = null, val code: Long? = null)
+
+    /** `nexus_core::update`'s rules for the phone's project (`update::ANDROID`, or a debug
+     *  build's stand-in for GitHub's origins), asked one question (`native/src/update.rs`). */
+    internal fun updateRules(given: UpdateRulesIn): UpdateRulesOut = across(given, UpdateRulesIn.serializer(), UpdateRulesOut.serializer(), ::updateRules)
+
+    internal fun updateOpen(): Long = across(true, Boolean.serializer(), Long.serializer(), ::updateOpen)
+
+    internal fun updateClose(updater: Long) {
+        across(updater, Long.serializer(), Boolean.serializer(), ::updateClose)
+    }
+
+    internal fun updateOffers(given: UpdateOffersIn): UpdateOffersOut = across(given, UpdateOffersIn.serializer(), UpdateOffersOut.serializer(), ::updateOffers)
+
+    @JvmStatic private external fun updateRules(input: ByteArray): ByteArray?
+    @JvmStatic private external fun updateOpen(input: ByteArray): ByteArray?
+    @JvmStatic private external fun updateClose(input: ByteArray): ByteArray?
+    @JvmStatic private external fun updateOffers(input: ByteArray): ByteArray?
+
     @JvmStatic private external fun wire(wire: Any)
     @JvmStatic private external fun say(input: ByteArray): ByteArray?
     @JvmStatic private external fun addArtist(input: ByteArray): ByteArray?

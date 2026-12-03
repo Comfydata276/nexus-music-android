@@ -34,7 +34,7 @@ class CarConnectionReadTest {
         override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) = 0
 
         companion object {
-            @Volatile var answer: Int? = 0
+            @Volatile var answer: Any? = 0
             @Volatile var asked = 0
         }
     }
@@ -56,6 +56,53 @@ class CarConnectionReadTest {
         auto(owner = "org.example.impostor")
         Auto.answer = CarPresence.PROJECTION
         org.junit.Assert.assertNull(CarPresence.read(app))
+    }
+
+    /** For the updater (review of P41, round 2, M2): no Android Auto is "absent", which is not
+     *  in the car; one that cannot be read is "unreadable", which is never "not connected". */
+    @Test
+    fun forTheUpdaterNoAndroidAutoIsAbsent() {
+        assertEquals(CarPresence.Reading.Absent, CarPresence.ask(app))
+    }
+
+    @Test
+    fun forTheUpdaterAnImpostorIsAbsent() {
+        auto(owner = "org.example.impostor")
+        Auto.answer = CarPresence.PROJECTION
+        assertEquals(CarPresence.Reading.Absent, CarPresence.ask(app))
+    }
+
+    @Test
+    fun forTheUpdaterAndroidAutosAnswerOrUnreadableNeverNotConnected() {
+        auto()
+        Auto.answer = CarPresence.PROJECTION
+        assertEquals(CarPresence.Reading.Answer(CarPresence.PROJECTION), CarPresence.ask(app))
+        Auto.answer = CarPresence.NOT_CONNECTED
+        assertEquals(CarPresence.Reading.Answer(CarPresence.NOT_CONNECTED), CarPresence.ask(app))
+        for (unreadable in listOf(null, -1, -2)) {
+            Auto.answer = unreadable
+            assertEquals("$unreadable", CarPresence.Reading.Unreadable, CarPresence.ask(app))
+        }
+        Auto.answer = 0
+    }
+
+    @Test
+    fun invalidConnectionStateIsUnreadable() {
+        auto()
+        for (invalid in listOf(19, 1L shl 32, "unknown", 0.5)) {
+            Auto.answer = invalid
+            assertEquals("$invalid", CarPresence.Reading.Unreadable, CarPresence.ask(app))
+        }
+        Auto.answer = 0
+    }
+
+    @Test
+    fun installedAndroidAutoWithMissingAuthorityIsUnreadable() {
+        shadowOf(app.packageManager).installPackage(android.content.pm.PackageInfo().apply {
+            packageName = CarPresence.ANDROID_AUTO
+            applicationInfo = android.content.pm.ApplicationInfo().apply { packageName = CarPresence.ANDROID_AUTO }
+        })
+        assertEquals(CarPresence.Reading.Unreadable, CarPresence.ask(app))
     }
 
     @Test

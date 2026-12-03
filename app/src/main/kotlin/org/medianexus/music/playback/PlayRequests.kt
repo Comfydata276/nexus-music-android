@@ -26,7 +26,10 @@ package org.medianexus.music.playback
 class PlayRequests<C : Any> {
     /** One request: who sent it, and the number of the start it is (null for "carry on",
      *  which is not a start: it overtakes nothing, and gives way to any). */
-    class Request<C : Any>(val from: C, val start: Long?)
+    class Request<C : Any>(val from: C, val start: Long?) {
+        @Volatile var preparing = true
+            internal set
+    }
 
     private val working = HashSet<Request<C>>()
     private val dropped = HashSet<C>()
@@ -41,6 +44,7 @@ class PlayRequests<C : Any> {
     /** The request has been handed to the session, or has failed: nothing more is being
      *  looked up for it. */
     fun end(request: Request<C>) {
+        request.preparing = false
         working.remove(request)
     }
 

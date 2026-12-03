@@ -12,7 +12,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * The JVM tests' guard (2 Dec 2026): no test may reach the network. Every name but
+ * The JVM tests' guard (P41, 2 Dec 2026): no test may reach the network. Every name but
  * localhost is refused here, before any connection, and written down with the app's and the
  * tests' frames that asked; the Gradle test task then fails, naming them (app/build.gradle.kts).
  * Never in the app: it is on the unit tests' classpath alone.

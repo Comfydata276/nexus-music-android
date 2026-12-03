@@ -10,4 +10,17 @@
             <certificates src="user" />
         </trust-anchors>
     </base-config>
+    <!-- GitHub, where the app's updates come from (update/): the phone's own certificate
+         authorities only, never one added to the phone, so that nobody who has had a
+         certificate authority installed on it can forge the list of releases. (A file still
+         has to carry this app's signing certificate to be installed: update/Verdict.kt.) -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">github.com</domain>
+        <domain includeSubdomains="false">api.github.com</domain>
+        <domain includeSubdomains="false">release-assets.githubusercontent.com</domain>
+        <domain includeSubdomains="false">objects.githubusercontent.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>

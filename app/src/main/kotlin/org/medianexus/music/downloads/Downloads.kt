@@ -1130,7 +1130,9 @@ class Downloads(
             occupied = occupied,
             hasRemovableFiles = hasRemovableFiles,
         )
-        now.value = next
+        // (Under the updater's gate: its last look sees a download begin, or its commit came
+        // first. Media3 may have begun the bytes a moment before this is told.)
+        org.medianexus.music.update.InstallGate.app.locked { now.value = next }
         // Offline by hand, nothing is to be done until it is switched off.
         keeper(active.isNotEmpty() && !reach.value.manual, settings.value.downloadWifiOnly)
         wantsUnmetered(active.isNotEmpty())

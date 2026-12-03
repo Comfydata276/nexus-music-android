@@ -83,7 +83,11 @@ class MainActivity : ComponentActivity() {
         graph.checkIfDown()
         // And what the person's other devices have changed meanwhile is picked up, now and
         // every quarter of a minute while the screens stay in front (see Graph.front).
-        graph.front.value = true
+        // (Under the updater's gate: its last look sees the screens come to the front, or its
+        // commit came first.)
+        org.medianexus.music.update.InstallGate.app.locked { graph.front.value = true }
+        // A check if the last was six hours ago or more (update/Updater.kt).
+        graph.updates?.inFront()
         graph.accounts.state.value?.downloads?.let { downloads ->
             downloads.stoppedByAndroid(false)
             downloads.refresh()
@@ -109,6 +113,8 @@ class MainActivity : ComponentActivity() {
         // The local-network permission may have been given or taken away in the phone's
         // settings meanwhile.
         graph.localAccess.recheck()
+        // Back from Android's "install unknown apps" screen, perhaps (update/Updater.kt).
+        graph.updates?.permissionMaybeChanged()
         // The one in front now (see Graph.resumed): a sign-in waiting to be finished is.
         graph.resumed.value = true
     }
@@ -164,6 +170,8 @@ private fun Root(graph: Graph, volumeLevel: Int?) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val colors = remember(settings.theme) { themeNamed(settings.theme) }
     NexusTheme(colors) {
+        // The updater's questions, over whatever is on screen, only while the app is (update/).
+        org.medianexus.music.ui.settings.UpdateQuestions(graph)
         val session by graph.session.state.collectAsStateWithLifecycle()
         // **What the Nexus server's machine shows** routes the screen with whether music plays:
         // signed in with no music login is a page of its own; asked to sign in again while the

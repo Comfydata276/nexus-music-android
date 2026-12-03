@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import org.medianexus.music.graph
 
 /**
  * Debug builds only: lets the test rig do what a car or the app's screens would, from adb,
@@ -101,6 +102,49 @@ class DebugControl : BroadcastReceiver() {
         }
         intent.getStringExtra("host")?.let { entry ->
             resultData = DebugHosts.set(context.applicationContext, entry)
+            return
+        }
+        // The updater's installer by itself (update/Installer.kt), for finding out what Android
+        // does with a self-update on each version: an APK the rig put in the app's files
+        // (run-as ... cp), read as the updater reads one, then handed to Android as it hands
+        // one. Android's answer goes to Diagnostics ("Update: Android's answer ...").
+        intent.getStringExtra("update_install")?.let { name ->
+            // (Review of P41, LATER 5: a plain name in the app's files only, and only a file
+            // signed as this app is: any app can send this receiver a broadcast.)
+            if (name.isEmpty() || '/' in name || name.startsWith(".")) {
+                resultData = "refused: a plain file name in the app's files, please"
+                return
+            }
+            val file = java.io.File(context.filesDir, name)
+            val read = org.medianexus.music.update.Apk.read(context, file)
+            val same = read.signers != null && read.signers == org.medianexus.music.update.Apk.own(context)
+            if (!same) {
+                resultData = "refused: not signed as this app"
+                return
+            }
+            resultData = runCatching {
+                val sha = org.medianexus.music.update.Updater.hash(file)
+                val done = org.medianexus.music.update.Installer(context).commit(file, sha, opened = {}, committed = {}, slow = { org.medianexus.music.update.Updater.Slow(org.medianexus.music.update.Car.NOT_CONNECTED, true) }) { null }
+                "handed to Android ($done): ${read.packageName} ${read.versionName} (${read.versionCode}), installed ${org.medianexus.music.update.Apk.installedCode(context)}"
+            }.getOrElse { "failed: $it" }
+            return
+        }
+        if (intent.hasExtra("update_abandon")) {
+            val id = intent.getIntExtra("update_abandon", -1)
+            val reply = goAsync()
+            context.graph.scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val installer = org.medianexus.music.update.Installer(context)
+                    reply.resultData = if (id in installer.sessions()) "held after abandon: ${installer.abandon(id)}" else "no session $id"
+                } finally {
+                    reply.finish()
+                }
+            }
+            return
+        }
+        // The updater's stand-in for GitHub (update/DebugUpdates.kt), or "" for GitHub.
+        intent.getStringExtra("updates")?.let { origins ->
+            resultData = org.medianexus.music.update.DebugUpdates.set(context.applicationContext, origins)
             return
         }
         if (intent.getStringExtra("measure") == "availability") {

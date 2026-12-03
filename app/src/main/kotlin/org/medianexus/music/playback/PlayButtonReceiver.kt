@@ -2,13 +2,18 @@ package org.medianexus.music.playback
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaButtonReceiver
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import org.medianexus.music.Graph
 import org.medianexus.music.graph
 import org.medianexus.music.store.accountDirs
+import org.medianexus.music.update.InstallGate
 
 /**
  * A headset's or a car's Play button with the app not running. Media3's receiver starts the
@@ -20,11 +25,30 @@ import org.medianexus.music.store.accountDirs
 @OptIn(UnstableApi::class)
 class PlayButtonReceiver : MediaButtonReceiver() {
     override fun shouldStartForegroundService(context: Context, intent: Intent): Boolean {
+        val gate = InstallGate.app
+        val play = gate.playAsked()
+        var passedOn = false
+        try {
+            if (!worthStarting(context)) return false
+            val marker = UUID.randomUUID().toString()
+            waiting[marker] = play
+            Handler(Looper.getMainLooper()).postDelayed({
+                waiting.remove(marker)
+                gate.playPending()
+            }, InstallGate.PLAY_HELD_MS)
+            intent.putExtra(PLAY, marker)
+            passedOn = true
+            return true
+        } finally {
+            if (!passedOn) gate.playSettled(play)
+        }
+    }
+
+    private fun worthStarting(context: Context): Boolean {
         val settings = try {
             context.graph.settings.value
         } catch (_: UninitializedPropertyAccessException) {
-            // The app's objects aren't made yet (they are, by the time a receiver runs; but
-            // if not, the service works it out for itself and ends cleanly if need be).
+            // If the graph is still starting, the service checks whether there is a queue.
             return true
         }
         val dirs = accountDirs(context.filesDir, context.cacheDir, settings.folder.ifEmpty { "-" })
@@ -41,8 +65,16 @@ class PlayButtonReceiver : MediaButtonReceiver() {
     /** Android would not let the player be started from here. Media3 catches it; it is
      *  noted, for Settings' Diagnostics, and nothing is started. */
     override fun onForegroundServiceStartNotAllowedException(context: Context, intent: Intent, e: android.app.ForegroundServiceStartNotAllowedException) {
+        takePlay(intent)?.let(InstallGate.app::playSettled)
         runCatching { context.graph.recording.diagnostics.note(org.medianexus.music.nexus.DiagnosticNote.MEDIA_BUTTON_REFUSED) }
         runCatching { context.graph.diagnostics.note("a media button with the player not running: Android would not let it be started from the background", now = true) }
+    }
+
+    internal companion object {
+        private const val PLAY = "org.medianexus.music.playback.COLD_PLAY"
+        private val waiting = ConcurrentHashMap<String, Long>()
+
+        fun takePlay(intent: Intent): Long? = intent.getStringExtra(PLAY)?.let(waiting::remove)
     }
 }
 

@@ -403,7 +403,7 @@ class PlayerConnection(
         // does the tap's time (a menu's Play: before its lookup, see [afterLookup]).
         args.putLong(AppCommands.PLACE, Choices.take())
         args.putLong(AppCommands.TAPPED_AT, tappedAt ?: android.os.SystemClock.elapsedRealtime())
-        send(AppCommands.PLAY, args)
+        sendPlay(args)
     }
 
     /** The tap whose lookup's `act` is running now (main thread only): what a PLAY it makes
@@ -421,7 +421,9 @@ class PlayerConnection(
         val asked = Choices.take()
         val tapped = android.os.SystemClock.elapsedRealtime()
         val who = accounts.state.value
-        afterLookup(scope, kotlinx.coroutines.Dispatchers.Main.immediate, lookup, stands = { Choices.stands(asked) && accounts.state.value === who }, act = { songs ->
+        val gate = org.medianexus.music.update.InstallGate.app
+        val play = gate.playAsked()
+        val preparation = afterLookup(scope, kotlinx.coroutines.Dispatchers.Main.immediate, lookup, stands = { Choices.stands(asked) && accounts.state.value === who }, act = { songs ->
             tappedAt = tapped
             try {
                 act(songs)
@@ -429,6 +431,8 @@ class PlayerConnection(
                 tappedAt = null
             }
         }, moved = moved)
+        gate.preparingPlay(play) { preparation.isActive }
+        preparation.invokeOnCompletion { gate.playSettled(play) }
     }
 
     /** Plays these straight after the song playing. True if queued for the local player. */
@@ -496,7 +500,7 @@ class PlayerConnection(
         if (uid == AppCommands.NONE) return
         // A choice, at the tap (order of choices): a lookup still out for something older gives way.
         Choices.take()
-        send(AppCommands.JUMP, Bundle().apply { putLong("uid", uid) })
+        withReservedPlay { it.sendCustomCommand(AppCommands.JUMP, Bundle().apply { putLong("uid", uid) }) }
     }
 
     fun playPause() {
@@ -512,32 +516,34 @@ class PlayerConnection(
     fun playHere(songs: List<Song>, start: Int, context: String) {
         val args = playArgs(songs, start, context)
         args.putLong(AppCommands.PLACE, Choices.take())
-        send(AppCommands.PLAY, args)
+        sendPlay(args)
     }
 
     /** One-host mode's "Play on this phone": this phone's own player starts here, whatever
      *  the screens are showing (the link has already been told it is this person's choice). */
     fun ownPlay() {
         Choices.tapPlayPause()
-        withController { c ->
-            if (c.isPlaying) return@withController
-            if (c.playerError != null || c.playbackState == Player.STATE_IDLE) c.prepare()
-            c.play()
-        }
+        withReservedPlay { c -> if (c.isPlaying) null else dispatchPlay(c) }
     }
 
     /** Pauses this phone's own player, whatever the screens are showing (joining a jam). */
     fun pauseOwn() = withController { it.pause() }
 
     /** Play or pause on this phone's own player, whatever the screens are showing. */
-    fun ownPlayPause() = withController { c ->
+    fun ownPlayPause() = withReservedPlay { c ->
         if (c.isPlaying || (c.playWhenReady && c.playbackState == Player.STATE_BUFFERING)) {
             c.pause()
+            null
         } else {
-            // A song that failed (the server was out of reach) is asked for again.
-            if (c.playerError != null || c.playbackState == Player.STATE_IDLE) c.prepare()
-            c.play()
+            dispatchPlay(c)
         }
+    }
+
+    /** Keep Media3's cold resumption and collect an acknowledgement after dispatch. */
+    private fun dispatchPlay(controller: MediaController): com.google.common.util.concurrent.ListenableFuture<*> {
+        if (controller.playerError != null || controller.playbackState == Player.STATE_IDLE) controller.prepare()
+        controller.play()
+        return controller.sendCustomCommand(AppCommands.PLAY_SENT, Bundle.EMPTY)
     }
 
     fun next() {
@@ -586,7 +592,7 @@ class PlayerConnection(
     internal fun linkedControl(press: JsonElement, captured: Long? = null): Boolean =
         phoneLink?.control(press, captured) == true
 
-    private fun withController(block: (MediaController) -> Unit) {
+    private fun withController(unavailable: () -> Unit = {}, block: (MediaController) -> Unit) {
         val c = controller
         if (c != null) {
             block(c)
@@ -594,7 +600,35 @@ class PlayerConnection(
             // Not connected yet (the app has just opened, or the service was stopped):
             // connect, then do it.
             connect()
-            future?.addListener({ controller?.let(block) }, ContextCompat.getMainExecutor(context))
+            val connecting = future
+            if (connecting == null) unavailable()
+            else connecting.addListener({ controller?.let(block) ?: unavailable() }, ContextCompat.getMainExecutor(context))
+        }
+    }
+
+    private fun sendPlay(args: Bundle) = withReservedPlay { it.sendCustomCommand(AppCommands.PLAY, args) }
+
+    private fun withReservedPlay(send: (MediaController) -> com.google.common.util.concurrent.ListenableFuture<*>?) {
+        val gate = org.medianexus.music.update.InstallGate.app
+        val play = gate.playAsked()
+        val settle = { gate.playSettled(play) }
+        try {
+            withController(unavailable = settle) { controller ->
+                try {
+                    val request = send(controller)
+                    if (request == null) settle()
+                    else {
+                        gate.preparingPlay(play) { !request.isDone }
+                        request.addListener({ settle() }, java.util.concurrent.Executor { it.run() })
+                    }
+                } catch (failed: RuntimeException) {
+                    settle()
+                    throw failed
+                }
+            }
+        } catch (failed: RuntimeException) {
+            settle()
+            throw failed
         }
     }
 
@@ -614,12 +648,10 @@ class PlayerConnection(
             stands: () -> Boolean,
             act: (List<Song>) -> Unit,
             @Suppress("UNUSED_PARAMETER") moved: () -> Unit = {},
-        ) {
-            scope.launch(on) {
-                val songs = lookup() ?: return@launch
-                if (!stands()) return@launch
-                act(songs)
-            }
+        ) = scope.launch(on) {
+            val songs = lookup() ?: return@launch
+            if (!stands()) return@launch
+            act(songs)
         }
 
         /**

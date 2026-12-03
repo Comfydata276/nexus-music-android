@@ -353,6 +353,13 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
     /** The newest of what hasn't been written yet, for each queue. */
     private val waiting = HashMap<String, Waiting>()
 
+    /** Writes asked for and not yet finished. */
+    private val inFlight = java.util.concurrent.atomic.AtomicInteger()
+
+    /** A queue is being written, or waits its turn to be (the updater installs only after:
+     *  update/Moment.kt). */
+    val writing: Boolean get() = inFlight.get() > 0
+
     init {
         scope.launch(io) { for (step in steps) step() }
     }
@@ -395,9 +402,21 @@ class QueueSaver(scope: CoroutineScope, io: CoroutineDispatcher) {
             before != null
         }
         if (alreadyInLine) return
+        // (Under the updater's gate: its last look sees the write, or its commit came first.)
+        org.medianexus.music.update.InstallGate.app.locked { inFlight.incrementAndGet() }
         steps.trySend {
+            try {
+                written(next)
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+    }
+
+    private fun written(next: Waiting) {
+        run {
             // Whatever is newest by the time its turn comes.
-            val newest = synchronized(waiting) { waiting.remove(next.files.key) } ?: return@trySend
+            val newest = synchronized(waiting) { waiting.remove(next.files.key) } ?: return
             if (newest.queue != null) {
                 val written = try {
                     newest.files.save(newest.queue.copy(
