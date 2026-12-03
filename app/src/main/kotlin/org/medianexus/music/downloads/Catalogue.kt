@@ -386,30 +386,23 @@ class Catalogue(
     /** Writes what is wanted, as it is to be from now on, durably; only then is it so in
      *  memory. False if it could not be written: then nothing has changed, here or on the
      *  disk. */
-    private fun writeWishes(
-        next: LinkedHashMap<String, DownloadedList>,
-        failure: String = "nothing was removed",
-        beforeReplace: (() -> Unit)? = null,
-    ): Boolean {
-        var replacing = false
-        val before = beforeReplace?.let { work ->
-            {
-                replacing = true
-                work()
-            }
-        }
+    private fun writeWishes(next: LinkedHashMap<String, DownloadedList>, failure: String = "nothing was removed"): Boolean {
         try {
-            writeAtomically(File(dir, LISTS_FILE), durable = true, beforeReplace = before) { out ->
-                out.write(json.encodeToString(ListSerializer(DownloadedList.serializer()), next.values.toList()).toByteArray())
-            }
+            writeAtomically(File(dir, LISTS_FILE), wishBytes(next), durable = true)
         } catch (e: IOException) {
-            val outcome = if (replacing) "the selected removal could not be finished" else failure
-            note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): $outcome")
+            note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): $failure")
             return false
         }
+        replaceWishes(next)
+        return true
+    }
+
+    private fun wishBytes(next: Map<String, DownloadedList>): ByteArray =
+        json.encodeToString(ListSerializer(DownloadedList.serializer()), next.values.toList()).toByteArray()
+
+    private fun replaceWishes(next: Map<String, DownloadedList>) {
         lists.clear()
         lists.putAll(next)
-        return true
     }
 
     /**
@@ -476,52 +469,57 @@ class Catalogue(
 
     internal enum class SelectedResult { DONE, WISH_UNCHANGED, FILES_INCOMPLETE }
 
-    /**
-     * Prepare the new wish record first, and install it only after the selected files went.
-     * A disk error or a stalled selected worker leaves the old wish available to retry.
-     */
+    internal class SelectedWishes(
+        val next: Map<String, DownloadedList>,
+        val replacement: org.medianexus.music.store.AtomicReplacement?,
+    ) {
+        fun discard() { replacement?.discard() }
+    }
+
+    /** Stage the wish record before stopping live downloads. Held under the engine's request lock. */
+    internal fun prepareSelected(key: String?, members: Set<String>): SelectedWishes? = synchronized(lock) {
+        val next = LinkedHashMap(lists)
+        if (key == null) next.values.removeAll { it.key != SINGLES && it.songs.any(members::contains) }
+        if (key == null || next.remove(key) == null) {
+            next[SINGLES]?.let { own ->
+                val kept = own.songs.filterNot(members::contains)
+                if (kept.isEmpty()) next.remove(SINGLES)
+                else if (kept != own.songs) next[SINGLES] = own.copy(songs = kept)
+            }
+        }
+        try {
+            val prepared = if (next == lists) null else org.medianexus.music.store.stageAtomicWrite(File(dir, LISTS_FILE)) {
+                it.write(wishBytes(next))
+            }
+            SelectedWishes(next, prepared)
+        } catch (e: IOException) {
+            note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): nothing was removed")
+            null
+        }
+    }
+
+    /** A prepared wish is placed only after the selected files and offline lyrics are gone. */
     internal fun removeSelected(
-        key: String?,
+        wishes: SelectedWishes,
         ids: Set<String>,
         compact: Boolean,
         removeIndex: () -> Unit,
         removeLyrics: () -> Boolean,
     ): SelectedResult = synchronized(lock) {
-        val next = LinkedHashMap(lists)
-        if (key == null) next.values.removeAll { it.key != SINGLES && it.songs.any(ids::contains) }
-        if (key == null || next.remove(key) == null) {
-            next[SINGLES]?.let { own ->
-                val kept = own.songs.filterNot(ids::contains)
-                if (kept.isEmpty()) next.remove(SINGLES)
-                else if (kept != own.songs) next[SINGLES] = own.copy(songs = kept)
-            }
-        }
-        var started = false
-        val removeFiles = {
-            started = true
+        try {
             removeIndex()
             val entries = ids.mapNotNull(songs::get)
             val went = if (compact) removeMany(ids) else {
                 val removed = remove(ids)
                 entries.all { it.song.id in removed && !File(dir, it.file).exists() }
             }
-            if (!went || (compact && !removeParts(ids)) || !removeLyrics()) throw IOException("The selected files could not all be removed")
-        }
-        val done = if (next != lists) {
-            writeWishes(next, beforeReplace = removeFiles)
-        } else {
-            try {
-                removeFiles()
-                true
-            } catch (_: IOException) {
-                false
-            }
-        }
-        if (!done) {
-            if (!started) return@synchronized SelectedResult.WISH_UNCHANGED
-            note("downloads: the selected files could not all be removed")
+            if (!went || !removeParts(ids) || !removeLyrics()) throw IOException("The selected files could not all be removed")
+            wishes.replacement?.install(durable = true)
+        } catch (e: IOException) {
+            note("downloads: the selected files could not all be removed (${e.javaClass.simpleName})")
             return@synchronized SelectedResult.FILES_INCOMPLETE
         }
+        if (wishes.replacement != null) replaceWishes(wishes.next)
         publish()
         SelectedResult.DONE
     }

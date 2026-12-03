@@ -28,12 +28,19 @@ fun writeAtomically(file: File, bytes: ByteArray, durable: Boolean = false) = wr
  * ask for it: the old one would do.
  */
 @Throws(IOException::class)
-fun writeAtomically(file: File, durable: Boolean = false, write: (java.io.OutputStream) -> Unit) =
-    writeAtomically(file, durable, beforeReplace = null, write)
+fun writeAtomically(file: File, durable: Boolean = false, write: (java.io.OutputStream) -> Unit) {
+    val replacement = stageAtomicWrite(file, write)
+    try {
+        replacement.install(durable)
+    } finally {
+        replacement.discard()
+    }
+}
 
-/** A caller can finish related work after the replacement has been prepared, before it is placed. */
+/** Prepare and sync a replacement before doing work that depends on being able to write it. */
 @Throws(IOException::class)
-internal fun writeAtomically(file: File, durable: Boolean, beforeReplace: (() -> Unit)?, write: (java.io.OutputStream) -> Unit) {
+internal fun stageAtomicWrite(file: File, write: (java.io.OutputStream) -> Unit): AtomicReplacement {
+    if (file.isDirectory) throw IOException("The replacement is a directory")
     file.parentFile?.mkdirs()
     val temp = temporaryFor(file)
     try {
@@ -43,19 +50,26 @@ internal fun writeAtomically(file: File, durable: Boolean, beforeReplace: (() ->
             buffered.flush()
             out.fd.sync()
         }
-        if (beforeReplace != null) {
-            if (file.isDirectory) throw IOException("The replacement is a directory")
-            beforeReplace()
-        }
-        // (Refused if the file is one a sign-out has fenced.)
-        Fence.putting(file) { Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
     } catch (failure: Throwable) {
         temp.delete()
         throw failure
     }
-    // (A write asked to be durable that isn't is a write that failed: whoever asked is about
-    // to rely on it.)
-    if (durable) file.parentFile?.let { syncDirOrFail(it) }
+    return AtomicReplacement(file, temp)
+}
+
+internal class AtomicReplacement(private val file: File, private val temp: File) {
+    private var installed = false
+
+    @Throws(IOException::class)
+    fun install(durable: Boolean) {
+        Fence.putting(file) { Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
+        installed = true
+        if (durable) file.parentFile?.let(::syncDirOrFail)
+    }
+
+    fun discard() {
+        if (!installed) temp.delete()
+    }
 }
 
 /**

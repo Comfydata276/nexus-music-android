@@ -744,8 +744,9 @@ class Downloads(
         if (files) {
             val snapshot = catalogue.state.value
             val kept = snapshot.collections.any { it.key == key }
-            val going = groupFiles(snapshot, key, ids.toSet(), kept)
-            return when (drop(going, key)) {
+            val members = ids.toSet()
+            val going = groupFiles(snapshot, key, members, kept)
+            return when (drop(going, key, members)) {
                 Catalogue.SelectedResult.DONE -> if (going.isEmpty()) Toggled.HeldElsewhere else Toggled.Removed
                 Catalogue.SelectedResult.WISH_UNCHANGED -> Toggled.Failed
                 Catalogue.SelectedResult.FILES_INCOMPLETE -> Toggled.RemoveIncomplete
@@ -883,16 +884,19 @@ class Downloads(
         if (!closing) cancel(captured ?: pendingIds(), told)
     }
 
-    /** Has another go at the songs that couldn't be downloaded. */
+    /** A tap carries the failures seen when asked. Reconnect rechecks for work in its turn. */
     suspend fun retryFailed(onlyNetwork: Boolean = false): Asked? {
+        requireOpen()
+        if (!onlyNetwork) {
+            val snapshot = catalogue.state.value
+            val songs = (snapshot.failed.values.map { it.song } +
+                snapshot.songs.values.filter { it.stale }.map { it.song }).distinctBy { it.id }
+            return if (songs.isEmpty()) null else download(songs)
+        }
         return afterRemoval {
             awaitReady()
             onDisk {}
-            val snapshot = catalogue.state.value
-            val failed = snapshot.failed.values.filter { !onlyNetwork || it.network }.map { it.song }
-            // Also retry a stale copy when asked by hand.
-            val stale = if (onlyNetwork) emptyList() else snapshot.songs.values.filter { it.stale }.map { it.song }
-            val songs = (failed + stale).distinctBy { it.id }
+            val songs = catalogue.state.value.failed.values.filter { it.network }.map { it.song }
             if (songs.isEmpty()) null else ask(songs, null, own = false)
         }
     }
@@ -928,7 +932,8 @@ class Downloads(
     private var selectedRows: SelectedRows? = null
     private val selectedParts: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    private suspend fun drop(ids: Set<String>, key: String? = null): Catalogue.SelectedResult {
+    private suspend fun drop(ids: Set<String>, key: String? = null, members: Set<String> = ids): Catalogue.SelectedResult {
+        val wishes = onDisk { catalogue.prepareSelected(key, members) } ?: return Catalogue.SelectedResult.WISH_UNCHANGED
         val current = manager.currentDownloads
         val waiting = current.mapNotNullTo(LinkedHashSet()) { it.request.id.takeIf(ids::contains) }
         asks.keys.filterTo(waiting, ids::contains)
@@ -963,7 +968,7 @@ class Downloads(
                         if (key != null) list.key == key else list.songs.any(ids::contains)
                     }.map { it.coverArt } + ids.mapNotNull { snapshot.songs[it]?.song?.coverArt }
                     val done = catalogue.removeSelected(
-                        key, ids, compact = large,
+                        wishes, ids, compact = large,
                         removeIndex = {
                             val terminal = if (large) ids else ids - waiting
                             if (terminal.isNotEmpty()) deleteIndexIds(database.writableDatabase, terminal)
@@ -982,6 +987,7 @@ class Downloads(
         } finally {
             selectedRows = null
             if (large) selectedParts.removeAll(waiting)
+            if (wishes.replacement != null) withContext(kotlinx.coroutines.NonCancellable + disk) { wishes.discard() }
             publish()
             measure()
         }
@@ -1017,7 +1023,9 @@ class Downloads(
                 if (!quiescentForRemoval()) return@commit false
                 val pending = asks.keys.intersect(later.ids)
                 val done = resetIndex({ it !in later.ids }, all = later.ids.isEmpty()) {
-                    catalogue.clear(later.ids, later.lists, later.singles, pending) { later.catalogueCleared = true }
+                    synchronized(coverWrites) {
+                        catalogue.clear(later.ids, later.lists, later.singles, pending) { later.catalogueCleared = true }
+                    }
                 }
                 batch.retainAll(later.ids)
                 demoted.retainAll(later.ids)
@@ -1079,7 +1087,6 @@ class Downloads(
                 }
             }
             InFlight.waitForNone(catalogue.dir)
-            pinning.first { it == 0 }
             true
         } == true
         requireOpen()
@@ -1145,10 +1152,16 @@ class Downloads(
     private val pinning = MutableStateFlow(0)
     private var coverBackfill: Job? = null
     private val coverJobs = HashSet<Job>()
+    private val coverWrites = Any()
+    private val coverGeneration = java.util.concurrent.atomic.AtomicLong()
 
     private fun stopPinning() {
+        coverGeneration.incrementAndGet()
+        pinning.value = 0
         coverBackfill?.cancel()
-        coverJobs.toList().forEach { it.cancel() }
+        val retired = coverJobs.toList()
+        coverJobs.clear()
+        retired.forEach { it.cancel() }
         for (request in out) if (request.cover) request.stop()
     }
 
@@ -1175,12 +1188,15 @@ class Downloads(
      * Windows. Does nothing for a list that isn't downloaded whole.
      */
     suspend fun follow(list: DownloadedList, songs: List<Song>) {
-        // Page refreshes yield to actions already waiting for the disk. All the decisions
-        // still happen under the request lock, so a removal can retire the wish first.
+        val generation = allRemovals
+        val wish = catalogue.state.value.collections.firstOrNull { it.key == list.key } ?: return
+        // Page refreshes yield to actions waiting for disk, and a newer wish takes priority.
         onDisk {}
         afterRemoval {
+            if (generation != allRemovals) return@afterRemoval
             val kept = onDisk {
-                val was = catalogue.collection(list.key) ?: return@onDisk false
+                val was = catalogue.collection(list.key)
+                if (was !== wish) return@onDisk false
                 val next = list.copy(songs = songs.map { it.id }, at = was.at)
                 if (next != was && !catalogue.keep(next)) return@onDisk false
                 if (list.key == "liked") catalogue.reliked(songs.mapNotNull { s -> s.starred?.takeIf { it.isNotEmpty() }?.let { s.id to it } }.toMap())
@@ -1205,13 +1221,13 @@ class Downloads(
     private fun keepCover(id: String) {
         if (closing || clearing) return
         // Own the job before it can wait for Wi-Fi, a server answer, or the pin write.
+        val generation = coverGeneration.get()
         pinning.update { it + 1 }
-        val job = scope.launch(Dispatchers.Main.immediate, start = kotlinx.coroutines.CoroutineStart.LAZY) { pin(id) }
+        val job = scope.launch(Dispatchers.Main.immediate, start = kotlinx.coroutines.CoroutineStart.LAZY) { pin(id, generation) }
         coverJobs += job
         job.invokeOnCompletion {
             onMain {
-                coverJobs.remove(job)
-                pinning.update { it - 1 }
+                if (coverJobs.remove(job) && generation == coverGeneration.get()) pinning.update { it - 1 }
             }
         }
         job.start()
@@ -1221,17 +1237,18 @@ class Downloads(
      * The cover count can request Wi-Fi but never starts the download keeper. */
     private suspend fun backfillCovers() {
         awaitReady()
-        if (closing || clearing) return
+        val generation = coverGeneration.get()
+        if (!mayPin(generation)) return
         val missing = withContext(disk) {
             val snapshot = catalogue.state.value
             (snapshot.songs.values.map { it.song.coverArt } +
                 snapshot.collections.filter { list -> list.songs.any(snapshot.songs::containsKey) }.map { it.coverArt })
                 .distinct().filter(covers::needsPin)
         }
-        if (missing.isEmpty() || closing || clearing) return
+        if (missing.isEmpty() || !mayPin(generation)) return
         pinning.update { it + 1 }
         try {
-            val fetch = missing.filterNot { covers.pin(it, ::measureOnMain) { null } }
+            val fetch = missing.filterNot { covers.pin(it, ::measureOnMain, place = coverPlacement(generation)) { null } }
             if (fetch.isEmpty()) {
                 withContext(disk) { unpin(missing) }
                 return
@@ -1243,19 +1260,27 @@ class Downloads(
             } == true
             if (routeAvailable && !reach.value.manual) {
                 for (id in fetch) {
-                    if (closing || clearing || reach.value.manual) break
-                    pin(id)
+                    if (!mayPin(generation) || reach.value.manual) break
+                    pin(id, generation)
                 }
             }
             withContext(disk) { unpin(missing) }
         } finally {
-            pinning.update { it - 1 }
+            if (generation == coverGeneration.get()) pinning.update { it - 1 }
         }
     }
 
-    private suspend fun pin(id: String) {
-        covers.pin(id, ::measureOnMain) {
-            if (clearing || closing || reach.value.manual) return@pin null
+    private fun mayPin(generation: Long) = generation == coverGeneration.get() && !clearing && !closing
+
+    // Only writes hold this monitor. DNS and HTTP can outlive cancellation but they
+    // cannot place their bytes after the removal has retired their generation.
+    private fun coverPlacement(generation: Long): (() -> Boolean) -> Boolean = { write ->
+        synchronized(coverWrites) { if (mayPin(generation)) write() else false }
+    }
+
+    private suspend fun pin(id: String, generation: Long) {
+        covers.pin(id, ::measureOnMain, place = coverPlacement(generation)) {
+            if (!mayPin(generation) || reach.value.manual) return@pin null
             val wifiOnly = settings.value.downloadWifiOnly
             val bound = if (wifiOnly) unmetered.now.value ?: return@pin null else null
             // (No cover is asked of a server known to be out of reach, nor sent by an
@@ -1263,6 +1288,7 @@ class Downloads(
             if (!wifiOnly && reach.value.offline) return@pin null
             if (bound != null && kotlinx.coroutines.withTimeoutOrNull(ANSWER_WAIT_MILLIS) { answersThere.first { answersOn(bound) } } == null) return@pin null
             withContext(Dispatchers.IO) {
+                if (!mayPin(generation)) return@withContext null
                 val call = (bound?.client ?: route).newCall(okhttp3.Request.Builder().url(api.coverUrl(id, CoverStore.SIZE)).build())
                 try {
                     // Cancelled, as a song's transfer is, the moment its way out may no

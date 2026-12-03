@@ -2313,6 +2313,164 @@ class DownloadsTest {
         assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(group.key, group.songs) })
     }
 
+    @Test
+    fun removeAllDoesNotWaitForAnUninterruptibleCoverDnsLookup() {
+        val song = savedForRemoval("s1")
+        settings.value = Settings(downloadWifiOnly = true)
+        network.value = mobileData
+        val bound = FakeRoutes().also { routes = it }
+        val inDns = CountDownLatch(1)
+        val leaveDns = CountDownLatch(1)
+        val requestFinished = CountDownLatch(1)
+        val cover = java.util.concurrent.atomic.AtomicBoolean()
+        val client = OkHttpClient.Builder()
+            .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .dns { hostname ->
+                if (cover.get()) {
+                    inDns.countDown()
+                    throughUninterrupted(leaveDns)
+                }
+                okhttp3.Dns.SYSTEM.lookup(hostname)
+            }
+            .addInterceptor { chain ->
+                if (!chain.request().url.encodedPath.contains("getCoverArt")) chain.proceed(chain.request())
+                else {
+                    cover.set(true)
+                    try {
+                        chain.proceed(chain.request())
+                    } finally {
+                        requestFinished.countDown()
+                    }
+                }
+            }.build()
+        bound.now.value = org.medianexus.music.net.BoundRoute("wifi", client)
+        val pins = File(catalogue.dir, "covers")
+        val engine = downloads(pins)
+        val list = list("playlist:p1", listOf(song)).copy(coverArt = "dc-album:1")
+        try {
+            run { engine.download(listOf(song), list) }
+            until("the cover entered DNS") { inDns.count == 0L }
+            val removal = scope.async { engine.removeAll() }
+            until("Remove all answered while DNS was still blocked") {
+                shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS)
+                removal.isCompleted
+            }
+            @Suppress("OPT_IN_USAGE")
+            assertTrue("a DNS lookup prevented removal", removal.getCompleted())
+            assertTrue(catalogue.state.value.ids.isEmpty())
+            assertEquals(1L, requestFinished.count)
+            leaveDns.countDown()
+            until("the retired request returned") { requestFinished.count == 0L }
+            assertTrue("late DNS must not produce an offline cover", pins.listFiles().orEmpty().isEmpty())
+        } finally {
+            leaveDns.countDown()
+        }
+    }
+
+    @Test
+    fun aRefusedPlaylistWishLeavesItsQueuedSongRunning() {
+        reach.value = Reach(manual = true)
+        val s1 = savedForRemoval("s1")
+        val s2 = song("s2")
+        val group = list("playlist:p1", listOf(s1, s2))
+        val engine = downloads()
+        run { engine.download(listOf(s1, s2), group) }
+        until("the playlist wish and queue are visible") { s2.id in engine.pendingIds() }
+        val wishes = File(catalogue.dir, Catalogue.LISTS_FILE)
+        assertTrue(wishes.delete() && wishes.mkdir())
+        try {
+            assertEquals(Downloads.Toggled.Failed, run { engine.removeGroup(group.key, group.songs, membersCaptured = true) })
+            assertTrue("Remove changed the queue despite the failed wish write", s2.id in engine.pendingIds())
+            assertTrue(catalogue.has(s1.id))
+        } finally {
+            wishes.delete()
+        }
+    }
+
+    @Test
+    fun aPageWaitingAcrossRemoveAllDoesNotRestoreMembersToARekeptPlaylist() {
+        reach.value = Reach(manual = true)
+        val a = savedForRemoval("s1")
+        val b = savedForRemoval("s2")
+        val original = list("playlist:p1", listOf(a, b))
+        val engine = downloads()
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(a, b), original) })
+        InFlight.enter(catalogue.dir)
+        val removing = scope.async { engine.removeAll() }
+        val waiting = try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            val stale = scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { engine.follow(original, listOf(a, b)) }
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(b), original.copy(songs = listOf(b.id))) })
+            stale
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        until("the removal and the old page both returned") { removing.isCompleted && waiting.isCompleted }
+        assertEquals(listOf(b.id), catalogue.collection(original.key)?.songs)
+        assertFalse(catalogue.has(a.id))
+        assertTrue(catalogue.has(b.id))
+    }
+
+    @Test
+    fun manualRetryDuringRemoveAllKeepsTheFailureThePersonAskedFor() {
+        reach.value = Reach(manual = true)
+        val song = song("s1")
+        catalogue.failed(Failed(song, "Network went away.", network = true))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        InFlight.enter(catalogue.dir)
+        val removal = scope.async { engine.removeAll() }
+        val retry = try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { engine.retryFailed() }
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        until("the removal and the manual retry answered") { removal.isCompleted && retry.isCompleted }
+        @Suppress("OPT_IN_USAGE")
+        assertEquals(Asked.Offline, retry.getCompleted())
+        until("the manually retried song is queued") { engine.state.value.active.singleOrNull()?.song?.id == song.id }
+    }
+
+    @Test
+    fun removingAnUnkeptAlbumWithdrawsIndividualWishesEvenForSharedSongs() {
+        val x = savedForRemoval("s1")
+        val y = savedForRemoval("s2")
+        val engine = downloads()
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(x, y), own = true) })
+        val other = list("playlist:p1", listOf(x))
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(x), other) })
+        assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup("album:al-1", listOf(x.id, y.id)) })
+        assertTrue("the playlist still protects the shared song", catalogue.has(x.id))
+        assertFalse("the album's own wish must be withdrawn", x.id in catalogue.state.value.singles)
+        assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(other.key, other.songs) })
+        assertFalse(catalogue.has(x.id))
+    }
+
+    @Test
+    fun aSmallPlaylistRemovalSweepsTheTerminalFailedSongsParts() {
+        val saved = savedForRemoval("s1")
+        val failed = song("s2")
+        catalogue.failed(Failed(failed, "Network went away.", network = true))
+        val group = list("playlist:p1", listOf(saved, failed))
+        catalogue.keep(group)
+        val index = DefaultDownloadIndex(database, "acct")
+        val request = indexed(failed, Download.STATE_QUEUED).request
+        index.putDownload(Download(request, Download.STATE_FAILED, 1L, 1L, failed.size,
+            Download.STOP_REASON_NONE, Download.FAILURE_REASON_UNKNOWN))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val part = File(catalogue.dir, SongFetch.partName("s2.flac")).apply { writeText("partial") }
+        val meta = File(catalogue.dir, SongFetch.metaName("s2.flac")).apply { writeText("{}") }
+
+        assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(group.key, group.songs, membersCaptured = true) })
+
+        assertFalse("the terminal song's partial was left on disk", part.exists())
+        assertFalse("the terminal song's resume record was left on disk", meta.exists())
+        assertFalse(catalogue.has(saved.id))
+        index.getDownloads().use { assertEquals(0, it.count) }
+    }
+
     // ---- What the screens' grouping is made from (offline hardening 2, item 7) -----------------
 
     @Test
