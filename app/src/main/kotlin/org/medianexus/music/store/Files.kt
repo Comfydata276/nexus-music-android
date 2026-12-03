@@ -29,6 +29,18 @@ fun writeAtomically(file: File, bytes: ByteArray, durable: Boolean = false) = wr
  */
 @Throws(IOException::class)
 fun writeAtomically(file: File, durable: Boolean = false, write: (java.io.OutputStream) -> Unit) {
+    val replacement = stageAtomicWrite(file, write)
+    try {
+        replacement.install(durable)
+    } finally {
+        replacement.discard()
+    }
+}
+
+/** Prepare and sync a replacement before doing work that depends on being able to write it. */
+@Throws(IOException::class)
+internal fun stageAtomicWrite(file: File, write: (java.io.OutputStream) -> Unit): AtomicReplacement {
+    if (file.isDirectory) throw IOException("The replacement is a directory")
     file.parentFile?.mkdirs()
     val temp = temporaryFor(file)
     try {
@@ -38,20 +50,26 @@ fun writeAtomically(file: File, durable: Boolean = false, write: (java.io.Output
             buffered.flush()
             out.fd.sync()
         }
-    } catch (e: Exception) {
+    } catch (failure: Throwable) {
         temp.delete()
-        throw e
+        throw failure
     }
-    try {
-        // (Refused, after the temp file is gone, if the file is one a sign-out has fenced.)
+    return AtomicReplacement(file, temp)
+}
+
+internal class AtomicReplacement(private val file: File, private val temp: File) {
+    private var installed = false
+
+    @Throws(IOException::class)
+    fun install(durable: Boolean) {
         Fence.putting(file) { Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
-    } catch (e: IOException) {
-        temp.delete()
-        throw e
+        installed = true
+        if (durable) file.parentFile?.let(::syncDirOrFail)
     }
-    // (A write asked to be durable that isn't is a write that failed: whoever asked is about
-    // to rely on it.)
-    if (durable) file.parentFile?.let { syncDirOrFail(it) }
+
+    fun discard() {
+        if (!installed) temp.delete()
+    }
 }
 
 /**

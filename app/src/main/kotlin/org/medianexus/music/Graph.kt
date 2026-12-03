@@ -574,7 +574,13 @@ class Graph(
         note = { diagnostics.note(it) },
         network = network.state,
         unmeteredRoutes = unmetered,
-    ).also { downloads -> downloads.reachedFailed = { watch.check() } }
+        removeLyricsExcept = account.lyrics::retainDownloaded,
+        downloadedLyricsBytes = account.lyrics::downloadedBytes,
+        removeSelectedLyrics = account.lyrics::removeDownloaded,
+    ).also { downloads ->
+        downloads.reachedFailed = { watch.check() }
+        account.lyrics.downloadedChanged = downloads::offlineLyricsChanged
+    }
 
     /** A list downloaded whole, as the server has it now, with its songs. */
     private suspend fun freshList(account: AccountGraph, list: org.medianexus.music.downloads.DownloadedList): Pair<org.medianexus.music.downloads.DownloadedList, List<org.medianexus.music.net.Song>>? {
@@ -768,6 +774,7 @@ class Graph(
                     account.scope.launch {
                         var busy = false
                         downloads.state.collect { state ->
+                            if (state.removing) return@collect
                             if (busy && !state.batchInProgress && state.settled && state.batchTotal > 0) batchEnded(context, state)
                             busy = state.batchInProgress
                         }

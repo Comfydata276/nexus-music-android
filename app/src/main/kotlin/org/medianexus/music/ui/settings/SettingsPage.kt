@@ -201,10 +201,11 @@ private fun Storage(graph: Graph) {
     }
     val downloads = org.medianexus.music.ui.downloads.downloadsNow()
     val summary = org.medianexus.music.ui.downloads.summary(res, downloads)
-    SettingRow(stringResource(R.string.downloaded_songs), stringResource(R.string.downloaded_songs_detail, summary), stacked = true) {
+    val downloadDetail = if (downloads.removing) summary else stringResource(R.string.downloaded_songs_detail, summary)
+    SettingRow(stringResource(R.string.downloaded_songs), downloadDetail, stacked = true) {
         TextButton(stringResource(R.string.remove_all), danger = true,
-            enabled = downloads.downloaded.isNotEmpty() || downloads.busy || downloads.collections.isNotEmpty() ||
-                downloads.failed.isNotEmpty() || downloads.hasRemovableFiles,
+            enabled = !downloads.removing && (downloads.downloaded.isNotEmpty() || downloads.busy || downloads.collections.isNotEmpty() ||
+                downloads.failed.isNotEmpty() || downloads.hasRemovableFiles),
             onClick = ui::askRemoveAllDownloads)
     }
 

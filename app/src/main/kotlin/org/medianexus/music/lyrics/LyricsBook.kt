@@ -89,6 +89,7 @@ class LyricsBook(
     /** The server can't be asked now (offline by hand, or out of reach). */
     private val offline: () -> Boolean,
     private val now: () -> Long = System::currentTimeMillis,
+    private val isDownloaded: (String) -> Boolean = { true },
 ) {
     private val shown = LinkedHashMap<String, MutableStateFlow<LyricsShown>>(16, 0.75f, true)
     private val asked = HashSet<String>()
@@ -102,11 +103,13 @@ class LyricsBook(
         val busy: () -> Boolean,
         val mayAsk: () -> Boolean,
     )
+    @Volatile internal var downloadedChanged: (() -> Unit)? = null
     @Volatile private var wanted: LyricsWanted? = null
     @Volatile private var checked: LyricsWanted? = null
     private val working = AtomicBoolean()
-    // Only the worker uses these. The data folder is read once per account.
-    private var downloadedFiles: MutableSet<String>? = null
+    private val copiesLock = Any()
+    // The data folder is read once per account. Removal and the worker update the same set.
+    @Volatile private var downloadedFiles: MutableSet<String>? = null
     private val exhaustedOnNetwork = HashSet<String>()
 
     /**
@@ -215,15 +218,24 @@ class LyricsBook(
 
     private suspend fun reconcile(next: LyricsWanted, before: LyricsWanted?) {
         val files = downloadedFiles ?: withContext(io) {
-            dataDir.list().orEmpty().filterTo(HashSet()) { it.endsWith(".json") }
-        }.also { downloadedFiles = it }
+            synchronized(copiesLock) {
+                org.medianexus.music.store.sweepTemporaries(dataDir)
+                dataDir.list().orEmpty().filterTo(java.util.concurrent.ConcurrentHashMap.newKeySet()) { it.endsWith(".json") }
+                    .also { downloadedFiles = it }
+            }
+        }
         val change = next.change
         val earlier = before?.change
         if (before?.network != next.network) exhaustedOnNetwork.clear()
         if (earlier == null || change == null || earlier.removedAt != change.removedAt) {
             val wantedFiles = next.ids.mapTo(HashSet(), ::fileName)
             withContext(io) {
-                files.removeAll { name -> name !in wantedFiles && File(dataDir, name).delete() }
+                synchronized(copiesLock) {
+                    files.removeAll { name ->
+                        val file = File(dataDir, name)
+                        name !in wantedFiles && (file.delete() || !file.exists())
+                    }
+                }
             }
             exhaustedOnNetwork.retainAll(next.ids)
         }
@@ -266,12 +278,15 @@ class LyricsBook(
             }
             val lyrics = found.lyrics
             val saved = withContext(io) {
-                if (wanted?.ids?.contains(id) != true || !write(File(dataDir, name), lyrics)) return@withContext false
-                if (!fromCache) write(File(cacheDir, name), lyrics)
-                true
+                synchronized(copiesLock) {
+                    if (wanted?.ids?.contains(id) != true || !isDownloaded(id) || !write(File(dataDir, name), lyrics)) return@synchronized false
+                    files += name
+                    if (!fromCache) write(File(cacheDir, name), lyrics)
+                    true
+                }
             }
             if (saved) {
-                files += name
+                downloadedChanged?.invoke()
                 if (!fromCache) show(id, lyrics)
                 return
             }
@@ -290,10 +305,47 @@ class LyricsBook(
     /** Keeps what the server said of a song, that it has none included: in the cache, and
      *  with the downloads if the song is one. */
     fun keep(id: String, lyrics: Lyrics?) {
-        val downloaded = File(dataDir, fileName(id))
-        if (downloaded.exists() && !write(downloaded, lyrics)) return
+        val copied = synchronized(copiesLock) {
+            val downloaded = File(dataDir, fileName(id))
+            if (!isDownloaded(id) || !downloaded.exists()) false
+            else {
+                if (!write(downloaded, lyrics)) return
+                true
+            }
+        }
+        if (copied) downloadedChanged?.invoke()
         write(File(cacheDir, fileName(id)), lyrics)
     }
+
+    /** Finishes letting go of offline copies before a removal is acknowledged. */
+    internal suspend fun retainDownloaded(ids: Set<String>): Boolean = withContext(io) {
+        val names = ids.mapTo(HashSet(), ::fileName)
+        synchronized(copiesLock) {
+            val files = dataDir.listFiles() ?: return@synchronized !dataDir.exists()
+            var gone = true
+            for (file in files) {
+                if (file.name in names && file.isFile) continue
+                if (file.deleteRecursively() || !file.exists()) downloadedFiles?.remove(file.name)
+                else gone = false
+            }
+            if (dataDir.list()?.isEmpty() == true) dataDir.delete()
+            gone
+        }
+    }
+
+    /** Called on the removal's disk dispatcher after the catalogue no longer names these copies. */
+    internal fun removeDownloaded(ids: Set<String>): Boolean = synchronized(copiesLock) {
+        var gone = true
+        for (id in ids) {
+            val name = fileName(id)
+            val file = File(dataDir, name)
+            if (file.deleteRecursively() || !file.exists()) downloadedFiles?.remove(name)
+            else gone = false
+        }
+        gone
+    }
+
+    internal fun downloadedBytes(): Long = dataDir.walkTopDown().filter(File::isFile).sumOf(File::length)
 
     private fun read(file: File): Kept? = try {
         val text = file.readText()

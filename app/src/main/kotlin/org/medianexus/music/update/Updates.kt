@@ -76,7 +76,8 @@ object Updates {
             override fun windowDelayMs(): Long = DebugUpdates.windowDelayMs(context)
             override fun sessions(): List<Int> = installer.sessions()
             override fun abandon(session: Int): Boolean = installer.abandon(session)
-            override fun downloading(): Boolean = graph.accounts.state.value?.downloads?.state?.value?.busy == true
+            override fun downloading(): Boolean =
+                graph.accounts.state.value?.downloads?.state?.value?.let { it.busy || it.removing } == true
             override fun writing(): Boolean = gate.writing || graph.queueSaver.writing || graph.accounts.state.value?.held?.sending == true
             override fun tellUpdated(version: String): Boolean = UpdatedNotice.post(context, version)
             override fun clearUpdated() = UpdatedNotice.clear(context)
