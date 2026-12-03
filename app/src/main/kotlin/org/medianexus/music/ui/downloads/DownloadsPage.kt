@@ -152,9 +152,10 @@ fun DownloadsContent(titled: Boolean) {
                     }
                     BasicText(summary(res, state), style = Theme.type.body.copy(color = colors.muted))
                 }
-                if (sideways) actions(true)
+                if (sideways && !state.removing) actions(true)
             }
         }
+        if (state.removing) return@LazyColumn
         if (!sideways) item(key = "actions", contentType = "actions") { actions(false) }
         // Why what is waiting isn't moving, or how far the batch has got.
         val held = when (state.held) {
@@ -165,7 +166,7 @@ fun DownloadsContent(titled: Boolean) {
             Held.ANDROID -> res.getString(R.string.waiting_for_android)
             Held.NOTHING -> null
         }
-        if (state.busy && !state.removing) {
+        if (state.busy) {
             item(key = "busy", contentType = "heading") {
                 Column(Modifier.fillMaxWidth()) {
                     ListHeading(stringResource(R.string.downloading_now), action = stringResource(R.string.cancel_all), onAction = {
@@ -212,8 +213,22 @@ fun DownloadsContent(titled: Boolean) {
                     }
                     FlowRow(Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(stringResource(R.string.retry_failed), primary = true, onClick = {
-                            val downloads = account?.downloads ?: return@TextButton
-                            ui.askToDownload { scope.launch { downloads.retryFailed()?.let { ui.toast(DownloadPages.said(context, it)) } } }
+                            val downloads = account?.downloads
+                            when {
+                                downloads == null -> ui.toast(res.getString(R.string.nothing_left_to_retry))
+                                downloads.state.value.removing -> ui.toast(res.getString(R.string.removing_downloads))
+                                else -> ui.askToDownload {
+                                    scope.launch {
+                                        val message = if (downloads.state.value.removing) {
+                                            res.getString(R.string.removing_downloads)
+                                        } else {
+                                            downloads.retryFailed()?.let { DownloadPages.said(context, it) }
+                                                ?: res.getString(R.string.nothing_left_to_retry)
+                                        }
+                                        ui.toast(message)
+                                    }
+                                }
+                            }
                         })
                     }
                 }
@@ -237,7 +252,7 @@ fun DownloadsContent(titled: Boolean) {
             }
         }
         when {
-            !state.removing && view.songs.isEmpty() && !state.busy && state.failed.isEmpty() -> item(key = "empty", contentType = "empty") {
+            view.songs.isEmpty() && !state.busy && state.failed.isEmpty() -> item(key = "empty", contentType = "empty") {
                 Box(Modifier.fillMaxWidth().heightIn(min = 280.dp)) {
                     PageStatus(PageState.Empty(stringResource(R.string.nothing_downloaded), stringResource(R.string.downloads_empty), R.drawable.ic_download))
                 }

@@ -317,12 +317,15 @@ class DownloadsTest {
     /** What says a file is the song (see above): a test may make it slow to answer. */
     private var check = AudioCheck { _, _, _ -> Inspected("flac", true, -1) }
 
-    private fun downloads(pinned: File? = null): Downloads {
+    private fun downloads(
+        pinned: File? = null,
+        removeLyricsExcept: suspend (Set<String>) -> Boolean = { true },
+    ): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
         val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") }, pinned = pinned)
         return Downloads(context, catalogue, api, OkHttpClient(), database, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
             // The songs here are not audio (what is and isn't a song is WholeDownloadTest's).
-            check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes)
+            check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes, removeLyricsExcept = removeLyricsExcept)
             .also { made += it }
             .also { idle() }
     }
@@ -656,13 +659,13 @@ class DownloadsTest {
         }
     }
 
-    private fun pageAccount(): AccountGraph {
+    private fun pageAccount(removeLyricsExcept: suspend (Set<String>) -> Boolean = { true }): AccountGraph {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
         val dirs = AccountDirs(folder.newFolder("page-data"), folder.newFolder("page-cache"))
         val account = Account(api.server, "tester", "page", dirs)
         return AccountGraph(account, api, wiring = AccountWiring(settings, reach, {}, downloads = {
             catalogue = it.catalogue
-            downloads()
+            downloads(removeLyricsExcept = removeLyricsExcept)
         }))
     }
 
@@ -683,6 +686,68 @@ class DownloadsTest {
         if (view is ViewRootForTest) return search(view.semanticsOwner.rootSemanticsNode)
         if (view is ViewGroup) return (0 until view.childCount).firstNotNullOfOrNull { actionIn(view.getChildAt(it), matches) }
         return null
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(application = org.medianexus.music.App::class, qualifiers = "w360dp-h680dp-mdpi")
+    fun retryIsWithdrawnAndAnAlreadyDispatchedTapIsAnsweredWhileRemoving() {
+        reach.value = Reach(manual = true)
+        val cleaningLyrics = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val continueRemoval = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var armed = false
+        val account = pageAccount {
+            if (armed) {
+                cleaningLyrics.complete(Unit)
+                continueRemoval.await()
+            }
+            true
+        }
+        val engine = checkNotNull(account.downloads)
+        val clock = shadowOf(Looper.getMainLooper())
+        val toasts = mutableListOf<String>()
+        val listening = scope.launch { context.graph.toasts.shown.collect { toasts += it } }
+        try {
+            run { engine.download(emptyList()) }
+            val failed = song("s1")
+            catalogue.failed(Failed(failed, "The server went away.", network = true))
+            engine.refresh()
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                val text = context.getString(R.string.retry_failed)
+                fun retry() = actionIn(activity.window.decorView) {
+                    it.config.getOrNull(SemanticsProperties.Text)?.any { label -> label.text == text } == true
+                }
+                activity.showPage(account) { org.medianexus.music.ui.downloads.DownloadsContent(titled = true) }
+                clock.idleFor(600, TimeUnit.MILLISECONDS)
+                checkNotNull(retry()) { "The failure did not offer Retry" }
+
+                armed = true
+                val removal = scope.async { engine.removeAll() }
+                until("the catalogue cleared before the lyrics step") {
+                    cleaningLyrics.isCompleted && catalogue.state.value.failed.isEmpty()
+                }
+                assertTrue(engine.shown.value.removing)
+                // A touch from the preceding frame can arrive before Compose has drawn
+                // the new summary. Tap while its real semantics node is still attached.
+                val precedingFrame = retry()
+                precedingFrame?.invoke()
+                clock.idleFor(75, TimeUnit.MILLISECONDS)
+                val offeredDuringClear = retry()
+                offeredDuringClear?.invoke()
+                assertEquals("Retry was still offered for the cleared failure", null, offeredDuringClear)
+                if (precedingFrame != null) {
+                    assertTrue("the preceding frame's tap produced no words", context.getString(R.string.removing_downloads) in toasts)
+                }
+                assertTrue(engine.state.value.active.isEmpty())
+
+                continueRemoval.complete(Unit)
+                until("the removal finished") { removal.isCompleted }
+            }
+        } finally {
+            continueRemoval.complete(Unit)
+            listening.cancel()
+            account.close()
+        }
     }
 
     @Test
