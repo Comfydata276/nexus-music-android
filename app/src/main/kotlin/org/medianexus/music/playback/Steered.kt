@@ -23,6 +23,7 @@ internal data class Steered(
     val repeat: Int,
     val volume: Float?,
     private val peer: JsonObject?,
+    val volumeHeardAt: Long? = null,
 ) {
     /** A fresh view can change its handle while it still describes the same peer's queue. */
     fun sameQueueAs(other: Steered): Boolean =
@@ -42,6 +43,7 @@ internal data class Steered(
             val manual = upcoming.takeWhile { it.value("queued")?.booleanOrNull == true }.size
             val stale = view.value("stale")?.booleanOrNull == true
             val projected = !stale && player.value("playing")?.booleanOrNull == true
+            val pending = view.value("pending")?.booleanOrNull == true
             return Steered(
                 handle = handle,
                 queueNumber = against.value("queue_number")?.longOrNull ?: return null,
@@ -61,11 +63,14 @@ internal data class Steered(
                 playing = !stale && (view.value("confirmed_playing")?.booleanOrNull ?: projected),
                 playButtonShowsPause = projected,
                 stale = stale,
-                pending = view.value("pending")?.booleanOrNull == true,
+                pending = pending,
                 shuffle = full.value("shuffle")?.booleanOrNull == true,
                 repeat = full.value("repeat")?.intOrNull ?: Repeat.OFF,
                 volume = full.value("volume")?.floatOrNull?.takeIf { !stale && view.value("can_set_volume")?.booleanOrNull == true },
                 peer = view.obj("peer"),
+                // The slider may show an optimistic command. Only take a reading from
+                // the peer when core is no longer projecting a pending command.
+                volumeHeardAt = player.value("heard_ms")?.longOrNull?.takeUnless { pending || stale },
             )
         }
 

@@ -725,11 +725,11 @@ class LiveDriverTest {
 
     @Test
     fun thePeerPauseNeedsEveryConditionOfItsOwnLine() {
-        for (bits in 0 until 64) {
+        for (bits in 0 until 128) {
             fun set(bit: Int) = bits and (1 shl bit) != 0
             assertEquals("conditions $bits", bits == 63, keepSteeredPause(
                 peerPaused = set(0), serviceForeground = set(1), sameLine = set(2),
-                sameSession = set(3), linked = set(4), online = set(5),
+                sameSession = set(3), linked = set(4), online = set(5), inCall = set(6),
             ))
         }
     }
@@ -739,7 +739,7 @@ class LiveDriverTest {
         ReplyWire(backend).use { rig ->
             rig.open()
             val foreground = java.util.concurrent.atomic.AtomicBoolean(true)
-            rig.pause(foreground::get)
+            rig.pause(serviceForeground = foreground::get)
             assertTrue(rig.live.canStartSteeredPause(rig.line))
             rig.now += 60_000
             rig.configure()
@@ -753,6 +753,45 @@ class LiveDriverTest {
             assertEquals(rig.line, rig.closed.poll(EVENT_SECONDS, TimeUnit.SECONDS))
             assertFalse(rig.live.canStartSteeredPause(rig.line))
             foreground.set(true)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
+    fun aPauseDuringAnExistingCallOnlyKeepsItsReply() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            // Communication mode is already active. It did not take playback focus,
+            // and its callback had no existing hold to clear.
+            val call = java.util.concurrent.atomic.AtomicBoolean(true)
+            rig.pause(serviceForeground = { true }, inCall = call::get)
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertEquals(JsonPrimitive(rig.now + 10_000), rig.deadline())
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+
+            call.set(false)
+            rig.now += 15_000
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
+    fun aCallThatStartsAfterPauseEndsTheHoldWithoutRearmingIt() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            val call = java.util.concurrent.atomic.AtomicBoolean(false)
+            rig.pause(serviceForeground = { true }, inCall = call::get)
+            assertTrue(rig.live.canStartSteeredPause(rig.line))
+
+            call.set(true)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+            call.set(false)
+            rig.now += 15_000
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
             assertFalse(rig.live.canStartSteeredPause(rig.line))
         }
     }
@@ -895,11 +934,12 @@ class LiveDriverTest {
             uses.set(LiveUse(foreground = false, playing = playing, steering = true))
         }
 
-        fun pause(serviceForeground: (() -> Boolean)? = null) = live.withSteeredReply(line, ::configure) {
-            playing(false)
-            serviceForeground?.let { live.peerPaused(line, it) }
-            1
-        }
+        fun pause(inCall: () -> Boolean = { false }, serviceForeground: (() -> Boolean)? = null) =
+            live.withSteeredReply(line, ::configure) {
+                playing(false)
+                serviceForeground?.let { live.peerPaused(line, it, inCall) }
+                1
+            }
 
         fun noOp() = live.withSteeredReply(line, ::configure) { 2 }
 

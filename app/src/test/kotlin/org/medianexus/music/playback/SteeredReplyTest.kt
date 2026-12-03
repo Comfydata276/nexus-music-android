@@ -71,7 +71,7 @@ class SteeredReplyTest {
                     },
                     oneHost = false,
                     answerSteered = { line, apply -> rig.live.withSteeredReply(line, rig::configure, apply) },
-                    peerPaused = { line -> rig.live.peerPaused(line) { serviceForeground } },
+                    peerPaused = { line -> rig.live.peerPaused(line, { serviceForeground }, inCall = { false }) },
                 )
                 player.play(listOf(Song(id = "north", title = "North Arcade")), 0, "Fixture list")
                 shadowOf(Looper.getMainLooper()).idle()

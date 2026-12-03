@@ -66,7 +66,8 @@ internal fun keepSteeredPause(
     sameSession: Boolean,
     linked: Boolean,
     online: Boolean,
-): Boolean = peerPaused && serviceForeground && sameLine && sameSession && linked && online
+    inCall: Boolean,
+): Boolean = peerPaused && serviceForeground && sameLine && sameSession && linked && online && !inCall
 
 /** Translates the core's live effects into work on the private reader and writer. */
 internal class LiveDriver(
@@ -138,10 +139,12 @@ internal class LiveDriver(
         }
     }
 
+    private class PausedPlayback(val serviceForeground: () -> Boolean, val inCall: () -> Boolean)
+
     /** Called inside the reply hold, after the exact peer Pause actually stopped the player. */
-    fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean) {
+    fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
         val attempt = active?.takeIf { !oneHost && it.id == line && allowed(it) } ?: return
-        if (serviceForeground()) attempt.pausedByPeer.set(serviceForeground)
+        if (!inCall() && serviceForeground()) attempt.pausedByPeer.set(PausedPlayback(serviceForeground, inCall))
     }
 
     fun canStartSteeredPause(line: JsonObject): Boolean =
@@ -157,7 +160,7 @@ internal class LiveDriver(
             pausedServiceCheck?.cancel(false)
             pausedServiceCheck = null
         } else if (pausedServiceCheck == null) {
-            val foreground = attempt.pausedByPeer.get() ?: return
+            val paused = attempt.pausedByPeer.get() ?: return
             pausedServiceCheck = worker.schedule({
                 pausedServiceCheck = null
                 if (attempt.keepsSteeredPause(use())) {
@@ -165,7 +168,7 @@ internal class LiveDriver(
                 } else {
                     // Drop this socket before the next core turn. Otherwise its peer can
                     // keep asking until the server's silence timeout after the service exits.
-                    if (active === attempt && !foreground() && !allowed(attempt)) {
+                    if (active === attempt && !paused.serviceForeground() && !allowed(attempt)) {
                         LinkTrace.stamp("closing the line at the end of the peer pause")
                         attempt.line.cancel()
                     }
@@ -500,11 +503,12 @@ internal class LiveDriver(
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
         val line = LiveLine(this, clock)
         val replies = CommandReplies()
-        val pausedByPeer = AtomicReference<(() -> Boolean)?>(null)
+        val pausedByPeer = AtomicReference<PausedPlayback?>(null)
 
         fun keepsSteeredPause(current: LiveUse): Boolean {
             val probe = pausedByPeer.get() ?: return false
-            val serviceForeground = probe()
+            val serviceForeground = probe.serviceForeground()
+            val inCall = probe.inCall()
             val keep = keepSteeredPause(
                 peerPaused = !oneHost && !current.playing,
                 serviceForeground = serviceForeground,
@@ -513,9 +517,10 @@ internal class LiveDriver(
                 sameSession = sameSession(scope),
                 linked = current.steering,
                 online = online() && current.connected,
+                inCall = inCall,
             )
             if (!keep && pausedByPeer.compareAndSet(probe, null)) {
-                LinkTrace.stamp("peer pause hold ended; foreground service=$serviceForeground")
+                LinkTrace.stamp("peer pause hold ended; foreground service=$serviceForeground, call=$inCall")
             }
             return keep && pausedByPeer.get() === probe
         }

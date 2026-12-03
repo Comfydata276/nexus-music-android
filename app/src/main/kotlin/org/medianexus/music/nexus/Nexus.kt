@@ -466,8 +466,8 @@ class Nexus internal constructor(
     internal fun withSteeredReply(line: JsonObject, apply: () -> Int): Int =
         live?.withSteeredReply(line, { onWorker { configureLive() } }, apply) ?: apply()
 
-    internal fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean) {
-        live?.peerPaused(line, serviceForeground)
+    internal fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
+        live?.peerPaused(line, serviceForeground, inCall)
     }
 
     internal fun canStartSteeredPause(line: JsonObject): Boolean = live?.canStartSteeredPause(line) == true

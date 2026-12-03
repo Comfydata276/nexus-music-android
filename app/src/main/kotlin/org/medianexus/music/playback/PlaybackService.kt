@@ -325,11 +325,15 @@ class PlaybackService : MediaLibraryService() {
         lateinit var keys: RemoteVolumeKeys
         val now = android.os.SystemClock::elapsedRealtime
         val steady = RemoteVolumeKeys.Steady(now, sentAt = { row -> keys.sentAt(row) })
-        fun target(): RemoteVolumeKeys.Target? =
-            steady.read(link.target(), link.state.value?.remote?.volume?.let { it * 100.0 })
+        fun target(): RemoteVolumeKeys.Target? {
+            val captured = link.state.value
+            val remote = captured?.remote
+            return steady.read(link.target(captured), remote?.volume?.let { it * 100.0 }, remote?.volumeHeardAt)
+        }
         keys = RemoteVolumeKeys(scope, now, ::target) { row, level ->
-            val remote = link.state.value?.remote
-            remote != null && link.target() == row &&
+            val captured = link.state.value
+            val remote = captured?.remote
+            remote != null && link.target(captured) == row &&
                 link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100.0)), remote.handle)
         }
         graph.adjustFollowedVolume = { direction, repeat ->
@@ -429,7 +433,7 @@ class PlaybackService : MediaLibraryService() {
                 choice = ::carryLinkChoice,
                 handOn = ::handOnLinkQueue,
                 answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
-                peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground) },
+                peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground, ::inCall) },
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)
@@ -3970,6 +3974,10 @@ class PlaybackService : MediaLibraryService() {
      *  system's word: its audio mode. */
     private fun inCall(): Boolean {
         val mode = getSystemService(android.media.AudioManager::class.java)?.mode ?: return false
+        return callMode(mode)
+    }
+
+    private fun callMode(mode: Int): Boolean {
         return mode == android.media.AudioManager.MODE_IN_CALL || mode == android.media.AudioManager.MODE_IN_COMMUNICATION ||
             mode == android.media.AudioManager.MODE_RINGTONE || mode == android.media.AudioManager.MODE_CALL_SCREENING ||
             (Build.VERSION.SDK_INT >= 33 && mode == android.media.AudioManager.MODE_CALL_REDIRECT) || (Build.VERSION.SDK_INT >= 33 && mode == android.media.AudioManager.MODE_COMMUNICATION_REDIRECT)
@@ -3986,8 +3994,9 @@ class PlaybackService : MediaLibraryService() {
      *  end is looked at again. */
     private fun listenForCalls() {
         runCatching {
-            getSystemService(android.media.AudioManager::class.java)?.addOnModeChangedListener(androidx.core.content.ContextCompat.getMainExecutor(this)) {
-                if (inCall()) forgetSteeredPause() else if (waitingForCall != null) callEnded()
+            getSystemService(android.media.AudioManager::class.java)?.addOnModeChangedListener(androidx.core.content.ContextCompat.getMainExecutor(this)) { mode ->
+                if (callMode(mode)) forgetSteeredPause()
+                else if (waitingForCall != null && !inCall()) callEnded()
             }
         }
     }

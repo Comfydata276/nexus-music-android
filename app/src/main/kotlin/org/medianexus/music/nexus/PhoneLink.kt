@@ -522,9 +522,8 @@ internal class PhoneLink(
         }
     }
 
-    fun target(): Long? {
-        if (inCar) return null
-        val captured = shown.value ?: return null
+    fun target(captured: Snapshot? = shown.value): Long? {
+        if (inCar || captured == null) return null
         if (!wanted() || !captured.controlsRemote || !live(captured.selected)) return null
         return captured.selectedRow
     }
