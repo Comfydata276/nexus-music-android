@@ -49,7 +49,7 @@ internal class CarOrderMenus(private val clock: () -> Long) {
     }
 
     companion object {
-        internal const val LIFE_MILLIS = 2 * 60_000L
+        private const val LIFE_MILLIS = 10 * 60_000L
         private const val MOST_MENUS = 128
     }
 }

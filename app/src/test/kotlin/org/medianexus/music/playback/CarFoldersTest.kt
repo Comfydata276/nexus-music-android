@@ -409,7 +409,7 @@ class CarFoldersTest {
         assertEquals((listOf(CarIds.format(list)) + top.drop(3).map { it.id }).toSet(), tree.stale(asked, "playlist:pl3000").toSet())
         assertEquals(listOf(CarIds.format(CarNode.Album("al1"))), tree.stale(asked, "album:al1"))
         assertEquals(listOf("playlists"), tree.stale(asked, "playlists"))
-        assertEquals(emptyList<String>(), tree.stale(asked, "playlist:another"))
+        assertEquals(listOf("playlist/another"), tree.stale(asked, "playlist:another"))
     }
 
     // ---- An entry bigger than a folder ---------------------------------------------------------
@@ -488,6 +488,6 @@ class CarFoldersTest {
         val told = tree.stale(remembered, "playlist:pl15000")
         assertEquals((ranges + CarIds.format(list)).toSet(), told.toSet())
         // Another list's change is not theirs.
-        assertEquals(emptyList<String>(), tree.stale(remembered.filter { it.startsWith("album") }, "playlist:pl3000"))
+        assertEquals(listOf("playlist/pl3000"), tree.stale(remembered.filter { it.startsWith("album") }, "playlist:pl3000"))
     }
 }

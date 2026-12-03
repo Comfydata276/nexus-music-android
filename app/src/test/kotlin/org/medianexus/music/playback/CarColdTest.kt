@@ -132,7 +132,7 @@ class CarColdTest {
 
     @Test
     fun likedPageChangesRefreshTheCountOnTheHomeTile() {
-        assertEquals(listOf("home", "liked"), tree().stale(listOf("home", "liked", "playlists"), library.liked().key))
+        assertEquals(listOf("home", "liked"), tree().stale(emptyList(), library.liked().key))
     }
 
     @Test

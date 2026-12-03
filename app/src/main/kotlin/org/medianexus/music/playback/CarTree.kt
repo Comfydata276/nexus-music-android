@@ -499,6 +499,34 @@ class CarTree(
         }
     }
 
+    private val fixedPageFolders: Map<String, List<CarNode>> = buildMap {
+        put(library.liked().key, listOf(CarNode.Home, CarNode.Liked))
+        put(library.playlists().key, listOf(CarNode.Playlists))
+        put(library.artists().key, listOf(CarNode.Artists))
+        put(library.genres().key, listOf(CarNode.Genres))
+        put(library.stations().key, listOf(CarNode.Radio))
+        put(library.allAlbums(AlbumList.AlphabeticalByName).key, listOf(CarNode.Albums))
+        for ((kind, order) in listOf("newest" to AlbumList.Newest, "recent" to AlbumList.Recent, "frequent" to AlbumList.Frequent)) {
+            put(library.albums(order).key, listOf(CarNode.AlbumsBy(kind)))
+            if (order != AlbumList.Frequent) {
+                val homeKey = library.albums(order, 0, HOME_ROW).key
+                put(homeKey, get(homeKey).orEmpty() + CarNode.Home)
+            }
+        }
+    }
+
+    private fun pageFolders(key: String): List<CarNode> = fixedPageFolders[key] ?: run {
+        val id = key.substringAfter(':', "")
+        if (id.isEmpty()) return emptyList()
+        listOfNotNull(when (key.substringBefore(':')) {
+            "playlist" -> CarNode.Playlist(id)
+            "album" -> CarNode.Album(id)
+            "artist" -> CarNode.Artist(id)
+            "genre" -> CarNode.Genre(id)
+            else -> null
+        })
+    }
+
     /**
      * The key of the kept page a folder's list is read from ("playlist:<id>", "liked"), for
      * the folders that are one list (and so can be shown as ranges of it); null for the
@@ -512,6 +540,11 @@ class CarTree(
         CarNode.Genres -> library.genres().key
         CarNode.Radio -> library.stations().key
         CarNode.Albums, is CarNode.AlbumLetter -> library.allAlbums(AlbumList.AlphabeticalByName).key
+        is CarNode.AlbumsBy -> library.albums(when (node.kind) {
+            "newest" -> AlbumList.Newest
+            "recent" -> AlbumList.Recent
+            else -> AlbumList.Frequent
+        }).key
         CarNode.Liked -> library.liked().key
         is CarNode.Album -> library.album(node.id).key
         is CarNode.Playlist -> library.playlist(node.id).key
@@ -521,27 +554,29 @@ class CarTree(
     }
 
     /**
-     * The folders whose list is the kept page `key`, which has just changed: those among the
-     * folders the car has asked for lately (`asked`, their ids), and every folder of that
-     * list that was shown as ranges, with every range handed out for it, however long ago.
+     * The folders whose list is the kept page `key`, which has just changed: the folder
+     * itself and any other fixed folder that uses the page, plus the ranges known for it.
      * A range is named by places in the list ("songs 201 to 400"); once the list has changed,
      * a range the car still has open shows songs that are no longer at those places, and a
      * tap plays another. Each is to be told its children have changed, so the car asks again.
      */
     fun stale(asked: Collection<String>, key: String): List<String> {
         val ranges = synchronized(split) { split.remove(key).orEmpty().toList() }
-        val likesChanged = key == library.liked().key
-        return (asked.filter { id ->
-            val node = CarIds.parse(id)
-            (node == CarNode.Home && likesChanged) || node?.let(::pageOf) == key
-        } + ranges).distinct()
+        return (pageFolders(key).map(CarIds::format) + asked.filter { id -> CarIds.parse(id)?.let(::pageOf) == key } + ranges).distinct()
     }
 
-    /** Home and Liked songs can both read their count from the playable downloads. */
-    fun likesUsingDownloads(asked: Collection<String>): List<String> {
+    /** Folders outside Downloads that can read their contents from the playable downloads. */
+    fun foldersUsingDownloads(asked: Collection<String>): List<String> {
         val reach = reachNow()
         if (reach.sure && !reach.offline) return emptyList()
-        return stale(asked + CarIds.format(CarNode.Home) + CarIds.format(CarNode.Liked), library.liked().key)
+        val fixed = buildList {
+            add(CarNode.Playlists)
+            if (reach.offline) {
+                addAll(listOf(CarNode.Albums, CarNode.Artists, CarNode.Genres))
+                CarIds.ALBUM_ORDERS.mapTo(this) { CarNode.AlbumsBy(it) }
+            }
+        }
+        return stale(asked, library.liked().key) + fixed.map(CarIds::format)
     }
 
     private fun brief(title: String): String = if (title.length <= 24) title else title.take(23).trimEnd() + "…"
@@ -813,7 +848,12 @@ class CarTree(
      *  changed (see [stale]). */
     fun reordered(asked: Collection<String>, key: String): List<String> {
         val ranges = synchronized(split) { split.remove(key).orEmpty().toList() }
-        return (asked.filter { id -> CarIds.parse(id)?.let(::orderedBy) == key } + ranges).distinct()
+        val folders = when {
+            key == library.liked().key -> listOf(CarNode.Liked, CarNode.DownloadedList(key))
+            key.startsWith("playlist:") -> pageFolders(key) + CarNode.DownloadedList(key)
+            else -> emptyList()
+        }
+        return (folders.map(CarIds::format) + asked.filter { id -> CarIds.parse(id)?.let(::orderedBy) == key } + ranges).distinct()
     }
 
     /**

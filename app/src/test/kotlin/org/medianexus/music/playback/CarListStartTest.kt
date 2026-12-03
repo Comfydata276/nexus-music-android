@@ -16,6 +16,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -195,6 +196,42 @@ class CarListStartTest {
         assertEquals("1 song", children(browser, "home").single { it.mediaId == "liked" }.mediaMetadata.subtitle)
         assertEquals(folders, changes.intersect(folders))
         assertEquals(listOf("like2"), children(browser, "liked").mapNotNull { (CarIds.parse(it.mediaId) as? CarNode.Track)?.songId })
+    }
+
+    @Test
+    fun aFreshLikedPageNotifiesTheOpenShortFolderAfterOtherReads() {
+        val account = checkNotNull(app.graph.accounts.state.value)
+        val first = """{"id":"like1","title":"One","duration":180}"""
+        val second = """{"id":"like2","title":"Two","duration":180}"""
+        server.answers["getStarred2"] = """"starred2":{"song":[$first,$second]}"""
+        // A request already in flight from startup may be for the empty fixture. Install
+        // the starting page first, then use a real server refresh for the change.
+        kotlinx.coroutines.runBlocking {
+            account.pages.put(account.library.liked(), Found(songs = listOf(
+                Song(id = "like1", title = "One", duration = 180),
+                Song(id = "like2", title = "Two", duration = 180),
+            )))
+        }
+        until("online") { app.graph.watch.state.value.let { it.sure && !it.offline } }
+        val changes = mutableSetOf<String>()
+        val car = browser(changes)
+        answer(car.subscribe("home", null))
+        answer(car.subscribe("liked", null))
+        fun tracks() = children(car, "liked").mapNotNull { (CarIds.parse(it.mediaId) as? CarNode.Track)?.songId }.toSet()
+        fun count() = children(car, "home").single { it.mediaId == "liked" }.mediaMetadata.subtitle
+        assertEquals(setOf("like1", "like2"), tracks())
+        assertEquals("2 songs", count())
+        val other = browser()
+        for (n in 1..32) answer(other.getChildren("order/playlist/unknown-$n", 0, 250, null))
+        assertEquals("2 songs", count())
+        changes.clear()
+
+        server.answers["getStarred2"] = """"starred2":{"song":[$second]}"""
+        kotlinx.coroutines.runBlocking { account.library.fresh(account.library.liked()) }
+        until("Home was not notified about the fresh Liked page") { "home" in changes }
+        assertEquals("1 song", count())
+        assertTrue("Liked songs was not notified: $changes", "liked" in changes)
+        assertEquals(setOf("like2"), tracks())
     }
 
     @Test

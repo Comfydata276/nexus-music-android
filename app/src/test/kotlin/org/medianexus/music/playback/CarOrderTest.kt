@@ -270,7 +270,9 @@ class CarOrderTest {
         prefs[key] = ListPrefs(sort = ListView.TITLE, sortChosen = true)
         assertNull(menus.take(beforePhoneSort, live()))
         val beforeExpiry = choice(ListView.ARTIST)
-        elapsed = CarOrderMenus.LIFE_MILLIS
+        elapsed = 10 * 60_000L - 1
+        assertEquals(beforeExpiry, choice(ListView.ARTIST))
+        elapsed++
         assertNull(menus.take(beforeExpiry, live()))
         assertEquals(ListView(ListView.ARTIST), menus.take(choice(ListView.ARTIST), live()))
     }

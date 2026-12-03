@@ -1212,8 +1212,7 @@ class PlaybackService : MediaLibraryService() {
                         if (player.queue.source == key) quietly { player.follow(key, songs, order, playsOffline() ?: { true }) }
                     }
                 }
-                val folders = if (key == now.library.liked().key) asked + likedRanges.values.flatten() else asked.toList()
-                for (id in next.tree.stale(folders, key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+                for (id in next.tree.stale(observedFolders(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
             }
         }
         // A list's order chosen on the phone, or arriving from another device: a list the car
@@ -1228,7 +1227,7 @@ class PlaybackService : MediaLibraryService() {
                 for (key in (was.keys + lists.keys)) {
                     val live = org.medianexus.music.library.ListView.opening(key, lists[key])
                     if (org.medianexus.music.library.ListView.opening(key, was[key]) == live) continue
-                    val folders = next.tree.reordered(asked.toList(), key).filter { CarIds.parse(it) !is CarNode.Order }
+                    val folders = next.tree.reordered(observedFolders(), key).filter { CarIds.parse(it) !is CarNode.Order }
                     for ((browser, menus) in orderBrowsers.toList()) {
                         val changed = menus.changed(live) { next.tree.orderKey(it) == key }
                         for (list in changed) session.notifyChildrenChanged(browser, CarIds.format(CarNode.Order(list)), Int.MAX_VALUE, null)
@@ -1241,11 +1240,12 @@ class PlaybackService : MediaLibraryService() {
             now.added.version.drop(1).collect {
                 // (Only playlists: Liked songs' dates are when each was liked, not these notes.
                 // And only one whose shown order really moved: review of P37, 3.)
-                for (key in asked.mapNotNull { id -> CarIds.parse(id)?.let(next.tree::orderedBy) }.distinct()) {
+                val folders = observedFolders()
+                for (key in folders.mapNotNull { id -> CarIds.parse(id)?.let(next.tree::orderedBy) }.distinct()) {
                     if (!key.startsWith("playlist:")) continue
                     if (org.medianexus.music.library.ListView.opening(key, graph.settings.value.lists[key]).sort != org.medianexus.music.library.ListView.ADDED) continue
                     if (!withContext(Dispatchers.Default) { next.tree.orderMoved(key) }) continue
-                    for (id in next.tree.reordered(asked.toList(), key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+                    for (id in next.tree.reordered(folders, key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
                 }
             }
         }
@@ -1279,7 +1279,7 @@ class PlaybackService : MediaLibraryService() {
                 val home = next.tree.madeForYouShown()
                 val ids = buildList {
                     if (shown != null && home != shown) add(CarIds.format(CarNode.Home))
-                    addAll(next.tree.changedMixFolders(asked, songs, touched))
+                    addAll(next.tree.changedMixFolders(observedFolders(), songs, touched))
                 }
                 shown = home
                 for (id in ids.distinct()) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
@@ -1290,10 +1290,11 @@ class PlaybackService : MediaLibraryService() {
         now.downloads?.let { downloads ->
             next.scope.launch {
                 downloads.browseChanges.drop(1).collect {
+                    val folders = observedFolders()
                     val ids = buildList {
-                        add(CarIds.format(CarNode.Downloads))
-                        addAll(asked.filter(CarIds::downloadFolder))
-                        addAll(next.tree.likesUsingDownloads(asked + likedRanges.values.flatten()))
+                        addAll(CarIds.fixedDownloadFolders)
+                        addAll(folders.filter(CarIds::downloadFolder))
+                        addAll(next.tree.foldersUsingDownloads(folders))
                     }
                     for (id in ids.distinct()) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
                 }
@@ -1366,19 +1367,26 @@ class PlaybackService : MediaLibraryService() {
      * closed and opened again.
      */
     private fun reload() {
-        if (BuildConfig.DEBUG) android.util.Log.d(TAG, "who is signed in changed: the car is asked to look again at ${asked.size + 1} folders")
-        for (id in asked + likedRanges.values.flatten() + CarIds.ROOT) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+        val folders = CarIds.fixedFolders + observedFolders()
+        if (BuildConfig.DEBUG) android.util.Log.d(TAG, "who is signed in changed: the car is asked to look again at ${folders.size} folders")
+        for (id in folders) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
     }
 
-    /** The folders the car has asked for lately, most recent last. */
+    /** Recent ranges and letter buckets cover hosts that read them without subscribing. */
     private val asked = LinkedHashSet<String>()
 
     // Separate from the recent folders: another browser's reads cannot evict these menus.
     // Identity matters for controllers Media3 would otherwise compare by their caller.
     private val orderBrowsers = java.util.IdentityHashMap<MediaSession.ControllerInfo, CarOrderMenus>()
-    private val likedRanges = java.util.IdentityHashMap<MediaSession.ControllerInfo, MutableSet<String>>()
+    private val subscribedFolders = java.util.IdentityHashMap<MediaSession.ControllerInfo, MutableSet<String>>()
+
+    private fun observedFolders(): Set<String> = asked + subscribedFolders.values.flatten()
 
     private fun askedFor(parentId: String) {
+        when (CarIds.parse(parentId)) {
+            is CarNode.Part, is CarNode.AlbumLetter, is CarNode.ArtistLetter -> Unit
+            else -> return
+        }
         asked.remove(parentId)
         asked.add(parentId)
         if (asked.size > MOST_ASKED) asked.remove(asked.first())
@@ -3023,7 +3031,7 @@ class PlaybackService : MediaLibraryService() {
                 orderBrowsers.entries.removeAll { (owner, menus) ->
                     owner === browser || (owner.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION && menus.expired())
                 }
-                likedRanges.remove(browser)
+                subscribedFolders.remove(browser)
             }
             // (What a car says of itself as it connects: whether it shows the tiles' actions,
             // and how many. Debug builds only.)
@@ -3045,8 +3053,8 @@ class PlaybackService : MediaLibraryService() {
          * told to look again, so it sat on "Sign in" after the person had signed in.
          */
         override fun onSubscribe(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, params: LibraryParams?): ListenableFuture<LibraryResult<Void>> {
-            val node = CarIds.parse(parentId) ?: return com.google.common.util.concurrent.Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
-            if (node is CarNode.Part && node.parent == CarNode.Liked) likedRanges.getOrPut(browser) { HashSet() }.add(parentId)
+            if (CarIds.parse(parentId) == null) return com.google.common.util.concurrent.Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            if (parentId !in CarIds.fixedFolders) subscribedFolders.getOrPut(browser) { HashSet() }.add(parentId)
             // The system hands a car of the older kind the folder as it subscribes; a Media3
             // browser waits to be told there is something to fetch.
             if (browser.controllerVersion != MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION) session.notifyChildrenChanged(browser, parentId, Int.MAX_VALUE, params)
@@ -3054,9 +3062,9 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onUnsubscribe(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String): ListenableFuture<LibraryResult<Void>> {
-            likedRanges[browser]?.let { ranges ->
-                ranges.remove(parentId)
-                if (ranges.isEmpty()) likedRanges.remove(browser)
+            subscribedFolders[browser]?.let { folders ->
+                folders.remove(parentId)
+                if (folders.isEmpty()) subscribedFolders.remove(browser)
             }
             return super.onUnsubscribe(session, browser, parentId)
         }
@@ -3378,7 +3386,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
             orderBrowsers.remove(controller)
-            likedRanges.remove(controller)
+            subscribedFolders.remove(controller)
             org.medianexus.music.update.CarControllers.disconnected(controller)
             graph.car?.controller(controller, false)
             forgetPermission(controller)

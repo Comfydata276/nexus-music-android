@@ -81,6 +81,14 @@ object CarIds {
     /** The orders [CarNode.AlbumsBy] can name. */
     val ALBUM_ORDERS = setOf("newest", "recent", "frequent")
 
+    internal val fixedDownloadFolders = listOf(CarNode.Downloads, CarNode.DownloadedSongs, CarNode.DownloadedList("liked")).map(::format)
+
+    /** The folders whose IDs are the same for every account and library. */
+    internal val fixedFolders = (listOf(
+        CarNode.Root, CarNode.Home, CarNode.Playlists, CarNode.Library, CarNode.Liked,
+        CarNode.Albums, CarNode.Artists, CarNode.Genres, CarNode.Radio,
+    ).map(::format) + ALBUM_ORDERS.map { format(CarNode.AlbumsBy(it)) } + fixedDownloadFolders).toSet()
+
     /** The folder a browse range reads from (or the folder itself). */
     private fun folderOf(id: String): CarNode? = when (val node = parse(id)) {
         is CarNode.Part -> node.parent
