@@ -24,7 +24,11 @@ class PhoneLinkWakeTest {
     @Test
     fun anAccountReductionThatCancelsTheLineStillRefusesTheQueuedNext() = accountWakeAcrossPlayerTurn(cancelLine = true)
 
-    private fun accountWakeAcrossPlayerTurn(cancelLine: Boolean) = runTest {
+    @Test
+    fun aHeartbeatOnTheSameLineDoesNotRefuseAQueuedNext() =
+        accountWakeAcrossPlayerTurn(cancelLine = false, heartbeat = true)
+
+    private fun accountWakeAcrossPlayerTurn(cancelLine: Boolean, heartbeat: Boolean = false) = runTest {
         val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
             dispatcher = StandardTestDispatcher(testScheduler), nativeTurn = { _, _ -> JsonObject(emptyMap()) })
         link.open(1, {}, {})
@@ -38,6 +42,14 @@ class PhoneLinkWakeTest {
         runCurrent()
         assertEquals("Hour One", song)
         if (cancelLine) link.ingress(wire("""{"cancel":{"line":$line}}"""))
+        if (heartbeat) {
+            // The heartbeat has no Ready, Cancel or Places effect. The queued Next
+            // must wait for this ordinary ingress reduction to publish that result.
+            link.ingress(wire(""))
+            runCurrent()
+            assertEquals(fence, link.playerCommandFence())
+            assertFalse("Next answered before the heartbeat reduction finished", next.isCompleted)
+        }
         link.reduced()
         assertEquals(if (cancelLine) null else true, next.await())
         assertEquals(if (cancelLine) "Hour One" else "Hour Two", song)
