@@ -45,6 +45,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -2497,9 +2498,28 @@ class DownloadsTest {
             }
         })
 
-        val result = run { engine.removeGroup(group.key, group.songs) }
+        val compacting = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        CrashPoints.at = { point ->
+            if (point == "compact-written") {
+                compacting.countDown()
+                check(finish.await(10, TimeUnit.SECONDS))
+            }
+        }
+        val removal = scope.async { engine.removeGroup(group.key, group.songs) }
+        try {
+            until("the large removal reached disk") { compacting.count == 0L }
+            val shown = engine.shown.value
+            assertEquals(group.key, shown.removingGroup)
+            assertFalse("selective removal must leave the Downloads page available", shown.removing)
+            assertEquals("s1", shown.active.single().song.id)
+        } finally {
+            finish.countDown()
+            CrashPoints.at = null
+        }
 
-        assertEquals(Downloads.Toggled.Removed, result)
+        assertEquals(Downloads.Toggled.Removed, run { removal.await() })
+        assertNull(engine.shown.value.removingGroup)
         assertTrue("removal paused the unrelated queue: $pauses", true !in pauses)
         assertEquals("s1", engine.state.value.active.single().song.id)
         assertFalse(catalogue.state.value.collections.any { it.key == group.key })

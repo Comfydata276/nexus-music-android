@@ -109,6 +109,8 @@ data class DownloadsState(
     /** Bulk removal waits for the queue and its writers before changing the catalogue. */
     val removing: Boolean = false,
     val overview: DownloadOverview? = null,
+    /** A playlist or album removal that leaves the Downloads page available. */
+    val removingGroup: String? = null,
 ) {
     private val activeById by lazy { active.associateBy { it.song.id } }
     private val failedById by lazy { failed.associateBy { it.song.id } }
@@ -697,8 +699,20 @@ class Downloads(
         shown: List<String>,
         cancelOnly: Boolean = false,
         membersCaptured: Boolean = false,
-    ): Toggled = if (cancelOnly) changeGroup(key, shown, true, membersCaptured)
-        else removals.withLock { changeGroup(key, shown, false, membersCaptured) }
+    ): Toggled {
+        if (cancelOnly) return changeGroup(key, shown, true, membersCaptured)
+        return removals.withLock {
+            requireOpen()
+            removingGroup = key
+            try {
+                publish()
+                changeGroup(key, shown, false, membersCaptured)
+            } finally {
+                removingGroup = null
+                publish()
+            }
+        }
+    }
 
     private suspend fun changeGroup(key: String, shown: List<String>, cancelOnly: Boolean, membersCaptured: Boolean): Toggled = asking.withLock {
         awaitReady()
@@ -940,6 +954,7 @@ class Downloads(
     }
 
     private var selectedRows: SelectedRows? = null
+    private var removingGroup: String? = null
     private val selectedParts: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     private suspend fun drop(ids: Set<String>, key: String? = null, members: Set<String> = ids): Catalogue.SelectedResult {
@@ -1576,6 +1591,7 @@ class Downloads(
             hasRemovableFiles = hasRemovableFiles,
             removing = clearing,
             overview = snapshot.overview,
+            removingGroup = removingGroup,
         )
     }
 
