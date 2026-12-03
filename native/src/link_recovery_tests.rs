@@ -140,11 +140,16 @@ impl Rig {
     }
 
     fn word(&self, at: u64, line: &Value, rival: bool) -> Value {
-        let frame = line::ServerFrame::Host(line::Word {
+        self.verdict(at, line, line::Word {
             n: 1, seen: 0, device: rival.then(|| DeviceId::new(4).unwrap()),
             act: rival.then(|| Act::new(1).unwrap()), away: false, car: false,
-        }).encode().unwrap();
-        self.line(at, json!({"text":{"line":line,"body":std::str::from_utf8(frame.bytes()).unwrap()}}))
+        })
+    }
+
+    fn verdict(&self, at: u64, line: &Value, word: line::Word) -> Value {
+        let frame = line::ServerFrame::Host(word).encode().unwrap();
+        let body = std::str::from_utf8(frame.bytes()).unwrap();
+        self.line(at, json!({"text":{"line":line,"body":body}}))
     }
 
     fn state(&self) -> PlayerState {
@@ -249,6 +254,48 @@ impl Drop for Rig {
     fn drop(&mut self) {
         test_close_machine(self.machine);
     }
+}
+
+#[test]
+fn the_bridge_preserves_the_unwritten_claim_only_for_the_nobody_query() {
+    let rig = Rig::new();
+    let report = rig.hold(2);
+    let opened = rig.line(2, json!({"host":{"configure":{
+        "scope":rig.scope,"sharing":false,"eligible_until_ms":120_000,"report":report,
+    }}}));
+    let wire = rig.ready(RECOVERED, &Rig::effect(&opened, "open"));
+    let line: LineId = serde_json::from_value(wire.clone()).unwrap();
+    let act = Act::new(report["act"].as_u64().unwrap()).unwrap();
+
+    let complete = |offer: Value, at| {
+        let permit = Rig::effect(&offer, "send")["permit"].clone();
+        let granted = test_account_turn(rig.machine, &json!({"waits_for":{"permit":permit,"at_ms":at}}));
+        let seq = granted["line_send"]["report"]["write"]["seq"].as_u64().unwrap();
+        rig.line(at + 1, json!({"host":{"written":{"permit":permit}}}));
+        seq
+    };
+    let own = DeviceId::new(3);
+    let held = rig.word(RECOVERED, &wire, false);
+    let claimed = complete(held, RECOVERED);
+    rig.verdict(RECOVERED + 2, &wire, line::Word {
+        n: 2, seen: claimed, device: own, act: Some(act), away: false, car: false,
+    });
+
+    let tell = |at, sounding| {
+        let mut report = report.clone();
+        report["sounding"] = json!(sounding);
+        rig.line(at, json!({"host":{"report":{"scope":rig.scope,"report":report}}}))
+    };
+    let quiet = complete(tell(1_500, false), 1_500);
+    rig.verdict(1_502, &wire, line::Word {
+        n: 3, seen: quiet, device: own, act: Some(act), away: false, car: false,
+    });
+    tell(2_000, true);
+    rig.tick(4_500);
+    let claim = |hold| link_claim_for_stop(rig.machine, line, act, hold);
+    assert_eq!(claim(ClaimHold::Bounded), Some(claimed));
+    assert!(claim(ClaimHold::UntilWritten) > Some(quiet));
+    assert_eq!(claim(ClaimHold::GiveWay), None);
 }
 
 #[test]
