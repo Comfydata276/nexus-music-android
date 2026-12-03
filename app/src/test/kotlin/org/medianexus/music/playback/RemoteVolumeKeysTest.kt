@@ -27,6 +27,27 @@ class RemoteVolumeKeysTest {
     }
 
     @Test
+    fun separatedKeysUseTheLastRequestWhileTheHostStillShowsAnOlderFull() = runTest {
+        val sent = mutableListOf<Double>()
+        var reported = 80.0
+        val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime },
+            { RemoteVolumeKeys.Target(1, reported) }) { _, level -> sent.add(level) }
+        val step = -100.0 / 15
+        keys.adjust(step, distinctPress = true)
+        advanceTimeBy(2_400)
+        reported = 80.0 + step
+        keys.adjust(step, distinctPress = true)
+        advanceTimeBy(2_400)
+        // Full still shows the first step. The third press should build on the second.
+        assertEquals(60.0, keys.adjust(step, distinctPress = true)!!, 0.000001)
+        assertEquals(60.0, sent.last(), 0.000001)
+
+        advanceTimeBy(RemoteVolumeKeys.HELD_MILLIS + 1)
+        reported = 42.0
+        assertEquals(42.0 + step, keys.adjust(step, distinctPress = true)!!, 0.000001)
+    }
+
+    @Test
     fun repeatsSendOneAbsoluteStepPerIntervalEvenWithStaleFeedback() = runTest {
         val sent = mutableListOf<Pair<Long, Double>>()
         val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime },

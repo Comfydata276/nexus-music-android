@@ -56,7 +56,7 @@ internal class RemoteVolumeKeys(
     }
 
     private fun level(here: Target): Double =
-        last?.takeIf { it.target.row == here.row && now() - it.at < FEEDBACK_MILLIS }?.target?.level ?: here.level
+        last?.takeIf { it.target.row == here.row && now() - it.at <= HELD_MILLIS }?.target?.level ?: here.level
 
     private fun request(here: Target, to: Double): Double {
         val goal = to.coerceIn(0.0, 100.0)
@@ -86,7 +86,9 @@ internal class RemoteVolumeKeys(
 
     companion object {
         const val SEND_EVERY_MILLIS = 250L
-        const val HELD_MILLIS = 5_000L
-        const val FEEDBACK_MILLIS = 2_000L
+        // The command answer can move the generation ahead of the volume in the last Full.
+        // Core asks for Full every five seconds. Keep the latest request through that interval
+        // and give the reply one second to arrive before falling back to the reported level.
+        const val HELD_MILLIS = 6_000L
     }
 }
