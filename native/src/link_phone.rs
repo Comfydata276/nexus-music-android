@@ -705,6 +705,10 @@ impl Phone {
         effects
     }
 
+    fn drain_press_outcomes(&mut self) {
+        self.press_effects(Vec::new());
+    }
+
     fn hear_volume(&mut self, full: Option<FullVolume>, effects: &[LiveEffect], turn: &LiveTurn<'_>) {
         let Some(full) = full else { return; };
         if Some(full.id.peer) != self.device.selected_peer()
@@ -772,7 +776,8 @@ impl Phone {
             self.choosing = player.state.choosing.map(|id| (id, self.device.local_wait(now_ms, 7_000)));
         }
         let mut turn = LiveTurn { now_ms, authorized: &authorized, player: &mut player };
-        let mut effects = self.press_effects(Vec::new());
+        self.drain_press_outcomes();
+        let mut effects = Vec::new();
         let mut ingress_fault = false;
         match take_link_ingress(machine) {
             Ok(inputs) => for input in inputs {
@@ -889,6 +894,7 @@ impl Phone {
         #[cfg(test)]
         if let Some(paused) = self.test_adopt.take() {
             self.device.activated(true, paused, now_ms);
+            self.drain_press_outcomes();
         }
         if !ingress_fault && self.host.is_some() {
             #[cfg(test)]
@@ -940,10 +946,7 @@ impl Phone {
                 start_seen = true;
                 pressed_at = credit.map(|at| at.min(now_ms));
             }
-            let first = effects.len();
             staged.extend(self.host_turn(now_ms, pressed_at, start_seen, act_before, &claim, fence, &mut turn, &mut effects));
-            let host_effects = effects.split_off(first);
-            effects.extend(self.press_effects(host_effects));
             if let Some(taken) = self.offer.take() {
                 staged.push(json!({"offer_taken": taken}));
             }
@@ -1030,7 +1033,7 @@ impl Phone {
         // In the car the phone shows its own player everywhere: no line about answering, and
         // the answer to a press sent before the car connected is not shown (3.1, 4.11).
         self.quiet_in_car();
-        effects.extend(self.press_effects(Vec::new()));
+        self.drain_press_outcomes();
         let brief = turn.player.brief();
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
         let next_ms = if self.host.is_some() {
@@ -1111,8 +1114,10 @@ impl Phone {
         let at = seen.at_ms.min(now_ms);
         if !seen.connected && !was && seen.changes > before {
             self.device.host_car(true, at);
+            self.drain_press_outcomes();
         }
         self.device.host_car(seen.connected, at);
+        self.drain_press_outcomes();
     }
 
     /// The account was retired (brief P34, R4): its activation ends now, and the kept press and
@@ -1129,6 +1134,7 @@ impl Phone {
                 return;
             }
             self.device.host_ended();
+            self.drain_press_outcomes();
         }
     }
 
@@ -1155,6 +1161,7 @@ impl Phone {
         // facts are not news to the rule, and nothing is stopped without it.
         if facts.queue_number == 0 {
             self.device.host_tick(now_ms);
+            self.drain_press_outcomes();
             if let Some(state) = self.device.host_report(now_ms) {
                 staged.push(json!({"host_report": state}));
             }
@@ -1175,21 +1182,28 @@ impl Phone {
         } else if started && side.offer_taken.take().is_some() {
         } else if started {
             self.device.activated(false, false, pressed_at.unwrap_or(now_ms));
+            self.drain_press_outcomes();
         }
         if before.is_some_and(|before| before.playing) && !now.playing {
             self.device.host_paused();
+            self.drain_press_outcomes();
         }
         // R2, on every turn: an activation with nothing to play is ended; sound with no
         // activation is claimed there and then (never deliberate).
         let (act, stopping) = self.device.host_rule().map_or((None, None), |rule| (rule.act(), rule.stopping()));
         if !now.has_song && act.is_some() {
             self.device.host_ended();
+            self.drain_press_outcomes();
         } else if now.playing && now.has_song && act.is_none() && stopping.is_none() {
             self.device.activated(false, false, pressed_at.filter(|_| started).unwrap_or(now_ms));
+            self.drain_press_outcomes();
         }
         // Sounding is actual sound (4.8): buffering and stalls are not.
         self.device.host_sounding(facts.playing && facts.sounding_queue == Some(facts.queue_number));
+        self.drain_press_outcomes();
         self.device.host_tick(now_ms);
+        self.drain_press_outcomes();
+        let Some(side) = self.host.as_mut() else { return staged };
 
         // The stopping rule, read against the line client's claim record now (4.4). The writer
         // is fenced first, in memory, once for that activation; the player stops at once; the
@@ -1211,11 +1225,15 @@ impl Phone {
             fence(fenced, false);
         }
         if let Some((stop, said)) = self.device.host_turn(turn, claim) {
-            effects.extend(said);
+            effects.extend(self.press_effects(said));
             staged.push(json!({"host_stopped": {"act": stop.act, "owner": nexus_core::handover::HANDED}}));
+        } else {
+            self.drain_press_outcomes();
         }
         let facts = turn.player.facts();
-        side.last = Some(HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() });
+        if let Some(side) = self.host.as_mut() {
+            side.last = Some(HostFacts { queue_number: facts.queue_number, playing: facts.playing, has_song: turn.player.has_song() });
+        }
         if let Some(state) = self.device.host_report(now_ms) {
             staged.push(json!({"host_report": state}));
         }
@@ -1500,6 +1518,7 @@ impl Phone {
                 let Some(pause) = effects.iter().position(|effect| matches!(effect, LiveEffect::PauseMarked(_))) else {
                     return effects;
                 };
+                self.drain_press_outcomes();
                 let pause_effects = self.device.pause_marked(key, turn);
                 if !pause_effects.iter().any(|effect| matches!(effect, LiveEffect::UndoMark(undo) if *undo == key)) {
                     self.installed.remove(&mark);
