@@ -382,3 +382,70 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
         }
     }
 }
+
+#[test]
+fn refused_step_gets_due_read_and_the_batch_ends_each_waiting_key() {
+    let mut rig = Rig::new(None);
+    let at = |queue_number, generation| Against { at: At { generation, minute: 1 }, queue_number };
+    let mut den = LiveState {
+        speaks: rig.phone.device.speaks_now(), against: at(9, 1), busy: false, playing: true,
+        title: "North Arcade".into(), artist: "Fable".into(), steering: String::new(), can_set_volume: true,
+        full: None, queue: None, can_start: None, intends: None, applied: None,
+    };
+    let wire = |state: &LiveState, applied: Value, changed: bool| {
+        let mut value: Value = serde_json::from_slice(state.payload().unwrap().bytes()).unwrap();
+        value["applied"] = applied;
+        if changed { value = json!({"changed": true, "state": value}); }
+        Payload::read(&serde_json::to_vec(&value).unwrap()).unwrap()
+    };
+    let event = |row, key: Nonce| Event::VolumeStep { row, count: -1, key: key.to_hex() };
+    let first = Nonce::from_bytes([9; 16]);
+    let waiting = [10, 11, 12].map(|n| Nonce::from_bytes([n; 16]));
+
+    rig.ask(1, LiveAsk::Look(Want::Brief));
+    let opened = rig.turn(1_000, Event::Tick, stopped(), &no_command, &|| None);
+    let brief = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Brief), _)))).unwrap();
+    rig.dispatch(PeerKind::Answer, brief.nonce, brief.number, den.payload().unwrap());
+    let discovered = rig.turn(1_025, Event::Ingress, stopped(), &no_command, &|| None);
+    let row = discovered.snapshot["rows"][0]["handle"].as_u64().unwrap();
+    let choose = rig.turn(1_050, Event::Choose { row }, stopped(), &no_command, &|| None);
+    let full = sends(&choose).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    den.full = Some(Full { volume: 0.8, ..state(9, 1.0, true, true, true).full });
+    rig.dispatch(PeerKind::Answer, full.nonce, full.number, wire(&den, json!({"mask": 17, "sample": 1}), false));
+    rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
+
+    let first_turn = rig.turn(1_100, event(row, first), stopped(), &no_command, &|| None);
+    let sent = sends(&first_turn).find(|f| f.nonce == first).unwrap();
+    for (i, key) in waiting.iter().enumerate() {
+        let queued = rig.turn(1_120 + i as u64 * 10, event(row, *key), stopped(), &no_command, &|| None);
+        assert!(sends(&queued).all(|f| f.nonce != *key));
+    }
+    rig.dispatch(PeerKind::Answer, sent.nonce, sent.number, LiveAnswer::Refused(Why::Cannot).payload().unwrap());
+    let refused = rig.turn(1_155, Event::Ingress, stopped(), &no_command, &|| None);
+    assert!(refused.effects.iter().any(|e| e["volume_step_ended"]["key"] == first.to_hex()
+        && e["volume_step_ended"]["result"] == "refused"));
+    let is_full = |f: &ToPeer| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)));
+    let read = sends(&refused).find(&is_full).map(|f| (1_155, f)).unwrap_or_else(|| {
+        let deadline = refused.next_ms.unwrap().max(2_075);
+        let due = rig.turn(deadline, Event::Tick, stopped(), &no_command, &|| None);
+        let read = sends(&due).find(&is_full).expect("deadline turn requests the recovery Full");
+        (deadline, read)
+    });
+    den.against = at(9, 2);
+    rig.dispatch(PeerKind::Answer, read.1.nonce, read.1.number, wire(&den, json!({"sample": 2, "volume": 0.8}), false));
+    let ready = rig.turn(read.0 + 10, Event::Ingress, stopped(), &no_command, &|| None);
+    let batch = sends(&ready).find(|f| f.nonce == waiting[0]).expect("one recovered batch for the waiting keys");
+    assert!(matches!(LiveAsk::read(&batch.payload), Some((LiveAsk::Do { command: Command::VolumeStep { count: -3 }, .. }, _))));
+    assert!(sends(&ready).all(|f| !waiting[1..].contains(&f.nonce)));
+    den.full = None;
+    den.against = at(9, 3);
+    rig.dispatch(PeerKind::Answer, batch.nonce, batch.number, wire(&den, json!({"sample": 3, "volume": 0.65}), true));
+    let done = rig.turn(read.0 + 20, Event::Ingress, stopped(), &no_command, &|| None);
+    let outcomes: Vec<_> = done.effects.iter().filter_map(|e| e.get("volume_step_ended")).collect();
+    assert_eq!(outcomes.len(), waiting.len());
+    for key in waiting {
+        assert!(outcomes.iter().any(|e| e["key"] == key.to_hex() && e["result"] == "applied"));
+    }
+    assert_eq!(done.snapshot["steering_volume"]["level"], 0.65);
+    assert!(sends(&done).all(|f| !is_full(&f)));
+}

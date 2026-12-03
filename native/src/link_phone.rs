@@ -713,7 +713,7 @@ impl Phone {
             }
             LiveEffect::NotDelivered(id) => (id.nonce, Some(id.peer), Some(id.peer.line), "not delivered".into()),
             LiveEffect::Unknown(id) => (id.nonce, Some(id.peer), Some(id.peer.line), "unknown".into()),
-            LiveEffect::PressRefused { peer, line, nonce, reason } => (*nonce, *peer, *line, format!("{reason:?}")),
+            LiveEffect::PressRefused { peer, line, nonce, reason, .. } => (*nonce, *peer, *line, format!("{reason:?}")),
             LiveEffect::PressRoutedHere { nonce } => (*nonce, None, None, "routed here".into()),
             LiveEffect::PressOutcomesLost => {
                 self.volume_steps_ended.extend(std::mem::take(&mut self.volume_steps).into_iter()
@@ -1970,15 +1970,15 @@ mod tests {
             let retired = LineId { line_generation: peer.line.line_generation + 1, ..peer.line };
             {
                 link.phone.volume_effects(&[LiveEffect::PressRefused {
-                    peer: Some(LivePeer { line: retired, ..peer }), line: Some(retired), nonce, reason,
+                    peer: Some(LivePeer { line: retired, ..peer }), line: Some(retired), nonce, reason, announced: false,
                 }]);
                 assert_eq!(link.phone.volume_key.as_ref().unwrap().status, VolumeStatus::Queued);
                 link.phone.volume_effects(&[LiveEffect::PressRefused {
-                    peer: Some(peer), line: Some(peer.line), nonce: WaitingPhone::nonce(22), reason,
+                    peer: Some(peer), line: Some(peer.line), nonce: WaitingPhone::nonce(22), reason, announced: false,
                 }]);
                 assert_eq!(link.phone.volume_key.as_ref().unwrap().status, VolumeStatus::Queued);
                 link.phone.volume_effects(&[LiveEffect::PressRefused {
-                    peer: Some(peer), line: Some(peer.line), nonce, reason,
+                    peer: Some(peer), line: Some(peer.line), nonce, reason, announced: false,
                 }]);
                 assert_eq!(link.phone.volume_key.as_ref().unwrap().status, VolumeStatus::Failed, "{reason:?}");
             }

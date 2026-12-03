@@ -335,6 +335,7 @@ class PlaybackService : MediaLibraryService() {
             if (captured?.volumeSteps == true) {
                 if (link.volumeStep(row, direction)) org.medianexus.music.FollowedVolumeFeedback.Measured(row) else null
             } else if (steps > 0) {
+                if (BuildConfig.DEBUG) org.medianexus.music.nexus.LinkTrace.stamp("legacy volume hardware key $direction")
                 keys.adjust(direction * 100.0 / steps, distinctPress = !repeat)?.roundToInt()
                     ?.let { org.medianexus.music.FollowedVolumeFeedback.Legacy(it) }
             } else null
