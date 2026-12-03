@@ -614,7 +614,7 @@ class Downloads(
         if (!recorded) return Asked.ListNotSaved
         if (byHand) reasked?.let { later ->
             proper.mapTo(later.ids) { it.id }
-            if (list != null) later.lists += list.key
+            if (list != null) later.lists[list.key] = System.nanoTime()
             if (own) proper.mapTo(later.singles) { it.id }
         }
         if (fresh.isEmpty()) {
@@ -1034,7 +1034,7 @@ class Downloads(
                 val pending = asks.keys.intersect(later.ids)
                 val done = resetIndex({ it !in later.ids }, all = later.ids.isEmpty()) {
                     synchronized(coverWrites) {
-                        catalogue.clear(later.ids, later.lists, later.singles, pending) { later.catalogueCleared = true }
+                        catalogue.clear(later.ids, later.lists.keys, later.singles, pending) { later.catalogueCleared = true }
                     }
                 }
                 batch.retainAll(later.ids)
@@ -1046,7 +1046,10 @@ class Downloads(
                 done && !lyricsRemovalIncomplete
             }
         } finally {
-            if (later.catalogueCleared) allRemovals++
+            if (later.catalogueCleared) {
+                allRemovals++
+                lastRekeptAt = later.lists
+            }
             reasked = null
             finishRemoval()
             later.finished.complete(Unit)
@@ -1057,12 +1060,13 @@ class Downloads(
         val finished = kotlinx.coroutines.CompletableDeferred<Unit>()
         @Volatile var catalogueCleared = false
         val ids = HashSet<String>()
-        val lists = HashSet<String>()
+        val lists = HashMap<String, Long>()
         val singles = HashSet<String>()
     }
 
     private var reasked: RemovalWishes? = null
     private var allRemovals = 0L
+    private var lastRekeptAt = emptyMap<String, Long>()
 
     /** Bulk removal temporarily pauses work and waits for everything writing to the folder. */
     @Volatile private var clearing = false
@@ -1177,17 +1181,19 @@ class Downloads(
 
     /** The lists downloaded whole: fetches whatever they have gained (Windows'
      *  `sync_collections`). `fresh` gets a list as the server has it now, with its songs. */
-    suspend fun topUp(fresh: suspend (DownloadedList) -> Pair<DownloadedList, List<Song>>?) {
+    data class ListUpdate(val list: DownloadedList, val songs: List<Song>, val beganAtNanos: Long)
+
+    suspend fun topUp(fresh: suspend (DownloadedList) -> ListUpdate?) {
         requireOpen()
         if (reach.value.offline) return
         for (list in catalogue.state.value.collections) {
             requireOpen()
-            val (now, songs) = try {
+            val (now, songs, beganAtNanos) = try {
                 fresh(list)
             } catch (_: org.medianexus.music.net.ApiError) {
                 null
             } ?: continue
-            follow(now, songs)
+            follow(now, songs, beganAtNanos)
         }
     }
 
@@ -1197,13 +1203,19 @@ class Downloads(
      * quietly. Nothing is taken out: a song gone from the list stays downloaded, as on
      * Windows. Does nothing for a list that isn't downloaded whole.
      */
-    suspend fun follow(list: DownloadedList, songs: List<Song>) {
+    suspend fun follow(list: DownloadedList, songs: List<Song>, beganAtNanos: Long = System.nanoTime()) {
         val generation = allRemovals
+        val rekeptDuringRemoval = reasked?.lists?.get(list.key)
+        val rekept = rekeptDuringRemoval ?: lastRekeptAt[list.key]
+        if (rekept != null && beganAtNanos <= rekept) return
         val wish = catalogue.state.value.collections.firstOrNull { it.key == list.key } ?: return
-        // Page refreshes yield to actions waiting for disk, and a newer wish takes priority.
+        // A page read from a later wish may cross that removal. An older request, or a
+        // page that waited across a second removal, cannot reinstate a previous wish.
         onDisk {}
         afterRemoval {
-            if (generation != allRemovals) return@afterRemoval
+            if (generation != allRemovals && (rekeptDuringRemoval == null || allRemovals != generation + 1)) return@afterRemoval
+            val latestRekeep = lastRekeptAt[list.key]
+            if (latestRekeep != null && beganAtNanos <= latestRekeep) return@afterRemoval
             val kept = onDisk {
                 val was = catalogue.collection(list.key)
                 if (was !== wish) return@onDisk false

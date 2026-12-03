@@ -105,12 +105,17 @@ class PageCacheTest {
             gate.await()
             listOf("one")
         }
-        val first = async { cache.fresh(spec) }
-        val second = async { cache.fresh(spec) }
+        val change = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { cache.changes.first() }
+        val first = async { cache.freshChange(spec) }
         withTimeout(2_000) { while (asked.get() == 0) kotlinx.coroutines.delay(5) }
+        val joinedAfter = System.nanoTime()
+        val second = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { cache.freshChange(spec) }
         gate.complete(Unit)
-        assertEquals(listOf("one"), first.await())
-        assertEquals(listOf("one"), second.await())
+        val reply = first.await()
+        assertEquals(listOf("one"), reply.value)
+        assertEquals(reply, second.await())
+        assertEquals(reply, withTimeout(2_000) { change.await() })
+        assertTrue(reply.beganAtNanos <= joinedAfter)
         assertEquals(1, asked.get())
     }
 

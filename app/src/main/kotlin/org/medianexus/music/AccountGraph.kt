@@ -799,10 +799,10 @@ class AccountGraph(
         // A list downloaded whole follows its kept page: its order, and the songs it gains.
         downloads?.let { downloads ->
             scope.launch {
-                pages.changes.collect { (key, value) ->
+                pages.changes.collect { (key, value, beganAtNanos) ->
                     val list = catalogue.collection(key) ?: return@collect
                     val (now, songs) = org.medianexus.music.downloads.DownloadedViews.listOf(key, value, list) ?: return@collect
-                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) { downloads.follow(now, songs) }
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) { downloads.follow(now, songs, beganAtNanos) }
                 }
             }
         }

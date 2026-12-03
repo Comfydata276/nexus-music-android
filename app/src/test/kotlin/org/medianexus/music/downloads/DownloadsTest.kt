@@ -1741,7 +1741,7 @@ class DownloadsTest {
         // The playlist's page arrives from the server, and the server is found to be back:
         // both used to fetch every cancelled song again.
         run { engine.follow(list("playlist:p1", songs), songs) }
-        run { engine.topUp { it to songs } }
+        run { engine.topUp { Downloads.ListUpdate(it, songs, System.nanoTime()) } }
         // (Something asked for afterwards has arrived: anything asked for before it would
         // have been asked of the server by now.)
         run { engine.download(listOf(song("s9"))) }
@@ -2605,6 +2605,38 @@ class DownloadsTest {
     }
 
     @Test
+    fun aCarPageReadAfterRekeepingAPlaylistFollowsItAcrossRemoveAll() {
+        reach.value = Reach(manual = true)
+        val removed = savedForRemoval("s1")
+        val retained = savedForRemoval("s2")
+        val new = song("s3")
+        val original = list("playlist:p1", listOf(removed, retained))
+        val engine = downloads()
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(removed, retained), original) })
+
+        InFlight.enter(catalogue.dir)
+        val removal = scope.async { engine.removeAll() }
+        val page = try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            val rekept = original.copy(songs = listOf(retained.id))
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(retained), rekept) })
+            reach.value = Reach()
+            scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                engine.follow(rekept.copy(name = "Refreshed in the car"), listOf(retained, new))
+            }
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        until("the removal and the fresh page both returned") { removal.isCompleted && page.isCompleted }
+        val list = checkNotNull(catalogue.collection(original.key))
+        assertEquals("Refreshed in the car", list.name)
+        assertEquals(listOf(retained.id, new.id), list.songs)
+        assertFalse(catalogue.has(removed.id))
+        assertTrue(catalogue.has(retained.id))
+        assertTrue("the fresh page's addition was not queued", new.id in engine.pendingIds() || catalogue.has(new.id))
+    }
+
+    @Test
     fun aPageWaitingAcrossRemoveAllDoesNotRestoreMembersToARekeptPlaylist() {
         reach.value = Reach(manual = true)
         val a = savedForRemoval("s1")
@@ -2612,6 +2644,7 @@ class DownloadsTest {
         val original = list("playlist:p1", listOf(a, b))
         val engine = downloads()
         assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(a, b), original) })
+        val oldRead = System.nanoTime()
         InFlight.enter(catalogue.dir)
         val removing = scope.async { engine.removeAll() }
         val waiting = try {
@@ -2623,6 +2656,8 @@ class DownloadsTest {
             InFlight.leave(catalogue.dir)
         }
         until("the removal and the old page both returned") { removing.isCompleted && waiting.isCompleted }
+        // The old page may also have been in flight until after the wish was kept again.
+        run { engine.follow(original, listOf(a, b), oldRead) }
         assertEquals(listOf(b.id), catalogue.collection(original.key)?.songs)
         assertFalse(catalogue.has(a.id))
         assertTrue(catalogue.has(b.id))

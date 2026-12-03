@@ -51,6 +51,9 @@ data class Page<out T>(
 /** A page as the server gave it, and when it was asked for. */
 class Heard(val key: String, val value: Any?, val askedAt: Long)
 
+/** A kept page with the monotonic time its request or local change began. */
+data class PageChange<out T>(val key: String, val value: T, val beganAtNanos: Long)
+
 /** One page that can be asked for: what it's kept under, how it's written down, and how it's
  *  fetched. `key` is what was asked for, so the same question always finds the same copy. */
 class PageSpec<T>(val key: String, val serializer: KSerializer<T>, val fetch: suspend () -> T)
@@ -119,7 +122,7 @@ class PageCache(
     private val memory = LinkedHashMap<String, Slot>(32, 0.75f, true)
     private var held = 0L
 
-    private val inFlight = ConcurrentHashMap<String, Deferred<Any?>>()
+    private val inFlight = ConcurrentHashMap<String, Deferred<PageChange<Any?>>>()
 
     /** For tests: a page kept in memory waits here before it is written to disk. */
     internal var beforeWrite: suspend (key: String) -> Unit = {}
@@ -127,8 +130,8 @@ class PageCache(
     /** Every page as it is kept afresh (a fetch, or a change made here such as a like), with
      *  its key, in the order kept, none dropped. For whatever shows or plays a list to follow
      *  it. */
-    private val keptNow = MutableSharedFlow<Pair<String, Any?>>(extraBufferCapacity = Int.MAX_VALUE)
-    val changes: SharedFlow<Pair<String, Any?>> = keptNow.asSharedFlow()
+    private val keptNow = MutableSharedFlow<PageChange<Any?>>(extraBufferCapacity = Int.MAX_VALUE)
+    val changes: SharedFlow<PageChange<Any?>> = keptNow.asSharedFlow()
 
     /** Every answer from the server that was kept, with when it was asked for (by `clock`),
      *  in the order kept: for whatever follows what the server says about things that are on
@@ -201,18 +204,21 @@ class PageCache(
      * was asked (a like made on another device, missed). The older answer, if its write comes
      * last, does not overwrite the newer ([store] numbers each in turn).
      */
-    suspend fun <T> fresh(spec: PageSpec<T>): T {
+    suspend fun <T> fresh(spec: PageSpec<T>): T = freshChange(spec).value
+
+    internal suspend fun <T> freshChange(spec: PageSpec<T>): PageChange<T> {
         val shared = inFlight.computeIfAbsent(spec.key) { key ->
-            lateinit var self: Deferred<Any?>
+            lateinit var self: Deferred<PageChange<Any?>>
             // On the cache's own scope: a caller that gives up (a screen closed, the car moved
             // on) doesn't cancel the request for anyone else, and the answer is kept anyway.
             self = scope.async(io, start = CoroutineStart.LAZY) {
                 try {
                     val since = versionOf(key)
                     val askedAt = clock()
+                    val beganAt = System.nanoTime()
                     val value = spec.fetch()
-                    val stored = store(spec, value, since, askedAt, kept = { inFlight.remove(key, self) })
-                    if (stored) value else kept(spec) ?: value
+                    val stored = store(spec, value, since, askedAt, beganAt) { inFlight.remove(key, self) }
+                    PageChange(key, if (stored) value else kept(spec) ?: value, beganAt)
                 } finally {
                     // (This request's own: another may have taken its place since it ended.)
                     inFlight.remove(key, self)
@@ -222,7 +228,7 @@ class PageCache(
         }
         shared.start()
         @Suppress("UNCHECKED_CAST")
-        return shared.await() as T
+        return shared.await() as PageChange<T>
     }
 
     /** The page as the server sent it within the last `withinMillis`, without asking again. */
@@ -379,7 +385,14 @@ class PageCache(
      * numbered as it is kept, and a write that comes after a newer one's is not made: an
      * older answer never overwrites a newer, in memory or on disk.
      */
-    private suspend fun <T> store(spec: PageSpec<T>, value: T, since: Long?, askedAt: Long?, kept: () -> Unit = {}): Boolean {
+    private suspend fun <T> store(
+        spec: PageSpec<T>,
+        value: T,
+        since: Long?,
+        askedAt: Long?,
+        beganAt: Long = System.nanoTime(),
+        kept: () -> Unit = {},
+    ): Boolean {
         val slot = slotFor(spec.key)
         val mine = synchronized(state) {
             if (since != null && slot.version != since) return false
@@ -387,7 +400,7 @@ class PageCache(
             hold(spec.key, slot, value, fresh = true)
             // Told under the same lock that numbers the change: in its order, and (the buffer
             // has no end) never dropped.
-            keptNow.tryEmit(spec.key to value)
+            keptNow.tryEmit(PageChange(spec.key, value, beganAt))
             if (askedAt != null) heardNow.tryEmit(Heard(spec.key, value, askedAt))
             slot.version
         }
