@@ -3,6 +3,7 @@ package org.medianexus.music.playback
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.media3.session.DefaultMediaNotificationProvider
 import java.util.concurrent.TimeUnit
@@ -26,8 +27,8 @@ import org.robolectric.annotation.Config
  * The playback service itself, with Media3's real session service under it, started the way
  * a headset or a car's Play button starts it, with nothing to resume: the case in which the
  * old order of things (read first, foreground when playing) never reached the foreground at
- * all. Nothing here waits in real time for the service to do something: the main thread
- * moves, and its clock moves, only when a test says so.
+ * all. The tests can drain immediate main-thread work while keeping the clock frozen,
+ * including when the service must first finish IO on another dispatcher.
  *
  * What these can't show is the button's journey through the platform's own media session,
  * which a cold start takes before Media3's notification controller has connected: that is
@@ -169,12 +170,19 @@ class ColdStartTest {
             check(System.nanoTime() < until) { "the saved queue was not read in thirty seconds" }
             Thread.yield()
         }
+        val at = SystemClock.uptimeMillis()
         service.onStartCommand(playButton(), 0, 1)
         assertEquals(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, shadow.lastForegroundNotificationId)
         // The button is carried out, by Media3: Play, with nothing in the player; the app is
         // asked what to resume, and has nothing. It ends there. No time has passed: it is
-        // not the limit on a start that ended it.
-        settle()
+        // not the limit on a start that ended it. The debug installer check reads on IO,
+        // so one drain of the main looper can finish before that work posts its answer.
+        val stopping = System.nanoTime() + 10_000_000_000L
+        while (!shadow.isStoppedBySelf && System.nanoTime() < stopping) {
+            settle()
+            Thread.yield()
+        }
+        assertEquals("the foreground deadline did not advance", at, SystemClock.uptimeMillis())
         assertTrue("left in the foreground with nothing to play", shadow.isStoppedBySelf)
         assertTrue(shadow.isForegroundStopped)
         assertTrue(shadow.notificationShouldRemoved)
