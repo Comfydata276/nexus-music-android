@@ -29,6 +29,7 @@ mod sharing;
 mod listening;
 mod nexus_requests;
 mod standin;
+mod update;
 mod pages;
 mod requests;
 mod recording;

@@ -1261,7 +1261,9 @@ class Downloads(
         val before = now.value
         val browseChanged = liveBrowseRevision != snapshot.browseRevision
         liveBrowseRevision = snapshot.browseRevision
-        now.value = next
+        // (Under the updater's gate: its last look sees a download begin, or its commit came
+        // first. Media3 may have begun the bytes a moment before this is told.)
+        org.medianexus.music.update.InstallGate.app.locked { now.value = next }
         if (released) return
         if (urgent || now.value !== before || browseChanged) show(urgent)
         if (closing) return

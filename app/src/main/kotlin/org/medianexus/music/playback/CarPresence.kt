@@ -130,6 +130,17 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         asking.execute(once)
     }
 
+    /** What asking Android Auto's provider gave. */
+    sealed interface Reading {
+        /** Its state (one of [NOT_CONNECTED], [NATIVE], [PROJECTION]). */
+        data class Answer(val state: Int) : Reading
+        /** Android Auto is not installed and no trusted provider is present. */
+        data object Absent : Reading
+        /** Android Auto is here, and its answer could not be had: an error, a null cursor,
+         *  no such column, no row. Never taken as "not connected" (review of P41, M2). */
+        data object Unreadable : Reading
+    }
+
     companion object {
         /** The car library's values (`CarConnection.CONNECTION_TYPE_*`). */
         const val NOT_CONNECTED = 0
@@ -159,25 +170,47 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         /** Android Auto's answer now, or null when it could not be read: no Android Auto, a
          *  provider of that name that is not Android Auto's (any app can declare the authority),
          *  an error, a null cursor, no such column, no row. */
-        fun read(context: Context, owners: Set<String> = owners()): Int? {
+        fun read(context: Context, owners: Set<String> = owners()): Int? = (ask(context, owners) as? Reading.Answer)?.state
+
+        /** Asks Android Auto's provider (blocking: a call into another app; give it a thread
+         *  of its own and a deadline). */
+        fun ask(context: Context, owners: Set<String> = owners()): Reading {
             val owner = try {
                 context.packageManager.resolveContentProvider(AUTHORITY, 0)?.packageName
             } catch (_: RuntimeException) {
-                null
+                return Reading.Unreadable
             }
-            if (owner == null || owner !in owners) return null
+            if (owner == null || owner !in owners) {
+                val installed = try {
+                    owners.any { name ->
+                        try {
+                            @Suppress("DEPRECATION") context.packageManager.getApplicationInfo(name, 0)
+                            true
+                        } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                            false
+                        }
+                    }
+                } catch (_: RuntimeException) {
+                    return Reading.Unreadable
+                }
+                return if (installed) Reading.Unreadable else Reading.Absent
+            }
             val client = try {
                 context.contentResolver.acquireUnstableContentProviderClient(AUTHORITY)
             } catch (_: RuntimeException) {
                 null
-            } ?: return null
+            } ?: return Reading.Unreadable
             return try {
                 client.query(Uri.Builder().scheme("content").authority(AUTHORITY).build(), arrayOf(COLUMN), null, null, null)?.use { row ->
                     val column = row.getColumnIndex(COLUMN)
-                    if (column < 0 || !row.moveToNext()) null else row.getInt(column)
-                }
+                    if (column < 0 || !row.moveToNext() || row.getType(column) != android.database.Cursor.FIELD_TYPE_INTEGER) Reading.Unreadable
+                    else when (val state = row.getLong(column)) {
+                        NOT_CONNECTED.toLong(), NATIVE.toLong(), PROJECTION.toLong() -> Reading.Answer(state.toInt())
+                        else -> Reading.Unreadable
+                    }
+                } ?: Reading.Unreadable
             } catch (_: Exception) {
-                null
+                Reading.Unreadable
             } finally {
                 client.close()
             }

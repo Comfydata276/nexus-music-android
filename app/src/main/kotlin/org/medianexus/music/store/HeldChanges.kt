@@ -182,6 +182,9 @@ class HeldChanges(
     /** How many changes are waiting (or being sent), for the screens and Diagnostics. */
     val waiting: StateFlow<Int> = shared.count.asStateFlow()
 
+    /** A pass is sending held changes now (the updater installs only after: update/Moment.kt). */
+    val sending: Boolean get() = shared.passes.isLocked
+
     /** What is waiting (or being sent), oldest first, once the file has been read: what is
      *  liked is shown with these on top of what the server last said (see `Likes`). */
     val queued: StateFlow<List<Pending>> = shared.queued.asStateFlow()
@@ -291,7 +294,18 @@ class HeldChanges(
      * One pass over the queue, one at a time and in order (see the class). Every change left
      * in the queue at its end has had its maker told it is held.
      */
-    private suspend fun pass() = shared.passes.withLock {
+    private suspend fun pass() {
+        // Counted as a write for the updater from before the pass waits its turn, under its
+        // gate: its last look sees it, or its commit came first.
+        org.medianexus.music.update.InstallGate.app.writeBegins()
+        try {
+            passing()
+        } finally {
+            org.medianexus.music.update.InstallGate.app.writeEnds()
+        }
+    }
+
+    private suspend fun passing() = shared.passes.withLock {
         var strange = 0
         /** The server stopped answering, or something answered in its place. */
         var lost = false
