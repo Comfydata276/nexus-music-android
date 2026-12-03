@@ -764,6 +764,7 @@ impl Phone {
         }
         let mut turn = LiveTurn { now_ms, authorized: &authorized, player: &mut player };
         let mut effects = Vec::new();
+        self.device.take_press_outcomes();
         let mut ingress_fault = false;
         match take_link_ingress(machine) {
             Ok(inputs) => for input in inputs {
@@ -814,12 +815,14 @@ impl Phone {
                         Vec::new()
                     }
                 };
+                self.device.take_press_outcomes();
                 self.hear_volume(full, &received, &turn);
                 effects.extend(received);
             },
             Err(()) => {
                 ingress_fault = true;
                 self.device.let_go();
+                self.device.take_press_outcomes();
             }
         }
         let mut staged = Vec::new();
@@ -851,6 +854,7 @@ impl Phone {
                 }
                 presentation.set(steer && finishing_work);
                 let acted = self.act(event, nonces.next(), &mut turn);
+                self.device.take_press_outcomes();
                 if finishing_work && reply_line.get().is_some()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
                         LiveEffect::WriteMark(request) => Some(request.key()),
@@ -867,11 +871,13 @@ impl Phone {
                 reply_line.set(None);
             }
             let polled = self.device.poll(nonces.next(), &mut turn);
+            self.device.take_press_outcomes();
             self.volume_effects(&polled, &turn);
             effects.extend(polled);
             for (peer, want) in self.device.looks_due(now_ms) {
                 if let Some(nonce) = nonces.next() {
                     effects.extend(self.device.ask(peer, LiveAsk::Look(want), nonce, &turn));
+                    self.device.take_press_outcomes();
                 }
             }
         }
@@ -936,6 +942,7 @@ impl Phone {
             }
 
         }
+        self.device.take_press_outcomes();
         let rows = self.device.rows(now_ms, &authorized);
         let facts = turn.player.facts();
         let steer_audio = steer.then_some((audio_start, facts.sounding_queue == Some(facts.queue_number)));
@@ -1014,6 +1021,7 @@ impl Phone {
         // In the car the phone shows its own player everywhere: no line about answering, and
         // the answer to a press sent before the car connected is not shown (3.1, 4.11).
         self.quiet_in_car();
+        self.device.take_press_outcomes();
         let brief = turn.player.brief();
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
         let next_ms = if self.host.is_some() {
@@ -1551,6 +1559,8 @@ impl Phone {
             // Core already scopes retired outcomes before emitting them. The detailed
             // record will be handed through with its account generation in P50 part 2.
             LiveEffect::ScopedRefusal(refusal) => json!({"say": refusal.said.words}),
+            // Part 2 will use the nonce-keyed outcomes after this checkpoint.
+            LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => return None,
             LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
         })
     }
