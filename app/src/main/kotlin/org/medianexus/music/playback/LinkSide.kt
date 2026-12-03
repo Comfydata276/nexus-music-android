@@ -409,10 +409,15 @@ internal class LinkSide(
         steeredStartLine = peerLine?.takeIf { what == "play" }
         org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
         return try {
-            val apply = {
-                choice(command) { carryOut(command, songs) }.also { result ->
-                    if (what == "pause" && peerLine != null && result == CHANGED) peerPaused(peerLine)
+            val perform = {
+                choice(command) { carryOut(command, songs) }.also {
+                    if (what == "pause" && peerLine != null && it == CHANGED) peerPaused(peerLine)
                 }
+            }
+            val apply = {
+                if (what == "pause" && peerLine != null && org.medianexus.music.BuildConfig.NEXUS_UPDATER) {
+                    org.medianexus.music.update.InstallGate.app.duringPeerPause(perform)
+                } else perform()
             }
             val result = command.replyLine?.let { answerSteered(it, apply) } ?: apply()
             org.medianexus.music.nexus.LinkTrace.stamp("acted $what -> $result")

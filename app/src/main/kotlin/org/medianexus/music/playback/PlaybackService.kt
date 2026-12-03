@@ -322,19 +322,13 @@ class PlaybackService : MediaLibraryService() {
         val steps = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) -
             audio.getStreamMinVolume(AudioManager.STREAM_MUSIC)
         if (steps <= 0) return
-        lateinit var keys: RemoteVolumeKeys
-        val now = android.os.SystemClock::elapsedRealtime
-        val steady = RemoteVolumeKeys.Steady(now, sentAt = { row -> keys.sentAt(row) })
         fun target(): RemoteVolumeKeys.Target? {
-            val captured = link.state.value
-            val remote = captured?.remote
-            return steady.read(link.target(captured), remote?.volume?.let { it * 100.0 }, remote?.volumeHeardAt)
+            val captured = link.state.value ?: return null
+            val row = link.target(captured) ?: return null
+            return captured.volumeForKeys(row)
         }
-        keys = RemoteVolumeKeys(scope, now, ::target) { row, level ->
-            val captured = link.state.value
-            val remote = captured?.remote
-            remote != null && link.target(captured) == row &&
-                link.control(PhoneLink.press("volume", kotlinx.serialization.json.JsonPrimitive(level / 100.0)), remote.handle)
+        val keys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level ->
+            link.volumeKey(row, level / 100)
         }
         graph.adjustFollowedVolume = { direction, repeat ->
             keys.adjust(direction * 100.0 / steps, distinctPress = !repeat)?.roundToInt()
@@ -2248,11 +2242,12 @@ class PlaybackService : MediaLibraryService() {
             linkSide?.publishSteered()
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
+            // The updater sees sound before the held pause ceases to be eligible.
+            publishSounding()
             graph.playing = playWhenReady
             // Publish ordinary eligibility before clearing the paused term, so the line
             // has uninterrupted eligibility when this Play itself came from the peer.
             if (playWhenReady || reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) forgetSteeredPause()
-            publishSounding()
             graph.recording.diagnostics.playing(playWhenReady)
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 listening.pause(entryOf(exo.currentMediaItem), exo.currentPosition)

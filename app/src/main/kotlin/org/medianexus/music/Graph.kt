@@ -394,6 +394,7 @@ class Graph(
                 if (nexus?.appSession?.value?.scope?.sameSession(owner) == true) accounts.state.value?.clearRecentlyPlayed(owner)
             },
             noteLocal = { line -> diagnostics.note(line) },
+            peerPauseChanged = { updates?.peerPauseChanged() },
             statsSignedIn = { signedIn ->
                 scope.launch {
                     if (resumed.value && interactive()) nexus?.listening?.prefetch(signedIn)

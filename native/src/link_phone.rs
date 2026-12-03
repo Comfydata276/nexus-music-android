@@ -28,7 +28,7 @@ use nexus_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{call_private, client::{link_authorized, link_latest_claim, link_phone, take_link_ingress}, link_ingress::Ingress};
+use crate::{call_private, client::{link_authorized, link_latest_claim, link_phone, take_link_ingress}, link_ingress::{FullVolume, Ingress}};
 
 const UNAVAILABLE: &str = "The phone's link turn could not be completed.";
 
@@ -160,6 +160,7 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
+    VolumeKey { row: u64, to: f64, key: String },
     Takeover { routing: u64, stale: bool, origin: usize, input: usize },
     Add { row: u64, songs: Vec<String>, next: bool },
     Play { row: u64, songs: Vec<String>, start: usize, context: String },
@@ -540,8 +541,22 @@ impl HostSide {
     }
 }
 
+struct VolumeKey {
+    peer: LivePeer,
+    nonce: Nonce,
+    answered: bool,
+}
+
+struct VolumeReading {
+    peer: LivePeer,
+    level: Option<f64>,
+    after: Option<Nonce>,
+}
+
 pub(crate) struct Phone {
     device: LiveDevice,
+    volume_key: Option<VolumeKey>,
+    volume_reading: Option<VolumeReading>,
     preview: Option<RemotePreview>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
@@ -586,6 +601,8 @@ impl Phone {
         Self {
             device: one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed)),
             host: one_host.map(|_| HostSide::default()),
+            volume_key: None,
+            volume_reading: None,
             offer: None,
             #[cfg(test)]
             test_adopt: None,
@@ -630,6 +647,29 @@ impl Phone {
     ) -> Output {
         self.turn_with_reply_read(input, &|command, ready, who, revision, claim, continuing, _|
             apply(command, ready, who, revision, claim, continuing), fence, read)
+    }
+
+    fn hear_volume(&mut self, full: Option<FullVolume>, effects: &[LiveEffect], turn: &LiveTurn<'_>) {
+        if let Some(key) = self.volume_key.as_mut()
+            && effects.iter().any(|effect| matches!(effect,
+                LiveEffect::Answered { id, answer: Some(_) } if id.peer == key.peer && id.nonce == key.nonce))
+        {
+            key.answered = true;
+        }
+        let Some(full) = full else { return; };
+        if Some(full.id.peer) != self.device.selected_peer()
+            || !effects.iter().any(|effect| matches!(effect,
+                LiveEffect::Answered { id, answer: None } if *id == full.id))
+            || !self.device.view(turn.now_ms, turn.authorized).is_some_and(|view|
+                !view.stale && view.against == full.against)
+        {
+            return;
+        }
+        // A correlated Full and command answer are read in ingress order. Other
+        // transport projections cannot change the level or its relation to that answer.
+        let after = self.volume_key.as_ref().filter(|key| key.peer == full.id.peer && key.answered)
+            .map(|key| key.nonce);
+        self.volume_reading = Some(VolumeReading { peer: full.id.peer, level: full.level, after });
     }
 
     fn turn_with_reply_read(
@@ -701,7 +741,7 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch { marked, preview, look } => {
+                    Ingress::Dispatch { marked, preview, look, volume } => {
                         if let Some((peer, state)) = preview
                             && self.device.selected_peer() == Some(peer) && authorized(peer, now_ms)
                             && let Some(before) = self.views.values.values().rev().find(|view| view.peer == peer)
@@ -713,7 +753,9 @@ impl Phone {
                         if look {
                             read().map_or_else(Vec::new, |current| self.receive_steered_look(marked, current, &turn))
                         } else {
-                            self.device.receive(marked, &mut turn)
+                            let replies = self.device.receive(marked, &mut turn);
+                            self.hear_volume(volume, &replies, &turn);
+                            replies
                         }
                     },
                     Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
@@ -942,6 +984,15 @@ impl Phone {
             "away": words::NOT_HERE,
         });
         let mut snapshot = snapshot;
+        self.volume_key = self.volume_key.take().filter(|key| Some(key.peer) == selected);
+        self.volume_reading = self.volume_reading.take().filter(|reading| Some(reading.peer) == selected);
+        if controls_remote {
+            let answered = self.volume_key.as_ref().filter(|key| key.answered).map(|key| key.nonce.to_hex());
+            snapshot["volume_key_answered"] = json!(answered);
+            if let Some(reading) = &self.volume_reading {
+                snapshot["volume_reading"] = json!({"level": reading.level, "after": reading.after.map(Nonce::to_hex)});
+            }
+        }
         if let Some(host) = host {
             snapshot["host"] = host;
             // One-host mode: the player's guard against starts that would take over from a
@@ -1309,6 +1360,13 @@ impl Phone {
                     }
                     _ => Vec::new(),
                 }
+            }
+            Event::VolumeKey { row, to, key } => {
+                let Some((&peer, nonce)) = self.rows.get(row).zip(Nonce::from_hex(&key))
+                    .filter(|(peer, _)| Some(**peer) == self.device.selected_peer())
+                else { return Vec::new(); };
+                self.volume_key = Some(VolumeKey { peer, nonce, answered: false });
+                self.device.press_on_player(None, Press::Volume(to), nonce, turn)
             }
             Event::Add { row, songs, next } => {
                 if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {

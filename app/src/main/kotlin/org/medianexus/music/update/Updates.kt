@@ -71,6 +71,7 @@ object Updates {
                 writing = writing(),
                 onScreen = graph.front.value,
                 car = carPresence.state.value.connected,
+                peerPaused = graph.nexus?.peerPauseForUpdate() == true,
             )
             override fun windowDelayMs(): Long = DebugUpdates.windowDelayMs(context)
             override fun sessions(): List<Int> = installer.sessions()

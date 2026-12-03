@@ -24,6 +24,7 @@ import org.medianexus.music.playback.LinkSide
 import org.medianexus.music.playback.PlaybackPress
 import org.medianexus.music.playback.Steered
 import org.medianexus.music.playback.QueuePlace
+import org.medianexus.music.playback.RemoteVolumeKeys
 import org.medianexus.music.ui.link.HostLink
 import org.medianexus.music.ui.link.HostUi
 
@@ -62,6 +63,13 @@ internal class PhoneLink(
         val route = LinkRouting.read(wire, live, remote?.handle)
         val away get() = wire.text("away").orEmpty()
         val steeringStatus get() = if (live) wire.text("steering_status").orEmpty() else away
+        fun volumeForKeys(row: Long): RemoteVolumeKeys.Target? {
+            if (!live) return null
+            val full = wire.obj("volume_reading")
+            val level = if (full == null) remote?.volume?.toDouble() else full["level"]?.jsonPrimitive?.doubleOrNull
+            return RemoteVolumeKeys.Target(row, (level ?: return null) * 100, full?.text("after"), wire.text("volume_key_answered"))
+        }
+
         val awaitingFull get() = previewSong != null || controlsRemote && remote == null
         val playHereWaiting get() = controlsRemote && wire["play_here_waiting"] == JsonPrimitive(true)
         val transportWaiting get() = controlsRemote && (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true))
@@ -498,6 +506,15 @@ internal class PhoneLink(
             return true
         }
         return remoteAction(event) || captured != null
+    }
+
+    /** Give a hardware press its wire nonce before the worker queues the absolute request. */
+    fun volumeKey(row: Long, level: Double): String? {
+        val current = door ?: return null
+        if (target() != row) return null
+        val key = nonce()
+        val event = effect("volume_key") { put("row", row); put("to", level); put("key", key) }
+        return key.takeIf { enqueue(Turn(event, door = current)) }
     }
 
     fun queueViewChanged() {

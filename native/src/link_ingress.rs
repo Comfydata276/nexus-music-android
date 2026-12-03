@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nexus_core::{
-    link::{bind::MarkedPeer, device::LivePeer, host::Heard, message::{LiveAsk, LiveState}},
+    link::{bind::MarkedPeer, device::{AskId, LivePeer}, host::Heard, message::{Against, LiveAsk, LiveState}},
     nexus::{
         client::{HostLineEffect, LineId, LineJudging},
         line::{PeerKind, PlaceList, Ready, Reply, ServerFrame},
@@ -13,10 +13,17 @@ use nexus_core::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+/// Volume from a real Full, before core applies its UI projections.
+pub(crate) struct FullVolume {
+    pub id: AskId,
+    pub against: Against,
+    pub level: Option<f64>,
+}
+
 pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
-    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool },
+    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
     /// One-host mode only: what the line hands up for the rule (C21's `HostLineEffect`).
@@ -109,7 +116,16 @@ impl WireEffect<'_> {
                         .map(|state| (LivePeer { line, place: peer.from, device: peer.device }, state));
                     let look = !one_host && peer.kind == PeerKind::Ask &&
                         matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(_), _)));
-                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview, look }
+                    let volume = peer.number.filter(|_| peer.kind == PeerKind::Answer).and_then(|number| {
+                        let state = LiveState::read(&peer.payload)?;
+                        let full = state.full?;
+                        Some(FullVolume {
+                            id: AskId { peer: LivePeer { line, place: peer.from, device: peer.device }, number, nonce: peer.nonce },
+                            against: state.against,
+                            level: state.can_set_volume.then_some(full.volume),
+                        })
+                    });
+                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview, look, volume }
                 },
                 _ => return Err(()),
             },
