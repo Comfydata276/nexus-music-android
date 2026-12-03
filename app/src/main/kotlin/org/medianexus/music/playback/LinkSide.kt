@@ -677,6 +677,7 @@ internal class LinkSide(
         val claim: Boolean,
         val continuing: Boolean = false,
         @kotlinx.serialization.SerialName("reply_line") val replyLine: JsonObject? = null,
+        @kotlinx.serialization.SerialName("reply_peer") val replyPeer: JsonObject? = null,
     )
 
     /** A ticket open here: `answeredAt`, when its request was answered (its queue is to be

@@ -581,7 +581,7 @@ pub(crate) struct Phone {
     work: Slots<AskId>,
     pulls: Slots<AskId>,
     marks: BTreeMap<u64, MarkRequest>,
-    incoming_mark: Option<MarkKey>,
+    incoming_mark: Option<(MarkKey, LivePeer)>,
     installed: BTreeMap<u64, (MarkKey, InstalledMark)>,
     keys: Slots<MarkKey>,
     choosing: Option<(u64, Waiting)>,
@@ -780,7 +780,7 @@ impl Phone {
 
     fn turn_with_reply_read(
         &mut self, input: Input,
-        apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool, Option<LineId>) -> Option<ApplyResult>,
+        apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool, Option<LivePeer>) -> Option<ApplyResult>,
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
@@ -800,9 +800,9 @@ impl Phone {
             self.device.host_line_status(status);
         }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
-        let reply_line = Cell::new(None);
+        let reply_peer = Cell::new(None);
         let apply = |command: &Command, ready: &Ready, who, revision, claim| {
-            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)), reply_line.get())
+            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)), reply_peer.get())
         };
         let steer = self.host.is_none();
         let presentation = Cell::new(false);
@@ -867,7 +867,7 @@ impl Phone {
                     },
                     Ingress::Delivery { line, reply } => self.device.delivery_on_turn(line, reply, &turn),
                     Ingress::Cancel { line } => {
-                        if self.incoming_mark.is_some_and(|key| key.line == line) {
+                        if self.incoming_mark.is_some_and(|(key, _)| key.line == line) {
                             self.incoming_mark = None;
                         }
                         if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
@@ -908,18 +908,18 @@ impl Phone {
                 // Poll (including an adoption's first-sound check) uses real evidence.
                 let finishing_work = matches!(event, Event::FinishWork { .. });
                 if steer {
-                    reply_line.set(match &event {
-                        Event::FinishWork { work, .. } => self.work.get(*work).map(|id| id.peer.line),
+                    reply_peer.set(match &event {
+                        Event::FinishWork { work, .. } => self.work.get(*work).map(|id| id.peer),
                         Event::MarkFinished { mark, .. } => self.marks.get(mark)
                             .map(MarkRequest::key)
-                            .and_then(|key| self.incoming_mark.take_if(|incoming| *incoming == key))
-                            .map(|key| key.line),
+                            .and_then(|key| self.incoming_mark.take_if(|(incoming, _)| *incoming == key))
+                            .map(|(_, peer)| peer),
                         _ => None,
                     });
                 }
                 presentation.set(steer && finishing_work);
                 let acted = self.act(event, nonces.next(), &mut turn);
-                if finishing_work && reply_line.get().is_some()
+                if finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
                         LiveEffect::WriteMark(request) => Some(request.key()),
                         _ => None,
@@ -927,11 +927,11 @@ impl Phone {
                 {
                     // An incoming Moved still owes an answer after the durable handoff mark.
                     // A local give also marks before stopping, but owes no peer answer.
-                    self.incoming_mark = Some(key);
+                    self.incoming_mark = Some((key, peer));
                 }
                 effects.extend(self.press_effects(acted));
                 presentation.set(false);
-                reply_line.set(None);
+                reply_peer.set(None);
             }
             let polled = self.device.poll(nonces.next(), &mut turn);
             effects.extend(self.press_effects(polled));
@@ -1612,10 +1612,11 @@ impl Phone {
             }
             LiveEffect::ContinueSaved(_) | LiveEffect::Continued(_) => return None,
             LiveEffect::WriteMark(request) => {
-                let handle = self.keys.remember(request.key());
-                let player = request.key().player;
+                let key = request.key();
+                let handle = self.keys.remember(key);
+                let peer = self.incoming_mark.filter(|(incoming, _)| *incoming == key).map(|(_, peer)| peer);
                 self.marks.insert(handle, request);
-                json!({"write_mark": {"handle": handle, "player": player}})
+                json!({"write_mark": {"handle": handle, "player": key.player, "reply_peer": peer}})
             }
             LiveEffect::UndoMark(key) => {
                 let handle = self.keys.remember(key);
@@ -1694,9 +1695,10 @@ fn read_steered_player(vm: &JavaVM, port: &GlobalRef) -> Option<PlayerState> {
     serde_json::from_slice(&outcome.ok()??).ok()
 }
 
-fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_line: Option<LineId>) -> Option<ApplyResult> {
+fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_peer: Option<LivePeer>) -> Option<ApplyResult> {
     let input = serde_json::to_vec(&json!({
-        "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing, "reply_line": reply_line,
+        "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing,
+        "reply_line": reply_peer.map(|peer| peer.line), "reply_peer": reply_peer,
     })).ok()?;
     let mut env = vm.get_env().ok()?;
     let outcome = env.with_local_frame(8, |env| {
@@ -1710,6 +1712,27 @@ fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready,
     serde_json::from_slice(&outcome.ok()?).ok()
 }
 
+#[derive(Deserialize)]
+struct PlayerAuthority {
+    machine: u64,
+    now_ms: u64,
+    line: LineId,
+    place: String,
+    device: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLinkPeerAllowed<'l>(
+    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
+) -> jbyteArray {
+    call_private(env, input, |given: PlayerAuthority| {
+        let PlayerAuthority { machine, now_ms, line, place, device } = given;
+        let Some(place) = PlaceId::from_hex(&place) else { return Ok(false) };
+        let Some(device) = DeviceId::new(device) else { return Ok(false) };
+        Ok(link_authorized(machine, LivePeer { line, place, device }, now_ms))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
     env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>, port: JObject<'l>,
@@ -1720,8 +1743,8 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
         let vm = vm.map_err(|_| UNAVAILABLE)?;
         let port = port.map_err(|_| UNAVAILABLE)?;
         let phone = link_phone(input.machine).ok_or(UNAVAILABLE)?;
-        let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing, reply_line|
-            apply_player(&vm, &port, command, ready, who, revision, claim, continuing, reply_line);
+        let apply = |command: &Command, ready: &Ready, who, revision, claim, continuing, reply_peer|
+            apply_player(&vm, &port, command, ready, who, revision, claim, continuing, reply_peer);
         let fence = |act: Act, set: bool| fence_player(&vm, &port, act, set);
         let read = || read_steered_player(&vm, &port);
         let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn_with_reply_read(input, &apply, &fence, &read);

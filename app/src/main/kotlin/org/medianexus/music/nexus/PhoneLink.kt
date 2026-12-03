@@ -32,7 +32,8 @@ import org.medianexus.music.ui.link.HostLink
 import org.medianexus.music.ui.link.HostUi
 
 /** C12 stays on the account worker, C15 on this worker, and Media3 on its own looper.
- * The player looper does not call JNI, wait for a link turn, or perform a song lookup. */
+ * The player looper does not wait for a link turn or perform a song lookup. Its final
+ * peer check reads the account through a short JNI query that does not drive the account. */
 internal class PhoneLink(
     private val scope: CoroutineScope,
     private val wanted: () -> Boolean,
@@ -155,7 +156,8 @@ internal class PhoneLink(
     private data class Authority(val line: JsonObject, val peers: List<JsonObject>)
 
     private val fence = AtomicLong()
-    private val reduction = AtomicReference<kotlinx.coroutines.CompletableDeferred<Unit>?>()
+    private val playerApply = Any()
+    private var reduction: CompletableDeferred<Unit>? = null
     // Only the account worker enters or leaves a reduction. A nested line turn
     // is still part of the account turn publishing its fences.
     private var reducingDepth = 0
@@ -282,24 +284,27 @@ internal class PhoneLink(
     private val pendingEvents = mutableListOf<JsonObject>()
 
     fun attach(side: LinkSide) {
-        player = side
+        synchronized(playerApply) { player = side }
         wake()
     }
 
     fun detach(side: LinkSide) {
-        if (player === side) {
+        synchronized(playerApply) {
+            if (player !== side) return
             player = null
-            detachLocal()
-            wake()
         }
+        detachLocal()
+        wake()
     }
 
     fun open(machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit, report: (JsonObject) -> Unit = {}) {
-        door = Door(machine, send, fault, report)
-        detaching.set(null)
-        authority = null
-        lineAway = false
-        fence.incrementAndGet()
+        synchronized(playerApply) {
+            door = Door(machine, send, fault, report)
+            detaching.set(null)
+            authority = null
+            lineAway = false
+            fence.incrementAndGet()
+        }
     }
 
     /** The account's scope changed. `sameAccount`: only its life moved (a history deletion,
@@ -307,11 +312,14 @@ internal class PhoneLink(
      *  activation stands (review of P34, 5). With the switch off, as before. */
     fun retireAccount(sameAccount: Boolean = false, next: String? = owner) {
         if (oneHost && sameAccount) return
-        val active = authority != null || shown.value != null
+        val active = synchronized(playerApply) {
+            val hadLine = authority != null || shown.value != null
+            authority = null
+            lineAway = false
+            fence.incrementAndGet()
+            hadLine
+        }
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
-        authority = null
-        lineAway = false
-        fence.incrementAndGet()
         clearNote.set(true)
         detaching.set(null)
         shown.value = null
@@ -341,13 +349,15 @@ internal class PhoneLink(
 
     fun shut() {
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
-        door = null
+        synchronized(playerApply) {
+            door = null
+            authority = null
+            lineAway = false
+            fence.incrementAndGet()
+        }
         pendingStepKeys.forEach { stepEnded(it, "unknown") }
         refusalScope = null
         detaching.set(null)
-        authority = null
-        lineAway = false
-        fence.incrementAndGet()
         shown.value = null
         clearHost()
         HostNames.forget()
@@ -356,41 +366,50 @@ internal class PhoneLink(
         drained()
     }
 
-    /** Called around a C12 reduction. It fences the final apply even if an account
-     * replacement occurs before Kotlin has received the resulting Cancel. */
+    /** A player apply already in progress finishes before a C12 reduction begins. A
+     * callback queued during the reduction suspends until its result is published. */
     fun reducing() {
-        if (reducingDepth++ == 0) reduction.set(kotlinx.coroutines.CompletableDeferred())
+        synchronized(playerApply) {
+            if (reducingDepth++ == 0) reduction = CompletableDeferred()
+        }
     }
 
     fun reduced() {
-        if (--reducingDepth == 0) reduction.getAndSet(null)?.complete(Unit)
+        synchronized(playerApply) {
+            if (--reducingDepth == 0) {
+                val finished = reduction
+                reduction = null
+                finished?.complete(Unit)
+            }
+        }
     }
 
     internal fun playerCommandFence() = fence.get()
 
-    internal suspend fun <T> carryOut(expectedFence: Long, apply: () -> T?): T? {
-        // Suspend the queued callback until the account worker has published the
-        // actual result. A harmless wake leaves the fence and command intact.
-        while (fence.get() == expectedFence) {
-            val pending = reduction.get()
-            if (pending == null) return apply()
+    internal suspend fun <T> carryOut(expectedFence: Long, sender: JsonObject? = null, apply: () -> T?): T? {
+        while (true) {
+            val pending = synchronized(playerApply) {
+                // A steer command names its own sender. A roster update that keeps
+                // that sender entitled is immaterial. Other work keeps its fence.
+                if (sender == null && fence.get() != expectedFence) return null
+                reduction ?: return if (sender == null || live(sender)) apply() else null
+            }
             pending.await()
         }
-        return null
     }
-
 
     /** A terminal socket callback can precede C12's turn while the journal is kept. */
     fun transportLost(line: JsonObject) {
-        retired.set(line)
-        if (authority?.line == line) {
+        synchronized(playerApply) {
+            retired.set(line)
+            if (authority?.line != line) return
             authority = null
             lineAway = oneHost
             fence.incrementAndGet()
-            fadeDepartedView()
-            drained()
-            if (oneHost) wakeIngress()
         }
+        fadeDepartedView()
+        drained()
+        if (oneHost) wakeIngress()
     }
 
     /** One socket frame can wait for the player worker. The account lane stays free. */
@@ -435,31 +454,33 @@ internal class PhoneLink(
         }
         var closedActiveLine = false
         val line = out.obj("line")
-        for (entry in (line?.get("effects") as? JsonArray).orEmpty()) {
-            val effect = entry as? JsonObject ?: continue
-            effect.obj("cancel")?.obj("line")?.let { closed ->
-                if (authority?.line == closed || authority == null && retired.get() == closed) {
-                    if (authority?.line == closed) lineAway = oneHost
-                    authority = null
-                    closedActiveLine = true
+        synchronized(playerApply) {
+            for (entry in (line?.get("effects") as? JsonArray).orEmpty()) {
+                val effect = entry as? JsonObject ?: continue
+                effect.obj("cancel")?.obj("line")?.let { closed ->
+                    if (authority?.line == closed || authority == null && retired.get() == closed) {
+                        if (authority?.line == closed) lineAway = oneHost
+                        authority = null
+                        closedActiveLine = true
+                    }
+                    fence.incrementAndGet()
                 }
-                fence.incrementAndGet()
-            }
-            effect.obj("ready")?.let { body ->
-                val current = body.obj("line") ?: return@let
-                if (!wanted() || retired.get() == current) return@let
-                val ready = body.obj("ready") ?: return@let
-                authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
-                lineAway = false
-                authority?.let { learnNames(it.line, it.peers) }
-                fence.incrementAndGet()
-            }
-            effect.obj("places")?.let { body ->
-                val previous = authority ?: return@let
-                if (previous.line == body.obj("line")) {
-                    authority = previous.copy(peers = (body["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                effect.obj("ready")?.let { body ->
+                    val current = body.obj("line") ?: return@let
+                    if (!wanted() || retired.get() == current) return@let
+                    val ready = body.obj("ready") ?: return@let
+                    authority = Authority(current, (ready["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                    lineAway = false
                     authority?.let { learnNames(it.line, it.peers) }
                     fence.incrementAndGet()
+                }
+                effect.obj("places")?.let { body ->
+                    val previous = authority ?: return@let
+                    if (previous.line == body.obj("line")) {
+                        authority = previous.copy(peers = (body["places"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>())
+                        authority?.let { learnNames(it.line, it.peers) }
+                        fence.incrementAndGet()
+                    }
                 }
             }
         }
@@ -860,7 +881,7 @@ internal class PhoneLink(
         } else null
         val sampledAt = if (oneHost) 0L else clock()
         val snapshot = capture?.wire(sampledAt) ?: JsonObject(emptyMap())
-        val port = PlayerPort(oldSide, oldFence, turn.songs, snapshot, continuing.get())
+        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, continuing.get())
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
             effect("takeover") {
@@ -1036,11 +1057,12 @@ internal class PhoneLink(
                 val handle = body.text("handle")?.toLongOrNull() ?: return@let
                 val valid = AtomicBoolean(true)
                 val tag = nonce()
+                val sender = body.obj("reply_peer")
+                fun markStillRelevant() = this@PhoneLink.door === door && wanted() &&
+                    (if (sender == null) fence.get() == oldFence else live(sender))
                 val plan = withContext(Dispatchers.Main.immediate) {
-                    if (capture == null || oldSide !== player || fence.get() != oldFence || !wanted()) null
-                    else oldSide?.planMark(capture.revision, tag) {
-                        valid.get() && this@PhoneLink.door === door && fence.get() == oldFence && wanted()
-                    }
+                    if (capture == null || oldSide !== player || !markStillRelevant()) null
+                    else oldSide?.planMark(capture.revision, tag) { valid.get() && markStillRelevant() }
                 }
                 if (plan == null) {
                     markFinished(handle, false)
@@ -1157,6 +1179,7 @@ internal class PhoneLink(
     }
 
     private inner class PlayerPort(
+        private val source: Door,
         private val side: LinkSide?,
         private val expectedFence: Long,
         private val songs: Map<String, Song>,
@@ -1205,9 +1228,11 @@ internal class PhoneLink(
             val request = Json.decodeFromString(LinkSide.PlayerCommand.serializer(), input.decodeToString())
             val applied = runBlocking {
                 withContext(Dispatchers.Main.immediate) {
-                    carryOut(expectedFence) {
-                        if (side == null || side !== player || !wanted()) return@carryOut null
+                    carryOut(expectedFence, request.replyPeer) {
+                        if (side == null || side !== player || source !== door || !wanted()) return@carryOut null
                         if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
+                        val sender = request.replyPeer
+                        if (sender != null && !Core.nexusLinkPeerAllowed(source.machine, sender, clock())) return@carryOut null
                         val result = side.apply(request, request.revision, songs)
                         if (result == LinkSide.REFUSED) null else result to side.capture()
                     }

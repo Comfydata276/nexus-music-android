@@ -1,11 +1,15 @@
 package org.medianexus.music.nexus
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -53,6 +57,55 @@ class PhoneLinkWakeTest {
         link.reduced()
         assertEquals(if (cancelLine) null else true, next.await())
         assertEquals(if (cancelLine) "Hour One" else "Hour Two", song)
+    }
+
+    @Test
+    fun unrelatedRosterChangeDoesNotRefuseAQueuedNext() = runTest {
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            dispatcher = StandardTestDispatcher(testScheduler), nativeTurn = { _, _ -> JsonObject(emptyMap()) })
+        link.open(1, {}, {})
+        val line = """{"account_generation":1,"line_generation":2}"""
+        val den = """{"device":8,"place":"den"}"""
+        val peer = Json.decodeFromString<JsonObject>("""{"line":$line,"device":8,"place":"den"}""")
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[$den]}}}"""))
+        runCurrent()
+        val fence = link.playerCommandFence()
+        link.reducing()
+        val title = async { link.carryOut(fence, peer) { "Hour Two" } }
+        runCurrent()
+        link.ingress(wire("""{"places":{"line":$line,"places":[$den,{"device":9,"place":"annex"}]}}"""))
+        link.reduced()
+        assertEquals("Hour Two", title.await())
+    }
+
+    @Test
+    fun transportCannotRetireTheSenderBetweenAuthorizationAndPlayerApply() = runTest {
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            dispatcher = StandardTestDispatcher(testScheduler), nativeTurn = { _, _ -> JsonObject(emptyMap()) })
+        link.open(1, {}, {})
+        val line = """{"account_generation":1,"line_generation":2}"""
+        val den = """{"device":8,"place":"den"}"""
+        val current = Json.decodeFromString<JsonObject>(line)
+        val peer = Json.decodeFromString<JsonObject>("""{"line":$line,"device":8,"place":"den"}""")
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[$den]}}}"""))
+        runCurrent()
+        val fence = link.playerCommandFence()
+        val retiring = CountDownLatch(1)
+        val retired = CountDownLatch(1)
+        val other = Thread {
+            retiring.countDown()
+            link.transportLost(current)
+            retired.countDown()
+        }
+        val retiredBeforeApply = link.carryOut(fence, peer) {
+            other.start()
+            check(retiring.await(2, TimeUnit.SECONDS))
+            retired.await(300, TimeUnit.MILLISECONDS)
+        }
+        other.join(2_000)
+        assertEquals("The line should retire after the player applies", 0L, retired.count)
+        assertEquals(false, retiredBeforeApply)
+        assertEquals(null, link.carryOut(fence, peer) { "Hour Three" })
     }
 
     @Test

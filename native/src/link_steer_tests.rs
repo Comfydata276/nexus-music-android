@@ -65,14 +65,14 @@ impl Rig {
     }
 
     fn turn_with_reply(&mut self, at: u64, event: Event, player: PlayerState,
-        apply: &dyn Fn(&Command, Option<LineId>) -> ApplyResult, read: &dyn Fn() -> Option<PlayerState>,
+        apply: &dyn Fn(&Command, Option<LivePeer>) -> ApplyResult, read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
         let nonces = (self.nonce..self.nonce + 4).map(|n| format!("{n:02x}").repeat(16)).collect();
         self.nonce += 4;
         let out = self.phone.turn_with_reply_read(Input {
             machine: self.machine, now_ms: at, event, player, nonces,
             choices: vec![], car: None, line_status: None, forget_host: false, events: vec![],
-        }, &|command, _, _, _, _, _, reply_line| Some(apply(command, reply_line)), &|_, _| {}, read);
+        }, &|command, _, _, _, _, _, reply_peer| Some(apply(command, reply_peer)), &|_, _| {}, read);
         assert!(!out.ingress_fault);
         assert!(out.contract_broken.is_empty());
         out
@@ -208,15 +208,18 @@ fn peer_pause_and_incoming_handoff_owe_replies_but_a_local_selection_pause_does_
         let nonce = rig.ask(2, LiveAsk::Do { command: command.clone(), against });
         let out = rig.turn(1_050, Event::Ingress, playing(), &no_command, &|| None);
         let work = out.effects.iter().find_map(|effect| effect["work"]["handle"].as_u64()).unwrap();
-        let stopped_with_reply = |given: &Command, reply_line| {
+        let sender = LivePeer { line: LINE, place: rig.den.place, device: rig.den.device };
+        let stopped_with_reply = |given: &Command, reply_peer| {
             assert_eq!(given, &command);
-            assert_eq!(reply_line, Some(LINE));
+            assert_eq!(reply_peer, Some(sender));
             ApplyResult { changed: 1, player: stopped() }
         };
         let finish = Event::FinishWork { work, found: vec![] };
         let out = if command == Command::Moved {
             let out = rig.turn(1_100, finish, playing(), &no_command, &|| None);
-            let mark = out.effects.iter().find_map(|effect| effect["write_mark"]["handle"].as_u64()).unwrap();
+            let writing = out.effects.iter().find_map(|effect| effect.get("write_mark")).unwrap();
+            assert_eq!(writing["reply_peer"], json!(sender));
+            let mark = writing["handle"].as_u64().unwrap();
             rig.turn_with_reply(1_150, Event::MarkFinished { mark, written: true }, playing(), &stopped_with_reply, &|| None)
         } else {
             rig.turn_with_reply(1_100, finish, playing(), &stopped_with_reply, &|| None)
@@ -229,9 +232,9 @@ fn peer_pause_and_incoming_handoff_owe_replies_but_a_local_selection_pause_does_
     let target = LivePeer { line: LINE, place: rig.den.place, device: rig.den.device };
     let row = rig.phone.rows.remember(target);
     let applied = Cell::new(false);
-    rig.turn_with_reply(1_050, Event::Choose { row }, playing(), &|command, reply_line| {
+    rig.turn_with_reply(1_050, Event::Choose { row }, playing(), &|command, reply_peer| {
         assert_eq!(*command, Command::Pause);
-        assert_eq!(reply_line, None);
+        assert_eq!(reply_peer, None);
         applied.set(true);
         ApplyResult { changed: 1, player: stopped() }
     }, &|| None);

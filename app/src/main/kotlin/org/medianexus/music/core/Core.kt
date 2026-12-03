@@ -408,6 +408,14 @@ object Core {
     internal fun nexusLink(input: JsonObject, port: Any): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer()) { nexusLink(it, port) }
 
+    /** Read the current account's peer authority while player apply excludes account reductions. */
+    internal fun nexusLinkPeerAllowed(machine: Long, peer: JsonObject, at: Long): Boolean =
+        acrossPrivately(buildJsonObject {
+            peer.forEach { (name, value) -> put(name, value) }
+            put("machine", machine)
+            put("now_ms", at)
+        }, JsonObject.serializer(), Boolean.serializer(), ::nexusLinkPeerAllowed)
+
     /** One of the machine's calls, `{"machine": n, "call": <the core's envelope>}` (see
      *  `client/json.rs` in the core): gives what the core wrote, `{"generation", "do"}`. */
     fun nexusCall(input: JsonObject): JsonObject = acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusCall)
@@ -940,6 +948,7 @@ object Core {
     @JvmStatic private external fun nexusRecordingNotice(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusForm(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?
+    @JvmStatic private external fun nexusLinkPeerAllowed(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusSharing(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusListening(input: ByteArray): ByteArray?
