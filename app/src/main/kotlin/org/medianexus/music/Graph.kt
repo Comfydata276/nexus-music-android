@@ -249,9 +249,8 @@ class Graph(
         )
     }
 
-    /** Lets the foreground activity address hardware volume to a paused local session
-     * when its volume provider is controlling a steered device. */
-    internal val remoteVolumeSession = kotlinx.coroutines.flow.MutableStateFlow<android.media.session.MediaSession.Token?>(null)
+    /** The visible activity can move the followed device by one hardware volume step. */
+    internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> Int?)? = null
 
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
     /** One-host mode: when the phone stopped being in front and meaning to play (4.8). */
@@ -403,6 +402,7 @@ class Graph(
                 if (nexus?.appSession?.value?.scope?.sameSession(owner) == true) accounts.state.value?.clearRecentlyPlayed(owner)
             },
             noteLocal = { line -> diagnostics.note(line) },
+            peerPauseChanged = { updates?.peerPauseChanged() },
             statsSignedIn = { signedIn ->
                 scope.launch {
                     if (resumed.value && interactive()) nexus?.listening?.prefetch(signedIn)

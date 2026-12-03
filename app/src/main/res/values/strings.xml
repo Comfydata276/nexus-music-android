@@ -838,6 +838,7 @@
     <string name="link_phone_number">Phone %1$s</string>
     <string name="link_pc_number">PC %1$s</string>
     <string name="link_volume">Volume</string>
+    <string name="link_volume_level">Volume %1$d%%</string>
     <string name="link_volume_permission">Let other devices change volume</string>
     <string name="link_volume_permission_detail">Allow your linked devices to change the volume on this phone.</string>
     <!-- One-host linking (design D2 3.1). -->
@@ -872,6 +873,7 @@
     <string name="update_ready_when">It installs by itself when you\'re out of the app and nothing is playing. Next time you open the app, it is the new version.</string>
     <string name="update_installing">Installing %1$s… The app closes while it does.</string>
     <string name="update_held_sounding">It installs once the music stops and you leave the app.</string>
+    <string name="update_held_peer_pause">It waits while another device can still start this phone.</string>
     <string name="update_held_car">It installs once the phone is out of the car.</string>
     <string name="update_held_car_unknown">Waiting to install: can’t tell whether the phone is connected to a car.</string>
     <string name="update_session_held">Waiting for Android to release an earlier install. Update now tries again.</string>

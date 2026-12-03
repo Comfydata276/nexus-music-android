@@ -42,6 +42,7 @@ internal data class Steered(
             val manual = upcoming.takeWhile { it.value("queued")?.booleanOrNull == true }.size
             val stale = view.value("stale")?.booleanOrNull == true
             val projected = !stale && player.value("playing")?.booleanOrNull == true
+            val pending = view.value("pending")?.booleanOrNull == true
             return Steered(
                 handle = handle,
                 queueNumber = against.value("queue_number")?.longOrNull ?: return null,
@@ -61,7 +62,7 @@ internal data class Steered(
                 playing = !stale && (view.value("confirmed_playing")?.booleanOrNull ?: projected),
                 playButtonShowsPause = projected,
                 stale = stale,
-                pending = view.value("pending")?.booleanOrNull == true,
+                pending = pending,
                 shuffle = full.value("shuffle")?.booleanOrNull == true,
                 repeat = full.value("repeat")?.intOrNull ?: Repeat.OFF,
                 volume = full.value("volume")?.floatOrNull?.takeIf { !stale && view.value("can_set_volume")?.booleanOrNull == true },

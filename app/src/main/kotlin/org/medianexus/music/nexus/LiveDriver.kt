@@ -10,6 +10,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -57,6 +58,17 @@ internal data class LiveUse(
     }
 }
 
+/** The foreground-service term never opens a line and belongs to the pause that armed it. */
+internal fun keepSteeredPause(
+    peerPaused: Boolean,
+    serviceForeground: Boolean,
+    sameLine: Boolean,
+    sameSession: Boolean,
+    linked: Boolean,
+    online: Boolean,
+    inCall: Boolean,
+): Boolean = peerPaused && serviceForeground && sameLine && sameSession && linked && online && !inCall
+
 /** Translates the core's live effects into work on the private reader and writer. */
 internal class LiveDriver(
     private val worker: ScheduledExecutorService,
@@ -78,6 +90,9 @@ internal class LiveDriver(
     private val shown: (String) -> Unit = {},
     /** A wake left due was held back (P44): for Diagnostics' own log. */
     private val heldBack: () -> Unit = {},
+    private val sameSession: (AppScope) -> Boolean = { true },
+    private val pausedServiceExited: () -> Unit = {},
+    private val peerPauseChanged: () -> Unit = {},
 ) {
     /** The clock's backstop: a wake core leaves due at its own step is driven once at once, then
      *  held back (P44; see [WakeBackstop]). */
@@ -92,6 +107,7 @@ internal class LiveDriver(
     private var wasForeground = false
     private var origin: HttpUrl? = null
     private var timer: ScheduledFuture<*>? = null
+    private var pausedServiceCheck: ScheduledFuture<*>? = null
     private var updateSequence = 0L
     private var timerSequence = 0L
     private var retiredThrough = 0uL
@@ -124,6 +140,52 @@ internal class LiveDriver(
         }
     }
 
+    private class PausedPlayback(val serviceForeground: () -> Boolean, val inCall: () -> Boolean)
+
+    /** Called inside the reply hold, after the exact peer Pause actually stopped the player. */
+    fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
+        val attempt = active?.takeIf { !oneHost && it.id == line && allowed(it) } ?: return
+        if (!inCall() && serviceForeground()) {
+            attempt.pausedByPeer.set(PausedPlayback(serviceForeground, inCall))
+            peerPauseChanged()
+        }
+    }
+
+    fun canStartSteeredPause(line: JsonObject): Boolean =
+        active?.takeIf { it.id == line }?.keepsSteeredPause(use()) == true
+
+    /** The install gate uses only in-memory facts. The existing pause watcher and call
+     * listener invalidate the record when Android's service flag or audio mode changes. */
+    fun peerPauseForUpdate(): Boolean = active?.holdsPauseInMemory() == true
+
+    /** Transport on this phone discards the pause even if it left Media3 in the same state. */
+    fun forgetSteeredPause(): Boolean = active?.clearPause() == true
+
+    // Media3 leaves the foreground on its private timeout without a player callback. While
+    // this term holds, observe Android's service flag. A frame or Play reads it directly.
+    private fun watchPausedService(attempt: Attempt?) {
+        if (attempt == null) {
+            pausedServiceCheck?.cancel(false)
+            pausedServiceCheck = null
+        } else if (pausedServiceCheck == null) {
+            val paused = attempt.pausedByPeer.get() ?: return
+            pausedServiceCheck = worker.schedule({
+                pausedServiceCheck = null
+                if (attempt.keepsSteeredPause(use())) {
+                    watchPausedService(attempt)
+                } else {
+                    // Drop this socket before the next core turn. Otherwise its peer can
+                    // keep asking until the server's silence timeout after the service exits.
+                    if (active === attempt && !paused.serviceForeground() && !allowed(attempt)) {
+                        LinkTrace.stamp("closing the line at the end of the peer pause")
+                        attempt.line.cancel()
+                    }
+                    pausedServiceExited()
+                }
+            }, FOREGROUND_CHECK_MS, MILLISECONDS)
+        }
+    }
+
     data class Status(val state: String, val words: String)
     val status = MutableStateFlow<Status?>(null)
 
@@ -137,8 +199,10 @@ internal class LiveDriver(
         wasForeground = current.foreground
         val before = configured
         val at = now()
+        if (!oneHost && session != null && active?.scope?.sameSession(session.scope) == false) retire()
+        val pausedService = session?.let { active?.takeIf { attempt -> attempt.keepsSteeredPause(current) } }
+        watchPausedService(pausedService)
         val policy = session?.let {
-            if (!oneHost && active?.scope?.sameSession(it.scope) == false) retire()
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
@@ -153,7 +217,7 @@ internal class LiveDriver(
                 // A leave-now (sign-out, the app closed) keeps its own deadline while it runs.
                 oneHost && at < leaveBy -> leaveBy
                 oneHost && stayAway -> null
-                current.eligible -> Long.MAX_VALUE
+                current.eligible || pausedService != null -> Long.MAX_VALUE
                 // One-host mode: the line, the check before each send and the leaving notice
                 // all keep this one deadline (design D2 4.8).
                 paused != null -> paused
@@ -164,7 +228,8 @@ internal class LiveDriver(
                 }
                 else -> null
             }
-            val steer = oneHost || current.steering && (current.eligible || answering != null || until == null)
+            val steer = oneHost || current.steering &&
+                (current.eligible || pausedService != null || answering != null || until == null)
             Policy(it.scope, steer, until, sharing, answering)
         }
         if (before != policy) {
@@ -424,7 +489,8 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         // One-host mode: the check before each send keeps the line's own deadline (4.8).
-        val eligible = current.eligible || (!oneHost && attempt.answerUntil(now()) != null) ||
+        val eligible = current.eligible || attempt.keepsSteeredPause(current) ||
+            (!oneHost && attempt.answerUntil(now()) != null) ||
             oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
             current.route == attempt.route && current.localPermission == attempt.localPermission
@@ -445,6 +511,41 @@ internal class LiveDriver(
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
         val line = LiveLine(this, clock)
         val replies = CommandReplies()
+        val pausedByPeer = AtomicReference<PausedPlayback?>(null)
+
+        fun holdsPauseInMemory(): Boolean {
+            val probe = pausedByPeer.get() ?: return false
+            return eligiblePause(use(), serviceForeground = true, inCall = false) && pausedByPeer.get() === probe
+        }
+
+        fun clearPause(): Boolean {
+            if (pausedByPeer.getAndSet(null) == null) return false
+            peerPauseChanged()
+            return true
+        }
+
+        private fun eligiblePause(current: LiveUse, serviceForeground: Boolean, inCall: Boolean): Boolean =
+            keepSteeredPause(
+                peerPaused = !oneHost && !current.playing,
+                serviceForeground = serviceForeground,
+                sameLine = active === this && line.isOpen && current.route == route &&
+                    current.localPermission == localPermission,
+                sameSession = sameSession(scope),
+                linked = current.steering,
+                online = online() && current.connected,
+                inCall = inCall,
+            )
+        fun keepsSteeredPause(current: LiveUse): Boolean {
+            val probe = pausedByPeer.get() ?: return false
+            val serviceForeground = probe.serviceForeground()
+            val inCall = probe.inCall()
+            val keep = eligiblePause(current, serviceForeground, inCall)
+            if (!keep && pausedByPeer.compareAndSet(probe, null)) {
+                LinkTrace.stamp("peer pause hold ended; foreground service=$serviceForeground, call=$inCall")
+                peerPauseChanged()
+            }
+            return keep && pausedByPeer.get() === probe
+        }
         fun answerUntil(at: Long): Long? = replies.deadline(at) { use().eligible }
         @Volatile private var receiving: CompletableFuture<Boolean>? = null
         @Volatile private var readerRoom: CompletableFuture<Unit>? = null
@@ -507,6 +608,7 @@ internal class LiveDriver(
 
         /** Cancellation can come from the worker itself. Its terminal callback must never wait. */
         private fun terminal(kind: String, fields: (JsonObjectBuilder.() -> Unit)? = null) {
+            clearPause()
             receiving?.complete(false)
             readerRoom?.complete(Unit)
             if (active === this) transportLost(id)
@@ -552,8 +654,11 @@ internal class LiveDriver(
     private fun retire() {
         val attempt = active
         active = null
+        // If core retires a held socket, its pending probe also withdraws the
+        // eligibility just advertised for that socket. Any replacement starts unheld.
         placed = null
         writer.queue.clear()
+        attempt?.clearPause()
         attempt?.line?.cancel()
     }
 
@@ -564,6 +669,7 @@ internal class LiveDriver(
 
     fun stop() {
         retire()
+        watchPausedService(null)
         timer?.cancel(false)
         status.value = null
         reader.shutdownNow()
@@ -612,6 +718,7 @@ internal class LiveDriver(
     }
 
     private companion object {
+        const val FOREGROUND_CHECK_MS = 1_000L
         const val FIRST_REPLY_MS = 10_000L
         const val FOLLOWUP_REPLY_MS = 2_000L
         const val MAX_REPLY_HOLD_MS = 30_000L

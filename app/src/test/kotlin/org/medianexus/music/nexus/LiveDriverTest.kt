@@ -86,13 +86,16 @@ class LiveDriverTest {
                     val number = sockets.incrementAndGet()
                     var words = 0
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        // "Opened" lets the test change the script for the next connection.
+                        val readyForThisSocket = sendReady
+                        val dropThisSocket = dropBeforeReady
                         socket.set(webSocket)
                         wire.add("opened")
-                        if (dropBeforeReady) {
+                        if (dropThisSocket) {
                             webSocket.close(1001, "going away")
                             return
                         }
-                        if (sendReady) webSocket.send(READY)
+                        if (readyForThisSocket) webSocket.send(READY)
                         if (judging && request.headers["X-Nexus-Host"] == "1") webSocket.send(word(++words, 0))
                     }
                     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -721,6 +724,101 @@ class LiveDriverTest {
     }
 
     @Test
+    fun thePeerPauseNeedsEveryConditionOfItsOwnLine() {
+        for (bits in 0 until 128) {
+            fun set(bit: Int) = bits and (1 shl bit) != 0
+            assertEquals("conditions $bits", bits == 63, keepSteeredPause(
+                peerPaused = set(0), serviceForeground = set(1), sameLine = set(2),
+                sameSession = set(3), linked = set(4), online = set(5), inCall = set(6),
+            ))
+        }
+    }
+
+    @Test
+    fun aPeerPauseOutlivesTheReplyHoldAndEndsAtTheServiceExit() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            val foreground = java.util.concurrent.atomic.AtomicBoolean(true)
+            rig.pause(serviceForeground = foreground::get)
+            assertTrue(rig.live.canStartSteeredPause(rig.line))
+            rig.now += 60_000
+            rig.configure()
+            assertEquals("18446744073709551615", rig.deadline().toString())
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+
+            foreground.set(false)
+            assertEquals(true, rig.serviceChecks.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertEquals(JsonNull, rig.deadline())
+            assertEquals(rig.line, rig.closed.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+            foreground.set(true)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
+    fun aPauseDuringAnExistingCallOnlyKeepsItsReply() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            // Communication mode is already active. It did not take playback focus,
+            // and its callback had no existing hold to clear.
+            val call = java.util.concurrent.atomic.AtomicBoolean(true)
+            rig.pause(serviceForeground = { true }, inCall = call::get)
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertEquals(JsonPrimitive(rig.now + 10_000), rig.deadline())
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+
+            call.set(false)
+            rig.now += 15_000
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
+    fun aCallThatStartsAfterPauseEndsTheHoldWithoutRearmingIt() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            val call = java.util.concurrent.atomic.AtomicBoolean(false)
+            rig.pause(serviceForeground = { true }, inCall = call::get)
+            assertTrue(rig.live.canStartSteeredPause(rig.line))
+
+            call.set(true)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+            call.set(false)
+            rig.now += 15_000
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
+    fun aLocalActionAndAnOldLineEachDiscardThePeerPause() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.pause { true }
+            val oldLine = rig.line
+            rig.now += 60_000
+            assertTrue(rig.live.forgetSteeredPause())
+            rig.configure()
+            assertEquals(JsonNull, rig.deadline())
+
+            rig.playing(true)
+            rig.pause { true }
+            rig.open(2)
+            assertFalse(rig.live.canStartSteeredPause(oldLine))
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+            rig.pause { true }
+            rig.configure(generation = 2)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    @Test
     fun frequentCommandsHitTheCapAndALocalPauseDoesNotArmTheNextLine() {
         ReplyWire(backend).use { rig ->
             rig.open()
@@ -761,6 +859,8 @@ class LiveDriverTest {
         private val upgraded = LinkedBlockingQueue<JsonObject>()
         private val configured = AtomicReference<JsonObject>()
         val heard = LinkedBlockingQueue<String>()
+        val closed = LinkedBlockingQueue<JsonObject>()
+        val serviceChecks = LinkedBlockingQueue<Boolean>()
         val answer = """{"peer":{"to":"${"01".repeat(16)}","nonce":"${"02".repeat(16)}","kind":"answer","number":7,"payload":{"changed":true}}}"""
         @Volatile var now = 100_000L
         var line = id(1)
@@ -781,11 +881,16 @@ class LiveDriverTest {
             event = { event ->
                 event["configure"]?.jsonObject?.let(configured::set)
                 event["upgraded"]?.jsonObject?.get("line")?.jsonObject?.let(upgraded::add)
+                event["closed"]?.jsonObject?.get("line")?.jsonObject?.let(closed::add)
             },
             grant = { permit ->
                 if (permit["serial"] == JsonPrimitive(1)) Json.parseToJsonElement(
                     """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]]}}""",
                 ).jsonObject else buildJsonObject { put("text", answer) }
+            },
+            pausedServiceExited = {
+                configureHere(1)
+                serviceChecks.add(true)
             },
         )
 
@@ -811,10 +916,12 @@ class LiveDriverTest {
             assertEquals(line, upgraded.poll(5, TimeUnit.SECONDS))
         }
 
+        private fun configureHere(generation: Int) {
+            live.configure(AppSession(AppScope(buildJsonObject { put("generation", generation) }), false, true), origin)
+        }
+
         fun configure(generation: Int) {
-            worker.submit {
-                live.configure(AppSession(AppScope(buildJsonObject { put("generation", generation) }), false, true), origin)
-            }.get(5, TimeUnit.SECONDS)
+            worker.submit { configureHere(generation) }.get(5, TimeUnit.SECONDS)
         }
 
         fun configure() = configure(generation = 1)
@@ -827,7 +934,12 @@ class LiveDriverTest {
             uses.set(LiveUse(foreground = false, playing = playing, steering = true))
         }
 
-        fun pause() = live.withSteeredReply(line, ::configure) { playing(false); 1 }
+        fun pause(inCall: () -> Boolean = { false }, serviceForeground: (() -> Boolean)? = null) =
+            live.withSteeredReply(line, ::configure) {
+                playing(false)
+                serviceForeground?.let { live.peerPaused(line, it, inCall) }
+                1
+            }
 
         fun noOp() = live.withSteeredReply(line, ::configure) { 2 }
 
@@ -990,6 +1102,16 @@ class LiveDriverTest {
             }.get(5, TimeUnit.SECONDS)
             assertEquals("opened", next())
             assertEquals("1", header.get())
+            // The server can call onOpen before the client's socket is installed. Production
+            // core only issues the report grant after the driver's upgraded event.
+            var upgraded: JsonObject? = null
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(EVENT_SECONDS)
+            while (upgraded == null) {
+                val event = delivered.poll((end - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+                checkNotNull(event) { "the client's line never upgraded" }
+                upgraded = event["upgraded"]?.jsonObject
+            }
+            assertEquals(id, upgraded.getValue("line"))
 
             // An ordinary report: written, and nothing handed back.
             val sound = """{"sound":{"seq":1,"act":77,"sounding":true,"age_ms":5,"car":false,"deliberate":false,"holding":false,"leaving":false}}"""

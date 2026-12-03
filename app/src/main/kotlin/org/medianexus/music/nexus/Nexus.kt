@@ -83,6 +83,7 @@ class Nexus internal constructor(
     private val oneHostLine: Boolean = phoneLink?.oneHost == true,
     /** A line for Diagnostics' own log, kept on this phone (P44: the backstop's count). */
     private val noteLocal: (String) -> Unit = {},
+    peerPauseChanged: () -> Unit = {},
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -203,6 +204,9 @@ class Nexus internal constructor(
             oneHost = oneHostLine,
             shown = { phoneLink?.lineStatus(it) },
             heldBack = { noteLocal(LINE_HELD_NOTE) },
+            sameSession = { scope -> featureSession.value?.scope?.sameSession(scope) == true },
+            pausedServiceExited = { configureLive() },
+            peerPauseChanged = peerPauseChanged,
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -463,6 +467,18 @@ class Nexus internal constructor(
 
     internal fun withSteeredReply(line: JsonObject, apply: () -> Int): Int =
         live?.withSteeredReply(line, { onWorker { configureLive() } }, apply) ?: apply()
+
+    internal fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
+        live?.peerPaused(line, serviceForeground, inCall)
+    }
+
+    internal fun peerPauseForUpdate(): Boolean = live?.peerPauseForUpdate() == true
+
+    internal fun canStartSteeredPause(line: JsonObject): Boolean = live?.canStartSteeredPause(line) == true
+
+    internal fun forgetSteeredPause() {
+        if (live?.forgetSteeredPause() == true) onWorker { configureLive() }
+    }
 
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }
 

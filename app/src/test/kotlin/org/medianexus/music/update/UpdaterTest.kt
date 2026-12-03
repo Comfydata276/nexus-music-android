@@ -10,6 +10,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -93,6 +94,7 @@ class UpdaterTest {
         val committedSha = java.util.Collections.synchronizedList(mutableListOf<String>())
         /** Facts read now: the player (with a Play on its way), the car's provider, the screens. */
         var liveSounding = false
+        var peerPaused = false
         var liveCar = Car.NOT_CONNECTED
         var collectorCar = false
         var liveOnScreen = false
@@ -122,7 +124,7 @@ class UpdaterTest {
         override fun read(file: File) = read.also { duringCheck?.invoke() }
         override fun mayInstall() = may
         override fun slow() = Updater.Slow(liveCar, may).also { slowReads++ }
-        override fun quick() = Updater.Quick(liveSounding || gate?.playPending() == true, downloadingSongs, writingNow, liveOnScreen, collectorCar)
+        override fun quick() = Updater.Quick(liveSounding || gate?.playPending() == true, downloadingSongs, writingNow, liveOnScreen, collectorCar, peerPaused)
         /** As the installer: the session, the copy, the slow facts, then the last look and the
          *  commit under the gate. */
         override fun commit(file: File, sha256: String, opened: (Int) -> Unit, handedOff: (Int) -> Unit, lastLook: (Updater.Slow) -> String?): Updater.Committed {
@@ -895,6 +897,83 @@ class UpdaterTest {
         advanceUntilIdle()
         assertTrue(updater.view.value.status is Updater.Status.Ready)
         return updater
+    }
+
+    @Test
+    fun a_ready_update_keeps_waiting_during_a_peer_pause_and_update_now_waits_too() = runTest {
+        val phone = Phone()
+        val updater = readyOffScreenWaiting(phone)
+        updater.around(onScreenWifi.copy(sounding = true))
+        runCurrent()
+        phone.peerPaused = true
+        updater.around(offScreenWifi)
+        advanceTimeBy(10 * 60_000L)
+        assertTrue("installed during the peer pause", phone.committed.isEmpty())
+        phone.liveOnScreen = true
+        updater.around(onScreenWifi)
+        updater.updateNow()
+        runCurrent()
+        assertTrue("Update now installed during the peer pause", phone.committed.isEmpty())
+        assertEquals(Moment.Why.PEER_PAUSE, (updater.view.value.status as Updater.Status.Ready).why)
+        assertTrue(notes.toString(), notes.any { it == "Update now: waits (peer pause)" })
+    }
+
+    @Test
+    fun a_ready_update_resumes_ordinary_timing_when_the_peer_pause_ends() = runTest {
+        val phone = Phone()
+        val updater = readyOffScreenWaiting(phone)
+        updater.around(onScreenWifi.copy(sounding = true))
+        runCurrent()
+        phone.peerPaused = true
+        updater.around(offScreenWifi)
+        advanceTimeBy(90_000)
+        assertTrue("installed before the peer pause ended", phone.committed.isEmpty())
+
+        phone.peerPaused = false
+        updater.peerPauseChanged()
+        advanceTimeBy(1_000)
+        assertEquals("quiet time ran during the hold", 1, phone.committed.size)
+    }
+
+    @Test
+    fun a_peer_hold_that_appears_during_the_copy_vetoes_the_commit() = runTest {
+        val phone = Phone()
+        val updater = readyOffScreenWaiting(phone)
+        phone.duringCopy = { phone.peerPaused = true; phone.duringCopy = null }
+        updater.around(offScreenWifi)
+        advanceTimeBy(1_000)
+        assertEquals(1, phone.sessions)
+        assertTrue("committed over a newly armed peer pause", phone.committed.isEmpty())
+        assertTrue(notes.toString(), notes.any { it.contains("peer pause (looked again before handing it to Android)") })
+    }
+
+    @Test
+    fun a_pause_being_applied_covers_the_gap_before_the_hold_is_armed() = runTest {
+        val phone = Phone()
+        val updater = readyOffScreenWaiting(phone)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val finish = java.util.concurrent.CountDownLatch(1)
+        val applying = Thread {
+            phone.gate!!.duringPeerPause {
+                entered.countDown()
+                finish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        try {
+            phone.duringCopy = {
+                applying.start()
+                assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                phone.duringCopy = null
+            }
+            updater.around(offScreenWifi)
+            advanceTimeBy(1_000)
+            assertEquals(1, phone.sessions)
+            assertTrue("committed between Pause admission and the hold being armed", phone.committed.isEmpty())
+            assertTrue(notes.toString(), notes.any { it.contains("peer pause (looked again before handing it to Android)") })
+        } finally {
+            finish.countDown()
+            applying.join(5_000)
+        }
     }
 
     /** M1: a Play that arrives while the gate is held for the last look and commit waits for it,

@@ -12,6 +12,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,7 +26,23 @@ import org.robolectric.Shadows.shadowOf
 @RunWith(RobolectricTestRunner::class)
 class SteeredReplyTest {
     @Test
-    fun aLockedPauseWritesItsReplyDuringThePlayerApply() {
+    fun theStartGateRequiresNoCallAndAnEligiblePlaceToStart() {
+        for (bits in 0 until 16) {
+            val call = bits and 1 != 0
+            assertEquals(!call && bits > 1, canStartLinkedPlayback(
+                inCall = call, visible = bits and 2 != 0,
+                foregroundPlayback = bits and 4 != 0, heldPeerPause = bits and 8 != 0,
+            ))
+        }
+    }
+
+    @Test
+    fun aLockedPauseWritesItsReplyDuringThePlayerApply() = aLockedPause(serviceForeground = false)
+
+    @Test
+    fun aPeerPauseWithAForegroundServiceLetsThatLinePlayAfterTenSeconds() = aLockedPause(serviceForeground = true)
+
+    private fun aLockedPause(serviceForeground: Boolean) {
         BackendStandIn.trust()
         val backend = BackendStandIn(BackendStandIn.Broken.ABSENT)
         backend.start()
@@ -35,21 +52,26 @@ class SteeredReplyTest {
         val player = QueuePlayer(exo, Queue(), { MediaMetadata.EMPTY }, changed = {}, mayPlay = { true })
         try {
             LiveDriverTest.ReplyWire(backend).use { rig ->
-                val side = LinkSide(
-                    player, exo, revision = { 0 }, ready = { true }, canStart = { true },
+                lateinit var side: LinkSide
+                side = LinkSide(
+                    player, exo, revision = { 0 }, ready = { true },
+                    canStart = { side.steeredStartLine?.let(rig.live::canStartSteeredPause) == true },
                     canSetVolume = { false }, volume = { 1.0 }, setVolume = { false },
                     changed = {}, markQueue = { _, _ -> null }, acceptedMark = {},
-                    choice = { _, apply ->
+                    choice = { command, apply ->
                         val result = apply()
-                        assertFalse(exo.playWhenReady)
                         rig.playing(exo.playWhenReady)
-                        // The writer must pass its eligibility check before this apply returns.
-                        rig.sendReply()
-                        assertEquals(rig.answer, rig.heard.poll(5, TimeUnit.SECONDS))
+                        if (command.command["do"] == JsonPrimitive("pause")) {
+                            assertFalse(exo.playWhenReady)
+                            // The writer must pass its eligibility check before this apply returns.
+                            rig.sendReply()
+                            assertEquals(rig.answer, rig.heard.poll(5, TimeUnit.SECONDS))
+                        }
                         result
                     },
                     oneHost = false,
                     answerSteered = { line, apply -> rig.live.withSteeredReply(line, rig::configure, apply) },
+                    peerPaused = { line -> rig.live.peerPaused(line, { serviceForeground }, inCall = { false }) },
                 )
                 player.play(listOf(Song(id = "north", title = "North Arcade")), 0, "Fixture list")
                 shadowOf(Looper.getMainLooper()).idle()
@@ -58,13 +80,23 @@ class SteeredReplyTest {
                 val captured = side.capture()
                 val pause = LinkSide.PlayerCommand(
                     buildJsonObject { put("do", "pause") },
-                    JsonNull, "there", captured.revision, claim = false, replyLine = rig.line,
+                    JsonNull, "elsewhere", captured.revision, claim = false, replyLine = rig.line,
                 )
                 assertEquals(LinkSide.CHANGED, side.apply(pause, captured.revision, emptyMap()))
-                assertEquals(JsonPrimitive(rig.now + 10_000), rig.deadline())
+                assertEquals(
+                    if (serviceForeground) "18446744073709551615" else (rig.now + 10_000).toString(),
+                    rig.deadline().toString(),
+                )
                 rig.now += 10_000
                 rig.configure()
-                assertEquals(JsonNull, rig.deadline())
+                val playAt = side.capture().revision
+                val play = pause.copy(command = buildJsonObject { put("do", "play") }, revision = playAt)
+                assertEquals(
+                    if (serviceForeground) LinkSide.CHANGED else LinkSide.REFUSED,
+                    side.apply(play, playAt, emptyMap()),
+                )
+                assertEquals(serviceForeground, exo.playWhenReady)
+                assertNull(side.steeredStartLine)
             }
         } finally {
             player.release()

@@ -42,6 +42,7 @@ internal fun UpdateRows(updater: Updater) {
                 Moment.Why.CAR_UNKNOWN -> R.string.update_held_car_unknown
                 Moment.Why.IN_CAR -> R.string.update_held_car
                 Moment.Why.SOUNDING -> R.string.update_held_sounding
+                Moment.Why.PEER_PAUSE -> R.string.update_held_peer_pause
                 Moment.Why.NO_PERMISSION -> R.string.update_held_permission
                 Moment.Why.NEEDS_CONFIRMING -> R.string.update_held_confirm
                 Moment.Why.DECLINED -> R.string.update_held_declined
@@ -108,6 +109,7 @@ private fun statusWords(status: Updater.Status): String = when (status) {
 @Composable
 private fun heldWords(why: Moment.Why): String = when (why) {
     Moment.Why.SOUNDING -> stringResource(R.string.update_held_sounding)
+    Moment.Why.PEER_PAUSE -> stringResource(R.string.update_held_peer_pause)
     Moment.Why.IN_CAR -> stringResource(R.string.update_held_car)
     Moment.Why.CAR_UNKNOWN -> stringResource(R.string.update_held_car_unknown)
     Moment.Why.SESSION_HELD -> stringResource(R.string.update_session_held)

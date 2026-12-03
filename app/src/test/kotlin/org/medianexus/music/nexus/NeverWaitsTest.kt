@@ -715,7 +715,10 @@ class NeverWaitsTest(private val broken: Broken) {
         until("the play held, the music server not told") {
             "scrobble" in standIn.failedMusic && account().held.waiting.value > 0
         }
-        val asked = standIn.asked.count { "/rest/scrobble" in it }
+        val account = account()
+        // Let the failed pass park the play before the fixture accepts another request.
+        runBlocking { withTimeout(LIMIT_SECONDS * 1_000) { account.flush() } }
+        val accepted = account.held.accepted.value
         standIn.failing -= "scrobble"
         timed(test, "play_again") {
             var next = 0L
@@ -725,9 +728,11 @@ class NeverWaitsTest(private val broken: Broken) {
                 if (System.nanoTime() > next) {
                     next = System.nanoTime() + 500_000_000
                     app.graph.checkIfDown()
-                    app.graph.scope.launch { account().flush() }
+                    app.graph.scope.launch { account.flush() }
                 }
-                standIn.asked.count { "/rest/scrobble" in it } > asked && account().held.waiting.value == 0
+                // A retry can enter the dispatcher before the fixture starts accepting it.
+                // The sender records the actual successful answer, regardless of arrival time.
+                account.held.accepted.value > accepted && account.held.waiting.value == 0
             }
         }
     }

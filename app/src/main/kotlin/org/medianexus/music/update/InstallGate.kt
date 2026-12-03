@@ -29,6 +29,7 @@ class InstallGate(private val elapsedMs: () -> Long = { System.nanoTime() / 1_00
     private val plays = HashMap<Long, Play>()
     private var next = 1L
     private var writes = 0
+    private var applyingPeerPauses = 0
     private val playingSoon = kotlinx.coroutines.flow.MutableStateFlow(false)
     val pendingPlay: kotlinx.coroutines.flow.StateFlow<Boolean> = playingSoon
     @Volatile var playLeak: (() -> Unit)? = null
@@ -57,6 +58,19 @@ class InstallGate(private val elapsedMs: () -> Long = { System.nanoTime() / 1_00
             lastHeldMs = elapsedMs() - began
         }
     }
+
+    /** From admission through arming the hold, even if the player has already gone quiet.
+     * The player and the line run outside the gate, as Play preparation does. */
+    fun <T> duringPeerPause(apply: () -> T): T {
+        locked { applyingPeerPauses++ }
+        try {
+            return apply()
+        } finally {
+            locked { applyingPeerPauses-- }
+        }
+    }
+
+    fun peerPausePending(): Boolean = locked { applyingPeerPauses != 0 }
 
     /** A Play was asked for. Waits while a commit holds the lock. Its number, to settle it. */
     fun playAsked(): Long {

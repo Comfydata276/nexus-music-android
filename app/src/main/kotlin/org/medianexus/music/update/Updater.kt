@@ -102,7 +102,10 @@ class Updater(
 
     /** Read in the last look, under the gate: the player (sounding, or a Play asked for and not
      *  yet sounding: [InstallGate]), song downloads and writes in flight, the screens in front. */
-    data class Quick(val sounding: Boolean, val downloading: Boolean, val writing: Boolean, val onScreen: Boolean, val car: Boolean = false)
+    data class Quick(
+        val sounding: Boolean, val downloading: Boolean, val writing: Boolean, val onScreen: Boolean,
+        val car: Boolean = false, val peerPaused: Boolean = false,
+    )
 
     /** What became of handing the file to Android. */
     sealed interface Committed {
@@ -338,6 +341,13 @@ class Updater(
         }
         reconcile()
         decide()
+    }
+
+    internal fun peerPauseChanged() = on {
+        val mine = attempt
+        if (mine?.state == Attempt.State.AWAITING_CONFIRMATION && mine.confirmShown && app.quick().peerPaused) {
+            end(mine, "Update: a peer pause began while Android's confirmation was up; session ${mine.session} abandoned")
+        } else decide()
     }
 
     /** What decides the moment changed (music, car, downloads, writes, the screens, the
@@ -821,6 +831,7 @@ class Updater(
         val now = Moment.Now(
             ready = ready || awaiting,
             sounding = around.sounding || quick.sounding,
+            peerPaused = gate.peerPausePending() || quick.peerPaused,
             car = quick.car || this.around?.car == true || slow.car == Car.CONNECTED,
             carUnknown = slow.car == Car.UNKNOWN,
             downloading = quick.downloading,
@@ -856,7 +867,7 @@ class Updater(
                 if (asked && decision.why != Moment.Why.ON_SCREEN) note("Update now: waits (${decision.why.name.lowercase().replace('_', ' ')})")
                 asked = false
                 val reason = when {
-                    awaiting && decision.why != Moment.Why.SOUNDING && decision.why != Moment.Why.IN_CAR -> Moment.Why.NEEDS_CONFIRMING
+                    awaiting && decision.why !in setOf(Moment.Why.SOUNDING, Moment.Why.PEER_PAUSE, Moment.Why.IN_CAR) -> Moment.Why.NEEDS_CONFIRMING
                     (decision.why == Moment.Why.CAR_UNKNOWN || decision.why == Moment.Why.ON_SCREEN) &&
                         displayedCarHold() != null -> Moment.Why.IN_CAR
                     else -> decision.why
@@ -871,6 +882,7 @@ class Updater(
                     Moment.Why.JUST_STOPPED -> (Moment.QUIET_MS - (now.quietForMs ?: 0)).coerceAtLeast(1_000)
                     Moment.Why.DOWNLOADING, Moment.Why.WRITING, Moment.Why.CAR_UNKNOWN -> BUSY_RECHECK_MS
                     Moment.Why.SOUNDING -> if (around.sounding) null else BUSY_RECHECK_MS
+                    Moment.Why.PEER_PAUSE -> if (quick.peerPaused) null else BUSY_RECHECK_MS
                     Moment.Why.IN_CAR -> if (around.car) null else BUSY_RECHECK_MS
                     else -> null
                 }
@@ -1165,6 +1177,7 @@ class Updater(
         val car = slow.car == Car.CONNECTED || quick.car || reported?.car == true
         val decided = Moment.decide(Moment.Now(
             ready = true, sounding = quick.sounding, car = car, carUnknown = slow.car == Car.UNKNOWN && !mine.byHand,
+            peerPaused = gate.peerPausePending() || quick.peerPaused,
             downloading = quick.downloading, writing = quick.writing,
             onScreen = quick.onScreen || reported?.onScreen == true, asked = mine.byHand, mayInstall = slow.mayInstall, permissionAsked = true,
             needsConfirming = false, quietForMs = if (quick.sounding) 0 else quietSince?.let { (elapsed() - it) / 1_000_000 },

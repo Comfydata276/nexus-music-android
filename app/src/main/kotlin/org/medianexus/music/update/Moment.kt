@@ -55,6 +55,8 @@ object Moment {
         /** Android Auto could not be asked (its provider failed or did not answer in time):
          *  not "not connected" (review of P41, round 2, M2). */
         val carUnknown: Boolean = false,
+        /** The phone remains startable by the device that paused it. */
+        val peerPaused: Boolean = false,
     )
 
     /** What to do now. */
@@ -69,13 +71,14 @@ object Moment {
         data class Wait(val why: Why) : Decision
     }
 
-    enum class Why { NOTHING_READY, SOUNDING, IN_CAR, CAR_UNKNOWN, DOWNLOADING, WRITING, NO_PERMISSION, ON_SCREEN, JUST_STOPPED, NEEDS_CONFIRMING, DECLINED, SESSION_HELD, SESSIONS_UNKNOWN }
+    enum class Why { NOTHING_READY, SOUNDING, PEER_PAUSE, IN_CAR, CAR_UNKNOWN, DOWNLOADING, WRITING, NO_PERMISSION, ON_SCREEN, JUST_STOPPED, NEEDS_CONFIRMING, DECLINED, SESSION_HELD, SESSIONS_UNKNOWN }
 
     fun decide(now: Now): Decision = with(now) {
         when {
             !ready -> Decision.Wait(Why.NOTHING_READY)
             blocked && !asked -> Decision.Wait(Why.DECLINED)
             sounding -> Decision.Wait(Why.SOUNDING)
+            peerPaused -> Decision.Wait(Why.PEER_PAUSE)
             car -> Decision.Wait(Why.IN_CAR)
             carUnknown && !(asked && onScreen) && !needsConfirming -> Decision.Wait(Why.CAR_UNKNOWN)
             downloading -> Decision.Wait(Why.DOWNLOADING)
