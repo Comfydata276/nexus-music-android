@@ -16,6 +16,34 @@ internal class LinkVolume(private val audio: AudioManager?, private val allowed:
         return (manager.getStreamVolume(STREAM_MUSIC) - min).toDouble().div(max - min).coerceIn(0.0, 1.0)
     }
 
+    fun measured(): Double? {
+        val manager = audio ?: return null
+        val min = manager.getStreamMinVolume(STREAM_MUSIC)
+        val max = manager.getStreamMaxVolume(STREAM_MUSIC)
+        if (max <= min) return null
+        if (manager.isStreamMute(STREAM_MUSIC)) return 0.0
+        return (manager.getStreamVolume(STREAM_MUSIC) - min).toDouble().div(max - min).coerceIn(0.0, 1.0)
+    }
+
+    fun step(count: Int): Int {
+        val manager = audio ?: return LinkSide.REFUSED
+        if (!available() || count == 0 || count !in -16..16) return LinkSide.REFUSED
+        val direction = if (count > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        val level = manager.getStreamVolume(STREAM_MUSIC)
+        val muted = manager.isStreamMute(STREAM_MUSIC)
+        val completed = try {
+            repeat(kotlin.math.abs(count)) { manager.adjustStreamVolume(STREAM_MUSIC, direction, 0) }
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+        return when {
+            manager.getStreamVolume(STREAM_MUSIC) != level || manager.isStreamMute(STREAM_MUSIC) != muted -> LinkSide.CHANGED
+            completed -> LinkSide.ALREADY
+            else -> LinkSide.REFUSED
+        }
+    }
+
     fun set(level: Double): Boolean {
         val manager = audio ?: return false
         if (!available()) return false

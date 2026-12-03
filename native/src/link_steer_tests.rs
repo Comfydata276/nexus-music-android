@@ -147,7 +147,7 @@ fn steer_changed_pause_and_play_retry_once_but_next_only_refreshes() {
             speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
             busy: false, playing, title: "North Arcade".into(), artist: "Fable".into(),
             steering: String::new(), can_set_volume: true, full: None, queue: None,
-            can_start: None, intends: None,
+            can_start: None, intends: None, applied: None,
         };
         rig.dispatch(PeerKind::Answer, brief.nonce, brief.number, den.payload().unwrap());
         let out = rig.turn(1_025, Event::Ingress, player(), &no_command, &|| None);
@@ -337,7 +337,7 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
             busy: false, playing: true, title: "North Arcade".into(), artist: String::new(),
             steering: String::new(), can_set_volume: false, full: None,
             queue: Some(Handed::fitted(&[SONG.into()], 0, 0.0, "")),
-            can_start: None, intends: None,
+            can_start: None, intends: None, applied: None,
         };
         rig.dispatch(PeerKind::Answer, ask.nonce, ask.number, queue.payload().unwrap());
         let out = rig.turn(1_100, Event::Ingress, stopped(), &no_command, &|| None);

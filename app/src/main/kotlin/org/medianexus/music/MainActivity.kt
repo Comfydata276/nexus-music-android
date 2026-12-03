@@ -40,8 +40,13 @@ import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.Theme
 import org.medianexus.music.ui.theme.themeNamed
 
+internal sealed interface FollowedVolumeFeedback {
+    data class Legacy(val level: Int) : FollowedVolumeFeedback
+    data class Measured(val row: Long) : FollowedVolumeFeedback
+}
+
 class MainActivity : ComponentActivity() {
-    private var volumeLevel by mutableStateOf<Int?>(null)
+    private var volumeFeedback by mutableStateOf<FollowedVolumeFeedback?>(null)
     private var clearVolume: Job? = null
     private val followedVolumeKeys = FollowedVolumeInput()
 
@@ -57,13 +62,32 @@ class MainActivity : ComponentActivity() {
         // No grey wash over the three-button bar: the bottom bar is under it.
         window.isNavigationBarContrastEnforced = false
         val graph = graph
-        setContent { Root(graph, volumeLevel) }
+        setContent {
+            val level = when (val feedback = volumeFeedback) {
+                is FollowedVolumeFeedback.Legacy -> feedback.level
+                is FollowedVolumeFeedback.Measured -> graph.phoneLink?.let { link ->
+                    val snapshot by link.state.collectAsStateWithLifecycle()
+                    snapshot?.volumeForStepDisplay(feedback.row)
+                }
+                null -> null
+            }
+            Root(graph, level)
+        }
         // The screens talk to the player only while they can be seen, and only once someone
         // is signed in: before that there's nothing it could play, and binding to it would
         // start the service (and its player) for nothing. It plays on either way.
         lifecycleScope.launch {
             repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
                 graph.accounts.state.collect { account -> if (account != null) graph.player.connect() else graph.player.release() }
+            }
+        }
+        graph.phoneLink?.let { link ->
+            lifecycleScope.launch {
+                repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                    link.unknownVolumeSteps.collect { row ->
+                        if (link.target() == row) showVolume(FollowedVolumeFeedback.Measured(row))
+                    }
+                }
             }
         }
         // (While in front, a server that couldn't be reached is looked for now and then, so
@@ -123,7 +147,7 @@ class MainActivity : ComponentActivity() {
         graph.resumed.value = false
         followedVolumeKeys.clear()
         clearVolume?.cancel()
-        volumeLevel = null
+        volumeFeedback = null
         super.onPause()
     }
 
@@ -131,18 +155,20 @@ class MainActivity : ComponentActivity() {
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val handled = followedVolumeKeys.dispatch(event.keyCode, event.action, event.repeatCount > 0, graph.resumed.value) { direction, repeat ->
-            val level = graph.adjustFollowedVolume?.invoke(direction, repeat)
-            if (level != null) {
-                volumeLevel = level
-                clearVolume?.cancel()
-                clearVolume = lifecycleScope.launch {
-                    delay(2_000)
-                    volumeLevel = null
-                }
-            }
-            level != null
+            val feedback = graph.adjustFollowedVolume?.invoke(direction, repeat)
+            feedback?.let(::showVolume)
+            feedback != null
         }
         return handled || super.dispatchKeyEvent(event)
+    }
+
+    private fun showVolume(feedback: FollowedVolumeFeedback) {
+        volumeFeedback = feedback
+        clearVolume?.cancel()
+        clearVolume = lifecycleScope.launch {
+            delay(2_000)
+            volumeFeedback = null
+        }
     }
 }
 

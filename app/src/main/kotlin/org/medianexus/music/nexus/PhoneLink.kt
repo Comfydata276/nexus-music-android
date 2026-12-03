@@ -3,15 +3,18 @@ package org.medianexus.music.nexus
 import android.os.SystemClock
 import androidx.annotation.Keep
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -54,8 +57,15 @@ internal class PhoneLink(
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
+        private val measuredVolume = wire.obj("steering_volume")
+        val volumeSteps get() = live && wire["volume_steps"] == JsonPrimitive(true)
         val remote = wire.obj("remote")?.let(Steered::read)?.let {
-            if (live) it else it.copy(stale = true, playing = false, playButtonShowsPause = false, volume = null)
+            when {
+                !live -> it.copy(stale = true, playing = false, playButtonShowsPause = false, volume = null)
+                measuredVolume != null -> it.copy(volume = measuredVolume["level"]?.jsonPrimitive?.floatOrNull
+                    ?.takeIf { measuredVolume["can_set"] == JsonPrimitive(true) })
+                else -> it
+            }
         }
         val previewSong = wire.obj("remote_preview")?.takeIf { live }?.let(Steered::songOf)
         val steering get() = wire.text("steering")
@@ -66,11 +76,21 @@ internal class PhoneLink(
         fun volumeForKeys(row: Long): RemoteVolumeKeys.Target? {
             if (!live) return null
             val full = wire.obj("volume_reading")
-            val level = if (full == null) remote?.volume?.toDouble() else full["level"]?.jsonPrimitive?.doubleOrNull
+            val level = if (measuredVolume != null) {
+                measuredVolume["level"]?.jsonPrimitive?.doubleOrNull
+                    ?.takeIf { measuredVolume["can_set"] == JsonPrimitive(true) }
+            } else if (full == null) remote?.volume?.toDouble() else full["level"]?.jsonPrimitive?.doubleOrNull
             return RemoteVolumeKeys.Target(
                 row, (level ?: return null) * 100, full?.text("after"),
                 wire.text("volume_key_answered"), wire.text("volume_key_failed"),
             )
+        }
+
+        fun volumeForStepDisplay(row: Long): Int? {
+            if (!volumeSteps || selectedRow != row || !controlsRemote) return null
+            val level = measuredVolume?.get("level")?.jsonPrimitive?.doubleOrNull
+                ?: wire.obj("volume_reading")?.get("level")?.jsonPrimitive?.doubleOrNull
+            return level?.let { (it * 100).roundToInt() }
         }
 
         val awaitingFull get() = previewSong != null || controlsRemote && remote == null
@@ -99,6 +119,7 @@ internal class PhoneLink(
         val takeover: LinkRouting.Decision? = null,
         val allowed: () -> Boolean = { true },
         val continuation: ContinuePress? = null,
+        val stepKey: String? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
         val then: Owner? = null,
@@ -115,6 +136,11 @@ internal class PhoneLink(
 
     private val continueNumbers = AtomicLong()
     private val continuing = AtomicReference<ContinuePress?>()
+    private val unknownSteps = kotlinx.coroutines.flow.MutableSharedFlow<Long>(
+        extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
+    val unknownVolumeSteps = unknownSteps.asSharedFlow()
+    private val pendingStepKeys = ConcurrentHashMap.newKeySet<String>()
 
     private class Mark(val plan: LinkSide.MarkPlan, val valid: AtomicBoolean) {
         var previous: QueuePlace? = null
@@ -178,6 +204,7 @@ internal class PhoneLink(
                 if (turn.lookupFinished) lookup = false
                 val current = door
                 if (current == null || turn.door != null && turn.door !== current) {
+                    turn.stepKey?.let { stepEnded(it, "discarded") }
                     turn.then?.let { owner = it.person }
                     turn.continuation?.result?.complete(ContinueResult.CANCELLED)
                     turn.stamp?.let { stamp ->
@@ -203,9 +230,11 @@ internal class PhoneLink(
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
+                    turn.stepKey?.let { stepEnded(it, "unknown") }
                     failed(current, line)
                     null
                 } catch (_: LinkageError) {
+                    turn.stepKey?.let { stepEnded(it, "unknown") }
                     failed(current, line)
                     null
                 } finally {
@@ -313,6 +342,7 @@ internal class PhoneLink(
     fun shut() {
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         door = null
+        pendingStepKeys.forEach { stepEnded(it, "unknown") }
         refusalScope = null
         detaching.set(null)
         authority = null
@@ -552,6 +582,28 @@ internal class PhoneLink(
             dependsOn?.let { put("depends_on", it) }
         }
         return key.takeIf { enqueue(Turn(event, door = current)) }
+    }
+
+    fun volumeStep(row: Long, count: Int): Boolean {
+        val current = door ?: return false
+        val captured = shown.value ?: return false
+        if (target(captured) != row || !captured.volumeSteps) return false
+        val key = nonce()
+        val event = effect("volume_step") {
+            put("row", row)
+            put("count", count)
+            put("key", key)
+        }
+        pendingStepKeys.add(key)
+        LinkTrace.stamp("volume step $key pressed")
+        if (!enqueue(Turn(event, door = current, stepKey = key))) stepEnded(key, "discarded")
+        return true
+    }
+
+    private fun stepEnded(key: String, result: String): Boolean {
+        if (!pendingStepKeys.remove(key)) return false
+        LinkTrace.stamp("volume step $key $result")
+        return true
     }
 
     fun queueViewChanged() {
@@ -827,6 +879,7 @@ internal class PhoneLink(
         if (event != turn.event) turn.continuation?.result?.complete(
             if (turn.allowed()) ContinueResult.PICKUP else ContinueResult.CANCELLED,
         )
+        if (event != turn.event) turn.stepKey?.let { stepEnded(it, "discarded") }
         if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val chooseTurn = (event as? JsonObject)?.containsKey("choose") == true || event == JsonPrimitive("play_here")
         val choice = capture?.gate?.choice()
@@ -877,6 +930,16 @@ internal class PhoneLink(
                 "queue=${snapshot["queue_number"]} choices=${input["choices"]} car=${input["car"]}")
         }
         val out = nativeTurn(input, port)
+        val effects = (out["effects"] as? JsonArray).orEmpty()
+        // Terminal results survive a discarded view or a fault on the same turn.
+        for (value in effects) {
+            val result = (value as? JsonObject)?.obj("volume_step_ended") ?: continue
+            val key = result.text("key") ?: continue
+            val outcome = result.text("result") ?: continue
+            if (stepEnded(key, outcome) && outcome == "unknown" && this.door === door) {
+                result.text("row")?.toLongOrNull()?.let { unknownSteps.tryEmit(it) }
+            }
+        }
         // The bridge ran (no ingress fault): it has taken the events, whatever follows.
         val ran = out["ingress_fault"] != JsonPrimitive(true)
         // (And on a retirement the bridge ran, with or without the player: what is kept is the
@@ -898,7 +961,7 @@ internal class PhoneLink(
         if (this.door !== door) return null
         var said = false
         var offerStart: (() -> Unit)? = null
-        for (value in (out["effects"] as? JsonArray).orEmpty()) {
+        for (value in effects) {
             val effect = value as? JsonObject ?: continue
             if (effect["takeover_fallback"] == JsonPrimitive(true)) {
                 fallbacks.value++

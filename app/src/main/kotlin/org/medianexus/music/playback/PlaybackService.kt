@@ -320,17 +320,24 @@ class PlaybackService : MediaLibraryService() {
         val audio = getSystemService(AudioManager::class.java) ?: return
         val steps = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) -
             audio.getStreamMinVolume(AudioManager.STREAM_MUSIC)
-        if (steps <= 0) return
         fun target(): RemoteVolumeKeys.Target? {
             val captured = link.state.value ?: return null
+            if (captured.volumeSteps) return null
             val row = link.target(captured) ?: return null
             return captured.volumeForKeys(row)
         }
         val keys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level, dependsOn ->
             link.volumeKey(row, level / 100, dependsOn)
         }
-        graph.adjustFollowedVolume = { direction, repeat ->
-            keys.adjust(direction * 100.0 / steps, distinctPress = !repeat)?.roundToInt()
+        graph.adjustFollowedVolume = adjust@{ direction, repeat ->
+            val captured = link.state.value
+            val row = link.target(captured) ?: return@adjust null
+            if (captured?.volumeSteps == true) {
+                if (link.volumeStep(row, direction)) org.medianexus.music.FollowedVolumeFeedback.Measured(row) else null
+            } else if (steps > 0) {
+                keys.adjust(direction * 100.0 / steps, distinctPress = !repeat)?.roundToInt()
+                    ?.let { org.medianexus.music.FollowedVolumeFeedback.Legacy(it) }
+            } else null
         }
     }
 
@@ -427,6 +434,8 @@ class PlaybackService : MediaLibraryService() {
                 canSetVolume = volume::available,
                 volume = volume::read,
                 setVolume = volume::set,
+                measuredVolume = volume::measured,
+                stepVolume = volume::step,
                 changed = link::wake,
                 markQueue = ::markLinkQueue,
                 acceptedMark = ::finishLinkMark,

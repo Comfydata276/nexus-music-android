@@ -42,6 +42,7 @@ struct PlayerState {
     steer_playing: Option<bool>,
     audio_start: u64,
     can_set_volume: bool,
+    applied_volume: Option<f64>,
     accepts_control: bool,
     /// One-host mode: Android would let a remote Play start this phone now (the app's
     /// `canStartFromLink`). Absent, today's `accepts_control` stands for it, as core's default.
@@ -112,6 +113,15 @@ impl LivePlayer for Player<'_> {
         Full::fitted(f.position, f.now.clone(), f.queue.iter().cloned(), self.to_come(), &f.context, f.shuffle, f.repeat, f.volume)
     }
 
+    fn applied_volume(&self) -> Option<f64> {
+        self.state.applied_volume.filter(|level| level.is_finite() && (0.0..=1.0).contains(level))
+    }
+
+    fn apply_volume_step(&mut self, count: i8) -> Carried {
+        let command = Command::VolumeStep { count };
+        self.carry_out(&command, &Ready::Nothing, command.chosen_by())
+    }
+
     fn handed(&self) -> Handed {
         let s = &self.state;
         Handed::fitted(&s.movable, s.queued, s.full.position, &s.full.context)
@@ -161,6 +171,7 @@ enum Event {
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
+    VolumeStep { row: u64, count: i8, key: String },
     Takeover { routing: u64, stale: bool, origin: usize, input: usize },
     Add { row: u64, songs: Vec<String>, next: bool },
     Play { row: u64, songs: Vec<String>, start: usize, context: String },
@@ -560,6 +571,8 @@ pub(crate) struct Phone {
     device: LiveDevice,
     volume_key: Option<VolumeKey>,
     volume_reading: Option<VolumeReading>,
+    volume_steps: BTreeMap<Nonce, (LivePeer, u64)>,
+    volume_steps_ended: Vec<(Nonce, u64, String)>,
     preview: Option<RemotePreview>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
@@ -601,11 +614,17 @@ pub(crate) struct Phone {
 impl Phone {
     /// `one_host`: the run's seed with the app's switch on; None builds today's steer device.
     pub(crate) fn new(one_host: Option<u64>) -> Self {
+        let mut device = one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed));
+        if one_host.is_none() {
+            device.enable_volume_steps();
+        }
         Self {
-            device: one_host.map_or_else(|| LiveDevice::new(Here::Phone), |seed| LiveDevice::one_host(Here::Phone, seed)),
+            device,
             host: one_host.map(|_| HostSide::default()),
             volume_key: None,
             volume_reading: None,
+            volume_steps: BTreeMap::new(),
+            volume_steps_ended: Vec::new(),
             offer: None,
             #[cfg(test)]
             test_adopt: None,
@@ -681,6 +700,34 @@ impl Phone {
         }
     }
 
+    fn settle_volume_step(&mut self, effect: &LiveEffect) {
+        let (nonce, peer, line, result) = match effect {
+            LiveEffect::Answered { id, answer: Some(answer) } => {
+                let result = match answer {
+                    LiveAnswer::Changed | LiveAnswer::Done | LiveAnswer::AlreadySo => "applied",
+                    _ => "refused",
+                };
+                (id.nonce, Some(id.peer), Some(id.peer.line), result.into())
+            }
+            LiveEffect::NotDelivered(id) => (id.nonce, Some(id.peer), Some(id.peer.line), "not delivered".into()),
+            LiveEffect::Unknown(id) => (id.nonce, Some(id.peer), Some(id.peer.line), "unknown".into()),
+            LiveEffect::PressRefused { peer, line, nonce, reason } => (*nonce, *peer, *line, format!("{reason:?}")),
+            LiveEffect::PressRoutedHere { nonce } => (*nonce, None, None, "routed here".into()),
+            LiveEffect::PressOutcomesLost => {
+                self.volume_steps_ended.extend(std::mem::take(&mut self.volume_steps).into_iter()
+                    .map(|(nonce, (_, row))| (nonce, row, "unknown".into())));
+                return;
+            }
+            _ => return,
+        };
+        if let Some(&(_, row)) = self.volume_steps.get(&nonce).filter(|(pending, _)|
+            peer.is_none_or(|peer| peer == *pending) && line.is_none_or(|line| line == pending.line))
+        {
+            self.volume_steps.remove(&nonce);
+            self.volume_steps_ended.push((nonce, row, result));
+        }
+    }
+
     /// Settle each input's ordinary receipts and drained outcomes before the next input
     /// can replace a key or publish a Full. A drain also belongs to calls with no effects.
     fn press_effects(&mut self, effects: Vec<LiveEffect>) -> Vec<LiveEffect> {
@@ -688,7 +735,12 @@ impl Phone {
         self.volume_effects(&effects);
         self.volume_effects(&outcomes);
         for effect in effects.iter().chain(&outcomes) {
+            self.settle_volume_step(effect);
             match effect {
+                LiveEffect::VolumeApplied { id, level } if self.volume_key.as_ref().is_some_and(|key|
+                    key.peer == id.peer && key.nonce == id.nonce && key.status == VolumeStatus::Applied) => {
+                    self.volume_reading = Some(VolumeReading { peer: id.peer, level: Some(*level), after: Some(id.nonce) });
+                }
                 LiveEffect::ContinueSaved(id) => self.finish_continue(id.nonce, "pickup"),
                 LiveEffect::Continued(id) => self.finish_continue(id.nonce, "moved"),
                 LiveEffect::PressRefused { nonce, .. } => self.finish_continue(*nonce, "declined"),
@@ -813,7 +865,7 @@ impl Phone {
                             self.device.receive(marked, &mut turn)
                         }
                     },
-                    Ingress::Delivery { line, reply } => self.device.delivery(line, reply),
+                    Ingress::Delivery { line, reply } => self.device.delivery_on_turn(line, reply, &turn),
                     Ingress::Cancel { line } => {
                         if self.incoming_mark.is_some_and(|key| key.line == line) {
                             self.incoming_mark = None;
@@ -1055,6 +1107,12 @@ impl Phone {
             "away": words::NOT_HERE,
         });
         let mut snapshot = snapshot;
+        if steer {
+            snapshot["volume_steps"] = self.device.volume_steps_ready(now_ms, &authorized).into();
+            if let Some((level, can_set)) = self.device.steering_volume(now_ms, &authorized) {
+                snapshot["steering_volume"] = json!({"level": level, "can_set": can_set});
+            }
+        }
         self.volume_key = self.volume_key.take().filter(|key| Some(key.peer) == selected);
         self.volume_reading = self.volume_reading.take().filter(|reading| Some(reading.peer) == selected);
         if controls_remote {
@@ -1077,6 +1135,8 @@ impl Phone {
             snapshot["routing"]["steering"] = (!offer && matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_)))).into();
         }
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
+        staged.extend(self.volume_steps_ended.drain(..).map(|(key, row, result)|
+            json!({"volume_step_ended": {"key": key.to_hex(), "row": row, "result": result}})));
         self.settle_continue();
         if let Some((press, result)) = self.continue_result.take() {
             staged.push(json!({"continued": {"press": press, "result": result}}));
@@ -1460,11 +1520,21 @@ impl Phone {
                     previous.peer == peer && previous.status == VolumeStatus::Failed
                         && depends_on.as_deref().and_then(Nonce::from_hex) == Some(previous.nonce));
                 let may_send = !based_on_failed_key && (turn.authorized)(peer, turn.now_ms)
+                    && !self.device.volume_steps_ready(turn.now_ms, turn.authorized)
                     && self.device.host_route(HostPressed::Transport) != Some(Route::Disabled);
                 self.volume_key = Some(VolumeKey { peer, nonce, status:
                     if may_send { VolumeStatus::Queued } else { VolumeStatus::Failed },
                 });
                 if may_send { self.device.press_on_player(None, Press::Volume(to), nonce, turn) } else { Vec::new() }
+            }
+            Event::VolumeStep { row, count, key } => {
+                let Some(nonce) = Nonce::from_hex(&key) else { return Vec::new(); };
+                let Some(&peer) = self.rows.get(row).filter(|peer| Some(**peer) == self.device.selected_peer()) else {
+                    self.volume_steps_ended.push((nonce, row, "discarded".into()));
+                    return Vec::new();
+                };
+                self.volume_steps.insert(nonce, (peer, row));
+                self.device.step_volume(count, nonce, turn)
             }
             Event::Add { row, songs, next } => {
                 if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {
@@ -1572,7 +1642,8 @@ impl Phone {
                 json!({"scoped_refusal": notice})
             }
             LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => return None,
-            LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => return None,
+            LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
+                | LiveEffect::VolumeApplied { .. } => return None,
         })
     }
 }
@@ -1721,6 +1792,7 @@ mod tests {
         phone: Phone,
         line: LineId,
         full: line::FromPeer,
+        first_full_offer: Option<u64>,
     }
 
     impl WaitingPhone {
@@ -1763,7 +1835,8 @@ mod tests {
             let choose = Self::turn(1, |turn| phone.act(Event::Choose { row }, Some(Self::nonce(2)), turn));
             let ask = Self::send(&choose);
             assert!(matches!(LiveAsk::read(&ask.payload), Some((LiveAsk::Look(Want::Full), _))));
-            Self { phone, line, full: answer(ask) }
+            let first_full_offer = serde_json::from_slice::<Value>(ask.payload.bytes()).unwrap()["applied_v1"].as_u64();
+            Self { phone, line, full: answer(ask), first_full_offer }
         }
 
         fn nonce(id: u8) -> Nonce { Nonce::from_bytes([id; 16]) }
@@ -1790,6 +1863,65 @@ mod tests {
         fn release(&mut self, at: u64) -> Vec<LiveEffect> {
             Self::turn(at, |turn| self.phone.device.receive(MarkedPeer::at_ingress(self.line, self.full.clone()), turn))
         }
+    }
+
+    #[test]
+    fn phone_offers_steps_and_sends_a_notch_after_confirmation() {
+        let mut link = WaitingPhone::new();
+        assert_eq!(link.first_full_offer, Some(17));
+        let mut full: Value = serde_json::from_slice(link.full.payload.bytes()).unwrap();
+        full["applied"] = json!({"mask": 17, "sample": 1});
+        full["full"]["volume"] = json!(0.8);
+        full["can_set_volume"] = json!(true);
+        link.full.payload = line::Payload::read(&serde_json::to_vec(&full).unwrap()).unwrap();
+        link.release(2);
+        let peer = link.phone.device.selected_peer().unwrap();
+        let row = link.phone.rows.remember(peer);
+        let key = WaitingPhone::nonce(9);
+        let event = serde_json::from_value(json!({"volume_step": {"row": row, "count": -1, "key": key.to_hex()}})).unwrap();
+        let sent = WaitingPhone::send(&link.act(event, 10));
+        let payload: Value = serde_json::from_slice(sent.payload.bytes()).unwrap();
+        assert_eq!(payload["do"], "volume_step");
+        assert_eq!(payload["with"], json!({"count": -1}));
+        assert_eq!(sent.nonce, key);
+
+        let mut state = full;
+        state.as_object_mut().unwrap().remove("full");
+        state["applied"] = json!({"sample": 2, "volume": 0.75});
+        let answer = line::FromPeer {
+            number: sent.number,
+            nonce: key,
+            payload: line::Payload::read(&serde_json::to_vec(&json!({"changed": true, "state": state})).unwrap()).unwrap(),
+            ..link.full.clone()
+        };
+        WaitingPhone::turn(3, |turn| {
+            let effects = link.phone.device.receive(nexus_core::link::bind::MarkedPeer::at_ingress(link.line, answer), turn);
+            link.phone.press_effects(effects);
+            assert_eq!(link.phone.device.steering_volume(turn.now_ms, turn.authorized), Some((0.75, true)));
+        });
+        assert_eq!(link.phone.volume_steps_ended, vec![(key, row, "applied".into())]);
+        link.phone.settle_volume_step(&LiveEffect::Unknown(AskId { peer, number: sent.number.unwrap(), nonce: key }));
+        assert_eq!(link.phone.volume_steps_ended.len(), 1);
+    }
+
+    #[test]
+    fn lost_step_outcomes_end_the_unresolved_keys_once() {
+        let mut link = WaitingPhone::new();
+        let peer = link.phone.device.selected_peer().unwrap();
+        let row = link.phone.rows.remember(peer);
+        let first = WaitingPhone::nonce(12);
+        let second = WaitingPhone::nonce(13);
+        link.phone.volume_steps.extend([(first, (peer, row)), (second, (peer, row))]);
+        let id = AskId { peer, number: link.full.number.unwrap(), nonce: first };
+        link.phone.settle_volume_step(&LiveEffect::Answered { id, answer: Some(LiveAnswer::AlreadySo) });
+        link.phone.settle_volume_step(&LiveEffect::PressOutcomesLost);
+        link.phone.settle_volume_step(&LiveEffect::Answered {
+            id: AskId { nonce: second, ..id }, answer: Some(LiveAnswer::Changed),
+        });
+        assert!(link.phone.volume_steps.is_empty());
+        assert_eq!(link.phone.volume_steps_ended, vec![
+            (first, row, "applied".into()), (second, row, "unknown".into()),
+        ]);
     }
 
     #[test]

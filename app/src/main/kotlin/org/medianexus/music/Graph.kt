@@ -250,7 +250,7 @@ class Graph(
     }
 
     /** The visible activity can move the followed device by one hardware volume step. */
-    internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> Int?)? = null
+    internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> FollowedVolumeFeedback?)? = null
 
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
     /** One-host mode: when the phone stopped being in front and meaning to play (4.8). */

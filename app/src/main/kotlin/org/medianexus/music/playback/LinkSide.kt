@@ -29,6 +29,8 @@ internal class LinkSide(
     private val markQueue: (String, () -> Boolean) -> MarkPlan?,
     private val acceptedMark: () -> Unit,
     private val choice: (PlayerCommand, () -> Int) -> Int,
+    private val measuredVolume: () -> Double? = { null },
+    private val stepVolume: (Int) -> Int = { REFUSED },
     /** One-host mode: after the word stopped this phone, write "handed on" to disk. */
     private val handOn: (String) -> Unit = {},
     /** A command steered here from another device is about to act (the line keeps answering). */
@@ -327,6 +329,7 @@ internal class LinkSide(
         val press: ObservedPress?,
         /** One-host mode: Android would let a remote Play start the phone now (4.8); null off. */
         val mayStart: Boolean? = null,
+        val appliedVolume: Double? = null,
     ) {
         /** Evidence of sound, route permission and Media3's asynchronous bookkeeping
          * can change after an accepted start. Only a new player choice advances Ways. */
@@ -344,11 +347,13 @@ internal class LinkSide(
 
     private fun gate(): Gate {
         val pending = choosing?.takeIf(player::stands)
+        val measured = if (oneHost) null else measuredVolume()
         return Gate(
             revision(), player.intent, player.whole, queue.revision, uidAt(slot()),
             exo.playWhenReady && !queue.isEmpty, exo.isPlaying && heardQueue == player.whole,
-            queue.shuffle, queue.repeat, volume(), ready(), canSetVolume(), pending, press,
+            queue.shuffle, queue.repeat, measured ?: volume(), ready(), canSetVolume(), pending, press,
             if (oneHost) canStart() else null,
+            measured,
         )
     }
 
@@ -400,11 +405,14 @@ internal class LinkSide(
 
     /** Compare on the player turn immediately before invoking any player operation. */
     fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>): Int {
-        if (expected != gateNumber || gate() != gate || !ready()) return REFUSED
+        val what = command.command["do"]?.jsonPrimitive?.contentOrNull
+        if (!ready()) return REFUSED
+        if (what == "volume_step") {
+            if (oneHost || choosing?.let(player::stands) == true) return REFUSED
+        } else if (expected != gateNumber || gate() != gate) return REFUSED
         applying = true
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
-        val what = command.command["do"]?.jsonPrimitive?.contentOrNull
         val peerLine = command.replyLine?.takeIf { !oneHost && command.who == "elsewhere" }
         steeredStartLine = peerLine?.takeIf { what == "play" }
         org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
@@ -468,6 +476,9 @@ internal class LinkSide(
                 if (!setVolume(target)) return REFUSED
                 if (volume() != was) CHANGED else ALREADY
             }
+            "volume_step" -> if (canSetVolume()) {
+                with["count"]?.jsonPrimitive?.intOrNull?.let(stepVolume) ?: REFUSED
+            } else REFUSED
             "jump" -> {
                 val uid = entry?.let { uidAt(here + 1 + it) } ?: return REFUSED
                 if (!canStart()) REFUSED else transported { player.jumpTo(uid) }
@@ -611,6 +622,7 @@ internal class LinkSide(
                 put("audio_start", it.audioStart)
             }
             put("can_set_volume", gate.volumeAllowed)
+            gate.appliedVolume?.let { put("applied_volume", it) }
             put("accepts_control", gate.control)
             gate.mayStart?.let { put("can_start", it) }
             put("choosing", gate.choosing?.let(::JsonPrimitive) ?: JsonNull)
@@ -680,7 +692,7 @@ internal class LinkSide(
         private val numbers = AtomicLong()
         const val REFUSED = 0
         const val CHANGED = 1
-        private const val ALREADY = 2
+        const val ALREADY = 2
 
         private fun entryOf(song: Song) = buildJsonObject {
             put("id", song.id)
