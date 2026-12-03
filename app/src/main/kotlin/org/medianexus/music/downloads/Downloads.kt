@@ -704,12 +704,10 @@ class Downloads(
      */
     private suspend fun withdraw(key: String, ids: List<String>, files: Boolean): Toggled {
         val (recorded, going) = onDisk {
-            val affected = if (files) ids else catalogue.notSaved(ids)
-            if (!files && affected.isEmpty()) return@onDisk null
-            val gone = if (catalogue.collection(key) != null) forgetList(key) else catalogue.unsingle(affected)
-            if (!gone) return@onDisk Pair(false, emptyList())
-            val others = catalogue.wantedBesides(key)
-            Pair(true, affected.filter { it !in others })
+            if (files) withdrawWishes(key, ids)
+            else catalogue.withdrawPending(ids) { pending ->
+                if (pending.isEmpty()) null else withdrawWishes(key, pending)
+            }
         } ?: return Toggled.NothingToCancel
         if (!recorded) return Toggled.Failed
         if (!files) {
@@ -719,6 +717,13 @@ class Downloads(
         if (!drop(going)) return Toggled.RemoveIncomplete
         // Nothing of it went: every song of it is held by something else downloaded.
         return if (going.isEmpty()) Toggled.HeldElsewhere else Toggled.Removed
+    }
+
+    private fun withdrawWishes(key: String, ids: List<String>): Pair<Boolean, List<String>> {
+        val gone = if (catalogue.collection(key) != null) forgetList(key) else catalogue.unsingle(ids)
+        if (!gone) return false to emptyList()
+        val others = catalogue.wantedBesides(key)
+        return true to ids.filter { it !in others }
     }
 
     sealed interface Toggled {
@@ -757,8 +762,9 @@ class Downloads(
                 awaitReady()
                 val candidates = asked.filter { it in asks }
                 val waiting = onDisk {
-                    val pending = catalogue.notSaved(candidates)
-                    pending.takeIf { it.isEmpty() || unwanted(it.toSet()) }
+                    catalogue.withdrawPending(candidates) { pending ->
+                        pending.takeIf { it.isEmpty() || unwanted(it.toSet()) }
+                    }
                 }
                 if (!waiting.isNullOrEmpty()) stop(waiting)
                 waiting != null

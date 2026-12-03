@@ -1203,15 +1203,7 @@ class PlaybackService : MediaLibraryService() {
                 val home = next.tree.madeForYouShown()
                 val ids = buildList {
                     if (touched || (shown != null && home != shown)) add(CarIds.format(CarNode.Home))
-                    val changed = HashMap<String, Boolean>()
-                    for (id in asked) CarIds.mixFolder(id)?.let { mix ->
-                        val changedHere = changed.getOrPut(mix.id) {
-                            val holds = next.tree.mixShown(mix.id)
-                            val before = songs.put(mix.id, holds)
-                            before != null && before != holds
-                        }
-                        if (touched || changedHere) add(id)
-                    }
+                    addAll(next.tree.changedMixFolders(asked, songs, touched))
                 }
                 shown = home
                 for (id in ids.distinct()) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)

@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -147,6 +148,32 @@ class LyricsTest {
         lyrics.downloaded(setOf("kept")) { true }
         advanceUntilIdle()
         assertFalse(File(folder.root, "data/new.json").exists())
+    }
+
+    @Test
+    fun openingLyricsKeepsTheCacheWhenTheDownloadedCopyCannotBeReplaced() = runTest {
+        val lyrics = book({ timed })
+        val old = Lyrics(false, listOf(LyricLine(null, "Old")))
+        val cached = File(folder.root, "cache/song.json")
+        val downloaded = File(folder.root, "data/song.json")
+        lyrics.keep("song", old)
+        cached.copyTo(downloaded.apply { parentFile!!.mkdirs() })
+        val oldBytes = downloaded.readBytes()
+        val fence = org.medianexus.music.store.Fence
+        assertTrue(fence.close(downloaded.parentFile!!, listOf(downloaded.name)))
+        downloaded.writeBytes(oldBytes)
+        try {
+            lyrics.forSong("song")
+            advanceUntilIdle()
+            assertArrayEquals(oldBytes, downloaded.readBytes())
+            assertArrayEquals(oldBytes, cached.readBytes())
+        } finally {
+            fence.open(downloaded.parentFile!!)
+        }
+        lyrics.forSong("song")
+        advanceUntilIdle()
+        assertEquals(timed, lyrics.kept("song")?.lyrics)
+        assertArrayEquals(downloaded.readBytes(), cached.readBytes())
     }
 
     @Test

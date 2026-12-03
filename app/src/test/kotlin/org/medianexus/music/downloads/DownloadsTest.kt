@@ -19,6 +19,8 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.media3.database.StandaloneDatabaseProvider
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -473,6 +475,75 @@ class DownloadsTest {
         assertEquals(listOf(true, true), replies)
         assertNotNull(catalogue.collection(list.key))
         assertTrue(saved.isFile)
+    }
+
+    @Test
+    fun aLastCommitCannotSlipBetweenGroupCancelAndWithdrawingTheWish() {
+        checkCancelDecision { engine, list ->
+            run { engine.removeGroup(list.key, list.songs, cancelOnly = true) }
+        }
+    }
+
+    @Test
+    fun aLastCommitCannotSlipBetweenSongCancelAndWithdrawingTheWish() {
+        checkCancelDecision { engine, list ->
+            var done = false
+            engine.cancel(list.songs) { done = it }
+            until("song Cancel answered") { done }
+        }
+    }
+
+    @Test
+    fun aLastCommitCannotSlipBetweenCancelAllAndWithdrawingTheWish() {
+        checkCancelDecision { engine, _ ->
+            var done = false
+            engine.cancelAll { done = it }
+            until("Cancel all answered") { done }
+        }
+    }
+
+    private fun checkCancelDecision(cancel: (Downloads, DownloadedList) -> Unit) {
+        val engine = downloads()
+        val song = song("s1", 400_000)
+        val list = list("playlist:p1", listOf(song))
+        val transfer = gate(song.id)
+        run { engine.download(listOf(song), list, own = true) }
+        reached(transfer)
+
+        val file = File(catalogue.dir, "s1.flac").apply { writeBytes(ByteArray(4)) }
+        val entry = Downloaded(song, file.name, file.length(), 1, "flac")
+        val monitor = checkNotNull(Catalogue::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(catalogue))
+        val attempting = CountDownLatch(1)
+        val commit = FutureTask {
+            var hadWish = false
+            attempting.countDown()
+            val saved = catalogue.add(entry) {
+                hadWish = catalogue.collection(list.key) != null
+                false
+            }
+            saved to hadWish
+        }
+        var probed = false
+        CrashPoints.at = { point ->
+            if (point == "cancel-checked" && !probed) {
+                probed = true
+                Thread(commit).start()
+                assertTrue(attempting.await(5, TimeUnit.SECONDS))
+                // If Cancel has already dropped the catalogue lock, let the competing mark
+                // reach disk before it can record the wish withdrawal.
+                if (!Thread.holdsLock(monitor)) commit.get(5, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            cancel(engine, list)
+            assertTrue("reached the gap after checking whether the song was saved", probed)
+            val (saved, hadWish) = commit.get(5, TimeUnit.SECONDS)
+            assertTrue(saved)
+            assertEquals("Cancel forgot the list after its last song was saved", hadWish, catalogue.collection(list.key) != null)
+            assertTrue(file.isFile)
+        } finally {
+            CrashPoints.at = null
+        }
     }
 
     @Test

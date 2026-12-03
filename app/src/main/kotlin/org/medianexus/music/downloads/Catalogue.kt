@@ -305,9 +305,11 @@ class Catalogue(
 
     fun entry(id: String): Downloaded? = now.value.songs[id]
 
-    /** Waits for any commit already taking place before deciding what Cancel can withdraw. */
-    internal fun notSaved(ids: List<String>): List<String> = synchronized(lock) {
-        ids.filter { songs[it]?.stale != false }
+    /** Decides what Cancel can withdraw and records that decision under the song commit lock. */
+    internal fun <T> withdrawPending(ids: List<String>, withdraw: (List<String>) -> T): T = synchronized(lock) {
+        val pending = ids.filter { songs[it]?.stale != false }
+        CrashPoints.reached("cancel-checked")
+        withdraw(pending)
     }
 
     /** The downloaded copy of a song, if there is one. */

@@ -291,7 +291,7 @@ class LyricsBook(
      *  with the downloads if the song is one. */
     fun keep(id: String, lyrics: Lyrics?) {
         val downloaded = File(dataDir, fileName(id))
-        if (downloaded.exists()) write(downloaded, lyrics)
+        if (downloaded.exists() && !write(downloaded, lyrics)) return
         write(File(cacheDir, fileName(id)), lyrics)
     }
 

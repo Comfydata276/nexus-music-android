@@ -894,6 +894,24 @@ class CarTree(
         return out
     }
 
+    /** Recently opened mix folders whose children should be read again. */
+    internal fun changedMixFolders(
+        asked: Iterable<String>,
+        previous: MutableMap<String, List<String>>,
+        downloadsChanged: Boolean,
+    ): List<String> {
+        val changed = HashMap<String, Boolean>()
+        return asked.filter { id ->
+            val mix = CarIds.mixFolder(id) ?: return@filter false
+            val changedHere = changed.getOrPut(mix.id) {
+                val holds = mixShown(mix.id)
+                // A newly opened folder can already be showing older rows.
+                previous.put(mix.id, holds) != holds
+            }
+            downloadsChanged || changedHere
+        }
+    }
+
     /** A mix by its id: among those on Home, or worked out by itself (one no longer among
      *  them: a car that kept its folder). Null with no copy of the library yet. */
     private fun mixOf(id: String): org.medianexus.music.library.Mix? {
