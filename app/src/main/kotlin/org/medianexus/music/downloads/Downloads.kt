@@ -671,8 +671,8 @@ class Downloads(
             ListIntent.DOWNLOAD -> Toggled.Asked(download(songs, list.copy(songs = ids)))
             ListIntent.CANCEL -> asking.withLock {
                 awaitReady()
-                onDisk {}
-                if (catalogue.collection(list.key) == null) Toggled.NothingToCancel else withdrawGroup(list.key, ids, cancelOnly = true)
+                if (onDisk { catalogue.collection(list.key) } == null) Toggled.NothingToCancel
+                else withdrawGroup(list.key, ids, cancelOnly = true)
             }
             ListIntent.REMOVE -> removeGroup(list.key, ids)
         }

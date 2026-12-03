@@ -487,6 +487,63 @@ class DownloadsTest {
     }
 
     @Test
+    fun libraryPlaylistCancelResolvesTheWishOnDiskWhileASongIsBeingSaved() {
+        reach.value = Reach(manual = true)
+        val pending = song("s1")
+        val group = list("playlist:p1", listOf(pending))
+        val engine = downloads()
+        run { engine.download(listOf(pending), group) }
+        until("the playlist's song is queued") { pending.id in engine.pendingIds() }
+
+        val unrelated = song("s2")
+        val file = File(catalogue.dir, "s2.flac").apply { writeBytes(ByteArray(4)) }
+        val entry = Downloaded(unrelated, file.name, file.length(), 1, "flac")
+        val atAppend = CountDownLatch(1)
+        val finishAppend = CountDownLatch(1)
+        val write = FutureTask { catalogue.add(entry) }
+        val writer = Thread(write, "unrelated catalogue append")
+        val mainThread = Thread.currentThread()
+        val diskThread = serial.submit<Thread> { Thread.currentThread() }.get(10, TimeUnit.SECONDS)
+        CrashPoints.at = {
+            if (it == "appended") {
+                atAppend.countDown()
+                check(finishAppend.await(10, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            writer.start()
+            assertTrue(atAppend.await(10, TimeUnit.SECONDS))
+            val watching = FutureTask {
+                val threads = java.lang.management.ManagementFactory.getThreadMXBean()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+                try {
+                    var waiter: Thread? = null
+                    while (waiter == null && System.nanoTime() < deadline) {
+                        waiter = listOf(mainThread, diskThread).firstOrNull {
+                            threads.getThreadInfo(it.id)?.lockOwnerId == writer.id
+                        }
+                        if (waiter == null) Thread.sleep(1)
+                    }
+                    waiter
+                } finally {
+                    finishAppend.countDown()
+                }
+            }
+            Thread(watching, "observe Cancel waiting for the append").start()
+            assertEquals(Downloads.Toggled.Cancelled, run {
+                engine.toggle(group, listOf(pending), Downloads.ListIntent.CANCEL)
+            })
+            assertEquals("the catalogue lock was waited on by the UI", diskThread, watching.get(10, TimeUnit.SECONDS))
+            assertTrue(write.get(10, TimeUnit.SECONDS))
+            assertTrue(catalogue.has(unrelated.id))
+            assertEquals(null, catalogue.collection(group.key))
+        } finally {
+            finishAppend.countDown()
+            CrashPoints.at = null
+        }
+    }
+
+    @Test
     fun aLastCommitCannotSlipBetweenGroupCancelAndWithdrawingTheWish() {
         checkCancelDecision { engine, list ->
             run { engine.removeGroup(list.key, list.songs, cancelOnly = true) }
