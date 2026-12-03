@@ -89,14 +89,13 @@ internal class LiveDriver(
     /** The line client's status as shown, each time it is shown (one-host Settings' line). */
     private val shown: (String) -> Unit = {},
     /** A wake left due was held back (P44): for Diagnostics' own log. */
-    private val heldBack: () -> Unit = {},
+    heldBack: () -> Unit = {},
+    private val wakeAccount: (() -> Unit)? = null,
     private val sameSession: (AppScope) -> Boolean = { true },
     private val pausedServiceExited: () -> Unit = {},
     private val peerPauseChanged: () -> Unit = {},
 ) {
-    /** The clock's backstop: a wake core leaves due at its own step is driven once at once, then
-     *  held back (P44; see [WakeBackstop]). */
-    private val backstop = WakeBackstop(heldBack)
+    private val wakeTimer = WakeTimer(worker, now, heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
     private data class Policy(
@@ -106,7 +105,6 @@ internal class LiveDriver(
     private var sharingWaiting = false
     private var wasForeground = false
     private var origin: HttpUrl? = null
-    private var timer: ScheduledFuture<*>? = null
     private var pausedServiceCheck: ScheduledFuture<*>? = null
     private var updateSequence = 0L
     private var timerSequence = 0L
@@ -380,13 +378,11 @@ internal class LiveDriver(
         }
         if (update.sequence <= timerSequence) return
         timerSequence = update.sequence
-        timer?.cancel(false)
         val deadline = (line["next_ms"] as? JsonPrimitive)?.longOrNull
-        val scope = configured?.scope
-        if (deadline == null || scope == null) backstop.clear()
-        timer = if (deadline == null || scope == null) null else worker.schedule({
-            event(lineEvent("tick") { put("scope", scope.wire) })
-        }, backstop.wait(deadline, update.at, now()), MILLISECONDS)
+        val wake = wakeAccount ?: configured?.scope?.let { scope ->
+            { event(lineEvent("tick") { put("scope", scope.wire) }) }
+        }
+        wakeTimer.replace(deadline, update.at, wake)
     }
 
     private fun open(effect: JsonObject) {
@@ -447,8 +443,8 @@ internal class LiveDriver(
     }
 
     /** On the writer. A text frame as before; in one-host mode a report grant is written by its
-     * deadline or handed back unwritten, and a written terminal report ("leaving") is said so
-     * that core closes the line at once. A write not finished by its deadline closes the line. */
+     * deadline or handed back unwritten. Every successful report write returns that grant's
+     * permit. A write not finished by its deadline closes the line. */
     private fun write(attempt: Attempt, permit: JsonObject) {
         var report: JsonObject? = null
         var deadline: ScheduledFuture<*>? = null
@@ -474,7 +470,7 @@ internal class LiveDriver(
         val reportPermit = write.obj("permit") ?: return
         when (sent) {
             LiveLine.Sent.NOT_ATTEMPTED -> handBack("not_written", reportPermit)
-            LiveLine.Sent.WRITTEN -> if (write["close_by_ms"].let { it != null && it !is JsonNull }) handBack("written", reportPermit)
+            LiveLine.Sent.WRITTEN -> handBack("written", reportPermit)
             LiveLine.Sent.FAILED -> Unit
         }
     }
@@ -670,7 +666,7 @@ internal class LiveDriver(
     fun stop() {
         retire()
         watchPausedService(null)
-        timer?.cancel(false)
+        wakeTimer.replace(null, now(), null)
         status.value = null
         reader.shutdownNow()
         writer.shutdownNow()

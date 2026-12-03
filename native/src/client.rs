@@ -24,6 +24,7 @@ use jni::sys::jbyteArray;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use nexus_core::link::host::ClaimHold;
 use nexus_core::nexus::account::{RequestHead, Stamp};
 use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows};
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
@@ -93,15 +94,28 @@ pub(crate) fn test_close_machine(machine: u64) {
     machines().lock().unwrap().remove(&machine);
 }
 
+/// Drive a stand-in account turn through core and the same ingress decoder as the app.
+#[cfg(test)]
+pub(crate) fn test_account_turn(machine: u64, input: &serde_json::Value) -> serde_json::Value {
+    let mut all = machines().lock().unwrap();
+    let machine = all.get_mut(&machine).unwrap();
+    let answer = machine.client.call_json(&serde_json::to_vec(input).unwrap());
+    machine.link.as_mut().unwrap().inbox.mark(&answer);
+    serde_json::from_slice(&answer).unwrap()
+}
+
 pub(crate) fn link_phone(machine: u64) -> Option<Arc<Mutex<Phone>>> {
     let all = machines().lock().ok()?;
     let link = all.get(&machine)?.link.as_ref()?;
     Some(link.phone.get_or_init(|| Arc::new(Mutex::new(Phone::new(link.one_host)))).clone())
 }
 
-/// C21's claim record for the stopping rule, read at the player's turn (`line_latest_claim`).
-pub(crate) fn link_latest_claim(machine: u64, line: nexus_core::nexus::client::LineId, act: nexus_core::nexus::line::Act) -> Option<u64> {
-    machines().lock().ok()?.get(&machine)?.client.line_latest_claim(line, act)
+/// Resolve the stopping rule's exact query against the current account and line.
+pub(crate) fn link_claim_for_stop(
+    machine: u64, line: nexus_core::nexus::client::LineId,
+    act: nexus_core::nexus::line::Act, hold: ClaimHold,
+) -> Option<u64> {
+    machines().lock().ok()?.get(&machine)?.client.line_claim_for_stop(line, act, hold)
 }
 
 pub(crate) fn link_authorized(machine: u64, peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {

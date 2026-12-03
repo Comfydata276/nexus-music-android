@@ -204,6 +204,7 @@ class Nexus internal constructor(
             oneHost = oneHostLine,
             shown = { phoneLink?.lineStatus(it) },
             heldBack = { noteLocal(LINE_HELD_NOTE) },
+            wakeAccount = ::wakeAccount,
             sameSession = { scope -> featureSession.value?.scope?.sameSession(scope) == true },
             pausedServiceExited = { configureLive() },
             peerPauseChanged = peerPauseChanged,
@@ -214,6 +215,9 @@ class Nexus internal constructor(
             },
         )
     }
+
+    private val unlinkedWake = if (live == null) WakeTimer(worker, elapsed) { noteLocal(LINE_HELD_NOTE) } else null
+    private val emptyLine = JsonObject(emptyMap())
 
     internal val liveStatus: StateFlow<LiveDriver.Status?>? get() = live?.status
     private val liveCapability = MutableStateFlow(false)
@@ -344,6 +348,7 @@ class Nexus internal constructor(
                     put("app", buildJsonObject { put("version", appVersion); put("kind", "phone"); put("device_name", deviceName) })
                     put("kept", keptJson)
                     put("given", given())
+                    put("at_ms", lineNow())
                 })
             }, atStart = true)
         } finally {
@@ -455,9 +460,13 @@ class Nexus internal constructor(
             put("happened", buildJsonObject {
                 put("event", event)
                 put("given", given())
-                if (live != null) put("at_ms", lineNow())
+                put("at_ms", lineNow())
             })
         })
+    }
+
+    private fun wakeAccount() {
+        if (machine != 0L && !stopped.get()) tell(buildJsonObject { put("wake", emptyLine) })
     }
 
     internal fun liveUseChanged() = onWorker {
@@ -702,6 +711,7 @@ class Nexus internal constructor(
             quiet {
                 worker.submit {
                     live?.stop()
+                    unlinkedWake?.replace(null, elapsed(), null)
                     pendingLineInput = null
                     liveCapability.value = false
                     featureSession.value = null
@@ -780,11 +790,15 @@ class Nexus internal constructor(
     }
 
     private fun applyOut(out: JsonObject, atStart: Boolean, signOut: Boolean) {
-        val line = (out["line"] as? JsonObject)?.let { live?.receive(it, lineAt) }
         val does = (out["do"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: run {
             lastFailure = IllegalStateException("The shared machine refused an event.")
             return
         }
+        // The account output owns a full wake replacement. Omission means that the
+        // preceding deadline is no longer due, including on a phone without a live driver.
+        val lineWire = out["line"] as? JsonObject ?: emptyLine
+        val line = live?.receive(lineWire, lineAt)
+        unlinkedWake?.replace((lineWire["next_ms"] as? JsonPrimitive)?.longOrNull, lineAt, ::wakeAccount)
         if (live != null) {
             liveCapability.value = (out["live_supported"] as? JsonPrimitive)?.booleanOrNull == true
         }

@@ -49,6 +49,7 @@ class LiveDriverTest {
     @Volatile private var dropBeforeReady = false
     /** The whole server out: every call answered 503, the hello too. */
     @Volatile private var serverDown = false
+    private val failNextHello = java.util.concurrent.atomic.AtomicBoolean()
     @Volatile private var offlineMode = false
     private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
     /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
@@ -62,7 +63,7 @@ class LiveDriverTest {
     fun start() {
         BackendStandIn.trust()
         backend.answer = { request ->
-            if (serverDown) {
+            if (serverDown || (request.url.encodedPath == "/nexus/api/hello" && failNextHello.getAndSet(false))) {
                 if (request.url.encodedPath == "/nexus/api/live") wire.add("refused")
                 MockResponse.Builder().code(503).body("{}").build()
             } else when (request.url.encodedPath) {
@@ -281,6 +282,18 @@ class LiveDriverTest {
     }
 
     private fun hellos() = backend.asked.count { it == "GET /nexus/api/hello" }
+
+    @Test
+    fun withoutALiveDriverTheAccountStillWakesToVerifyItsSavedSignIn() = runBlocking {
+        begin(enabled = false)
+        driver.stop()
+        failNextHello.set(true)
+        val before = hellos()
+        make(enabled = false)
+        withTimeout(20_000) { driver.appSession.first { it?.verified == true } }
+        assertTrue("the account retried its hello", hellos() >= before + 2)
+        assertEquals(0, backend.asked.count { it == "GET /nexus/api/live" })
+    }
 
     /** P39 (core C29/C32 pinned): signed in, unverified, linking on, and no connection at all
      *  (none is ever opened while unverified). The library's own series asks the hello again
@@ -1040,7 +1053,7 @@ class LiveDriverTest {
     }
 
     @Test
-    fun oneHostOpensWithTheHostHeaderWritesReportsByTheirDeadlineAndSaysWhenLeavingIsWritten() {
+    fun oneHostReportsEveryCompletedWriteWithItsExactPermit() {
         val worker = Executors.newSingleThreadScheduledExecutor()
         val delivered = LinkedBlockingQueue<JsonObject>()
         val heard = LinkedBlockingQueue<String>()
@@ -1113,11 +1126,12 @@ class LiveDriverTest {
             }
             assertEquals(id, upgraded.getValue("line"))
 
-            // An ordinary report: written, and nothing handed back.
+            // An ordinary report is credited on socket completion too.
             val sound = """{"sound":{"seq":1,"act":77,"sounding":true,"age_ms":5,"car":false,"deliberate":false,"holding":false,"leaving":false}}"""
             grants.add(report(2, sound, by = now + 2_000, terminal = false))
             send(2)
             assertEquals(sound, heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertEquals("written" to permit(2), handedBack()?.let { (kind, body) -> kind to body.getValue("permit").jsonObject })
 
             // A grant whose deadline has passed is handed back unwritten.
             grants.add(report(3, sound.replace("\"seq\":1", "\"seq\":2"), by = now, terminal = false))
