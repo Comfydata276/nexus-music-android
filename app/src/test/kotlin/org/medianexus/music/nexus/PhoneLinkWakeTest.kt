@@ -19,6 +19,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.medianexus.music.playback.RemoteVolumeKeys
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhoneLinkWakeTest {
@@ -106,6 +107,53 @@ class PhoneLinkWakeTest {
         assertEquals("The line should retire after the player applies", 0L, retired.count)
         assertEquals(false, retiredBeforeApply)
         assertEquals(null, link.carryOut(fence, peer) { "Hour Three" })
+    }
+
+    @Test
+    fun anAbandonedVolumeKeyIsReportedAndCannotBeReusedAfterReselectingTheRow() = runTest {
+        val line = """{"account_generation":1,"line_generation":2}"""
+        val den = """{"device":8,"place":"den"}"""
+        val annex = """{"device":9,"place":"annex"}"""
+        val spoken = mutableListOf<String>()
+        val sent = mutableListOf<Double>()
+        var selected = 8L
+        var level = 0.8
+        val link = PhoneLink(backgroundScope, { true }, { spoken += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                val press = (input["event"] as? JsonObject)?.get("volume_key") as? JsonObject
+                val effects = if (press != null) {
+                    sent += press.getValue("to").toString().toDouble()
+                    if (sent.size == 1) {
+                        selected = 9
+                        """[{"volume_key_discarded":${press.getValue("key")}}]"""
+                    } else "[]"
+                } else "[]"
+                val place = if (selected == 8L) "den" else "annex"
+                Json.decodeFromString<JsonObject>("""{"effects":$effects,"snapshot":{
+                    "controls_remote":true,"selected":{"line":$line,"device":$selected,"place":"$place"},
+                    "selected_row":$selected,"volume_reading":{"level":$level}}}""")
+            })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[$den,$annex]}}}"""))
+        runCurrent()
+        val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime }, {
+            link.target()?.let { link.state.value?.volumeForKeys(it) }
+        }, link::wasVolumeKeyDiscarded) { row, percent, dependsOn ->
+            link.volumeKey(row, percent / 100, dependsOn)
+        }
+        keys.adjust(-100.0 / 15, distinctPress = true)
+        runCurrent()
+        assertEquals(9L, link.target())
+        assertEquals(1, spoken.size)
+        level = 0.4
+        selected = 8
+        link.queueViewChanged()
+        advanceTimeBy(500)
+        runCurrent()
+        keys.adjust(-100.0 / 15, distinctPress = true)
+        runCurrent()
+        assertEquals(1.0 / 3, sent.last(), 0.000001)
     }
 
     @Test

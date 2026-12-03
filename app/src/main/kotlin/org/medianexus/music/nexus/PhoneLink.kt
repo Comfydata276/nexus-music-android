@@ -142,6 +142,8 @@ internal class PhoneLink(
     )
     val unknownVolumeSteps = unknownSteps.asSharedFlow()
     private val pendingStepKeys = ConcurrentHashMap.newKeySet<String>()
+    // The legacy coalescer keeps at most one remembered base, with its press's nonce.
+    private val discardedVolumeKey = AtomicReference<String?>()
 
     private class Mark(val plan: LinkSide.MarkPlan, val valid: AtomicBoolean) {
         var previous: QueuePlace? = null
@@ -207,6 +209,7 @@ internal class PhoneLink(
                 val current = door
                 if (current == null || turn.door != null && turn.door !== current) {
                     turn.stepKey?.let { stepEnded(it, "discarded") }
+                    discardLegacyVolumeTurn(turn)
                     turn.then?.let { owner = it.person }
                     turn.continuation?.result?.complete(ContinueResult.CANCELLED)
                     turn.stamp?.let { stamp ->
@@ -605,6 +608,16 @@ internal class PhoneLink(
         return key.takeIf { enqueue(Turn(event, door = current)) }
     }
 
+    fun wasVolumeKeyDiscarded(key: String): Boolean = discardedVolumeKey.get() == key
+
+    private fun discardVolumeKey(key: String) {
+        if (discardedVolumeKey.getAndSet(key) != key) speak("Couldn't change the other device's volume.")
+    }
+
+    private fun discardLegacyVolumeTurn(turn: Turn) {
+        (turn.event as? JsonObject)?.obj("volume_key")?.text("key")?.let(::discardVolumeKey)
+    }
+
     fun volumeStep(row: Long, count: Int): Boolean {
         val current = door ?: return false
         val captured = shown.value ?: return false
@@ -900,7 +913,10 @@ internal class PhoneLink(
         if (event != turn.event) turn.continuation?.result?.complete(
             if (turn.allowed()) ContinueResult.PICKUP else ContinueResult.CANCELLED,
         )
-        if (event != turn.event) turn.stepKey?.let { stepEnded(it, "discarded") }
+        if (event != turn.event) {
+            turn.stepKey?.let { stepEnded(it, "discarded") }
+            discardLegacyVolumeTurn(turn)
+        }
         if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val chooseTurn = (event as? JsonObject)?.containsKey("choose") == true || event == JsonPrimitive("play_here")
         val choice = capture?.gate?.choice()
@@ -954,15 +970,18 @@ internal class PhoneLink(
         val effects = (out["effects"] as? JsonArray).orEmpty()
         // Terminal results survive a discarded view or a fault on the same turn.
         for (value in effects) {
-            val result = (value as? JsonObject)?.obj("volume_step_ended") ?: continue
+            val outcome = value as? JsonObject ?: continue
+            outcome.text("volume_key_discarded")?.let(::discardVolumeKey)
+            val result = outcome.obj("volume_step_ended") ?: continue
             val key = result.text("key") ?: continue
-            val outcome = result.text("result") ?: continue
-            if (stepEnded(key, outcome) && outcome == "unknown" && this.door === door) {
+            val settled = result.text("result") ?: continue
+            if (stepEnded(key, settled) && settled == "unknown" && this.door === door) {
                 result.text("row")?.toLongOrNull()?.let { unknownSteps.tryEmit(it) }
             }
         }
         // The bridge ran (no ingress fault): it has taken the events, whatever follows.
         val ran = out["ingress_fault"] != JsonPrimitive(true)
+        if (!ran) discardLegacyVolumeTurn(turn)
         // (And on a retirement the bridge ran, with or without the player: what is kept is the
         // retired account's, and is never told under the next. Round 5, LATER 3a.)
         if (ran && (capture != null || forgetting)) pendingEvents.clear()

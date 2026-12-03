@@ -12,6 +12,7 @@ internal class RemoteVolumeKeys(
     private val scope: CoroutineScope,
     private val now: () -> Long,
     private val target: () -> Target?,
+    private val wasDiscarded: (String) -> Boolean = { false },
     private val send: (row: Long, level: Double, dependsOn: String?) -> String?,
 ) {
     /** The level in a real Full, with the key command it followed, if any. */
@@ -41,7 +42,7 @@ internal class RemoteVolumeKeys(
 
     private fun level(here: Target): Double {
         val asked = last?.takeIf { it.row == here.row && !it.settled } ?: return here.level
-        if (here.failed == asked.key) {
+        if (here.failed == asked.key || wasDiscarded(asked.key)) {
             // A failed command may follow an external write the last Full did not see.
             // Do not retry queued absolute steps derived from that command.
             if (pending?.row == here.row) pending = null

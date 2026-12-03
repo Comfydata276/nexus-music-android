@@ -326,7 +326,7 @@ class PlaybackService : MediaLibraryService() {
             val row = link.target(captured) ?: return null
             return captured.volumeForKeys(row)
         }
-        val keys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target) { row, level, dependsOn ->
+        val keys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target, link::wasVolumeKeyDiscarded) { row, level, dependsOn ->
             link.volumeKey(row, level / 100, dependsOn)
         }
         graph.adjustFollowedVolume = adjust@{ direction, repeat ->

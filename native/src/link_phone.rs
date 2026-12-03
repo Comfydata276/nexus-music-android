@@ -570,6 +570,7 @@ struct VolumeReading {
 pub(crate) struct Phone {
     device: LiveDevice,
     volume_key: Option<VolumeKey>,
+    volume_key_discarded: Option<Nonce>,
     volume_reading: Option<VolumeReading>,
     volume_steps: BTreeMap<Nonce, (LivePeer, u64)>,
     volume_steps_ended: Vec<(Nonce, u64, String)>,
@@ -622,6 +623,7 @@ impl Phone {
             device,
             host: one_host.map(|_| HostSide::default()),
             volume_key: None,
+            volume_key_discarded: None,
             volume_reading: None,
             volume_steps: BTreeMap::new(),
             volume_steps_ended: Vec::new(),
@@ -1135,6 +1137,9 @@ impl Phone {
             snapshot["routing"]["steering"] = (!offer && matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_)))).into();
         }
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
+        if let Some(key) = self.volume_key_discarded.take() {
+            staged.push(json!({"volume_key_discarded": key.to_hex()}));
+        }
         staged.extend(self.volume_steps_ended.drain(..).map(|(key, row, result)|
             json!({"volume_step_ended": {"key": key.to_hex(), "row": row, "result": result}})));
         self.settle_continue();
@@ -1513,9 +1518,11 @@ impl Phone {
                 }
             }
             Event::VolumeKey { row, to, key, depends_on } => {
-                let Some((&peer, nonce)) = self.rows.get(row).zip(Nonce::from_hex(&key))
-                    .filter(|(peer, _)| Some(**peer) == self.device.selected_peer())
-                else { return Vec::new(); };
+                let Some(nonce) = Nonce::from_hex(&key) else { return Vec::new(); };
+                let Some(&peer) = self.rows.get(row).filter(|peer| Some(**peer) == self.device.selected_peer()) else {
+                    self.volume_key_discarded = Some(nonce);
+                    return Vec::new();
+                };
                 let based_on_failed_key = self.volume_key.as_ref().is_some_and(|previous|
                     previous.peer == peer && previous.status == VolumeStatus::Failed
                         && depends_on.as_deref().and_then(Nonce::from_hex) == Some(previous.nonce));

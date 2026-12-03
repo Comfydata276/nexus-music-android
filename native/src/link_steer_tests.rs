@@ -200,6 +200,21 @@ fn steer_changed_pause_and_play_retry_once_but_next_only_refreshes() {
 }
 
 #[test]
+fn losing_the_selected_row_ends_an_admitted_legacy_volume_key() {
+    let mut rig = Rig::new(None);
+    let peer = LivePeer { line: LINE, place: rig.den.place, device: rig.den.device };
+    let row = rig.phone.rows.remember(peer);
+    // The UI captured Den's row before the leave arrived at the bridge.
+    rig.turn(1_000, Event::Leave, PlayerState::default(), &no_command, &|| None);
+    let key = Nonce::from_bytes([9; 16]).to_hex();
+    let out = rig.turn(1_050, Event::VolumeKey {
+        row, to: 0.7333333, key: key.clone(), depends_on: None,
+    }, PlayerState::default(), &no_command, &|| None);
+    assert_eq!(out.effects.iter().filter_map(|effect| effect["volume_key_discarded"].as_str()).collect::<Vec<_>>(), vec![key.as_str()]);
+    assert!(!sends(&out).any(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
+}
+
+#[test]
 fn peer_pause_and_incoming_handoff_owe_replies_but_a_local_selection_pause_does_not() {
     let playing = || state(5, 0.0, true, true, true);
     for command in [Command::Pause, Command::Moved] {
