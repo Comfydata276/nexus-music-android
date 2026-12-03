@@ -413,8 +413,8 @@ internal class LinkSide(
         applying = true
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
-        val peerLine = command.replyLine?.takeIf { !oneHost && command.who == "elsewhere" }
-        steeredStartLine = peerLine?.takeIf { what == "play" }
+        val peerLine = command.replyLine?.takeIf { command.who == "elsewhere" }
+        steeredStartLine = peerLine?.takeIf { !oneHost && what == "play" }
         org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
         return try {
             val perform = {

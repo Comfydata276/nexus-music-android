@@ -309,11 +309,12 @@ class PlaybackService : MediaLibraryService() {
         inCall = inCall(),
         visible = graph.liveForeground?.visible?.value == true,
         foregroundPlayback = exo.playWhenReady && inForeground(),
-        heldPeerPause = linkSide?.steeredStartLine?.let { graph.nexus?.canStartSteeredPause(it) } == true,
+        heldPeerPause = if (BuildConfig.NEXUS_ONE_HOST) graph.nexus?.canStartHostPause() == true
+            else linkSide?.steeredStartLine?.let { graph.nexus?.canStartSteeredPause(it) } == true,
     )
 
     private fun forgetSteeredPause() {
-        if (!BuildConfig.NEXUS_ONE_HOST) graph.nexus?.forgetSteeredPause()
+        graph.nexus?.forgetSteeredPause()
     }
 
     private fun followVolumeKeys(link: PhoneLink) {
@@ -854,7 +855,7 @@ class PlaybackService : MediaLibraryService() {
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
         val side = linkSide
-        if (side?.applying != true) forgetSteeredPause()
+        if (side?.applying != true && !BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
         if (side?.applying == true && !canStartFromLink()) return false
         val route = linkRouting
         if (route?.steering == true && side?.startPasses(following = true) != true) {
@@ -2993,7 +2994,7 @@ class PlaybackService : MediaLibraryService() {
 
         fun routePlayPause(play: Boolean): Boolean {
             if (linkSide?.applying == true) return true
-            forgetSteeredPause()
+            if (!play || !BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
             if (linkRouting?.steering != true) return true
             val press = takePlayPress() ?: return !play
             return localRoute(press.origin, if (play) Input.PLAY else Input.PAUSE)

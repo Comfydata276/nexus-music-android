@@ -1247,10 +1247,10 @@ internal class PhoneLink(
             val request = Json.decodeFromString(LinkSide.PlayerCommand.serializer(), input.decodeToString())
             val applied = runBlocking {
                 withContext(Dispatchers.Main.immediate) {
-                    carryOut(expectedFence, request.replyPeer) {
+                    val sender = request.replyPeer.takeUnless { oneHost }
+                    carryOut(expectedFence, sender) {
                         if (side == null || side !== player || source !== door || !wanted()) return@carryOut null
                         if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
-                        val sender = request.replyPeer
                         if (sender != null && !Core.nexusLinkPeerAllowed(source.machine, sender, clock())) return@carryOut null
                         val result = side.apply(request, request.revision, songs)
                         if (result == LinkSide.REFUSED) null else result to side.capture()

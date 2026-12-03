@@ -491,8 +491,12 @@ class Nexus internal constructor(
         live?.withSteeredReply(line, { onWorker { configureLive() } }, apply) ?: apply()
 
     internal fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
-        live?.peerPaused(line, serviceForeground, inCall)
+        if (live?.peerPaused(line, serviceForeground, inCall) == true && oneHostLine) {
+            onWorker { configureLive() }
+        }
     }
+
+    internal fun canStartHostPause(): Boolean = live?.canStartHostPause() == true
 
     internal fun peerPauseForUpdate(): Boolean = live?.peerPauseForUpdate() == true
 

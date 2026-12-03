@@ -955,8 +955,34 @@ class LiveDriverTest {
         }
     }
 
-    internal class ReplyWire(private val backend: BackendStandIn) : AutoCloseable {
-        private val uses = AtomicReference(LiveUse(foreground = false, playing = true, steering = true))
+    @Test
+    fun aOneHostPeerPauseKeepsItsLineAndDefersInstallationUntilTheServiceLeaves() {
+        ReplyWire(backend, oneHost = true).use { rig ->
+            val foreground = java.util.concurrent.atomic.AtomicBoolean(true)
+            rig.open()
+            rig.pause(serviceForeground = foreground::get)
+            rig.now += 65_000
+            rig.configure()
+
+            assertTrue(rig.live.canStartSteeredPause(rig.line))
+            assertTrue(rig.live.peerPauseForUpdate())
+            assertEquals("18446744073709551615", rig.deadline().toString())
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+
+            foreground.set(false)
+            assertTrue(rig.serviceChecks.poll(EVENT_SECONDS, TimeUnit.SECONDS) == true)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+            assertFalse(rig.live.peerPauseForUpdate())
+            assertTrue(rig.deadline().toString().toLong() in (rig.now + 1)..(rig.now + 3_000))
+
+            foreground.set(true)
+            assertFalse(rig.live.canStartSteeredPause(rig.line))
+        }
+    }
+
+    internal class ReplyWire(private val backend: BackendStandIn, private val oneHost: Boolean = false) : AutoCloseable {
+        private val uses = AtomicReference(LiveUse(foreground = false, playing = true, steering = true, oneHost = oneHost))
         private val worker = Executors.newSingleThreadScheduledExecutor()
         private val upgraded = LinkedBlockingQueue<JsonObject>()
         private val configured = AtomicReference<JsonObject>()
@@ -981,15 +1007,17 @@ class LiveDriverTest {
             worker, uses::get, online = { true }, http = { OkHttpClient() }, now = { now },
             whenReadable = { it() },
             event = { event ->
-                event["configure"]?.jsonObject?.let(configured::set)
+                val configure = event["configure"] ?: event["host"]?.jsonObject?.get("configure")
+                configure?.jsonObject?.let(configured::set)
                 event["upgraded"]?.jsonObject?.get("line")?.jsonObject?.let(upgraded::add)
                 event["closed"]?.jsonObject?.get("line")?.jsonObject?.let(closed::add)
             },
             grant = { permit ->
                 if (permit["serial"] == JsonPrimitive(1)) Json.parseToJsonElement(
-                    """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]]}}""",
+                    """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]${if (oneHost) """,["X-Nexus-Host","1"]""" else ""}]}}""",
                 ).jsonObject else buildJsonObject { put("text", answer) }
             },
+            oneHost = oneHost,
             pausedServiceExited = {
                 configureHere(1)
                 serviceChecks.add(true)
@@ -1033,7 +1061,8 @@ class LiveDriverTest {
         }
 
         fun playing(playing: Boolean) {
-            uses.set(LiveUse(foreground = false, playing = playing, steering = true))
+            uses.set(LiveUse(foreground = false, playing = playing, steering = true, oneHost = oneHost,
+                quietSince = now.takeIf { !playing && oneHost }))
         }
 
         fun pause(inCall: () -> Boolean = { false }, serviceForeground: (() -> Boolean)? = null) =

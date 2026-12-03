@@ -803,10 +803,12 @@ impl Phone {
         }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let reply_peer = Cell::new(None);
-        let apply = |command: &Command, ready: &Ready, who, revision, claim| {
-            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)), reply_peer.get())
-        };
         let steer = self.host.is_none();
+        let apply = |command: &Command, ready: &Ready, who, revision, claim| {
+            // A judged peer Pause needs its exact line for the Android service hold.
+            let peer = reply_peer.get().filter(|_| steer || matches!(command, Command::Pause));
+            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)), peer)
+        };
         let presentation = Cell::new(false);
         let audio_start = player.audio_start;
         let mut player = Player::new(player, &apply).presenting(&presentation);
@@ -909,7 +911,7 @@ impl Phone {
                 // player fence. Its brief command reply can show intended playback.
                 // Poll (including an adoption's first-sound check) uses real evidence.
                 let finishing_work = matches!(event, Event::FinishWork { .. });
-                if steer {
+                if steer || finishing_work {
                     reply_peer.set(match &event {
                         Event::FinishWork { work, .. } => self.work.get(*work).map(|id| id.peer),
                         Event::MarkFinished { mark, .. } => self.marks.get(mark)
@@ -921,7 +923,7 @@ impl Phone {
                 }
                 presentation.set(steer && finishing_work);
                 let acted = self.act(event, nonces.next(), &mut turn);
-                if finishing_work && let Some(peer) = reply_peer.get()
+                if steer && finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
                         LiveEffect::WriteMark(request) => Some(request.key()),
                         _ => None,

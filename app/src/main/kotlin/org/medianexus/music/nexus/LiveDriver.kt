@@ -114,7 +114,7 @@ internal class LiveDriver(
     private var retiredThrough = 0uL
     /** One-host mode: a leave-now in progress lets the line write until then. */
     @Volatile private var leaveBy = 0L
-    /** One-host mode: the person closed the app: no line until it is in front or plays again. */
+    /** One-host mode: after leaving, wait until the app is in front or plays again. */
     private var stayAway = false
     /** One-host mode: the latest state the link has handed over, given to the line as it is. */
     private var hostReport: JsonObject = QUIET_REPORT
@@ -143,17 +143,23 @@ internal class LiveDriver(
 
     private class PausedPlayback(val serviceForeground: () -> Boolean, val inCall: () -> Boolean)
 
-    /** Called inside the reply hold, after the exact peer Pause actually stopped the player. */
-    fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
-        val attempt = active?.takeIf { !oneHost && it.id == line && allowed(it) } ?: return
-        if (!inCall() && serviceForeground()) {
-            attempt.pausedByPeer.set(PausedPlayback(serviceForeground, inCall))
-            peerPauseChanged()
-        }
+    /** The exact peer Pause stopped the player on an open line. */
+    fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean): Boolean {
+        val attempt = active?.takeIf { it.id == line } ?: return false
+        val mayArm = if (oneHost) now() >= leaveBy && attempt.eligiblePause(use(), serviceForeground(), inCall())
+            else allowed(attempt) && !inCall() && serviceForeground()
+        if (!mayArm) return false
+        attempt.pausedByPeer.set(PausedPlayback(serviceForeground, inCall))
+        peerPauseChanged()
+        return true
     }
 
     fun canStartSteeredPause(line: JsonObject): Boolean =
-        active?.takeIf { it.id == line }?.keepsSteeredPause(use()) == true
+        active?.takeIf { it.id == line }?.keepsSteeredPause(use(), clearExpired = !oneHost) == true
+
+    /** The host publishes whether its own paused player can start, before any command arrives. */
+    fun canStartHostPause(): Boolean =
+        oneHost && active?.keepsSteeredPause(use(), clearExpired = false) == true
 
     /** The install gate uses only in-memory facts. The existing pause watcher and call
      * listener invalidate the record when Android's service flag or audio mode changes. */
@@ -172,12 +178,19 @@ internal class LiveDriver(
             val paused = attempt.pausedByPeer.get() ?: return
             pausedServiceCheck = worker.schedule({
                 pausedServiceCheck = null
-                if (attempt.keepsSteeredPause(use())) {
+                if (attempt.keepsSteeredPause(use(), clearExpired = !oneHost)) {
                     watchPausedService(attempt)
                 } else {
-                    // Drop this socket before the next core turn. Otherwise its peer can
-                    // keep asking until the server's silence timeout after the service exits.
-                    if (active === attempt && !paused.serviceForeground() && !allowed(attempt)) {
+                    if (oneHost) {
+                        // Keep the wire writable through the existing leaving report. The play
+                        // gate already sees the end of Android's foreground allowance.
+                        if (attempt.pausedByPeer.get() === paused && !paused.serviceForeground() &&
+                            !use().eligible && attempt.holdsPauseInMemory()
+                        ) {
+                            leaveNow(LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS, closing = true) {}
+                        }
+                        attempt.clearPause(paused)
+                    } else if (active === attempt && !paused.serviceForeground() && !allowed(attempt)) {
                         LinkTrace.stamp("closing the line at the end of the peer pause")
                         attempt.line.cancel()
                     }
@@ -201,7 +214,7 @@ internal class LiveDriver(
         val before = configured
         val at = now()
         if (!oneHost && session != null && active?.scope?.sameSession(session.scope) == false) retire()
-        val pausedService = session?.let { active?.takeIf { attempt -> attempt.keepsSteeredPause(current) } }
+        val pausedService = session?.let { active?.takeIf { attempt -> attempt.pauseKeepsLine(current) } }
         watchPausedService(pausedService)
         val policy = session?.let {
             // An accepted write can finish after the phone parks. Give its follow-up
@@ -312,6 +325,7 @@ internal class LiveDriver(
         // still to come: just after now.)
         val until = at + LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS
         leaveBy = until
+        active?.clearPause()
         configured = policy.copy(until = until)
         event(hostEvent("configure") {
             put("scope", policy.scope.wire)
@@ -490,7 +504,7 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         // One-host mode: the check before each send keeps the line's own deadline (4.8).
-        val eligible = current.eligible || attempt.keepsSteeredPause(current) ||
+        val eligible = current.eligible || attempt.pauseKeepsLine(current) ||
             (!oneHost && attempt.answerUntil(now()) != null) ||
             oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
@@ -514,20 +528,26 @@ internal class LiveDriver(
         val replies = CommandReplies()
         val pausedByPeer = AtomicReference<PausedPlayback?>(null)
 
-        fun holdsPauseInMemory(): Boolean {
+        fun holdsPauseInMemory(current: LiveUse = use()): Boolean {
             val probe = pausedByPeer.get() ?: return false
-            return eligiblePause(use(), serviceForeground = true, inCall = false) && pausedByPeer.get() === probe
+            return eligiblePause(current, serviceForeground = true, inCall = false) && pausedByPeer.get() === probe
         }
 
-        fun clearPause(): Boolean {
-            if (pausedByPeer.getAndSet(null) == null) return false
+        /** In one-host mode the worker owns the leaving report. Play checks Android directly. */
+        fun pauseKeepsLine(current: LiveUse): Boolean =
+            if (oneHost) holdsPauseInMemory(current) else keepsSteeredPause(current)
+
+        fun clearPause(expected: PausedPlayback? = null): Boolean {
+            if (expected == null) {
+                if (pausedByPeer.getAndSet(null) == null) return false
+            } else if (!pausedByPeer.compareAndSet(expected, null)) return false
             peerPauseChanged()
             return true
         }
 
-        private fun eligiblePause(current: LiveUse, serviceForeground: Boolean, inCall: Boolean): Boolean =
+        fun eligiblePause(current: LiveUse, serviceForeground: Boolean, inCall: Boolean): Boolean =
             keepSteeredPause(
-                peerPaused = !oneHost && !current.playing,
+                peerPaused = !current.playing,
                 serviceForeground = serviceForeground,
                 sameLine = active === this && line.isOpen && current.route == route &&
                     current.localPermission == localPermission,
@@ -536,12 +556,12 @@ internal class LiveDriver(
                 online = online() && current.connected,
                 inCall = inCall,
             )
-        fun keepsSteeredPause(current: LiveUse): Boolean {
+        fun keepsSteeredPause(current: LiveUse, clearExpired: Boolean = true): Boolean {
             val probe = pausedByPeer.get() ?: return false
             val serviceForeground = probe.serviceForeground()
             val inCall = probe.inCall()
             val keep = eligiblePause(current, serviceForeground, inCall)
-            if (!keep && pausedByPeer.compareAndSet(probe, null)) {
+            if (!keep && clearExpired && pausedByPeer.compareAndSet(probe, null)) {
                 LinkTrace.stamp("peer pause hold ended; foreground service=$serviceForeground, call=$inCall")
                 peerPauseChanged()
             }
