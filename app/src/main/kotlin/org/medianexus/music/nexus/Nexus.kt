@@ -559,7 +559,11 @@ class Nexus internal constructor(
 
     private fun tellLine(event: JsonObject) {
         if (machine == 0L || stopped.get() || criticalKeepFailed) return
-        applyOut(linkReduction { Core.nexusLineEvent(machine, event, lineNow(), given()) }, false, false)
+        linkReduction {
+            val out = Core.nexusLineEvent(machine, event, lineNow(), given())
+            phoneLink?.ingress(out)
+            applyOut(out, false, false)
+        }
     }
 
     /** Called on the worker while the transport is waiting at its write. The returned grant
@@ -569,11 +573,14 @@ class Nexus internal constructor(
         val app = liveApp?.takeIf { it.verified && !it.offline && it.scope.matchesKept(parts.saved) } ?: return null
         val line = permit["line"] as? JsonObject ?: return null
         if (line["account_generation"] != app.scope.wire["generation"]) return null
-        val out = linkReduction { Core.nexusLinePermit(machine, permit, lineNow()) }
-        (out["line"] as? JsonObject)?.let { line ->
-            live?.let { it.apply(it.receive(line, lineAt)) }
+        return linkReduction {
+            val out = Core.nexusLinePermit(machine, permit, lineNow())
+            phoneLink?.ingress(out)
+            (out["line"] as? JsonObject)?.let { line ->
+                live?.let { it.apply(it.receive(line, lineAt)) }
+            }
+            out["line_send"] as? JsonObject
         }
-        return out["line_send"] as? JsonObject
     }
 
     /** How many times core has been told to look again at the app's coming to the front (for
@@ -772,18 +779,19 @@ class Nexus internal constructor(
         val press = event?.get("pressed") as? JsonObject
         val signOut = press?.containsKey("sign_out") == true
         if (criticalKeepFailed && !signOut) return
-        val out = linkReduction {
-            Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope); put("offline_here", offlineNow()) })
+        linkReduction {
+            val out = Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope); put("offline_here", offlineNow()) })
+            phoneLink?.ingress(out)
+            applyOut(out, atStart, signOut)
         }
-        applyOut(out, atStart, signOut)
     }
 
-    /** Publish the new C12 roster before an older work item's final player check. */
-    private inline fun linkReduction(call: () -> JsonObject): JsonObject {
-        val link = phoneLink ?: return call()
+    /** A queued player callback can resume after the roster and account fences are published. */
+    private inline fun <T> linkReduction(reduce: () -> T): T {
+        val link = phoneLink ?: return reduce()
         link.reducing()
         return try {
-            call().also(link::ingress)
+            reduce()
         } finally {
             link.reduced()
         }

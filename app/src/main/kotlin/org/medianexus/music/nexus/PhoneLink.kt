@@ -129,7 +129,10 @@ internal class PhoneLink(
     private data class Authority(val line: JsonObject, val peers: List<JsonObject>)
 
     private val fence = AtomicLong()
-    private val reduction = AtomicBoolean()
+    private val reduction = AtomicReference<kotlinx.coroutines.CompletableDeferred<Unit>?>()
+    // Only the account worker enters or leaves a reduction. A nested line turn
+    // is still part of the account turn publishing its fences.
+    private var reducingDepth = 0
     private val clearNote = AtomicBoolean()
     private val wakeQueued = AtomicBoolean()
     private val room = Any()
@@ -323,8 +326,27 @@ internal class PhoneLink(
 
     /** Called around a C12 reduction. It fences the final apply even if an account
      * replacement occurs before Kotlin has received the resulting Cancel. */
-    fun reducing() { reduction.set(true) }
-    fun reduced() { reduction.set(false) }
+    fun reducing() {
+        if (reducingDepth++ == 0) reduction.set(kotlinx.coroutines.CompletableDeferred())
+    }
+
+    fun reduced() {
+        if (--reducingDepth == 0) reduction.getAndSet(null)?.complete(Unit)
+    }
+
+    internal fun playerCommandFence() = fence.get()
+
+    internal suspend fun <T> carryOut(expectedFence: Long, apply: () -> T?): T? {
+        // Suspend the queued callback until the account worker has published the
+        // actual result. A harmless wake leaves the fence and command intact.
+        while (fence.get() == expectedFence) {
+            val pending = reduction.get()
+            if (pending == null) return apply()
+            pending.await()
+        }
+        return null
+    }
+
 
     /** A terminal socket callback can precede C12's turn while the journal is kept. */
     fun transportLost(line: JsonObject) {
@@ -759,7 +781,7 @@ internal class PhoneLink(
         val forgetting = forgetHost.getAndSet(false)
         val oldSide = player
         val before = shown.value
-        val oldFence = fence.get()
+        val oldFence = playerCommandFence()
         val capture = if (!oneHost) {
             oldSide?.takeIf { it === player && playerTurns() }?.let { side ->
                 side.takeBroken()?.let { clause -> error("port contract broken: $clause") }
@@ -1105,14 +1127,12 @@ internal class PhoneLink(
             val request = Json.decodeFromString(LinkSide.PlayerCommand.serializer(), input.decodeToString())
             val applied = runBlocking {
                 withContext(Dispatchers.Main.immediate) {
-                    if (side == null || side !== player || fence.get() != expectedFence || reduction.get() || !wanted()) {
-                        return@withContext null
+                    carryOut(expectedFence) {
+                        if (side == null || side !== player || !wanted()) return@carryOut null
+                        if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
+                        val result = side.apply(request, request.revision, songs)
+                        if (result == LinkSide.REFUSED) null else result to side.capture()
                     }
-                    if (request.continuing && continuing?.allowed?.invoke() != true) {
-                        return@withContext null
-                    }
-                    val result = side.apply(request, request.revision, songs)
-                    if (result == LinkSide.REFUSED) null else result to side.capture()
                 }
             }
             val updated = applied?.second

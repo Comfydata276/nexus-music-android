@@ -19,6 +19,31 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhoneLinkWakeTest {
     @Test
+    fun harmlessAccountWakeLetsAQueuedNextReachThePlayer() = accountWakeAcrossPlayerTurn(cancelLine = false)
+
+    @Test
+    fun anAccountReductionThatCancelsTheLineStillRefusesTheQueuedNext() = accountWakeAcrossPlayerTurn(cancelLine = true)
+
+    private fun accountWakeAcrossPlayerTurn(cancelLine: Boolean) = runTest {
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            dispatcher = StandardTestDispatcher(testScheduler), nativeTurn = { _, _ -> JsonObject(emptyMap()) })
+        link.open(1, {}, {})
+        val line = """{"account_generation":1,"line_generation":2}"""
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        val fence = link.playerCommandFence()
+        var song = "Hour One"
+        link.reducing()
+        val next = async { link.carryOut(fence) { song = "Hour Two"; true } }
+        runCurrent()
+        assertEquals("Hour One", song)
+        if (cancelLine) link.ingress(wire("""{"cancel":{"line":$line}}"""))
+        link.reduced()
+        assertEquals(if (cancelLine) null else true, next.await())
+        assertEquals(if (cancelLine) "Hour One" else "Hour Two", song)
+    }
+
+    @Test
     fun startsTheWorkerOnlyForAReadyLineAndSleepsUntilItsDeadline() = runTest {
         var wanted = false
         var deadline: Long? = null
