@@ -333,7 +333,8 @@ private fun rowOf(song: Song) = TrackRowData(song.id, song.title, song.artistLab
 internal fun summary(res: android.content.res.Resources, state: DownloadsState): String {
     if (state.removing) return res.getString(R.string.removing_downloads)
     val count = state.downloaded.size
-    val base = if (count == 0) res.getString(R.string.nothing_downloaded) else res.getQuantityString(R.plurals.downloads_summary, count, count, Downloads.sizeLabel(state.bytes))
+    val base = if (count == 0 && !state.hasRemovableFiles) res.getString(R.string.nothing_downloaded)
+        else res.getQuantityString(R.plurals.downloads_summary, count, count, Downloads.sizeLabel(state.bytes))
     val waiting = state.active.size
     return if (waiting == 0) base else res.getQuantityString(R.plurals.on_their_way, waiting, base, waiting)
 }

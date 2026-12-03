@@ -28,7 +28,12 @@ fun writeAtomically(file: File, bytes: ByteArray, durable: Boolean = false) = wr
  * ask for it: the old one would do.
  */
 @Throws(IOException::class)
-fun writeAtomically(file: File, durable: Boolean = false, write: (java.io.OutputStream) -> Unit) {
+fun writeAtomically(file: File, durable: Boolean = false, write: (java.io.OutputStream) -> Unit) =
+    writeAtomically(file, durable, beforeReplace = null, write)
+
+/** A caller can finish related work after the replacement has been prepared, before it is placed. */
+@Throws(IOException::class)
+internal fun writeAtomically(file: File, durable: Boolean, beforeReplace: (() -> Unit)?, write: (java.io.OutputStream) -> Unit) {
     file.parentFile?.mkdirs()
     val temp = temporaryFor(file)
     try {
@@ -38,16 +43,15 @@ fun writeAtomically(file: File, durable: Boolean = false, write: (java.io.Output
             buffered.flush()
             out.fd.sync()
         }
-    } catch (e: Exception) {
-        temp.delete()
-        throw e
-    }
-    try {
-        // (Refused, after the temp file is gone, if the file is one a sign-out has fenced.)
+        if (beforeReplace != null) {
+            if (file.isDirectory) throw IOException("The replacement is a directory")
+            beforeReplace()
+        }
+        // (Refused if the file is one a sign-out has fenced.)
         Fence.putting(file) { Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
-    } catch (e: IOException) {
+    } catch (failure: Throwable) {
         temp.delete()
-        throw e
+        throw failure
     }
     // (A write asked to be durable that isn't is a write that failed: whoever asked is about
     // to rely on it.)

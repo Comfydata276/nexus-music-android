@@ -386,11 +386,25 @@ class Catalogue(
     /** Writes what is wanted, as it is to be from now on, durably; only then is it so in
      *  memory. False if it could not be written: then nothing has changed, here or on the
      *  disk. */
-    private fun writeWishes(next: LinkedHashMap<String, DownloadedList>, failure: String = "nothing was removed"): Boolean {
+    private fun writeWishes(
+        next: LinkedHashMap<String, DownloadedList>,
+        failure: String = "nothing was removed",
+        beforeReplace: (() -> Unit)? = null,
+    ): Boolean {
+        var replacing = false
+        val before = beforeReplace?.let { work ->
+            {
+                replacing = true
+                work()
+            }
+        }
         try {
-            writeAtomically(File(dir, LISTS_FILE), json.encodeToString(ListSerializer(DownloadedList.serializer()), next.values.toList()).toByteArray(), durable = true)
+            writeAtomically(File(dir, LISTS_FILE), durable = true, beforeReplace = before) { out ->
+                out.write(json.encodeToString(ListSerializer(DownloadedList.serializer()), next.values.toList()).toByteArray())
+            }
         } catch (e: IOException) {
-            note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): $failure")
+            val outcome = if (replacing) "the selected removal could not be finished" else failure
+            note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): $outcome")
             return false
         }
         lists.clear()
@@ -460,8 +474,60 @@ class Catalogue(
         }
     }
 
+    internal enum class SelectedResult { DONE, WISH_UNCHANGED, FILES_INCOMPLETE }
+
+    /**
+     * Prepare the new wish record first, and install it only after the selected files went.
+     * A disk error or a stalled selected worker leaves the old wish available to retry.
+     */
+    internal fun removeSelected(
+        key: String?,
+        ids: Set<String>,
+        compact: Boolean,
+        removeIndex: () -> Unit,
+        removeLyrics: () -> Boolean,
+    ): SelectedResult = synchronized(lock) {
+        val next = LinkedHashMap(lists)
+        if (key == null) next.values.removeAll { it.key != SINGLES && it.songs.any(ids::contains) }
+        if (key == null || next.remove(key) == null) {
+            next[SINGLES]?.let { own ->
+                val kept = own.songs.filterNot(ids::contains)
+                if (kept.isEmpty()) next.remove(SINGLES)
+                else if (kept != own.songs) next[SINGLES] = own.copy(songs = kept)
+            }
+        }
+        var started = false
+        val removeFiles = {
+            started = true
+            removeIndex()
+            val entries = ids.mapNotNull(songs::get)
+            val went = if (compact) removeMany(ids) else {
+                val removed = remove(ids)
+                entries.all { it.song.id in removed && !File(dir, it.file).exists() }
+            }
+            if (!went || (compact && !removeParts(ids)) || !removeLyrics()) throw IOException("The selected files could not all be removed")
+        }
+        val done = if (next != lists) {
+            writeWishes(next, beforeReplace = removeFiles)
+        } else {
+            try {
+                removeFiles()
+                true
+            } catch (_: IOException) {
+                false
+            }
+        }
+        if (!done) {
+            if (!started) return@synchronized SelectedResult.WISH_UNCHANGED
+            note("downloads: the selected files could not all be removed")
+            return@synchronized SelectedResult.FILES_INCOMPLETE
+        }
+        publish()
+        SelectedResult.DONE
+    }
+
     /** A large group changes the existing snapshot once, then gives back its files. */
-    internal fun removeMany(ids: Set<String>): Boolean = synchronized(lock) {
+    private fun removeMany(ids: Set<String>): Boolean = synchronized(lock) {
         val entries = ids.mapNotNull(songs::get)
         if (entries.isNotEmpty()) {
             val was = LinkedHashMap(songs)
@@ -486,9 +552,9 @@ class Catalogue(
         gone
     }
 
-    internal fun removeParts(ids: Set<String>, pending: Set<String>): Boolean = synchronized(lock) {
+    private fun removeParts(ids: Set<String>): Boolean = synchronized(lock) {
+        if (ids.isEmpty()) return@synchronized true
         val stems = ids.mapTo(HashSet(), SongFetch::stem)
-        pending.map(SongFetch::stem).forEach(stems::remove)
         val files = dir.listFiles() ?: return@synchronized false
         var gone = true
         for (file in files) {
@@ -551,6 +617,7 @@ class Catalogue(
         keptLists: Set<String> = emptySet(),
         keptSingles: Set<String> = emptySet(),
         pendingIds: Set<String> = emptySet(),
+        committed: () -> Unit = {},
     ): Boolean = synchronized(lock) {
         val wishes = LinkedHashMap<String, DownloadedList>()
         for ((key, list) in lists) {
@@ -572,6 +639,7 @@ class Catalogue(
             note("downloads: they couldn't all be removed (the list couldn't be written)")
             return@synchronized false
         }
+        committed()
         failures.clear()
         val names = songs.values.mapTo(HashSet<String>()) { it.file } + KEPT_THROUGH_A_CLEAR +
             if (lists.isEmpty()) emptySet() else setOf(LISTS_FILE)
@@ -804,8 +872,20 @@ class Catalogue(
     fun sweep(busy: Set<String>, began: Long = opened) = synchronized(lock) {
         val named = songs.values.mapTo(HashSet()) { it.file }
         val wanted = busy.mapTo(HashSet()) { SongFetch.stem(it) }
+        val pins = namedCovers()
         dir.listFiles()?.forEach { file ->
-            if (!file.isFile || file.name in OWN_FILES || file.name in named) return@forEach
+            if (file.name in OWN_FILES || file.name in named) return@forEach
+            if (file.isDirectory) {
+                if (file.name == "covers") {
+                    file.listFiles()?.forEach { pin ->
+                        if (pin.name !in pins || !pin.isFile) pin.deleteRecursively()
+                    }
+                    file.delete() // An empty cover folder no longer holds anything.
+                } else {
+                    file.deleteRecursively()
+                }
+                return@forEach
+            }
             // (An atomic write's own temporary file: swept by sweepTemporaries, never here.)
             if (file.name.startsWith(".") && file.name.endsWith(".tmp")) return@forEach
             val stem = SongFetch.stemOfPart(file.name) ?: file.name.substringBeforeLast('.')

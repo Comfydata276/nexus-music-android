@@ -169,6 +169,7 @@ class DownloadsTest {
     @Volatile private var twoGates: TwoGates? = null
     @Volatile private var missing = setOf<String>()
     @Volatile private var heldCover: Gate? = null
+    @Volatile private var heldPing: Gate? = null
 
     private val made = mutableListOf<Downloads>()
 
@@ -184,8 +185,9 @@ class DownloadsTest {
                 // "Are you there?", asked by whichever way the downloads will go out.
                 if (request.url.encodedPath.endsWith("/ping") || request.url.encodedPath.endsWith("/ping.view")) {
                     pings += request.headers["X-Via"]
-                    return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
-                        .body("""{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.58.0"}}""").build()
+                    val bytes = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.58.0"}}""".encodeToByteArray()
+                    val answer = MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
+                    return (heldPing?.let { answer.body(it.body(bytes)) } ?: answer.body(Buffer().write(bytes))).build()
                 }
                 asked += request
                 val id = request.url.queryParameter("id").orEmpty()
@@ -1995,8 +1997,8 @@ class DownloadsTest {
         assertTrue(again.state.value.ids.isEmpty() && again.state.value.collections.isEmpty() && again.wanting.isEmpty())
     }
 
-    private fun savedForRemoval(id: String): Song {
-        val song = song(id, size = 4)
+    private fun savedForRemoval(id: String, cover: String = ""): Song {
+        val song = song(id, size = 4).copy(coverArt = cover)
         val file = File(catalogue.dir, "$id.flac").apply { writeBytes(ByteArray(4)) }
         catalogue.add(Downloaded(song, file.name, file.length(), 1, "flac"))
         return song
@@ -2104,6 +2106,211 @@ class DownloadsTest {
         assertTrue(catalogue.fileOf(song.id)?.isFile == true)
         assertTrue(song.id in Catalogue(catalogue.dir).state.value.singles)
         assertFalse(catalogue.has(other.id))
+    }
+
+    @Test
+    fun removeAllCancelsACoverStillWaitingForTheWifiAnswer() {
+        settings.value = Settings(downloadWifiOnly = true)
+        network.value = mobileData
+        reach.value = Reach(unreachable = true)
+        val unanswered = gate("ping", after = 0).also { heldPing = it }
+        val bound = FakeRoutes().also { routes = it }
+        bound.now.value = bound.network("wifi")
+        val engine = downloads(File(catalogue.dir, "covers"))
+        val song = song("s1")
+        val list = list("playlist:p1", listOf(song)).copy(coverArt = "cover-p1")
+        run { engine.download(listOf(song), list) }
+        reached(unanswered)
+        until("the queue is held for the Wi-Fi answer") { engine.state.value.active.size == 1 }
+        val removal = scope.async { engine.removeAll() }
+        until("Remove all reported back with the network still unanswered") {
+            shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS)
+            removal.isCompleted
+        }
+        @Suppress("OPT_IN_USAGE")
+        assertTrue("the unanswered cover kept Remove all from clearing", removal.getCompleted())
+        assertFalse(engine.state.value.busy)
+        assertEquals(emptyList<DownloadedList>(), catalogue.state.value.collections)
+    }
+
+    @Test
+    fun playlistConfirmationCanReadWhileRemoveAllHasTheCatalogueLock() {
+        val song = savedForRemoval("s1")
+        val group = list("playlist:p1", listOf(song))
+        catalogue.keep(group)
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val inClear = CountDownLatch(1)
+        val leaveClear = CountDownLatch(1)
+        CrashPoints.at = {
+            if (it == "compact-emptied") {
+                inClear.countDown()
+                check(leaveClear.await(10, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            val removal = scope.async { engine.removeAll() }
+            until("clear has the catalogue lock") { inClear.count == 0L }
+            val confirm = FutureTask {
+                engine.groupRemovalImpact(group.key, engine.membersOf(group.key, emptyList()))
+            }
+            Thread(confirm, "playlist-confirmation-read").apply { isDaemon = true }.start()
+            try {
+                confirm.get(1, TimeUnit.SECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                fail("opening the playlist confirmation waited behind disk I/O")
+            } finally {
+                leaveClear.countDown()
+            }
+            until("removal finished") { removal.isCompleted }
+        } finally {
+            leaveClear.countDown()
+            CrashPoints.at = null
+        }
+    }
+
+    @Test
+    fun reconnectRetryWaitingForRemoveAllNeverRestartsTheRemovedFailure() {
+        reach.value = Reach(manual = true)
+        val song = song("s1")
+        catalogue.failed(Failed(song, "Network went away.", network = true))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val inClear = CountDownLatch(1)
+        val leaveClear = CountDownLatch(1)
+        CrashPoints.at = {
+            if (it == "compact-emptied") {
+                inClear.countDown()
+                check(leaveClear.await(10, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            val removal = scope.async { engine.removeAll() }
+            until("Remove all is between the index and catalogue publications") { inClear.count == 0L }
+            assertTrue("the old failure is still published", song.id in catalogue.state.value.failed)
+            val retry = scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { engine.retryFailed(onlyNetwork = true) }
+            leaveClear.countDown()
+            until("removal and retry answered") { removal.isCompleted && retry.isCompleted }
+            @Suppress("OPT_IN_USAGE")
+            assertEquals("the retry captured a failure Remove all had cleared", null, retry.getCompleted())
+            assertFalse(engine.state.value.busy)
+        } finally {
+            leaveClear.countDown()
+            CrashPoints.at = null
+        }
+    }
+
+    @Test
+    fun restartSweepsAnUnreferencedPinnedCoverWithoutAnotherRemoveAll() {
+        savedForRemoval("s1", cover = "orphan")
+        val cover = File(catalogue.dir, "covers/orphan.640").apply { parentFile?.mkdirs(); writeBytes(ByteArray(4)) }
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val death = object : Error("Process stopped before unlink") {}
+        CrashPoints.at = { if (it == "compact-emptied") throw death }
+        try {
+            assertTrue(runCatching { run { engine.removeAll() } }.exceptionOrNull() === death)
+        } finally {
+            CrashPoints.at = null
+        }
+        engine.release()
+        idle()
+        assertTrue("the cut came before the unlink", cover.exists())
+        catalogue = Catalogue(catalogue.dir)
+        val restarted = downloads()
+        run { restarted.download(emptyList()) }
+        assertEquals(emptySet<String>(), catalogue.state.value.ids)
+        assertFalse("startup left an orphaned pinned cover", cover.exists())
+        assertFalse(cover.parentFile!!.exists())
+    }
+
+    @Test
+    fun aNewDownloadWaitsForTheRoomThatRemoveAllWillMake() {
+        reach.value = Reach(manual = true)
+        val pending = Song(id = "old", suffix = "flac", size = 96L * 1024 * 1024)
+        DefaultDownloadIndex(database, "acct").putDownload(indexed(pending, Download.STATE_QUEUED))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        assertEquals(listOf("old"), engine.state.value.active.map { it.song.id })
+        spare = catalogue.dir.usableSpace - 64L * 1024 * 1024
+        InFlight.enter(catalogue.dir)
+        val removal = scope.async { engine.removeAll() }
+        try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            val later = scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                engine.download(listOf(song("s1")), own = true)
+            }
+            // Let the earlier ask take its capacity decision while the writer still holds
+            // the removal. The fix instead waits for the removal to free the old queue.
+            val finishedEarly = scope.async { kotlinx.coroutines.withTimeoutOrNull(500) { later.await() } }
+            until("an answer or the test window ended") {
+                shadowOf(Looper.getMainLooper()).idleFor(5, TimeUnit.MILLISECONDS)
+                finishedEarly.isCompleted
+            }
+            InFlight.leave(catalogue.dir)
+            until("the removal and the new request both answered") { removal.isCompleted && later.isCompleted }
+            @Suppress("OPT_IN_USAGE")
+            assertEquals(Asked.Offline, later.getCompleted())
+            until("only the later request is queued") { engine.state.value.active.map { it.song.id } == listOf("s1") }
+        } finally {
+            if (InFlight.count(catalogue.dir) > 0) InFlight.leave(catalogue.dir)
+        }
+    }
+
+    @Test
+    fun removingALargePlaylistDoesNotPauseAnUnrelatedDownload() {
+        val ids = (1..100).map { "saved-$it" }
+        for (id in ids) {
+            val file = File(catalogue.dir, "$id.flac").apply { writeText("song") }
+            catalogue.add(Downloaded(Song(id = id), file.name, file.length(), 1, "flac"))
+        }
+        val group = DownloadedList("playlist:p1", "Morning", songs = ids)
+        catalogue.keep(group)
+        val gate = gate("s1", after = 65_536)
+        val engine = downloads()
+        val other = song("s1", size = 2_400_000)
+        run { engine.download(listOf(other), list("playlist:p2", listOf(other))) }
+        reached(gate)
+        until("unrelated song downloading") { engine.state.value.active.singleOrNull()?.state is SongState.Fetching }
+        val manager = Downloads::class.java.getDeclaredField("manager").apply { isAccessible = true }.get(engine) as DownloadManager
+        val pauses = mutableListOf<Boolean>()
+        manager.addListener(object : DownloadManager.Listener {
+            override fun onDownloadsPausedChanged(manager: DownloadManager, downloadsPaused: Boolean) {
+                pauses += downloadsPaused
+            }
+        })
+
+        val result = run { engine.removeGroup(group.key, group.songs) }
+
+        assertEquals(Downloads.Toggled.Removed, result)
+        assertTrue("removal paused the unrelated queue: $pauses", true !in pauses)
+        assertEquals("s1", engine.state.value.active.single().song.id)
+        assertFalse(catalogue.state.value.collections.any { it.key == group.key })
+        gate.letThrough()
+        until("the unrelated song finished on its original request") { catalogue.has(other.id) }
+        assertEquals(1, via(other.id).size)
+    }
+
+    @Test
+    fun anUnwrittenPlaylistRemovalKeepsItsWishAndFiles() {
+        val ids = (1..70).map { "kept-$it" }
+        for (id in ids) {
+            val file = File(catalogue.dir, "$id.flac").apply { writeText("song") }
+            catalogue.add(Downloaded(Song(id = id), file.name, file.length(), 1, "flac"))
+        }
+        val group = DownloadedList("playlist:p1", "Morning", songs = ids)
+        catalogue.keep(group)
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        CrashPoints.at = { if (it == "compact-written") throw java.io.IOException("storage refused the snapshot") }
+        try {
+            assertEquals(Downloads.Toggled.RemoveIncomplete, run { engine.removeGroup(group.key, group.songs) })
+        } finally {
+            CrashPoints.at = null
+        }
+        assertEquals(group, Catalogue(catalogue.dir).collection(group.key))
+        assertTrue(ids.all { catalogue.wholeFileOf(it) != null })
+        assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(group.key, group.songs) })
     }
 
     // ---- What the screens' grouping is made from (offline hardening 2, item 7) -----------------

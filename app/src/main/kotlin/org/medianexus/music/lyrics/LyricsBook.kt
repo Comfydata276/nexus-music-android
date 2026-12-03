@@ -103,6 +103,7 @@ class LyricsBook(
         val busy: () -> Boolean,
         val mayAsk: () -> Boolean,
     )
+    @Volatile internal var downloadedChanged: (() -> Unit)? = null
     @Volatile private var wanted: LyricsWanted? = null
     @Volatile private var checked: LyricsWanted? = null
     private val working = AtomicBoolean()
@@ -285,6 +286,7 @@ class LyricsBook(
                 }
             }
             if (saved) {
+                downloadedChanged?.invoke()
                 if (!fromCache) show(id, lyrics)
                 return
             }
@@ -303,10 +305,15 @@ class LyricsBook(
     /** Keeps what the server said of a song, that it has none included: in the cache, and
      *  with the downloads if the song is one. */
     fun keep(id: String, lyrics: Lyrics?) {
-        synchronized(copiesLock) {
+        val copied = synchronized(copiesLock) {
             val downloaded = File(dataDir, fileName(id))
-            if (isDownloaded(id) && downloaded.exists() && !write(downloaded, lyrics)) return
+            if (!isDownloaded(id) || !downloaded.exists()) false
+            else {
+                if (!write(downloaded, lyrics)) return
+                true
+            }
         }
+        if (copied) downloadedChanged?.invoke()
         write(File(cacheDir, fileName(id)), lyrics)
     }
 
@@ -317,13 +324,28 @@ class LyricsBook(
             val files = dataDir.listFiles() ?: return@synchronized !dataDir.exists()
             var gone = true
             for (file in files) {
-                if (file.name in names) continue
-                if (file.delete() || !file.exists()) downloadedFiles?.remove(file.name)
+                if (file.name in names && file.isFile) continue
+                if (file.deleteRecursively() || !file.exists()) downloadedFiles?.remove(file.name)
                 else gone = false
             }
+            if (dataDir.list()?.isEmpty() == true) dataDir.delete()
             gone
         }
     }
+
+    /** Called on the removal's disk dispatcher after the catalogue no longer names these copies. */
+    internal fun removeDownloaded(ids: Set<String>): Boolean = synchronized(copiesLock) {
+        var gone = true
+        for (id in ids) {
+            val name = fileName(id)
+            val file = File(dataDir, name)
+            if (file.deleteRecursively() || !file.exists()) downloadedFiles?.remove(name)
+            else gone = false
+        }
+        gone
+    }
+
+    internal fun downloadedBytes(): Long = dataDir.walkTopDown().filter(File::isFile).sumOf(File::length)
 
     private fun read(file: File): Kept? = try {
         val text = file.readText()
