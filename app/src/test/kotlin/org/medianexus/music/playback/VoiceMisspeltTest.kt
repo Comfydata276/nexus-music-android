@@ -7,6 +7,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import org.medianexus.music.Reach
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -120,7 +121,7 @@ class VoiceMisspeltTest {
         val library = Library(api, PageCache(folder.newFolder(), scope, Dispatchers.IO), search = server)
         val availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
         val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
-        return CarTree(library, CarWords(), CarOffline(now = offline, availability = availability, downloads = state, unsure = unsure, settle = settle))
+        return CarTree(library, CarWords(), CarOffline(reach = { Reach(unreachable = offline(), sure = !unsure()) }, availability = availability, downloads = state, settle = settle))
     }
 
     @Test
@@ -178,7 +179,7 @@ class VoiceMisspeltTest {
         val library = Library(api, PageCache(folder.newFolder("pages"), scope, Dispatchers.IO))
         val availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
         val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
-        val tree = CarTree(library, CarWords(), CarOffline(now = { true }, availability = availability, downloads = state, liked = { it == "d2" }))
+        val tree = CarTree(library, CarWords(), CarOffline(reach = { Reach(unreachable = true) }, availability = availability, downloads = state, liked = { it == "d2" }))
         val songs = tree.search("harbour song").filter { it.group == CarWords().songs }
         assertEquals(listOf("d2", "d1"), songs.map { it.song?.id })
     }

@@ -4,6 +4,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import org.medianexus.music.R
+import org.medianexus.music.Reach
 import org.medianexus.music.downloads.DownloadedViews
 import org.medianexus.music.downloads.DownloadsState
 import org.medianexus.music.library.Availability
@@ -129,12 +130,10 @@ data class PlayList(
  * now (by hand, or the server out of reach), which songs play offline, and what is downloaded.
  */
 class CarOffline(
-    val now: () -> Boolean,
+    /** Both the offline and initial-check flags from one observation. */
+    val reach: () -> Reach,
     val availability: Availability,
     val downloads: () -> DownloadsState,
-    /** Just after start-up, before the server has answered or failed to: not known yet
-     *  whether it is there. Then nothing waits on it that has an answer on the phone. */
-    val unsure: () -> Boolean = { false },
     /** Waits until it is known (the server has answered, or failed to): a few seconds at most. */
     val settle: suspend () -> Unit = {},
     /** Whether a song is liked now: a liked song comes ahead of others that match a search on
@@ -197,7 +196,12 @@ class CarTree(
 
     // ---- Offline ----------------------------------------------------------------------------
 
-    private val isOffline: Boolean get() = offline?.now?.invoke() == true || offline?.refused?.invoke() == true
+    private fun reachNow(): Reach {
+        val reach = offline?.reach?.invoke() ?: Reach()
+        return if (offline?.refused?.invoke() == true) reach.copy(unreachable = true) else reach
+    }
+
+    private val isOffline: Boolean get() = reachNow().offline
 
     /** The machine's line, heading the online tabs while the login is set aside. */
     private fun lineFor(node: CarNode): List<CarEntry> {
@@ -208,8 +212,6 @@ class CarTree(
     }
 
     private fun plays(song: Song): Boolean = offline?.availability?.plays(song) ?: true
-
-    private val isUnsure: Boolean get() = offline?.unsure?.invoke() == true
 
     /** The kept copy of a page and nothing else: never the server. */
     private suspend fun <T> kept(spec: org.medianexus.music.store.PageSpec<T>): T? = runCatching { library.pages.kept(spec) }.getOrNull()
@@ -232,18 +234,25 @@ class CarTree(
      * places for that reason), so "kept, or else the server" is not enough for what is
      * downloaded.
      */
-    private suspend fun <T> first(spec: org.medianexus.music.store.PageSpec<T>, part: Boolean, again: (Any?) -> Unit, phoneOnly: Boolean = false, here: () -> T? = { null }): T? {
+    private suspend fun <T> first(
+        spec: org.medianexus.music.store.PageSpec<T>,
+        part: Boolean,
+        again: (Any?) -> Unit,
+        phoneOnly: Boolean = false,
+        reach: Reach = reachNow(),
+        here: () -> T? = { null },
+    ): T? {
         // (`phoneOnly`: whoever asks has already answered from the phone, and what follows
         // from that answer is taken from the phone too, whatever has become of the server
         // meanwhile: see [forVoice].)
-        if (isOffline || phoneOnly) {
+        if (reach.offline || phoneOnly) {
             // The kept copy, if it has anything that plays: it has the whole list, so each
             // song keeps its place in it. If it has nothing that plays (it is not there; or
             // it is an old copy, from before the server gave these songs other ids), the
             // downloads' own record, which is always of what is on the phone.
             return localPage(kept(spec), here)
         }
-        if (isUnsure) {
+        if (!reach.sure) {
             // What is kept, without waiting; the server is asked behind it, whatever is
             // given (see `PageCache.later`). But a kept list of songs with nothing in it
             // that plays, of something the phone does have songs of (an old copy, from
@@ -253,7 +262,7 @@ class CarTree(
             localPage(page, here)?.let { return it }
             // Nothing of it on the phone: the server it is, once it is known to be there
             // (a few seconds at most); if it turns out not to be, nothing, at once.
-            if (settled()) return here()
+            if (settled().offline) return here()
         }
         return page(spec, part, again)
     }
@@ -270,16 +279,15 @@ class CarTree(
         else -> true
     }
 
-    /** Waits out the moment of not knowing whether the server is there; says whether it
-     *  turned out to be out of reach. */
-    private suspend fun settled(): Boolean {
+    /** Waits out the initial check, then takes the observation for the next decision. */
+    private suspend fun settled(): Reach {
         offline?.settle?.invoke()
-        return isOffline
+        return reachNow()
     }
 
     /** Liked songs: see [first]. Offline with no kept copy, the downloaded ones in their order. */
-    private suspend fun likedSongs(part: Boolean, again: (Any?) -> Unit): List<Song> =
-        first(library.liked(), part, again, here = ::downloadedLikes)?.songs.orEmpty()
+    private suspend fun likedSongs(part: Boolean, phoneOnly: Boolean = false, again: (Any?) -> Unit): List<Song> =
+        first(library.liked(), part, again, phoneOnly, here = ::downloadedLikes)?.songs.orEmpty()
 
     private fun downloadedLikes(): org.medianexus.music.net.Found? =
         DownloadedViews.playlist(downloadsNow(), "liked")?.songs?.takeIf { it.isNotEmpty() }
@@ -309,22 +317,29 @@ class CarTree(
      * server was there, and if it had come back in that moment, wait on a fresh list of
      * playlists with the answer already in hand).
      */
-    private suspend fun playlistsKnown(wait: Boolean, again: (Any?) -> Unit = {}, phoneOnly: Boolean = false, page: suspend () -> List<Playlist>): List<Playlist> {
-        if (!phoneOnly && !isOffline && !isUnsure) return page()
+    private suspend fun playlistsKnown(
+        wait: Boolean,
+        again: (Any?) -> Unit = {},
+        phoneOnly: Boolean = false,
+        reach: Reach = reachNow(),
+        page: suspend () -> List<Playlist>,
+    ): List<Playlist> {
+        if (!phoneOnly && !reach.offline && reach.sure) return page()
         val downloaded = DownloadedViews.playlists(downloadsNow()).filter { it.list.key.startsWith("playlist:") && it.songs.isNotEmpty() }
             .map { Playlist(id = it.list.key.removePrefix("playlist:"), name = it.list.name, songCount = it.songs.size, coverArt = it.list.coverArt) }
-        val listed = if (isOffline || phoneOnly) kept(library.playlists()) else runCatching { library.later(library.playlists(), org.medianexus.music.store.PageCache.FRESH_FOR_MILLIS, again) }.getOrNull()
-        if (listed == null && !isOffline && !phoneOnly) {
+        val listed = if (reach.offline || phoneOnly) kept(library.playlists()) else runCatching { library.later(library.playlists(), org.medianexus.music.store.PageCache.FRESH_FOR_MILLIS, again) }.getOrNull()
+        if (listed == null && !reach.offline && !phoneOnly) {
             // Not known yet whether the server is there, and no list kept: what is downloaded
             // if there is any; else, where a wait is allowed, to know whether the server is
             // there (and its list if it is).
             if (downloaded.isNotEmpty() || !wait) return downloaded
-            return if (settled()) playlistsKnown(wait, again, phoneOnly, page) else page()
+            val settled = settled()
+            return if (settled.offline) playlistsKnown(wait, again, phoneOnly, settled, page) else page()
         }
         val have = downloaded.mapTo(HashSet()) { it.id }
-        val others = listed.orEmpty().filter { it.id !in have && (!isOffline || kept(library.playlist(it.id))?.songs?.any(::plays) == true) }
+        val others = listed.orEmpty().filter { it.id !in have && (!reach.offline || kept(library.playlist(it.id))?.songs?.any(::plays) == true) }
         // In the server's order where it is known, the downloaded ones it doesn't list first.
-        val known = listed.orEmpty().mapNotNull { p -> if (p.id in have) downloaded.first { it.id == p.id }.let { d -> p.copy(songCount = if (isOffline) d.songCount else p.songCount) } else others.firstOrNull { it.id == p.id } }
+        val known = listed.orEmpty().mapNotNull { p -> if (p.id in have) downloaded.first { it.id == p.id }.let { d -> p.copy(songCount = if (reach.offline) d.songCount else p.songCount) } else others.firstOrNull { it.id == p.id } }
         return downloaded.filter { d -> known.none { it.id == d.id } } + known
     }
 
@@ -564,7 +579,7 @@ class CarTree(
             CarNode.Genres -> Listing(
                 (if (isOffline) playableGenres() else first(library.genres(), part, again) { playableGenres().takeIf { it.isNotEmpty() } }.orEmpty()).map(::genreEntry),
             )
-            CarNode.Liked -> songs(likedSongs(part, again), ListRef.Liked)
+            CarNode.Liked -> songs(likedSongs(part, again = again), ListRef.Liked)
             // Live stations: nothing to shuffle.
             CarNode.Radio -> songs(stations(part, again), ListRef.Radio).let { Listing(it.body, inside = it.inside) }
             is CarNode.Album -> songs(albumSongs(node.id, part, again).first, ListRef.Album(node.id))
@@ -837,7 +852,9 @@ class CarTree(
      *  while it isn't known to be there and the phone has albums of its own to show. */
     private suspend fun everyAlbum(part: Boolean, again: (Any?) -> Unit): List<Album> {
         val spec = library.allAlbums(AlbumList.AlphabeticalByName)
-        if (isUnsure) return first(spec, part, again) { playableAlbums(playable()).takeIf { it.isNotEmpty() } }.orEmpty()
+        val reach = reachNow()
+        if (reach.offline) return playableAlbums(playable())
+        if (!reach.sure) return first(spec, part, again, reach = reach) { playableAlbums(playable()).takeIf { it.isNotEmpty() } }.orEmpty()
         return library.later(spec, LISTING_FRESH_MILLIS, again) ?: library.quick(spec)
     }
 
@@ -870,8 +887,14 @@ class CarTree(
         // (A playlist from what the phone has of it itself, first: its downloads, its own
         // kept page. It used to be looked for in the list of playlists alone, and with that
         // list not kept, waited to know whether the server was there.)
-        is CarNode.Playlist -> if (isOffline || isUnsure) (playlistHere(node.id) ?: playlistsKnown(wait = true) { library.quick(library.playlists()) }.firstOrNull { it.id == node.id })?.let(::playlistEntry)
-            else playlistEntry(library.quick(library.playlist(node.id)))
+        is CarNode.Playlist -> {
+            val reach = reachNow()
+            if (reach.offline || !reach.sure) {
+                val known = playlistHere(node.id, reach.offline)
+                    ?: playlistsKnown(wait = true, reach = reach) { library.quick(library.playlists()) }.firstOrNull { it.id == node.id }
+                known?.let(::playlistEntry)
+            } else playlistEntry(library.quick(library.playlist(node.id)))
+        }
         is CarNode.Genre -> (if (isOffline) kept(library.genres()).orEmpty() else first(library.genres(), part = false, again = {}) { playableGenres().takeIf { it.isNotEmpty() } }.orEmpty()).firstOrNull { it.name == node.name }?.let(::genreEntry)
             ?: CarEntry(CarIds.format(node), node.name, icon = R.drawable.ic_tags, browsable = true, inside = CarStyle.GRID)
         is CarNode.Track -> play(node)?.let { list -> songEntry(list.songs[list.start], node.list, node.index) }
@@ -881,11 +904,11 @@ class CarTree(
 
     /** A playlist as the phone itself has it: downloaded whole, or its own page kept (offline,
      *  only if something of it plays). Never the server. */
-    private suspend fun playlistHere(id: String): Playlist? {
+    private suspend fun playlistHere(id: String, offline: Boolean): Playlist? {
         DownloadedViews.playlist(downloadsNow(), "playlist:$id")?.takeIf { it.songs.isNotEmpty() }?.let {
             return Playlist(id = id, name = it.list.name, songCount = it.songs.size, coverArt = it.list.coverArt)
         }
-        return kept(library.playlist(id))?.takeIf { !isOffline || it.songs.any(::plays) }
+        return kept(library.playlist(id))?.takeIf { !offline || it.songs.any(::plays) }
     }
 
     /** Home with the server out of reach: from the phone alone, and nothing waited for.
@@ -893,7 +916,7 @@ class CarTree(
      *  the kept rows that play; and, with no rows kept, the albums that play, so the tab is
      *  not bare. */
     private suspend fun homeOffline(again: (Any?) -> Unit): List<CarEntry> {
-        val songs = likedSongs(part = false, again)
+        val songs = likedSongs(part = false, phoneOnly = true, again = again)
         val r = kept(library.albums(AlbumList.Recent, 0, HOME_ROW))
         val n = kept(library.albums(AlbumList.Newest, 0, HOME_ROW))
         val have = playable()
@@ -918,9 +941,10 @@ class CarTree(
     }
 
     private suspend fun home(again: (Any?) -> Unit): List<CarEntry> = coroutineScope {
-        if (isOffline) return@coroutineScope homeOffline(again)
+        val reach = reachNow()
+        if (reach.offline) return@coroutineScope homeOffline(again)
         val rows = listOf(library.albums(AlbumList.Recent, 0, HOME_ROW), library.albums(AlbumList.Newest, 0, HOME_ROW))
-        if (isUnsure) {
+        if (!reach.sure) {
             // Not yet known whether the server is there. **Each of the three pages by
             // itself**: whichever are kept are shown now, and the rest are asked for behind
             // them (the car is told to look again as each lands). It used to wait for all
@@ -936,7 +960,7 @@ class CarTree(
             // has by itself, if anything; with nothing at all, wait to know (a few seconds),
             // and then as it is.
             if (own.isNotEmpty()) return@coroutineScope own
-            if (settled()) return@coroutineScope homeOffline(again)
+            if (settled().offline) return@coroutineScope homeOffline(again)
         }
         val liked = async { runCatching { library.quick(library.liked(), again) }.getOrNull() }
         val recent = async { runCatching { library.quick(rows[0], again) }.getOrNull() }
@@ -1171,8 +1195,10 @@ class CarTree(
             // plays it (offline, if it is on the phone). (Not yet known whether the server is
             // there: the phone's own, if it has it.)
             // (A downloaded song from the downloads' own record, whatever the server.)
-            val here = downloadsNow().downloaded[track.songId]?.song ?: if (isOffline || isUnsure) playable().songs.firstOrNull { it.id == track.songId } else null
-            val song = here ?: if (isOffline || (isUnsure && settled())) return null else library.song(track.songId)
+            val reach = reachNow()
+            val here = downloadsNow().downloaded[track.songId]?.song
+                ?: if (reach.offline || !reach.sure) playable().songs.firstOrNull { it.id == track.songId } else null
+            val song = here ?: if (reach.offline || (!reach.sure && settled().offline)) return null else library.song(track.songId)
             return PlayList(listOf(song), 0, song.title, "", chosen = true)
         }
         val (songs, context, source) = known
@@ -1190,15 +1216,18 @@ class CarTree(
         // Offline, what is on the phone. Not yet known whether the server is there (just
         // after start-up): what is on the phone if anything of it matches, rather than a wait.
         // (Decided once: what follows goes by this, not by another look at the server.)
-        val here = if (isOffline || isUnsure) LocalSearch.find(query, playable().songs, limits, likedNow) else null
+        val reach = reachNow()
+        val here = if (reach.offline || !reach.sure) LocalSearch.find(query, playable().songs, limits, likedNow) else null
         // (Offline: only the playlists with something that plays, the downloaded ones among
         // them. Not yet known whether the server is there: the ones the phone knows of, and
         // never a wait for the server's list: a song found on the phone is not held up for it.)
-        val playlists = runCatching { playlistsKnown(wait = false, phoneOnly = here != null) { library.quick(library.playlists()) } }.getOrDefault(emptyList())
+        val playlists = runCatching {
+            playlistsKnown(wait = false, phoneOnly = here != null, reach = reach) { library.quick(library.playlists()) }
+        }.getOrDefault(emptyList())
             .filter { Voice.score(query, it.name) >= 0.6 }.take(MOST_PLAYLISTS_FOUND)
         val found = when {
             here == null -> library.search.find(query, limits)
-            isOffline || here.songs.isNotEmpty() || here.albums.isNotEmpty() || here.artists.isNotEmpty() -> here
+            reach.offline || here.songs.isNotEmpty() || here.albums.isNotEmpty() || here.artists.isNotEmpty() -> here
             // Nothing that plays matches, and it isn't known yet whether the server is
             // there. The phone's copy of the whole library answers at once, if there is one.
             library.search.instant -> library.search.find(query, limits)
@@ -1206,7 +1235,7 @@ class CarTree(
             playlists.isNotEmpty() -> here
             // Otherwise once it is known (a few seconds at most): the server's answer, or
             // the phone's nothing.
-            settled() -> here
+            settled().offline -> here
             else -> library.search.find(query, limits)
         }
         val all = buildList {
@@ -1230,13 +1259,14 @@ class CarTree(
         // beats the phone's near one. The playlists the phone knows of count as something on
         // the phone too: a playlist asked for by name, and downloaded, used to wait out the
         // not-knowing first.
-        val offlineNow = isOffline || (isUnsure && (playable().let { p ->
+        val reach = reachNow()
+        val offlineNow = reach.offline || (!reach.sure && (playable().let { p ->
             val local = LocalSearch.find(request.searchWords(), p.songs, SearchLimits(artists = 3, albums = 3, songs = 3), likedNow)
-            val lists = playlistsKnown(wait = false, phoneOnly = true) { emptyList() }
+            val lists = playlistsKnown(wait = false, phoneOnly = true, reach = reach) { emptyList() }
             val genres = p.songs.filter { it.genre.isNotEmpty() }.map { it.genre }.distinct().map { Genre(name = it) }
             Voice.choose(request, local, lists, genres, exactOnly = true) != VoiceChoice.Nothing ||
                 Voice.choose(request.copy(focus = VoiceRequest.Focus.ANY, query = request.searchWords()), local, lists, genres, exactOnly = true) != VoiceChoice.Nothing
-        } || settled()))
+        } || settled().offline))
         val here = if (offlineNow) playable() else null
         // Offline, only what is on the phone is looked in.
         suspend fun find(words: String, limits: SearchLimits) = if (here != null) LocalSearch.find(words, here.songs, limits, likedNow) else library.search.find(words, limits)

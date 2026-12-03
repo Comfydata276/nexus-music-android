@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import org.medianexus.music.Reach
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -68,7 +69,7 @@ class CarMixesTest {
     private fun tree(mixes: () -> MixSet = { set() }): CarTree {
         val availability = Availability(catalogue, KeptIndex(File(folder.root, "kept.json"), scope, Dispatchers.IO), quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
         val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
-        return CarTree(library, CarWords(mixTitle = { it.name.ifEmpty { it.id } }), CarOffline(now = { offline }, availability = availability, downloads = state), mixes = mixes)
+        return CarTree(library, CarWords(mixTitle = { it.name.ifEmpty { it.id } }), CarOffline(reach = { Reach(unreachable = offline) }, availability = availability, downloads = state), mixes = mixes)
     }
 
     @Test

@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import org.medianexus.music.Reach
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -72,7 +73,7 @@ class CarOfflineTest {
     private fun tree(): CarTree {
         val availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
         val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
-        return CarTree(library, CarWords(), CarOffline(now = { offline }, availability = availability, downloads = state))
+        return CarTree(library, CarWords(), CarOffline(reach = { Reach(unreachable = offline) }, availability = availability, downloads = state))
     }
 
     @Test
@@ -127,7 +128,7 @@ class CarOfflineTest {
         val availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
         val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
         val line = "Online music is unavailable until your sign-in is renewed"
-        val tree = CarTree(library, CarWords(), CarOffline(now = { offline }, availability = availability, downloads = state, refused = { refused }, line = { line }))
+        val tree = CarTree(library, CarWords(), CarOffline(reach = { Reach(unreachable = offline) }, availability = availability, downloads = state, refused = { refused }, line = { line }))
         val playlists = tree.children(CarNode.Playlists)!!
         assertEquals(listOf(line, "Mix"), playlists.map { it.title })
         assertTrue("the line is neither played nor opened", !playlists[0].playable && !playlists[0].browsable)

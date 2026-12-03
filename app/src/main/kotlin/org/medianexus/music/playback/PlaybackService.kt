@@ -127,7 +127,7 @@ class PlaybackService : MediaLibraryService() {
         val tree = CarTree(
             account.library, words,
             CarOffline(
-                now = { graph.watch.offline },
+                reach = { graph.watch.state.value },
                 availability = account.availability,
                 // The downloads as they stand; before their engine has said anything (the
                 // first moments of a cold start), as the catalogue read them from the disk.
@@ -135,7 +135,6 @@ class PlaybackService : MediaLibraryService() {
                     account.downloads?.state?.value?.takeIf { it.settled || it.downloaded.isNotEmpty() }
                         ?: account.catalogue.state.value.let { org.medianexus.music.downloads.DownloadsState(downloaded = it.songs, collections = it.collections) }
                 },
-                unsure = { !graph.watch.state.value.sure },
                 settle = { graph.watch.state.first { it.sure } },
                 liked = { account.likes.isLiked(it) },
                 refused = { account.api.login.isRefused },

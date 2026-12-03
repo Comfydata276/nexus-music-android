@@ -13,6 +13,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import org.medianexus.music.Reach
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -89,7 +90,7 @@ class CarColdTest {
     private fun tree(): CarTree {
         val availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
         val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
-        return CarTree(library, CarWords(), CarOffline(now = { offline }, availability = availability, downloads = state, unsure = { unsure }))
+        return CarTree(library, CarWords(), CarOffline(reach = { Reach(unreachable = offline, sure = !unsure) }, availability = availability, downloads = state))
     }
 
     /** Everything in here must be answered from the phone: generously timed (a request made
@@ -132,6 +133,27 @@ class CarColdTest {
     @Test
     fun likedPageChangesRefreshTheCountOnTheHomeTile() {
         assertEquals(listOf("home", "liked"), tree().stale(listOf("home", "liked", "playlists"), library.liked().key))
+    }
+
+    @Test
+    fun searchDoesNotAskIfReachSettlesOfflineAfterItsFirstRead() = runBlocking {
+        val state = java.util.concurrent.atomic.AtomicReference(Reach(sure = false))
+        val settledOffline = Reach(unreachable = true)
+        val car = CarTree(library, CarWords(), CarOffline(
+            reach = { state.getAndSet(settledOffline) },
+            availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true }),
+            downloads = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) },
+        ))
+        val pending = scope.async { car.search("nothing of the kind") }
+        try {
+            withTimeout(5_000) {
+                while (taken.isEmpty() && !pending.isCompleted) kotlinx.coroutines.delay(5)
+            }
+            assertEquals("search opened a connection after reach settled offline", 0, taken.size)
+            assertEquals(emptyList<CarEntry>(), pending.await())
+        } finally {
+            pending.cancel()
+        }
     }
 
     @Test
@@ -223,9 +245,9 @@ class CarColdTest {
         // the phone, at once and with nothing: the server itself is never waited on.
         val known = kotlinx.coroutines.CompletableDeferred<Unit>()
         val tree2 = CarTree(library, CarWords(), CarOffline(
-            now = { offline }, availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true }),
+            reach = { Reach(unreachable = offline, sure = !unsure) }, availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true }),
             downloads = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) },
-            unsure = { unsure }, settle = { known.await() },
+            settle = { known.await() },
         ))
         val search = scope.async { tree2.search("nothing of the kind") }
         val folder = scope.async { tree2.children(CarNode.Playlist("not-downloaded")) }
@@ -245,9 +267,9 @@ class CarColdTest {
         offline = false
         unsure = true
         return CarTree(library, CarWords(), CarOffline(
-            now = { offline }, availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true }),
+            reach = { Reach(unreachable = offline, sure = !unsure) }, availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true }),
             downloads = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) },
-            unsure = { unsure }, settle = { kotlinx.coroutines.awaitCancellation() },
+            settle = { kotlinx.coroutines.awaitCancellation() },
         ))
     }
 
@@ -357,10 +379,12 @@ class CarColdTest {
         val asked = java.util.concurrent.atomic.AtomicInteger()
         fun early() = asked.incrementAndGet() <= looks
         return CarTree(library, CarWords(), CarOffline(
-            now = { if (unsureFirst) false else early() },
+            reach = {
+                val first = early()
+                Reach(unreachable = first && !unsureFirst, sure = !first || !unsureFirst)
+            },
             availability = Availability(catalogue, kept, quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true }),
             downloads = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) },
-            unsure = { if (unsureFirst) early() else false },
             settle = { kotlinx.coroutines.awaitCancellation() },
         ))
     }

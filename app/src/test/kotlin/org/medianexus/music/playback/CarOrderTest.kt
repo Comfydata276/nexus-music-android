@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import org.medianexus.music.Reach
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -85,7 +86,7 @@ class CarOrderTest {
         // server is not known to be there yet: what is kept is shown at once, never waited on.
         tree = CarTree(
             library,
-            offline = CarOffline(now = { false }, availability = availability, downloads = { downloads }, unsure = { true }, settle = { }),
+            offline = CarOffline(reach = { Reach(sure = false) }, availability = availability, downloads = { downloads }, settle = { }),
             order = { key, songs -> ListOrder.chosen(key, prefs[key], songs) { datesFor(key, it) } },
             orderStamp = { key -> ListView.opening(key, prefs[key]) },
             view = { key -> ListView.opening(key, prefs[key]) },
