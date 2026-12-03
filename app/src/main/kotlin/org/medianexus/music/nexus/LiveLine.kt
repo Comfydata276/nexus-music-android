@@ -48,7 +48,11 @@ internal class LiveOpening(
  * One possible live connection. OkHttp makes and checks the opening and reads the frames.
  * Its writer encodes each granted text message directly on the writer's thread.
  */
-internal class LiveLine(private val listener: Listener, private val clock: SharingClock? = null) {
+internal class LiveLine(
+    private val listener: Listener,
+    private val clock: SharingClock? = null,
+    private val wireForTests: ((Socket) -> Socket)? = null,
+) {
     interface Listener {
         fun opened()
         fun opened(sample: SharingClock.Sample?) = opened()
@@ -95,7 +99,7 @@ internal class LiveLine(private val listener: Listener, private val clock: Shari
                     runCatching { socket.sink.close() }
                     throw ProtocolException("Unexpected live line negotiation.")
                 }
-                val wrapped = LineSocket(socket, allowed)
+                val wrapped = LineSocket(wireForTests?.invoke(socket) ?: socket, allowed)
                 wire = wrapped
                 response.newBuilder().socket(wrapped).build()
             }.build()

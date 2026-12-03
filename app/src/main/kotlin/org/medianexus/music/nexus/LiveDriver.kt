@@ -94,6 +94,7 @@ internal class LiveDriver(
     private val sameSession: (AppScope) -> Boolean = { true },
     private val pausedServiceExited: () -> Unit = {},
     private val peerPauseChanged: () -> Unit = {},
+    private val wireForTests: ((okio.Socket) -> okio.Socket)? = null,
     private val reportReceipt: (JsonObject) -> Unit = event,
     private val beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
 ) {
@@ -509,7 +510,7 @@ internal class LiveDriver(
     private class CheckedPermit(val grant: JsonObject?)
 
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
-        val line = LiveLine(this, clock)
+        val line = LiveLine(this, clock, wireForTests)
         val replies = CommandReplies()
         val pausedByPeer = AtomicReference<PausedPlayback?>(null)
 
