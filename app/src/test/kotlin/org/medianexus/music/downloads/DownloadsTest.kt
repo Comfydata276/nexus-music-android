@@ -1348,7 +1348,7 @@ class DownloadsTest {
     @Test
     fun theRoomDownloadsTakeCountsEverythingInTheirFolder() {
         val engine = downloads()
-        until("ready") { engine.state.value.settled }
+        run { engine.download(emptyList()) } // Wait for the startup sweep before laying out the test files.
         // What isn't a marked song and takes room all the same: a part of something on its
         // way, a cover kept with the downloads, something left lying.
         File(catalogue.dir, SongFetch.partName("zz.flac")).writeBytes(ByteArray(5_000))
