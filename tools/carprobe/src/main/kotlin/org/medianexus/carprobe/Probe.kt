@@ -1334,7 +1334,7 @@ class Probe : Instrumentation() {
         fun current(items: List<MediaItem>?) = items?.singleOrNull { it.description.subtitle == "Current" }?.description?.title
         val choices = children(menu).first
         val before = current(choices)
-        val unused = choices?.singleOrNull { it.isBrowsable && it.description.title == "Artist" && before != "Artist" }
+        val unused = choices?.singleOrNull { it.isBrowsable && it.description.title == "Artist" && before != "Artist" }?.mediaId
         if (before == null || unused == null) {
             check("order.menu", "The Order menu has a current and an unused choice", false, "current=$before")
             return
@@ -1343,12 +1343,17 @@ class Probe : Instrumentation() {
         onMain { browser!!.disconnect() }
         if (!connect(service, "order.reconnect", "The same legacy process reconnects")) return
         val stillPlaying = playing()
-        val restored = children(unused.mediaId).first?.firstOrNull()?.description?.title
-        val after = current(children(menu).first)
+        val restored = children(unused).first?.firstOrNull()?.description?.title
+        val reopened = children(menu).first
+        val after = current(reopened)
         check("order.restore", "The cached choice opens the current playlist without changing it",
             stillPlaying && oldRow != null && restored == oldRow && before == after,
             "playing=$stillPlaying, current $before to $after, order row $oldRow to $restored",
             "playing, $before still Current, $restored")
+        val fresh = reopened?.singleOrNull { it.description.title == "Artist" }?.mediaId
+        val chosen = fresh?.let { children(it).first?.firstOrNull()?.description?.title }
+        check("order.fresh", "A fresh choice in the new connection applies", fresh != unused && chosen == "Order: by artist",
+            "fresh choice returned $chosen", "Artist became the saved order")
     }
 
     /**
