@@ -190,8 +190,11 @@ fn steer_changed_pause_and_play_retry_once_but_next_only_refreshes() {
             let again = rig.turn(1_175, Event::Ingress, player(), &no_command, &|| None);
             assert!(!sends(&again).any(|frame| matches!(LiveAsk::read(&frame.payload),
                 Some((LiveAsk::Do { .. }, _)))));
-            assert!(again.effects.iter().any(|effect| effect["say"].as_str()
-                .is_some_and(|said| said.contains("Nothing was done"))));
+            let scoped = again.effects.iter().find_map(|effect| effect.get("scoped_refusal"))
+                .expect("the second refusal has an account-scoped notice");
+            assert_eq!(scoped["generation"], LINE.account_generation);
+            assert!(scoped["say"].as_str().is_some_and(|said| said.contains("Nothing was done")));
+            assert_eq!(scoped["refusal"], r#"refused: "Den"; decided by the other device; cause changed"#);
         }
     }
 }
