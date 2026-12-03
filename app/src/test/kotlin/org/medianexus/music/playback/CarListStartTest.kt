@@ -12,8 +12,15 @@ import androidx.media3.session.MediaLibraryService.LibraryParams
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -21,12 +28,17 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
+import org.medianexus.music.downloads.Asked
 import org.medianexus.music.downloads.Downloaded
+import org.medianexus.music.downloads.DownloadedList
+import org.medianexus.music.downloads.InFlight
 import org.medianexus.music.graph
 import org.medianexus.music.library.ListView
 import org.medianexus.music.net.Found
+import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.ListPrefs
+import org.medianexus.music.store.PageSpec
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -118,7 +130,7 @@ class CarListStartTest {
         return future.get()
     }
 
-    private fun browser(changes: MutableSet<String> = mutableSetOf()): MediaBrowser =
+    private fun browser(changes: MutableCollection<String> = mutableSetOf()): MediaBrowser =
         answer(MediaBrowser.Builder(app, inside.session.token).setListener(object : MediaBrowser.Listener {
             override fun onChildrenChanged(browser: MediaBrowser, parentId: String, itemCount: Int, params: LibraryParams?) {
                 changes += parentId
@@ -232,6 +244,107 @@ class CarListStartTest {
         assertEquals("1 song", count())
         assertTrue("Liked songs was not notified: $changes", "liked" in changes)
         assertEquals(setOf("like2"), tracks())
+    }
+
+    @Test
+    fun openingARekeptPlaylistChecksAfterTheNewWishEvenWithAnOlderRequestInFlight() {
+        val account = checkNotNull(app.graph.accounts.state.value)
+        val downloads = checkNotNull(account.downloads)
+        val spec = account.library.playlist("p1")
+        val a = Song(id = "a0", title = "First")
+        val b = Song(id = "a1", title = "Kept")
+        val cached = Playlist(id = "p1", name = "Cached", songs = listOf(b), songCount = 1)
+        val list = DownloadedList(spec.key, cached.name, songs = listOf(a.id, b.id))
+        fun <T> Deferred<T>.reply(): T {
+            until("download operation") { isCompleted }
+            return runBlocking { await() }
+        }
+        until("online") { app.graph.watch.state.value.let { it.sure && !it.offline } }
+        account.scope.async(Dispatchers.Main.immediate) { downloads.download(emptyList()) }.reply()
+        for (song in listOf(a, b)) {
+            val file = File(account.catalogue.dir, "${song.id}.flac").apply { writeBytes(byteArrayOf(1)) }
+            account.catalogue.add(Downloaded(song, file.name, file.length(), at = 1, suffix = "flac"))
+        }
+        assertEquals(Asked.AlreadyDownloaded, account.scope.async(Dispatchers.Main.immediate) { downloads.download(listOf(a, b), list) }.reply())
+        runBlocking { account.pages.put(spec, cached); evictKeptPages(account.pages) }
+
+        val oldReply = CountDownLatch(1)
+        val asked = server.asked.count { it == "getPlaylist p1" }
+        server.answersById["getPlaylist p1"] =
+            """"playlist":{"id":"p1","name":"Refreshed","songCount":2,"entry":[{"id":"a1","title":"Kept"},{"id":"a2","title":"Added"}]}"""
+        server.holdOnce["getPlaylist p1"] = oldReply
+        // An earlier cache read, with the actual HTTP reply held. Bypass the playlist
+        // editor's per-list turn so the test controls the cache's own request sharing.
+        val older = PageSpec(spec.key, spec.serializer) { account.api.playlistCounted("p1") }
+        val old = account.scope.async { account.library.fresh(older) }
+        var held = false
+        try {
+            until("earlier playlist request") { server.asked.count { it == "getPlaylist p1" } > asked }
+            InFlight.enter(account.catalogue.dir)
+            held = true
+            val removal = account.scope.async(Dispatchers.Main.immediate) { downloads.removeAll() }
+            until("Remove all waiting for the unrelated writer") { downloads.state.value.removing }
+            val rekept = list.copy(songs = listOf(b.id))
+            assertEquals(Asked.AlreadyDownloaded, account.scope.async(Dispatchers.Main.immediate) { downloads.download(cached.songs, rekept) }.reply())
+            val car = browser()
+            assertEquals(listOf(b.id), tracks(children(car, "playlist/p1")))
+
+            until("the car must ask afresh before the earlier request is answered") {
+                server.asked.count { it == "getPlaylist p1" } == asked + 2
+            }
+            assertFalse("the earlier read was still held", old.isCompleted)
+            oldReply.countDown()
+            old.reply()
+            InFlight.leave(account.catalogue.dir)
+            held = false
+            assertEquals(true, removal.reply())
+            until("the same car open must follow the post-wish page without a second refresh") {
+                account.catalogue.state.value.collections.singleOrNull { it.key == spec.key }?.songs == listOf(b.id, "a2")
+            }
+            assertEquals(asked + 2, server.asked.count { it == "getPlaylist p1" })
+            assertEquals(setOf(b.id, "a2"), tracks(children(car, "playlist/p1")).toSet())
+        } finally {
+            oldReply.countDown()
+            if (held) InFlight.leave(account.catalogue.dir)
+        }
+    }
+
+    @Test
+    fun oneChangedPlaylistPageNotifiesItsCarSubscriptionOnce() {
+        val account = checkNotNull(app.graph.accounts.state.value)
+        val spec = account.library.playlist("p1")
+        val id = "playlist/p1"
+        until("online") { app.graph.watch.state.value.let { it.sure && !it.offline } }
+        runBlocking { account.library.fresh(spec) }
+        val changes = mutableListOf<String>()
+        val car = browser(changes)
+        answer(car.subscribe(id, null))
+        until("initial subscription notification") { id in changes }
+        assertEquals(4, tracks(children(car, id)).size)
+        changes.clear()
+        runBlocking { evictKeptPages(account.pages) }
+        server.answersById["getPlaylist p1"] =
+            """"playlist":{"id":"p1","name":"First","songCount":1,"entry":[{"id":"a1","title":"Kept"}]}"""
+        val changed = CountDownLatch(1)
+        account.pages.beforeWrite = { if (it == spec.key) changed.countDown() }
+        try {
+            assertEquals(4, tracks(children(car, id)).size)
+            until("the changed playlist landed and notified the car") { changed.count == 0L && id in changes }
+            // Drain both the publication from memory and the quick reply after its disk write.
+            repeat(40) { Thread.sleep(5); settle() }
+            assertEquals(listOf(id), changes.filter { it == id })
+            assertEquals(listOf("a1"), tracks(children(car, id)))
+        } finally {
+            account.pages.beforeWrite = {}
+        }
+    }
+
+    private fun tracks(items: List<MediaItem>): List<String> =
+        items.mapNotNull { (CarIds.parse(it.mediaId) as? CarNode.Track)?.songId }
+
+    private suspend fun evictKeptPages(cache: org.medianexus.music.store.PageCache) {
+        val spec = PageSpec("fixture:eviction", ListSerializer(String.serializer())) { emptyList() }
+        cache.put(spec, List(13_000) { "row" })
     }
 
     @Test

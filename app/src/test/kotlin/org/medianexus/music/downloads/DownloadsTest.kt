@@ -2684,6 +2684,44 @@ class DownloadsTest {
     }
 
     @Test
+    fun aSupersededPageWaitingAcrossRemoveAllCannotRestoreARemovedSong() {
+        reach.value = Reach(manual = true)
+        val a = savedForRemoval("s1")
+        val b = savedForRemoval("s2")
+        val original = list("playlist:p1", listOf(a, b))
+        val engine = downloads()
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(a, b), original) })
+
+        val cache = org.medianexus.music.store.PageCache(
+            folder.newFolder("playlist-pages"), scope, kotlinx.coroutines.Dispatchers.IO,
+        )
+        val spec = org.medianexus.music.store.PageSpec(original.key, org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "p1", name = "Car", songs = listOf(a, b))
+        }
+        InFlight.enter(catalogue.dir)
+        val removal = scope.async { engine.removeAll() }
+        val follow = try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            val rekept = original.copy(songs = listOf(b.id))
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(b), rekept) })
+            val page = run { cache.freshChange(spec) }
+            reach.value = Reach()
+            val stale = scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                engine.follow(rekept.copy(name = page.value.name), page.value.songs, page.beganAtNanos) { cache.isCurrent(page) }
+            }
+            // The successful phone edit has already installed the replacement page when the
+            // old collector is still inside follow, waiting for the writer and the clear.
+            run { cache.put(spec, page.value.copy(name = "Edited", songs = listOf(b))) }
+            stale
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        until("the removal and the waiting page returned") { removal.isCompleted && follow.isCompleted }
+        assertFalse("the superseded page put the removed song back", a.id in engine.pendingIds() || catalogue.has(a.id))
+        assertEquals(listOf(b.id), catalogue.collection(original.key)?.songs)
+    }
+
+    @Test
     fun manualRetryDuringRemoveAllKeepsTheFailureThePersonAskedFor() {
         reach.value = Reach(manual = true)
         val song = song("s1")

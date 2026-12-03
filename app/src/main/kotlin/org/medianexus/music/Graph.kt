@@ -577,6 +577,7 @@ class Graph(
         removeLyricsExcept = account.lyrics::retainDownloaded,
         downloadedLyricsBytes = account.lyrics::downloadedBytes,
         removeSelectedLyrics = account.lyrics::removeDownloaded,
+        refreshListAfter = account.pages::refreshAfter,
     ).also { downloads ->
         downloads.reachedFailed = { watch.check() }
         account.lyrics.downloadedChanged = downloads::offlineLyricsChanged
@@ -595,7 +596,7 @@ class Graph(
             else -> return null
         }
         val (now, songs) = org.medianexus.music.downloads.DownloadedViews.listOf(list.key, page.value, list) ?: return null
-        return org.medianexus.music.downloads.Downloads.ListUpdate(now, songs, page.beganAtNanos)
+        return org.medianexus.music.downloads.Downloads.ListUpdate(now, songs, page.beganAtNanos) { account.pages.isCurrent(page) }
     }
 
     private fun batchEnded(context: Context, state: org.medianexus.music.downloads.DownloadsState) {
