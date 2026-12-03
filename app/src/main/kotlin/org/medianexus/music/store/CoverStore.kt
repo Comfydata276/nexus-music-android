@@ -107,7 +107,7 @@ class CoverStore(
      * "Download on Wi-Fi only" on, a download's cover is part of the download, and comes by
      * the unmetered network the songs come by or not at all.
      */
-    suspend fun pin(id: String, fetch: suspend () -> ByteArray?): Boolean {
+    suspend fun pin(id: String, changed: () -> Unit = {}, fetch: suspend () -> ByteArray?): Boolean {
         val target = pinnedFor(id, SIZE) ?: return false
         if (withContext(io) { target.isFile && target.length() > 0 }) return true
         val bytes = withContext(io) { kept(id)?.takeIf { it.isFile && it.length() > 0 }?.readBytes() } ?: fetch() ?: return false
@@ -115,6 +115,7 @@ class CoverStore(
         return withContext(io) {
             try {
                 writeAtomically(target, bytes)
+                changed()
                 true
             } catch (_: IOException) {
                 false
@@ -123,9 +124,7 @@ class CoverStore(
     }
 
     /** No downloaded music uses this cover any more. */
-    fun unpin(id: String) {
-        pinnedFor(id, SIZE)?.delete()
-    }
+    fun unpin(id: String): Boolean = pinnedFor(id, SIZE)?.delete() == true
 
     /**
      * The file holding a cover at `size` ([SIZE] or [LARGE]), fetched first if it isn't kept

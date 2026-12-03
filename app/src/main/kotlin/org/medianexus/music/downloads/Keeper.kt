@@ -15,6 +15,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.Job
@@ -72,6 +73,10 @@ object DownloadKeeper {
      * No work: nothing is held up, and the job is let go.
      */
     fun update(context: Context, busy: Boolean, wifiOnly: Boolean) {
+        update(context, busy, wifiOnly) { context.applicationContext.graph.accounts.state.value?.downloads?.keeperNeed() }
+    }
+
+    internal fun update(context: Context, busy: Boolean, wifiOnly: Boolean, current: () -> Pair<Boolean, Boolean>?) {
         val app = context.applicationContext
         // Called whenever the downloads' state is published (twice a second while one is
         // arriving): only a change is acted on.
@@ -109,7 +114,10 @@ object DownloadKeeper {
             // (downloads that are only waiting publish nothing).
             wanted = null
             runCatching { app.graph.diagnostics.note("downloads: Android would not schedule the job that carries them on; asked again in a while") }
-            retry = Runnable { update(app, busy, wifiOnly) }.also { main.postDelayed(it, RETRY_MILLIS) }
+            retry = Runnable {
+                retry = null
+                current()?.let { (stillBusy, nowWifiOnly) -> update(app, stillBusy, nowWifiOnly, current) }
+            }.also { main.postDelayed(it, RETRY_MILLIS) }
         }
         if (Build.VERSION.SDK_INT < 34 && visible) DownloadsService.start(app)
     }
@@ -150,8 +158,13 @@ object DownloadKeeper {
      * cancelled, running or not (Android then stops it, and it lets go of the account: see
      * [DownloadsJob]), the service stopped, and nothing remembered as asked for.
      */
-    fun letGo(context: Context) {
+    fun letGo(context: Context, stillSignedOut: () -> Boolean = { true }) {
         val app = context.applicationContext
+        if (Looper.myLooper() != main.looper) {
+            main.post { letGo(app, stillSignedOut) }
+            return
+        }
+        if (!stillSignedOut()) return
         retry?.let(main::removeCallbacks)
         retry = null
         wanted = null
@@ -245,15 +258,21 @@ class DownloadsJob : JobService() {
                 // The job is running (again): the downloads may, on the network it was given.
                 downloads.useNetwork(params.network)
                 downloads.stoppedByAndroid(false)
-                downloads.state.collect { state ->
-                    if (Build.VERSION.SDK_INT >= 34 && params.isUserInitiatedJob) {
-                        setNotification(params, DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsJob, state), JOB_END_NOTIFICATION_POLICY_REMOVE)
+                kotlinx.coroutines.coroutineScope {
+                    // The notification follows what is drawn (at most four changes a second while
+                    // songs arrive, P42); whether the job is done follows the downloads as they are.
+                    if (Build.VERSION.SDK_INT >= 34 && params.isUserInitiatedJob) launch {
+                        downloads.shown.collect { state ->
+                            setNotification(params, DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsJob, state), JOB_END_NOTIFICATION_POLICY_REMOVE)
+                        }
                     }
-                    // (Not before the manager has read what was waiting: a cold start would find
-                    // nothing yet.)
-                    if (state.settled && (!state.busy || state.held == Held.OFFLINE)) {
-                        downloads.useNetwork(null)
-                        finish(params)
+                    downloads.state.collect { state ->
+                        // (Not before the manager has read what was waiting: a cold start would
+                        // find nothing yet.)
+                        if (state.settled && (!state.busy || state.held == Held.OFFLINE)) {
+                            downloads.useNetwork(null)
+                            finish(params)
+                        }
                     }
                 }
             }
@@ -339,11 +358,17 @@ class DownloadsService : Service() {
                 }
                 // Held up by the service: whatever Android stopped a job for no longer stands.
                 downloads.stoppedByAndroid(false)
-                downloads.state.collect { state ->
-                    if (state.settled && (!state.busy || state.held == Held.OFFLINE)) {
-                        stopSelf()
-                    } else {
-                        getSystemService(NotificationManager::class.java)?.notify(DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsService, state))
+                kotlinx.coroutines.coroutineScope {
+                    // As the job's: the notification on what is drawn, the stop on what is so.
+                    launch {
+                        downloads.shown.collect { state ->
+                            if (!(state.settled && (!state.busy || state.held == Held.OFFLINE))) {
+                                getSystemService(NotificationManager::class.java)?.notify(DownloadKeeper.NOTIFICATION_ID, DownloadKeeper.notification(this@DownloadsService, state))
+                            }
+                        }
+                    }
+                    downloads.state.collect { state ->
+                        if (state.settled && (!state.busy || state.held == Held.OFFLINE)) stopSelf()
                     }
                 }
             }

@@ -51,13 +51,20 @@ fun DownloadedListPage(route: Route.Downloaded) {
     val ui = LocalUi.current
     val res = LocalResources.current
     val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
-    val state = downloadsNow()
     val marks = rememberDownloadMarks()
     val liked = likedSongs()
     val likedName = stringResource(R.string.liked_songs)
     val isAlbum = route.list.startsWith("album:")
-    val album = remember(state.downloaded, state.collections, route.list) { if (isAlbum) DownloadedViews.album(state, route.list.removePrefix("album:")) else null }
-    val playlist = remember(state.downloaded, state.collections, route.list) { if (!isAlbum) DownloadedViews.playlist(state, route.list) else null }
+    // Only this list, and what it takes up, out of all the downloads: the page is drawn again
+    // when they change, not when another list's song arrives or one gets further (P42).
+    val albumNow by remember(marks, route.list) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) { if (isAlbum) DownloadedViews.album(marks.now, route.list.removePrefix("album:")) else null }
+    }
+    val playlistNow by remember(marks, route.list) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) { if (!isAlbum) DownloadedViews.playlist(marks.now, route.list) else null }
+    }
+    val album = albumNow
+    val playlist = playlistNow
     val songs: List<Song> = album?.songs ?: playlist?.songs.orEmpty()
     val name = when {
         route.list == "liked" -> likedName
@@ -65,7 +72,9 @@ fun DownloadedListPage(route: Route.Downloaded) {
         playlist != null -> playlist.list.name
         else -> route.title
     }
-    val bytes = remember(songs, state.downloaded) { songs.sumOf { state.downloaded[it.id]?.bytes ?: 0L } }
+    val bytes by remember(marks, songs) {
+        androidx.compose.runtime.derivedStateOf { songs.sumOf { marks.now.downloaded[it.id]?.bytes ?: 0L } }
+    }
     val hero = HeroData(
         label = stringResource(if (isAlbum) R.string.kind_album else R.string.kind_playlist),
         title = name,
@@ -91,7 +100,9 @@ fun DownloadedListPage(route: Route.Downloaded) {
     // Arranged as the online page arranges it (rememberShown: a long list off the main thread,
     // kept until what it rests on changes). The same list while its songs are the same: a
     // download of another song finishing does not arrange it again (review of P37 round 2, 3).
-    val listed = remember(songs.size, songs.hashCode()) { songs }
+    // (The same list while its songs are the same: `songs` is derived with structural equality,
+    // so it changes only when the list does; no hashing ten thousand songs at each redraw, P42.)
+    val listed = songs
     val fresh = org.medianexus.music.ui.lists.rememberShown(listed, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { account?.addedDates(route.list, it) ?: LongArray(it.size) }
     // While a long list is arranged again (one of its own songs finished downloading), the
     // arrangement before stays on screen, rows and place scrolled to with it, until the new one
@@ -101,6 +112,10 @@ fun DownloadedListPage(route: Route.Downloaded) {
     val shownList = arranged?.list.orEmpty()
     val order = arranged?.takeIf { !it.view.isDefault }?.order
     val rows = remember(arranged) { arranged?.order?.asList().orEmpty() }
+    // Each row keyed by its song (and, for a song the list has twice, which time), not by its
+    // place in the list: a song arriving above it moves its place, and a key that moved with it
+    // built every row in sight again at each arrangement (P42).
+    val keys = remember(shownList) { downloadedRowKeys(shownList) }
     val list = rememberLazyListState()
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     val ids = remember(songs) { songs.mapTo(HashSet()) { it.id } }
@@ -135,11 +150,14 @@ fun DownloadedListPage(route: Route.Downloaded) {
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "hero", contentType = "hero") { Hero(hero, actions = if (sideways) ({ actions(true) }) else null) }
             if (!sideways) item(key = "actions", contentType = "actions") { actions(false) }
-            itemsIndexed(rows, key = { _, place -> "$place/${shownList[place].id}" }, contentType = { _, _ -> "song" }) { row, index ->
+            itemsIndexed(rows, key = { _, place -> keys[place] }, contentType = { _, _ -> "song" }) { row, index ->
                 val song = shownList[index]
-                val base = remember(song, index, row, isAlbum) {
+                // (A number only on an album, where it shows: a playlist's row is the same row
+                // wherever it has moved to.)
+                val number = if (!isAlbum) "" else if (song.track > 0) song.track.toString() else (row + 1).toString()
+                val base = remember(song, number, isAlbum) {
                     val detail = if (!isAlbum && song.album.isNotEmpty()) "${song.artistLabel} • ${song.album}" else song.artistLabel
-                    TrackRowData(song.id, song.title, detail, song.coverArt, if (isAlbum && song.track > 0) song.track.toString() else (row + 1).toString(), clock(song.duration))
+                    TrackRowData(song.id, song.title, detail, song.coverArt, number, clock(song.duration))
                 }
                 val current = from.isRow(key, index, song.id)
                 TrackRow(
@@ -155,5 +173,16 @@ fun DownloadedListPage(route: Route.Downloaded) {
             }
             item(key = "end", contentType = "end") { Box(Modifier.fillMaxWidth().heightIn(min = 8.dp)) }
         }
+    }
+}
+
+/** The occurrence comes before the ID, which may itself contain separators. */
+internal fun downloadedRowKeys(songs: List<Song>): Array<String> {
+    val seen = HashMap<String, Int>()
+    return Array(songs.size) { place ->
+        val id = songs[place].id
+        val occurrence = (seen[id] ?: 0) + 1
+        seen[id] = occurrence
+        "song/$occurrence/$id"
     }
 }

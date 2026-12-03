@@ -1263,15 +1263,18 @@ class PlaybackService : MediaLibraryService() {
         next.scope.launch {
             var shown: List<CarEntry>? = null
             val songs = HashMap<String, List<String>>()
-            val downloaded = now.downloads?.state?.map { it.downloaded.keys }?.distinctUntilChanged() ?: kotlinx.coroutines.flow.flowOf(emptySet())
-            kotlinx.coroutines.flow.combine(now.mixes.state, graph.watch.state.map { it.offline }.distinctUntilChanged(), downloaded) { _, _, _ -> }.collect {
+            var previousDownloads: Long? = null
+            val downloaded = now.downloads?.browseChanges ?: kotlinx.coroutines.flow.flowOf(0L)
+            kotlinx.coroutines.flow.combine(now.mixes.state, graph.watch.state.map { it.offline }.distinctUntilChanged(), downloaded) { mixes, offline, revision ->
+                Triple(mixes, offline, revision.takeIf { offline })
+            }.distinctUntilChanged().collect { (_, _, revision) ->
+                // A browse may have read a transient view from the live catalogue.
+                val touched = revision != null && previousDownloads != null && revision != previousDownloads
+                previousDownloads = revision
                 val home = next.tree.madeForYouShown()
                 val ids = buildList {
-                    if (shown != null && home != shown) add(CarIds.format(CarNode.Home))
-                    for (id in asked) (CarIds.parse(id) as? CarNode.Mix)?.let { mix ->
-                        val holds = next.tree.mixShown(mix.id)
-                        if (songs.put(mix.id, holds).let { it != null && it != holds }) add(id)
-                    }
+                    if (touched || (shown != null && home != shown)) add(CarIds.format(CarNode.Home))
+                    addAll(next.tree.changedMixFolders(asked, songs, touched))
                 }
                 shown = home
                 for (id in ids.distinct()) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
@@ -1281,10 +1284,8 @@ class PlaybackService : MediaLibraryService() {
         // told to look again.
         now.downloads?.let { downloads ->
             next.scope.launch {
-                downloads.state.map { it.downloaded.keys to it.collections }.distinctUntilChanged().drop(1).collect {
-                    val ids = listOf(CarIds.format(CarNode.Downloads)) + asked.filter { id ->
-                        when (CarIds.parse(id)) { CarNode.Downloads, CarNode.DownloadedSongs, is CarNode.DownloadedAlbum, is CarNode.DownloadedList -> true; else -> false }
-                    }
+                downloads.browseChanges.drop(1).collect {
+                    val ids = listOf(CarIds.format(CarNode.Downloads)) + asked.filter(CarIds::downloadFolder)
                     for (id in ids.distinct()) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
                 }
             }

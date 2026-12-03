@@ -113,7 +113,7 @@ fun SongListPage(
     // and the button, not the page.
     val marks = rememberDownloadMarks()
     val ids = remember(songs) { songs?.mapTo(HashSet()) { it.id } ?: emptySet<String>() }
-    val listDownload by remember(marks, ids) { derivedStateOf { ListDownload.of(marks.now, ids) } }
+    val listDownload by remember(marks, ids, key) { derivedStateOf { ListDownload.of(marks.now, ids, key) } }
     val offline by remember(marks) { derivedStateOf { marks.offline } }
     val player = ui.player
     val from by player.from.collectAsStateWithLifecycle()
@@ -221,7 +221,10 @@ fun SongListPage(
                                 val start = { scope.launch { org.medianexus.music.downloads.DownloadPages.startGroup(android, account, key)?.let(ui::toast) }; Unit }
                                 when {
                                     onDownload != null -> onDownload(now)
-                                    now.state != 0 -> ui.changeGroupDownloads(android, key, songs.map { it.id }, cancelOnly = now.state == 1)
+                                    now.state == 1 -> scope.launch {
+                                        org.medianexus.music.downloads.DownloadPages.cancelGroup(android, account, key)?.let(ui::toast)
+                                    }
+                                    now.state == 2 -> ui.changeGroupDownloads(android, key, songs.map { it.id }, cancelOnly = false)
                                     else -> ui.askToDownload(start)
                                 }
                             },

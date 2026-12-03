@@ -741,7 +741,9 @@ class Graph(
             accounts.state.collect { account ->
                 // Signed out (not "not yet read", at start-up, when the job may be what
                 // started the app): nothing of theirs is carried on, by job or service.
-                if (account == null && had) org.medianexus.music.downloads.DownloadKeeper.letGo(app)
+                if (account == null && had) org.medianexus.music.downloads.DownloadKeeper.letGo(app) {
+                    accounts.state.value == null
+                }
                 had = account != null
                 // What was found out about one account's server is not the next account's.
                 watch.reset()
@@ -756,8 +758,8 @@ class Graph(
                     account.scope.launch {
                         var busy = false
                         downloads.state.collect { state ->
-                            if (busy && !state.busy && state.settled && state.batchTotal > 0) batchEnded(context, state)
-                            busy = state.busy
+                            if (busy && !state.batchInProgress && state.settled && state.batchTotal > 0) batchEnded(context, state)
+                            busy = state.batchInProgress
                         }
                     }
                 }

@@ -60,7 +60,8 @@ private val NO_DOWNLOADS = MutableStateFlow(DownloadsState())
 fun rememberDownloadMarks(): DownloadMarks {
     val ui = LocalUi.current
     val account = ui.account
-    val downloads = (account?.downloads?.state ?: NO_DOWNLOADS).collectAsStateWithLifecycle()
+    // (What is drawn: at most four changes a second while songs arrive, see Downloads.shown.)
+    val downloads = (account?.downloads?.shown ?: NO_DOWNLOADS).collectAsStateWithLifecycle()
     val reach = ui.graph.watch.state.collectAsStateWithLifecycle()
     val availability = account?.availability
     return remember(downloads, reach, availability) {
@@ -79,7 +80,7 @@ fun DownloadMarks.rowMark(song: Song): RowMark {
  *  are about the downloads themselves. */
 @Composable
 fun downloadsNow(): DownloadsState {
-    val flow = LocalUi.current.account?.downloads?.state ?: NO_DOWNLOADS
+    val flow = LocalUi.current.account?.downloads?.shown ?: NO_DOWNLOADS
     val state by flow.collectAsStateWithLifecycle()
     return state
 }
@@ -101,7 +102,7 @@ data class ListDownload(val state: Int, val done: Int, val total: Int, val progr
     companion object {
         /** `ids` are the list's songs, as a set: made once for the list, not at every change
          *  (a song in it twice is one song to download). */
-        fun of(downloads: DownloadsState, ids: Set<String>): ListDownload {
+        fun of(downloads: DownloadsState, ids: Set<String>, list: String? = null): ListDownload {
             if (ids.isEmpty()) return ListDownload(0, 0, 0, 0f)
             // Whichever of the two is smaller is the one gone through.
             val saved = if (ids.size <= downloads.downloaded.size) ids.count { it in downloads.downloaded } else downloads.downloaded.keys.count { it in ids }
@@ -113,7 +114,7 @@ data class ListDownload(val state: Int, val done: Int, val total: Int, val progr
                 partial += ((active.state as? SongState.Fetching)?.fraction ?: 0f).coerceAtLeast(0f)
             }
             val state = when {
-                busy -> 1
+                busy -> if (list == null || downloads.collections.any { it.key == list }) 1 else 0
                 saved == ids.size && saved > 0 -> 2
                 else -> 0
             }

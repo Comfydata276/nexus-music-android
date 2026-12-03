@@ -65,10 +65,10 @@ class CarMixesTest {
     @After
     fun stop() = scope.cancel()
 
-    private fun tree(): CarTree {
+    private fun tree(mixes: () -> MixSet = { set() }): CarTree {
         val availability = Availability(catalogue, KeptIndex(File(folder.root, "kept.json"), scope, Dispatchers.IO), quality = org.medianexus.music.playback.StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
         val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
-        return CarTree(library, CarWords(mixTitle = { it.name.ifEmpty { it.id } }), CarOffline(now = { offline }, availability = availability, downloads = state), mixes = { set() })
+        return CarTree(library, CarWords(mixTitle = { it.name.ifEmpty { it.id } }), CarOffline(now = { offline }, availability = availability, downloads = state), mixes = mixes)
     }
 
     @Test
@@ -98,6 +98,42 @@ class CarMixesTest {
         rules = emptyList()
         assertNull(tree().children(CarNode.Mix("rule:7"))?.takeIf { it.isNotEmpty() })
         assertNull(tree().shuffled(ListRef.Mix("rule:7")))
+    }
+
+    @Test
+    fun theDownloadWatchersRecognizeOpenRangesOfDownloadsAndMixes() {
+        val list = CarNode.DownloadedList("playlist:some/list")
+        val mix = CarNode.Mix("rule:7")
+        val album = CarNode.Album("other")
+        val folders = listOf(list, CarNode.DownloadedSongs, CarNode.DownloadedAlbum("saved"), mix, album)
+        val asked = folders.flatMap { listOf(CarIds.format(it), CarIds.format(CarNode.Part(it, 200, 400))) }
+        assertEquals(asked.take(6), asked.filter(CarIds::downloadFolder))
+        assertEquals(asked.subList(6, 8), asked.filter { CarIds.mixFolder(it) == mix })
+    }
+
+    @Test
+    fun anOpenMixRangeHearsTheFirstChangeAfterItWasOpened() = runBlocking {
+        rules = listOf(MixRules(id = 7, name = "Everything", order = 1, size = 3))
+        fun libraryCopy(prefix: String) = SongTable.Builder().apply {
+            for (i in 1..200) {
+                add(Song(id = "$prefix-$i", title = "Song $i " + "Long title ".repeat(70), duration = 100))
+            }
+        }.build()
+        var copy = libraryCopy("old")
+        val tree = tree {
+            Mixes.From(copy, { false }, emptyList(), rules, now).let { MixSet(Mixes.all(it), it) }
+        }
+        val previous = mutableMapOf<String, List<String>>()
+        assertTrue(tree.changedMixFolders(listOf("home"), previous, downloadsChanged = false).isEmpty())
+        val rangeId = tree.children(CarNode.Mix("rule:7"))!!.first { CarIds.parse(it.id) is CarNode.Part }.id
+        val range = CarIds.parse(rangeId) as CarNode.Part
+        val before = tree.children(range)!!.first().song!!.id
+
+        copy = libraryCopy("new")
+        val after = tree.children(range)!!.first().song!!.id
+        assertTrue(before != after)
+        assertEquals(listOf(rangeId), tree.changedMixFolders(listOf(rangeId), previous, downloadsChanged = false))
+        assertTrue(tree.changedMixFolders(listOf(rangeId), previous, downloadsChanged = false).isEmpty())
     }
 
     @Test

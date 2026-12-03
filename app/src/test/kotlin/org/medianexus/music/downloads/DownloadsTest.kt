@@ -5,9 +5,22 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.media3.database.StandaloneDatabaseProvider
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +28,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -25,6 +40,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -33,11 +49,30 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.medianexus.music.Reach
+import org.medianexus.music.AccountGraph
+import org.medianexus.music.AccountWiring
+import org.medianexus.music.R
+import org.medianexus.music.graph
 import org.medianexus.music.net.ApiError
+import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
 import org.medianexus.music.net.Subsonic
 import org.medianexus.music.store.CoverStore
+import org.medianexus.music.store.Account
+import org.medianexus.music.store.AccountDirs
 import org.medianexus.music.store.Settings
+import org.medianexus.music.playback.Choices
+import org.medianexus.music.ui.downloads.DownloadedListPage
+import org.medianexus.music.ui.lists.SongListPage
+import org.medianexus.music.ui.parts.HeroData
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.PageFeed
+import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -129,6 +164,7 @@ class DownloadsTest {
 
     @Volatile private var twoGates: TwoGates? = null
     @Volatile private var missing = setOf<String>()
+    @Volatile private var heldCover: Gate? = null
 
     private val made = mutableListOf<Downloads>()
 
@@ -150,8 +186,10 @@ class DownloadsTest {
                 asked += request
                 val id = request.url.queryParameter("id").orEmpty()
                 if (request.url.encodedPath.contains("getCoverArt") && id == "dc-album:1") {
-                    return MockResponse.Builder().code(200).setHeader("Content-Type", "image/png")
-                        .body(Buffer().write(byteArrayOf(1, 2, 3))).build()
+                    val image = byteArrayOf(1, 2, 3)
+                    val response = MockResponse.Builder().code(200).setHeader("Content-Type", "image/png")
+                    val gate = heldCover
+                    return (if (gate == null) response.body(Buffer().write(image)) else response.body(gate.body(image))).build()
                 }
                 // The library's own word on a song: as it was asked for, here.
                 if (request.url.encodedPath.contains("getSong")) {
@@ -293,6 +331,442 @@ class DownloadsTest {
         until("an answer") { result.isCompleted }
         @Suppress("OPT_IN_USAGE")
         return result.getCompleted()
+    }
+
+    @Test
+    fun theLastLiveStateIsShownAfterAQuietWindow() {
+        val clock = shadowOf(Looper.getMainLooper())
+        catalogue.keep(DownloadedList("playlist:p1", "C"))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        until("measured") { clock.idleFor(16, TimeUnit.MILLISECONDS); engine.state.value.occupied >= 0 }
+        fun waitWindow() = clock.idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
+        fun change(name: String, urgent: Boolean = false) {
+            catalogue.keep(DownloadedList("playlist:p1", name))
+            if (urgent) engine.refresh()
+            idle()
+        }
+        val mismatches = mutableListOf<String>()
+        fun checkQuiet(step: String) {
+            waitWindow()
+            if (engine.state.value != engine.shown.value) {
+                mismatches += "$step: live ${engine.state.value.collections}, shown ${engine.shown.value.collections}"
+            }
+        }
+
+        // Start the counterexample exactly when the ordinary A was delivered. Startup and
+        // the folder measurement can make their own publications before this point.
+        change("A")
+        until("ordinary A was shown") {
+            clock.idleFor(1, TimeUnit.MILLISECONDS)
+            engine.shown.value.collections.singleOrNull()?.name == "A"
+        }
+        change("B", urgent = true)
+        assertEquals("B", engine.shown.value.collections.single().name)
+        change("A")
+        checkQuiet("ordinary A, urgent B, ordinary A")
+
+        val random = kotlin.random.Random(42)
+        repeat(150) { step ->
+            when (random.nextInt(4)) {
+                0 -> checkQuiet("seed 42, step $step")
+                1 -> clock.idleFor(random.nextLong(1, 250), TimeUnit.MILLISECONDS)
+                2 -> change(if (random.nextBoolean()) "A" else "B")
+                3 -> change(if (random.nextBoolean()) "A" else "B", urgent = true)
+            }
+        }
+        checkQuiet("final quiet window")
+        assertTrue(mismatches.joinToString("\n"), mismatches.isEmpty())
+    }
+
+    @Test
+    fun aQueuedPublicationCannotDriveTheKeeperAfterRelease() {
+        val clock = shadowOf(Looper.getMainLooper())
+        val engine = downloads()
+        until("measured") { clock.idleFor(16, TimeUnit.MILLISECONDS); engine.state.value.occupied >= 0 }
+        val random = kotlin.random.Random(4205)
+        repeat(random.nextInt(5, 15)) { step ->
+            catalogue.keep(DownloadedList("playlist:p1", "Name $step"))
+            if (random.nextBoolean()) engine.refresh()
+            clock.idleFor(random.nextLong(1, 250), TimeUnit.MILLISECONDS)
+        }
+        val live = engine.state.value
+        catalogue.keep(DownloadedList("playlist:p1", "Queued on the main looper"))
+        assertEquals("The main turn has yet to publish", live, engine.state.value)
+        engine.release()
+        val deliveries = kept.size
+        val shown = engine.shown.value
+        clock.idleFor(Downloads.SHOWN_EVERY_MILLIS * 2, TimeUnit.MILLISECONDS)
+        assertEquals("Queued state reached the keeper after release", deliveries, kept.size)
+        assertEquals(live, engine.state.value)
+        assertEquals(shown, engine.shown.value)
+        engine.refresh()
+        assertEquals("Urgent state reached the keeper after release", deliveries, kept.size)
+    }
+
+    @Test
+    fun offMainReleaseWaitsItsTurnWithAnInProgressPublication() {
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val name = "Closing during publication"
+        val observer = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.state.first { it.collections.any { list -> list.name == name } }
+            Thread { engine.release() }.apply { start(); join() }
+        }
+        try {
+            catalogue.keep(DownloadedList("playlist:p1", name))
+            engine.refresh()
+            assertTrue(observer.isCompleted)
+            assertEquals(name, engine.shown.value.collections.single().name)
+            val deliveries = kept.size
+            idle()
+            engine.refresh()
+            assertEquals(deliveries, kept.size)
+        } finally {
+            observer.cancel()
+        }
+    }
+
+    @Test
+    fun aDeferredPermissionAnswerCannotStartDownloadsForAClosedAccount() {
+        val account = pageAccount()
+        val engine = account.downloads!!
+        val song = song("s1")
+        try {
+            run { engine.download(emptyList()) }
+            val publication = engine.state.value
+            val keeperCalls = kept.size
+            // Account replacement can originate off the main looper.
+            Thread { account.close() }.apply { start(); join() }
+            val result = run { runCatching { DownloadPages.songs(context, account, listOf(song)) } }
+            idle()
+            assertTrue(result.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            assertTrue(catalogue.state.value.collections.isEmpty())
+            assertFalse(song.id in catalogue.wantedBesides(null))
+            assertEquals(publication, engine.state.value)
+            assertEquals(keeperCalls, kept.size)
+            assertTrue(via(song.id).isEmpty())
+        } finally {
+            account.close()
+        }
+    }
+
+    @Test
+    fun cancelKeepsAListWhoseLastSongWasCommittedWhileMedia3StillShowsItPending() {
+        val engine = downloads()
+        val song = song("s1", 400_000)
+        val songs = listOf(song)
+        val list = list("playlist:p1", songs)
+        val held = gate(song.id)
+        run { engine.download(songs, list) }
+        reached(held)
+        // Hold Media3's transfer while committing the copy, to control the interval between
+        // the catalogue's mark and Media3's completion callback.
+        val saved = File(catalogue.dir, "s1.flac").apply { writeBytes(ByteArray(4)) }
+        assertTrue(catalogue.add(Downloaded(song, saved.name, saved.length(), 1, "flac")))
+        assertTrue(engine.state.value.active.any { it.song.id == song.id })
+
+        assertEquals(Downloads.Toggled.NothingToCancel, run { engine.toggle(list, songs, Downloads.ListIntent.CANCEL) })
+        assertEquals(Downloads.Toggled.NothingToCancel, run { engine.removeGroup(list.key, list.songs, cancelOnly = true) })
+        val replies = mutableListOf<Boolean>()
+        engine.cancel(list.songs) { replies += it }
+        engine.cancelAll { replies += it }
+        until("both cancels answered") { replies.size == 2 }
+        assertEquals(listOf(true, true), replies)
+        assertNotNull(catalogue.collection(list.key))
+        assertTrue(saved.isFile)
+    }
+
+    @Test
+    fun aLastCommitCannotSlipBetweenGroupCancelAndWithdrawingTheWish() {
+        checkCancelDecision { engine, list ->
+            run { engine.removeGroup(list.key, list.songs, cancelOnly = true) }
+        }
+    }
+
+    @Test
+    fun aLastCommitCannotSlipBetweenSongCancelAndWithdrawingTheWish() {
+        checkCancelDecision { engine, list ->
+            var done = false
+            engine.cancel(list.songs) { done = it }
+            until("song Cancel answered") { done }
+        }
+    }
+
+    @Test
+    fun aLastCommitCannotSlipBetweenCancelAllAndWithdrawingTheWish() {
+        checkCancelDecision { engine, _ ->
+            var done = false
+            engine.cancelAll { done = it }
+            until("Cancel all answered") { done }
+        }
+    }
+
+    private fun checkCancelDecision(cancel: (Downloads, DownloadedList) -> Unit) {
+        val engine = downloads()
+        val song = song("s1", 400_000)
+        val list = list("playlist:p1", listOf(song))
+        val transfer = gate(song.id)
+        run { engine.download(listOf(song), list, own = true) }
+        reached(transfer)
+
+        val file = File(catalogue.dir, "s1.flac").apply { writeBytes(ByteArray(4)) }
+        val entry = Downloaded(song, file.name, file.length(), 1, "flac")
+        val monitor = checkNotNull(Catalogue::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(catalogue))
+        val attempting = CountDownLatch(1)
+        val commit = FutureTask {
+            var hadWish = false
+            attempting.countDown()
+            val saved = catalogue.add(entry) {
+                hadWish = catalogue.collection(list.key) != null
+                false
+            }
+            saved to hadWish
+        }
+        var probed = false
+        CrashPoints.at = { point ->
+            if (point == "cancel-checked" && !probed) {
+                probed = true
+                Thread(commit).start()
+                assertTrue(attempting.await(5, TimeUnit.SECONDS))
+                // If Cancel has already dropped the catalogue lock, let the competing mark
+                // reach disk before it can record the wish withdrawal.
+                if (!Thread.holdsLock(monitor)) commit.get(5, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            cancel(engine, list)
+            assertTrue("reached the gap after checking whether the song was saved", probed)
+            val (saved, hadWish) = commit.get(5, TimeUnit.SECONDS)
+            assertTrue(saved)
+            assertEquals("Cancel forgot the list after its last song was saved", hadWish, catalogue.collection(list.key) != null)
+            assertTrue(file.isFile)
+        } finally {
+            CrashPoints.at = null
+        }
+    }
+
+    @Test
+    fun aCarThatReadAnIntermediateTitleGetsATrailingInvalidation() {
+        val clock = shadowOf(Looper.getMainLooper())
+        catalogue.keep(DownloadedList("playlist:p1", "C"))
+        val engine = downloads()
+        until("measured") { clock.idleFor(16, TimeUnit.MILLISECONDS); engine.state.value.occupied >= 0 }
+        run { engine.download(emptyList()) } // Wait for startup before opening the test window.
+        clock.idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
+        val original = DownloadedList("playlist:p1", "A")
+        catalogue.keep(original)
+        engine.refresh()
+        assertEquals("A", engine.shown.value.collections.single().name)
+        val revision = engine.browseChanges.value
+        catalogue.keep(original.copy(name = "B"))
+        idle()
+        // This is the raw state read by PlaybackService's browse tree.
+        assertEquals("B", engine.state.value.collections.single().name)
+        catalogue.keep(original)
+        idle()
+        assertEquals("A", engine.state.value.collections.single().name)
+        clock.idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
+        assertEquals(revision + 2, engine.browseChanges.value)
+
+        // The mix watcher reads the catalogue directly. Even if both edits occur on
+        // one main turn and the engine never publishes B, that read must be invalidated.
+        catalogue.keep(original.copy(name = "B"))
+        assertEquals("B", catalogue.collection(original.key)?.name)
+        catalogue.keep(original)
+        assertEquals(revision + 2, engine.browseChanges.value)
+        clock.idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
+        assertEquals(revision + 4, engine.browseChanges.value)
+    }
+
+    @Test
+    fun aListAlreadyQueuedElsewhereIsShownAsSoonAsItIsRecorded() {
+        val gate = gate("s1")
+        val track = song("s1", 400_000)
+        val engine = downloads()
+        run { engine.download(listOf(track), own = true) }
+        reached(gate)
+        engine.refresh()
+        val record = DownloadedList("playlist:p1", "Mix", songs = listOf(track.id))
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(track), record) })
+        assertEquals(record.key, engine.shown.value.collections.single().key)
+        assertEquals(record.key, Catalogue(catalogue.dir).state.value.collections.single().key)
+    }
+
+    @Test
+    fun theRemovalOfACompletedCopyIsShownBeforeAcknowledgingIt() {
+        val engine = downloads()
+        val track = song("s1")
+        run { engine.download(listOf(track), own = true) }
+        until("downloaded") { engine.state.value.stateOf(track.id) == SongState.Done && !engine.state.value.busy }
+        engine.refresh()
+        var acknowledged: Pair<Boolean, SongState>? = null
+        engine.remove(listOf(track.id)) { done -> acknowledged = done to engine.shown.value.stateOf(track.id) }
+        until("removal acknowledged") { acknowledged != null }
+        assertEquals(true to SongState.None, acknowledged)
+        assertFalse(catalogue.has(track.id))
+    }
+
+    @Test
+    fun theBatchIsStillFinishingWhileTheLastFailureWaitsForDisk() {
+        val gate = gate("s1")
+        check = AudioCheck { _, _, _ -> Inspected(null, false, -1) }
+        val engine = downloads()
+        run { engine.download(listOf(song("s1", 400_000))) }
+        reached(gate)
+        until("busy") { engine.state.value.busy }
+        holding = true
+        try {
+            gate.letThrough()
+            until("idle, with the write queued") { !engine.state.value.busy && held.isNotEmpty() }
+            assertTrue(engine.state.value.batchInProgress)
+            assertEquals(0, engine.state.value.batchFailed)
+        } finally {
+            holding = false
+            while (true) serial.execute(held.poll() ?: break)
+        }
+        until("the batch ended") { !engine.state.value.batchInProgress }
+        assertEquals(1, engine.state.value.batchFailed)
+        assertEquals("s1", engine.state.value.failed.single().song.id)
+    }
+
+    @Test
+    fun aCoverPinnedAfterTheLastScanIsIncludedInTheFinalSize() {
+        val clock = shadowOf(Looper.getMainLooper())
+        val cover = Gate(1).also { heldCover = it; allGates += it }
+        val engine = downloads(pinned = File(catalogue.dir, "covers"))
+        val track = song("s1").copy(coverArt = "dc-album:1")
+        run { engine.download(listOf(track), own = true) }
+        reached(cover)
+        until("idle after measuring the audio") {
+            clock.idleFor(16, TimeUnit.MILLISECONDS)
+            !engine.state.value.busy && engine.state.value.occupied == catalogue.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
+        val before = engine.state.value.occupied
+        cover.letThrough()
+        until("the measured size includes the cover") {
+            clock.idleFor(16, TimeUnit.MILLISECONDS)
+            engine.state.value.occupied == before + 3
+        }
+    }
+
+    private fun pageAccount(): AccountGraph {
+        val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
+        val dirs = AccountDirs(folder.newFolder("page-data"), folder.newFolder("page-cache"))
+        val account = Account(api.server, "tester", "page", dirs)
+        return AccountGraph(account, api, wiring = AccountWiring(settings, reach, {}, downloads = {
+            catalogue = it.catalogue
+            downloads()
+        }))
+    }
+
+    private fun ComponentActivity.showPage(account: AccountGraph, page: @Composable () -> Unit) {
+        val ui = Ui(context.graph, Navigator.fresh()).also { it.account = account }
+        setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui, content = page)
+            }
+        }
+    }
+
+    private fun actionIn(view: View, matches: (SemanticsNode) -> Boolean): (() -> Boolean)? {
+        fun search(node: SemanticsNode): (() -> Boolean)? {
+            if (matches(node)) node.config.getOrNull(SemanticsActions.OnClick)?.action?.let { return it }
+            return node.children.firstNotNullOfOrNull(::search)
+        }
+        if (view is ViewRootForTest) return search(view.semanticsOwner.rootSemanticsNode)
+        if (view is ViewGroup) return (0 until view.childCount).firstNotNullOfOrNull { actionIn(view.getChildAt(it), matches) }
+        return null
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(application = org.medianexus.music.App::class, qualifiers = "w360dp-h680dp-mdpi")
+    fun aCancelDrawnOnThePlaylistCannotRemoveTheCopyThatJustArrived() {
+        val gate = gate("s1", after = 32_000)
+        val other = gate("s2", after = 32_000)
+        val track = song("s1")
+        val record = DownloadedList("playlist:p1", "Mix", songs = listOf(track.id))
+        val account = pageAccount()
+        val engine = checkNotNull(account.downloads)
+        val clock = shadowOf(Looper.getMainLooper())
+        val toasts = mutableListOf<String>()
+        val listening = scope.launch { context.graph.toasts.shown.collect { toasts += it } }
+        try {
+            run { account.pages.put(account.library.playlist("p1"), Playlist(id = "p1", name = "Mix", songs = listOf(track))) }
+            run { engine.download(listOf(track), record) }
+            run { engine.download(listOf(song("s2")), own = true) }
+            reached(gate, other)
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                val feed = PageFeed<Playlist>()
+                activity.showPage(account) {
+                    SongListPage(record.key, HeroData("Playlist", "Mix"), listOf(track), "Mix", feed, "Empty", downloadable = true)
+                }
+                clock.idleFor(600, TimeUnit.MILLISECONDS)
+                val cancel = checkNotNull(actionIn(activity.window.decorView) {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(context.getString(R.string.cancel_downloading)) == true
+                })
+                // An ordinary publication opens a fresh display window. Time stays there
+                // until the real Cancel callback has read the live engine.
+                catalogue.keep(checkNotNull(catalogue.collection(record.key)).copy(name = "New mix"))
+                idle()
+                gate.letThrough()
+                until("the first list finished while the other is still busy") {
+                    val state = engine.state.value
+                    state.stateOf(track.id) == SongState.Done && state.active.map { it.song.id } == listOf("s2")
+                }
+                assertTrue(engine.shown.value.active.any { it.song.id == track.id })
+                cancel()
+                until("the Cancel press has an answer") {
+                    toasts.any { it == context.getString(R.string.removed_from_downloads) ||
+                        it == context.getString(R.string.download_cancelled) || it == context.getString(R.string.nothing_left_to_cancel) }
+                }
+                assertTrue("the button labelled Cancel removed the finished playlist", catalogue.collection(record.key) != null)
+                assertTrue("the button labelled Cancel removed the finished copy", catalogue.wholeFileOf(track.id) != null)
+            }
+        } finally {
+            listening.cancel()
+            account.close()
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(application = org.medianexus.music.App::class, qualifiers = "w360dp-h680dp-mdpi")
+    fun aRemovedRowTappedOfflineDoesNotSendAPlayCommand() {
+        reach.value = Reach(manual = true)
+        context.graph.settings.update { it.copy(offline = true) }
+        context.graph.watch.manual(true)
+        val account = pageAccount()
+        val engine = checkNotNull(account.downloads)
+        val clock = shadowOf(Looper.getMainLooper())
+        val track = song("s1")
+        val record = DownloadedList("playlist:p1", "Mix", songs = listOf(track.id))
+        try {
+            until("measured") { clock.idleFor(16, TimeUnit.MILLISECONDS); engine.state.value.occupied >= 0 }
+            File(catalogue.dir, "s1.flac").writeBytes(byteArrayOf(1, 2, 3, 4))
+            catalogue.add(Downloaded(track, "s1.flac", 4, 1, "flac"))
+            catalogue.keep(record)
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                activity.showPage(account) { DownloadedListPage(Route.Downloaded(record.key, record.name)) }
+                clock.idleFor(600, TimeUnit.MILLISECONDS)
+                val play = checkNotNull(actionIn(activity.window.decorView) {
+                    it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == track.title } == true
+                })
+                catalogue.keep(record.copy(name = "New mix"))
+                idle()
+                // The removal's disk step has finished, and the frame on screen still offers
+                // Play. The tap must check the account's live file before starting the player.
+                catalogue.remove(listOf(track.id))
+                until("the live state has lost the copy") { !engine.state.value.downloaded.containsKey(track.id) }
+                assertEquals(SongState.Done, engine.shown.value.stateOf(track.id))
+                val choice = Choices.latest
+                play()
+                assertEquals("the removed row sent a Play command", choice, Choices.latest)
+            }
+        } finally {
+            account.close()
+        }
     }
 
     @Test
@@ -496,11 +970,11 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val (s1, s2, s3) = listOf(song("s1"), song("s2"), song("s3"))
-        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) }
-        run { engine.toggle(list("playlist:p2", listOf(s2, s3)), listOf(s2, s3)) }
+        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.DOWNLOAD) }
+        run { engine.toggle(list("playlist:p2", listOf(s2, s3)), listOf(s2, s3), Downloads.ListIntent.DOWNLOAD) }
         until("all three") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         // The first playlist's button again: it is removed.
-        assertEquals(Downloads.Toggled.Removed, run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) })
+        assertEquals(Downloads.Toggled.Removed, run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.REMOVE) })
         until("s1 gone") { !catalogue.has("s1") }
         repeat(20) { idle() }
         // The song the other playlist holds stays, and that playlist is still downloaded whole.
@@ -512,7 +986,7 @@ class DownloadsTest {
         assertEquals(setOf("s2", "s3"), Catalogue(catalogue.dir).state.value.ids)
         // A list that was never asked for itself, every song of which another download
         // holds: its button can remove nothing, and says so rather than "Removed".
-        assertEquals(Downloads.Toggled.HeldElsewhere, run { engine.toggle(list("playlist:p3", listOf(s2)), listOf(s2)) })
+        assertEquals(Downloads.Toggled.HeldElsewhere, run { engine.toggle(list("playlist:p3", listOf(s2)), listOf(s2), Downloads.ListIntent.REMOVE) })
         assertTrue(catalogue.has("s2"))
         assertEquals(listOf("playlist:p2"), engine.state.value.collections.map { it.key })
     }
@@ -526,10 +1000,10 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val (s1, s2, s3) = listOf(song("s1", size = 400_000), song("s2", size = 400_000), song("s3", size = 400_000))
-        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) }
-        run { engine.toggle(list("playlist:p2", listOf(s2, s3)), listOf(s2, s3)) }
+        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.DOWNLOAD) }
+        run { engine.toggle(list("playlist:p2", listOf(s2, s3)), listOf(s2, s3), Downloads.ListIntent.DOWNLOAD) }
         // With all of it still on its way, the first playlist's button: it is cancelled.
-        assertEquals(Downloads.Toggled.Cancelled, run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) })
+        assertEquals(Downloads.Toggled.Cancelled, run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.CANCEL) })
         held.letThrough()
         until("the other list whole") { catalogue.has("s2") && catalogue.has("s3") && !engine.state.value.busy }
         assertFalse(catalogue.has("s1"))
@@ -544,9 +1018,9 @@ class DownloadsTest {
         until("ready") { engine.state.value.settled }
         val (s1, s2) = listOf(song("s1"), song("s2"))
         run { engine.download(listOf(s1), own = true) }
-        run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2)) }
+        run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.DOWNLOAD) }
         until("both") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
-        assertEquals(Downloads.Toggled.Removed, run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2)) })
+        assertEquals(Downloads.Toggled.Removed, run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.REMOVE) })
         until("s2 gone") { !catalogue.has("s2") }
         repeat(20) { idle() }
         assertTrue(catalogue.has("s1"))
@@ -573,8 +1047,8 @@ class DownloadsTest {
         until("ready") { engine.state.value.settled }
         val one = listOf(song("a1").copy(size = each))
         val two = listOf(song("b1").copy(size = each))
-        val first = scope.async { engine.toggle(list("album:a", one), one) }
-        val second = scope.async { engine.toggle(list("album:b", two), two) }
+        val first = scope.async { engine.toggle(list("album:a", one), one, Downloads.ListIntent.DOWNLOAD) }
+        val second = scope.async { engine.toggle(list("album:b", two), two, Downloads.ListIntent.DOWNLOAD) }
         until("both answered") { first.isCompleted && second.isCompleted }
         @Suppress("OPT_IN_USAGE")
         val answers = listOf(first.getCompleted(), second.getCompleted()).map { (it as Downloads.Toggled.Asked).asked }
@@ -786,7 +1260,7 @@ class DownloadsTest {
         val (s1, s2, s3) = listOf(song("s1"), song("s2"), song("s3"))
         // A playlist downloaded whole holds two songs of an album; a third song of the album
         // was downloaded by itself. The Downloads page shows the album with all three.
-        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) }
+        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.DOWNLOAD) }
         run { engine.download(listOf(s3), own = true) }
         until("all three") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         assertEquals(listOf("s1", "s2", "s3"), DownloadedViews.album(engine.state.value, "al-1")!!.songs.map { it.id })
@@ -833,6 +1307,28 @@ class DownloadsTest {
     }
 
     @Test
+    fun confirmingCancelAllStopsThePendingSongsNamedInTheQuestion() {
+        val first = gate("s1")
+        val second = gate("s2")
+        val engine = downloads()
+        run { engine.download(listOf(song("s1", 400_000))) }
+        reached(first)
+        val captured = engine.pendingIds()
+        assertEquals(setOf("s1"), captured)
+        assertEquals(1, engine.cancelAllImpact(captured).pending)
+        run { engine.download(listOf(song("s2", 400_000))) }
+        reached(second)
+
+        var done: Boolean? = null
+        engine.cancelAll(captured) { done = it }
+        until("the confirmed cancel was recorded") { done != null }
+        assertEquals(true, done)
+        assertEquals(setOf("s2"), engine.pendingIds())
+        assertGoneForGood(engine, listOf("s1"))
+        assertTrue(catalogue.has("s2"))
+    }
+
+    @Test
     fun confirmingGroupRemovalLeavesASongAddedAfterTheQuestion() {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
@@ -874,7 +1370,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val songs = listOf(song("s1", size = 20_000), song("s2", size = 2_400_000), song("s3", size = 2_400_000), song("s4"))
-        run { engine.toggle(list("album:al-1", songs), songs) }
+        run { engine.toggle(list("album:al-1", songs), songs, Downloads.ListIntent.DOWNLOAD) }
         // One song of the album has arrived, and the others are on their way (two held at
         // their gates, the last waiting its turn).
         reached(*gates.toTypedArray())
@@ -961,7 +1457,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val songs = listOf(song("s1", size = 20_000), song("s2", size = 2_400_000), song("s3", size = 2_400_000))
-        run { engine.toggle(list("album:al-1", songs), songs) }
+        run { engine.toggle(list("album:al-1", songs), songs, Downloads.ListIntent.DOWNLOAD) }
         reached(*gates.toTypedArray())
         until("one arrived") { engine.state.value.downloaded.size == 1 && engine.state.value.active.size == 2 }
         val stop = engine.cancelAllImpact()
@@ -981,7 +1477,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val page = listOf(song("s1", size = 20_000), song("s2", size = 2_400_000))
-        run { engine.toggle(list("album:al-1", page), page) }
+        run { engine.toggle(list("album:al-1", page), page, Downloads.ListIntent.DOWNLOAD) }
         until("one arrived") { catalogue.has("s1") && engine.state.value.active.size == 1 }
         // A top-up finds the album has gained a song, and queues it; the album's own page
         // still shows the two songs it had.
@@ -991,7 +1487,7 @@ class DownloadsTest {
         // The page's button is Cancel (a song it shows is on its way). Pressed, it stops
         // every song of the list on its way, not only the ones the page names. (The gained
         // song used to go on downloading.)
-        assertEquals(Downloads.Toggled.Cancelled, run { engine.toggle(list("album:al-1", page), page) })
+        assertEquals(Downloads.Toggled.Cancelled, run { engine.toggle(list("album:al-1", page), page, Downloads.ListIntent.CANCEL) })
         assertGoneForGood(engine, listOf("s2", "s3"))
         assertTrue(catalogue.has("s1"))
         assertTrue(engine.state.value.collections.isEmpty())
@@ -1033,7 +1529,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val (s1, s2) = listOf(song("s1"), song("s2"))
-        run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2)) }
+        run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.DOWNLOAD) }
         run { engine.download(listOf(song("s3").copy(albumId = "al-2")), own = true) }
         until("downloaded") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         // The phone will take no new file in the downloads' folder (its storage is failing).
@@ -1042,7 +1538,7 @@ class DownloadsTest {
             // The list's own button, the group's button on the Downloads page, a song's own
             // Remove, and a song downloaded by itself: none of them is done, and each says so
             // where there is someone to tell.
-            assertEquals(Downloads.Toggled.Failed, run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2)) })
+            assertEquals(Downloads.Toggled.Failed, run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.REMOVE) })
             assertEquals(Downloads.Toggled.Failed, run { engine.removeGroup("album:al-1", listOf("s1", "s2")) })
             assertEquals(Downloads.Toggled.Failed, run { engine.removeGroup("album:al-2", listOf("s3")) })
             engine.remove(listOf("s1"))
@@ -1073,8 +1569,8 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val (s1, s2, s3) = listOf(song("s1"), song("s2"), song("s3"))
-        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) }
-        run { engine.toggle(list("playlist:p2", listOf(s2, s3)), listOf(s2, s3)) }
+        run { engine.toggle(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.DOWNLOAD) }
+        run { engine.toggle(list("playlist:p2", listOf(s2, s3)), listOf(s2, s3), Downloads.ListIntent.DOWNLOAD) }
         until("all three") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup("playlist:p1", listOf("s1", "s2")) })
         until("s1 gone") { !catalogue.has("s1") }
@@ -1098,7 +1594,7 @@ class DownloadsTest {
         // And so does the album's own button, on its page.
         run { engine.download(listOf(s1, s2), own = true) }
         until("both again") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
-        assertEquals(Downloads.Toggled.Removed, run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2)) })
+        assertEquals(Downloads.Toggled.Removed, run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.REMOVE) })
         until("gone again") { engine.state.value.downloaded.isEmpty() }
     }
 
@@ -1110,7 +1606,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val songs = listOf(song("s1", size = 400_000), song("s2", size = 400_000), song("s3", size = 400_000))
-        run { engine.toggle(list("playlist:p1", songs), songs) }
+        run { engine.toggle(list("playlist:p1", songs), songs, Downloads.ListIntent.DOWNLOAD) }
         until("arriving") { engine.state.value.active.any { it.state is SongState.Fetching } }
         engine.cancelAll()
         until("stopped") { !engine.state.value.busy }
@@ -1135,7 +1631,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val (s1, s2) = listOf(song("s1"), song("s2", size = 400_000))
-        run { engine.toggle(list("playlist:p1", listOf(s1)), listOf(s1)) }
+        run { engine.toggle(list("playlist:p1", listOf(s1)), listOf(s1), Downloads.ListIntent.DOWNLOAD) }
         until("s1") { catalogue.has("s1") && !engine.state.value.busy }
         gate("s2")
         run { engine.follow(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) }
@@ -1157,7 +1653,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val (s1, s2) = listOf(song("s1", size = 400_000), song("s2", size = 400_000))
-        run { engine.toggle(list("playlist:p1", listOf(s1)), listOf(s1)) }
+        run { engine.toggle(list("playlist:p1", listOf(s1)), listOf(s1), Downloads.ListIntent.DOWNLOAD) }
         until("arriving") { engine.state.value.active.any { it.state is SongState.Fetching } }
         holding = true
         val following = scope.async { engine.follow(list("playlist:p1", listOf(s1, s2)), listOf(s1, s2)) }
@@ -1467,7 +1963,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val songs = listOf(song("s1"), song("s2"))
-        run { engine.toggle(list("playlist:p1", songs), songs) }
+        run { engine.toggle(list("playlist:p1", songs), songs, Downloads.ListIntent.DOWNLOAD) }
         run { engine.download(listOf(song("s3")), own = true) }
         until("three") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         // One more on its way, part-way; a cover kept with the downloads; a part some
@@ -1505,7 +2001,7 @@ class DownloadsTest {
         val engine = downloads()
         until("ready") { engine.state.value.settled }
         val songs = listOf(song("s1"), song("s2", size = 2_400_000))
-        run { engine.toggle(list("playlist:p1", songs), songs) }
+        run { engine.toggle(list("playlist:p1", songs), songs, Downloads.ListIntent.DOWNLOAD) }
         check(hold.reachedFirst.await(WAIT_MINUTES, TimeUnit.MINUTES)) { "the second song's transfer never began" }
         until("one downloaded, one arriving") { engine.state.value.downloaded.size == 1 && engine.state.value.active.any { it.state is SongState.Fetching } }
         val first = engine.state.value

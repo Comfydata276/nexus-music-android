@@ -38,7 +38,10 @@ class ConfirmationCallersTest {
         calls("""\b(?:downloads|engine)\??\.cancel\s*\(""",
             "ui/downloads/DownloadsPage.kt" to 1, "ui/menu/SongMenuSheet.kt" to 1)
         calls("""(?:\.|::)removeGroup\s*\(""", "downloads/DownloadPages.kt" to 1, "ui/downloads/DownloadConfirmations.kt" to 2)
-        calls("""\b(?:downloads|engine)\??\.toggle\s*\(""")
+        calls("""\b(?:downloads|engine)\??\.toggle\s*\(""", "downloads/DownloadPages.kt" to 1)
+        calls("""\bdownloads\.toggle\s*\(\s*list,\s*songs,\s*Downloads\.ListIntent\.CANCEL\s*\)""",
+            "downloads/DownloadPages.kt" to 1)
+        calls("""(?:\.|::)cancelGroup\s*\(""", "ui/lists/SongListPage.kt" to 1)
         calls("""put\("(?:sign_out|force_out)"\s*,""", "ui/settings/NexusAccount.kt" to 2)
         calls("""\blistening\??\.delete\s*\(""", "ui/settings/Listening.kt" to 1)
         calls("""\bplaylists\??\.delete\s*\(""", "ui/menu/Menus.kt" to 1)

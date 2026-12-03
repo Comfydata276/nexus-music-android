@@ -307,6 +307,7 @@
     </plurals>
     <string name="downloading_n_of">Downloading %1$d of %2$d</string>
     <string name="already_downloaded">Already downloaded</string>
+    <string name="download_list_not_saved">This list couldn\'t be saved for downloads. Try again.</string>
     <string name="download_finished">Download finished</string>
     <plurals name="songs_downloaded">
         <item quantity="one">%1$d song downloaded</item>
@@ -317,6 +318,8 @@
         <item quantity="other">%1$d songs downloaded; %2$d couldn\'t be. See Downloads.</item>
     </plurals>
     <string name="download_cancelled">Download cancelled</string>
+    <string name="nothing_left_to_cancel">Nothing is left to cancel</string>
+    <string name="download_remove_incomplete">The phone couldn\'t remove every download. Try again.</string>
     <string name="downloads_cancelled">Downloads cancelled</string>
     <string name="removed_from_downloads">Removed from downloads</string>
     <string name="still_downloaded_elsewhere">Its songs stay downloaded: something else you\'ve downloaded has them</string>

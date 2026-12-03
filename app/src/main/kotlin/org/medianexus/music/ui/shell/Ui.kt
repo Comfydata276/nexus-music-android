@@ -98,6 +98,15 @@ class Ui(val graph: Graph, val navigator: Navigator) {
     /** Plays a list from one of its songs (see `PlayerConnection.play`). */
     fun play(songs: List<Song>, start: Int, context: String, source: String = "", shuffle: Boolean? = null, anyStart: Boolean = false, view: org.medianexus.music.library.ListView? = null, shown: IntArray? = null) {
         if (songs.isEmpty()) return
+        val downloads = org.medianexus.music.downloads.DownloadedViews.SOURCE
+        if (!anyStart && (source == downloads || source.startsWith("$downloads:"))) {
+            val availability = account?.availability ?: return
+            if (songs.getOrNull(start)?.let(availability::plays) != true) {
+                val message = if (graph.watch.offline) org.medianexus.music.R.string.cant_play_offline else org.medianexus.music.R.string.download_removed
+                toast(graph.resources.getString(message))
+                return
+            }
+        }
         player.play(songs, start, context, source, shuffle, anyStart, view, shown)
     }
 

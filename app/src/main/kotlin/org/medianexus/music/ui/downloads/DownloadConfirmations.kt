@@ -41,8 +41,9 @@ internal fun Ui.askRemoveAllDownloads() {
 internal fun Ui.askCancelAllDownloads() {
     val downloads = account?.downloads ?: return
     val res = graph.resources
-    askDownloads(DownloadAction.STOP, downloads.cancelAllImpact()) {
-        downloads.cancelAll { done -> toast(res.getString(if (done) R.string.downloads_cancelled else R.string.couldnt_cancel_downloads)) }
+    val captured = downloads.pendingIds()
+    askDownloads(DownloadAction.STOP, downloads.cancelAllImpact(captured)) {
+        downloads.cancelAll(captured) { done -> toast(res.getString(if (done) R.string.downloads_cancelled else R.string.couldnt_cancel_downloads)) }
     }
 }
 
@@ -63,8 +64,10 @@ internal fun Ui.askSelectedDownloads(ids: Set<String>, onConfirmed: () -> Unit) 
     val downloads = account?.downloads ?: return
     val res = graph.resources
     val asked = askSelectedDownloadRemoval(ids, { downloads.selectionImpact(it, files = true) }, this::ask) { captured ->
-        downloads.remove(captured) { done -> toast(res.getString(if (done) R.string.downloads_removed else R.string.couldnt_change_downloads)) }
-        onConfirmed()
+        downloads.remove(captured) { done ->
+            toast(res.getString(if (done) R.string.downloads_removed else R.string.couldnt_change_downloads))
+            onConfirmed()
+        }
     }
     if (!asked) toast(res.getString(R.string.nothing_downloaded))
 }

@@ -79,6 +79,19 @@ object CarIds {
     /** The orders [CarNode.AlbumsBy] can name. */
     val ALBUM_ORDERS = setOf("newest", "recent", "frequent")
 
+    /** The folder a browse range reads from (or the folder itself). */
+    private fun folderOf(id: String): CarNode? = when (val node = parse(id)) {
+        is CarNode.Part -> node.parent
+        else -> node
+    }
+
+    internal fun downloadFolder(id: String): Boolean = when (folderOf(id)) {
+        CarNode.Downloads, CarNode.DownloadedSongs, is CarNode.DownloadedAlbum, is CarNode.DownloadedList -> true
+        else -> false
+    }
+
+    internal fun mixFolder(id: String): CarNode.Mix? = folderOf(id) as? CarNode.Mix
+
     fun format(node: CarNode): String = when (node) {
         CarNode.Root -> ROOT
         CarNode.Home -> "home"
