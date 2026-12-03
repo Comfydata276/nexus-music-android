@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
 import org.medianexus.music.downloads.DownloadPages
+import org.medianexus.music.downloads.DownloadedGroup
 import org.medianexus.music.downloads.DownloadedViews
 import org.medianexus.music.downloads.Downloads
 import org.medianexus.music.downloads.DownloadsState

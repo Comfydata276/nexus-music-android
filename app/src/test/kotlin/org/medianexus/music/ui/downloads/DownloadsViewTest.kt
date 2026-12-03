@@ -7,6 +7,7 @@ import org.medianexus.music.downloads.Active
 import org.medianexus.music.downloads.DownloadedList
 import org.medianexus.music.downloads.DownloadedViews
 import org.medianexus.music.downloads.Downloaded
+import org.medianexus.music.downloads.DownloadedGroup
 import org.medianexus.music.downloads.DownloadsState
 import org.medianexus.music.downloads.SongState
 import org.medianexus.music.library.OnThePhone

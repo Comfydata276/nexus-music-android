@@ -108,16 +108,24 @@ data class DownloadsState(
     val hasRemovableFiles: Boolean = false,
     /** Bulk removal waits for the queue and its writers before changing the catalogue. */
     val removing: Boolean = false,
+    val overview: DownloadOverview? = null,
 ) {
-    private val activeById: Map<String, Active> by lazy { active.associateBy { it.song.id } }
-    private val failedById: Map<String, Failed> by lazy { failed.associateBy { it.song.id } }
+    private val activeById by lazy { active.associateBy { it.song.id } }
+    private val failedById by lazy { failed.associateBy { it.song.id } }
+
+    private fun activeFor(id: String): Active? =
+        if (active is ActiveRows) active.forId(id) else activeById[id]
+
+    @Suppress("UNCHECKED_CAST")
+    private fun failureFor(id: String): Failed? =
+        if (failed is SongRows<*>) (failed as SongRows<Failed>).forId(id) else failedById[id]
 
     /** A download that needs a fresh copy (see [Downloaded.stale]) is not Done: it is shown
      *  as on its way again, or with why its fresh copy couldn't be had. */
     fun stateOf(id: String): SongState {
         val entry = downloaded[id]
         if (entry != null && !entry.stale) return SongState.Done
-        return activeById[id]?.state ?: failedById[id]?.let { SongState.Failed(it.reason) }
+        return activeFor(id)?.state ?: failureFor(id)?.let { SongState.Failed(it.reason) }
             ?: if (entry != null) SongState.Failed(NEEDS_A_FRESH_COPY) else SongState.None
     }
 
@@ -128,7 +136,7 @@ data class DownloadsState(
      *  `batch_progress`). */
     val progress: Float
         get() {
-            val partial = active.sumOf { ((it.state as? SongState.Fetching)?.fraction?.coerceAtLeast(0f) ?: 0f).toDouble() }
+            val partial = (active as? ActiveRows)?.partial ?: active.sumOf { ((it.state as? SongState.Fetching)?.fraction?.coerceAtLeast(0f) ?: 0f).toDouble() }
             return (((batchDone + batchFailed) + partial) / batchTotal.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
         }
 
@@ -137,7 +145,7 @@ data class DownloadsState(
 
     /** The room the downloads take on the phone, as the person is told it: everything in
      *  their folder (see [occupied]); until that has been measured, the downloaded songs. */
-    val bytes: Long get() = if (occupied >= 0) occupied else downloaded.values.sumOf { it.bytes }
+    val bytes: Long get() = if (occupied >= 0) occupied else overview?.songBytes ?: downloaded.values.sumOf { it.bytes }
 
     companion object {
         /** A download that failed when it was played, with nothing fetching it again now. */
@@ -259,7 +267,9 @@ class Downloads(
     /** The songs of this batch (Windows' `batch_total` counts them): what has become of
      *  each is read from the catalogue, not counted from Media3's events, which a song asked
      *  for again, or removed meanwhile, would throw out. */
-    private val batch = LinkedHashSet<String>()
+    private val batch = DownloadBatch()
+    private val queue = DownloadQueue()
+    private val changes = catalogue.observeChanges()
     private var recordingFailures = 0
 
     /** Songs removed or cancelled by hand since they were last asked for: a fetch of one
@@ -615,7 +625,7 @@ class Downloads(
             return Asked.AlreadyDownloaded
         }
         if (asks.isEmpty()) batch.clear()
-        fresh.mapTo(batch) { it.id }
+        batch.addAll(fresh.map { it.id })
         calledOff.removeAll(fresh.map { it.id }.toSet())
         for (song in fresh) {
             // (As the server converts it, if this phone is known not to play the file itself.)
@@ -1342,12 +1352,13 @@ class Downloads(
             // download waiting) is cleared away.
             if (reopened != null) asks.clear()
             for (download in downloadManager.currentDownloads) if (!download.isTerminalState && download.state != Download.STATE_REMOVING) ask(download)?.let { asks[it.song.id] = it }
+            queue.reset(downloadManager.currentDownloads) { download -> asks[download.request.id]?.song ?: ask(download)?.song }
             if (reopened != null) {
                 reopening = null
                 reopened.complete(Unit)
                 return
             }
-            if (batch.isEmpty()) batch += asks.keys
+            if (batch.isEmpty()) batch.addAll(asks.keys)
             // Every download Media3 still holds, whatever was readable of it: the sweep must
             // leave their files alone.
             val busy = downloadManager.currentDownloads.mapTo(HashSet()) { it.request.id } + asks.keys
@@ -1400,6 +1411,10 @@ class Downloads(
 
         override fun onDownloadChanged(downloadManager: DownloadManager, download: Download, finalException: Exception?) {
             val id = download.request.id
+            onPublicationRow?.invoke()
+            val currentAsk = if (download.isTerminalState || download.state == Download.STATE_REMOVING) null
+                else asks[id] ?: ask(download)
+            queue.change(download, currentAsk?.song)
             when (download.state) {
                 Download.STATE_COMPLETED -> {
                     asks.remove(id)
@@ -1428,13 +1443,15 @@ class Downloads(
                     }
                 }
                 Download.STATE_REMOVING -> asks.remove(id)
-                else -> if (id !in asks) ask(download)?.let { asks[id] = it }
+                else -> if (currentAsk != null && id !in asks) asks[id] = currentAsk
             }
             if (!clearing && id !in selectedParts) publish(urgent = false)
         }
 
         override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
             val id = download.request.id
+            onPublicationRow?.invoke()
+            queue.remove(id)
             asks.remove(id)
             selectedRows?.let { selected ->
                 if (selected.waiting.remove(id)) {
@@ -1497,13 +1514,14 @@ class Downloads(
     private fun publishNow(urgent: Boolean, removalStarted: Boolean = false) {
         publishPosted = false
         if (closing || !::manager.isInitialized || reopening != null || (!urgent && clearing)) return
-        val snapshot = catalogue.state.value
+        val publication = if (removalStarted) null else catalogue.takeChanges(changes)
+        val snapshot = publication?.snapshot
         val before = now.value
         // Starting the removal changes its progress label. Keep the queue already
         // published until the operation commits, when gate() reads the new contents.
-        val next = if (removalStarted) before.copy(removing = true) else readState(snapshot)
-        val browseChanged = !removalStarted && liveBrowseRevision != snapshot.browseRevision
-        if (!removalStarted) liveBrowseRevision = snapshot.browseRevision
+        val next = if (publication == null) before.copy(removing = true) else readState(publication)
+        val browseChanged = snapshot != null && liveBrowseRevision != snapshot.browseRevision
+        if (snapshot != null) liveBrowseRevision = snapshot.browseRevision
         // (Under the updater's gate: its last look sees a download begin, or its commit came
         // first. Media3 may have begun the bytes a moment before this is told.)
         org.medianexus.music.update.InstallGate.app.locked { now.value = next }
@@ -1513,42 +1531,36 @@ class Downloads(
         // Offline by hand, nothing is to be done until it is switched off.
         keeper(next.busy && !reach.value.manual, settings.value.downloadWifiOnly)
         wantsUnmetered(next.busy)
-        if (!clearing && next.active.any { it.state is SongState.Fetching }) tick() else {
+        if (!clearing && queue.hasTransfers) tick() else {
             ticking?.cancel()
             ticking = null
         }
     }
 
-    private fun readState(snapshot: Catalogue.Snapshot): DownloadsState {
-        val current = manager.currentDownloads
-        val active = current.mapNotNull { download ->
-            if (download.state == Download.STATE_REMOVING || download.state == Download.STATE_COMPLETED || download.state == Download.STATE_FAILED) return@mapNotNull null
-            val song = asks[download.request.id]?.song ?: ask(download)?.song ?: return@mapNotNull null
-            val state = if (download.state == Download.STATE_DOWNLOADING) {
-                val percent = download.percentDownloaded
-                SongState.Fetching(if (percent == C.PERCENTAGE_UNSET.toFloat()) -1f else (percent / 100f).coerceIn(0f, 0.99f))
-            } else {
-                SongState.Waiting
-            }
-            Active(song, state)
-        }.sortedBy { if (it.state is SongState.Fetching) 0 else 1 }
-        // (The batch is counted afresh when downloads are next asked for with nothing on its
-        // way: not here, where a song just asked for may not be in Media3's list yet.)
+    /** Counts rows inspected by publication in the scale regression test. */
+    internal var onPublicationRow: (() -> Unit)? = null
+
+    private fun readState(publication: Catalogue.Publication): DownloadsState {
+        val snapshot = publication.snapshot
+        val active = queue.snapshot(onPublicationRow)
+        batch.update(snapshot, publication.changed, onPublicationRow)
         val held = if (active.isEmpty()) Held.NOTHING else holdsFor()
+        val failed = (snapshot.failed as? SongMap<Failed>)?.reversedValues ?: snapshot.failed.values.toList().asReversed()
         return DownloadsState(
             downloaded = snapshot.songs,
             active = active,
-            failed = snapshot.failed.values.toList().asReversed(),
+            failed = failed,
             collections = snapshot.collections,
             held = held,
             batchTotal = batch.size,
-            batchDone = batch.count { snapshot.songs[it]?.stale == false },
-            batchFailed = batch.count { it in snapshot.failed },
+            batchDone = batch.done,
+            batchFailed = batch.failures,
             settled = initialized,
             occupied = occupied,
             recordingFailures = recordingFailures > 0,
             hasRemovableFiles = hasRemovableFiles,
             removing = clearing,
+            overview = snapshot.overview,
         )
     }
 
@@ -1669,6 +1681,7 @@ class Downloads(
         if (!releaseRequested.compareAndSet(false, true)) return
         onMain {
             released = true
+            catalogue.stopObserving(changes)
             main.removeCallbacks(publishWork)
             main.removeCallbacks(shownWork)
             publishPosted = false

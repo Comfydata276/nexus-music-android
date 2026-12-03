@@ -118,9 +118,9 @@ class Catalogue(
     private val androidVersion: Int = android.os.Build.VERSION.SDK_INT,
 ) {
     private val lock = Any()
-    private val songs = LinkedHashMap<String, Downloaded>()
+    private var songs = SongMap<Downloaded>()
     private val lists = LinkedHashMap<String, DownloadedList>()
-    private val failures = LinkedHashMap<String, Failed>()
+    private var failures = SongMap<Failed>()
     private val converts = java.util.concurrent.ConcurrentHashMap<String, Convert>()
 
     /** Changes in the log since the list was last written whole. */
@@ -132,6 +132,33 @@ class Catalogue(
     private var retryAt = 0
 
     private val now = MutableStateFlow(Snapshot())
+    private val overview = DownloadOverviewIndex()
+    private var wishesChanged = true
+
+    // This monitor protects only the publication handoff, never a catalogue write. A
+    // reader gets the snapshot and the union of changed IDs even if StateFlow conflates.
+    private val publicationLock = Any()
+    private val observers = HashSet<Changes>()
+
+    internal class Changes(var snapshot: Snapshot) {
+        var dirty = HashSet<String>()
+    }
+
+    internal data class Publication(val snapshot: Snapshot, val changed: Set<String>)
+
+    internal fun observeChanges(): Changes = synchronized(publicationLock) {
+        Changes(now.value).also { observers.add(it) }
+    }
+
+    internal fun takeChanges(reader: Changes): Publication = synchronized(publicationLock) {
+        val changed = if (reader.dirty.isEmpty()) emptySet() else reader.dirty.also { reader.dirty = HashSet() }
+        Publication(reader.snapshot, changed)
+    }
+
+    internal fun stopObserving(reader: Changes) = synchronized(publicationLock) {
+        observers.remove(reader)
+        Unit
+    }
 
     /** What is downloaded, as it stands, for whoever follows it. */
     val state: StateFlow<Snapshot> = now.asStateFlow()
@@ -150,6 +177,7 @@ class Catalogue(
         /** Browse changes are observable even when the contents return to their old value. */
         val browseRevision: Long = 0,
         val lyricsChange: LyricsChange = LyricsChange(),
+        val overview: DownloadOverview? = null,
     ) {
         val ids: Set<String> get() = songs.keys
     }
@@ -165,17 +193,17 @@ class Catalogue(
     init {
         dir.mkdirs()
         org.medianexus.music.store.sweepTemporaries(dir)
-        readList().forEach { songs[it.song.id] = it }
+        songs = SongMap.from(readList().associateBy { it.song.id })
         // Then what has happened since that was written, in order.
         replayLog()
         // Trust the folder over the list: a file that has gone, or is not the length that was
         // recorded when it was verified, is not a download. It is fetched again (see
         // Downloads), and what is left of it is cleared away by the sweep.
         val found = songs.values.filter { File(dir, it.file).length() != it.bytes || it.bytes <= 0 }
-        found.forEach { songs.remove(it.song.id) }
+        found.forEach { songs = songs.remove(it.song.id) }
         wanting = found
         read(LISTS_FILE, ListSerializer(DownloadedList.serializer()))?.forEach { lists[it.key] = it }
-        read(FAILED_FILE, ListSerializer(Failed.serializer()))?.forEach { failures[it.song.id] = it }
+        failures = SongMap.from(read(FAILED_FILE, ListSerializer(Failed.serializer())).orEmpty().associateBy { it.song.id })
         // (Only what was said on this version of Android: after a system update, asked again.)
         read(CONVERT_FILE, ListSerializer(Convert.serializer()))?.forEach { if (it.android == androidVersion) converts[it.id] = it }
         publish()
@@ -259,8 +287,8 @@ class Catalogue(
                         skipped++
                         continue
                     }
-                    change.add?.let { songs.remove(it.song.id); songs[it.song.id] = it }
-                    change.remove?.let { songs.remove(it) }
+                    change.add?.let { songs = songs.remove(it.song.id).put(it.song.id, it) }
+                    change.remove?.let { songs = songs.remove(it) }
                     logged++
                 }
                 if (skipped > 0) note("downloads: $skipped records in the list's log couldn't be read")
@@ -337,21 +365,22 @@ class Catalogue(
             if (date.isEmpty() || entry.song.starred == date) null else entry to entry.copy(song = entry.song.copy(starred = date))
         }
         if (changed.isEmpty()) return@synchronized 0
+        val before = songs
         try {
             if (changed.size == 1) {
                 append(Change(add = changed[0].second))
-                songs[changed[0].second.song.id] = changed[0].second
+                songs = songs.put(changed[0].second.song.id, changed[0].second)
                 compactIfDue()
             } else {
-                for ((_, now) in changed) songs[now.song.id] = now
+                for ((_, now) in changed) songs = songs.put(now.song.id, now)
                 compact()
             }
         } catch (e: IOException) {
-            for ((was, _) in changed) songs[was.song.id] = was
+            songs = before
             note("downloads: liked dates couldn't be written (${e.javaClass.simpleName}); had again later")
             return@synchronized 0
         }
-        publish()
+        publish(changed = changed.map { it.second.song.id })
         changed.size
     }
 
@@ -403,6 +432,7 @@ class Catalogue(
     private fun replaceWishes(next: Map<String, DownloadedList>) {
         lists.clear()
         lists.putAll(next)
+        wishesChanged = true
     }
 
     /**
@@ -428,11 +458,12 @@ class Catalogue(
             if (calledOff()) return false
             // The mark, on the disk before it is in memory: one line, synced.
             append(Change(add = entry))
-            val before = songs.remove(entry.song.id)
-            songs[entry.song.id] = entry
+            val id = entry.song.id
+            val before = songs[id]
+            songs = songs.remove(id).put(id, entry)
             compactIfDue()
-            if (failures.remove(entry.song.id) != null) writeFailures()
-            publish(addedSong = entry.song.id.takeIf { before == null })
+            if (dropFailures(listOf(id))) writeFailures()
+            publish(addedSong = id.takeIf { before == null }, changed = listOf(id))
             // A copy this one replaces (always under another name: see `SongFetch`): gone
             // only now, the new one marked, and shown, in its place.
             if (before != null && before.file != entry.file) File(dir, before.file).delete()
@@ -455,14 +486,16 @@ class Catalogue(
                     note("downloads: a download couldn't be removed (the list couldn't be written)")
                     continue
                 }
-                songs.remove(id)
+                songs = songs.remove(id)
                 File(dir, gone.file).delete()
                 went += id
             }
             compactIfDue()
-            val clearedFailures = failures.keys.removeAll(ids.toSet())
+            val clearedFailures = dropFailures(ids)
             if (clearedFailures) writeFailures()
-            if (went.isNotEmpty() || clearedFailures) publish(browseChanged = went.isNotEmpty(), removedSongs = went.isNotEmpty())
+            if (went.isNotEmpty() || clearedFailures) {
+                publish(browseChanged = went.isNotEmpty(), removedSongs = went.isNotEmpty(), changed = ids)
+            }
             return went
         }
     }
@@ -528,20 +561,19 @@ class Catalogue(
     private fun removeMany(ids: Set<String>): Boolean = synchronized(lock) {
         val entries = ids.mapNotNull(songs::get)
         if (entries.isNotEmpty()) {
-            val was = LinkedHashMap(songs)
-            songs.keys.removeAll(ids)
+            val was = songs
+            for (id in ids) songs = songs.remove(id)
             try {
                 compact()
             } catch (_: IOException) {
-                songs.clear()
-                songs.putAll(was)
+                songs = was
                 note("downloads: the group's removal could not be written")
                 return@synchronized false
             }
         }
-        val failed = failures.keys.removeAll(ids)
+        val failed = dropFailures(ids)
         if (failed) writeFailures()
-        if (entries.isNotEmpty() || failed) publish(removedSongs = entries.isNotEmpty())
+        if (entries.isNotEmpty() || failed) publish(removedSongs = entries.isNotEmpty(), changed = ids)
         var gone = true
         for (entry in entries) {
             val file = File(dir, entry.file)
@@ -579,9 +611,9 @@ class Catalogue(
                 note("downloads: a download that needs a fresh copy couldn't be marked so (the list couldn't be written)")
                 return null
             }
-            songs[was.song.id] = now
+            songs = songs.put(was.song.id, now)
             compactIfDue()
-            publish()
+            publish(changed = listOf(was.song.id))
             return now
         }
     }
@@ -626,19 +658,23 @@ class Catalogue(
             }
         }
         if (wishes != lists && !writeWishes(wishes)) return@synchronized false
-        val was = LinkedHashMap(songs)
-        songs.keys.retainAll(keptIds)
+        val was = songs
+        songs = SongMap()
+        if (keptIds.isNotEmpty()) {
+            for ((id, entry) in was) if (id in keptIds) songs = songs.put(id, entry)
+        }
         try {
             compact()
         } catch (_: IOException) {
-            songs.clear()
-            songs.putAll(was)
+            songs = was
             publish()
             note("downloads: they couldn't all be removed (the list couldn't be written)")
             return@synchronized false
         }
         committed()
-        failures.clear()
+        val changed = was.keys.filterTo(HashSet()) { it !in songs }
+        changed += failures.keys
+        failures = SongMap()
         val names = songs.values.mapTo(HashSet<String>()) { it.file } + KEPT_THROUGH_A_CLEAR +
             if (lists.isEmpty()) emptySet() else setOf(LISTS_FILE)
         val parts = pendingIds.mapTo(HashSet(), SongFetch::stem)
@@ -668,7 +704,7 @@ class Catalogue(
             }
         }
         val done = left?.isEmpty() == true && org.medianexus.music.store.syncDir(dir)
-        publish(removedSongs = was.size != songs.size)
+        publish(removedSongs = was.size != songs.size, changed = changed)
         if (!done) note("downloads: some files in the downloads' folder could not be removed")
         done
     }
@@ -711,17 +747,23 @@ class Catalogue(
     }
 
     fun failed(failure: Failed) = synchronized(lock) {
-        failures.remove(failure.song.id)
-        failures[failure.song.id] = failure
+        val id = failure.song.id
+        failures = failures.remove(id).put(id, failure)
         writeFailures()
-        publish(browseChanged = false)
+        publish(browseChanged = false, changed = listOf(id))
     }
 
     fun clearFailures(ids: Collection<String>) = synchronized(lock) {
-        if (failures.keys.removeAll(ids.toSet())) {
+        if (dropFailures(ids)) {
             writeFailures()
-            publish(browseChanged = false)
+            publish(browseChanged = false, changed = ids)
         }
+    }
+
+    private fun dropFailures(ids: Collection<String>): Boolean {
+        val before = failures
+        for (id in ids) failures = failures.remove(id)
+        return before !== failures
     }
 
     /** One change to the list of downloads. */
@@ -843,7 +885,12 @@ class Catalogue(
         }
     }
 
-    private fun publish(browseChanged: Boolean = true, addedSong: String? = null, removedSongs: Boolean = false) {
+    private fun publish(
+        browseChanged: Boolean = true,
+        addedSong: String? = null,
+        removedSongs: Boolean = false,
+        changed: Collection<String> = emptyList(),
+    ) {
         val before = now.value
         val revision = before.browseRevision + if (browseChanged) 1 else 0
         val lyrics = before.lyricsChange.let {
@@ -853,7 +900,20 @@ class Catalogue(
                 else -> it
             }
         }
-        now.value = Snapshot(LinkedHashMap(songs), lists.values.filter { it.key != SINGLES }, LinkedHashMap(failures), lists[SINGLES]?.songs?.toSet().orEmpty(), revision, lyrics)
+        val collections = if (wishesChanged) lists.values.filter { it.key != SINGLES } else before.collections
+        val singles = if (wishesChanged) lists[SINGLES]?.songs?.toSet().orEmpty() else before.singles
+        wishesChanged = false
+        val groups = if (songs === before.songs && collections === before.collections) before.overview
+            else overview.update(before, songs, collections, changed)
+        val next = Snapshot(songs, collections, failures, singles, revision, lyrics, groups)
+        if (next == before) return
+        synchronized(publicationLock) {
+            for (reader in observers) {
+                reader.snapshot = next
+                reader.dirty.addAll(changed)
+            }
+            now.value = next
+        }
     }
 
     /**

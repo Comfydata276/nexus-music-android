@@ -2069,11 +2069,39 @@ class DownloadsTest {
         return song
     }
 
-    private fun indexed(song: Song, state: Int): Download {
+    private fun indexed(song: Song, state: Int, stopReason: Int = Download.STOP_REASON_NONE): Download {
         val request = DownloadRequest.Builder(song.id, android.net.Uri.parse(server.url("/").toString()))
             .setData(kotlinx.serialization.json.Json.encodeToString(Ask.serializer(), Ask(song, 0, "flac")).toByteArray())
             .build()
-        return Download(request, state, 1L, 1L, song.size, Download.STOP_REASON_NONE, Download.FAILURE_REASON_NONE)
+        return Download(request, state, 1L, 1L, song.size, stopReason, Download.FAILURE_REASON_NONE)
+    }
+
+    @Test
+    fun publishingOneCompletionDoesNotVisitTheOtherTenThousandQueueRows() {
+        val index = DefaultDownloadIndex(database, "acct")
+        repeat(10_000) {
+            index.putDownload(indexed(Song(id = "waiting-$it"), Download.STATE_STOPPED, stopReason = 1))
+        }
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val waiting = engine.state.value.active.map { it.song.id }
+        assertEquals(10_000, waiting.size)
+        val gate = gate("s1")
+        run { engine.download(listOf(song("s1"))) }
+        reached(gate)
+        until("one song arriving") { engine.state.value.active.first().song.id == "s1" }
+        var rows = 0
+        engine.onPublicationRow = { rows++ }
+
+        gate.letThrough()
+        until("the finished song published and the queue updated") {
+            val live = engine.state.value
+            live.stateOf("s1") == SongState.Done && live.active.size == 10_000 && live.batchDone == 1
+        }
+        engine.onPublicationRow = null
+        assertEquals(waiting, engine.state.value.active.map { it.song.id })
+        println("P51 one-completion row inspections: $rows")
+        assertTrue("a single completion inspected $rows rows", rows < 64)
     }
 
     @Test

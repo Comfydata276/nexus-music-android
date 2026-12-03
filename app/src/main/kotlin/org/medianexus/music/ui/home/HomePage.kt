@@ -38,6 +38,10 @@ import java.time.LocalTime
 import org.medianexus.music.R
 import org.medianexus.music.net.Album
 import org.medianexus.music.net.AlbumList
+import org.medianexus.music.ui.downloads.DownloadsView
+import org.medianexus.music.ui.downloads.downloadsNow
+import org.medianexus.music.ui.parts.CardData
+import org.medianexus.music.ui.parts.CardKind
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.FailedStrip
 import org.medianexus.music.ui.parts.IconButton
@@ -48,6 +52,7 @@ import org.medianexus.music.ui.parts.Shelf
 import org.medianexus.music.ui.parts.SkeletonRows
 import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.parts.card
+import org.medianexus.music.ui.parts.songCount
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.open
@@ -78,9 +83,17 @@ fun HomePage() {
     // Offline: what is downloaded, first.
     val res = androidx.compose.ui.platform.LocalResources.current
     val likedName = stringResource(R.string.liked_songs)
-    val downloads = if (phone != null) org.medianexus.music.ui.downloads.downloadsNow() else null
-    val downloaded = remember(downloads?.downloaded, downloads?.collections, likedName) {
-        downloads?.let { state -> org.medianexus.music.ui.downloads.DownloadsView.of(state, likedName).let { it.playlists + it.albums } }.orEmpty()
+    val downloads = if (phone != null) downloadsNow() else null
+    val downloaded = remember(downloads?.downloaded, downloads?.collections, likedName, res) {
+        val view = downloads?.let { DownloadsView.of(it, likedName) }
+        if (view == null) emptyList() else object : AbstractList<CardData>() {
+            override val size = view.playlists.size + view.albums.size
+            override fun get(index: Int): CardData {
+                val group = if (index < view.playlists.size) view.playlists[index] else view.albums[index - view.playlists.size]
+                val kind = if (group.list.startsWith("album:")) CardKind.ALBUM else CardKind.PLAYLIST
+                return CardData(kind, group.list, group.title, group.by.ifEmpty { songCount(res, group.songs) }, group.cover)
+            }
+        }
     }
     // "Made for you": worked out off the main thread, so the page never waits for it; the
     // row fills in when it is ready (Windows puts it first of the shelves). Offline, each mix
@@ -123,14 +136,7 @@ fun HomePage() {
                     if (downloaded.isNotEmpty()) item(key = "downloaded", contentType = "shelf") {
                         Shelf(
                             stringResource(R.string.your_downloads),
-                            remember(downloaded, res) {
-                                downloaded.map { group ->
-                                    org.medianexus.music.ui.parts.CardData(
-                                        if (group.list.startsWith("album:")) org.medianexus.music.ui.parts.CardKind.ALBUM else org.medianexus.music.ui.parts.CardKind.PLAYLIST,
-                                        group.list, group.title, group.by.ifEmpty { org.medianexus.music.ui.parts.songCount(res, group.songs) }, group.cover,
-                                    )
-                                }
-                            },
+                            downloaded,
                             onOpen = { card -> ui.open(Route.Downloaded(card.id, card.title)) },
                             onShowAll = { ui.open(Route.Downloads) },
                         )
