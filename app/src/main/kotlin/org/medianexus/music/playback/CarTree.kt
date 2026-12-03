@@ -295,10 +295,13 @@ class CarTree(
 
     /** A playlist's songs and its name: see [first]. */
     private suspend fun playlistSongs(id: String, part: Boolean, phoneOnly: Boolean = false, reach: Reach = reachNow(), again: (Any?) -> Unit): Pair<List<Song>, String> {
-        val page = first(library.playlist(id), part, again, phoneOnly, reach) {
-            DownloadedViews.playlist(downloadsNow(), "playlist:$id")?.takeIf { it.songs.isNotEmpty() }?.let { Playlist(id = id, name = it.list.name, songs = it.songs, songCount = it.songs.size, coverArt = it.list.coverArt) }
-        }
+        val page = first(library.playlist(id), part, again, phoneOnly, reach) { downloadedPlaylist(id) }
         return page?.songs.orEmpty() to page?.name.orEmpty()
+    }
+
+    private fun downloadedPlaylist(id: String): Playlist? {
+        val kept = DownloadedViews.playlist(downloadsNow(), "playlist:$id")?.takeIf { it.songs.isNotEmpty() } ?: return null
+        return Playlist(id = id, name = kept.list.name, songs = kept.songs, songCount = kept.songs.size, coverArt = kept.list.coverArt)
     }
 
     /**
@@ -800,8 +803,12 @@ class CarTree(
         val key = orderKey(list) ?: return false
         val was = synchronized(shownLast) { shownLast[list] } ?: return false
         val songs = when (list) {
-            is ListRef.Playlist -> kept(library.playlist(list.id))?.songs
-                ?: DownloadedViews.playlist(downloadsNow(), key)?.songs
+            is ListRef.Playlist -> {
+                val reach = reachNow()
+                val page = kept(library.playlist(list.id))
+                // Compare against the same local fallback as the open Library folder.
+                if (reach.offline || !reach.sure) localPage(page) { downloadedPlaylist(list.id) }?.songs else page?.songs
+            }
             is ListRef.DownloadedList -> DownloadedViews.playlist(downloadsNow(), key)?.songs
             else -> null
         } ?: return false

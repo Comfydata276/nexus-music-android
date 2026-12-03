@@ -12,6 +12,7 @@ import androidx.media3.session.MediaLibraryService.LibraryParams
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -28,9 +29,11 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
+import org.medianexus.music.core.Note
 import org.medianexus.music.downloads.Asked
 import org.medianexus.music.downloads.Downloaded
 import org.medianexus.music.downloads.DownloadedList
+import org.medianexus.music.downloads.Downloads
 import org.medianexus.music.downloads.InFlight
 import org.medianexus.music.graph
 import org.medianexus.music.library.ListView
@@ -307,6 +310,61 @@ class CarListStartTest {
             oldReply.countDown()
             if (held) InFlight.leave(account.catalogue.dir)
         }
+    }
+
+    @Test
+    fun aDateChangeNotifiesTheOpenLibraryPlaylistShowingDownloadedFallback() {
+        val account = checkNotNull(app.graph.accounts.state.value)
+        val downloads = checkNotNull(account.downloads)
+        val spec = account.library.playlist("p1")
+        val id = "playlist/p1"
+        val a = Song(id = "local-a", title = "First")
+        val b = Song(id = "local-b", title = "Second")
+        app.graph.settings.update { it.copy(offline = true, lists = it.lists - spec.key) }
+        val ready = account.scope.async(Dispatchers.Main.immediate) { downloads.download(emptyList()) }
+        until("downloads ready and offline") { ready.isCompleted && app.graph.watch.offline }
+        runBlocking { ready.await() }
+        for (song in listOf(a, b)) {
+            val file = File(account.catalogue.dir, "${song.id}.flac").apply { writeBytes(byteArrayOf(1)) }
+            account.catalogue.add(Downloaded(song, file.name, file.length(), at = 1, suffix = "flac"))
+        }
+        val obsolete = Playlist(id = "p1", name = "Cached", songs = listOf(Song(id = "obsolete")), songCount = 1)
+        // Keep the old Library page and wait for it to be observed before installing the
+        // newer downloaded wish and remote date notes.
+        val before = account.added.version.value
+        runBlocking { account.pages.put(spec, obsolete) }
+        until("the cached page's dates were observed") { account.added.version.value > before }
+        val list = DownloadedList(spec.key, "Kept", songs = listOf(a.id, b.id))
+        assertTrue(account.catalogue.keep(list))
+
+        fun remoteDates(aTime: Long, bTime: Long, changedAt: Long) {
+            assertTrue(runBlocking(Dispatchers.IO) {
+                account.added.take(mapOf("p1" to mapOf(a.id to Note(listOf(aTime), changedAt), b.id to Note(listOf(bTime), changedAt))))
+            })
+        }
+        remoteDates(aTime = 200, bTime = 100, changedAt = 300)
+        until("the car can see both downloads") {
+            val state = downloads.state.value
+            state.downloaded.keys.containsAll(list.songs) && list in state.collections
+        }
+        // Drain the download notice before subscribing, so the next notice must be for dates.
+        shadowOf(Looper.getMainLooper()).idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
+        settle()
+
+        val changes = mutableListOf<String>()
+        val car = browser(changes)
+        answer(car.subscribe(id, null))
+        until("initial subscription notification") { id in changes }
+        assertEquals(listOf(a.id, b.id), tracks(children(car, id)))
+        changes.clear()
+
+        remoteDates(aTime = 100, bTime = 200, changedAt = 400)
+        until("the open Library playlist did not hear the order change") { id in changes }
+        assertEquals(listOf(b.id, a.id), tracks(children(car, id)))
+        settle()
+        assertEquals(listOf(id), changes.filter { it == id })
+        assertEquals(obsolete, runBlocking { account.pages.kept(spec) })
+        assertEquals(list, account.catalogue.collection(spec.key))
     }
 
     @Test
