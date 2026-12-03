@@ -67,7 +67,10 @@ internal class PhoneLink(
             if (!live) return null
             val full = wire.obj("volume_reading")
             val level = if (full == null) remote?.volume?.toDouble() else full["level"]?.jsonPrimitive?.doubleOrNull
-            return RemoteVolumeKeys.Target(row, (level ?: return null) * 100, full?.text("after"), wire.text("volume_key_answered"))
+            return RemoteVolumeKeys.Target(
+                row, (level ?: return null) * 100, full?.text("after"),
+                wire.text("volume_key_answered"), wire.text("volume_key_failed"),
+            )
         }
 
         val awaitingFull get() = previewSong != null || controlsRemote && remote == null
@@ -509,11 +512,16 @@ internal class PhoneLink(
     }
 
     /** Give a hardware press its wire nonce before the worker queues the absolute request. */
-    fun volumeKey(row: Long, level: Double): String? {
+    fun volumeKey(row: Long, level: Double, dependsOn: String?): String? {
         val current = door ?: return null
         if (target() != row) return null
         val key = nonce()
-        val event = effect("volume_key") { put("row", row); put("to", level); put("key", key) }
+        val event = effect("volume_key") {
+            put("row", row)
+            put("to", level)
+            put("key", key)
+            dependsOn?.let { put("depends_on", it) }
+        }
         return key.takeIf { enqueue(Turn(event, door = current)) }
     }
 

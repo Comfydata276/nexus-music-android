@@ -16,7 +16,7 @@ import org.medianexus.music.nexus.PhoneLink
 class RemoteVolumeKeysTest {
     private fun TestScope.keys(target: () -> RemoteVolumeKeys.Target?, record: (Long, Double) -> Unit): RemoteVolumeKeys {
         var key = 0
-        return RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime }, target) { row, level ->
+        return RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime }, target) { row, level, _ ->
             record(row, level)
             (++key).toString()
         }
@@ -100,6 +100,63 @@ class RemoteVolumeKeysTest {
         advanceTimeBy(500)
         keys.adjust(down, distinctPress = true)
         assertEquals(40 + down, sent.last(), 0.000001)
+    }
+
+    @Test
+    fun the_full_before_a_refusal_is_the_base_for_the_next_press() = runTest {
+        val sent = mutableListOf<Double>()
+        var reported = RemoteVolumeKeys.Target(1, 80.0)
+        val keys = keys({ reported }) { _, level -> sent.add(level) }
+        keys.adjust(down, distinctPress = true)
+        advanceTimeBy(100)
+        reported = RemoteVolumeKeys.Target(1, 40.0)
+        advanceTimeBy(100)
+        reported = PhoneLink.Snapshot(buildJsonObject {
+            put("volume_reading", buildJsonObject { put("level", 0.4) })
+            put("volume_key_failed", "1")
+        }, note = null).volumeForKeys(1)!!
+        keys.adjust(down, distinctPress = true)
+        advanceTimeBy(50)
+        runCurrent()
+        assertEquals(2, sent.size)
+        assertEquals(80 + down, sent.first(), 0.000001)
+        assertEquals(40 + down, sent.last(), 0.000001)
+    }
+
+    @Test
+    fun a_refusal_discards_coalesced_steps_that_used_the_failed_volume_as_base() = runTest {
+        val sent = mutableListOf<Double>()
+        var reported = RemoteVolumeKeys.Target(1, 80.0)
+        val keys = keys({ reported }) { _, level -> sent.add(level) }
+        keys.adjust(down, distinctPress = true)
+        advanceTimeBy(100)
+        keys.adjust(down, distinctPress = true)
+        advanceTimeBy(100)
+        reported = RemoteVolumeKeys.Target(1, 40.0, failed = "1")
+        advanceTimeBy(50)
+        runCurrent()
+        assertEquals(1, sent.size)
+        keys.adjust(down, distinctPress = true)
+        assertEquals(40 + down, sent.last(), 0.000001)
+    }
+
+    @Test
+    fun a_press_rejected_by_the_mailbox_also_releases_the_remembered_level() = runTest {
+        val sent = mutableListOf<Pair<Double, String?>>()
+        var reported = RemoteVolumeKeys.Target(1, 80.0)
+        val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime }, { reported }) { _, level, basedOn ->
+            sent += level to basedOn
+            if (sent.size == 2) null else sent.size.toString()
+        }
+        keys.adjust(down, distinctPress = true)
+        advanceTimeBy(250)
+        keys.adjust(down, distinctPress = true)
+        assertEquals("1", sent.last().second)
+        reported = RemoteVolumeKeys.Target(1, 40.0)
+        advanceTimeBy(250)
+        keys.adjust(down, distinctPress = true)
+        assertEquals(40 + down, sent.last().first, 0.000001)
+        assertNull(sent.last().second)
     }
 
     @Test
