@@ -59,7 +59,8 @@ class CatalogueTest {
 
         val groups = listOf("album:a0", "album:a1", "playlist:evening", "playlist:morning", "liked")
         val operations = listOf("save", "like", "stale", "damaged", "list", "forget", "single", "unsingle",
-            "failed", "clear failures", "remove", "selected", "compact selection", "retain and delete", "clear", "sweep", "reopen")
+            "failed", "clear failures", "remove", "selected", "compact selection", "overlapping selection",
+            "cancel pending", "retain and delete", "clear", "sweep", "reopen")
         repeat(16) {
             for (operation in operations.shuffled(random)) {
                 val id = ids.random(random)
@@ -85,6 +86,49 @@ class CatalogueTest {
                         val wish = checkNotNull(catalogue.prepareSelected(key, selected))
                         assertEquals(Catalogue.SelectedResult.DONE,
                             catalogue.removeSelected(wish, selected, operation == "compact selection", {}, { true }))
+                    }
+                    "overlapping selection" -> {
+                        val (first, second, other) = ids.shuffled(random).take(3)
+                        for (member in listOf(first, second, other)) save(member)
+                        keep("playlist:overlap-a", listOf(first, other))
+                        keep("playlist:overlap-b", listOf(first, second, other))
+                        keep("playlist:unselected", listOf(other))
+                        assertTrue(catalogue.single(listOf(first, other)))
+                        val selected = setOf(first, second)
+                        val wish = checkNotNull(catalogue.prepareSelected(null, selected))
+                        assertEquals(Catalogue.SelectedResult.DONE,
+                            catalogue.removeSelected(wish, selected, random.nextBoolean(), {}, {
+                                check("remove selected files before installing the wishes")
+                                true
+                            }))
+                        assertFalse(catalogue.has(first))
+                        assertFalse(catalogue.has(second))
+                        assertTrue(catalogue.has(other))
+                        assertEquals(null, catalogue.collection("playlist:overlap-a"))
+                        assertEquals(null, catalogue.collection("playlist:overlap-b"))
+                        assertNotNull(catalogue.collection("playlist:unselected"))
+                        assertFalse(first in catalogue.state.value.singles)
+                        assertTrue(other in catalogue.state.value.singles)
+                    }
+                    "cancel pending" -> {
+                        save(id)
+                        val pending = "pending-$serial"
+                        keep("playlist:cancel-a", listOf(pending, id))
+                        keep("playlist:cancel-b", listOf(id, pending, id))
+                        assertTrue(catalogue.single(listOf(id, pending)))
+                        catalogue.withdrawPending(listOf(id, pending)) { waiting ->
+                            assertEquals(listOf(pending), waiting)
+                            for (wish in catalogue.state.value.collections) {
+                                if (wish.songs.any(waiting::contains)) {
+                                    assertTrue(catalogue.forget(wish.key))
+                                    check("Cancel withdraws ${wish.key}")
+                                }
+                            }
+                            assertTrue(catalogue.unsingle(waiting))
+                        }
+                        assertTrue(catalogue.has(id))
+                        assertTrue(id in catalogue.state.value.singles)
+                        assertFalse(pending in catalogue.state.value.singles)
                     }
                     "retain and delete" -> {
                         val (a, b, c) = ids.shuffled(random).take(3)
