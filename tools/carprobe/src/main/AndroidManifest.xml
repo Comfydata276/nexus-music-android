@@ -9,6 +9,10 @@
     </queries>
 
     <application android:label="Car probe (test tool)">
+        <activity
+            android:name=".BrowseActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <!-- A stand-in for Android Auto's car connection provider, which the car library's
              CarConnection asks whether the phone is projecting to a car. The emulator has no
              real Android Auto; walks set the answer with `adb shell content call`. See

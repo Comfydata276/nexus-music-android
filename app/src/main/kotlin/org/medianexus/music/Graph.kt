@@ -112,6 +112,14 @@ class Graph(
         chosen.trySend(Tapped(did, (session.state.value as? SessionState.SignedIn)?.account?.key.orEmpty()))
     }
 
+    /** A browse choice returns its folder only after the order has had its turn on disk. */
+    internal suspend fun chooseAndWait(did: org.medianexus.music.sync.Chosen.Did.Sort, owner: AccountGraph) {
+        if (accounts.state.value !== owner) return
+        val reached = kotlinx.coroutines.CompletableDeferred<Unit>()
+        chosen.send(Tapped(did, owner.account.key, reached))
+        reached.await()
+    }
+
     /** Waits until everything tapped so far has been carried out (an account is not taken
      *  on with the one before's taps still on their way). */
     private suspend fun choicesSettled() {

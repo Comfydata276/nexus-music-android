@@ -89,7 +89,7 @@ class CarOfflineTest {
         val songs = tree().children(CarNode.DownloadedAlbum("al-1"))!!
         assertEquals(listOf("Play all", "Shuffle", "Song 2", "Song 4"), songs.map { it.title })
         // The playlist downloaded whole, in its own order, only what arrived.
-        assertEquals(listOf("Play all", "Shuffle", "Song 4"), tree().children(CarNode.DownloadedList("playlist:p1"))!!.map { it.title })
+        assertEquals(listOf("Order: Custom order", "Play all", "Shuffle", "Song 4"), tree().children(CarNode.DownloadedList("playlist:p1"))!!.map { it.title })
         // Every song, the most lately downloaded first.
         assertEquals(listOf("Play all", "Shuffle", "Song 4", "Song 2"), tree().children(CarNode.DownloadedSongs)!!.map { it.title })
         // A song chosen there plays that list, from it, under a name of its own.

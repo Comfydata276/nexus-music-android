@@ -32,6 +32,8 @@ sealed interface CarNode {
     /** "Play all", at the top of a list of songs: plays the whole list in its order, however
      *  long it is and however it is shown in ranges. */
     data class PlayAll(val list: ListRef) : CarNode
+    data class Order(val list: ListRef) : CarNode
+    data class OrderChoice(val list: ListRef, val ticket: String, val sort: Int) : CarNode
     /** Albums in one of the orders the server gives in a single answer: "newest" (recently
      *  added), "recent" (recently played) or "frequent" (most played). */
     data class AlbumsBy(val kind: String) : CarNode
@@ -111,6 +113,8 @@ object CarIds {
         is CarNode.Track -> "track/${node.index}/${escape(node.songId)}/" + list(node.list)
         is CarNode.Shuffle -> "shuffle/" + list(node.list)
         is CarNode.PlayAll -> "play/" + list(node.list)
+        is CarNode.Order -> "order/" + list(node.list)
+        is CarNode.OrderChoice -> "order-choice/${node.ticket}/${node.sort}/" + list(node.list)
         is CarNode.AlbumsBy -> "albums-by/${escape(node.kind)}"
         // The folder it is part of comes last, as it is written on its own.
         is CarNode.Part -> "part/${node.from}/${node.to}/${format(node.parent)}"
@@ -161,11 +165,18 @@ object CarIds {
                 val to = parts[2].toIntOrNull()?.takeIf { it > from } ?: return null
                 // Only a folder has parts, and a part is not itself split by name.
                 val parent = parse(raw.drop(3).joinToString("/")) ?: return null
-                if (parent is CarNode.Part || parent is CarNode.Track || parent is CarNode.Shuffle || parent is CarNode.PlayAll || parent == CarNode.Root) return null
+                if (parent is CarNode.Part || parent is CarNode.Track || parent is CarNode.Shuffle || parent is CarNode.PlayAll ||
+                    parent is CarNode.Order || parent is CarNode.OrderChoice || parent == CarNode.Root) return null
                 CarNode.Part(parent, from, to)
             }
             parts[0] == "shuffle" && parts.size >= 2 -> CarNode.Shuffle(listOf(parts.drop(1)) ?: return null)
             parts[0] == "play" && parts.size >= 2 -> CarNode.PlayAll(listOf(parts.drop(1)) ?: return null)
+            parts[0] == "order" && parts.size >= 2 -> CarNode.Order(listOf(parts.drop(1)) ?: return null)
+            parts[0] == "order-choice" && parts.size >= 4 -> {
+                val ticket = parts[1].takeIf { it.length == 36 } ?: return null
+                val sort = parts[2].toIntOrNull()?.takeIf { it in 0 until org.medianexus.music.library.ListView.SORTS } ?: return null
+                CarNode.OrderChoice(listOf(parts.drop(3)) ?: return null, ticket, sort)
+            }
             parts.size == 1 -> when (parts[0]) {
                 "home" -> CarNode.Home
                 "playlists" -> CarNode.Playlists

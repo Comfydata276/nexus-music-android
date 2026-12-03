@@ -114,8 +114,8 @@ class CarColdTest {
         // Playlists: the downloaded one is listed, though the server's list of playlists
         // isn't on the phone.
         assertEquals(listOf("Mix"), fromThePhone { titles(tree.children(CarNode.Playlists)) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 4"), fromThePhone { titles(tree.children(CarNode.Playlist("p1"))) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 2"), fromThePhone { titles(tree.children(CarNode.Liked)) })
+        assertEquals(listOf("Order: Custom order", "Play all", "Shuffle", "Song 4"), fromThePhone { titles(tree.children(CarNode.Playlist("p1"))) })
+        assertEquals(listOf("Order: Default order", "Play all", "Shuffle", "Song 2"), fromThePhone { titles(tree.children(CarNode.Liked)) })
         // Library.
         // (Radio is there offline too, and empty: the folders stay where they were.)
         assertEquals(listOf("Albums", "Artists", "Genres", "Radio"), fromThePhone { titles(tree.children(CarNode.Library)) })
@@ -143,7 +143,7 @@ class CarColdTest {
     fun offlineChoosingSearchingAndASpokenRequestNeverAskTheServer() {
         val tree = tree()
         // A song chosen from the playlist plays the playlist, as it is on the phone.
-        val row = fromThePhone { tree.children(CarNode.Playlist("p1")) }!![2]
+        val row = fromThePhone { tree.children(CarNode.Playlist("p1")) }!!.single { it.song != null }
         val chosen = fromThePhone { tree.play(CarIds.parse(row.id) as CarNode.Track) }!!
         assertEquals("playlist:p1", chosen.source)
         assertTrue(chosen.songs.any { it.id == "s4" })
@@ -171,8 +171,8 @@ class CarColdTest {
         val tree = tree()
         // Listed, and not empty when opened: what is downloaded of each, from the downloads.
         assertEquals(listOf("Play all", "Shuffle", "Song 2", "Song 4"), fromThePhone { titles(tree.children(CarNode.Album("al-1"))) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 4"), fromThePhone { titles(tree.children(CarNode.Playlist("p1"))) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 2"), fromThePhone { titles(tree.children(CarNode.Liked)) })
+        assertEquals(listOf("Order: Custom order", "Play all", "Shuffle", "Song 4"), fromThePhone { titles(tree.children(CarNode.Playlist("p1"))) })
+        assertEquals(listOf("Order: Default order", "Play all", "Shuffle", "Song 2"), fromThePhone { titles(tree.children(CarNode.Liked)) })
         assertTrue("Liked songs" in fromThePhone { titles(tree.children(CarNode.Home)) })
     }
 
@@ -184,8 +184,8 @@ class CarColdTest {
         unsure = true
         val tree = tree()
         assertEquals(listOf("Mix"), atOnce { titles(tree.children(CarNode.Playlists)) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 4"), atOnce { titles(tree.children(CarNode.Playlist("p1"))) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 2"), atOnce { titles(tree.children(CarNode.Liked)) })
+        assertEquals(listOf("Order: Custom order", "Play all", "Shuffle", "Song 4"), atOnce { titles(tree.children(CarNode.Playlist("p1"))) })
+        assertEquals(listOf("Order: Default order", "Play all", "Shuffle", "Song 2"), atOnce { titles(tree.children(CarNode.Liked)) })
         assertEquals(listOf("Play all", "Shuffle", "Song 2", "Song 4"), atOnce { titles(tree.children(CarNode.Album("al-1"))) })
         assertEquals(listOf("Songs", "Liked songs", "Mix", "First Light"), atOnce { titles(tree.children(CarNode.Downloads)) })
         assertTrue(atOnce { tree.search("song 4") }.any { it.title == "Song 4" })
@@ -370,8 +370,8 @@ class CarColdTest {
         // (Offline they already gave way; while it wasn't known whether the server was
         // there, the old page was shown: a folder of songs none of which would play.)
         assertEquals(listOf("Play all", "Shuffle", "Song 2", "Song 4"), atOnce { titles(tree.children(CarNode.Album("al-1"))) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 4"), atOnce { titles(tree.children(CarNode.Playlist("p1"))) })
-        assertEquals(listOf("Play all", "Shuffle", "Song 2"), atOnce { titles(tree.children(CarNode.Liked)) })
+        assertEquals(listOf("Order: Custom order", "Play all", "Shuffle", "Song 4"), atOnce { titles(tree.children(CarNode.Playlist("p1"))) })
+        assertEquals(listOf("Order: Default order", "Play all", "Shuffle", "Song 2"), atOnce { titles(tree.children(CarNode.Liked)) })
         // A song chosen there plays, from the phone.
         val row = atOnce { tree.children(CarNode.Album("al-1")) }!!.first { it.title == "Song 4" }
         assertEquals("s4", atOnce { tree.play(CarIds.parse(row.id) as CarNode.Track) }!!.let { it.songs[it.start].id })

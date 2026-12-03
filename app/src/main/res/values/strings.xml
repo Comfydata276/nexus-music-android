@@ -562,6 +562,8 @@
     <string name="find_in_list">Find in this list</string>
     <string name="sort_by">Sort by</string>
     <string name="sort_named">Sort: %1$s</string>
+    <string name="car_order">Order: %1$s</string>
+    <string name="car_order_current">Current</string>
     <string name="sort_custom">Custom order</string>
     <string name="sort_default">Default order</string>
     <string name="sort_title">Title</string>

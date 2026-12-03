@@ -147,6 +147,73 @@ class CarOrderTest {
     }
 
     @Test
+    fun anOrdinaryOrderFolderShowsThePhoneChoicesAndMarksTheCurrentOrder() = runBlocking {
+        val folder = CarNode.Playlist("p9")
+        prefs["playlist:p9"] = ListPrefs(sort = ListView.TITLE, descending = true, sortChosen = true)
+        val row = tree.children(folder)!!.first()
+        assertEquals("Order: by title, Z to A", row.title)
+        assertTrue(row.browsable && !row.playable && row.actions.isEmpty())
+        val choices = tree.children(checkNotNull(CarIds.parse(row.id)))!!
+        assertEquals(listOf("Custom order", "Title", "Artist", "Album", "Duration", "Date added"), choices.map { it.title })
+        assertEquals(listOf("Title"), choices.filter { it.subtitle == "Current" }.map { it.title })
+        assertTrue(choices.all { it.browsable && !it.playable && it.actions.isEmpty() })
+    }
+
+    @Test
+    fun theOrderRowIsOutsideTheSongCountAndEveryWayOfPlayingThePlaylist() = runBlocking {
+        library.pages.put(library.playlists(), listOf(playlist("p9", 9)))
+        val list = ListRef.Playlist("p9")
+        val children = tree.children(CarNode.Playlist("p9"))!!
+        val row = children.first()
+        assertTrue(row.title.startsWith("Order: "))
+        assertEquals(9, children.count { it.song != null })
+        assertTrue(children.single { CarIds.parse(it.id) is CarNode.PlayAll }.subtitle.startsWith("9 songs"))
+        val rows = children.mapNotNull { CarIds.parse(it.id) as? CarNode.Track }
+        val ids = rows.map { it.songId }
+        assertEquals(ids, tree.inOrder(list)!!.songs.map { it.id })
+        assertEquals(ids, tree.shuffled(list)!!.songs.map { it.id })
+        assertEquals(ids, tree.play(rows[3])!!.songs.map { it.id })
+        val voice = VoiceRequest(query = "List p9", focus = VoiceRequest.Focus.PLAYLIST, playlist = "List p9")
+        assertEquals(ids, tree.forVoice(voice)!!.songs.map { it.id })
+    }
+
+    @Test
+    fun anOpenOrderMenuIsRefreshedWithItsPlaylistAndRanges() = runBlocking {
+        val folder = CarNode.Playlist("p2000")
+        val menu = "order/playlist/p2000"
+        val range = tree.children(folder)!!.first { CarIds.parse(it.id) is CarNode.Part }.id
+        prefs["playlist:p2000"] = ListPrefs(sort = ListView.DURATION, sortChosen = true)
+        val asked = listOf(menu, "playlist/p2000", range, "order/playlist/p9")
+        val told = tree.reordered(asked, "playlist:p2000")
+        assertTrue(told.containsAll(asked.take(3)))
+        assertTrue(asked.last() !in told)
+        assertEquals("Order: shortest first", tree.children(folder)!!.first().title)
+        val choices = tree.children(checkNotNull(CarIds.parse(menu)))!!
+        assertEquals(listOf("Duration"), choices.filter { it.subtitle == "Current" }.map { it.title })
+    }
+
+    @Test
+    fun aChoiceUsesThePhoneSortOnceAndAnOvertakenMenuCannotChangeIt() = runBlocking {
+        val key = "playlist:p9"
+        val menu = CarNode.Order(ListRef.Playlist("p9"))
+        suspend fun choice(sort: Int): CarNode.OrderChoice =
+            tree.children(menu)!!.map { CarIds.parse(it.id) as CarNode.OrderChoice }.single { it.sort == sort }
+        val title = choice(ListView.TITLE)
+        assertEquals(title, choice(ListView.TITLE))
+        assertEquals(key to ListView(ListView.TITLE), tree.takeOrder(title))
+        assertNull(tree.takeOrder(title))
+
+        prefs[key] = ListPrefs(sort = ListView.TITLE, sortChosen = true)
+        val reverse = choice(ListView.TITLE)
+        assertEquals(key to ListView(ListView.TITLE, descending = true), tree.takeOrder(reverse))
+
+        val beforePhoneSort = choice(ListView.ARTIST)
+        prefs[key] = ListPrefs(sort = ListView.ALBUM, sortChosen = true)
+        assertNull(tree.takeOrder(beforePhoneSort))
+        assertEquals(key to ListView(ListView.ARTIST), tree.takeOrder(choice(ListView.ARTIST)))
+    }
+
+    @Test
     fun theOwners223SongsAreOneFolderInOrderAndATappedSongPlaysTheListFromItInThatOrder() = runBlocking {
         val list = playlist("p223", 223).songs
         val key = "playlist:p223"
@@ -323,14 +390,15 @@ class CarOrderTest {
     @Test
     fun playAllSaysTheOrderTheListIsIn() = runBlocking {
         val key = "playlist:p9"
+        suspend fun playAll() = tree.children(CarNode.Playlist("p9"))!!.single { CarIds.parse(it.id) is CarNode.PlayAll }
         prefs.remove(key)
-        assertEquals("9 songs, newest first", tree.children(CarNode.Playlist("p9"))!!.first().subtitle)
+        assertEquals("9 songs, newest first", playAll().subtitle)
         prefs[key] = ListPrefs(sort = ListView.TITLE, descending = true, sortChosen = true)
-        assertEquals("9 songs, by title, Z to A", tree.children(CarNode.Playlist("p9"))!!.first().subtitle)
+        assertEquals("9 songs, by title, Z to A", playAll().subtitle)
         prefs[key] = ListPrefs(sort = ListView.OWN, sortChosen = true)
-        assertEquals("9 songs, Custom order", tree.children(CarNode.Playlist("p9"))!!.first().subtitle)
+        assertEquals("9 songs, Custom order", playAll().subtitle)
         // "Shuffle", and an album's "Play all", as they were.
-        assertEquals("9 songs", tree.children(CarNode.Playlist("p9"))!![1].subtitle)
+        assertEquals("9 songs", tree.children(CarNode.Playlist("p9"))!!.single { CarIds.parse(it.id) is CarNode.Shuffle }.subtitle)
         assertEquals("5 songs", tree.children(CarNode.Album("al-1"))!!.first().subtitle)
     }
 

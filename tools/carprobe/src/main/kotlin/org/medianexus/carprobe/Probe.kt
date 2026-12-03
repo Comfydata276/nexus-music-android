@@ -328,7 +328,7 @@ class Probe : Instrumentation() {
             node.ms = ms
             nodes += node
             if (node.depth < maxDepth) {
-                kids?.filter { it.isBrowsable && it.mediaId != null }?.forEach {
+                kids?.filter { it.isBrowsable && it.mediaId?.startsWith("order-choice/") == false }?.forEach {
                     pending += Node(it, it.mediaId!!, node.depth + 1, node.path + "/" + (it.description.title ?: "?"))
                 }
             }
@@ -1026,7 +1026,7 @@ class Probe : Instrumentation() {
             opened++
             val songs = kids.filter { it.isPlayable && !it.isBrowsable }
             if (songs.size >= 4) pick = songs[1]
-            if (depth < 4) kids.filter { it.isBrowsable && it.mediaId != null }.forEach { pending += it.mediaId!! to depth + 1 }
+            if (depth < 4) kids.filter { it.isBrowsable && it.mediaId?.startsWith("order-choice/") == false }.forEach { pending += it.mediaId!! to depth + 1 }
         }
         if (pick == null) {
             record("outsider.play", "SKIP", "Starts something playing", "no folder of four or more songs was found")

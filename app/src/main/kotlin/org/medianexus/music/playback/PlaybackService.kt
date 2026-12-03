@@ -311,6 +311,10 @@ class PlaybackService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         graph = applicationContext.graph
+        val orderName = { view: org.medianexus.music.library.ListView, custom: Boolean ->
+            val own = org.medianexus.music.ui.lists.sortWord(org.medianexus.music.library.ListView.OWN, custom)
+            getString(org.medianexus.music.ui.lists.orderWords(view, own))
+        }
         words = CarWords(
             home = getString(R.string.tab_home),
             playlists = getString(R.string.playlists),
@@ -335,9 +339,12 @@ class PlaybackService : MediaLibraryService() {
             mixTitle = { org.medianexus.music.ui.mixes.MixText.title(resources, it) },
             mixAbout = { org.medianexus.music.ui.mixes.MixText.about(resources, it) },
             // The phone's own words for the order (its sort control's: FindAndSort).
+            orderName = orderName,
+            orderRow = { getString(R.string.car_order, it) },
+            sortName = { sort, custom -> getString(org.medianexus.music.ui.lists.sortWord(sort, custom)) },
+            currentOrder = getString(R.string.car_order_current),
             inOrder = { count, view, custom ->
-                val own = org.medianexus.music.ui.lists.sortWord(org.medianexus.music.library.ListView.OWN, custom)
-                getString(R.string.songs_in_order, resources.getQuantityString(R.plurals.song_count, count, count), getString(org.medianexus.music.ui.lists.orderWords(view, own)))
+                getString(R.string.songs_in_order, resources.getQuantityString(R.plurals.song_count, count, count), orderName(view, custom))
             },
         )
 
@@ -3052,8 +3059,18 @@ class PlaybackService : MediaLibraryService() {
 
         private fun children(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
             answer({ LibraryResult.ofError(signedOut()) }) { era ->
-                val node = CarIds.parse(parentId) ?: return@answer LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
+                val requested = CarIds.parse(parentId) ?: return@answer LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
                 try {
+                    val node = if (requested is CarNode.OrderChoice) {
+                        val target = era.tree.orderedFolder(requested.list) ?: return@answer LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
+                        if (!Access.mayCustom(callerOf(session, browser), CarTree.ORDER_OWN)) {
+                            return@answer LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED)
+                        }
+                        fromTree(era) { it.takeOrder(requested) }?.let { (key, view) ->
+                            graph.chooseAndWait(org.medianexus.music.sync.Chosen.Did.Sort(key, view.sort, view.descending), era.account)
+                        }
+                        target
+                    } else requested
                     // Made into what the car is sent off the main thread too: two hundred
                     // entries are two hundred bundles.
                     val items = fromTree(era) { tree ->
