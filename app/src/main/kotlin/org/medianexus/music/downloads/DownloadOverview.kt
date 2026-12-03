@@ -143,28 +143,29 @@ internal class DownloadOverviewIndex {
     private var playlistCards = RankedTree<GroupOrder, DownloadedGroup>()
     private var bytes = 0L
 
+    private var indexedSongs: SongMap<Downloaded>? = null
+    private var indexedLists = emptyList<DownloadedList>()
+    private var projection = DownloadOverview(emptyList(), emptyList(), emptyList(), 0L)
+
     fun update(
-        before: Catalogue.Snapshot,
         songs: SongMap<Downloaded>,
         lists: List<DownloadedList>,
         changed: Collection<String>,
     ): DownloadOverview {
-        val newWishes = before.overview == null || before.collections !== lists
-        if (newWishes) replaceWishes(lists, songs)
-        if (songs.isEmpty()) {
-            albums = HashMap()
-            newest = RankedTree()
-            albumCards = RankedTree()
-            playlistCards = RankedTree()
-            // Reset counts inside retained wishes and their membership lists as well.
-            if (!newWishes && before.songs.isNotEmpty()) replaceWishes(lists, songs)
-            bytes = 0L
+        val prior = indexedSongs
+        val newWishes = indexedLists !== lists
+        if (prior === songs && !newWishes) return projection
+
+        if (prior == null || !songs.sharesPositionsWith(prior) || (songs.isEmpty() && prior.isNotEmpty())) {
+            // A new map may assign different positions even to songs whose entries survived.
+            // All the ranked keys and their counts need to come from that same map.
+            rebuild(songs, lists)
         } else {
-            val touched = if (before.overview == null) songs.keys else changed
-            for (id in touched) {
-                val was = before.songs[id]
+            if (newWishes) replaceWishes(lists, songs)
+            for (id in changed) {
+                val was = prior[id]
                 val now = songs[id]
-                val oldPlace = (before.songs as? SongMap<Downloaded>)?.orderOf(id)
+                val oldPlace = prior.orderOf(id)
                 val place = songs.orderOf(id)
                 if (was === now && oldPlace == place) continue
                 if (was != null && oldPlace != null) remove(was, oldPlace)
@@ -179,7 +180,20 @@ internal class DownloadOverviewIndex {
                 }
             }
         }
-        return DownloadOverview(newest.asList(), albumCards.asList(), playlistCards.asList(), bytes)
+        indexedSongs = songs
+        indexedLists = lists
+        projection = DownloadOverview(newest.asList(), albumCards.asList(), playlistCards.asList(), bytes)
+        return projection
+    }
+
+    private fun rebuild(songs: SongMap<Downloaded>, lists: List<DownloadedList>) {
+        albums = HashMap()
+        wishes = emptyMap()
+        newest = RankedTree()
+        albumCards = RankedTree()
+        bytes = 0L
+        replaceWishes(lists, songs)
+        for ((id, song) in songs) put(song, checkNotNull(songs.orderOf(id)))
     }
 
     private fun put(entry: Downloaded, placed: Long) {

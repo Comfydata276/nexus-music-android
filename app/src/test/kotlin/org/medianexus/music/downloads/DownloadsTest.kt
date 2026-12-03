@@ -2202,6 +2202,40 @@ class DownloadsTest {
     }
 
     @Test
+    fun aDeletionAfterRemoveAllKeepsOnlyTheRemainingSongInThePhoneAndCarProjection() {
+        reach.value = Reach(manual = true)
+        val a = savedForRemoval("s1")
+        val b = savedForRemoval("s2")
+        val c = savedForRemoval("s3")
+        assertEquals(b.albumId, c.albumId)
+        val kept = list("playlist:p1", listOf(b, c))
+        val engine = downloads()
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(b, c), kept) })
+
+        InFlight.enter(catalogue.dir)
+        val clearing = scope.async { engine.removeAll() }
+        try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(b, c), kept) })
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        assertTrue(run { clearing.await() })
+        assertEquals(setOf(b.id, c.id), catalogue.state.value.ids)
+
+        val removed = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        engine.remove(listOf(b.id)) { removed.complete(it) }
+        assertTrue(run { removed.await() })
+        until("the removal reached the display") { engine.shown.value.downloaded.keys == setOf(c.id) }
+
+        val view = org.medianexus.music.ui.downloads.DownloadsView.of(engine.shown.value, "Liked songs")
+        assertEquals(listOf(c.id), view.songs.map { it.id })
+        assertEquals(1, view.albums.single().songs)
+        assertEquals(listOf(c.id), DownloadedViews.songs(engine.shown.value).map { it.id })
+        assertFalse(catalogue.has(a.id))
+    }
+
+    @Test
     fun removeAllCancelsACoverStillWaitingForTheWifiAnswer() {
         settings.value = Settings(downloadWifiOnly = true)
         network.value = mobileData

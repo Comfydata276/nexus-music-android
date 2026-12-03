@@ -1,13 +1,16 @@
 package org.medianexus.music.downloads
 
 import java.io.File
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.medianexus.music.net.Song
+import org.medianexus.music.ui.downloads.DownloadsView
 
 /** The catalogue: the mark that a download is whole, as it survives the app being stopped
  *  at any moment. */
@@ -17,6 +20,99 @@ class CatalogueTest {
     private fun entry(dir: File, id: String): Downloaded {
         File(dir, "$id.flac").writeBytes(ByteArray(3))
         return Downloaded(Song(id = id, title = id.uppercase()), "$id.flac", 3, at = 1, suffix = "flac")
+    }
+
+    @Test
+    fun displayIndexMatchesAFullProjectionAfterEveryCatalogueOperation() {
+        val dir = folder.newFolder()
+        val random = Random(5102)
+        val ids = List(12) { "s$it" }
+        var catalogue = Catalogue(dir, compactAfter = 7)
+        var reader = catalogue.observeChanges()
+        var serial = 0
+        var step = 0
+
+        fun check(operation: String, saved: Catalogue.Snapshot = catalogue.state.value) {
+            val raw = DownloadsState(downloaded = saved.songs, collections = saved.collections)
+            val incremental = raw.copy(overview = checkNotNull(saved.overview))
+            assertEquals("After $operation at step $step", DownloadsView.of(raw, "Liked songs"), DownloadsView.of(incremental, "Liked songs"))
+            assertEquals("Car song order after $operation at step $step", DownloadedViews.songs(raw), DownloadedViews.songs(incremental))
+            step++
+        }
+
+        fun save(id: String, album: String = "a${random.nextInt(3)}") {
+            val file = File(dir, "$id-${serial++}.flac")
+            file.writeBytes(ByteArray(random.nextInt(1, 16)))
+            val song = Song(
+                id = id, title = "Track ${random.nextInt(5)}", albumId = album, album = "Shared album name",
+                track = random.nextInt(4), discNumber = random.nextInt(2),
+                coverArt = if (random.nextBoolean()) "cover-$id" else "",
+            )
+            assertTrue(catalogue.add(Downloaded(song, file.name, file.length(), random.nextLong(4), "flac")))
+            check("save $id")
+        }
+
+        fun keep(key: String, members: List<String>) {
+            assertTrue(catalogue.keep(DownloadedList(key, "Evening ${random.nextInt(3)}", songs = members)))
+            check("keep $key")
+        }
+
+        val groups = listOf("album:a0", "album:a1", "playlist:evening", "playlist:morning", "liked")
+        val operations = listOf("save", "like", "stale", "damaged", "list", "forget", "single", "unsingle",
+            "failed", "clear failures", "remove", "selected", "compact selection", "retain and delete", "clear", "sweep", "reopen")
+        repeat(16) {
+            for (operation in operations.shuffled(random)) {
+                val id = ids.random(random)
+                val key = groups.random(random)
+                val members = List(random.nextInt(2, 8)) { ids.random(random) }
+                when (operation) {
+                    "save" -> repeat(3) { save(ids.random(random)) }
+                    "like" -> catalogue.reliked(members.associateWith { "2026-11-30T09:00:00Z" })
+                    "stale" -> catalogue.entry(id)?.let(catalogue::stale)
+                    "damaged" -> catalogue.fileOf(id)?.let { file ->
+                        file.writeBytes(ByteArray(0))
+                        assertNotNull(catalogue.dropIfNotWhole(id))
+                    }
+                    "list" -> keep(key, members)
+                    "forget" -> assertTrue(catalogue.forget(key))
+                    "single" -> assertTrue(catalogue.single(members))
+                    "unsingle" -> assertTrue(catalogue.unsingle(members))
+                    "failed" -> catalogue.failed(Failed(Song(id = id), "Transfer failed"))
+                    "clear failures" -> catalogue.clearFailures(members)
+                    "remove" -> catalogue.remove(members)
+                    "selected", "compact selection" -> {
+                        val selected = members.toSet()
+                        val wish = checkNotNull(catalogue.prepareSelected(key, selected))
+                        assertEquals(Catalogue.SelectedResult.DONE,
+                            catalogue.removeSelected(wish, selected, operation == "compact selection", {}, { true }))
+                    }
+                    "retain and delete" -> {
+                        val (a, b, c) = ids.shuffled(random).take(3)
+                        save(a)
+                        save(b, "a1")
+                        save(c, "a1")
+                        keep("playlist:retained", listOf(b, c, b))
+                        assertTrue(catalogue.single(listOf(c)))
+                        check("keep individual song")
+                        assertTrue(catalogue.clear(setOf(b, c), setOf("playlist:retained"), setOf(c)))
+                        check("clear preserving $b and $c")
+                        assertEquals(setOf(b), catalogue.remove(listOf(b)))
+                    }
+                    "clear" -> assertTrue(catalogue.clear())
+                    "sweep" -> catalogue.sweep(members.toSet())
+                    "reopen" -> {
+                        check("coalesced", catalogue.takeChanges(reader).snapshot)
+                        catalogue.stopObserving(reader)
+                        catalogue = Catalogue(dir, compactAfter = 7)
+                        reader = catalogue.observeChanges()
+                    }
+                }
+                check(operation)
+                if (random.nextInt(9) == 0) check("coalesced", catalogue.takeChanges(reader).snapshot)
+            }
+        }
+        check("final coalesced", catalogue.takeChanges(reader).snapshot)
+        catalogue.stopObserving(reader)
     }
 
     @Test

@@ -189,15 +189,16 @@ internal class SongMap<V : Any> private constructor(
     private val byId: RankedTree<String, OrderedEntry<V>>,
     private val ordered: RankedTree<Long, OrderedEntry<V>>,
     private val nextOrder: Long,
+    private val orderSpace: Any,
 ) : AbstractMap<String, V>() {
-    constructor() : this(RankedTree(), RankedTree(), 0)
+    constructor() : this(RankedTree(), RankedTree(), 0, Any())
 
     companion object {
         fun <V : Any> from(entries: Map<String, V>): SongMap<V> {
             val ordered = entries.entries.mapIndexed { index, (id, value) -> OrderedEntry(id, value, index.toLong()) }
             val byId = RankedTree.fromSorted(ordered.sortedBy { it.key }.map { it.key to it })
             val byPlace = RankedTree.fromSorted(ordered.map { it.order to it })
-            return SongMap(byId, byPlace, ordered.size.toLong())
+            return SongMap(byId, byPlace, ordered.size.toLong(), Any())
         }
     }
 
@@ -221,18 +222,21 @@ internal class SongMap<V : Any> private constructor(
     override fun containsKey(key: String) = byId[key] != null
     fun orderOf(id: String): Long? = byId[id]?.order
 
+    /** Positions from another version can be compared only within the same map history. */
+    fun sharesPositionsWith(other: SongMap<*>): Boolean = orderSpace === other.orderSpace
+
     fun put(id: String, value: V): SongMap<V> {
         val was = byId[id]
         if (was?.value == value) return this
         val position = was?.order ?: nextOrder
         val entry = OrderedEntry(id, value, position)
         val after = if (was == null) nextOrder + 1 else nextOrder
-        return SongMap(byId.put(id, entry), ordered.put(position, entry), after)
+        return SongMap(byId.put(id, entry), ordered.put(position, entry), after, orderSpace)
     }
 
     fun remove(id: String): SongMap<V> {
         val was = byId[id] ?: return this
-        return SongMap(byId.remove(id), ordered.remove(was.order), nextOrder)
+        return SongMap(byId.remove(id), ordered.remove(was.order), nextOrder, orderSpace)
     }
 
     val reversedValues: List<V> = object : AbstractList<V>(), SongRows<V> {

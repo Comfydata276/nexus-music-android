@@ -37,7 +37,7 @@ class DownloadOverviewTest {
                 )
                 songs.remove(id).put(id, Downloaded(song, "$id.mp3", random.nextLong(20), random.nextLong(4), "mp3"))
             }
-            val groups = index.update(before, songs, wishes, listOf(id))
+            val groups = index.update(songs, wishes, listOf(id))
             before = Catalogue.Snapshot(songs, wishes, overview = groups)
             assertEquals("projection at $step", view(before.copy(overview = null)), view(before))
             assertEquals("previous snapshot at $step", oldExpected, view(old))
