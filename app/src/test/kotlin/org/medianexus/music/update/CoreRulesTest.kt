@@ -73,6 +73,12 @@ class CoreRulesTest {
     }
 
     @Test
+    fun AndroidsInclusiveVersionCodeCeilingComesThroughJni() {
+        assertEquals(2_100_000_000L, github.versionCode(Version(2100, 0, 0)))
+        assertNull(github.versionCode(Version(2100, 0, 1)))
+    }
+
+    @Test
     fun a_stand_in_changes_the_origins_and_nothing_else() {
         val site = "https://10.0.2.2:5742"
         val standIn = CoreRules(StandIn("https://10.0.2.2:5741", site, listOf("https://10.0.2.2:5743")))
