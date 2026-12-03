@@ -420,6 +420,7 @@ class Graph(
             },
         )
         nexus = made
+        network.watchDefaultRoute(scope, made::liveRouteChanged)
         made.start()
         if (liveVisibility != null && playingForLive != null) {
             scope.launch {
@@ -435,15 +436,6 @@ class Graph(
                 }
             }
             scope.launch { accounts.state.collect { made.sharingWaitingChanged() } }
-        }
-        scope.launch {
-            var previous: Long? = null
-            network.defaultRoute.collect { route ->
-                val old = previous
-                previous = route
-                // Arrivals and losses also have their own network event.
-                if (old != null && route != null && old != route) made.liveRouteChanged()
-            }
         }
         scope.launch {
             if (!requestsUpgrade.run()) diagnostics.note("Earlier Requests cleanup will be retried.")

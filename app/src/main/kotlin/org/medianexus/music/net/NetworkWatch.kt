@@ -4,6 +4,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,18 +35,36 @@ class NetworkWatch(context: Context, private val followDefaultRoute: Boolean = f
     val state: StateFlow<NetworkNow> = now.asStateFlow()
     private val route = MutableStateFlow<Long?>(null)
     internal val defaultRoute: StateFlow<Long?> = route.asStateFlow()
+    private var sawDefaultRoute = false
+    private val routeChanged = AtomicReference<(() -> Unit)?>(null)
+
+    internal fun watchDefaultRoute(scope: CoroutineScope, changed: () -> Unit) {
+        routeChanged.set(changed)
+        scope.coroutineContext[Job]?.invokeOnCompletion { routeChanged.compareAndSet(changed, null) }
+    }
 
     /** Called when a network arrives after there was none (or another one takes over). */
     @Volatile var onBack: () -> Unit = {}
 
     init {
         runCatching {
-            if (followDefaultRoute) route.value = connectivity?.activeNetwork?.networkHandle
+            if (followDefaultRoute) {
+                route.value = connectivity?.activeNetwork?.networkHandle
+                sawDefaultRoute = route.value != null
+            }
             connectivity?.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val was = now.value
                     now.value = connectivity.getNetworkCapabilities(network)?.let(::of) ?: was.copy(connected = true)
-                    if (followDefaultRoute) route.value = network.networkHandle
+                    if (followDefaultRoute) {
+                        val handle = network.networkHandle
+                        val changed = sawDefaultRoute && route.value != handle
+                        route.value = handle
+                        sawDefaultRoute = true
+                        // Publish the boundary before onBack can tell the account it is up.
+                        // The state flows may skip the lost route or the disconnected state.
+                        if (changed) routeChanged.get()?.invoke()
+                    }
                     if (!was.connected) onBack()
                 }
 
