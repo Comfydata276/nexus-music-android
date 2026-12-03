@@ -94,6 +94,8 @@ internal class LiveDriver(
     private val sameSession: (AppScope) -> Boolean = { true },
     private val pausedServiceExited: () -> Unit = {},
     private val peerPauseChanged: () -> Unit = {},
+    private val reportReceipt: (JsonObject) -> Unit = event,
+    private val beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
 ) {
     private val wakeTimer = WakeTimer(worker, now, heldBack)
     private val reader = executor("nexus-live-reader", 1)
@@ -476,8 +478,10 @@ internal class LiveDriver(
     }
 
     private fun handBack(kind: String, permit: JsonObject) {
+        val receipt = hostEvent(kind) { put("permit", permit) }
+        beforeReportReceiptForTests?.invoke(receipt)
         try {
-            worker.execute { event(hostEvent(kind) { put("permit", permit) }) }
+            worker.execute { reportReceipt(receipt) }
         } catch (_: RejectedExecutionException) {
         }
     }
@@ -661,6 +665,13 @@ internal class LiveDriver(
     /** Called from the closer even if the worker is still finishing an ordinary account write. */
     fun cancelSocket() {
         active?.line?.cancel()
+    }
+
+    /** Socket cancellation unblocks I/O. Keep the account executor available
+     * until the writer has queued the outcome of every transport attempt. */
+    fun finishReportWrites() {
+        writer.shutdown()
+        writer.awaitTermination(Long.MAX_VALUE, SECONDS)
     }
 
     fun stop() {

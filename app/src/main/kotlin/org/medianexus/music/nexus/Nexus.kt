@@ -84,6 +84,8 @@ class Nexus internal constructor(
     /** A line for Diagnostics' own log, kept on this phone (P44: the backstop's count). */
     private val noteLocal: (String) -> Unit = {},
     peerPauseChanged: () -> Unit = {},
+    beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
+    private val lineEventForTests: ((JsonObject) -> Unit)? = null,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -208,6 +210,8 @@ class Nexus internal constructor(
             sameSession = { scope -> featureSession.value?.scope?.sameSession(scope) == true },
             pausedServiceExited = { configureLive() },
             peerPauseChanged = peerPauseChanged,
+            reportReceipt = ::tellReportReceipt,
+            beforeReportReceiptForTests = beforeReportReceiptForTests,
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -557,12 +561,24 @@ class Nexus internal constructor(
 
     private fun lineNow(): Long = elapsed().also { lineAt = it }
 
-    private fun tellLine(event: JsonObject) {
-        if (machine == 0L || stopped.get() || criticalKeepFailed) return
+    private fun tellLine(event: JsonObject) = deliverLine(event, reportReceipt = false)
+
+    /** The permit names the attempt that physically finished. Core can still
+     * accept that receipt when new account input is fenced. */
+    private fun tellReportReceipt(event: JsonObject) = deliverLine(event, reportReceipt = true)
+
+    private fun deliverLine(event: JsonObject, reportReceipt: Boolean) {
+        if (machine == 0L || !reportReceipt && (stopped.get() || criticalKeepFailed)) return
         linkReduction {
             val out = Core.nexusLineEvent(machine, event, lineNow(), given())
+            lineEventForTests?.invoke(event)
             phoneLink?.ingress(out)
-            applyOut(out, false, false)
+            if (!stopped.get() && !criticalKeepFailed) {
+                applyOut(out, false, false)
+            } else {
+                // Receive any cancellations, without starting new work past the fence.
+                (out["line"] as? JsonObject)?.let { live?.receive(it, lineAt) }
+            }
         }
     }
 
@@ -715,6 +731,7 @@ class Nexus internal constructor(
         phoneLink?.shut()
         val closer = {
             live?.cancelSocket()
+            if (oneHostLine) quiet { live?.finishReportWrites() }
             quiet {
                 worker.submit {
                     live?.stop()

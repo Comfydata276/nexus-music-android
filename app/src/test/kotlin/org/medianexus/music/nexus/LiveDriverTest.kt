@@ -1,6 +1,7 @@
 package org.medianexus.music.nexus
 
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -52,6 +53,10 @@ class LiveDriverTest {
     private val failNextHello = java.util.concurrent.atomic.AtomicBoolean()
     private val splitFailure = java.util.concurrent.atomic.AtomicInteger()
     private val failedHellos = LinkedBlockingQueue<Long>()
+    private val failKeep = java.util.concurrent.atomic.AtomicBoolean()
+    private val keepFailed = CountDownLatch(1)
+    private val writtenToCore = LinkedBlockingQueue<JsonObject>()
+    private val receiptGate = AtomicReference<ReceiptGate?>()
     @Volatile private var offlineMode = false
     private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
     /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
@@ -1082,6 +1087,85 @@ class LiveDriverTest {
     }
 
     @Test
+    fun aCompletedReportReachesCoreAfterALaterKeepFails() {
+        val (gate, permit) = startReportPausedAfterWriting()
+        try {
+            val normal = checkNotNull(backend.answer)
+            backend.answer = { request ->
+                if (request.url.encodedPath == "/nexus/api/change-password") {
+                    val reply = Core.nexusStandIn(buildJsonObject {
+                        put("kind", "password_changed")
+                        put("backend", BackendStandIn.BACKEND_ID)
+                    })
+                    val oldChange = """"change":1"""
+                    val newChange = """"change":2"""
+                    val body = reply.bytes.decodeToString().replace(oldChange, newChange)
+                    assertTrue(body.contains(newChange))
+                    MockResponse.Builder().code(reply.status).body(body).build()
+                } else normal(request)
+            }
+            failKeep.set(true)
+            driver.press(buildJsonObject {
+                put("change_password", buildJsonObject {
+                    put("current", "a made-up test password")
+                    put("new", "Another made-up password")
+                    put("again", "Another made-up password")
+                })
+            })
+            assertTrue("the account keep did not fail", keepFailed.await(5, TimeUnit.SECONDS))
+            gate.release.countDown()
+            assertTrue("the written permit was lost at the keep fence", sawReceipt(permit))
+        } finally {
+            gate.release.countDown()
+        }
+    }
+
+    @Test
+    fun aCompletedReportReachesCoreWhenStopComesBeforeItsReceipt() {
+        val (gate, permit) = startReportPausedAfterWriting()
+        val blocked = CountDownLatch(1)
+        val unblock = CountDownLatch(1)
+        try {
+            driver.workers.first().execute {
+                blocked.countDown()
+                unblock.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(blocked.await(5, TimeUnit.SECONDS))
+            driver.stop()
+            gate.release.countDown()
+            unblock.countDown()
+            assertTrue("the written permit was lost during teardown", sawReceipt(permit))
+        } finally {
+            gate.release.countDown()
+            unblock.countDown()
+        }
+    }
+
+    private fun sawReceipt(permit: JsonObject): Boolean {
+        val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (true) {
+            val event = writtenToCore.poll((limit - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+                ?: return false
+            if (event == permit) return true
+        }
+    }
+
+    private fun startReportPausedAfterWriting(): Pair<ReceiptGate, JsonObject> {
+        val gate = ReceiptGate()
+        judging = true
+        uses.set(LiveUse(foreground = true, playing = true, steering = false, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        state("ready")
+        // Wait for the ordinary quiet report's receipt so the held sink belongs to this act.
+        checkNotNull(writtenToCore.poll(5, TimeUnit.SECONDS)) { "no quiet report receipt" }
+        receiptGate.set(gate)
+        driver.hostReport(report(77, sounding = true))
+        assertEquals(77L, sound { it.long("act") == 77L }.second.long("act"))
+        return gate to checkNotNull(gate.permits.poll(5, TimeUnit.SECONDS)) { "the write did not complete" }
+    }
+
+    @Test
     fun oneHostReportsEveryCompletedWriteWithItsExactPermit() {
         val worker = Executors.newSingleThreadScheduledExecutor()
         val delivered = LinkedBlockingQueue<JsonObject>()
@@ -1351,14 +1435,20 @@ class LiveDriverTest {
 
     private fun make(enabled: Boolean, oneHost: Boolean = false) {
         val box = object : SecretBox {
-            override fun seal(plain: ByteArray) = plain
+            override fun seal(plain: ByteArray): ByteArray {
+                if (failKeep.get()) throw java.io.IOException("test keep failed")
+                return plain
+            }
             override fun open(sealed: ByteArray) = sealed
         }
         driver = Nexus(
             kept = NexusKept(File(root, "signin"), File(root, "device"), box),
             side = object : Nexus.Side {
                 override fun handLogin(music: KeptMusic, account: KeptAccount?, generation: String) {}
-                override fun notKept() = error("The fake sign-in could not be kept")
+                override fun notKept() {
+                    if (!failKeep.get()) error("The fake sign-in could not be kept")
+                    keepFailed.countDown()
+                }
                 override fun refused(count: String, generation: String) {}
                 override fun musicForgotten(account: KeptAccount?, leaveOffline: Boolean) {}
                 override fun inside(host: String): Boolean? = null
@@ -1371,8 +1461,24 @@ class LiveDriverTest {
             liveUse = if (enabled) uses::get else null,
             elapsed = ::elapsed,
             oneHostLine = oneHost,
+            beforeReportReceiptForTests = { event ->
+                val permit = (event["host"] as? JsonObject)?.get("written")?.jsonObject?.get("permit")?.jsonObject
+                if (permit != null) receiptGate.getAndSet(null)?.let { gate ->
+                    gate.permits.add(permit)
+                    check(gate.release.await(5, TimeUnit.SECONDS)) { "test did not release the completed receipt" }
+                }
+            },
+            lineEventForTests = { event ->
+                (event["host"] as? JsonObject)?.get("written")?.jsonObject
+                    ?.get("permit")?.jsonObject?.let(writtenToCore::add)
+            },
         )
         driver.start()
+    }
+
+    private class ReceiptGate {
+        val permits = LinkedBlockingQueue<JsonObject>()
+        val release = CountDownLatch(1)
     }
 
     private companion object {
