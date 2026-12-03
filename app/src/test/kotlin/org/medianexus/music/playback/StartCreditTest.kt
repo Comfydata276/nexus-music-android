@@ -83,7 +83,16 @@ class StartCreditTest {
         // (The car plays a list in the order chosen for it on the phone, since P37: never
         // chosen, newest first, which with no dates here is a3 first. These tests are about
         // a start's timing and tickets, so p1 is in its own order, a0 first, as they expect.)
-        app.graph.choose(org.medianexus.music.sync.Chosen.Did.Sort("playlist:p1", org.medianexus.music.library.ListView.OWN, false))
+        val order = org.medianexus.music.library.ListView.OWN
+        val graph = app.graph
+        kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.withTimeout(30_000) {
+                graph.chooseAndWait(org.medianexus.music.sync.Chosen.Did.Sort("playlist:p1", order, false),
+                    checkNotNull(graph.accounts.state.value))
+            }
+        }
+        val saved = checkNotNull(graph.settings.value.lists["playlist:p1"])
+        assertEquals(order to true, saved.sort to saved.sortChosen)
         shadowOf(app.packageManager).installPackage(PackageInfo().apply {
             packageName = "com.example.car"
             applicationInfo = ApplicationInfo().apply { packageName = "com.example.car"; uid = 10123 }
