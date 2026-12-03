@@ -325,6 +325,7 @@
     <string name="still_downloaded_elsewhere">Its songs stay downloaded: something else you\'ve downloaded has them</string>
     <string name="download_removed">Download removed</string>
     <string name="downloads_removed">Downloads removed</string>
+    <string name="removing_downloads">Removing downloads…</string>
     <string name="couldnt_remove_all_downloads">Some downloads couldn\'t be removed. Try again.</string>
     <string name="couldnt_change_downloads">Nothing was removed: the phone wouldn\'t save the change. Try again.</string>
     <string name="couldnt_cancel_downloads">Nothing was cancelled: the phone wouldn\'t save the change. Try again.</string>

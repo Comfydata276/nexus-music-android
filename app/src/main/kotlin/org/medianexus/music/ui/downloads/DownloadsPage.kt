@@ -138,7 +138,7 @@ fun DownloadsContent(titled: Boolean) {
                 inline = inline,
                 // While anything is on its way, the batch, and the button cancels it all (as
                 // Windows' button does on its Downloads page).
-                download = if (!state.busy) null else DownloadButton(1, state.batchDone + state.batchFailed, state.batchTotal, state.progress) {
+                download = if (!state.busy || state.removing) null else DownloadButton(1, state.batchDone + state.batchFailed, state.batchTotal, state.progress) {
                     ui.askCancelAllDownloads()
                 },
             )
@@ -165,7 +165,7 @@ fun DownloadsContent(titled: Boolean) {
             Held.ANDROID -> res.getString(R.string.waiting_for_android)
             Held.NOTHING -> null
         }
-        if (state.busy) {
+        if (state.busy && !state.removing) {
             item(key = "busy", contentType = "heading") {
                 Column(Modifier.fillMaxWidth()) {
                     ListHeading(stringResource(R.string.downloading_now), action = stringResource(R.string.cancel_all), onAction = {
@@ -237,7 +237,7 @@ fun DownloadsContent(titled: Boolean) {
             }
         }
         when {
-            view.songs.isEmpty() && !state.busy && state.failed.isEmpty() -> item(key = "empty", contentType = "empty") {
+            !state.removing && view.songs.isEmpty() && !state.busy && state.failed.isEmpty() -> item(key = "empty", contentType = "empty") {
                 Box(Modifier.fillMaxWidth().heightIn(min = 280.dp)) {
                     PageStatus(PageState.Empty(stringResource(R.string.nothing_downloaded), stringResource(R.string.downloads_empty), R.drawable.ic_download))
                 }
@@ -331,6 +331,7 @@ private fun rowOf(song: Song) = TrackRowData(song.id, song.title, song.artistLab
 
 /** "12 songs, 340 MB, and 3 more on their way" (Windows' summary line). */
 internal fun summary(res: android.content.res.Resources, state: DownloadsState): String {
+    if (state.removing) return res.getString(R.string.removing_downloads)
     val count = state.downloaded.size
     val base = if (count == 0) res.getString(R.string.nothing_downloaded) else res.getQuantityString(R.plurals.downloads_summary, count, count, Downloads.sizeLabel(state.bytes))
     val waiting = state.active.size

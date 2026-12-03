@@ -648,11 +648,12 @@ class AccountGraph(
         mustConvert = { song -> undecodable(song.id) || catalogue.convertsFor(song.id, song.size) },
     )
 
+    /** Lyrics kept on the phone, fetched ahead, and kept with the downloads (see LyricsBook). */
+    val lyrics = org.medianexus.music.lyrics.LyricsBook(File(account.dirs.cache, "lyrics"), File(account.dirs.data, "lyrics"), { api.lyrics(it) }, scope, io,
+        offline = { reach.value.offline }, isDownloaded = catalogue::has)
+
     /** The account's downloads; null where nothing of Android is to hand (tests). */
     val downloads: Downloads? = wiring?.downloads?.invoke(this)
-
-    /** Lyrics kept on the phone, fetched ahead, and kept with the downloads (see LyricsBook). */
-    val lyrics = org.medianexus.music.lyrics.LyricsBook(File(account.dirs.cache, "lyrics"), File(account.dirs.data, "lyrics"), { api.lyrics(it) }, scope, io, offline = { reach.value.offline })
 
     init {
         library.likedShown = likes::songsOf

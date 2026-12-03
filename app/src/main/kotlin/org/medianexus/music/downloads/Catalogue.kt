@@ -357,14 +357,14 @@ class Catalogue(
 
     /** These songs were asked for by themselves: each keeps its file while that stands,
      *  whatever list it is also in. */
-    fun single(ids: Collection<String>) = synchronized(lock) {
+    fun single(ids: Collection<String>): Boolean = synchronized(lock) {
         val was = lists[SINGLES]?.songs.orEmpty()
         val now = (was + ids).distinct()
-        if (now.size != was.size) {
-            lists[SINGLES] = DownloadedList(SINGLES, songs = now)
-            writeLists()
-            publish(browseChanged = false)
-        }
+        if (now.size == was.size) return@synchronized true
+        val next = LinkedHashMap(lists).apply { put(SINGLES, DownloadedList(SINGLES, songs = now)) }
+        if (!writeWishes(next, "the songs were not saved")) return@synchronized false
+        publish(browseChanged = false)
+        true
     }
 
     /**
@@ -460,6 +460,43 @@ class Catalogue(
         }
     }
 
+    /** A large group changes the existing snapshot once, then gives back its files. */
+    internal fun removeMany(ids: Set<String>): Boolean = synchronized(lock) {
+        val entries = ids.mapNotNull(songs::get)
+        if (entries.isNotEmpty()) {
+            val was = LinkedHashMap(songs)
+            songs.keys.removeAll(ids)
+            try {
+                compact()
+            } catch (_: IOException) {
+                songs.clear()
+                songs.putAll(was)
+                note("downloads: the group's removal could not be written")
+                return@synchronized false
+            }
+        }
+        val failed = failures.keys.removeAll(ids)
+        if (failed) writeFailures()
+        if (entries.isNotEmpty() || failed) publish(removedSongs = entries.isNotEmpty())
+        var gone = true
+        for (entry in entries) {
+            val file = File(dir, entry.file)
+            if (!file.delete() && file.exists()) gone = false
+        }
+        gone
+    }
+
+    internal fun removeParts(ids: Set<String>, pending: Set<String>): Boolean = synchronized(lock) {
+        val stems = ids.mapTo(HashSet(), SongFetch::stem)
+        pending.map(SongFetch::stem).forEach(stems::remove)
+        val files = dir.listFiles() ?: return@synchronized false
+        var gone = true
+        for (file in files) {
+            if (SongFetch.stemOfPart(file.name) in stems && !file.delete() && file.exists()) gone = false
+        }
+        gone
+    }
+
     /**
      * This download needs a fresh copy (see [Downloaded.stale]): said on the disk, so that it
      * is still so after the app is next started. Only if it is still the download that failed
@@ -509,44 +546,71 @@ class Catalogue(
      * Unmarked first, as ever: the empty list is written whole and the log emptied before a
      * file is deleted. If that can't be written, nothing is deleted, and false is returned.
      */
-    fun clear(): Boolean = synchronized(lock) {
-        val was = songs.values.toList()
-        songs.clear()
+    fun clear(
+        keptIds: Set<String> = emptySet(),
+        keptLists: Set<String> = emptySet(),
+        keptSingles: Set<String> = emptySet(),
+        pendingIds: Set<String> = emptySet(),
+    ): Boolean = synchronized(lock) {
+        val wishes = LinkedHashMap<String, DownloadedList>()
+        for ((key, list) in lists) {
+            if (key in keptLists && key != SINGLES) wishes[key] = list
+            if (key == SINGLES) {
+                val wanted = list.songs.filter { it in keptSingles }
+                if (wanted.isNotEmpty()) wishes[key] = list.copy(songs = wanted)
+            }
+        }
+        if (wishes != lists && !writeWishes(wishes)) return@synchronized false
+        val was = LinkedHashMap(songs)
+        songs.keys.retainAll(keptIds)
         try {
             compact()
         } catch (_: IOException) {
-            was.forEach { songs[it.song.id] = it }
+            songs.clear()
+            songs.putAll(was)
+            publish()
             note("downloads: they couldn't all be removed (the list couldn't be written)")
             return@synchronized false
         }
-        // The list before this one names every download just removed: it must not be there
-        // to be read back if this one ever can't be.
-        File(dir, BACKUP_FILE).delete()
-        lists.clear()
         failures.clear()
-        File(dir, LISTS_FILE).delete()
-        File(dir, FAILED_FILE).delete()
-        runCatching { syncDirOrFail(dir) }
-        fun sweep() = dir.listFiles()?.forEach { file ->
-            if (file.isDirectory) {
-                file.deleteRecursively()
-            } else if (file.name !in KEPT_THROUGH_A_CLEAR && !(file.name.startsWith(".") && file.name.endsWith(".tmp"))) {
-                file.delete()
+        val names = songs.values.mapTo(HashSet<String>()) { it.file } + KEPT_THROUGH_A_CLEAR +
+            if (lists.isEmpty()) emptySet() else setOf(LISTS_FILE)
+        val parts = pendingIds.mapTo(HashSet(), SongFetch::stem)
+        val covers = namedCovers()
+        fun extras(): List<File>? {
+            val files = dir.listFiles() ?: return null
+            return buildList {
+                for (file in files) {
+                    when {
+                        (file.name in names || SongFetch.stemOfPart(file.name) in parts) && file.isFile -> Unit
+                        file.name == "covers" && covers.isNotEmpty() && file.isDirectory -> {
+                            val pinned = file.listFiles() ?: return null
+                            pinned.filterTo(this) { it.name !in covers }
+                        }
+                        else -> add(file)
+                    }
+                }
             }
         }
-        sweep()
-        // **Looked at afterwards, not taken on trust**: what is still in the folder that
-        // should have gone (a file that would not delete; one that landed as the others
-        // went) is tried once more, and if any of it is still there, that is said, and the
-        // answer is no. What the person was told the downloads take must have been given back.
-        var left = leftAfterClear()
-        if (left.isNotEmpty()) {
-            sweep()
-            left = leftAfterClear()
+        // The old snapshot may still name these files. The new one and its empty log are
+        // durable before any unlink, so an interrupted sweep leaves only unmarked extras.
+        var left = extras()
+        repeat(2) {
+            if (left?.isEmpty() != true) {
+                left?.forEach { if (!it.delete() && it.isDirectory) it.deleteRecursively() }
+                left = extras()
+            }
         }
-        publish(removedSongs = was.isNotEmpty())
-        if (left.isNotEmpty()) note("downloads: ${left.size} of the files in the downloads' folder could not be removed")
-        left.isEmpty()
+        val done = left?.isEmpty() == true && org.medianexus.music.store.syncDir(dir)
+        publish(removedSongs = was.size != songs.size)
+        if (!done) note("downloads: some files in the downloads' folder could not be removed")
+        done
+    }
+
+    /** Basenames of the pinned covers used by the catalogue now. */
+    private fun namedCovers(): Set<String> = buildSet {
+        songs.values.mapNotNullTo(this) { org.medianexus.music.store.CoverStore.fileName(it.song.coverArt) }
+        lists.values.mapNotNullTo(this) { org.medianexus.music.store.CoverStore.fileName(it.coverArt) }
     }
 
     internal fun hasRemovableFiles(): Boolean = synchronized(lock) {
@@ -701,8 +765,6 @@ class Catalogue(
         }
         logged = 0
     }
-
-    private fun writeLists() = write(LISTS_FILE, ListSerializer(DownloadedList.serializer()), lists.values.toList(), durable = true)
 
     private fun writeFailures() = write(FAILED_FILE, ListSerializer(Failed.serializer()), failures.values.toList(), durable = false)
 

@@ -573,6 +573,7 @@ class Graph(
         note = { diagnostics.note(it) },
         network = network.state,
         unmeteredRoutes = unmetered,
+        removeLyricsExcept = account.lyrics::retainDownloaded,
     ).also { downloads -> downloads.reachedFailed = { watch.check() } }
 
     /** A list downloaded whole, as the server has it now, with its songs. */
@@ -767,6 +768,7 @@ class Graph(
                     account.scope.launch {
                         var busy = false
                         downloads.state.collect { state ->
+                            if (state.removing) return@collect
                             if (busy && !state.batchInProgress && state.settled && state.batchTotal > 0) batchEnded(context, state)
                             busy = state.batchInProgress
                         }

@@ -17,6 +17,10 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.exoplayer.offline.DefaultDownloadIndex
+import androidx.media3.exoplayer.offline.Download
+import androidx.media3.exoplayer.offline.DownloadManager
+import androidx.media3.exoplayer.offline.DownloadRequest
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -1989,6 +1993,117 @@ class DownloadsTest {
         // And after the app is started again: nothing comes back, nothing is fetched.
         val again = Catalogue(catalogue.dir)
         assertTrue(again.state.value.ids.isEmpty() && again.state.value.collections.isEmpty() && again.wanting.isEmpty())
+    }
+
+    private fun savedForRemoval(id: String): Song {
+        val song = song(id, size = 4)
+        val file = File(catalogue.dir, "$id.flac").apply { writeBytes(ByteArray(4)) }
+        catalogue.add(Downloaded(song, file.name, file.length(), 1, "flac"))
+        return song
+    }
+
+    private fun indexed(song: Song, state: Int): Download {
+        val request = DownloadRequest.Builder(song.id, android.net.Uri.parse(server.url("/").toString()))
+            .setData(kotlinx.serialization.json.Json.encodeToString(Ask.serializer(), Ask(song, 0, "flac")).toByteArray())
+            .build()
+        return Download(request, state, 1L, 1L, song.size, Download.STOP_REASON_NONE, Download.FAILURE_REASON_NONE)
+    }
+
+    @Test
+    fun removingAQueueDoesNotPublishOneFullQueueSnapshotPerSong() {
+        reach.value = Reach(manual = true)
+        val count = 128
+        val index = DefaultDownloadIndex(database, "acct")
+        repeat(count) { index.putDownload(indexed(Song(id = "queued-$it"), Download.STATE_QUEUED)) }
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        assertEquals(count, engine.state.value.active.size)
+        val manager = Downloads::class.java.getDeclaredField("manager").apply { isAccessible = true }.get(engine) as DownloadManager
+        var handedOut = 0L
+        manager.addListener(object : DownloadManager.Listener {
+            override fun onDownloadChanged(manager: DownloadManager, download: Download, finalException: Exception?) {
+                handedOut += manager.currentDownloads.size
+            }
+
+            override fun onDownloadRemoved(manager: DownloadManager, download: Download) {
+                handedOut += manager.currentDownloads.size
+            }
+        })
+        assertTrue(run { engine.removeAll() })
+        assertTrue("Media3 handed out $handedOut queue entries while removing $count songs", handedOut <= 4L * count)
+        index.getDownloads().use { assertEquals(0, it.count) }
+    }
+
+    @Test
+    fun removeAllReportsFailureBeforeClearingUnderAWriter() {
+        val song = savedForRemoval("s1")
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        // A worker unwinding in this folder need not be in the current manager's queue.
+        InFlight.enter(catalogue.dir)
+        try {
+            val answer = scope.async { engine.removeAll() }
+            until("Remove all answered with a writer still registered") {
+                shadowOf(Looper.getMainLooper()).idleFor(125, TimeUnit.MILLISECONDS)
+                answer.isCompleted
+            }
+            @Suppress("OPT_IN_USAGE")
+            assertFalse(answer.getCompleted())
+            assertTrue(catalogue.fileOf(song.id)?.isFile == true)
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        assertTrue(run { engine.removeAll() })
+    }
+
+    @Test
+    fun retryAfterInterruptedRemovalClearsTheCatalogueFilesAndIndex() {
+        val song = savedForRemoval("s1")
+        val index = DefaultDownloadIndex(database, "acct")
+        index.putDownload(indexed(song, Download.STATE_COMPLETED))
+        val cover = File(catalogue.dir, "covers/al-1.640").apply { parentFile?.mkdirs(); writeBytes(ByteArray(4)) }
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        val death = object : Error("Process stopped after writing the catalogue") {}
+        CrashPoints.at = { if (it == "compact-emptied") throw death }
+        try {
+            assertTrue(runCatching { run { engine.removeAll() } }.exceptionOrNull() === death)
+        } finally {
+            CrashPoints.at = null
+        }
+        engine.release()
+        idle()
+        catalogue = Catalogue(catalogue.dir)
+        val restarted = downloads()
+        assertTrue(run { restarted.removeAll() })
+        assertEquals(emptySet<String>(), catalogue.state.value.ids)
+        assertFalse(cover.exists())
+        index.getDownloads().use { assertEquals("a removed song is still in Media3 after the retry", 0, it.count) }
+    }
+
+    @Test
+    fun aLaterDownloadKeepsItsExistingOfflineFileThroughRemoveAll() {
+        reach.value = Reach(manual = true)
+        val song = savedForRemoval("s1")
+        val other = savedForRemoval("s2")
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        InFlight.enter(catalogue.dir)
+        val removing = scope.async { engine.removeAll() }
+        val keeping = scope.async { engine.download(listOf(song), own = true) }
+        try {
+            until("a download asked for during removal was accepted") { keeping.isCompleted }
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        until("Remove all finished") { removing.isCompleted }
+        @Suppress("OPT_IN_USAGE")
+        assertEquals(Asked.AlreadyDownloaded, keeping.getCompleted())
+        @Suppress("OPT_IN_USAGE")
+        assertTrue(removing.getCompleted())
+        assertTrue(catalogue.fileOf(song.id)?.isFile == true)
+        assertTrue(song.id in Catalogue(catalogue.dir).state.value.singles)
+        assertFalse(catalogue.has(other.id))
     }
 
     // ---- What the screens' grouping is made from (offline hardening 2, item 7) -----------------
