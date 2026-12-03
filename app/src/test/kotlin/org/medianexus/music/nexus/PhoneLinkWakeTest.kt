@@ -209,6 +209,41 @@ class PhoneLinkWakeTest {
         assertEquals(listOf("refused: A" to "wren", "refused: B" to "wren", "refused: C" to "gannet"), refused)
     }
 
+    @Test
+    fun scopedRefusalsUseOnlyTheCurrentAccountGeneration() = runTest {
+        val said = mutableListOf<String>()
+        val refused = mutableListOf<Pair<String, String?>>()
+        val backend = "01".repeat(16)
+        val link = PhoneLink(backgroundScope, { true }, { said += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { _, _ ->
+                kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), """
+                    {"effects":[
+                       {"scoped_refusal":{"generation":5,"say":"Older notice.","refusal":"older"}},
+                       {"scoped_refusal":{"generation":6,"say":"Pocket is busy.","refusal":"Pocket: busy"}}
+                    ]}
+                """.trimIndent())
+            }, refused = { line, person -> refused += line to person })
+        val ready = """{"ready":{"line":{"account_generation":6,"line_generation":2},"ready":{"places":[]}}}"""
+        fun accountOutput(session: String, effect: String = ""): JsonObject =
+            kotlinx.serialization.json.Json.decodeFromString(JsonObject.serializer(), """
+                {"is_signing_in":false,$session"line":{"effects":[$effect]},"link_ready":true}
+            """.trimIndent())
+
+        link.open(1, {}, {})
+        link.ingress(accountOutput("""
+            "app_session":{"scope":{"backend":"$backend","account":7,"generation":6}},
+        """.trimIndent(), ready))
+        runCurrent()
+        link.ingress(wire(""))
+        runCurrent()
+        link.ingress(accountOutput(""))
+        runCurrent()
+        val person = Folders.personOf(KeptAccount("", backend, "7"))
+        assertEquals(listOf("Pocket is busy.", "Pocket is busy."), said)
+        assertEquals(listOf("Pocket: busy" to person, "Pocket: busy" to person), refused)
+    }
+
     /** P44: a bridge that leaves its wake due at its own turn, turn after turn (a deadline core
      *  let pass and does not move on), is driven once at once and then every 250 ms, counted:
      *  never a spin of turns on the bridge's lock. Before, every 1 ms. */

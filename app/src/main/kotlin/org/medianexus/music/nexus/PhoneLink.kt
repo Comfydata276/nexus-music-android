@@ -304,6 +304,7 @@ internal class PhoneLink(
      *  makes is that account's, whoever is signed in when it arrives (P43 review, 1). Set at a
      *  sign-in; a change of account goes through [retireAccount]. */
     @Volatile private var owner: String? = null
+    @Volatile private var refusalScope: AppScope? = null
 
     fun accountIs(person: String?) {
         owner = person
@@ -312,6 +313,7 @@ internal class PhoneLink(
     fun shut() {
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
         door = null
+        refusalScope = null
         detaching.set(null)
         authority = null
         lineAway = false
@@ -396,6 +398,11 @@ internal class PhoneLink(
     }
 
     fun ingress(out: JsonObject) {
+        // A complete account outcome can change the scope before Ready wakes
+        // the link worker. Permit-only outcomes have no account session.
+        if ("is_signing_in" in out) {
+            refusalScope = out.obj("app_session")?.obj("scope")?.let(::AppScope)
+        }
         var closedActiveLine = false
         val line = out.obj("line")
         for (entry in (line?.get("effects") as? JsonArray).orEmpty()) {
@@ -920,8 +927,16 @@ internal class PhoneLink(
                 val side = oldSide ?: return@let
                 scope.launch(Dispatchers.Main) { if (side === player) side.handedOn(owner) }
             }
-            effect.text("refusal")?.let { line -> refused(line, owner) }
-            effect.text("say")?.let {
+            val scoped = effect.obj("scoped_refusal")
+            val notice = scoped ?: effect
+            val noticeOwner = if (scoped == null) owner else {
+                val current = refusalScope ?: continue
+                val generation = current.wire["generation"] ?: continue
+                if (generation != scoped["generation"]) continue
+                current.person ?: continue
+            }
+            notice.text("refusal")?.let { line -> refused(line, noticeOwner) }
+            notice.text("say")?.let {
                 note = it
                 speak(it)
                 said = true
