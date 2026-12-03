@@ -36,6 +36,14 @@ object AppCommands {
     /** No entry: entry numbers start at 1. */
     const val NONE = -1L
 
+    const val CLEAR_REVISION = "clear_revision"
+    const val CLEAR_ENTRY = "clear_entry"
+
+    /** The segment the screen described still belongs to this queue and playing occurrence. */
+    internal fun clearMatches(queue: Queue, args: Bundle): Boolean =
+        args.getLong(CLEAR_REVISION, NONE) == queue.revision &&
+            args.getLong(CLEAR_ENTRY, NONE) == queue.currentUid()
+
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false; encodeDefaults = false }
     private val songs = ListSerializer(Song.serializer())
 

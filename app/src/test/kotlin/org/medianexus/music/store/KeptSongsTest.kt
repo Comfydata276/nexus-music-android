@@ -28,6 +28,22 @@ class KeptSongsTest {
     private fun span(key: String, megabytes: Int, playedAt: Long) = CacheSpan(key, 0, megabytes * megabyte, playedAt, File("/kept/$key"))
 
     @Test
+    fun anExplicitClearEvictsWhatIsKeptWithoutChangingTheLimit() {
+        val went = mutableListOf<String>()
+        val evictor = LimitEvictor(removed = { went += it }) { 10 * megabyte }
+        val removed = mutableListOf<String>()
+        val cache = cacheFor(evictor, removed)
+        evictor.onSpanAdded(cache, span("first", 3, 1))
+        evictor.onSpanAdded(cache, span("second", 4, 2))
+        evictor.trim(cache, 0)
+        assertEquals(listOf("first", "second"), removed)
+        assertEquals(removed, went)
+        assertEquals(0L, evictor.kept)
+        evictor.onSpanAdded(cache, span("new", 2, 3))
+        assertEquals(2 * megabyte, evictor.kept)
+    }
+
+    @Test
     fun loweringTheLimitFreesTheSpaceAtOnce() {
         var limit = 200 * megabyte
         val evictor = LimitEvictor { limit }

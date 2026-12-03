@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.player
 
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.ask
 import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -195,7 +197,31 @@ private fun QueueList() {
     }
 
     fun clear(queued: Boolean) {
-        if (!steering) player.clear(queued) else shownRemote?.let { player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), it.handle) }
+        val captured = if (steering) shownRemote ?: return else null
+        val expected = captured?.queue ?: upNext
+        val manual = expected.totalQueuedAhead
+        val count = manual?.let { if (queued) it else expected.total - it }
+        if (count != null && count <= 0) return
+        val link = ui.graph.phoneLink
+        val device = snapshot?.steering ?: host?.hostName.orEmpty()
+        ui.ask(ConfirmWords.queue(queued, count)) {
+            val latest = link?.state?.value
+            val another = if (oneHost) link?.host?.value?.another == true else latest?.steering != null
+            if (captured == null) {
+                if (another || player.queue.value != expected) {
+                    ui.toast(ConfirmWords.queueChanged())
+                } else {
+                    player.clear(queued, expected) { ui.toast(ConfirmWords.queueChanged()) }
+                }
+            } else {
+                val view = latest?.remote
+                when {
+                    !another || view == null || view.stale -> ui.toast(ConfirmWords.deviceUnavailable(device))
+                    !captured.sameQueueAs(view) -> ui.toast(ConfirmWords.queueChanged())
+                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), view.handle)
+                }
+            }
+        }
     }
 
     fun dragBy(amount: Float) {

@@ -62,7 +62,9 @@ import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.parts.Toggle
 import org.medianexus.music.ui.shell.LocalUi
-import org.medianexus.music.ui.shell.Sheet
+import org.medianexus.music.ui.shell.ConfirmWords
+import org.medianexus.music.ui.shell.ask
+import org.medianexus.music.ui.downloads.askRemoveAllDownloads
 import org.medianexus.music.ui.theme.THEMES
 import org.medianexus.music.ui.theme.Theme
 import org.medianexus.music.ui.theme.ThemeColors
@@ -200,39 +202,38 @@ private fun Storage(graph: Graph) {
     val downloads = org.medianexus.music.ui.downloads.downloadsNow()
     val summary = org.medianexus.music.ui.downloads.summary(res, downloads)
     SettingRow(stringResource(R.string.downloaded_songs), stringResource(R.string.downloaded_songs_detail, summary), stacked = true) {
-        TextButton(stringResource(R.string.remove_all), danger = true, enabled = downloads.downloaded.isNotEmpty() || downloads.busy, onClick = {
-            // Windows removes at once. Everything downloaded is a lot to lose to a thumb that
-            // brushed the button, and fetching it back may need Wi-Fi the phone hasn't got: said
-            // first, and asked.
-            ui.sheet = Sheet.Confirm(
-                res.getString(R.string.remove_all_title),
-                res.getString(R.string.remove_all_detail, summary),
-                res.getString(R.string.remove_all),
-            ) {
-                // (Everything in the downloads' folder goes, off the main thread; said when
-                // it has.)
-                val account = ui.account
-                account?.downloads?.let { downloads ->
-                    account.scope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
-                        graph.toasts.show(res.getString(if (downloads.removeAll()) R.string.downloads_removed else R.string.couldnt_remove_all_downloads))
-                    }
-                }
-            }
-        })
+        TextButton(stringResource(R.string.remove_all), danger = true,
+            enabled = downloads.downloaded.isNotEmpty() || downloads.busy || downloads.collections.isNotEmpty() ||
+                downloads.failed.isNotEmpty() || downloads.hasRemovableFiles,
+            onClick = ui::askRemoveAllDownloads)
     }
 
     SettingHeading(stringResource(R.string.kept_songs))
     // What the kept songs take now, looked up on opening (a folder's worth of files) and
     // again when the limit changes.
-    val keptDir = ui.account?.keptSongsDir
-    val kept by produceState("0 MB", keptDir, settings.cacheLimitMb) {
-        value = withContext(Dispatchers.IO) { Downloads.sizeLabel(keptDir?.walkTopDown()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L) }
+    val owner = ui.account
+    var cleared by rememberSaveable { mutableIntStateOf(0) }
+    val kept by produceState("0 MB", owner, settings.cacheLimitMb, cleared) {
+        value = withContext(Dispatchers.IO) { Downloads.sizeLabel(owner?.keptSongs?.storedBytes() ?: 0L) }
     }
     val keepTitle = stringResource(R.string.keep_songs)
     SettingRow(keepTitle, stringResource(R.string.keep_songs_detail, kept), stacked = true) {
         val at = CACHE_LIMITS.indexOf(settings.cacheLimitMb).coerceAtLeast(0)
         Choices(CACHE_LIMITS.map { if (it == 0) stringResource(R.string.off) else stringResource(R.string.size_gb, it / 1024) }, at, keepTitle) { chosen ->
-            graph.settings.update { it.copy(cacheLimitMb = CACHE_LIMITS[chosen]) }
+            val target = CACHE_LIMITS[chosen]
+            if (target == settings.cacheLimitMb) return@Choices
+            val apply = { graph.settings.update { it.copy(cacheLimitMb = target) }; Unit }
+            if (owner == null || target > settings.cacheLimitMb) {
+                apply()
+            } else owner.scope.launch(Dispatchers.Main.immediate) {
+                val current = withContext(Dispatchers.IO) { owner.keptSongs?.storedBytes() }
+                if (ui.account !== owner) return@launch
+                val question = current?.let { ConfirmWords.limit(it, target * 1024L * 1024L) }
+                if (question == null && current == null) {
+                    // An unreadable cache may still contain streaming copies.
+                    ui.ask(ConfirmWords.limitUnknown(target * 1024L * 1024L), apply)
+                } else if (question == null) apply() else ui.ask(question, apply)
+            }
         }
     }
     if (settings.cacheLimitMb > 0) {
@@ -243,6 +244,28 @@ private fun Storage(graph: Graph) {
                 graph.settings.update { it.copy(cacheAhead = CACHE_AHEAD[chosen]) }
             }
         }
+    }
+    SettingHeading(stringResource(R.string.cache))
+    SettingRow(stringResource(R.string.cover_art_and_pages), stringResource(R.string.cache_detail), stacked = true) {
+        TextButton(stringResource(R.string.clear_cache), danger = true, enabled = owner != null, onClick = {
+            if (owner == null) return@TextButton
+            owner.scope.launch(Dispatchers.Main.immediate) {
+                val (browsing, songs) = withContext(Dispatchers.IO) {
+                    owner.browsingCacheBytes() to owner.keptSongs?.storedBytes()
+                }
+                if (ui.account !== owner) return@launch
+                ui.ask(ConfirmWords.cache(browsing, songs)) {
+                    owner.scope.launch(Dispatchers.Main.immediate) {
+                        val done = withContext(Dispatchers.IO) {
+                            val streaming = owner.keptSongs?.clearSpans() == true
+                            owner.clearBrowsingCache() && streaming
+                        }
+                        cleared++
+                        ui.toast(res.getString(if (done) R.string.cache_cleared else R.string.cache_not_cleared))
+                    }
+                }
+            }
+        })
     }
 }
 
