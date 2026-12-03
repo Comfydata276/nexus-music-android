@@ -2385,6 +2385,39 @@ class DownloadsTest {
     }
 
     @Test
+    fun restartSweepsUnlistedAudioEvenWhenTheClockWentBackAfterRemoveAll() {
+        val song = savedForRemoval("s1")
+        val audio = checkNotNull(catalogue.fileOf(song.id))
+        // Simulate saving while the clock was ahead, then restarting at the current time.
+        val future = System.currentTimeMillis() + TimeUnit.DAYS.toMillis(1)
+        assertTrue(audio.setLastModified(future))
+        val index = DefaultDownloadIndex(database, "acct")
+        index.putDownload(indexed(song, Download.STATE_COMPLETED))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+
+        val death = object : Error("Process stopped before audio unlink") {}
+        CrashPoints.at = { if (it == "compact-emptied") throw death }
+        try {
+            assertTrue(runCatching { run { engine.removeAll() } }.exceptionOrNull() === death)
+        } finally {
+            CrashPoints.at = null
+        }
+        engine.release()
+        idle()
+        assertTrue(audio.isFile)
+        catalogue = Catalogue(catalogue.dir)
+        assertTrue(audio.lastModified() > System.currentTimeMillis())
+        val restarted = downloads()
+        run { restarted.download(emptyList()) }
+        assertTrue(catalogue.state.value.ids.isEmpty())
+        assertFalse("startup left audio whose removal was already on disk", audio.exists())
+        index.getDownloads().use { assertEquals(0, it.count) }
+        until("startup measured storage") { restarted.state.value.occupied >= 0 }
+        assertFalse("storage still offered to remove unlisted audio", restarted.state.value.hasRemovableFiles)
+    }
+
+    @Test
     fun restartSweepsAnUnreferencedPinnedCoverWithoutAnotherRemoveAll() {
         savedForRemoval("s1", cover = "orphan")
         val cover = File(catalogue.dir, "covers/orphan.640").apply { parentFile?.mkdirs(); writeBytes(ByteArray(4)) }

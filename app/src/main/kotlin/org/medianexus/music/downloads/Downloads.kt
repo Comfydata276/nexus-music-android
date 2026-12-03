@@ -1373,8 +1373,11 @@ class Downloads(
                     // the last one's fetches are still unwinding (Media3 interrupts its tasks
                     // on release and doesn't wait for them), and the two would write the same
                     // part files. The old one's are waited for.
-                    if (!InFlight.awaitNone(catalogue.dir)) note("downloads: an earlier fetch had not let go of the folder after half a minute; carried on without waiting longer")
-                    catalogue.sweep(busy)
+                    val protectSince = if (InFlight.awaitNone(catalogue.dir)) null else {
+                        note("downloads: an earlier fetch had not let go of the folder after half a minute; carried on without waiting longer")
+                        catalogue.opened
+                    }
+                    catalogue.sweep(busy, began = protectSince)
                     val lyricsRemoved = removeLyricsExcept(catalogue.state.value.ids)
                     withContext(Dispatchers.Main.immediate) { lyricsRemovalIncomplete = !lyricsRemoved }
                 } finally {
