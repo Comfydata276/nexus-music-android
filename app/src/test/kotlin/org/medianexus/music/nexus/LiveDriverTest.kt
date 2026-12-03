@@ -63,6 +63,10 @@ class LiveDriverTest {
     @Volatile private var judging = false
     private val frames = LinkedBlockingQueue<Pair<Int, JsonObject>>()
     private val sockets = java.util.concurrent.atomic.AtomicInteger()
+    private val askChecks = java.util.concurrent.ConcurrentLinkedQueue<JsonObject>()
+    private val accountBoundaries = LinkedBlockingQueue<String>()
+    private val droppedAsks = LinkedBlockingQueue<JsonObject>()
+    private val asleep = java.util.concurrent.atomic.AtomicLong()
     private val started = System.nanoTime()
     private fun elapsed() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
 
@@ -134,6 +138,57 @@ class LiveDriverTest {
         backend.stop()
         BackendStandIn.untrust()
         root.deleteRecursively()
+    }
+
+    @Test
+    fun theOnlyAskGrantUsesTheActualSendTime() {
+        begin(enabled = false)
+        val grants = askChecks.toList()
+        assertTrue(grants.size >= 2)
+        assertTrue(grants.all { it.long("at_ms")?.let { at -> at in 0..elapsed() } == true })
+        assertEquals(grants.size, grants.map { it["ask"] }.distinct().size)
+    }
+
+    @Test
+    fun aRouteChangeWhileLinkingIsOffStillReachesTheAccountAsATransportBoundary() {
+        begin(enabled = false)
+        driver.liveRouteChanged()
+        assertEquals("transport_changed", accountBoundaries.poll(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun aRealResumeIsATransportBoundaryWhileTheAccountRemainsOpen() {
+        begin(enabled = false, watchResume = true)
+        driver.cameToFront()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertNull(accountBoundaries.poll(100, TimeUnit.MILLISECONDS))
+        asleep.addAndGet(5_000)
+        driver.cameToFront()
+        assertEquals("transport_changed", accountBoundaries.poll(3, TimeUnit.SECONDS))
+        driver.cameToFront()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertNull(accountBoundaries.poll(100, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun anAskDeniedAtTheTransportGateIsCancelledInCore() {
+        begin(enabled = false)
+        val before = backend.asked.toList()
+        Nexus.beforeAsk = { offlineMode = true }
+        try {
+            driver.press(buildJsonObject {
+                put("change_password", buildJsonObject {
+                    put("current", "a made-up test password")
+                    put("new", "Another made-up password")
+                    put("again", "Another made-up password")
+                })
+            })
+            val cancelled = droppedAsks.poll(5, TimeUnit.SECONDS)
+            assertTrue("no ask_cancelled reached core", cancelled?.long("ask") != null)
+            assertEquals(before, backend.asked.toList())
+        } finally {
+            Nexus.beforeAsk = null
+        }
     }
 
     @Test
@@ -1414,8 +1469,8 @@ class LiveDriverTest {
 
     private fun next() = wire.poll(EVENT_SECONDS, TimeUnit.SECONDS)
 
-    private fun begin(enabled: Boolean, oneHost: Boolean = false) {
-        make(enabled, oneHost)
+    private fun begin(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false) {
+        make(enabled, oneHost, watchResume)
         driver.press(buildJsonObject {
             put("sign_in", buildJsonObject {
                 put("address", backend.address)
@@ -1433,7 +1488,7 @@ class LiveDriverTest {
         runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
     }
 
-    private fun make(enabled: Boolean, oneHost: Boolean = false) {
+    private fun make(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false) {
         val box = object : SecretBox {
             override fun seal(plain: ByteArray): ByteArray {
                 if (failKeep.get()) throw java.io.IOException("test keep failed")
@@ -1471,6 +1526,13 @@ class LiveDriverTest {
             lineEventForTests = { event ->
                 (event["host"] as? JsonObject)?.get("written")?.jsonObject
                     ?.get("permit")?.jsonObject?.let(writtenToCore::add)
+            },
+            awake = if (watchResume) ({ elapsed() - asleep.get() }) else null,
+            accountCallForTests = { call ->
+                (call["waits_for"] as? JsonObject)?.let(askChecks::add)
+                val event = (call["happened"] as? JsonObject)?.get("event") as? JsonObject
+                if (event?.containsKey("transport_changed") == true) accountBoundaries.add("transport_changed")
+                (event?.get("ask_cancelled") as? JsonObject)?.let(droppedAsks::add)
             },
         )
         driver.start()

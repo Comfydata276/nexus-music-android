@@ -174,7 +174,7 @@ class Graph(
     val queueSaver = QueueSaver(scope, Dispatchers.IO)
 
     /** The phone's network, as Android reports it and as it changes (see [NetworkWatch]). */
-    val network = org.medianexus.music.net.NetworkWatch(app, followDefaultRoute = BuildConfig.NEXUS_LIVE)
+    val network = org.medianexus.music.net.NetworkWatch(app, followDefaultRoute = true)
 
     /** What songs are streamed as: the one place the streaming limit is read (see
      *  [org.medianexus.music.playback.StreamQuality]). */
@@ -403,6 +403,7 @@ class Graph(
             },
             noteLocal = { line -> diagnostics.note(line) },
             peerPauseChanged = { updates?.peerPauseChanged() },
+            awake = android.os.SystemClock::uptimeMillis,
             statsSignedIn = { signedIn ->
                 scope.launch {
                     if (resumed.value && interactive()) nexus?.listening?.prefetch(signedIn)
@@ -434,7 +435,15 @@ class Graph(
                 }
             }
             scope.launch { accounts.state.collect { made.sharingWaitingChanged() } }
-            scope.launch { network.defaultRoute.drop(1).collect { made.liveRouteChanged() } }
+        }
+        scope.launch {
+            var previous: Long? = null
+            network.defaultRoute.collect { route ->
+                val old = previous
+                previous = route
+                // Arrivals and losses also have their own network event.
+                if (old != null && route != null && old != route) made.liveRouteChanged()
+            }
         }
         scope.launch {
             if (!requestsUpgrade.run()) diagnostics.note("Earlier Requests cleanup will be retried.")

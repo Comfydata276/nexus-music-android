@@ -553,16 +553,21 @@ internal class LiveDriver(
 
         override fun opened() = read("upgraded")
 
-        override fun opened(sample: SharingClock.Sample?) = read("upgraded", sample)
+        override fun opened(sample: SharingClock.Sample?, backend: String?) = read("upgraded", sample) {
+            backend?.let { put("backend", it) }
+        }
 
         override fun text(text: String) {
             LinkTrace.stamp("line read ${text.length} ${text.take(48).replace('\n', ' ')}")
             read("text") { put("body", text) }
         }
 
-        override fun rejected(status: Int, body: String) = terminal("rejected") {
+        override fun rejected(status: Int, body: String) = rejected(status, body, null)
+
+        override fun rejected(status: Int, body: String, backend: String?) = terminal("rejected") {
             put("status", status)
             put("body", body)
+            backend?.let { put("backend", it) }
         }
 
         override fun malformed() = terminal("malformed")

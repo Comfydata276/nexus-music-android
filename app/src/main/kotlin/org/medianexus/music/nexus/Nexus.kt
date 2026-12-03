@@ -86,6 +86,8 @@ class Nexus internal constructor(
     peerPauseChanged: () -> Unit = {},
     beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
     private val lineEventForTests: ((JsonObject) -> Unit)? = null,
+    private val accountCallForTests: ((JsonObject) -> Unit)? = null,
+    private val awake: (() -> Long)? = null,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -178,6 +180,7 @@ class Nexus internal constructor(
     private val featureNumbers = java.util.concurrent.atomic.AtomicLong()
     internal val requestsDoor = RequestsDoor()
     private val clock = liveUse?.let { SharingClock(elapsed) }
+    private val resumeClock = awake?.let { ResumeClock(elapsed, it) }
     private data class ScopedClock(val scope: AppScope, val sample: SharingClock.Sample)
     @Volatile private var sharingClock: ScopedClock? = null
     internal fun sharingPlace(scope: AppScope): String? = live?.sharingPlace(scope)
@@ -321,6 +324,7 @@ class Nexus internal constructor(
         // (Waits for the shared library's load if another thread has begun it: only this
         // thread waits.)
         Core.warm()
+        resumeClock?.resumed()
         machine = Core.nexusMachine(link = phoneLink != null, oneHost = phoneLink?.oneHost == true)
         phoneLink?.open(machine, send = { body ->
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
@@ -460,6 +464,11 @@ class Nexus internal constructor(
     }
 
     private fun tell(event: JsonElement) {
+        checkResume()
+        tellAccount(event)
+    }
+
+    private fun tellAccount(event: JsonElement) {
         call(buildJsonObject {
             put("happened", buildJsonObject {
                 put("event", event)
@@ -506,15 +515,22 @@ class Nexus internal constructor(
     internal fun hostReport(report: JsonObject) = onWorker { live?.report(report) }
 
     internal fun liveRouteChanged() = onWorker {
+        if (machine == 0L) return@onWorker
+        // A handoff can also be the first observation after suspend. One
+        // transport boundary accounts for both on this turn.
+        resumeClock?.resumed()
+        transportChanged()
+    }
+
+    private fun checkResume() {
+        if (machine != 0L && !stopped.get() && resumeClock?.resumed() == true) transportChanged()
+    }
+
+    private fun transportChanged() {
         clockNotBefore = elapsed()
         sharingClock = null
         live?.routeChanged()
-        // A route replacement can arrive with no disconnected edge. Tell core what is
-        // available now and let it keep the current opening schedule.
-        val current = liveUse?.invoke()
-        if (machine != 0L && liveCapability.value && current?.steering == true && current.route != null && current.connected) {
-            tell(networkEvent(true))
-        }
+        tellAccount(buildJsonObject { put("transport_changed", emptyLine) })
     }
 
     private fun configureLive(refresh: Boolean = false) {
@@ -569,6 +585,8 @@ class Nexus internal constructor(
 
     private fun deliverLine(event: JsonObject, reportReceipt: Boolean) {
         if (machine == 0L || !reportReceipt && (stopped.get() || criticalKeepFailed)) return
+        checkResume()
+        if (!reportReceipt && criticalKeepFailed) return
         linkReduction {
             val out = Core.nexusLineEvent(machine, event, lineNow(), given())
             lineEventForTests?.invoke(event)
@@ -586,6 +604,8 @@ class Nexus internal constructor(
      * is consumed by that write alone. */
     private fun lineGrant(permit: JsonObject): JsonObject? {
         if (machine == 0L || stopped.get() || criticalKeepFailed || offlineNow()) return null
+        checkResume()
+        if (criticalKeepFailed) return null
         val app = liveApp?.takeIf { it.verified && !it.offline && it.scope.matchesKept(parts.saved) } ?: return null
         val line = permit["line"] as? JsonObject ?: return null
         if (line["account_generation"] != app.scope.wire["generation"]) return null
@@ -612,6 +632,7 @@ class Nexus internal constructor(
      * phase (review of C29, its MUST). (A repeated "network up" no longer asks: C31.)
      */
     fun cameToFront() = onWorker {
+        checkResume()
         val app = liveApp
         if (app == null || app.verified || app.offline || offlineNow() || stopped.get()) return@onWorker
         rechecksTold.incrementAndGet()
@@ -796,6 +817,7 @@ class Nexus internal constructor(
         val press = event?.get("pressed") as? JsonObject
         val signOut = press?.containsKey("sign_out") == true
         if (criticalKeepFailed && !signOut) return
+        accountCallForTests?.invoke(envelope)
         linkReduction {
             val out = Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope); put("offline_here", offlineNow()) })
             phoneLink?.ingress(out)
@@ -903,14 +925,20 @@ class Nexus internal constructor(
      *  told first, so the answer is never one from before it. */
     private fun waitsFor(id: JsonPrimitive, request: Long?): Boolean = try {
         worker.submit<Boolean> {
-            if (machine == 0L || stopped.get()) return@submit false
+            if (machine == 0L || stopped.get() || criticalKeepFailed) return@submit false
+            checkResume()
+            if (criticalKeepFailed) return@submit false
             val offlineNow = offlineNow()
             if (offlineNow != toldOffline) tellOffline(offlineNow)
             if (request != null) {
                 val flight = features[request] ?: return@submit false
                 if (!flight.continuation.isActive || !flight.allowed() || !canUseFeature(flight.scope)) return@submit false
             }
-            (Core.nexusCall(buildJsonObject { put("machine", machine); put("call", buildJsonObject { put("waits_for", buildJsonObject { put("ask", id) }) }) })["waits"] as? JsonPrimitive)?.booleanOrNull == true
+            val check = buildJsonObject {
+                put("waits_for", buildJsonObject { put("ask", id); put("at_ms", lineNow()) })
+            }
+            accountCallForTests?.invoke(check)
+            (Core.nexusCall(buildJsonObject { put("machine", machine); put("call", check) })["waits"] as? JsonPrimitive)?.booleanOrNull == true
         }.get()
     } catch (e: Exception) {
         false
@@ -1136,44 +1164,54 @@ class Nexus internal constructor(
     }
 
     /** Sends one ask, once, on the requests' threads, and tells the machine what came of it.
-     *  **Asked of the machine at the send itself** (see [waitsFor]): no longer waited for, it
-     *  is dropped unsent, and nothing is told. */
+     *  The machine grants the ask at the send itself, after connecting. Cancel a dropped
+     *  ask in core so its registration and any waiting caller can be released. */
     private fun send(ask: JsonObject) {
         val id = ask["id"] as? JsonPrimitive ?: return
         val request = (ask["app_request"] as? JsonPrimitive)?.longOrNull
         if (request != null) {
-            val flight = features[request] ?: return
+            val flight = features[request] ?: run { happened(cancelledAsk(id)); return }
             flight.ask = id
         }
         try {
             calls.execute {
                 var sample: SharingClock.Sample? = null
-                val result: JsonElement? = try {
+                val result = try {
                     beforeAsk?.invoke(this)
-                    // (Asked here too, before a connection is made for one not waited for.)
-                    if (waitsFor(id, request)) outcome(id, ask, request) { sample = it } else null
+                    if (stopped.get()) cancelledAsk(id) else outcome(id, ask, request) { sample = it }
                 } catch (e: Exception) {
                     failed(id, "connect", null)
                 } catch (e: LinkageError) {
                     failed(id, "connect", null)
                 }
                 if (request == null) {
-                    if (result != null) happened(result)
+                    happened(result)
                 } else {
                     onWorker { featureAnswered(request, result, sample) }
                 }
             }
-        } catch (e: java.util.concurrent.RejectedExecutionException) {
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            happened(cancelledAsk(id))
         }
     }
 
-    private fun featureAnswered(request: Long, event: JsonElement?, sample: SharingClock.Sample?) {
+    private fun featureAnswered(request: Long, event: JsonElement, sample: SharingClock.Sample?) {
+        if (event is JsonObject && "ask_cancelled" in event) {
+            tell(event)
+            cancelFeature(request)
+            return
+        }
         val flight = features[request] ?: return
-        if (event == null || !flight.continuation.isActive || !flight.allowed() || !canUseFeature(flight.scope)) {
+        if (!flight.continuation.isActive || !flight.allowed() || !canUseFeature(flight.scope)) {
             cancelFeature(request)
             return
         }
         val answered = (event as? JsonObject)?.get("answered") as? JsonObject
+        val stamp = answered?.get("backend")
+        if (stamp != null && stamp != flight.scope.wire["backend"]) {
+            tell(event)
+            return
+        }
         val status = (answered?.get("status") as? JsonPrimitive)?.intOrNull
         val body = (answered?.get("body") as? JsonPrimitive)?.contentOrNull
         if (status != null && body != null) flight.answer = FeatureResult.Checked(status, body, sample)
@@ -1187,7 +1225,7 @@ class Nexus internal constructor(
             .also { http = it }
     }
 
-    private fun outcome(id: JsonPrimitive, ask: JsonObject, request: Long?, observed: (SharingClock.Sample?) -> Unit): JsonElement? {
+    private fun outcome(id: JsonPrimitive, ask: JsonObject, request: Long?, observed: (SharingClock.Sample?) -> Unit): JsonElement {
         val url = (ask["url"] as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
         // (The machine only ever asks over HTTPS, at the address the person typed: anything else
         // is not sent.)
@@ -1206,6 +1244,11 @@ class Nexus internal constructor(
                 stillWanted = { waitsFor(id, request) },
                 diagnosticsOff = { recording?.diagnostics?.explicitlyOff == true },
                 clock = clock.takeIf { request != null },
+                heardBackend = { stamp ->
+                    happened(buildJsonObject {
+                        put("response_head", buildJsonObject { put("ask", id); put("backend", stamp) })
+                    })
+                },
             ) { call ->
                 inFlight[key] = call
                 if (stopped.get()) call.cancel()
@@ -1217,13 +1260,14 @@ class Nexus internal constructor(
         }
         if (sent is Sent.Answer) {
             observed(sent.clock)
-            if (sent.status == 200 && url.encodedPath == HELLO_PATH) heardHello(url, sent.body)
+            if (sent.status == 200 && url.encodedPath == HELLO_PATH) heardHello(url, sent.body, sent.backend)
         }
         return when (sent) {
             is Sent.Answer -> buildJsonObject {
                 put("answered", buildJsonObject {
                     put("ask", id)
                     put("status", sent.status)
+                    sent.backend?.let { put("backend", it) }
                     // As text when it is UTF-8, as the core reads it; otherwise its bytes.
                     val text = utf8(sent.body)
                     if (text != null) put("body", text) else put("body_bytes", buildJsonArray { sent.body.forEach { add(JsonPrimitive(it.toInt() and 0xFF)) } })
@@ -1232,17 +1276,17 @@ class Nexus internal constructor(
             // **Where no connection was ever opened, where the address leads and whether the
             // permission is held** (6.4): the machine then says whether to ask for it.
             is Sent.Failed -> failed(id, sent.how, if (sent.how == "name" || sent.how == "connect") url.host else null)
-            // No longer waited for at its send: nothing was written, and nothing is told.
-            Sent.Dropped -> null
+            Sent.Dropped -> cancelledAsk(id)
         }
     }
 
     /** A `hello` answered: Diagnostics' default it says (14.3), for Diagnostics' state, once it is
      *  the backend signed in to (its origin and its id). Only what Diagnostics shows; whether
      *  anything is sent is the machine's. */
-    private fun heardHello(url: okhttp3.HttpUrl, body: ByteArray) {
+    private fun heardHello(url: okhttp3.HttpUrl, body: ByteArray, stamp: String?) {
         val hello = safe { kotlinx.serialization.json.Json.parseToJsonElement(String(body, Charsets.UTF_8)) as? JsonObject } ?: return
         val id = (hello["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.length == 32 } ?: return
+        if (stamp != null && stamp != id) return
         if ((hello["nexus"] as? JsonPrimitive)?.isString != true) return
         val default = (hello["diagnostics"] as? JsonPrimitive)?.booleanOrNull ?: true
         val origin = "https://" + url.host + (if (url.port != 443) ":${url.port}" else "")
@@ -1250,6 +1294,10 @@ class Nexus internal constructor(
             heard = Triple(origin, id, default)
             tellDiagnostics(toldOffline)
         }
+    }
+
+    private fun cancelledAsk(id: JsonPrimitive): JsonObject = buildJsonObject {
+        put("ask_cancelled", buildJsonObject { put("ask", id) })
     }
 
     private fun failed(id: JsonPrimitive, how: String, host: String?): JsonElement = buildJsonObject {
@@ -1403,6 +1451,24 @@ private inline fun quiet(step: () -> Unit) {
         step()
     } catch (e: Exception) {
     } catch (e: LinkageError) {
+    }
+}
+
+/** Elapsed realtime counts suspend; uptime counts only time the device was awake. */
+private class ResumeClock(private val elapsed: () -> Long, private val awake: () -> Long) {
+    private var difference: Long? = null
+
+    fun resumed(): Boolean {
+        val before = awake()
+        val elapsedNow = elapsed()
+        val after = awake()
+        // An ordinary process stall between the samples can shift the
+        // difference by more than the resolution of the two clocks.
+        if (after - before > 1) return false
+        val now = elapsedNow - after
+        val previous = difference
+        difference = now
+        return previous != null && now > previous + 2
     }
 }
 
