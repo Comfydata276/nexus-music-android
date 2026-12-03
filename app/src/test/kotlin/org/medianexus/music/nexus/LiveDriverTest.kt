@@ -50,6 +50,8 @@ class LiveDriverTest {
     /** The whole server out: every call answered 503, the hello too. */
     @Volatile private var serverDown = false
     private val failNextHello = java.util.concurrent.atomic.AtomicBoolean()
+    private val splitFailure = java.util.concurrent.atomic.AtomicInteger()
+    private val failedHellos = LinkedBlockingQueue<Long>()
     @Volatile private var offlineMode = false
     private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
     /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
@@ -63,7 +65,10 @@ class LiveDriverTest {
     fun start() {
         BackendStandIn.trust()
         backend.answer = { request ->
-            if (serverDown || (request.url.encodedPath == "/nexus/api/hello" && failNextHello.getAndSet(false))) {
+            val hello = request.url.encodedPath == "/nexus/api/hello"
+            val split = hello && splitFailure.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0
+            if (split) failedHellos.add(elapsed())
+            if (serverDown || split || (hello && failNextHello.getAndSet(false))) {
                 if (request.url.encodedPath == "/nexus/api/live") wire.add("refused")
                 MockResponse.Builder().code(503).body("{}").build()
             } else when (request.url.encodedPath) {
@@ -282,6 +287,30 @@ class LiveDriverTest {
     }
 
     private fun hellos() = backend.asked.count { it == "GET /nexus/api/hello" }
+
+    @Test
+    fun aHealthyLiveRouteWaitsForHelloAndRecoversByItself() {
+        begin(enabled = true)
+        assertEquals("opened", next())
+        state("ready")
+        val from = backend.asked.size
+        val closedAt = elapsed()
+        splitFailure.set(2)
+        assertTrue(socket.get()!!.close(1001, "fixture lost the socket"))
+        val first = failedHellos.poll(8, TimeUnit.SECONDS) ?: error("loss did not ask hello")
+        val second = failedHellos.poll(8, TimeUnit.SECONDS) ?: error("first failed hello did not back off and retry")
+        assertTrue(second - first >= 1_000)
+        val waiting = backend.asked.drop(from)
+        assertEquals(listOf("GET /nexus/api/hello", "GET /nexus/api/hello"), waiting)
+        val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (wire.poll((limit - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS) != "opened") {
+            assertTrue("the healthy live route did not reopen", System.nanoTime() < limit)
+        }
+        state("ready")
+        val asked = backend.asked.drop(from)
+        assertEquals(listOf("GET /nexus/api/hello", "GET /nexus/api/hello", "GET /nexus/api/hello", "GET /nexus/api/live"), asked.take(4))
+        println("Split failure: first hello after ${first - closedAt} ms, retry after ${second - first} ms, Ready after ${elapsed() - closedAt} ms")
+    }
 
     @Test
     fun withoutALiveDriverTheAccountStillWakesToVerifyItsSavedSignIn() = runBlocking {
