@@ -210,7 +210,8 @@ class OrderOfChoicesTest {
         server.answersById["getLyricsBySongId north"] =
             """"lyricsList":{"structuredLyrics":[{"synced":true,"line":[{"start":0,"value":"North begins"},{"start":45000,"value":"North chorus"}]}]}"""
         val song = checkNotNull(app.graph.player.song.value)
-        val activity = paint.show { LyricsPanel(song, aim = PlayerAim.Here(app.graph.player.queue.value)) }
+        val aim = PlayerAim.Here(app.graph.player.queue.value)
+        val activity = paint.show { LyricsPanel(song, aim = aim) }
         fun line() = paint.nodes(activity).find {
             it.config.getOrNull(SemanticsProperties.Text)?.any { line -> line.text == "North chorus" } == true
         }
