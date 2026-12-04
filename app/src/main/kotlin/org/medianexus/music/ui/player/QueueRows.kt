@@ -258,7 +258,7 @@ class QueueDrag(private val optimistic: Boolean = true) {
      *  If the player's next report still has it, it is back. */
     fun removeNow(key: String) {
         // (Not while a song is being dragged: the player's next report shows it gone.)
-        if (dragging != null) return
+        if (!optimistic || dragging != null) return
         val row = rows.firstOrNull { it.key == key } as? QueueRow.Entry ?: return
         edited(QueueRows.removed(rows.toList(), row.uid))
     }

@@ -136,6 +136,7 @@ private fun CollectionMenu(target: Collection, choose: (() -> Unit) -> Unit) {
     val order = { list: List<Song> -> org.medianexus.music.library.ListOrder.places(list, view, { ui.account?.addedDates(key, it) ?: LongArray(it.size) }) }
     // (Sorted with the lookup, off the main thread: a list can be thousands of songs.)
     val inOrder: suspend () -> List<Song>? = { page?.songs ?: songs()?.let { list -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { order(list)?.map { list[it] } } ?: list } }
+    val aim = org.medianexus.music.ui.player.paintedPlayer()
     Entry(R.drawable.ic_play_fill, stringResource(R.string.play)) {
         choose {
             if (page != null) page.play()
@@ -149,16 +150,12 @@ private fun CollectionMenu(target: Collection, choose: (() -> Unit) -> Unit) {
     }
     Entry(R.drawable.ic_list_start, stringResource(R.string.play_next)) {
         choose {
-            ui.player.afterLookup(ui.graph.scope, inOrder, moved) {
-                if (ui.player.playNext(it)) ui.toast(res.getString(R.string.playing_next))
-            }
+            ui.player.findQueueSongs(inOrder, moved) { ui.queueSongs(it, next = true, aim) }
         }
     }
     Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) {
         choose {
-            ui.player.afterLookup(ui.graph.scope, inOrder, moved) {
-                if (ui.player.addToQueue(it)) ui.toast(res.getString(R.string.added_to_queue))
-            }
+            ui.player.findQueueSongs(inOrder, moved) { ui.queueSongs(it, next = false, aim) }
         }
     }
     val download = {

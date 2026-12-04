@@ -11,6 +11,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import org.medianexus.music.ui.player.ListPlayback
+import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.Graph
 import org.medianexus.music.net.Song
@@ -18,12 +20,9 @@ import org.medianexus.music.store.Page
 import org.medianexus.music.store.PageCache
 import org.medianexus.music.store.PageSpec
 
-/** A song whose menu is open, and where it was opened from: `upcoming` is its queue entry's
- *  own number when it was opened from the queue (it can then be taken out, and that entry,
- *  not whatever is in its place by the time the menu is used, is what goes). `remove` is the
- *  queue sheet's own way to take it out, so the sheet shows it gone at once. */
+/** A song whose menu is open. A menu opened from the queue carries its captured removal. */
 data class SongMenu(
-    val song: Song, val upcoming: Long? = null, val remove: (() -> Unit)? = null, val inPlaylist: InPlaylist? = null,
+    val song: Song, val remove: (() -> Unit)? = null, val inPlaylist: InPlaylist? = null,
     val queueSong: ((Boolean) -> Unit)? = null,
 )
 
@@ -88,24 +87,15 @@ class Ui(val graph: Graph, val navigator: Navigator) {
 
     fun toast(text: String) = graph.toasts.show(text)
 
-    /** A copy of the song played next (a swipe in the queue); on the device steered or
-     *  followed when there is one. */
-    internal fun playSongNext(song: Song) {
-        if (player.playNext(listOf(song))) toast(graph.resources.getString(org.medianexus.music.R.string.playing_next))
-    }
-
-    internal fun addSongToQueue(song: Song) {
-        if (player.addToQueue(listOf(song))) toast(graph.resources.getString(org.medianexus.music.R.string.added_to_queue))
+    internal fun queueSongs(songs: List<Song>, next: Boolean, aim: PlayerAim) {
+        player.queueSongs(songs, next, aim) {
+            toast(graph.resources.getString(if (next) org.medianexus.music.R.string.playing_next else org.medianexus.music.R.string.added_to_queue))
+        }
     }
 
     internal fun playerSongMenu(
-        song: Song, ownQueue: org.medianexus.music.playback.UpNext, host: org.medianexus.music.ui.link.HostUi?,
-        remote: org.medianexus.music.playback.Steered?, upcoming: Long? = null, remove: (() -> Unit)? = null,
-    ): SongMenu = SongMenu(song, upcoming, remove, queueSong = if (org.medianexus.music.ui.link.oneHost) { next ->
-        player.queueSong(song, next, ownQueue, host, remote) {
-            toast(graph.resources.getString(if (next) org.medianexus.music.R.string.playing_next else org.medianexus.music.R.string.added_to_queue))
-        }
-    } else null)
+        song: Song, aim: PlayerAim, remove: (() -> Unit)? = null,
+    ): SongMenu = SongMenu(song, remove, queueSong = { next -> queueSongs(listOf(song), next, aim) })
 
     /** Plays a list from one of its songs (see `PlayerConnection.play`). */
     fun play(songs: List<Song>, start: Int, context: String, source: String = "", shuffle: Boolean? = null, anyStart: Boolean = false, view: org.medianexus.music.library.ListView? = null, shown: IntArray? = null) {
@@ -132,14 +122,10 @@ class Ui(val graph: Graph, val navigator: Navigator) {
 
     /** The shuffle button on a list's page: sets whether that list plays shuffled, without
      *  starting it; if it's the list playing, the queue follows. */
-    fun toggleListShuffle(key: String, playingFrom: String, queueShuffle: Boolean) {
+    internal fun toggleListShuffle(key: String, playback: ListPlayback, shown: Boolean) {
         if (key.isEmpty()) return
-        if (key == playingFrom) {
-            player.setShuffle(!queueShuffle)
-            return
-        }
-        val on = !(graph.settings.value.lists[key]?.shuffle ?: false)
-        graph.choose(org.medianexus.music.sync.Chosen.Did.Shuffle(key, on))
+        if (playback.from.isList(key)) player.setShuffle(!shown, playback.aim)
+        else graph.choose(org.medianexus.music.sync.Chosen.Did.Shuffle(key, !shown))
     }
 }
 

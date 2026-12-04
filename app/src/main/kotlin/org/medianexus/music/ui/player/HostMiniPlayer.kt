@@ -81,7 +81,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
     val ownQueue by player.queue.collectAsStateWithLifecycle()
-    val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
+    val playing = if (follows) remote?.playButtonShowsPause == true else ownPlaying
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
@@ -92,7 +92,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val duration = player.duration.collectAsStateWithLifecycle()
     val res = androidx.compose.ui.platform.LocalResources.current
     val local = !follows
-    val painted = host?.copy(transportView = remote?.handle) ?: HostUi(HostUi.Shown.NOBODY)
+    val aim = paintedPlayer(ownQueue, host, snapshot, remote)
     MiniPlayerFace(
         cover = now?.coverArt.orEmpty(),
         title = now?.title.orEmpty(),
@@ -102,18 +102,18 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         statusIsError = !follows && error != null,
         liked = liked.takeIf { now != null && !follows },
         onLike = {
-            player.toggleLike()
+            now?.let(player::toggleLike)
             ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
         },
         playing = playing,
         playEnabled = !waiting,
-        onPlayPause = { player.playPause(painted, ownQueue, wasPlaying = playing) },
+        onPlayPause = { player.playPause(aim, wasPlaying = playing) },
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
         duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
         onOpen = { ui.nowPlaying = true },
-        onNext = { player.next(painted, ownQueue) },
-        onPrevious = { player.previous(painted, ownQueue) },
+        onNext = { player.next(aim) },
+        onPrevious = { player.previous(aim) },
         modifier = modifier,
     )
 }

@@ -38,6 +38,7 @@ import org.medianexus.music.R
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.Icon
+import org.medianexus.music.ui.player.paintedPlayer
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.SongMenu
@@ -59,6 +60,7 @@ fun SongMenuSheet(menu: SongMenu, onClose: () -> Unit) {
     val res = LocalResources.current
     val colors = Theme.colors
     val song = menu.song
+    val aim = paintedPlayer()
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val liked = song.id in likedSongs()
@@ -88,13 +90,10 @@ fun SongMenuSheet(menu: SongMenu, onClose: () -> Unit) {
             }
             Rule()
             Entry(R.drawable.ic_list_start, stringResource(R.string.play_next)) {
-                choose {
-                    if (menu.queueSong != null) menu.queueSong.invoke(true)
-                    else if (ui.player.playNext(listOf(song))) ui.toast(res.getString(R.string.playing_next))
-                }
+                choose { menu.queueSong?.invoke(true) ?: ui.queueSongs(listOf(song), next = true, aim) }
             }
             Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) {
-                choose { menu.queueSong?.invoke(false) ?: ui.addSongToQueue(song) }
+                choose { menu.queueSong?.invoke(false) ?: ui.queueSongs(listOf(song), next = false, aim) }
             }
             Rule()
             val library = song.radioUrl.isEmpty() && song.id.isNotEmpty()
@@ -162,9 +161,9 @@ fun SongMenuSheet(menu: SongMenu, onClose: () -> Unit) {
                 Rule()
                 Entry(R.drawable.ic_trash_2, stringResource(R.string.remove_from_playlist)) { choose { ui.removeFromPlaylist(row.playlist, listOf(row.index)) } }
             }
-            menu.upcoming?.let { uid ->
+            menu.remove?.let { remove ->
                 Rule()
-                Entry(R.drawable.ic_x, stringResource(R.string.remove_from_queue)) { choose { menu.remove?.invoke() ?: ui.player.remove(uid) } }
+                Entry(R.drawable.ic_x, stringResource(R.string.remove_from_queue)) { choose(remove) }
             }
         }
     }

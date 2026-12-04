@@ -53,11 +53,13 @@ object AppCommands {
     private const val AIM_QUEUE = "aim_queue"
     private const val AIM_ENTRY = "aim_entry"
     private const val AIM_SONG = "aim_song"
+    private const val AIM_SOURCE = "aim_source"
 
-    internal fun aim(args: Bundle, painted: UpNext, song: String? = null) {
+    internal fun aim(args: Bundle, painted: UpNext, song: String? = null, source: String? = null) {
         args.putLong(AIM_QUEUE, painted.revision)
         args.putLong(AIM_ENTRY, painted.currentEntry)
         if (song != null) args.putString(AIM_SONG, song)
+        if (source != null) args.putString(AIM_SOURCE, source)
     }
 
     internal fun hasAim(args: Bundle): Boolean = args.containsKey(AIM_QUEUE)
@@ -65,9 +67,10 @@ object AppCommands {
     internal fun matchesAim(queue: Queue, args: Bundle, unboundPlay: Boolean = false): Boolean {
         if (!hasAim(args)) return false
         val entry = args.getLong(AIM_ENTRY, NONE)
-        if (unboundPlay && entry == NONE && !args.containsKey(AIM_SONG)) return true
+        if (unboundPlay && entry == NONE && !args.containsKey(AIM_SONG) && !args.containsKey(AIM_SOURCE)) return true
         return args.getLong(AIM_QUEUE) == queue.revision && entry == (queue.currentUid() ?: NONE) &&
-            args.getString(AIM_SONG)?.let { it == queue.current()?.id } != false
+            args.getString(AIM_SONG)?.let { it == queue.current()?.id } != false &&
+            args.getString(AIM_SOURCE)?.let { it == queue.source } != false
     }
 
     /** The segment the screen described still belongs to this queue and playing occurrence. */

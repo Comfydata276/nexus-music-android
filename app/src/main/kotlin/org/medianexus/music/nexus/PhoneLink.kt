@@ -23,6 +23,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import org.medianexus.music.core.Core
 import org.medianexus.music.net.Song
+import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.playback.LinkSide
 import org.medianexus.music.playback.PlaybackPress
 import org.medianexus.music.playback.Steered
@@ -588,35 +589,22 @@ internal class PhoneLink(
     }
 
     /** Only a press aimed at another device belongs to the link worker. */
-    fun control(press: JsonElement, captured: Long? = null, painted: HostUi? = null): Boolean {
-        // Projection is already local while the screens are still showing the old host.
-        if (inCar && captured == null && painted == null) return false
-        if (oneHost) return hostControl(buildJsonObject { put("transport", press) }, captured, painted)
-        val current = shown.value
-        val handle = captured ?: current?.remote?.handle
-        val event = effect("press") {
-            put("view", handle?.let(::JsonPrimitive) ?: JsonNull)
-            put("origin", "app")
-            put("input", buildJsonObject { put("control", press) })
+    internal fun control(press: JsonElement, aim: PlayerAim): Boolean =
+        screenPress(aim, deferred = false) { buildJsonObject { put("transport", press) } }
+
+    internal fun queueSongs(songs: List<Song>, next: Boolean, aim: PlayerAim) {
+        screenPress(aim, deferred = true) {
+            effect("queue_songs") {
+                put("songs", buildJsonArray {
+                    songs.forEach { song -> add(JsonPrimitive(song.id.takeIf { song.radioUrl.isEmpty() }.orEmpty())) }
+                })
+                put("next", next)
+            }
         }
-        if (captured != null && (press as? JsonObject)?.containsKey("move") == true) {
-            // The drop belongs to the view the finger picked up. Give core
-            // the press even if that device left while the finger was down.
-            door?.let { enqueue(Turn(event, door = it)) }
-            return true
-        }
-        return remoteAction(event) || captured != null
     }
 
-    internal fun queueSong(song: String, next: Boolean, captured: Long?, painted: HostUi) {
-        hostControl(effect("queue_song") { put("song", song); put("next", next) }, captured, painted)
-    }
-
-    private fun hostControl(action: JsonObject, captured: Long?, painted: HostUi?): Boolean {
-        val aim = painted ?: hostUi.value
-        val other = aim?.shown == HostUi.Shown.THERE || aim?.shown == HostUi.Shown.HELD
-        val expired = painted == null && aim?.heldUntilMs?.let { clock() >= it } == true
-        if (captured == null && (!other || expired)) return false
+    private fun screenPress(aim: PlayerAim, deferred: Boolean, action: () -> JsonObject): Boolean {
+        if (aim is PlayerAim.Here) return false
         val current = door?.takeIf { wanted() }
         if (current == null) {
             speak(heldTransportWords(null))
@@ -624,16 +612,27 @@ internal class PhoneLink(
         }
         val account = owner
         val session = refusalScope
-        val event = effect("host_control") {
-            (captured ?: aim?.transportView)?.let { put("view", it) }
-            aim?.transportDevice?.let { put("device", it) }
-            put("action", action)
-        }
         val allowed = { owner == account && wanted() &&
             (session == null || refusalScope?.sameSession(session) == true) }
-        if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true))) {
-            speak(heldTransportWords(null))
+        val submit = {
+            val event = when (aim) {
+                is PlayerAim.Host -> effect("host_control") {
+                    aim.view?.let { put("view", it) }
+                    aim.device?.let { put("device", it) }
+                    put("action", action())
+                }
+                is PlayerAim.Steered -> effect("steer_control") {
+                    aim.row?.let { put("row", it) }
+                    aim.view?.let { put("view", it) }
+                    put("action", action())
+                }
+                is PlayerAim.Here -> error("A local press cannot go to the link worker")
+            }
+            if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true))) {
+                speak(heldTransportWords(null))
+            }
         }
+        if (deferred) scope.launch { submit() } else submit()
         return true
     }
 
@@ -837,31 +836,6 @@ internal class PhoneLink(
             if (!press.result.isCompleted) {
                 enqueue(Turn(effect("cancel_continue") { put("press", press.number) }, door = current))
             }
-        }
-    }
-
-    /** One-host mode: core shows another device as the host (followed or held), so the app's
-     * own presses are not this phone's to play. */
-    /** One-host mode: the view is held (the host away, or this phone's line down): the queue
-     * is not edited from here (the lead's ruling for stage A). */
-    fun heldView(): Boolean = oneHost && hostUi.value?.dim == true
-
-    private fun remoteAction(event: JsonElement): Boolean {
-        if (target() == null) {
-            if (shown.value?.steering != null) detachLocal()
-            return false
-        }
-        post(event)
-        return true
-    }
-
-    fun selection(row: Long, songs: List<Song>, next: Boolean) {
-        scope.launch {
-            post(effect("add") {
-                put("row", row)
-                put("songs", buildJsonArray { songs.forEach { song -> add(JsonPrimitive(song.id.takeIf { song.radioUrl.isEmpty() }.orEmpty())) } })
-                put("next", next)
-            })
         }
     }
 

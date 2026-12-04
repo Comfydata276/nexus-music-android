@@ -198,7 +198,7 @@ class HostScreensTest {
             """{"handle":11,"position_ms":1000,"view":{"against":{"queue_number":1},"player":{"full":{"now":{"id":"lake","duration":230}}}}}""",
         ).jsonObject))
         val activity = show {
-            androidx.compose.runtime.CompositionLocalProvider(LocalUi provides ui) { SeekBar(view, held = true) }
+            androidx.compose.runtime.CompositionLocalProvider(LocalUi provides ui) { SeekBar(view, org.medianexus.music.playback.PlayerAim.Host(null, view.handle), held = true) }
         }
         val rail = checkNotNull(nodes(activity.window.decorView).saying("Seek"))
         val seek = rail.config.getOrNull(SemanticsActions.SetProgress)?.action

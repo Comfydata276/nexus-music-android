@@ -56,12 +56,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.medianexus.music.playback.Steered
+import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.playback.UpNext
-import org.medianexus.music.ui.link.HostUi
-import org.medianexus.music.ui.link.another
-import org.medianexus.music.ui.link.LocalHostLink
-import org.medianexus.music.ui.link.linkSnapshot
-import org.medianexus.music.ui.link.oneHost
 import org.medianexus.music.R
 import org.medianexus.music.lyrics.LyricsShown
 import org.medianexus.music.net.Song
@@ -203,8 +199,7 @@ object LyricsChoice {
  */
 @Composable
 internal fun LyricsPanel(
-    song: Song, modifier: Modifier = Modifier, host: HostUi? = null,
-    ownQueue: UpNext? = null, remote: Steered? = null,
+    song: Song, modifier: Modifier = Modifier, aim: PlayerAim, remote: Steered? = null,
 ) {
     val ui = LocalUi.current
     val account = ui.account ?: return
@@ -213,21 +208,18 @@ internal fun LyricsPanel(
     val playing by ui.player.song.collectAsStateWithLifecycle()
     val reported by ui.player.duration.collectAsStateWithLifecycle()
     val songMs = if (playing?.id == song.id && reported > 0) reported else song.duration * 1000L
-    val localQueue by ui.player.queue.collectAsStateWithLifecycle()
-    val shownHost = if (oneHost) {
-        host ?: LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value ?: HostUi(HostUi.Shown.NOBODY)
-    } else null
-    val drawn = remote ?: if (ownQueue == null && shownHost?.another == true) linkSnapshot()?.remote else null
-    val painted = shownHost?.copy(transportView = drawn?.takeIf { it.song?.id == song.id }?.handle)
     val seek: (Long) -> Unit = {
-        if (oneHost) ui.player.seek(it, painted, ownQueue ?: localQueue, song.id) else ui.player.seek(it)
+        when {
+            aim is PlayerAim.Here || remote?.song?.id == song.id -> ui.player.seek(it, aim, song.id)
+            else -> ui.graph.phoneLink?.appTransportChanged()
+        }
     }
     Box(modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.radius)).background(Theme.colors.panel.copy(alpha = 0.6f))) {
         when (val s = shown) {
             LyricsShown.Looking -> Status(stringResource(R.string.looking_for_lyrics), null)
             is LyricsShown.None -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
                 Status(stringResource(R.string.no_lyrics), stringResource(if (s.offline) R.string.no_lyrics_offline else R.string.no_lyrics_detail), Modifier.fillMaxWidth())
-                UpNextList(ownQueue ?: localQueue, painted, drawn)
+                UpNextList(aim, remote)
             }
             is LyricsShown.Lines -> Lines(s, songMs, seek)
         }
@@ -249,10 +241,11 @@ private fun Status(title: String, note: String?, modifier: Modifier = Modifier.f
 /** A glance at what's coming, as Windows' Now Playing has beside the cover when a song has
  *  no lyrics; the queue has the rest. */
 @Composable
-private fun UpNextList(ownQueue: UpNext, painted: HostUi?, remote: Steered?) {
+private fun UpNextList(aim: PlayerAim, remote: Steered?) {
     val ui = LocalUi.current
     val colors = Theme.colors
-    val queue = if (painted?.another == true) remote?.queue ?: UpNext() else ownQueue
+    val own = (aim as? PlayerAim.Here)?.queue
+    val queue = own ?: remote?.queue ?: UpNext()
     BasicText(
         stringResource(if (queue.songs.isEmpty()) R.string.nothing_queued_after else R.string.up_next),
         Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() },
@@ -265,10 +258,10 @@ private fun UpNextList(ownQueue: UpNext, painted: HostUi?, remote: Steered?) {
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
                 .clickable(role = Role.Button) {
-                    if (painted?.another == true) {
+                    if (own == null) {
                         ui.player.linkedControl(org.medianexus.music.nexus.PhoneLink.press("jump",
-                            kotlinx.serialization.json.JsonPrimitive(index)), remote?.handle, painted)
-                    } else uid?.let { ui.player.jump(it, ownQueue) }
+                            kotlinx.serialization.json.JsonPrimitive(index)), aim)
+                    } else uid?.let { ui.player.jump(it, own) }
                 }
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,

@@ -503,7 +503,13 @@ fn an_app_transport_press_advances_the_held_deadline_before_routing() {
     assert_eq!(held.snapshot["host"]["shown"]["held"]["device"], rig.den.device.get());
 
     let device = rig.den.device.get();
-    let press = || Event::HostControl { view: None, device: Some(device), action: HostAction::Transport(Press::Toggle) };
+    let queued = rig.turn(10_298, Event::HostControl {
+        view: None, device: Some(device),
+        action: ScreenAction::QueueSongs { songs: vec!["east".into(), "west".into()], next: false },
+    }, stopped(), &no_command, &|| None);
+    assert!(queued.effects.iter().any(|effect| effect["app_transport"] == "held"));
+    assert!(sends(&queued).all(|frame| !matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
+    let press = || Event::HostControl { view: None, device: Some(device), action: ScreenAction::Transport(Press::Toggle) };
     let before_expiry = rig.turn(10_299, press(), stopped(), &no_command, &|| None);
     let at_expiry = rig.turn(10_300, press(), stopped(), &no_command, &|| None);
     assert!(at_expiry.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED),
@@ -546,12 +552,12 @@ fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
     rig.dispatch(PeerKind::Answer, second.nonce, second.number, den.payload().unwrap());
 
     let device = Some(rig.den.device.get());
-    let stale = rig.turn(5_325, Event::HostControl { view: Some(old), device, action: HostAction::Transport(Press::Seek(45.0)) },
+    let stale = rig.turn(5_325, Event::HostControl { view: Some(old), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
         stopped(), &no_command, &|| None);
     assert!(stale.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED));
     assert!(sends(&stale).all(|f| !matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { .. }, _)))));
     let current = stale.snapshot["remote"]["handle"].as_u64().unwrap();
-    let seek = rig.turn(5_350, Event::HostControl { view: Some(current), device, action: HostAction::Transport(Press::Seek(45.0)) },
+    let seek = rig.turn(5_350, Event::HostControl { view: Some(current), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
         stopped(), &no_command, &|| None);
     assert!(sends(&seek).any(|f| matches!(LiveAsk::read(&f.payload),
         Some((LiveAsk::Do { command: Command::Seek { to: 45.0 }, .. }, _)))));

@@ -22,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,6 +94,9 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
         return
     }
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
+    val ownQueue by player.queue.collectAsStateWithLifecycle()
+    val aim = paintedPlayer(ownQueue, null, snapshot, remote)
+    val painted by rememberUpdatedState(aim)
     val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
@@ -130,14 +134,15 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .pointerInput(Unit) {
                 var dx = 0f
                 var dy = 0f
+                var aimed = painted
                 detectDragGestures(
-                    onDragStart = { dx = 0f; dy = 0f },
+                    onDragStart = { dx = 0f; dy = 0f; aimed = painted },
                     onDragEnd = {
                         val wide = size.width * 0.25f
                         when {
                             dy < -48.dp.toPx() && abs(dy) > abs(dx) -> ui.nowPlaying = true
-                            dx < -wide -> player.next()
-                            dx > wide -> player.previous()
+                            dx < -wide -> player.next(aimed)
+                            dx > wide -> player.previous(aimed)
                         }
                         scope.launch { slide.animateTo(0f, tween(180)) }
                     },
@@ -153,8 +158,8 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .semantics(mergeDescendants = true) {
                 onClick(openLabel) { ui.nowPlaying = true; true }
                 customActions = listOf(
-                    CustomAccessibilityAction(nextLabel) { player.next(); true },
-                    CustomAccessibilityAction(previousLabel) { player.previous(); true },
+                    CustomAccessibilityAction(nextLabel) { player.next(aim); true },
+                    CustomAccessibilityAction(previousLabel) { player.previous(aim); true },
                 )
             },
     ) {
@@ -188,7 +193,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
                 stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
                 {
                 // As on Windows, a like says so.
-                player.toggleLike()
+                player.toggleLike(now)
                 ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
             },
                 tint = if (liked) colors.warm else colors.muted,
@@ -197,7 +202,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
                 if (playing) R.drawable.ic_pause_fill else R.drawable.ic_play_fill,
                 stringResource(if (playing) R.string.pause else R.string.play),
                 {
-                    player.playPause()
+                    player.playPause(aim, wasPlaying = playing)
                 },
                 tint = colors.text,
                 iconSize = 24.dp,

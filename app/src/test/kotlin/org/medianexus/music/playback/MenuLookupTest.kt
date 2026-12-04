@@ -100,7 +100,7 @@ class MenuLookupTest {
         }) { acted = true }
         until("the lookup is out") { reached.isCompleted }
         // Something else is chosen while it is out.
-        app.graph.player.addToQueue(listOf(Song(id = "s9")))
+        app.graph.player.let { it.queueSongs(listOf(Song(id = "s9")), next = false, PlayerAim.Here(it.queue.value)) {} }
         gate.complete(Unit)
         settle()
         assertEquals(false, acted)

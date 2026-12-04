@@ -147,10 +147,11 @@ private fun Ui.openSelectionMenu(selection: Selection, songs: List<Song>, inPlay
         val res = LocalResources.current
         val android = androidx.compose.ui.platform.LocalContext.current.applicationContext
         val done = { action: () -> Unit -> choose { action(); selection.clear() } }
+        val aim = org.medianexus.music.ui.player.paintedPlayer()
         Title(if (chosen.size == 1) res.getString(R.string.songs_named_one) else res.getString(R.string.songs_named, chosen.size))
         Rule()
-        Entry(R.drawable.ic_list_start, stringResource(R.string.play_next)) { done { if (ui.player.playNext(chosen)) ui.toast(res.getString(R.string.playing_next)) } }
-        Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) { done { if (ui.player.addToQueue(chosen)) ui.toast(res.getString(R.string.added_to_queue)) } }
+        Entry(R.drawable.ic_list_start, stringResource(R.string.play_next)) { done { ui.queueSongs(chosen, next = true, aim) } }
+        Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) { done { ui.queueSongs(chosen, next = false, aim) } }
         Rule()
         Entry(R.drawable.ic_list_plus, stringResource(R.string.add_to_playlist)) { done { ui.pickPlaylist(chosen) } }
         val liked = org.medianexus.music.ui.shell.likedSongs()
