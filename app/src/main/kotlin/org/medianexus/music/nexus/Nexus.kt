@@ -719,8 +719,15 @@ class Nexus internal constructor(
      * after this snapshot checks its own registration before trying to connect. */
     private fun cancelRetiredAsks(calls: Map<JsonPrimitive, Call>) {
         if (calls.isEmpty()) return
-        val retired = if (stopped.get()) calls.keys else Core.nexusRetiredAsks(machine, calls.keys)
-        retired.forEach { calls[it]?.cancel() }
+        if (stopped.get()) {
+            calls.values.forEach(Call::cancel)
+            return
+        }
+        // Only a request made with a session's authority belongs to the retired account.
+        // Core can stop waiting for an anonymous hello while its socket is still reading.
+        val accountCalls = calls.filterValues { it.request().header("Authorization") != null }
+        if (accountCalls.isEmpty()) return
+        Core.nexusRetiredAsks(machine, accountCalls.keys).forEach { accountCalls[it]?.cancel() }
     }
 
     /** A feature scope is usable only once the kept session and the journal agree with core. */

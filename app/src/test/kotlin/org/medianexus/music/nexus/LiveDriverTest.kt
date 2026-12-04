@@ -79,6 +79,8 @@ class LiveDriverTest {
     private val askChecks = java.util.concurrent.ConcurrentLinkedQueue<JsonObject>()
     private val accountBoundaries = LinkedBlockingQueue<String>()
     private val droppedAsks = LinkedBlockingQueue<JsonObject>()
+    private val answeredAsks = LinkedBlockingQueue<Pair<JsonPrimitive, Long>>()
+    private val heldHello = AtomicReference<HeldHello?>()
     private val preparedPasswordWrite = AtomicReference<CountDownLatch?>()
     private val continuePasswordWrite = CountDownLatch(1)
     private val asleep = java.util.concurrent.atomic.AtomicLong()
@@ -100,6 +102,11 @@ class LiveDriverTest {
                 MockResponse.Builder().code(503).body("{}").build()
             } else when (request.url.encodedPath) {
                 "/nexus/api/hello" -> {
+                    heldHello.getAndSet(null)?.let { hold ->
+                        hold.authenticated = request.headers["Authorization"] != null
+                        hold.entered.countDown()
+                        check(hold.release.await(9, TimeUnit.SECONDS)) { "test did not release the hello" }
+                    }
                     val hello = Core.nexusStandIn(buildJsonObject {
                         put("kind", "hello")
                         put("backend", BackendStandIn.BACKEND_ID)
@@ -317,6 +324,43 @@ class LiveDriverTest {
         assertFalse("the retired feature cannot return a server result", result["decision"] == JsonPrimitive("server"))
     }
 
+    @Test
+    fun signingOutLeavesAnAnonymousHelloOnItsSocket() = runBlocking {
+        begin(enabled = false)
+        driver.stop()
+        askChecks.clear()
+        answeredAsks.clear()
+        val park = parkFirstWrite("/nexus/api/hello")
+        val hold = HeldHello()
+        heldHello.set(hold)
+        val before = hellos()
+        try {
+            make(enabled = false)
+            assertTrue("the saved account did not send a hello", park.entered.await(5, TimeUnit.SECONDS))
+            val verify = checkNotNull(askChecks.poll()?.get("ask") as? JsonPrimitive)
+            park.release.countDown()
+            assertTrue("the server did not receive the hello", hold.entered.await(5, TimeUnit.SECONDS))
+            assertFalse(hold.authenticated)
+            withTimeout(4_500) { driver.appSession.first { it != null } }
+            driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+            withTimeout(4_500) { driver.appSession.first { it == null } }
+            assertEquals("retirement cancelled the anonymous hello socket", 1L, park.closed.count)
+            hold.release.countDown()
+            withTimeout(5_000) {
+                while (answeredAsks.poll() != (verify to 200L)) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            withTimeout(5_000) {
+                while ("POST /nexus/api/signout" !in backend.asked) kotlinx.coroutines.delay(5)
+            }
+            assertEquals("sign-out required one fresh verification", before + 2, hellos())
+        } finally {
+            park.release.countDown()
+            hold.release.countDown()
+        }
+    }
+
     private suspend fun signOutDuringFirstWrite(park: HeaderPark) {
         val releaseTell = CountDownLatch(1)
         signOutWriteRelease = releaseTell
@@ -412,9 +456,10 @@ class LiveDriverTest {
         val closed = CountDownLatch(1)
         val writeFinished = CountDownLatch(1)
         private val armed = ThreadLocal<Boolean>()
+        private val first = java.util.concurrent.atomic.AtomicBoolean(true)
 
         fun prepared(path: String) {
-            if (path == this.path) armed.set(true)
+            if (path == this.path && first.compareAndSet(true, false)) armed.set(true)
         }
 
         override fun createSocket(): Socket = ParkedSocket()
@@ -451,6 +496,12 @@ class LiveDriverTest {
         override fun createSocket(host: InetAddress, port: Int): Socket = error("Only unconnected sockets are used")
         override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = error("Only unconnected sockets are used")
         override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = error("Only unconnected sockets are used")
+    }
+
+    private class HeldHello {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var authenticated = false
     }
 
     @Test
@@ -1964,6 +2015,11 @@ class LiveDriverTest {
                 val event = (call["happened"] as? JsonObject)?.get("event") as? JsonObject
                 if (event?.containsKey("transport_changed") == true) accountBoundaries.add("transport_changed")
                 (event?.get("ask_cancelled") as? JsonObject)?.let(droppedAsks::add)
+                (event?.get("answered") as? JsonObject)?.let { answer ->
+                    val id = answer["ask"] as? JsonPrimitive
+                    val status = answer.long("status")
+                    if (id != null && status != null) answeredAsks.add(id to status)
+                }
             },
         )
         driver.start()
