@@ -115,7 +115,7 @@ internal class ComponentHolds(private val broken: Broken, private val standIn: B
     }
 
     /** Checks that every hold taken is still in place, after `what` completed. */
-    fun stillStuck(what: String) {
+    fun stillStuck(what: String, accountRetired: Boolean = false) {
         for ((name, state) in held) assertTrue("$what: the hold of the $name had let go", state.get() != 2)
         val client = client ?: return
         when {
@@ -127,8 +127,17 @@ internal class ComponentHolds(private val broken: Broken, private val standIn: B
             // [beforeStep]. Every other kept request is held to the end.)
             // (A step can end with a new ask on its way to the stand-in, sent and not yet arrived:
             // looked at until it has.)
-            keeps && broken != Broken.SATURATED -> until("$what: the stand-in still keeps the check") { ownRequestHeld(client) }
-            broken == Broken.HALF_CONNECTED -> until("$what: the check's answer is still being read") { ownAnswerHalfRead(client) }
+            keeps && broken != Broken.SATURATED -> {
+                if (accountRetired) {
+                    // Sign-out closes the client socket while the stand-in is still withholding its reply.
+                    assertTrue("$what: the stand-in released the old check", standIn.nexusActive.get() >= 1)
+                } else {
+                    until("$what: the stand-in still keeps the check") { ownRequestHeld(client) }
+                }
+            }
+            // The half reply was acknowledged by beforeStep. Retirement closes that read as well.
+            broken == Broken.HALF_CONNECTED && !accountRetired ->
+                until("$what: the check's answer is still being read") { ownAnswerHalfRead(client) }
             else -> {}
         }
     }

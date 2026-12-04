@@ -93,6 +93,7 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
                 var returning: Job? = null
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    val aimed = onAdd
                     val gesture = QueueSwipeGesture(left + down.position.x, edge, viewConfiguration.touchSlop, minOf(trigger, size.width * .4f))
                     if (gesture.state == QueueSwipeGesture.State.IGNORED) return@awaitEachGesture
                     var buzzed = false
@@ -104,7 +105,7 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
                             if (change.changedToUpIgnoreConsumed()) {
                                 if (gesture.state == QueueSwipeGesture.State.MOVING) {
                                     change.consume()
-                                    gesture.finish { onAdd() }
+                                    gesture.finish { aimed() }
                                 }
                                 break
                             }

@@ -16,6 +16,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -24,12 +27,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.BuildConfig
+import org.medianexus.music.App
+import org.medianexus.music.graph
+import org.medianexus.music.playback.Steered
 import org.medianexus.music.ui.link.HostFixtures as F
 import org.medianexus.music.ui.player.MiniPlayerFace
+import org.medianexus.music.ui.player.SeekBar
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.Ui
 import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
@@ -133,6 +144,20 @@ class HostScreensTest {
     }
 
     @Test
+    fun theHeldMiniPlayerNamesTheDeviceWhenNoSongIsKnown() {
+        val position = mutableStateOf(0L)
+        val duration = mutableStateOf(0L)
+        val activity = show {
+            MiniPlayerFace("", "", "", F.held.copy(playingOn = null), null, false, null,
+                {}, false, true, {}, {}, position, duration, {}, {}, {})
+        }
+        val all = nodes(activity.window.decorView)
+        assertNotNull(all.saying("STUDY-LAPTOP"))
+        assertNotNull(all.saying("Reconnecting to STUDY-LAPTOP"))
+        assertNull(all.saying("Nothing is playing"))
+    }
+
+    @Test
     fun theListHasItsThreeGroupsAndOnlyLiveRowsCanBeTapped() {
         val chosen = mutableListOf<Long>()
         val activity = show { HostDevicesList(F.nobody, onChoose = { chosen += it }) }
@@ -149,6 +174,37 @@ class HostScreensTest {
         assertEquals("Tablet. Update Nexus Music on Tablet to control it from here", tablet.said.first())
         assertFalse("not here: cannot be tapped", tablet.clickable)
         assertFalse("with nobody the host, this phone has nothing to take", all.starting("This phone")!!.clickable)
+    }
+
+    @Test
+    fun anOpenDevicesListNamesTheHeldHostEvenWithoutItsLiveRow() {
+        val host = mutableStateOf(F.there)
+        val activity = show { HostDevicesList(host.value, onChoose = {}) }
+        assertNotNull(nodes(activity.window.decorView).starting("STUDY-LAPTOP"))
+        host.value = F.held.copy(playingOn = null, nothingPlaying = F.nobody.nothingPlaying,
+            playsHere = F.nobody.playsHere)
+        frames()
+        val all = nodes(activity.window.decorView)
+        assertNotNull(all.saying("Reconnecting to STUDY-LAPTOP"))
+        assertNull(all.saying("Nothing is playing"))
+        assertNull(all.saying("Music you start plays on this phone."))
+    }
+
+    @Test
+    @Config(application = App::class)
+    fun theHeldSeekBarStillAcceptsAnAccessibilityPress() {
+        val app = RuntimeEnvironment.getApplication()
+        val ui = Ui(app.graph, Navigator.fresh())
+        val view = checkNotNull(Steered.read(Json.parseToJsonElement(
+            """{"handle":11,"position_ms":1000,"view":{"against":{"queue_number":1},"player":{"full":{"now":{"id":"lake","duration":230}}}}}""",
+        ).jsonObject))
+        val activity = show {
+            androidx.compose.runtime.CompositionLocalProvider(LocalUi provides ui) { SeekBar(view, org.medianexus.music.playback.PlayerAim.Host(null, view.handle), held = true) }
+        }
+        val rail = checkNotNull(nodes(activity.window.decorView).saying("Seek"))
+        val seek = rail.config.getOrNull(SemanticsActions.SetProgress)?.action
+        assertNotNull("a held seek reaches the transport like a Play press does", seek)
+        assertTrue(seek!!.invoke(0.5f))
     }
 
     @Test
@@ -193,12 +249,12 @@ class HostScreensTest {
 
     @Test
     fun theOfferIsForItsOwnPress() {
-        val taken = mutableListOf<Long>()
+        val taken = mutableListOf<String>()
         val activity = show { HostTroubleLine(F.notAnswering.trouble!!, { taken += it }) }
         val all = nodes(activity.window.decorView)
         assertNotNull(all.saying("STUDY-LAPTOP isn't answering."))
         all.saying("Play on this phone")!!.click()
-        assertEquals(listOf(7L), taken)
+        assertEquals(listOf("07".repeat(16)), taken)
     }
 
     @Test
@@ -213,8 +269,8 @@ class HostScreensTest {
         override val host = MutableStateFlow(start)
         val chosen = mutableListOf<Long>()
         var opened = 0
-        override fun choose(row: Long) { chosen += row }
-        override fun takeOffer(press: Long) {}
+        override fun choose(row: Long, from: JsonPrimitive?) { chosen += row }
+        override fun takeOffer(press: String) {}
         override fun devicesOpened() { opened++ }
     }
 

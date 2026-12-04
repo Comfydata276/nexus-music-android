@@ -128,7 +128,7 @@ private fun HostUi.reconnectingWords(): String =
 
 /** The line under the controls for a press that did not get through, and its one action. */
 @Composable
-fun HostTroubleLine(trouble: HostUi.Trouble, onTake: (Long) -> Unit, modifier: Modifier = Modifier) {
+fun HostTroubleLine(trouble: HostUi.Trouble, onTake: (String) -> Unit, modifier: Modifier = Modifier) {
     val colors = Theme.colors
     Row(
         modifier.fillMaxWidth().heightIn(min = Theme.dimens.touch),
@@ -139,7 +139,7 @@ fun HostTroubleLine(trouble: HostUi.Trouble, onTake: (Long) -> Unit, modifier: M
             Modifier.weight(1f).padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = Theme.type.label.copy(color = colors.text), maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
-        if (trouble.offer.isNotEmpty()) LinkText(trouble.offer, { onTake(trouble.press) }, color = colors.accentBright)
+        if (trouble.offer.isNotEmpty() && trouble.press != null) LinkText(trouble.offer, { onTake(trouble.press) }, color = colors.accentBright)
     }
 }
 
@@ -221,7 +221,7 @@ fun HostDevicesPane(link: HostLink, signedInAs: String = "", onClose: () -> Unit
         if (host == null) onClose()
         else if (chosen?.let { host.hasMusic(it) } == true) onClose()
     }
-    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row) }, signedInAs = signedInAs)
+    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row, host.transportDevice) }, signedInAs = signedInAs)
 }
 
 /** The row has the music and nothing is moving: a choice of it is done. */
@@ -239,10 +239,21 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
     ) {
         if (signedInAs.isNotEmpty()) item(key = "account") { SignedInAs(signedInAs) }
         val top = host.playingOn ?: thisPhone.takeIf { host.shown == HostUi.Shown.HERE }
-        if (top != null) {
+        if (host.reconnecting && top == null) {
+            item(key = "held") {
+                BasicText(
+                    host.reconnectingWords(),
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp).semantics {
+                        heading()
+                        liveRegion = LiveRegionMode.Polite
+                    },
+                    style = Theme.type.heading.copy(color = colors.muted),
+                )
+            }
+        } else if (top != null) {
             item(key = "h-playing") { GroupHeading(stringResource(R.string.host_playing_on)) }
             item(key = "playing") {
-                val row = if (host.reconnecting) top.copy(about = stringResource(R.string.host_reconnecting)) else top
+                val row = if (host.reconnecting) top.copy(about = host.reconnectingWords()) else top
                 HostDeviceRow(row, current = true, moving = false, dim = host.dim, onChoose = {})
             }
         } else if (host.nothingPlaying.isNotEmpty()) {
@@ -254,7 +265,10 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
             }
         }
         val playOn = listOfNotNull(thisPhone.takeIf { host.shown != HostUi.Shown.HERE }) + host.playOn
-        item(key = "h-play-on") { GroupHeading(stringResource(R.string.host_play_on), rule = top != null || host.nothingPlaying.isNotEmpty()) }
+        item(key = "h-play-on") {
+            GroupHeading(stringResource(R.string.host_play_on),
+                rule = top != null || host.reconnecting || host.nothingPlaying.isNotEmpty())
+        }
         items(playOn, key = { "p${it.key}" }) { row ->
             HostDeviceRow(row, current = false, moving = host.moving == row.key, dim = false, onChoose = { onChoose(row.key) })
         }

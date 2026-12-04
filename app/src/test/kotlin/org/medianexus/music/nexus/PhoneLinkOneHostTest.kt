@@ -78,27 +78,29 @@ class PhoneLinkOneHostTest {
         assertEquals(listOf(HostUi.Row(5, "Tablet", phone = true)), ui.playOn)
         assertEquals(listOf(6L), ui.notHere.map { it.key })
         assertEquals(HostUi.Row(HostUi.HERE, "This phone", phone = true, tappable = true), ui.thisPhone)
-        assertEquals(HostUi.Trouble("Den isn't answering.", "Play on this phone", 1), ui.trouble)
+        val offer = "0b".repeat(16)
+        assertEquals(HostUi.Trouble("Den isn't answering.", "Play on this phone", offer), ui.trouble)
 
         // A row tapped: core picks; the row shows it is moving until the music has moved.
-        link.choose(5)
+        link.choose(5, ui.transportDevice)
         assertEquals(5L, link.host.value?.moving)
         runCurrent()
         assertEquals(buildJsonObject { put("choose", buildJsonObject { put("row", 5) }) }, events.last())
         // This phone's own row is a take.
-        link.choose(HostUi.HERE)
+        link.choose(HostUi.HERE, ui.transportDevice)
+        assertEquals(HostUi.HERE, link.host.value?.moving)
         runCurrent()
-        assertEquals(JsonPrimitive("play_here"), events.last())
+        assertEquals(Json.parseToJsonElement("""{"host_control":{"device":2,"action":"take_here"}}"""), events.last())
+        assertNull(link.host.value?.moving)
 
-        // The offer taken for its own press only: core is told, and plays what it hands back.
-        val started = mutableListOf<PhoneLink.OfferPlay?>()
-        link.startHere = { started += it }
-        link.takeOffer(2)
+        // The worker gets the exact offer that was tapped, even after the next paint arrives.
+        val older = "0a".repeat(16)
+        link.takeOffer(older)
         runCurrent()
-        assertEquals(JsonPrimitive("play_here"), events.last())
-        link.takeOffer(1)
+        assertEquals(PhoneLink.effect("take_offer") { put("press", older) }, events.last())
+        link.takeOffer(offer)
         runCurrent()
-        assertEquals(JsonPrimitive("take_offer"), events.last())
+        assertEquals(PhoneLink.effect("take_offer") { put("press", offer) }, events.last())
     }
 
     @Test
@@ -145,7 +147,9 @@ class PhoneLinkOneHostTest {
                     else -> JsonPrimitive("nobody")
                 }
                 buildJsonObject {
-                    put("effects", JsonArray(emptyList()))
+                    val press = (input["event"] as? JsonObject)?.get("host_control")
+                    val result = if (held && press != null) buildJsonObject { put("app_transport", "held") } else null
+                    put("effects", JsonArray(listOfNotNull(result)))
                     put("snapshot", buildJsonObject {
                         put("host", JsonObject(view.jsonObject + mapOf("shown" to shown, "dim" to JsonPrimitive(held))))
                     })
@@ -169,10 +173,10 @@ class PhoneLinkOneHostTest {
         link.transportLost(Json.parseToJsonElement(replacement).jsonObject)
         runCurrent()
         val beforePress = inputs.size
-        assertTrue(link.control(JsonPrimitive("toggle")))
+        assertTrue(link.control(JsonPrimitive("toggle"), paintedHost(link)))
         runCurrent()
         assertEquals(listOf("Waiting to reconnect to Den. Try again shortly."), words)
-        assertEquals(beforePress, inputs.size)
+        assertEquals(beforePress + 1, inputs.size)
 
         advanceTimeBy(6_999)
         runCurrent()
@@ -180,21 +184,126 @@ class PhoneLinkOneHostTest {
         advanceTimeBy(1)
         runCurrent()
         assertEquals(HostUi.Shown.NOBODY, link.host.value?.shown)
-        assertFalse(link.control(JsonPrimitive("toggle")))
     }
 
     @Test
-    fun aCarConnectionReturnsAStillDimmedControlToTheLocalPlayer() = runTest {
+    fun aSeekAfterTheHeldLineExpiresStaysOnTheLocalPlayer() = localSeekWithoutATurn("nobody", down = true)
+
+    @Test
+    fun aSeekOnAHealthyLineWithNobodyHostingStaysOnTheLocalPlayer() = localSeekWithoutATurn("nobody")
+
+    @Test
+    fun aSeekOnAHealthyLineWithThePhoneHostingStaysOnTheLocalPlayer() = localSeekWithoutATurn("here")
+
+    private fun localSeekWithoutATurn(host: String, down: Boolean = false) = runTest {
+        var verdict: JsonElement = if (down) view.jsonObject.getValue("shown") else JsonPrimitive(host)
+        var turns = 0
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            oneHost = true, nativeTurn = { _, _ ->
+                turns++
+                buildJsonObject {
+                    put("snapshot", buildJsonObject {
+                        put("host", JsonObject(view.jsonObject + ("shown" to verdict)))
+                    })
+                }
+            })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        if (down) {
+            link.transportLost(Json.parseToJsonElement(line).jsonObject)
+            verdict = Json.parseToJsonElement("""{"held":{"device":2}}""")
+            runCurrent()
+            advanceTimeBy(10_000)
+            verdict = JsonPrimitive(host)
+            link.wake()
+            runCurrent()
+        }
+        assertEquals(if (host == "here") HostUi.Shown.HERE else HostUi.Shown.NOBODY, link.host.value?.shown)
+        val before = turns
+        var position = 0
+        if (!link.control(PhoneLink.press("seek", JsonPrimitive(45)),
+                org.medianexus.music.playback.PlayerAim.Here(org.medianexus.music.playback.UpNext()))
+        ) position = 45
+        assertEquals("the local seek reaches the player at once", 45, position)
+        runCurrent()
+        assertEquals("no link turn was used for the seek", before, turns)
+    }
+
+    @Test
+    fun aPressQueuedBeforeHeldGetsTheWordsFromItsOwnTurn() = transportAcrossAChange("loss")
+
+    @Test
+    fun aPressBeforeTheDeadlineWakeUsesTheCurrentClock() = transportAcrossAChange("deadline")
+
+    @Test
+    fun aSeekOnTheOldRailGetsTheWordsFromItsOwnTurn() =
+        transportAcrossAChange("loss", PhoneLink.press("seek", JsonPrimitive(53)), captured = 4)
+
+    private fun transportAcrossAChange(change: String, press: JsonElement = JsonPrimitive("toggle"),
+        captured: Long? = null,
+    ) = runTest {
+        val words = mutableListOf<String>()
+        val presses = mutableListOf<JsonObject>()
+        var now = 0L
+        var lost = false
+        val link = PhoneLink(backgroundScope, { true }, { words += it }, { emptyMap() },
+            clock = { now }, dispatcher = StandardTestDispatcher(testScheduler), oneHost = true,
+            nativeTurn = { input, _ ->
+                val held = lost && now < 10_000
+                val press = (input["event"] as? JsonObject)?.get("host_control")
+                if (press != null) presses += input
+                val shown = if (held) Json.parseToJsonElement("""{"held":{"device":2}}""")
+                    else if (lost) JsonPrimitive("nobody") else view.jsonObject.getValue("shown")
+                buildJsonObject {
+                    put("effects", JsonArray(if (press == null) emptyList() else listOf(
+                        buildJsonObject { put("app_transport", if (held) "held" else "changed") },
+                    )))
+                    put("snapshot", buildJsonObject {
+                        put("host", JsonObject(view.jsonObject + mapOf("shown" to shown, "dim" to JsonPrimitive(held), "held_until_ms" to JsonPrimitive(if (held) 10_000 else null))))
+                    })
+                    if (held) put("next_ms", 10_000)
+                }
+            })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
+
+        lost = true
+        link.transportLost(Json.parseToJsonElement(line).jsonObject)
+        if (change != "loss") {
+            runCurrent()
+            assertEquals(HostUi.Shown.HELD, link.host.value?.shown)
+        }
+        if (change == "deadline") now = 10_001
+
+        assertTrue(link.control(press, paintedHost(link, captured)))
+        assertTrue(words.isEmpty())
+        runCurrent()
+        assertEquals(1, presses.size)
+        assertEquals(listOf(if (change == "loss") "Waiting to reconnect to Den. Try again shortly."
+            else "Playback devices changed. Try again."), words)
+    }
+
+    private fun paintedHost(link: PhoneLink, view: Long? = null) =
+        org.medianexus.music.playback.PlayerAim.Host(link.host.value?.transportDevice, view ?: link.host.value?.transportView)
+
+    @Test
+    fun aCarConnectionDoesNotReaimAControlPaintedForTheHeldHost() = runTest {
         val words = mutableListOf<String>()
         var lost = false
         var car: org.medianexus.music.playback.CarPresence.Seen? = null
         val link = PhoneLink(backgroundScope, { true }, { words += it }, { emptyMap() },
             clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
-            oneHost = true, car = { car }, nativeTurn = { _, _ ->
+            oneHost = true, car = { car }, nativeTurn = { input, _ ->
                 val shown = if (lost) Json.parseToJsonElement("""{"held":{"device":2}}""")
                     else view.jsonObject.getValue("shown")
                 buildJsonObject {
-                    put("effects", JsonArray(emptyList()))
+                    val pressed = (input["event"] as? JsonObject)?.containsKey("host_control") == true
+                    put("effects", if (pressed && car != null) Json.parseToJsonElement("""[{"app_transport":"changed"}]""")
+                        else JsonArray(emptyList()))
                     put("snapshot", buildJsonObject {
                         put("host", JsonObject(view.jsonObject + mapOf("shown" to shown, "dim" to JsonPrimitive(lost))))
                     })
@@ -208,10 +317,12 @@ class PhoneLinkOneHostTest {
         runCurrent()
         assertEquals(HostUi.Shown.HELD, link.host.value?.shown)
 
-        // Projection is present before this still-dimmed screen gets its next view.
+        // The car connects before this still-dimmed screen gets its next view.
+        val aim = paintedHost(link)
         car = org.medianexus.music.playback.CarPresence.Seen(true, testScheduler.currentTime, 1)
-        assertFalse("the waiting view must let the player take this Play", link.control(JsonPrimitive("toggle")))
-        assertTrue(words.isEmpty())
+        assertTrue(link.control(JsonPrimitive("toggle"), aim))
+        runCurrent()
+        assertEquals(listOf("Playback devices changed. Try again."), words)
     }
 
 
@@ -337,8 +448,8 @@ class PhoneLinkOneHostTest {
         assertNull(link.host.value)
         var started = 0
         link.startHere = { started++ }
-        link.choose(5)
-        link.takeOffer(1)
+        link.choose(5, null)
+        link.takeOffer("01".repeat(16))
         link.clearTrouble()
         runCurrent()
         assertEquals(0, started)

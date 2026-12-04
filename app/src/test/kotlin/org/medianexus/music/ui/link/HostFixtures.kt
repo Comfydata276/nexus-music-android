@@ -32,7 +32,7 @@ internal object HostFixtures {
     val couldNotMove = here.copy(note = "Living room PC didn't start in time, so this phone was left playing.")
     val emptyThere = nobody.copy(note = "Nothing to play on Living room PC.")
 
-    private fun trouble(words: String, offer: String = "Play on this phone") = Trouble(words, offer, press = 7)
+    private fun trouble(words: String, offer: String = "Play on this phone") = Trouble(words, offer, press = "07".repeat(16))
     val notAnswering = there.copy(trouble = trouble("STUDY-LAPTOP isn't answering."))
     val couldNot = there.copy(trouble = trouble("STUDY-LAPTOP couldn't do that."))
     val didNotGet = there.copy(trouble = trouble("STUDY-LAPTOP didn't get that."))

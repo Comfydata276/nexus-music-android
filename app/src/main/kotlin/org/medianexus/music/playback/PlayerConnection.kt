@@ -16,6 +16,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +34,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
 import org.medianexus.music.Accounts
+import org.medianexus.music.R
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.SettingsStore
@@ -60,6 +62,14 @@ data class UpNext(
     val revision: Long = 0L,
     val currentEntry: Long = AppCommands.NONE,
 )
+
+/** The player shown by the control at the tap, with its queue or captured device view. */
+@Immutable
+internal sealed interface PlayerAim {
+    data class Here(val queue: UpNext, val source: String? = null, val song: String? = null) : PlayerAim
+    data class Host(val device: JsonPrimitive?, val view: Long?) : PlayerAim
+    data class Steered(val row: Long?, val view: Long?) : PlayerAim
+}
 
 /**
  * Where what's playing came from: the list's route key ("album:<id>"), and the place in that
@@ -103,6 +113,7 @@ class PlayerConnection(
     /** What songs are streamed as (the app's one place for it): the format line's, before
      *  the player has opened the song. */
     private val quality: StreamQuality = StreamQuality(settings.state),
+    private val screenWords: (String) -> Unit,
 ) {
     internal var phoneLink: PhoneLink? = null
 
@@ -234,7 +245,11 @@ class PlayerConnection(
         again.wanted()
         if (future != null) return
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-        val pending = MediaController.Builder(context, token).setListener(listener).buildAsync()
+        val builder = MediaController.Builder(context, token).setListener(listener)
+        if (phoneLink?.oneHost == true) builder.setConnectionHints(Bundle().apply {
+            putBoolean(AppCommands.SCREEN_TRANSPORT, true)
+        })
+        val pending = builder.buildAsync()
         future = pending
         pending.addListener({
             val connected = runCatching { pending.get() }.getOrNull()
@@ -435,24 +450,38 @@ class PlayerConnection(
         preparation.invokeOnCompletion { gate.playSettled(play) }
     }
 
-    /** Plays these straight after the song playing. True if queued for the local player. */
-    fun playNext(songs: List<Song>) = enqueue(songs, playNext = true)
-
-    /** Adds these to the end of "Next in queue". True if queued for the local player. */
-    fun addToQueue(songs: List<Song>) = enqueue(songs, playNext = false)
-
-    private fun enqueue(songs: List<Song>, playNext: Boolean): Boolean {
-        val link = phoneLink
-        // One-host mode: no queue is edited while the view is held.
-        if (link?.heldView() == true) return false
-        val target = link?.target()
-        if (link != null && target != null) {
-            link.selection(target, songs, playNext)
-            return false
+    /** Queues these songs on the player the menu or row showed. */
+    internal fun queueSongs(songs: List<Song>, next: Boolean, aim: PlayerAim, applied: () -> Unit) {
+        if (aim !is PlayerAim.Here) {
+            phoneLink?.queueSongs(songs, next, aim)
+            return
         }
+        val args = AppCommands.enqueueArgs(songs, next)
+        if (editOwn(AppCommands.ENQUEUE, args, aim.queue, applied = applied)) return
         Choices.take()
-        send(AppCommands.ENQUEUE, AppCommands.enqueueArgs(songs, playNext))
-        return true
+        send(AppCommands.ENQUEUE, args)
+        applied()
+    }
+
+    /** Settle one-host routing before looking up a collection. The edit checks the full
+     * painted aim after the read, since the player, queue or song can change meanwhile. */
+    internal fun findQueueSongs(
+        aim: PlayerAim, lookup: suspend () -> List<Song>?, moved: () -> Unit, act: (List<Song>) -> Unit,
+    ) {
+        val account = accounts.state.value
+        val read: () -> Unit = {
+            scope.launch(Dispatchers.Main.immediate) {
+                if (accounts.state.value !== account) return@launch moved()
+                val songs = lookup() ?: return@launch
+                if (accounts.state.value === account) act(songs) else moved()
+            }
+        }
+        when (aim) {
+            is PlayerAim.Host -> phoneLink?.checkQueueLookup(aim, read)
+                ?: screenWords(context.getString(R.string.host_transport_changed))
+            is PlayerAim.Here -> phoneLink?.takeIf { it.oneHost }?.checkQueueLookup(aim, read) ?: read()
+            is PlayerAim.Steered -> read()
+        }
     }
 
     // Each of these names the queue entry it means by the entry's own number (`UpNext.uids`),
@@ -461,54 +490,77 @@ class PlayerConnection(
 
     /** Moves the entry `uid` to straight after the entry `after` (null: straight after the
      *  song playing), into "Next in queue" (`queued`) or out of it. */
-    fun move(uid: Long, after: Long?, queued: Boolean) {
+    fun move(uid: Long, after: Long?, queued: Boolean, painted: UpNext) {
         if (uid == AppCommands.NONE) return
         // A change to the queue is the person's choice, at the tap (order of choices): a
         // queue from another device that was on its way into the player ("Continue here",
         // or one taken up unasked) gives way to it, and does not replace what was changed.
+        val args = Bundle().apply { putLong("uid", uid); putLong("after", after ?: AppCommands.NONE); putBoolean("queued", queued) }
+        if (editOwn(AppCommands.MOVE, args, painted)) return
         Choices.take()
-        send(AppCommands.MOVE, Bundle().apply { putLong("uid", uid); putLong("after", after ?: AppCommands.NONE); putBoolean("queued", queued) })
+        send(AppCommands.MOVE, args)
     }
 
     /** Takes the entry `uid` out of the queue. */
-    fun remove(uid: Long) {
+    fun remove(uid: Long, painted: UpNext) {
         if (uid == AppCommands.NONE) return
         // (A choice, at the tap: see [move].)
+        val args = Bundle().apply { putLong("uid", uid) }
+        if (editOwn(AppCommands.REMOVE, args, painted)) return
         Choices.take()
-        send(AppCommands.REMOVE, Bundle().apply { putLong("uid", uid) })
+        send(AppCommands.REMOVE, args)
     }
 
     /** Empties "Next in queue" (`queued`), or the rest of the list after it. */
-    fun clear(queued: Boolean, expected: UpNext = queue.value, changed: () -> Unit = {}) {
-        // (A choice, at the tap: see [move].)
-        Choices.take()
+    fun clear(queued: Boolean, expected: UpNext, changed: (() -> Unit)? = null) {
         val args = Bundle().apply {
             putBoolean("queued", queued)
             putLong(AppCommands.CLEAR_REVISION, expected.revision)
             putLong(AppCommands.CLEAR_ENTRY, expected.currentEntry)
         }
+        if (editOwn(AppCommands.CLEAR, args, expected, changed = changed)) return
+        Choices.take()
         withController { controller ->
             val sent = controller.sendCustomCommand(AppCommands.CLEAR, args)
             sent.addListener({
-                if (runCatching { sent.get().resultCode }.getOrNull() != androidx.media3.session.SessionResult.RESULT_SUCCESS) changed()
+                if (runCatching { sent.get().resultCode }.getOrNull() != androidx.media3.session.SessionResult.RESULT_SUCCESS) changed?.invoke()
             }, ContextCompat.getMainExecutor(context))
         }
     }
 
     /** Plays the entry `uid` now. */
-    fun jump(uid: Long) {
+    fun jump(uid: Long, painted: UpNext) {
         if (uid == AppCommands.NONE) return
         // A choice, at the tap (order of choices): a lookup still out for something older gives way.
+        val args = Bundle().apply { putLong("uid", uid) }
+        if (editOwn(AppCommands.JUMP, args, painted, reservesStart = true)) return
         Choices.take()
-        withReservedPlay { it.sendCustomCommand(AppCommands.JUMP, Bundle().apply { putLong("uid", uid) }) }
+        withReservedPlay { it.sendCustomCommand(AppCommands.JUMP, args) }
     }
 
-    fun playPause() {
-        if (linkedControl(JsonPrimitive("toggle"))) return
+    private fun editOwn(
+        command: SessionCommand, args: Bundle, painted: UpNext, reservesStart: Boolean = false,
+        changed: (() -> Unit)? = null, applied: (() -> Unit)? = null,
+    ): Boolean {
+        if (phoneLink?.oneHost != true) return false
+        AppCommands.aim(args, painted)
+        dispatchOwn(command, args, reservesStart, changed, applied)
+        return true
+    }
+
+    internal fun playPause(aim: PlayerAim, wasPlaying: Boolean) {
+        if (aim !is PlayerAim.Here) {
+            phoneLink?.control(PhoneLink.press("play", JsonPrimitive(!wasPlaying)), aim)
+            return
+        }
+        if (phoneLink?.oneHost == true) {
+            controlHere(if (wasPlaying) AppCommands.Control.PAUSE else AppCommands.Control.PLAY, aim)
+            return
+        }
         // Resuming (or pausing) takes its place at the tap (order of choices): a lookup still
         // out for something chosen before it gives way to it. Arriving, it takes no other.
         Choices.tapPlayPause()
-        ownPlayPause()
+        ownPlayPause(wasPlaying)
     }
 
     /** One-host mode's offer taken for a tapped song or list: those songs start here, past
@@ -530,8 +582,8 @@ class PlayerConnection(
     fun pauseOwn() = withController { it.pause() }
 
     /** Play or pause on this phone's own player, whatever the screens are showing. */
-    fun ownPlayPause() = withReservedPlay { c ->
-        if (c.isPlaying || (c.playWhenReady && c.playbackState == Player.STATE_BUFFERING)) {
+    private fun ownPlayPause(wasPlaying: Boolean) = withReservedPlay { c ->
+        if (wasPlaying) {
             c.pause()
             null
         } else {
@@ -546,51 +598,93 @@ class PlayerConnection(
         return controller.sendCustomCommand(AppCommands.PLAY_SENT, Bundle.EMPTY)
     }
 
-    fun next() {
-        if (linkedControl(JsonPrimitive("next"))) return
-        withController { it.seekToNext() }
+    internal fun next(aim: PlayerAim) =
+        transport(JsonPrimitive("next"), aim, AppCommands.Control.NEXT) { withController { it.seekToNext() } }
+
+    internal fun previous(aim: PlayerAim) =
+        transport(JsonPrimitive("previous"), aim, AppCommands.Control.PREVIOUS) { withController { it.seekToPrevious() } }
+
+    internal fun seek(positionMs: Long, aim: PlayerAim, songId: String? = null) {
+        val press = PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0))
+        if (aim !is PlayerAim.Here) {
+            phoneLink?.control(press, aim)
+        } else if (songId != null || phoneLink?.oneHost == true) {
+            controlHere(AppCommands.Control.SEEK, aim, songId) { putLong("position", positionMs) }
+        } else seekHere(positionMs)
     }
 
-    fun previous() {
-        if (linkedControl(JsonPrimitive("previous"))) return
-        withController { it.seekToPrevious() }
-    }
-
-    fun seek(positionMs: Long) {
-        if (linkedControl(PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0)))) return
+    private fun seekHere(positionMs: Long) {
         withController {
             it.seekTo(positionMs)
-            // The place the player holds, never the place that was asked for: a seek the
-            // player did not take must not look as if it had been made. (This line used to
-            // put the asked-for place on the screen, which is how a seek that was never
-            // sent went unseen.)
+            // The place the player holds, never the place that was asked for.
             positionNow.value = it.currentPosition.coerceAtLeast(0)
         }
     }
 
-    fun setShuffle(on: Boolean) {
-        if (linkedControl(JsonPrimitive("shuffle"))) return
-        withController { it.shuffleModeEnabled = on }
+    internal fun setShuffle(on: Boolean, aim: PlayerAim) {
+        if (aim !is PlayerAim.Here) {
+            phoneLink?.control(JsonPrimitive("shuffle"), aim)
+        } else if (phoneLink?.oneHost == true) {
+            controlHere(AppCommands.Control.SHUFFLE, aim) { putBoolean("shuffle", on) }
+        } else withController { it.shuffleModeEnabled = on }
     }
 
-    fun setRepeat(mode: Int) {
-        if (linkedControl(JsonPrimitive("repeat"))) return
-        withController { it.repeatMode = QueuePlayer.exoRepeat(mode) }
+    internal fun setRepeat(mode: Int, aim: PlayerAim) {
+        if (aim !is PlayerAim.Here) {
+            phoneLink?.control(JsonPrimitive("repeat"), aim)
+        } else if (phoneLink?.oneHost == true) {
+            controlHere(AppCommands.Control.REPEAT, aim) { putInt("repeat", mode) }
+        } else withController { it.repeatMode = QueuePlayer.exoRepeat(mode) }
     }
 
-    /** Off, the whole queue, one song, and round again: the repeat button. */
-    fun cycleRepeat() {
-        setRepeat((repeatNow.value + 1) % 3)
+    private fun transport(press: JsonElement, aim: PlayerAim, control: AppCommands.Control, here: () -> Unit) {
+        if (aim !is PlayerAim.Here) phoneLink?.control(press, aim)
+        else if (phoneLink?.oneHost == true) controlHere(control, aim) else here()
+    }
+
+    private fun controlHere(control: AppCommands.Control, aim: PlayerAim.Here, song: String? = null, fields: Bundle.() -> Unit = {}) {
+        val args = Bundle().apply {
+            putString("control", control.name)
+            AppCommands.aim(this, aim.queue, song ?: aim.song, aim.source)
+            fields()
+        }
+        dispatchOwn(AppCommands.CONTROL_HERE, args, reservesStart = control == AppCommands.Control.PLAY)
+    }
+
+    private fun dispatchOwn(
+        command: SessionCommand, args: Bundle, reservesStart: Boolean = false,
+        changed: (() -> Unit)? = null, applied: (() -> Unit)? = null,
+    ) {
+        val failed = changed ?: { screenWords(context.getString(R.string.host_transport_changed)) }
+        val dispatch = { controller: MediaController ->
+            val sent = controller.sendCustomCommand(command, args)
+            sent.addListener({
+                val result = runCatching { sent.get() }.getOrNull()
+                if (result?.resultCode != androidx.media3.session.SessionResult.RESULT_SUCCESS) {
+                    val words = result?.sessionError?.message
+                    if (words == null || changed != null) failed() else screenWords(words)
+                } else applied?.invoke()
+                if (command == AppCommands.CONTROL_HERE) positionNow.value = controller.currentPosition.coerceAtLeast(0)
+            }, ContextCompat.getMainExecutor(context))
+            sent
+        }
+        if (reservesStart) withReservedPlay(unavailable = failed, send = dispatch)
+        else withController(unavailable = failed) { dispatch(it) }
+    }
+
+    /** Off, the whole queue, one song, and round again. */
+    internal fun cycleRepeat(aim: PlayerAim, wasRepeat: Int) {
+        setRepeat((wasRepeat + 1) % 3, aim)
     }
 
     /** Likes or unlikes the song playing. */
-    fun toggleLike() {
-        val song = this.song.value ?: return
+    internal fun toggleLike(song: Song) {
         accounts.state.value?.likes?.toggle(song)
     }
 
-    internal fun linkedControl(press: JsonElement, captured: Long? = null): Boolean =
-        phoneLink?.control(press, captured) == true
+    internal fun linkedControl(press: JsonElement, aim: PlayerAim) {
+        phoneLink?.control(press, aim)
+    }
 
     private fun withController(unavailable: () -> Unit = {}, block: (MediaController) -> Unit) {
         val c = controller
@@ -608,12 +702,12 @@ class PlayerConnection(
 
     private fun sendPlay(args: Bundle) = withReservedPlay { it.sendCustomCommand(AppCommands.PLAY, args) }
 
-    private fun withReservedPlay(send: (MediaController) -> com.google.common.util.concurrent.ListenableFuture<*>?) {
+    private fun withReservedPlay(unavailable: () -> Unit = {}, send: (MediaController) -> com.google.common.util.concurrent.ListenableFuture<*>?) {
         val gate = org.medianexus.music.update.InstallGate.app
         val play = gate.playAsked()
         val settle = { gate.playSettled(play) }
         try {
-            withController(unavailable = settle) { controller ->
+            withController(unavailable = { settle(); unavailable() }) { controller ->
                 try {
                     val request = send(controller)
                     if (request == null) settle()

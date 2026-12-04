@@ -42,6 +42,7 @@ fun Slider(
     onRelease: (Float) -> Unit,
     enabled: Boolean = true,
     onCancel: () -> Unit = {},
+    dimmed: Boolean = false,
 ) {
     val colors = Theme.colors
     var dragging by remember { mutableStateOf(false) }
@@ -108,9 +109,9 @@ fun Slider(
         val track = 4.dp.toPx()
         val middle = size.height / 2
         val radius = CornerRadius(track / 2)
-        drawRoundRect(colors.track, Offset(0f, middle - track / 2), Size(size.width, track), radius, alpha = if (enabled) 1f else 0.5f)
+        drawRoundRect(colors.track, Offset(0f, middle - track / 2), Size(size.width, track), radius, alpha = if (enabled && !dimmed) 1f else 0.5f)
         drawRoundRect(fill, Offset(0f, middle - track / 2), Size(size.width * shown, track), radius)
-        if (enabled) {
+        if (enabled && !dimmed) {
             val r = knob.toPx() / 2
             drawCircle(Color.White, r, Offset((size.width * shown).coerceIn(r, size.width - r), middle))
         }

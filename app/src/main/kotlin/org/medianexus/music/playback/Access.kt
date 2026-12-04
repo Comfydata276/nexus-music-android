@@ -135,13 +135,14 @@ object Access {
 object AppActions {
     const val PLAY = "org.medianexus.music.app.PLAY"
     const val PLAY_SENT = "org.medianexus.music.app.PLAY_SENT"
+    const val CONTROL_HERE = "org.medianexus.music.app.CONTROL_HERE"
     const val ENQUEUE = "org.medianexus.music.app.ENQUEUE"
     const val MOVE = "org.medianexus.music.app.MOVE"
     const val REMOVE = "org.medianexus.music.app.REMOVE"
     const val CLEAR = "org.medianexus.music.app.CLEAR"
     const val JUMP = "org.medianexus.music.app.JUMP"
 
-    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP)
+    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP, CONTROL_HERE)
 }
 
 /**

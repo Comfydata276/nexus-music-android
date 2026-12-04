@@ -2,6 +2,7 @@ package org.medianexus.music.playback
 
 import android.os.Bundle
 import androidx.annotation.OptIn
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.SessionCommand
 import kotlinx.serialization.builtins.ListSerializer
@@ -25,19 +26,51 @@ import org.medianexus.music.net.Song
 object AppCommands {
     val PLAY = SessionCommand(AppActions.PLAY, Bundle.EMPTY)
     val PLAY_SENT = SessionCommand(AppActions.PLAY_SENT, Bundle.EMPTY)
+    internal val CONTROL_HERE = SessionCommand(AppActions.CONTROL_HERE, Bundle.EMPTY)
     val ENQUEUE = SessionCommand(AppActions.ENQUEUE, Bundle.EMPTY)
     val MOVE = SessionCommand(AppActions.MOVE, Bundle.EMPTY)
     val REMOVE = SessionCommand(AppActions.REMOVE, Bundle.EMPTY)
     val CLEAR = SessionCommand(AppActions.CLEAR, Bundle.EMPTY)
     val JUMP = SessionCommand(AppActions.JUMP, Bundle.EMPTY)
 
-    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP)
+    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP, CONTROL_HERE)
 
     /** No entry: entry numbers start at 1. */
     const val NONE = -1L
 
     const val CLEAR_REVISION = "clear_revision"
     const val CLEAR_ENTRY = "clear_entry"
+    internal const val SCREEN_TRANSPORT = "nexus_screen_transport"
+
+    internal enum class Control(val command: Int) {
+        PLAY(Player.COMMAND_PLAY_PAUSE), PAUSE(Player.COMMAND_PLAY_PAUSE),
+        NEXT(Player.COMMAND_SEEK_TO_NEXT), PREVIOUS(Player.COMMAND_SEEK_TO_PREVIOUS),
+        SEEK(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM),
+        SHUFFLE(Player.COMMAND_SET_SHUFFLE_MODE), REPEAT(Player.COMMAND_SET_REPEAT_MODE),
+    }
+
+    private const val AIM_QUEUE = "aim_queue"
+    private const val AIM_ENTRY = "aim_entry"
+    private const val AIM_SONG = "aim_song"
+    private const val AIM_SOURCE = "aim_source"
+
+    internal fun aim(args: Bundle, painted: UpNext, song: String? = null, source: String? = null) {
+        args.putLong(AIM_QUEUE, painted.revision)
+        args.putLong(AIM_ENTRY, painted.currentEntry)
+        if (song != null) args.putString(AIM_SONG, song)
+        if (source != null) args.putString(AIM_SOURCE, source)
+    }
+
+    internal fun hasAim(args: Bundle): Boolean = args.containsKey(AIM_QUEUE)
+
+    internal fun matchesAim(queue: Queue, args: Bundle, unboundPlay: Boolean = false): Boolean {
+        if (!hasAim(args)) return false
+        val entry = args.getLong(AIM_ENTRY, NONE)
+        if (unboundPlay && entry == NONE && !args.containsKey(AIM_SONG) && !args.containsKey(AIM_SOURCE)) return true
+        return args.getLong(AIM_QUEUE) == queue.revision && entry == (queue.currentUid() ?: NONE) &&
+            args.getString(AIM_SONG)?.let { it == queue.current()?.id } != false &&
+            args.getString(AIM_SOURCE)?.let { it == queue.source } != false
+    }
 
     /** The segment the screen described still belongs to this queue and playing occurrence. */
     internal fun clearMatches(queue: Queue, args: Bundle): Boolean =

@@ -307,18 +307,29 @@ class QueuePlayer(
         placeTakenAtTap = false
         if (!routePlayPause(playWhenReady)) return Futures.immediateVoidFuture()
         if (!playWhenReady && !tapped) moved()
-        val settle = if (playWhenReady) reservePlay() else null
+        return setPlaying(playWhenReady, mayPlay) ?: Futures.immediateVoidFuture()
+    }
+
+    /** A screen command already aimed and accepted on the service's player turn. */
+    internal fun playFromScreen(play: Boolean, allowed: () -> Boolean, commit: () -> Unit): Boolean =
+        setPlaying(play, allowed, commit, prepare = true) != null
+
+    private fun setPlaying(
+        play: Boolean,
+        allowed: () -> Boolean,
+        commit: () -> Unit = {},
+        prepare: Boolean = false,
+    ): ListenableFuture<*>? {
+        val settle = if (play) reservePlay() else null
         try {
-            if (playWhenReady) {
-                if (!mayPlay()) return Futures.immediateVoidFuture()
-                // A start that was refused left the player stopped (see refuseStart).
-                if (refused) {
-                    refused = false
-                    if (exo.playbackState == STATE_IDLE) exo.prepare()
-                }
+            if (play && !allowed()) return null
+            commit()
+            if (play && (refused || prepare)) {
+                refused = false
+                if (exo.playbackState == STATE_IDLE || prepare && exo.playerError != null) exo.prepare()
             }
             asking = true
-            return super.handleSetPlayWhenReady(playWhenReady)
+            return super.handleSetPlayWhenReady(play)
         } finally {
             asking = false
             settle?.invoke()

@@ -63,6 +63,7 @@ import org.medianexus.music.ui.parts.TrackRow
 import org.medianexus.music.ui.parts.TrackRowData
 import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.songCount
+import org.medianexus.music.ui.player.paintedListPlayback
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.SongMenu
@@ -132,10 +133,11 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
     val allActive = allActiveState.value
     val allFailed = allFailedState.value
     val player = ui.player
-    val from by player.from.collectAsStateWithLifecycle()
-    val queueShuffle by player.shuffle.collectAsStateWithLifecycle()
+    val playback = paintedListPlayback()
+    val from = playback.from
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     val key = DownloadedViews.SOURCE
+    val shuffle = if (from.isList(key)) playback.shuffle else settings.lists[key]?.shuffle ?: false
     val title = stringResource(R.string.downloads)
     val colors = Theme.colors
     val sideways = org.medianexus.music.ui.shell.sidewaysPhone()
@@ -149,10 +151,10 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                 canPlay = view.songs.isNotEmpty(),
                 playing = from.isList(key) && !from.paused,
                 onPlay = {
-                    if (from.isList(key)) player.playPause() else ui.play(view.songs, 0, title, key, anyStart = true)
+                    if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) else ui.play(view.songs, 0, title, key, anyStart = true)
                 },
-                shuffle = if (key == from.source) queueShuffle else settings.lists[key]?.shuffle ?: false,
-                onShuffle = { ui.toggleListShuffle(key, from.source, queueShuffle) },
+                shuffle = shuffle,
+                onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
                 inline = inline,
                 // While anything is on its way, the batch, and the button cancels it all (as
                 // Windows' button does on its Downloads page).

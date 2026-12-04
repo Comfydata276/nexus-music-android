@@ -159,7 +159,10 @@ class QueueDrag(private val optimistic: Boolean = true) {
     internal var shownRemote: Steered? by androidx.compose.runtime.mutableStateOf(null)
         private set
 
-    private data class Report(val rows: List<QueueRow>, val remote: Steered?)
+    internal var shownQueue by androidx.compose.runtime.mutableStateOf(UpNext())
+        private set
+
+    private data class Report(val rows: List<QueueRow>, val remote: Steered?, val queue: UpNext)
 
     /** A report that came while a song was being dragged. */
     private var held: Report? = null
@@ -171,7 +174,7 @@ class QueueDrag(private val optimistic: Boolean = true) {
     fun show(upNext: UpNext) = show(upNext, null)
 
     internal fun show(upNext: UpNext, remote: Steered?) {
-        val reported = Report(QueueRows.of(upNext.songs, upNext.queuedAhead, upNext.uids), remote)
+        val reported = Report(QueueRows.of(upNext.songs, upNext.queuedAhead, upNext.uids), remote, upNext)
         if (dragging != null) {
             held = reported
             return
@@ -181,6 +184,7 @@ class QueueDrag(private val optimistic: Boolean = true) {
 
     private fun follow(report: Report) {
         shownRemote = report.remote
+        shownQueue = report.queue
         val reported = report.rows
         val at = expected.indexOfFirst { QueueRows.sameOrder(it, reported) }
         if (at >= 0) {
@@ -254,7 +258,7 @@ class QueueDrag(private val optimistic: Boolean = true) {
      *  If the player's next report still has it, it is back. */
     fun removeNow(key: String) {
         // (Not while a song is being dragged: the player's next report shows it gone.)
-        if (dragging != null) return
+        if (!optimistic || dragging != null) return
         val row = rows.firstOrNull { it.key == key } as? QueueRow.Entry ?: return
         edited(QueueRows.removed(rows.toList(), row.uid))
     }

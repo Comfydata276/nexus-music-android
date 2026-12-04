@@ -122,7 +122,8 @@ fun TrackRow(
     }
     val add: (() -> Unit)? = queueSong?.takeIf { !unavailable && it.id.isNotEmpty() && it.radioUrl.isEmpty() }?.let { song ->
         val ui = LocalUi.current
-        ({ ui.addSongToQueue(song) })
+        val aim = org.medianexus.music.ui.player.paintedPlayer()
+        ({ ui.queueSongs(listOf(song), next = false, aim) })
     }
     val addLabel = stringResource(R.string.add_to_queue)
     QueueSwipeRow(modifier, add) { surface ->

@@ -38,6 +38,7 @@ import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.parts.TrackRow
 import org.medianexus.music.ui.parts.TrackRowData
 import org.medianexus.music.ui.parts.clock
+import org.medianexus.music.ui.player.paintedListPlayback
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.PageFeed
 import org.medianexus.music.ui.shell.SongMenu
@@ -116,8 +117,8 @@ fun SongListPage(
     val listDownload by remember(marks, ids, key) { derivedStateOf { ListDownload.of(marks.now, ids, key) } }
     val offline by remember(marks) { derivedStateOf { marks.offline } }
     val player = ui.player
-    val from by player.from.collectAsStateWithLifecycle()
-    val queueShuffle by player.shuffle.collectAsStateWithLifecycle()
+    val playback = paintedListPlayback()
+    val from = playback.from
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     val likedSet = likedSongs()
     val discWord = androidx.compose.ui.res.stringResource(org.medianexus.music.R.string.disc)
@@ -159,7 +160,7 @@ fun SongListPage(
     androidx.compose.runtime.LaunchedEffect(songs) { drag.reset() }
     val canDrag = editable != null && draggable && view.isDefault && !selection.active
     // As the queue has it if this is the list playing, else as the list remembers it.
-    val shuffle = if (key == from.source) queueShuffle else settings.lists[key]?.shuffle ?: false
+    val shuffle = if (from.isList(key)) playback.shuffle else settings.lists[key]?.shuffle ?: false
     val playingHere = from.isList(key) && !from.paused
 
     Column(Modifier.fillMaxSize()) {
@@ -195,13 +196,13 @@ fun SongListPage(
                     playing = playingHere,
                     onPlay = {
                         when {
-                            from.isList(key) -> player.playPause()
+                            from.isList(key) -> player.playPause(playback.aim, wasPlaying = !from.paused)
                             playOverride != null -> playOverride()
                             !songs.isNullOrEmpty() -> shown?.firstOrNull()?.let { play(it, anyStart = true) }
                         }
                     },
                     shuffle = shuffle,
-                    onShuffle = { ui.toggleListShuffle(key, from.source, queueShuffle) },
+                    onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
                     liked = liked,
                     onLike = onLike,
                     inline = inline,

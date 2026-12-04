@@ -625,7 +625,11 @@ class Graph(
     }
 
     /** The screens' one way to the player (the playback service's session). */
-    val player = PlayerConnection(context.applicationContext, accounts, settings, scope, context.getString(R.string.live_stream), context.getString(R.string.lost_connection), quality = quality).also { connection ->
+    val player = PlayerConnection(
+        context.applicationContext, accounts, settings, scope,
+        context.getString(R.string.live_stream), context.getString(R.string.lost_connection),
+        quality = quality, screenWords = toasts::show,
+    ).also { connection ->
         connection.phoneLink = phoneLink
         phoneLink?.startHere = { offer ->
             if (offer == null) connection.ownPlay() else scope.launch {
