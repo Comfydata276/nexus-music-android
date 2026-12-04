@@ -164,7 +164,7 @@ class Catalogue(
     /** What is downloaded, as it stands, for whoever follows it. */
     val state: StateFlow<Snapshot> = now.asStateFlow()
 
-    /** When this catalogue was read: the moment the start-up sweep counts from (see [sweep]). */
+    /** Start of this catalogue's lifetime, for a sweep while an earlier fetch may still be writing. */
     val opened: Long = System.currentTimeMillis()
 
     /** The songs (oldest first), the lists, and the failures, at one moment. */
@@ -939,10 +939,10 @@ class Catalogue(
      *
      * - a file an entry names;
      * - a file, or part, of a song the queue still wants (`busy`, their song ids);
-     * - a file as new as this run of the app (`began`: when the catalogue was read), which
-     *   can only be this run's own work.
+     * - a recent file if an earlier fetch could still be writing into this folder (`began`).
+     *   With the folder quiescent, modification times have no bearing on ownership.
      */
-    fun sweep(busy: Set<String>, began: Long = opened) = synchronized(lock) {
+    fun sweep(busy: Set<String>, began: Long? = null) = synchronized(lock) {
         val named = songs.values.mapTo(HashSet()) { it.file }
         val wanted = busy.mapTo(HashSet()) { SongFetch.stem(it) }
         val pins = namedCovers()
@@ -962,7 +962,7 @@ class Catalogue(
             // (An atomic write's own temporary file: swept by sweepTemporaries, never here.)
             if (file.name.startsWith(".") && file.name.endsWith(".tmp")) return@forEach
             val stem = SongFetch.stemOfPart(file.name) ?: file.name.substringBeforeLast('.')
-            if (stem in wanted || file.lastModified() >= began) return@forEach
+            if (stem in wanted || (began != null && file.lastModified() >= began)) return@forEach
             file.delete()
         }
     }

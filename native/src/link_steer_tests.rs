@@ -398,7 +398,7 @@ fn refused_step_gets_due_read_and_the_batch_ends_each_waiting_key() {
         if changed { value = json!({"changed": true, "state": value}); }
         Payload::read(&serde_json::to_vec(&value).unwrap()).unwrap()
     };
-    let event = |row, key: Nonce| Event::VolumeStep { row, count: -1, key: key.to_hex() };
+    let event = |row, key: Nonce| Event::HardwareVolume { row, direction: -1, intervals: 15, repeat: false, key: key.to_hex() };
     let first = Nonce::from_bytes([9; 16]);
     let waiting = [10, 11, 12].map(|n| Nonce::from_bytes([n; 16]));
 
@@ -481,4 +481,102 @@ fn a_judged_peer_pause_names_its_line_at_the_player() {
     let paused = rig.turn_with_reply(1_100, Event::FinishWork { work, found: vec![] }, playing(), &pause, &|| None);
     let reply = answer(&paused, nonce).unwrap();
     assert_eq!(LiveAnswer::read(&reply), Some(LiveAnswer::Done));
+}
+
+fn volume_rig() -> (Rig, u64, LiveState, ToPeer) {
+    let mut rig = Rig::new(None);
+    rig.ask(1, LiveAsk::Look(Want::Brief));
+    let opened = rig.turn(1_000, Event::Tick, stopped(), &no_command, &|| None);
+    let brief = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Brief), _)))).unwrap();
+    let mut den = LiveState {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+        busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
+        steering: String::new(), can_set_volume: true, full: None, queue: None,
+        can_start: None, intends: None, applied: None,
+    };
+    rig.dispatch(PeerKind::Answer, brief.nonce, brief.number, den.payload().unwrap());
+    let discovered = rig.turn(1_025, Event::Ingress, stopped(), &no_command, &|| None);
+    let row = discovered.snapshot["rows"][0]["handle"].as_u64().unwrap();
+    let choice = rig.turn(1_050, Event::Choose { row }, stopped(), &no_command, &|| None);
+    let offer = sends(&choice).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    den.full = Some(Full { volume: 0.8, ..state(9, 1.0, true, true, true).full });
+    (rig, row, den, offer)
+}
+
+fn measured(state: &LiveState, applied: Value) -> Payload {
+    let mut value: Value = serde_json::from_slice(state.payload().unwrap().bytes()).unwrap();
+    value["applied"] = applied;
+    Payload::read(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+fn confirm_volume(rig: &mut Rig, den: &LiveState, offer: &ToPeer) {
+    rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, measured(den, json!({"mask": 17, "sample": 1})));
+    let confirmed = rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(confirmed.snapshot["volume_steps"], true);
+}
+
+#[test]
+fn p53_review_a_down_uses_the_steps_confirmed_in_its_ingress_turn() {
+    let (mut rig, row, den, offer) = volume_rig();
+    let after_timeout = rig.turn(13_070, Event::Tick, stopped(), &no_command, &|| None);
+    let ordinary = sends(&after_timeout).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    assert_ne!(ordinary.nonce, offer.nonce);
+    rig.dispatch(PeerKind::Answer, ordinary.nonce, ordinary.number, den.payload().unwrap());
+    let before = rig.turn(13_085, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(before.snapshot["volume_steps"], false);
+    assert_eq!(before.snapshot["volume_reading"]["level"], 0.8);
+    rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, measured(&den, json!({"mask": 17, "sample": 1})));
+
+    let key = Nonce::from_bytes([8; 16]);
+    let out = rig.turn(13_100, Event::HardwareVolume { row, direction: -1, intervals: 15, repeat: false, key: key.to_hex() },
+        stopped(), &no_command, &|| None);
+    assert_eq!(out.snapshot["volume_steps"], true);
+    let press = sends(&out).find(|f| f.nonce == key).expect("Down should send after the late confirmation");
+    assert!(matches!(LiveAsk::read(&press.payload), Some((LiveAsk::Do { command: Command::VolumeStep { count: -1 }, .. }, _))));
+    assert_eq!(out.snapshot["volume_reading"]["level"], 0.8);
+    assert!(out.effects.iter().any(|e| e["volume_feedback"]["row"] == row
+        && e["volume_feedback"]["level"].is_null()));
+}
+
+#[test]
+fn p53_review_a_measured_full_after_unknown_reopens_volume_once() {
+    let (mut rig, row, mut den, offer) = volume_rig();
+    confirm_volume(&mut rig, &den, &offer);
+    let key = Nonce::from_bytes([8; 16]);
+    let sent = rig.turn(1_100, Event::HardwareVolume { row, direction: -1, intervals: 15, repeat: false, key: key.to_hex() }, stopped(), &no_command, &|| None);
+    assert!(sends(&sent).any(|f| f.nonce == key));
+    let routine = rig.turn(6_100, Event::Tick, stopped(), &no_command, &|| None);
+    let full = sends(&routine).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    let timeout = rig.turn(13_100, Event::Tick, stopped(), &no_command, &|| None);
+    assert!(timeout.effects.iter().any(|e| e["volume_step_ended"]["key"] == key.to_hex()
+        && e["volume_step_ended"]["result"] == "unknown"));
+    assert!(!timeout.effects.iter().any(|e| e.get("volume_recovered").is_some()));
+    den.against.at.generation = 2;
+    den.full.as_mut().unwrap().volume = 0.75;
+    let payload = measured(&den, json!({"sample": 2, "volume": 0.75}));
+    rig.dispatch(PeerKind::Answer, full.nonce, full.number, payload.clone());
+    let updated = rig.turn(16_100, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(updated.snapshot["steering_volume"]["level"], 0.75);
+    assert_eq!(updated.effects.iter().filter_map(|e| e["volume_recovered"].as_u64()).collect::<Vec<_>>(), vec![row]);
+    rig.dispatch(PeerKind::Answer, full.nonce, full.number, payload);
+    let next = rig.turn(16_200, Event::Ingress, stopped(), &no_command, &|| None);
+    assert!(!next.effects.iter().any(|e| e.get("volume_recovered").is_some()));
+    assert!(sends(&updated).chain(sends(&next)).all(|f| f.nonce != key));
+}
+
+#[test]
+fn p53_review_waiting_volume_keys_expire_with_one_notice_for_the_run() {
+    let (mut rig, row, den, offer) = volume_rig();
+    confirm_volume(&mut rig, &den, &offer);
+    let keys = [8, 9, 10].map(|n| Nonce::from_bytes([n; 16]));
+    for (key, count) in keys.iter().zip([-1, 1, -1]) {
+        let out = rig.turn(1_100, Event::HardwareVolume { row, direction: count, intervals: 15, repeat: false, key: key.to_hex() }, stopped(), &no_command, &|| None);
+        assert_eq!(sends(&out).any(|f| f.nonce == *key), *key == keys[0]);
+    }
+    let expired = rig.turn(31_101, Event::Tick, stopped(), &no_command, &|| None);
+    let results: Vec<_> = expired.effects.iter().filter_map(|e| e.get("volume_step_ended")).collect();
+    for key in &keys[1..] {
+        assert!(results.iter().any(|e| e["key"] == key.to_hex() && e["result"] == "Expired"), "{results:?}");
+    }
+    assert_eq!(expired.effects.iter().filter_map(|e| e["volume_keys_expired"].as_u64()).collect::<Vec<_>>(), vec![2]);
 }

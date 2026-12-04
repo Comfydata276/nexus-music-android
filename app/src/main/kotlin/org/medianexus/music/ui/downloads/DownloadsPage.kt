@@ -90,14 +90,31 @@ fun DownloadsPage() {
  * Library shows it as one of its chips (`titled`: with the page's own heading, there being no
  * title bar of its own).
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DownloadsContent(titled: Boolean) {
+    val state = downloadsNow()
+    Column(Modifier.fillMaxSize()) {
+        if (state.removingGroup != null) GroupRemovalNotice()
+        DownloadsRows(titled, state)
+    }
+}
+
+@Composable
+internal fun GroupRemovalNotice() {
+    BasicText(
+        stringResource(R.string.removing_downloads),
+        Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp),
+        style = Theme.type.body.copy(color = Theme.colors.text),
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
     val ui = LocalUi.current
     val context = LocalContext.current
     val res = LocalResources.current
     val scope = rememberCoroutineScope()
-    val state = downloadsNow()
     val reach = reachNow()
     val marks = rememberDownloadMarks()
     val account = ui.account

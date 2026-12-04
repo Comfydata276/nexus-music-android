@@ -250,7 +250,7 @@ class Graph(
     }
 
     /** The visible activity can move the followed device by one hardware volume step. */
-    internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> FollowedVolumeFeedback?)? = null
+    internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> Boolean)? = null
 
     private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
     /** One-host mode: when the phone stopped being in front and meaning to play (4.8). */
@@ -577,21 +577,26 @@ class Graph(
         removeLyricsExcept = account.lyrics::retainDownloaded,
         downloadedLyricsBytes = account.lyrics::downloadedBytes,
         removeSelectedLyrics = account.lyrics::removeDownloaded,
+        refreshListAfter = account.pages::refreshAfter,
     ).also { downloads ->
         downloads.reachedFailed = { watch.check() }
         account.lyrics.downloadedChanged = downloads::offlineLyricsChanged
     }
 
     /** A list downloaded whole, as the server has it now, with its songs. */
-    private suspend fun freshList(account: AccountGraph, list: org.medianexus.music.downloads.DownloadedList): Pair<org.medianexus.music.downloads.DownloadedList, List<org.medianexus.music.net.Song>>? {
+    private suspend fun freshList(
+        account: AccountGraph,
+        list: org.medianexus.music.downloads.DownloadedList,
+    ): org.medianexus.music.downloads.Downloads.ListUpdate? {
         val library = account.library
-        val page: Any = when {
-            list.key == "liked" -> library.fresh(library.liked())
-            list.key.startsWith("album:") -> library.fresh(library.album(list.key.removePrefix("album:")))
-            list.key.startsWith("playlist:") -> library.fresh(library.playlist(list.key.removePrefix("playlist:")))
+        val page = when {
+            list.key == "liked" -> account.pages.freshChange(library.liked())
+            list.key.startsWith("album:") -> account.pages.freshChange(library.album(list.key.removePrefix("album:")))
+            list.key.startsWith("playlist:") -> account.pages.freshChange(library.playlist(list.key.removePrefix("playlist:")))
             else -> return null
         }
-        return org.medianexus.music.downloads.DownloadedViews.listOf(list.key, page, list)
+        val (now, songs) = org.medianexus.music.downloads.DownloadedViews.listOf(list.key, page.value, list) ?: return null
+        return org.medianexus.music.downloads.Downloads.ListUpdate(now, songs, page.beganAtNanos) { account.pages.isCurrent(page) }
     }
 
     private fun batchEnded(context: Context, state: org.medianexus.music.downloads.DownloadsState) {

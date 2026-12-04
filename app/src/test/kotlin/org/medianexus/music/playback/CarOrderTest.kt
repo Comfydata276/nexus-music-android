@@ -472,12 +472,12 @@ class CarOrderTest {
         prefs.remove(key)
         shown(CarNode.Playlist("p9"))
         // Nothing moved: not read again.
-        assertEquals(false, tree.orderMoved(key))
+        assertEquals(false, tree.orderMoved(ListRef.Playlist("p9")))
         // A list never shown in the car: nothing to read again.
-        assertEquals(false, tree.orderMoved("playlist:p223"))
+        assertEquals(false, tree.orderMoved(ListRef.Playlist("p223")))
         // Its order moved (here, chosen otherwise, as new dates would move it): read again, once.
         prefs[key] = ListPrefs(sort = ListView.ADDED, descending = false, sortChosen = true)
-        assertEquals(true, tree.orderMoved(key))
-        assertEquals(false, tree.orderMoved(key))
+        assertEquals(true, tree.orderMoved(ListRef.Playlist("p9")))
+        assertEquals(false, tree.orderMoved(ListRef.Playlist("p9")))
     }
 }

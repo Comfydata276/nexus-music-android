@@ -16,10 +16,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.medianexus.music.playback.RemoteVolumeKeys
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhoneLinkWakeTest {
@@ -110,23 +110,23 @@ class PhoneLinkWakeTest {
     }
 
     @Test
-    fun anAbandonedVolumeKeyIsReportedAndCannotBeReusedAfterReselectingTheRow() = runTest {
+    fun anAbandonedHardwareKeyReportsItsOutcomeAfterTheRowChanges() = runTest {
         val line = """{"account_generation":1,"line_generation":2}"""
         val den = """{"device":8,"place":"den"}"""
         val annex = """{"device":9,"place":"annex"}"""
         val spoken = mutableListOf<String>()
-        val sent = mutableListOf<Double>()
+        val sent = mutableListOf<JsonObject>()
         var selected = 8L
         var level = 0.8
         val link = PhoneLink(backgroundScope, { true }, { spoken += it }, { emptyMap() },
             clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
             nativeTurn = { input, _ ->
-                val press = (input["event"] as? JsonObject)?.get("volume_key") as? JsonObject
+                val press = (input["event"] as? JsonObject)?.get("hardware_volume") as? JsonObject
                 val effects = if (press != null) {
-                    sent += press.getValue("to").toString().toDouble()
+                    sent += press
                     if (sent.size == 1) {
                         selected = 9
-                        """[{"volume_key_discarded":${press.getValue("key")}}]"""
+                        """[{"volume_step_ended":{"key":${press.getValue("key")},"row":8,"result":"discarded"}}]"""
                     } else "[]"
                 } else "[]"
                 val place = if (selected == 8L) "den" else "annex"
@@ -137,12 +137,7 @@ class PhoneLinkWakeTest {
         link.open(1, {}, {})
         link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[$den,$annex]}}}"""))
         runCurrent()
-        val keys = RemoteVolumeKeys(backgroundScope, { testScheduler.currentTime }, {
-            link.target()?.let { link.state.value?.volumeForKeys(it) }
-        }, link::wasVolumeKeyDiscarded) { row, percent, dependsOn ->
-            link.volumeKey(row, percent / 100, dependsOn)
-        }
-        keys.adjust(-100.0 / 15, distinctPress = true)
+        assertTrue(link.hardwareVolume(8L, -1, 15, repeat = false))
         runCurrent()
         assertEquals(9L, link.target())
         assertEquals(1, spoken.size)
@@ -151,9 +146,16 @@ class PhoneLinkWakeTest {
         link.queueViewChanged()
         advanceTimeBy(500)
         runCurrent()
-        keys.adjust(-100.0 / 15, distinctPress = true)
+        assertTrue(link.hardwareVolume(8L, -1, 15, repeat = false))
         runCurrent()
-        assertEquals(1.0 / 3, sent.last(), 0.000001)
+        assertEquals(2, sent.size)
+        for (key in sent) {
+            assertEquals(JsonPrimitive(8L), key["row"])
+            assertEquals(JsonPrimitive(-1), key["direction"])
+            assertEquals(JsonPrimitive(15), key["intervals"])
+            assertNull(key["to"])
+        }
+        assertEquals(1, spoken.size)
     }
 
     @Test

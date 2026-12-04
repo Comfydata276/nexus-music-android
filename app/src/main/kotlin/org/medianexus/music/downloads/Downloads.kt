@@ -109,6 +109,8 @@ data class DownloadsState(
     /** Bulk removal waits for the queue and its writers before changing the catalogue. */
     val removing: Boolean = false,
     val overview: DownloadOverview? = null,
+    /** A playlist or album removal that leaves the Downloads page available. */
+    val removingGroup: String? = null,
 ) {
     private val activeById by lazy { active.associateBy { it.song.id } }
     private val failedById by lazy { failed.associateBy { it.song.id } }
@@ -220,6 +222,7 @@ class Downloads(
     private val removeLyricsExcept: suspend (Set<String>) -> Boolean = { true },
     private val downloadedLyricsBytes: () -> Long = { 0L },
     private val removeSelectedLyrics: (Set<String>) -> Boolean = { true },
+    private val refreshListAfter: (String, Long) -> Unit = { _, _ -> },
 ) {
     private val unmetered: org.medianexus.music.net.UnmeteredRoutes =
         unmeteredRoutes ?: org.medianexus.music.net.DefaultRouteWhileUnmetered(network, http, scope)
@@ -588,7 +591,13 @@ class Downloads(
         }
     }
 
-    private suspend fun ask(wanted: List<Song>, list: DownloadedList?, own: Boolean, byHand: Boolean = false): Asked {
+    private suspend fun ask(
+        wanted: List<Song>,
+        list: DownloadedList?,
+        own: Boolean,
+        byHand: Boolean = false,
+        stillCurrent: () -> Boolean = { true },
+    ): Asked {
         awaitReady()
         // (Whatever was being written to the catalogue has been, before it is read.)
         onDisk {}
@@ -606,15 +615,22 @@ class Downloads(
             if (needed + owed + spare() > free) return Asked.NoRoom(needed + owed, free)
         }
         val recorded = onDisk {
+            if (!stillCurrent()) return@onDisk false
             if (list != null && !catalogue.keep(list.copy(at = list.at.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000)))) return@onDisk false
             if (own && !catalogue.single(proper.map { it.id })) return@onDisk false
             if (fresh.isNotEmpty()) catalogue.clearFailures(fresh.map { it.id })
             true
         }
-        if (!recorded) return Asked.ListNotSaved
+        // The disk or room check could have yielded to a newer page. This is the
+        // admission point for automatic additions, before changing the queue.
+        if (!recorded || !stillCurrent()) return Asked.ListNotSaved
         if (byHand) reasked?.let { later ->
             proper.mapTo(later.ids) { it.id }
-            if (list != null) later.lists += list.key
+            if (list != null) {
+                val at = System.nanoTime()
+                later.lists[list.key] = at
+                refreshListAfter(list.key, at)
+            }
             if (own) proper.mapTo(later.singles) { it.id }
         }
         if (fresh.isEmpty()) {
@@ -671,8 +687,8 @@ class Downloads(
             ListIntent.DOWNLOAD -> Toggled.Asked(download(songs, list.copy(songs = ids)))
             ListIntent.CANCEL -> asking.withLock {
                 awaitReady()
-                onDisk {}
-                if (catalogue.collection(list.key) == null) Toggled.NothingToCancel else withdrawGroup(list.key, ids, cancelOnly = true)
+                if (onDisk { catalogue.collection(list.key) } == null) Toggled.NothingToCancel
+                else withdrawGroup(list.key, ids, cancelOnly = true)
             }
             ListIntent.REMOVE -> removeGroup(list.key, ids)
         }
@@ -697,8 +713,20 @@ class Downloads(
         shown: List<String>,
         cancelOnly: Boolean = false,
         membersCaptured: Boolean = false,
-    ): Toggled = if (cancelOnly) changeGroup(key, shown, true, membersCaptured)
-        else removals.withLock { changeGroup(key, shown, false, membersCaptured) }
+    ): Toggled {
+        if (cancelOnly) return changeGroup(key, shown, true, membersCaptured)
+        return removals.withLock {
+            requireOpen()
+            removingGroup = key
+            try {
+                publish()
+                changeGroup(key, shown, false, membersCaptured)
+            } finally {
+                removingGroup = null
+                publish()
+            }
+        }
+    }
 
     private suspend fun changeGroup(key: String, shown: List<String>, cancelOnly: Boolean, membersCaptured: Boolean): Toggled = asking.withLock {
         awaitReady()
@@ -940,6 +968,7 @@ class Downloads(
     }
 
     private var selectedRows: SelectedRows? = null
+    private var removingGroup: String? = null
     private val selectedParts: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     private suspend fun drop(ids: Set<String>, key: String? = null, members: Set<String> = ids): Catalogue.SelectedResult {
@@ -1034,7 +1063,7 @@ class Downloads(
                 val pending = asks.keys.intersect(later.ids)
                 val done = resetIndex({ it !in later.ids }, all = later.ids.isEmpty()) {
                     synchronized(coverWrites) {
-                        catalogue.clear(later.ids, later.lists, later.singles, pending) { later.catalogueCleared = true }
+                        catalogue.clear(later.ids, later.lists.keys, later.singles, pending) { later.catalogueCleared = true }
                     }
                 }
                 batch.retainAll(later.ids)
@@ -1046,7 +1075,10 @@ class Downloads(
                 done && !lyricsRemovalIncomplete
             }
         } finally {
-            if (later.catalogueCleared) allRemovals++
+            if (later.catalogueCleared) {
+                allRemovals++
+                lastRekeptAt = later.lists
+            }
             reasked = null
             finishRemoval()
             later.finished.complete(Unit)
@@ -1057,12 +1089,13 @@ class Downloads(
         val finished = kotlinx.coroutines.CompletableDeferred<Unit>()
         @Volatile var catalogueCleared = false
         val ids = HashSet<String>()
-        val lists = HashSet<String>()
+        val lists = HashMap<String, Long>()
         val singles = HashSet<String>()
     }
 
     private var reasked: RemovalWishes? = null
     private var allRemovals = 0L
+    private var lastRekeptAt = emptyMap<String, Long>()
 
     /** Bulk removal temporarily pauses work and waits for everything writing to the folder. */
     @Volatile private var clearing = false
@@ -1177,17 +1210,24 @@ class Downloads(
 
     /** The lists downloaded whole: fetches whatever they have gained (Windows'
      *  `sync_collections`). `fresh` gets a list as the server has it now, with its songs. */
-    suspend fun topUp(fresh: suspend (DownloadedList) -> Pair<DownloadedList, List<Song>>?) {
+    data class ListUpdate(
+        val list: DownloadedList,
+        val songs: List<Song>,
+        val beganAtNanos: Long,
+        val stillCurrent: () -> Boolean = { true },
+    )
+
+    suspend fun topUp(fresh: suspend (DownloadedList) -> ListUpdate?) {
         requireOpen()
         if (reach.value.offline) return
         for (list in catalogue.state.value.collections) {
             requireOpen()
-            val (now, songs) = try {
+            val (now, songs, beganAtNanos, stillCurrent) = try {
                 fresh(list)
             } catch (_: org.medianexus.music.net.ApiError) {
                 null
             } ?: continue
-            follow(now, songs)
+            follow(now, songs, beganAtNanos, stillCurrent)
         }
     }
 
@@ -1197,16 +1237,27 @@ class Downloads(
      * quietly. Nothing is taken out: a song gone from the list stays downloaded, as on
      * Windows. Does nothing for a list that isn't downloaded whole.
      */
-    suspend fun follow(list: DownloadedList, songs: List<Song>) {
+    suspend fun follow(
+        list: DownloadedList,
+        songs: List<Song>,
+        beganAtNanos: Long = System.nanoTime(),
+        stillCurrent: () -> Boolean = { true },
+    ) {
         val generation = allRemovals
+        val rekeptDuringRemoval = reasked?.lists?.get(list.key)
+        val rekept = rekeptDuringRemoval ?: lastRekeptAt[list.key]
+        if (rekept != null && beganAtNanos <= rekept) return
         val wish = catalogue.state.value.collections.firstOrNull { it.key == list.key } ?: return
-        // Page refreshes yield to actions waiting for disk, and a newer wish takes priority.
+        // A page read from a later wish may cross that removal. An older request, or a
+        // page that waited across a second removal, cannot reinstate a previous wish.
         onDisk {}
         afterRemoval {
-            if (generation != allRemovals) return@afterRemoval
+            if (generation != allRemovals && (rekeptDuringRemoval == null || allRemovals != generation + 1)) return@afterRemoval
+            val latestRekeep = lastRekeptAt[list.key]
+            if (latestRekeep != null && beganAtNanos <= latestRekeep) return@afterRemoval
             val kept = onDisk {
                 val was = catalogue.collection(list.key)
-                if (was !== wish) return@onDisk false
+                if (was !== wish || !stillCurrent()) return@onDisk false
                 val next = list.copy(songs = songs.map { it.id }, at = was.at)
                 if (next != was && !catalogue.keep(next)) return@onDisk false
                 if (list.key == "liked") catalogue.reliked(songs.mapNotNull { s -> s.starred?.takeIf { it.isNotEmpty() }?.let { s.id to it } }.toMap())
@@ -1214,7 +1265,7 @@ class Downloads(
             }
             if (kept && !reach.value.offline) {
                 val missing = songs.filter { !catalogue.has(it.id) }
-                if (missing.isNotEmpty()) ask(missing, null, own = false)
+                if (missing.isNotEmpty()) ask(missing, null, own = false, stillCurrent = stillCurrent)
             }
         }
     }
@@ -1373,8 +1424,11 @@ class Downloads(
                     // the last one's fetches are still unwinding (Media3 interrupts its tasks
                     // on release and doesn't wait for them), and the two would write the same
                     // part files. The old one's are waited for.
-                    if (!InFlight.awaitNone(catalogue.dir)) note("downloads: an earlier fetch had not let go of the folder after half a minute; carried on without waiting longer")
-                    catalogue.sweep(busy)
+                    val protectSince = if (InFlight.awaitNone(catalogue.dir)) null else {
+                        note("downloads: an earlier fetch had not let go of the folder after half a minute; carried on without waiting longer")
+                        catalogue.opened
+                    }
+                    catalogue.sweep(busy, began = protectSince)
                     val lyricsRemoved = removeLyricsExcept(catalogue.state.value.ids)
                     withContext(Dispatchers.Main.immediate) { lyricsRemovalIncomplete = !lyricsRemoved }
                 } finally {
@@ -1561,6 +1615,7 @@ class Downloads(
             hasRemovableFiles = hasRemovableFiles,
             removing = clearing,
             overview = snapshot.overview,
+            removingGroup = removingGroup,
         )
     }
 
