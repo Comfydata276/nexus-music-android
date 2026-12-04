@@ -245,6 +245,13 @@ class Graph(
             // (The account whose turn made it, by its folder: written there whoever is signed in.)
             refused = { line, person -> linkRefusals.record(line, person?.let(folders::of)) },
             heldBack = { diagnostics.note(org.medianexus.music.nexus.PhoneLink.HELD_NOTE) },
+            heldTransportWords = { name ->
+                when {
+                    name == null -> context.getString(R.string.host_transport_changed)
+                    name.isEmpty() -> context.getString(R.string.host_transport_reconnecting)
+                    else -> context.getString(R.string.host_transport_reconnecting_to, name)
+                }
+            },
             car = { car?.state?.value },
         )
     }

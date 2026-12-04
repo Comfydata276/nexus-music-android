@@ -45,6 +45,8 @@ data class HostUi(
     /** The muted Settings line when the server has linking off or cannot judge; else empty. */
     val settings: String = "",
 ) {
+    val reconnecting: Boolean get() = shown == Shown.HELD
+
     enum class Shown { NOBODY, HERE, THERE, HELD }
 
     @Immutable
@@ -85,6 +87,9 @@ interface HostLink {
 
     /** "Play on this phone" taken, for that press. */
     fun takeOffer(press: Long)
+
+    /** Explains a transport tap on a view still waiting for the old host. */
+    fun heldTransportPressed() {}
 
     /** The list was opened (a chance to ask the others how they stand). */
     fun devicesOpened() {}

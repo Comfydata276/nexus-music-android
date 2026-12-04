@@ -3498,6 +3498,24 @@ mod tests {
         }
 
         #[test]
+        fn a_replacement_that_never_judged_does_not_renew_the_held_host() {
+            use nexus_core::link::host::Shown;
+
+            let mut phone = phone();
+            phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
+            away(&mut phone, 300);
+            back(&mut phone, 1_500);
+            phone.device.close(LINE2, 4_000);
+            assert_eq!(phone.device.host_deadline(), Some(10_300));
+            phone.device.host_tick(10_299);
+            assert!(matches!(phone.device.host_rule().unwrap().shown(), Shown::Held { .. }));
+            assert_eq!(host_actions(&phone.device, false, false)[0][0], 4);
+            phone.device.host_tick(10_300);
+            assert_eq!(phone.device.host_rule().unwrap().shown(), Shown::Nobody);
+            assert_eq!(host_actions(&phone.device, false, false)[0][0], 0);
+        }
+
+        #[test]
         fn in_the_held_view_a_press_from_outside_the_apps_screens_acts_here() {
             // P38 (C3b, the lead's rule of 2 Dec): the PC was the host and this phone's own line
             // is down (the held view). A press from outside the app's own screens (the

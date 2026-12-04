@@ -77,7 +77,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val now = if (follows) preview ?: remote?.song else song
     var openDevices by rememberSaveable { mutableStateOf(false) }
     if (openDevices && link != null) HostDevicesSheet(link, org.medianexus.music.ui.link.signedInAs()) { openDevices = false }
-    if (now == null && !awaitingFull) return
+    if (now == null && !awaitingFull && host?.reconnecting != true) return
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
     val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
@@ -91,6 +91,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val duration = player.duration.collectAsStateWithLifecycle()
     val res = androidx.compose.ui.platform.LocalResources.current
     val local = remote == null && !awaitingFull
+    val heldPress = link?.takeIf { host?.reconnecting == true }?.let { it::heldTransportPressed }
     MiniPlayerFace(
         cover = now?.coverArt.orEmpty(),
         title = now?.title ?: stringResource(R.string.nothing_playing),
@@ -105,13 +106,13 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         },
         playing = playing,
         playEnabled = !waiting,
-        onPlayPause = player::playPause,
+        onPlayPause = heldPress ?: player::playPause,
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
         duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
         onOpen = { ui.nowPlaying = true },
-        onNext = player::next,
-        onPrevious = player::previous,
+        onNext = heldPress ?: player::next,
+        onPrevious = heldPress ?: player::previous,
         modifier = modifier,
     )
 }
@@ -144,6 +145,7 @@ fun MiniPlayerFace(
     val colors = Theme.colors
     val follows = host?.another == true
     val held = host?.dim == true
+    val reconnecting = host?.reconnecting == true
     val trouble = host?.trouble
     val scope = rememberCoroutineScope()
     val slide = remember { Animatable(0f) }
@@ -159,7 +161,7 @@ fun MiniPlayerFace(
             .clip(shape)
             .background(colors.overlay)
             .progressLine(position, duration, colors.text, colors.track)
-            .pointerInput(held) {
+            .pointerInput(held, reconnecting) {
                 var dx = 0f
                 var dy = 0f
                 detectDragGestures(
@@ -168,7 +170,7 @@ fun MiniPlayerFace(
                         val wide = size.width * 0.25f
                         when {
                             dy < -48.dp.toPx() && abs(dy) > abs(dx) -> onOpen()
-                            held -> Unit
+                            held && !reconnecting -> Unit
                             dx < -wide -> onNext()
                             dx > wide -> onPrevious()
                         }
@@ -185,7 +187,7 @@ fun MiniPlayerFace(
             .clickable(onClickLabel = openLabel, role = Role.Button, onClick = onOpen)
             .semantics(mergeDescendants = true) {
                 onClick(openLabel) { onOpen(); true }
-                if (!held) customActions = listOf(
+                if (!held || reconnecting) customActions = listOf(
                     CustomAccessibilityAction(nextLabel) { onNext(); true },
                     CustomAccessibilityAction(previousLabel) { onPrevious(); true },
                 )
@@ -202,6 +204,7 @@ fun MiniPlayerFace(
                 val first = if (follows && artist.isNotEmpty()) stringResource(R.string.host_song_by, title, artist) else title
                 BasicText(first, style = Theme.type.rowTitle.copy(color = colors.text, fontSize = Theme.type.cardTitle.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 when {
+                    host?.reconnecting == true -> MiniHostLine(host)
                     trouble != null -> BasicText(trouble.words, style = Theme.type.rowDetail.copy(color = colors.warm), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     follows -> MiniHostLine(host)
                     else -> BasicText(
@@ -224,7 +227,8 @@ fun MiniPlayerFace(
                 onPlayPause,
                 tint = colors.text,
                 iconSize = 24.dp,
-                enabled = playEnabled && !held,
+                enabled = reconnecting || playEnabled && !held,
+                dimmed = held,
             )
         }
     }

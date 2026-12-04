@@ -54,6 +54,13 @@ internal class PhoneLink(
     private val refused: (String, String?) -> Unit = { _, _ -> },
     /** The link clock's backstop held a wake back (P44): for Diagnostics' own log. */
     private val heldBack: () -> Unit = {},
+    private val heldTransportWords: (String?) -> String = { name ->
+        when {
+            name == null -> "Playback devices changed. Try again."
+            name.isEmpty() -> "Waiting for the device to reconnect. Try again shortly."
+            else -> "Waiting to reconnect to $name. Try again shortly."
+        }
+    },
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -570,6 +577,10 @@ internal class PhoneLink(
     /** The rendered view can remain dimmed. App presses resume locally as soon as
      * C12 observes that the corresponding place has left. */
     fun control(press: JsonElement, captured: Long? = null): Boolean {
+        if (oneHost && hostUi.value?.reconnecting == true) {
+            heldTransportPressed()
+            return true
+        }
         val current = shown.value
         val handle = captured ?: current?.remote?.handle
         val event = effect("press") {
@@ -791,6 +802,12 @@ internal class PhoneLink(
     /** One-host mode: the view is held (the host away, or this phone's line down): the queue
      * is not edited from here (the lead's ruling for stage A). */
     fun heldView(): Boolean = oneHost && hostUi.value?.dim == true
+
+    override fun heldTransportPressed() {
+        if (!oneHost || !wanted()) return
+        val name = hostUi.value?.takeIf { it.reconnecting }?.hostName
+        speak(heldTransportWords(name))
+    }
 
     private fun remoteAction(event: JsonElement): Boolean {
         if (oneHost && hostShown()) {

@@ -68,11 +68,12 @@ fun IconButton(
     /** Toggled on, e.g. shuffle. */
     active: Boolean = false,
     enabled: Boolean = true,
+    dimmed: Boolean = false,
 ) {
     Box(
         modifier
             .size(Theme.dimens.touch)
-            .alpha(if (enabled) 1f else 0.35f)
+            .alpha(if (enabled && !dimmed) 1f else 0.35f)
             .clip(CircleShape)
             .clickable(enabled = enabled, role = Role.Button, onClickLabel = null, onClick = onClick)
             .semantics { contentDescription = label },
