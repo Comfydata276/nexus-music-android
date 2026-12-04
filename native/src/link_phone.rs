@@ -883,14 +883,14 @@ impl Phone {
             LiveEffect::Unknown(id) => (id.nonce, Some(id.peer), Some(id.peer.line), VolumeEnd::UnknownReported),
             LiveEffect::PressRefused { peer, line, nonce, reason, announced } => {
                 use PressRefusalReason::*;
-                let mentioned = if *announced { VolumeEnd::Reported } else { VolumeEnd::Refused };
-                let result = match reason {
-                    LetGo | SelectionChanged | NoSelection => VolumeEnd::Obsolete,
-                    Expired if !announced => VolumeEnd::Expired,
-                    QueueFull | OlderView | ViewUnavailable | NoVolumePermission | Expired | Superseded
+                let result = match (reason, *announced) {
+                    (_, true) => VolumeEnd::Reported,
+                    (LetGo | SelectionChanged | NoSelection, false) => VolumeEnd::Obsolete,
+                    (Expired, false) => VolumeEnd::Expired,
+                    (QueueFull | OlderView | ViewUnavailable | NoVolumePermission | Superseded
                     | EarlierRefused | RouteUnavailable | AlreadySelected | IncompatiblePeer
                     | RemoteStartUnavailable | InvalidInput | NoLocalPlayback | LocalBusy | RemoteBusy
-                    | HandoverStarted | RequestLimit => mentioned,
+                    | HandoverStarted | RequestLimit, false) => VolumeEnd::Refused,
                 };
                 (*nonce, *peer, *line, result)
             }

@@ -517,6 +517,15 @@ fn confirm_volume(rig: &mut Rig, den: &LiveState, offer: &ToPeer) {
 
 #[test]
 fn a_legacy_volume_key_waiting_behind_pause_ends_when_selection_is_dropped() {
+    waiting_legacy_volume_key_ends(false);
+}
+
+#[test]
+fn a_waiting_legacy_volume_key_uses_the_core_notice_when_the_line_closes() {
+    waiting_legacy_volume_key_ends(true);
+}
+
+fn waiting_legacy_volume_key_ends(line_closed: bool) {
     let (mut rig, row, den, offer) = volume_rig();
     rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, den.payload().unwrap());
     rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
@@ -534,9 +543,17 @@ fn a_legacy_volume_key_waiting_behind_pause_ends_when_selection_is_dropped() {
     assert!(sends(&waiting).all(|f| f.nonce != key));
     assert!(waiting.effects.iter().all(|e| e["volume_step_ended"].is_null()));
 
-    let left = rig.turn(1_150, Event::Leave, stopped(), &no_command, &|| None);
+    let (event, result, notice_count) = if line_closed {
+        test_push_ingress(rig.machine, Ingress::Cancel { line: LINE });
+        (Event::Ingress, "reported", 1)
+    } else {
+        (Event::Leave, "obsolete", 0)
+    };
+    let left = rig.turn(1_150, event, stopped(), &no_command, &|| None);
     let ends: Vec<_> = left.effects.iter().filter_map(|e| e.get("volume_step_ended")).collect();
-    assert_eq!(ends, vec![&json!({"key": key.to_hex(), "row": row, "result": "obsolete"})]);
+    let notice = nexus_core::link::words::steering_presses_dropped("Den", 1);
+    assert_eq!(left.effects.iter().filter(|e| e["say"] == notice).count(), notice_count);
+    assert_eq!(ends, vec![&json!({"key": key.to_hex(), "row": row, "result": result})]);
     let later = rig.turn(1_175, Event::Tick, stopped(), &no_command, &|| None);
     assert!(later.effects.iter().all(|e| e["volume_step_ended"].is_null()));
 }
