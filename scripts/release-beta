@@ -3,13 +3,15 @@
 # of this repository. Phones on the Beta update channel update to it by themselves (update/);
 # phones on Stable never see it. It never makes a full release.
 #
-#   scripts/release-beta [--dry-run] <version> <file with release notes>
+#   scripts/release-beta [--dry-run] [--one-host] <version> <file with release notes>
 #
 #   <version>   three plain numbers, each below 1000 (0.9.1), above every version published
 #               so far (releases and betas alike); its versionCode is made from it
 #               (app/build.gradle.kts), so the app and Android compare it the same way.
 #   --dry-run   makes every check that needs no build, says what it would build and publish,
 #               and stops.
+#   --one-host  builds with one-host linking ON. Without it linking stays OFF. Give each
+#               option at most once, before the version and notes file.
 #
 # Commit and push this branch first: the beta is built in its own checkout of the pushed commit
 # (build/release-beta-checkout, kept between runs), never from files that may be edited. It is
@@ -17,8 +19,7 @@
 # script never reads it), through the build queue (build-turn), and must be signed by the same
 # certificate as the last build delivered (RELEASE_SIGNER_REFERENCE, by default
 # ~/.cache/nexus-music-android/deliver/NexusMusic-Android-0.8.0-test10.apk), or no phone could
-# take it as an update. One-host linking stays OFF in a beta built here: a build with it on is
-# refused.
+# take it as an update. The build must match the requested one-host linking setting.
 #
 # For testing this script without GitHub (the rig's stand-in, P41): RELEASE_STAND_IN=<the
 # stand-in's admin address> and RELEASE_REMOTE=<a local git remote>. The releases are then
@@ -28,13 +29,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 fail() { echo "release-beta: $*" >&2; exit 1; }
-usage="scripts/release-beta [--dry-run] <version> <notes file>"
+usage="scripts/release-beta [--dry-run] [--one-host] <version> <notes file>"
 dry=""
-if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
+one_host=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) [ -z "$dry" ] || fail "--dry-run given twice. Usage: $usage"; dry=1 ;;
+    --one-host) [ "$one_host" = false ] || fail "--one-host given twice. Usage: $usage"; one_host=true ;;
+    -*) fail "Unknown option $1. Usage: $usage" ;;
+    *) break ;;
+  esac
+  shift
+done
 [ $# -eq 2 ] || fail "Usage: $usage"
 version="$1"
 notes="$2"
-case "$version" in -*) fail "Give the version and the notes file after the options. Usage: $usage" ;; esac
+case "$notes" in --dry-run|--one-host) fail "Give the version and the notes file after the options. Usage: $usage" ;; esac
+kind=OFF
+if [ "$one_host" = true ]; then kind=ON; fi
 [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] \
   || fail "The version ($version) isn't three plain numbers each below 1000, so the updater would pass it over."
 code=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} ))
@@ -79,7 +91,7 @@ fi
 branch="$(git symbolic-ref --quiet --short HEAD)" || fail "This checkout isn't on a branch. Check out the branch the beta is built from."
 commit="$(git rev-parse HEAD)"
 
-# One-host linking is off in a beta from here, and the updater in: either the other way is refused.
+# The command chooses the one-host setting and the updater stays on. Refuse property overrides.
 for property in nexusOneHost nexusUpdater nexusChannel versionName versionCode; do
   if git show "$commit:gradle.properties" 2>/dev/null | grep -q "^[[:space:]]*$property[[:space:]]*="; then
     fail "gradle.properties sets $property; a beta is built with this script's own. Remove it."
@@ -132,16 +144,30 @@ reference="${RELEASE_SIGNER_REFERENCE:-$HOME/.cache/nexus-music-android/deliver/
 checkout="$root/build/release-beta-checkout"
 out="$checkout/build/release-beta"
 title="Nexus Music $version (beta)"
-build=(env NEXUS_SIGN=1 "$HOME/.cache/nexus-music-android/bin/build-turn" scripts/dx ./gradlew --no-daemon
-  :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease "-PversionName=$version" -PnexusChannel=beta)
+gradle=(env NEXUS_SIGN=1 "$HOME/.cache/nexus-music-android/bin/build-turn" scripts/dx ./gradlew --no-daemon)
+beta=("-PversionName=$version" -PnexusChannel=beta)
+debug_tests=(:app:testDebugUnitTest)
+debug_build=()
+one_host_flags=()
+if [ "$one_host" = true ]; then
+  # The debug suite checks that linking defaults to off. Run it before the opted-in build.
+  debug_build=("${gradle[@]}" "${debug_tests[@]}" "${beta[@]}" -PnexusOneHost=false)
+  debug_tests=()
+  one_host_flags=(-PnexusOneHost=true)
+fi
+build=("${gradle[@]}" "${debug_tests[@]}" :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
+  "${beta[@]}" "${one_host_flags[@]}")
 claim=(git push --porcelain "$remote" "$commit:refs/tags/$tag" "--force-with-lease=refs/tags/$tag:")
 publish=(gh release create "$tag" "$out/$apk_name" --repo "$repo" --verify-tag --prerelease --latest=false
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
   echo "All checks passed for $version (versionCode $code) at $commit on $branch (highest published: ${highest:-none})."
   echo "Would now, in $checkout at $commit, run:"
+  if [ "${#debug_build[@]}" -gt 0 ]; then
+    printf ' %q' "${debug_build[@]}"; echo
+  fi
   printf ' %q' "${build[@]}"; echo
-  echo "then check: one-host linking OFF, the updater ON, a pre-release, version $version / $code, package"
+  echo "then check: one-host linking $kind, the updater ON, a pre-release, version $version / $code, package"
   echo "org.medianexus.music, signed by exactly the certificate that signs $(basename "$reference");"
   echo "then claim the tag (only if there is none) and publish:"
   printf ' %q' "${claim[@]}"; echo
@@ -164,12 +190,15 @@ built_from() {
 built_from || fail "The build's checkout isn't $commit as committed. Nothing was published."
 
 # Nothing is published that doesn't build cleanly and pass its tests and lint.
+if [ "${#debug_build[@]}" -gt 0 ]; then
+  (cd "$checkout" && "${debug_build[@]}") || fail "The debug tests failed (above). Nothing was published."
+fi
 (cd "$checkout" && "${build[@]}") || fail "The build, its tests or lint failed (above). Nothing was published."
 built_from || fail "The source changed while the beta was being built. Nothing was published."
 config="$checkout/app/build/generated/source/buildConfig/release/org/medianexus/music/BuildConfig.java"
 [ -f "$config" ] || fail "The build left no BuildConfig for release. Nothing was published."
 said() { grep -q "$1" "$config" || fail "The build is not $2 ($config). Nothing was published."; }
-said 'NEXUS_ONE_HOST = false' "switched off for one-host linking"
+said "NEXUS_ONE_HOST = $one_host;" "configured for one-host linking $kind"
 said 'NEXUS_UPDATER = true' "one with the updater"
 said 'NEXUS_PRERELEASE = true' "built as a beta"
 said "VERSION_NAME = \"$version\"" "version $version"
@@ -198,7 +227,7 @@ badging="$(head -n 1 <<<"$badging")"
 grep -q "^package: name='org.medianexus.music' versionCode='$code' versionName='$version'" <<<"$badging" \
   || fail "$apk_name is not org.medianexus.music $version ($code): $badging. Nothing was published."
 sha="$(sha256sum "$out/$apk_name" | cut -d' ' -f1)"
-echo "Built $version ($code): one-host linking OFF, the updater ON, signed by $mine; SHA-256 $sha."
+echo "Built $version ($code): one-host linking $kind, the updater ON, signed by $mine; SHA-256 $sha."
 
 # The tag is made on the remote only if there is none, at this commit; if one appeared during
 # the build, nothing is published. (Only a tag this push created counts: "*" in git's report.)
@@ -228,4 +257,4 @@ else
 fi
 [ "$stated" = "sha256:$sha" ] || fail "PUBLISHED, BUT GitHub states ${stated:-no digest} for $apk_name, not sha256:$sha. Phones would refuse it: delete the release and its tag at once, then find out why."
 echo "GitHub states sha256:$sha for $apk_name, as built."
-echo "Published $title: $tag, $apk_name (SHA-256 $sha)."
+echo "Published $title: $tag, $apk_name (SHA-256 $sha), one-host linking $kind."

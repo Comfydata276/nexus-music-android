@@ -43,5 +43,11 @@ now".
 
 ## Releasing
 
-`scripts/release-beta [--dry-run] <version> <notes>` (see the script's head). The version is
-three plain numbers; `versionCode` is computed from it (`app/build.gradle.kts`).
+`scripts/release-beta [--dry-run] [--one-host] <version> <notes>` (see the script's head).
+Give each option at most once, before the version. The version is three plain numbers.
+The build computes `versionCode` from it (`app/build.gradle.kts`).
+
+One-host linking stays OFF by default. Pass `--one-host` to build a beta with one-host
+linking ON. The script checks the release build's switch against the requested setting and
+reports it in the dry run and on publication. The updater stays ON. For an opted-in release,
+the debug suite still checks the OFF default, and the release checks run with ON.
