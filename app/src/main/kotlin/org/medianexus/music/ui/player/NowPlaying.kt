@@ -225,10 +225,14 @@ fun NowPlaying(onClose: () -> Unit) {
             if (!oneHost) SteeringLine(snapshot) { ui.waitingForServer(); connectOpen = true }
             if (now == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    if (awaitingFull) {
+                    if (awaitingFull || host?.reconnecting == true) {
                         Column(Modifier.width(360.dp).padding(horizontal = 24.dp)) {
-                            TransportControls(false, false, Repeat.OFF, canPrevious = true, waiting = transportWaiting, modesEnabled = false, held = host?.dim == true)
-                            host?.trouble?.let { HostTroubleLine(it, hostLink::takeOffer) }
+                            TransportControls(
+                                playing = false, shuffle = false, repeat = Repeat.OFF, canPrevious = true,
+                                waiting = transportWaiting, modesEnabled = false, host = host,
+                            )
+                            if (host?.reconnecting == true) PlayerDeviceLine(host, onOpen = { connectOpen = true })
+                            else host?.trouble?.let { HostTroubleLine(it, hostLink::takeOffer) }
                         }
                     } else {
                         BasicText(stringResource(R.string.nothing_playing), style = Theme.type.section.copy(color = colors.muted))
@@ -370,8 +374,8 @@ private fun ColumnScope.Controls(
     )
     val held = host?.dim == true
     if (!awaitingFull) SeekBar(remote, held)
-    TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting, modesEnabled = !awaitingFull, held = held)
-    host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
+    TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting, modesEnabled = !awaitingFull, host = host)
+    if (host?.reconnecting != true) host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         // One-host mode: the device line, bottom left (design D2 3.1).
@@ -386,22 +390,36 @@ private fun ColumnScope.Controls(
 @Composable
 private fun TransportControls(
     playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean, waiting: Boolean, modesEnabled: Boolean,
-    held: Boolean = false,
+    host: HostUi? = null,
 ) {
     val player = LocalUi.current.player
     val colors = Theme.colors
+    val held = host?.dim == true
+    val reconnecting = host?.reconnecting == true
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         IconButton(
             R.drawable.ic_shuffle,
             stringResource(if (shuffle) R.string.shuffle_off else R.string.shuffle),
             { player.setShuffle(!shuffle) },
             active = shuffle,
-            enabled = modesEnabled && !held,
+            enabled = reconnecting || (modesEnabled && !held),
+            dimmed = held,
             iconSize = 24.dp,
         )
-        IconButton(R.drawable.ic_prev_fill, stringResource(R.string.previous), player::previous, tint = colors.text, iconSize = 30.dp, modifier = Modifier.size(56.dp), enabled = canPrevious && !held)
-        BigPlay(playing, enabled = !waiting && !held) { player.playPause() }
-        IconButton(R.drawable.ic_next_fill, stringResource(R.string.next), player::next, tint = colors.text, iconSize = 30.dp, modifier = Modifier.size(56.dp), enabled = !held)
+        IconButton(
+            R.drawable.ic_prev_fill, stringResource(R.string.previous), player::previous,
+            modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
+            enabled = reconnecting || (canPrevious && !held), dimmed = held,
+        )
+        BigPlay(
+            playing, enabled = reconnecting || (!waiting && !held),
+            dimmed = held, onClick = player::playPause,
+        )
+        IconButton(
+            R.drawable.ic_next_fill, stringResource(R.string.next), player::next,
+            modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
+            enabled = reconnecting || !held, dimmed = held,
+        )
         IconButton(
             if (repeat == Repeat.ONE) R.drawable.ic_repeat_1 else R.drawable.ic_repeat,
             stringResource(
@@ -413,7 +431,8 @@ private fun TransportControls(
             ),
             player::cycleRepeat,
             active = repeat != Repeat.OFF,
-            enabled = modesEnabled && !held,
+            enabled = reconnecting || (modesEnabled && !held),
+            dimmed = held,
             iconSize = 24.dp,
         )
     }
@@ -421,7 +440,7 @@ private fun TransportControls(
 
 /** The play button of Now Playing: a large circle in the text colour, as Windows' transport. */
 @Composable
-internal fun BigPlay(playing: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun BigPlay(playing: Boolean, enabled: Boolean, dimmed: Boolean = false, onClick: () -> Unit) {
     val colors = Theme.colors
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
@@ -430,7 +449,7 @@ internal fun BigPlay(playing: Boolean, enabled: Boolean, onClick: () -> Unit) {
         Modifier
             .size(72.dp)
             .clip(CircleShape)
-            .background(if (pressed || !enabled) colors.muted else colors.text)
+            .background(if (pressed || !enabled || dimmed) colors.muted else colors.text)
             .clickable(source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,

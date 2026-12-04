@@ -104,7 +104,7 @@ internal class LiveDriver(
     private data class Policy(
         val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean, val replyUntil: Long?,
     )
-    private var configured: Policy? = null
+    @Volatile private var configured: Policy? = null
     private var sharingWaiting = false
     private var wasForeground = false
     private var origin: HttpUrl? = null
@@ -114,7 +114,7 @@ internal class LiveDriver(
     private var retiredThrough = 0uL
     /** One-host mode: a leave-now in progress lets the line write until then. */
     @Volatile private var leaveBy = 0L
-    /** One-host mode: the person closed the app: no line until it is in front or plays again. */
+    /** One-host mode: after leaving, wait until the app is in front or plays again. */
     private var stayAway = false
     /** One-host mode: the latest state the link has handed over, given to the line as it is. */
     private var hostReport: JsonObject = QUIET_REPORT
@@ -143,28 +143,109 @@ internal class LiveDriver(
 
     private class PausedPlayback(val serviceForeground: () -> Boolean, val inCall: () -> Boolean)
 
-    /** Called inside the reply hold, after the exact peer Pause actually stopped the player. */
-    fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
-        val attempt = active?.takeIf { !oneHost && it.id == line && allowed(it) } ?: return
-        if (!inCall() && serviceForeground()) {
-            attempt.pausedByPeer.set(PausedPlayback(serviceForeground, inCall))
-            peerPauseChanged()
+    private class HostPause(val scope: AppScope, val playback: PausedPlayback) {
+        val ending = java.util.concurrent.atomic.AtomicBoolean(false)
+    }
+
+    private val hostPause = AtomicReference<HostPause?>()
+
+    /** An admitted peer Pause stopped the player. The host's record outlives its socket. */
+    fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean): Boolean {
+        val playback = PausedPlayback(serviceForeground, inCall)
+        if (oneHost) {
+            val scope = configured?.scope?.takeIf { it.wire["generation"] == line["account_generation"] }
+                ?: return false
+            if (!sameSession(scope) || !serviceForeground() || inCall()) return false
+            hostPause.set(HostPause(scope, playback))
+        } else {
+            val attempt = active?.takeIf { it.id == line } ?: return false
+            if (!allowed(attempt) || inCall() || !serviceForeground()) return false
+            attempt.pausedByPeer.set(playback)
+        }
+        peerPauseChanged()
+        return true
+    }
+
+    fun canStartSteeredPause(line: JsonObject): Boolean {
+        val attempt = active?.takeIf { it.id == line } ?: return false
+        return if (oneHost) attempt.line.isOpen && canStartHostPause() else attempt.keepsSteeredPause(use())
+    }
+
+    /** The host publishes whether its own paused player can start. */
+    fun canStartHostPause(): Boolean {
+        val pause = hostPause.get() ?: return false
+        return !pause.ending.get() && sameSession(pause.scope) && !use().playing &&
+            pause.playback.serviceForeground() && !pause.playback.inCall() && hostPause.get() === pause
+    }
+
+    /** The install gate uses the in-memory pause record. */
+    fun peerPauseForUpdate(): Boolean = if (oneHost) {
+        hostPause.get()?.let { !it.ending.get() && sameSession(it.scope) && !use().playing } == true
+    } else active?.holdsPauseInMemory() == true
+
+    /** Transport here ends the hold even if Media3 was already paused. */
+    fun forgetSteeredPause(serviceEnding: Boolean = false): Boolean {
+        if (!oneHost) return active?.clearPause() == true
+        val pause = hostPause.get() ?: return false
+        return forgetHostPause(pause, serviceEnding)
+    }
+
+    private fun forgetHostPause(pause: HostPause, serviceEnding: Boolean): Boolean {
+        if (!pause.ending.compareAndSet(false, true)) return false
+        try {
+            worker.execute { endHostPause(pause, serviceEnding) }
+        } catch (_: RejectedExecutionException) {
+            clearHostPause(pause)
+        }
+        return true
+    }
+
+    /** The bridge accepted a rival word. End this record before the bridge takes another input. */
+    fun hostNamedElsewhere(accountGeneration: ULong) {
+        val pause = hostPause.get() ?: return
+        val generation = (pause.scope.wire["generation"] as? JsonPrimitive)?.content?.toULongOrNull()
+        if (generation == accountGeneration) forgetHostPause(pause, serviceEnding = false)
+    }
+
+    private fun clearHostPause(pause: HostPause) {
+        if (hostPause.compareAndSet(pause, null)) peerPauseChanged()
+    }
+
+    private fun endHostPause(pause: HostPause, serviceEnding: Boolean) {
+        if (hostPause.get() !== pause) return
+        pause.ending.set(true)
+        val current = use()
+        val at = now()
+        // A quiet follower may still have time on its ordinary paused line. A destroyed
+        // service, or one that has lost the foreground, leaves while it can still write.
+        val ordinary = current.eligible || !serviceEnding && current.pausedDeadline?.let { it > at } == true
+        if (!ordinary && sameSession(pause.scope) && active?.line?.isOpen == true && at >= leaveBy) {
+            leaveNow(LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS, closing = true) {}
+        } else {
+            clearHostPause(pause)
+        }
+        pausedServiceExited()
+    }
+
+    // Media3 leaves the foreground on its private timeout without a player callback.
+    // This watcher follows the paused service across all of its line attempts.
+    private fun watchHostPause(pause: HostPause?) {
+        if (pause == null) {
+            watchSteeredPause(null)
+        } else if (pausedServiceCheck == null) {
+            pausedServiceCheck = worker.schedule({
+                pausedServiceCheck = null
+                val current = hostPause.get()
+                if (current === pause && !pause.ending.get() && !pause.playback.serviceForeground()) {
+                    endHostPause(pause, serviceEnding = true)
+                } else if (current?.ending?.get() != true) {
+                    watchHostPause(current)
+                }
+            }, FOREGROUND_CHECK_MS, MILLISECONDS)
         }
     }
 
-    fun canStartSteeredPause(line: JsonObject): Boolean =
-        active?.takeIf { it.id == line }?.keepsSteeredPause(use()) == true
-
-    /** The install gate uses only in-memory facts. The existing pause watcher and call
-     * listener invalidate the record when Android's service flag or audio mode changes. */
-    fun peerPauseForUpdate(): Boolean = active?.holdsPauseInMemory() == true
-
-    /** Transport on this phone discards the pause even if it left Media3 in the same state. */
-    fun forgetSteeredPause(): Boolean = active?.clearPause() == true
-
-    // Media3 leaves the foreground on its private timeout without a player callback. While
-    // this term holds, observe Android's service flag. A frame or Play reads it directly.
-    private fun watchPausedService(attempt: Attempt?) {
+    private fun watchSteeredPause(attempt: Attempt?) {
         if (attempt == null) {
             pausedServiceCheck?.cancel(false)
             pausedServiceCheck = null
@@ -173,10 +254,8 @@ internal class LiveDriver(
             pausedServiceCheck = worker.schedule({
                 pausedServiceCheck = null
                 if (attempt.keepsSteeredPause(use())) {
-                    watchPausedService(attempt)
+                    watchSteeredPause(attempt)
                 } else {
-                    // Drop this socket before the next core turn. Otherwise its peer can
-                    // keep asking until the server's silence timeout after the service exits.
                     if (active === attempt && !paused.serviceForeground() && !allowed(attempt)) {
                         LinkTrace.stamp("closing the line at the end of the peer pause")
                         attempt.line.cancel()
@@ -201,8 +280,16 @@ internal class LiveDriver(
         val before = configured
         val at = now()
         if (!oneHost && session != null && active?.scope?.sameSession(session.scope) == false) retire()
-        val pausedService = session?.let { active?.takeIf { attempt -> attempt.keepsSteeredPause(current) } }
-        watchPausedService(pausedService)
+        val heldHost = hostPause.get()?.takeIf { pause ->
+            if (session?.scope?.sameSession(pause.scope) == true) true
+            else {
+                clearHostPause(pause)
+                false
+            }
+        }
+        val heldSteering = if (!oneHost && session != null) active?.takeIf { it.keepsSteeredPause(current) } else null
+        if (oneHost) watchHostPause(heldHost) else watchSteeredPause(heldSteering)
+        val pausedService = heldHost != null || heldSteering != null
         val policy = session?.let {
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
@@ -218,7 +305,7 @@ internal class LiveDriver(
                 // A leave-now (sign-out, the app closed) keeps its own deadline while it runs.
                 oneHost && at < leaveBy -> leaveBy
                 oneHost && stayAway -> null
-                current.eligible || pausedService != null -> Long.MAX_VALUE
+                current.eligible || pausedService -> Long.MAX_VALUE
                 // One-host mode: the line, the check before each send and the leaving notice
                 // all keep this one deadline (design D2 4.8).
                 paused != null -> paused
@@ -230,7 +317,7 @@ internal class LiveDriver(
                 else -> null
             }
             val steer = oneHost || current.steering &&
-                (current.eligible || pausedService != null || answering != null || until == null)
+                (current.eligible || pausedService || answering != null || until == null)
             Policy(it.scope, steer, until, sharing, answering)
         }
         if (before != policy) {
@@ -306,12 +393,16 @@ internal class LiveDriver(
     fun leaveNow(within: Long, closing: Boolean = false, then: () -> Unit) {
         if (oneHost && closing) stayAway = true
         val policy = configured
-        if (!oneHost || policy == null || active == null) return then()
+        if (!oneHost || policy == null || active == null) {
+            if (oneHost) hostPause.get()?.let(::clearHostPause)
+            return then()
+        }
         val at = now()
         // (Core offers "leaving" at the deadline less two seconds, and wakes only for an instant
         // still to come: just after now.)
         val until = at + LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS
         leaveBy = until
+        hostPause.get()?.let(::clearHostPause)
         configured = policy.copy(until = until)
         event(hostEvent("configure") {
             put("scope", policy.scope.wire)
@@ -490,7 +581,9 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         // One-host mode: the check before each send keeps the line's own deadline (4.8).
-        val eligible = current.eligible || attempt.keepsSteeredPause(current) ||
+        val held = if (oneHost) hostPause.get()?.scope?.sameSession(attempt.scope) == true
+            else attempt.keepsSteeredPause(current)
+        val eligible = current.eligible || held ||
             (!oneHost && attempt.answerUntil(now()) != null) ||
             oneHost && (current.pausedDeadline?.let { now() < it } == true || now() < leaveBy)
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
@@ -514,20 +607,22 @@ internal class LiveDriver(
         val replies = CommandReplies()
         val pausedByPeer = AtomicReference<PausedPlayback?>(null)
 
-        fun holdsPauseInMemory(): Boolean {
+        fun holdsPauseInMemory(current: LiveUse = use()): Boolean {
             val probe = pausedByPeer.get() ?: return false
-            return eligiblePause(use(), serviceForeground = true, inCall = false) && pausedByPeer.get() === probe
+            return eligiblePause(current, serviceForeground = true, inCall = false) && pausedByPeer.get() === probe
         }
 
-        fun clearPause(): Boolean {
-            if (pausedByPeer.getAndSet(null) == null) return false
+        fun clearPause(expected: PausedPlayback? = null): Boolean {
+            if (expected == null) {
+                if (pausedByPeer.getAndSet(null) == null) return false
+            } else if (!pausedByPeer.compareAndSet(expected, null)) return false
             peerPauseChanged()
             return true
         }
 
-        private fun eligiblePause(current: LiveUse, serviceForeground: Boolean, inCall: Boolean): Boolean =
+        fun eligiblePause(current: LiveUse, serviceForeground: Boolean, inCall: Boolean): Boolean =
             keepSteeredPause(
-                peerPaused = !oneHost && !current.playing,
+                peerPaused = !current.playing,
                 serviceForeground = serviceForeground,
                 sameLine = active === this && line.isOpen && current.route == route &&
                     current.localPermission == localPermission,
@@ -660,8 +755,6 @@ internal class LiveDriver(
     private fun retire() {
         val attempt = active
         active = null
-        // If core retires a held socket, its pending probe also withdraws the
-        // eligibility just advertised for that socket. Any replacement starts unheld.
         placed = null
         writer.queue.clear()
         attempt?.clearPause()
@@ -682,7 +775,8 @@ internal class LiveDriver(
 
     fun stop() {
         retire()
-        watchPausedService(null)
+        hostPause.get()?.let(::clearHostPause)
+        watchSteeredPause(null)
         wakeTimer.replace(null, now(), null)
         status.value = null
         reader.shutdownNow()

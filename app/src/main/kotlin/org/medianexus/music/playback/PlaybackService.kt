@@ -308,11 +308,12 @@ class PlaybackService : MediaLibraryService() {
         inCall = inCall(),
         visible = graph.liveForeground?.visible?.value == true,
         foregroundPlayback = exo.playWhenReady && inForeground(),
-        heldPeerPause = linkSide?.steeredStartLine?.let { graph.nexus?.canStartSteeredPause(it) } == true,
+        heldPeerPause = if (BuildConfig.NEXUS_ONE_HOST) graph.nexus?.canStartHostPause() == true
+            else linkSide?.steeredStartLine?.let { graph.nexus?.canStartSteeredPause(it) } == true,
     )
 
     private fun forgetSteeredPause() {
-        if (!BuildConfig.NEXUS_ONE_HOST) graph.nexus?.forgetSteeredPause()
+        graph.nexus?.forgetSteeredPause()
     }
 
     private fun followVolumeKeys(link: PhoneLink) {
@@ -839,7 +840,7 @@ class PlaybackService : MediaLibraryService() {
         // Play anyone pressed. Whatever is in the player now stays as it is.
         if (requests.isDropped(session.controllerForCurrentRequest)) return false
         val side = linkSide
-        if (side?.applying != true) forgetSteeredPause()
+        if (side?.applying != true && !BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
         if (side?.applying == true && !canStartFromLink()) return false
         val route = linkRouting
         if (route?.steering == true && side?.startPasses(following = true) != true) {
@@ -1019,7 +1020,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
-        if (::graph.isInitialized) forgetSteeredPause()
+        if (::graph.isInitialized) graph.nexus?.forgetSteeredPause(serviceEnding = true)
         linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }
         releaseColdPlay()
@@ -2277,7 +2278,9 @@ class PlaybackService : MediaLibraryService() {
             graph.playing = playWhenReady
             // Publish ordinary eligibility before clearing the paused term, so the line
             // has uninterrupted eligibility when this Play itself came from the peer.
-            if (playWhenReady || reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) forgetSteeredPause()
+            if (playWhenReady || !BuildConfig.NEXUS_ONE_HOST && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                forgetSteeredPause()
+            }
             graph.recording.diagnostics.playing(playWhenReady)
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 listening.pause(entryOf(exo.currentMediaItem), exo.currentPosition)
@@ -2982,7 +2985,7 @@ class PlaybackService : MediaLibraryService() {
 
         fun routePlayPause(play: Boolean): Boolean {
             if (linkSide?.applying == true) return true
-            forgetSteeredPause()
+            if (!play || !BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
             if (linkRouting?.steering != true) return true
             val press = takePlayPress() ?: return !play
             return localRoute(press.origin, if (play) Input.PLAY else Input.PAUSE)
@@ -4071,8 +4074,9 @@ class PlaybackService : MediaLibraryService() {
     private fun listenForCalls() {
         runCatching {
             getSystemService(android.media.AudioManager::class.java)?.addOnModeChangedListener(androidx.core.content.ContextCompat.getMainExecutor(this)) { mode ->
-                if (callMode(mode)) forgetSteeredPause()
-                else if (waitingForCall != null && !inCall()) callEnded()
+                if (callMode(mode)) {
+                    if (!BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
+                } else if (waitingForCall != null && !inCall()) callEnded()
             }
         }
     }

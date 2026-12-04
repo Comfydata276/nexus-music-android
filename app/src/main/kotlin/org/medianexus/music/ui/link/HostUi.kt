@@ -45,6 +45,8 @@ data class HostUi(
     /** The muted Settings line when the server has linking off or cannot judge; else empty. */
     val settings: String = "",
 ) {
+    val reconnecting: Boolean get() = shown == Shown.HELD
+
     enum class Shown { NOBODY, HERE, THERE, HELD }
 
     @Immutable

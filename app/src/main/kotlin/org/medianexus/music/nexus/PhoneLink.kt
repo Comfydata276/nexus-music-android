@@ -54,6 +54,13 @@ internal class PhoneLink(
     private val refused: (String, String?) -> Unit = { _, _ -> },
     /** The link clock's backstop held a wake back (P44): for Diagnostics' own log. */
     private val heldBack: () -> Unit = {},
+    private val heldTransportWords: (String?) -> String = { name ->
+        when {
+            name == null -> "Playback devices changed. Try again."
+            name.isEmpty() -> "Waiting for the device to reconnect. Try again shortly."
+            else -> "Waiting to reconnect to $name. Try again shortly."
+        }
+    },
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -104,6 +111,7 @@ internal class PhoneLink(
         val fault: (JsonObject) -> Unit,
         /** One-host mode: the state owed to the line (core's `LineReport`). */
         val report: (JsonObject) -> Unit = {},
+        val otherHost: (ULong) -> Unit = {},
     )
 
     private data class Turn(
@@ -292,9 +300,12 @@ internal class PhoneLink(
         wake()
     }
 
-    fun open(machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit, report: (JsonObject) -> Unit = {}) {
+    fun open(
+        machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit,
+        report: (JsonObject) -> Unit = {}, otherHost: (ULong) -> Unit = {},
+    ) {
         synchronized(playerApply) {
-            door = Door(machine, send, fault, report)
+            door = Door(machine, send, fault, report, otherHost)
             detaching.set(null)
             authority = null
             lineAway = false
@@ -570,6 +581,12 @@ internal class PhoneLink(
     /** The rendered view can remain dimmed. App presses resume locally as soon as
      * C12 observes that the corresponding place has left. */
     fun control(press: JsonElement, captured: Long? = null): Boolean {
+        // Projection is already local while the screens are still showing the old host.
+        if (inCar && captured == null) return false
+        if (oneHost && hostUi.value?.reconnecting == true) {
+            heldTransportPressed()
+            return true
+        }
         val current = shown.value
         val handle = captured ?: current?.remote?.handle
         val event = effect("press") {
@@ -791,6 +808,12 @@ internal class PhoneLink(
     /** One-host mode: the view is held (the host away, or this phone's line down): the queue
      * is not edited from here (the lead's ruling for stage A). */
     fun heldView(): Boolean = oneHost && hostUi.value?.dim == true
+
+    private fun heldTransportPressed() {
+        if (!oneHost || !wanted()) return
+        val name = hostUi.value?.takeIf { it.reconnecting }?.hostName
+        speak(heldTransportWords(name))
+    }
 
     private fun remoteAction(event: JsonElement): Boolean {
         if (oneHost && hostShown()) {
@@ -1216,6 +1239,12 @@ internal class PhoneLink(
             HostFence.unretire(act)
         }
 
+        /** A rival word was taken before any following word or player apply in this turn. */
+        @Keep
+        fun otherHostNamed(accountGeneration: Long) {
+            if (source === door) source.otherHost(accountGeneration.toULong())
+        }
+
         @Keep
         fun applyLinkCommand(input: ByteArray): ByteArray {
             return try {
@@ -1233,10 +1262,10 @@ internal class PhoneLink(
             val request = Json.decodeFromString(LinkSide.PlayerCommand.serializer(), input.decodeToString())
             val applied = runBlocking {
                 withContext(Dispatchers.Main.immediate) {
-                    carryOut(expectedFence, request.replyPeer) {
+                    val sender = request.replyPeer.takeUnless { oneHost }
+                    carryOut(expectedFence, sender) {
                         if (side == null || side !== player || source !== door || !wanted()) return@carryOut null
                         if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
-                        val sender = request.replyPeer
                         if (sender != null && !Core.nexusLinkPeerAllowed(source.machine, sender, clock())) return@carryOut null
                         val result = side.apply(request, request.revision, songs)
                         if (result == LinkSide.REFUSED) null else result to side.capture()

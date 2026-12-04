@@ -72,7 +72,7 @@ impl Rig {
         let out = self.phone.turn_with_reply_read(Input {
             machine: self.machine, now_ms: at, event, player, nonces,
             choices: vec![], car: None, line_status: None, forget_host: false, events: vec![],
-        }, &|command, _, _, _, _, _, reply_peer| Some(apply(command, reply_peer)), &|_, _| {}, read);
+        }, &|command, _, _, _, _, _, reply_peer| Some(apply(command, reply_peer)), &|_, _| {}, read, &|_| {});
         assert!(!out.ingress_fault);
         assert!(out.contract_broken.is_empty());
         out
@@ -448,6 +448,39 @@ fn refused_step_gets_due_read_and_the_batch_ends_each_waiting_key() {
     }
     assert_eq!(done.snapshot["steering_volume"]["level"], 0.65);
     assert!(sends(&done).all(|f| !is_full(&f)));
+}
+
+#[test]
+fn a_judged_peer_pause_names_its_line_at_the_player() {
+    use nexus_core::link::host::Heard;
+
+    let mut rig = Rig::new(Some(7));
+    let playing = || state(5, 0.0, true, true, true);
+    rig.turn(950, Event::Tick, stopped(), &no_command, &|| None);
+    let act = rig.phone.device.activated(false, false, 975).unwrap();
+    rig.phone.device.host_sounding(true);
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: LINE,
+        word: line::Word {
+            n: 1, device: DeviceId::new(1), act: Some(act), away: false, car: false, seen: 0,
+        },
+    }));
+
+    let look = rig.ask(1, LiveAsk::Look(Want::Brief));
+    let looked = rig.turn(1_000, Event::Ingress, playing(), &no_command, &|| None);
+    let against = LiveState::read(&answer(&looked, look).unwrap()).unwrap().against;
+    let nonce = rig.ask(2, LiveAsk::Do { command: Command::Pause, against });
+    let admitted = rig.turn(1_050, Event::Ingress, playing(), &no_command, &|| None);
+    let work = admitted.effects.iter().find_map(|effect| effect["work"]["handle"].as_u64()).unwrap();
+    let sender = LivePeer { line: LINE, place: rig.den.place, device: rig.den.device };
+    let pause = |command: &Command, peer| {
+        assert_eq!(*command, Command::Pause);
+        assert_eq!(peer, Some(sender), "the paused foreground service belongs to this line");
+        ApplyResult { changed: 1, player: stopped() }
+    };
+    let paused = rig.turn_with_reply(1_100, Event::FinishWork { work, found: vec![] }, playing(), &pause, &|| None);
+    let reply = answer(&paused, nonce).unwrap();
+    assert_eq!(LiveAnswer::read(&reply), Some(LiveAnswer::Done));
 }
 
 fn volume_rig() -> (Rig, u64, LiveState, ToPeer) {

@@ -85,19 +85,22 @@ fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modi
     }
     val colors = Theme.colors
     val choose = stringResource(R.string.host_choose_device)
+    val name = if (host.reconnecting) host.reconnectingWords() else host.hostName
+    val words = if (host.reconnecting) name else host.line.ifEmpty { host.hostName }
+    val color = if (host.reconnecting) colors.muted else colors.accentBright
     Row(
         modifier
             .heightIn(min = Theme.dimens.touch)
-            .alpha(if (host.dim) DIMMED else 1f)
+            .alpha(if (host.dim && !host.reconnecting) DIMMED else 1f)
             .clip(RoundedCornerShape(Theme.dimens.radius))
             .clickable(enabled = !host.dim, role = Role.Button, onClickLabel = choose, onClick = onOpen)
             .padding(horizontal = 8.dp)
-            .clearAndSetSemantics { contentDescription = host.line.ifEmpty { host.hostName } },
+            .clearAndSetSemantics { contentDescription = words },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(deviceIcon(host.hostPhone), size = 18.dp, tint = colors.accentBright)
-        BasicText(host.hostName, style = Theme.type.label.copy(color = colors.accentBright), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(deviceIcon(host.hostPhone), size = 18.dp, tint = color)
+        BasicText(name, style = Theme.type.label.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -105,15 +108,23 @@ fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modi
 @Composable
 fun MiniHostLine(host: HostUi, modifier: Modifier = Modifier) {
     val colors = Theme.colors
+    val name = if (host.reconnecting) host.reconnectingWords() else host.hostName
+    val words = if (host.reconnecting) name else host.line.ifEmpty { host.hostName }
+    val color = if (host.reconnecting) colors.muted else colors.accentBright
     Row(
-        modifier.alpha(if (host.dim) DIMMED else 1f).semantics(mergeDescendants = true) { contentDescription = host.line.ifEmpty { host.hostName } },
+        modifier.alpha(if (host.dim && !host.reconnecting) DIMMED else 1f).semantics(mergeDescendants = true) { contentDescription = words },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(deviceIcon(host.hostPhone), size = 14.dp, tint = colors.accentBright)
-        BasicText(host.hostName, style = Theme.type.rowDetail.copy(color = colors.accentBright), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(deviceIcon(host.hostPhone), size = 14.dp, tint = color)
+        BasicText(name, style = Theme.type.rowDetail.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
+
+@Composable
+private fun HostUi.reconnectingWords(): String =
+    if (hostName.isEmpty()) stringResource(R.string.host_reconnecting)
+    else stringResource(R.string.host_reconnecting_to, hostName)
 
 /** The line under the controls for a press that did not get through, and its one action. */
 @Composable
@@ -230,7 +241,10 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
         val top = host.playingOn ?: thisPhone.takeIf { host.shown == HostUi.Shown.HERE }
         if (top != null) {
             item(key = "h-playing") { GroupHeading(stringResource(R.string.host_playing_on)) }
-            item(key = "playing") { HostDeviceRow(top, current = true, moving = false, dim = host.dim, onChoose = {}) }
+            item(key = "playing") {
+                val row = if (host.reconnecting) top.copy(about = stringResource(R.string.host_reconnecting)) else top
+                HostDeviceRow(row, current = true, moving = false, dim = host.dim, onChoose = {})
+            }
         } else if (host.nothingPlaying.isNotEmpty()) {
             item(key = "nothing") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -336,7 +336,9 @@ class Nexus internal constructor(
         }
         phoneLink?.open(machine, send = { body ->
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
-        }, report = ::hostReport, fault = { line ->
+        }, report = ::hostReport, otherHost = { generation ->
+            live?.hostNamedElsewhere(generation)
+        }, fault = { line ->
             onWorker {
                 tellLine(buildJsonObject {
                     put("malformed", buildJsonObject { put("line", line) })
@@ -499,15 +501,19 @@ class Nexus internal constructor(
         live?.withSteeredReply(line, { onWorker { configureLive() } }, apply) ?: apply()
 
     internal fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean) {
-        live?.peerPaused(line, serviceForeground, inCall)
+        if (live?.peerPaused(line, serviceForeground, inCall) == true && oneHostLine) {
+            onWorker { configureLive() }
+        }
     }
+
+    internal fun canStartHostPause(): Boolean = live?.canStartHostPause() == true
 
     internal fun peerPauseForUpdate(): Boolean = live?.peerPauseForUpdate() == true
 
     internal fun canStartSteeredPause(line: JsonObject): Boolean = live?.canStartSteeredPause(line) == true
 
-    internal fun forgetSteeredPause() {
-        if (live?.forgetSteeredPause() == true) onWorker { configureLive() }
+    internal fun forgetSteeredPause(serviceEnding: Boolean = false) {
+        if (live?.forgetSteeredPause(serviceEnding) == true) onWorker { configureLive() }
     }
 
     internal fun livePermissionGranted() = onWorker { live?.permissionGranted() }

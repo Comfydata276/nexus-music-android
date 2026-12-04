@@ -306,6 +306,7 @@ class OneHostRecoveryTest {
             private set
         fun fenceActivation(act: Long) { fenced = act }
         fun fenceLifted(act: Long) { if (fenced == act) fenced = null }
+        fun otherHostNamed(@Suppress("UNUSED_PARAMETER") accountGeneration: Long) {}
         fun applyLinkCommand(input: ByteArray): ByteArray {
             val request = json(input.decodeToString())
             assertEquals(JsonPrimitive("moved"), request.getValue("command").jsonObject["do"])

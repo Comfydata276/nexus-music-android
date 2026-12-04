@@ -93,8 +93,9 @@ class HostScreensTest {
     @Test
     fun aHeldDeviceLineCannotBePressed() {
         val activity = show { PlayerDeviceLine(F.held, {}) }
-        val line = nodes(activity.window.decorView).saying("Playing on STUDY-LAPTOP")!!
-        assertTrue(line.config.contains(SemanticsProperties.Disabled))
+        val line = nodes(activity.window.decorView).saying("Reconnecting to STUDY-LAPTOP")
+        assertNotNull("the device line explains the hold", line)
+        assertTrue(line!!.config.contains(SemanticsProperties.Disabled))
         assertFalse(line.clickable)
     }
 
@@ -108,12 +109,13 @@ class HostScreensTest {
 
     @Test
     fun theMiniPlayerNamesTheHostAndItsPlayIsHeldWithIt() {
+        var taps = 0
         val host = mutableStateOf(F.there)
         val position = mutableStateOf(0L)
         val duration = mutableStateOf(1L)
         val activity = show {
             MiniPlayerFace(
-                "", "What Lovers Do", "Maroon 5", host.value, null, false, null, {}, true, true, {}, {},
+                "", "What Lovers Do", "Maroon 5", host.value, null, false, null, {}, true, true, { taps++ }, {},
                 position, duration, {}, {}, {},
             )
         }
@@ -124,7 +126,10 @@ class HostScreensTest {
         host.value = F.held
         frames()
         all = nodes(activity.window.decorView)
-        assertFalse("held: the play button cannot be pressed", all.saying("Pause")!!.clickable)
+        assertTrue("held: the button accepts a tap for feedback", all.saying("Pause")!!.clickable)
+        all.saying("Pause")!!.click()
+        assertEquals(1, taps)
+        assertNotNull(all.firstOrNull { node -> node.said.contains("Reconnecting to STUDY-LAPTOP") })
     }
 
     @Test

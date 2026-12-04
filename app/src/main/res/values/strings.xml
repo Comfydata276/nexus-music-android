@@ -846,6 +846,11 @@
     <!-- One-host linking (design D2 3.1). -->
     <string name="host_devices">Devices</string>
     <string name="host_choose_device">Choose where the music plays</string>
+    <string name="host_reconnecting_to">Reconnecting to %1$s</string>
+    <string name="host_reconnecting">Reconnecting…</string>
+    <string name="host_transport_reconnecting_to">Waiting to reconnect to %1$s. Try again shortly.</string>
+    <string name="host_transport_reconnecting">Waiting for the device to reconnect. Try again shortly.</string>
+    <string name="host_transport_changed">Playback devices changed. Try again.</string>
     <string name="host_playing_on">Playing on</string>
     <string name="host_play_on">Play on</string>
     <string name="host_not_here">Not here just now</string>

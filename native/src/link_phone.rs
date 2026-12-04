@@ -13,7 +13,7 @@ use nexus_core::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
         command::Command,
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready},
-        host::{ClaimHold, LatestClaim, Pressed as HostPressed, Route},
+        host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
         message::{Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
@@ -714,7 +714,7 @@ impl Phone {
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
         self.turn_with_reply_read(input, &|command, ready, who, revision, claim, continuing, _|
-            apply(command, ready, who, revision, claim, continuing), fence, read)
+            apply(command, ready, who, revision, claim, continuing), fence, read, &|_| {})
     }
 
     fn volume_effects(&mut self, effects: &[LiveEffect]) {
@@ -977,6 +977,7 @@ impl Phone {
         &mut self, input: Input,
         apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool, Option<LivePeer>) -> Option<ApplyResult>,
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
+        other_host_named: &dyn Fn(u64),
     ) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
         let mut contract_broken = Vec::new();
@@ -996,10 +997,12 @@ impl Phone {
         }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let reply_peer = Cell::new(None);
-        let apply = |command: &Command, ready: &Ready, who, revision, claim| {
-            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)), reply_peer.get())
-        };
         let steer = self.host.is_none();
+        let apply = |command: &Command, ready: &Ready, who, revision, claim| {
+            // A judged peer Pause needs its exact line for the Android service hold.
+            let peer = reply_peer.get().filter(|_| steer || matches!(command, Command::Pause));
+            apply(command, ready, who, revision, claim, continuing && matches!(command, Command::Adopt(_)), peer)
+        };
         let presentation = Cell::new(false);
         let audio_start = player.audio_start;
         let mut player = Player::new(player, &apply).presenting(&presentation);
@@ -1072,7 +1075,16 @@ impl Phone {
                         self.device.close(line, now_ms)
                     }
                     Ingress::Host(heard) => {
+                        let previous = self.device.host_rule().map(|rule| rule.authority());
                         self.device.host_heard(heard, now_ms);
+                        if let Some(rule) = self.device.host_rule()
+                            && let authority @ Authority::Host { device, .. } = rule.authority()
+                            && Some(authority) != previous
+                            && rule.me().is_some_and(|me| device != me)
+                            && let Some(line) = rule.line()
+                        {
+                            other_host_named(line.account_generation);
+                        }
                         Vec::new()
                     }
                 };
@@ -1119,7 +1131,7 @@ impl Phone {
                 // player fence. Its brief command reply can show intended playback.
                 // Poll (including an adoption's first-sound check) uses real evidence.
                 let finishing_work = matches!(event, Event::FinishWork { .. });
-                if steer {
+                if steer || finishing_work {
                     reply_peer.set(match &event {
                         Event::FinishWork { work, .. } => self.work.get(*work).map(|id| id.peer),
                         Event::MarkFinished { mark, .. } => self.marks.get(mark)
@@ -1131,7 +1143,7 @@ impl Phone {
                 }
                 presentation.set(steer && finishing_work);
                 let acted = self.act(event, nonces.next(), &mut turn);
-                if finishing_work && let Some(peer) = reply_peer.get()
+                if steer && finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
                         LiveEffect::WriteMark(request) => Some(request.key()),
                         _ => None,
@@ -1987,7 +1999,16 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
             apply_player(&vm, &port, command, ready, who, revision, claim, continuing, reply_peer);
         let fence = |act: Act, set: bool| fence_player(&vm, &port, act, set);
         let read = || read_steered_player(&vm, &port);
-        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn_with_reply_read(input, &apply, &fence, &read);
+        let other_host_named = |generation: u64| {
+            let Ok(mut env) = vm.get_env() else { return };
+            let number = JValue::Long(i64::from_ne_bytes(generation.to_ne_bytes()));
+            let _ = env.call_method(port.as_obj(), "otherHostNamed", "(J)V", &[number]);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        };
+        let output = phone.lock().map_err(|_| UNAVAILABLE)?
+            .turn_with_reply_read(input, &apply, &fence, &read, &other_host_named);
         Ok(output)
     })
 }
@@ -3555,6 +3576,24 @@ mod tests {
             // Nobody the host: everything here.
             phone.device.host_heard(word(2, None, 0), 200);
             assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
+        }
+
+        #[test]
+        fn a_replacement_that_never_judged_does_not_renew_the_held_host() {
+            use nexus_core::link::host::Shown;
+
+            let mut phone = phone();
+            phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
+            away(&mut phone, 300);
+            back(&mut phone, 1_500);
+            phone.device.close(LINE2, 4_000);
+            assert_eq!(phone.device.host_deadline(), Some(10_300));
+            phone.device.host_tick(10_299);
+            assert!(matches!(phone.device.host_rule().unwrap().shown(), Shown::Held { .. }));
+            assert_eq!(host_actions(&phone.device, false, false)[0][0], 4);
+            phone.device.host_tick(10_300);
+            assert_eq!(phone.device.host_rule().unwrap().shown(), Shown::Nobody);
+            assert_eq!(host_actions(&phone.device, false, false)[0][0], 0);
         }
 
         #[test]
