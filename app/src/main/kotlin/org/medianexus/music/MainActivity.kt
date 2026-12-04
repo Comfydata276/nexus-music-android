@@ -33,6 +33,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import org.medianexus.music.nexus.PhoneLink.VolumeFeedback
 import org.medianexus.music.ui.shell.NoticeList
 import org.medianexus.music.ui.shell.Shell
 import org.medianexus.music.ui.signin.SignInScreen
@@ -40,13 +41,8 @@ import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.Theme
 import org.medianexus.music.ui.theme.themeNamed
 
-internal sealed interface FollowedVolumeFeedback {
-    data class Legacy(val level: Int) : FollowedVolumeFeedback
-    data class Measured(val row: Long) : FollowedVolumeFeedback
-}
-
 class MainActivity : ComponentActivity() {
-    private var volumeFeedback by mutableStateOf<FollowedVolumeFeedback?>(null)
+    private var volumeFeedback by mutableStateOf<VolumeFeedback?>(null)
     private var clearVolume: Job? = null
     private val followedVolumeKeys = FollowedVolumeInput()
 
@@ -63,13 +59,11 @@ class MainActivity : ComponentActivity() {
         window.isNavigationBarContrastEnforced = false
         val graph = graph
         setContent {
-            val level = when (val feedback = volumeFeedback) {
-                is FollowedVolumeFeedback.Legacy -> feedback.level
-                is FollowedVolumeFeedback.Measured -> graph.phoneLink?.let { link ->
+            val level = volumeFeedback?.let { feedback ->
+                graph.phoneLink?.let { link ->
                     val snapshot by link.state.collectAsStateWithLifecycle()
-                    snapshot?.volumeForStepDisplay(feedback.row)
+                    link.displayedVolume(feedback, snapshot)
                 }
-                null -> null
             }
             Root(graph, level)
         }
@@ -84,9 +78,7 @@ class MainActivity : ComponentActivity() {
         graph.phoneLink?.let { link ->
             lifecycleScope.launch {
                 repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
-                    link.unknownVolumeSteps.collect { row ->
-                        if (link.target() == row) showVolume(FollowedVolumeFeedback.Measured(row))
-                    }
+                    link.volumeFeedback.collect(::showVolume)
                 }
             }
         }
@@ -155,14 +147,12 @@ class MainActivity : ComponentActivity() {
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val handled = followedVolumeKeys.dispatch(event.keyCode, event.action, event.repeatCount > 0, graph.resumed.value) { direction, repeat ->
-            val feedback = graph.adjustFollowedVolume?.invoke(direction, repeat)
-            feedback?.let(::showVolume)
-            feedback != null
+            graph.adjustFollowedVolume?.invoke(direction, repeat) == true
         }
         return handled || super.dispatchKeyEvent(event)
     }
 
-    private fun showVolume(feedback: FollowedVolumeFeedback) {
+    private fun showVolume(feedback: VolumeFeedback) {
         volumeFeedback = feedback
         clearVolume?.cancel()
         clearVolume = lifecycleScope.launch {

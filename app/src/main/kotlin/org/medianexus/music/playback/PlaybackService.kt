@@ -63,7 +63,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlin.math.roundToInt
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -320,25 +319,11 @@ class PlaybackService : MediaLibraryService() {
         val audio = getSystemService(AudioManager::class.java) ?: return
         val steps = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) -
             audio.getStreamMinVolume(AudioManager.STREAM_MUSIC)
-        fun target(): RemoteVolumeKeys.Target? {
-            val captured = link.state.value ?: return null
-            if (captured.volumeSteps) return null
-            val row = link.target(captured) ?: return null
-            return captured.volumeForKeys(row)
-        }
-        val keys = RemoteVolumeKeys(scope, android.os.SystemClock::elapsedRealtime, ::target, link::wasVolumeKeyDiscarded) { row, level, dependsOn ->
-            link.volumeKey(row, level / 100, dependsOn)
-        }
         graph.adjustFollowedVolume = adjust@{ direction, repeat ->
             val captured = link.state.value
-            val row = link.target(captured) ?: return@adjust null
-            if (captured?.volumeSteps == true) {
-                if (link.volumeStep(row, direction)) org.medianexus.music.FollowedVolumeFeedback.Measured(row) else null
-            } else if (steps > 0) {
-                if (BuildConfig.DEBUG) org.medianexus.music.nexus.LinkTrace.stamp("legacy volume hardware key $direction")
-                keys.adjust(direction * 100.0 / steps, distinctPress = !repeat)?.roundToInt()
-                    ?.let { org.medianexus.music.FollowedVolumeFeedback.Legacy(it) }
-            } else null
+            val row = link.target(captured) ?: return@adjust false
+            if (captured?.hasVolumeControl() != true) return@adjust false
+            link.hardwareVolume(row, direction, steps, repeat)
         }
     }
 
