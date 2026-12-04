@@ -532,6 +532,65 @@ fn p53_review_a_measured_full_after_unknown_reopens_volume_once() {
 }
 
 #[test]
+fn p53_review_late_apply_keeps_recovery_open_for_180_seconds() {
+    let (mut rig, row, mut den, offer) = volume_rig();
+    den.full.as_mut().unwrap().volume = 0.0;
+    confirm_volume(&mut rig, &den, &offer);
+
+    let key = Nonce::from_bytes([8; 16]);
+    let sent = rig.turn(1_100, Event::HardwareVolume {
+        row, direction: 1, intervals: 15, repeat: false, key: key.to_hex(),
+    }, stopped(), &no_command, &|| None);
+    assert!(sends(&sent).any(|f| f.nonce == key));
+    assert_eq!(sent.snapshot["steering_volume"]["level"], 0.0);
+    let routine = rig.turn(6_100, Event::Tick, stopped(), &no_command, &|| None);
+    let read = sends(&routine).find(|frame| matches!(LiveAsk::read(&frame.payload),
+        Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    let before_apply = measured(&den, json!({"sample": 2, "volume": 0.0}));
+    let timeout = rig.turn(13_100, Event::Tick, stopped(), &no_command, &|| None);
+    assert!(timeout.effects.iter().any(|effect| effect["volume_step_ended"]["key"] == key.to_hex()
+        && effect["volume_step_ended"]["result"] == "unknown"));
+
+    // Den applies the held Up before this earlier Full arrives and its changed notice follows.
+    rig.dispatch(PeerKind::Answer, read.nonce, read.number, before_apply);
+    let early = rig.turn(16_100, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(early.snapshot["steering_volume"]["level"], 0.0);
+    den.full = None;
+    den.against.at.generation += 1;
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([19; 16]), None,
+        measured(&den, json!({"sample": 3, "volume": 0.05})));
+    let applied = rig.turn(18_200, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(applied.snapshot["steering_volume"]["level"], 0.05);
+    assert!(applied.effects.iter().any(|effect| effect["volume_recovered"] == row),
+        "the older Full must leave recovery open for Den's changed measurement");
+    assert!(!early.effects.iter().any(|effect| effect["volume_recovered"] == row),
+        "the old level must not reopen the overlay");
+
+    den.against.at.generation += 1;
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([20; 16]), None,
+        measured(&den, json!({"sample": 4, "volume": 0.1})));
+    let changed_again = rig.turn(19_000, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(changed_again.snapshot["steering_volume"]["level"], 0.1);
+    assert!(changed_again.effects.iter().any(|effect| effect["volume_recovered"] == row));
+
+    den.against.at.generation += 1;
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([21; 16]), None,
+        measured(&den, json!({"sample": 5, "volume": 0.15})));
+    let in_time = rig.turn(13_100 + 179_000, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(in_time.snapshot["steering_volume"]["level"], 0.15);
+    assert!(in_time.effects.iter().any(|effect| effect["volume_recovered"] == row));
+
+    den.against.at.generation += 1;
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([22; 16]), None,
+        measured(&den, json!({"sample": 6, "volume": 0.2})));
+    let expired = rig.turn(13_100 + 181_000, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(expired.snapshot["steering_volume"]["level"], 0.2);
+    assert!(!expired.effects.iter().any(|effect| effect["volume_recovered"] == row));
+    assert!(sends(&early).chain(sends(&applied)).chain(sends(&changed_again))
+        .chain(sends(&in_time)).chain(sends(&expired)).all(|frame| frame.nonce != key));
+}
+
+#[test]
 fn p53_review_waiting_volume_keys_expire_with_one_notice_for_the_run() {
     let (mut rig, row, den, offer) = volume_rig();
     confirm_volume(&mut rig, &den, &offer);
