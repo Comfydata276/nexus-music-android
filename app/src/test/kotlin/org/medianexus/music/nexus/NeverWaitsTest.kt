@@ -237,7 +237,7 @@ class NeverWaitsTest(private val broken: Broken) {
 
     /** Times `block` as `step` of `test`, records it, and holds it to the released app's
      *  (see [Times]); then checks that every hold on the client is still in place. */
-    private fun <T> timed(test: String, step: String, block: () -> T): T {
+    private fun <T> timed(test: String, step: String, accountRetired: Boolean = false, block: () -> T): T {
         holds.beforeStep("$test, $step")
         val began = System.nanoTime()
         val result = block()
@@ -253,7 +253,7 @@ class NeverWaitsTest(private val broken: Broken) {
                 !Times.overRun(test, step, run),
             )
         }
-        holds.stillStuck("$test, $step")
+        holds.stillStuck("$test, $step", accountRetired)
         return result
     }
 
@@ -363,7 +363,7 @@ class NeverWaitsTest(private val broken: Broken) {
     private fun <T> afterPublication(graph: Graph, box: GatedBox, test: String, outcome: () -> T): T {
         box.open.countDown()
         holds.coldAcknowledged(graph)
-        return timed(test, "after_publication", outcome)
+        return timed(test, "after_publication", block = outcome)
     }
 
     // ---- The tests ------------------------------------------------------------------------------
@@ -788,7 +788,7 @@ class NeverWaitsTest(private val broken: Broken) {
         assumeTrue(broken != Broken.WORKERS_HELD)
         signedIn()
         val test = "an_account_change_is_not_held_up"
-        timed(test, "next_account") {
+        timed(test, "next_account", accountRetired = true) {
             app.graph.nexus!!.press(kotlinx.serialization.json.buildJsonObject { put("sign_out", kotlinx.serialization.json.buildJsonObject {}) })
             until("signed out") { app.graph.session.state.value == SessionState.SignedOut }
             // A verification may finish after the initial jump and start a new hello floor.
