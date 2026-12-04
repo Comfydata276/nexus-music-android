@@ -369,6 +369,28 @@ class OrderOfChoicesTest {
     }
 
     @Test
+    fun aLocalCollectionMenuSettlesBeforeReadingWhenDenHasJustBecomeHeld() = changingPaint { paint ->
+        server.refuses["getAlbum"] = "Album is unavailable."
+        val activity = paint.show {
+            (LocalUi.current.sheet as? Sheet.Drawn)?.content { action -> action() }
+        }
+        val album = Collection.Album("p59-local-album", "Aster Album")
+        paint.ui.openMenu(album)
+        val add = paint.menuEntry(activity, app.getString(R.string.add_to_queue))
+        val before = Choices.latest
+
+        paint.denHosts(held = true)
+        add()
+        until("the old local press settles") {
+            paint.scheduler.runCurrent()
+            paint.words.isNotEmpty() || server.asked.any { it.endsWith(album.id) }
+        }
+        assertTrue("the held host is checked before the read", server.asked.none { it.endsWith(album.id) })
+        assertEquals(listOf("Waiting to reconnect to Den. Try again shortly."), paint.words)
+        assertEquals(before, Choices.latest)
+    }
+
+    @Test
     fun selectedLibrarySongsGetReconnectWordsWithoutStartingAChoice() = changingPaint { paint ->
         paint.denHosts(held = true)
         val selected = Selection().apply { toggle(0); toggle(1) }

@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -129,6 +130,7 @@ internal class PhoneLink(
         val volumeKey: String? = null,
         val appTransport: Boolean = false,
         val queueLookup: (() -> Unit)? = null,
+        val takeHint: Moving? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
         val then: Owner? = null,
@@ -196,7 +198,7 @@ internal class PhoneLink(
     @Volatile var startHere: (OfferPlay?) -> Unit = {}
     data class OfferPlay(val songs: List<String>, val index: Int, val context: String)
     private data class Moving(val row: Long, val since: Long)
-    @Volatile private var moving: Moving? = null
+    private val moving = AtomicReference<Moving?>()
     @Volatile private var listNote = ""
     private var lookup = false
     private var note: String? = null
@@ -215,6 +217,7 @@ internal class PhoneLink(
                 val current = door
                 if (current == null || turn.door != null && turn.door !== current) {
                     turn.volumeKey?.let(::volumeTurnDiscarded)
+                    turn.takeHint?.let(::clearTakeHint)
                     if (turn.appTransport) speak(heldTransportWords(null))
                     turn.then?.let { owner = it.person }
                     turn.continuation?.result?.complete(ContinueResult.CANCELLED)
@@ -251,6 +254,7 @@ internal class PhoneLink(
                     failed(current, line)
                     null
                 } finally {
+                    turn.takeHint?.let(::clearTakeHint)
                     drained(epoch)
                     // (The retired account's turn is over: the next one is the next account's.)
                     turn.then?.let { owner = it.person }
@@ -604,15 +608,21 @@ internal class PhoneLink(
         }
     }
 
-    internal fun checkQueueLookup(aim: PlayerAim.Host, ready: () -> Unit) {
-        screenPress(aim, deferred = false, queueLookup = ready) { JsonPrimitive("check_queue") }
+    internal fun checkQueueLookup(aim: PlayerAim, ready: () -> Unit) {
+        val here = aim is PlayerAim.Here
+        // Before a link exists or while explicitly offline there is no hold to ask about.
+        if (here && (door == null || !wanted())) return ready()
+        aimedTurn(queueLookup = ready) {
+            effect("host_control") {
+                (aim as? PlayerAim.Host)?.device?.let { put("device", it) }
+                put("action", effect("check_queue") { put("here", here) })
+            }
+        }
     }
 
-    private fun screenPress(
-        aim: PlayerAim, deferred: Boolean, queueLookup: (() -> Unit)? = null, action: () -> JsonElement,
-    ): Boolean {
+    private fun screenPress(aim: PlayerAim, deferred: Boolean, action: () -> JsonObject): Boolean {
         if (aim is PlayerAim.Here) return false
-        aimedTurn(deferred, queueLookup) {
+        aimedTurn(deferred) {
             when (aim) {
                 is PlayerAim.Host -> effect("host_control") {
                     aim.view?.let { put("view", it) }
@@ -631,7 +641,8 @@ internal class PhoneLink(
     }
 
     private fun aimedTurn(
-        deferred: Boolean = false, queueLookup: (() -> Unit)? = null, event: () -> JsonElement,
+        deferred: Boolean = false, queueLookup: (() -> Unit)? = null, takingHere: Boolean = false,
+        event: () -> JsonElement,
     ) {
         val current = door?.takeIf { wanted() }
         if (current == null) {
@@ -643,8 +654,13 @@ internal class PhoneLink(
         val allowed = { owner == account && wanted() &&
             (session == null || refusalScope?.sameSession(session) == true) }
         val submit = {
-            val turn = Turn(event(), door = current, allowed = allowed, appTransport = true, queueLookup = queueLookup)
-            if (!enqueue(turn)) speak(heldTransportWords(null))
+            val hint = if (takingHere) showMoving(HostUi.HERE) else null
+            val turn = Turn(event(), door = current, allowed = allowed, appTransport = true,
+                queueLookup = queueLookup, takeHint = hint)
+            if (!enqueue(turn)) {
+                hint?.let(::clearTakeHint)
+                speak(heldTransportWords(null))
+            }
         }
         if (deferred) scope.launch { submit() } else submit()
     }
@@ -726,13 +742,30 @@ internal class PhoneLink(
     override fun choose(row: Long, from: JsonPrimitive?) {
         if (!oneHost) return
         if (row == HostUi.HERE) {
-            screenPress(PlayerAim.Host(from, null), deferred = false) { JsonPrimitive("take_here") }
+            aimedTurn(takingHere = true) {
+                effect("host_control") {
+                    from?.let { put("device", it) }
+                    put("action", "take_here")
+                }
+            }
             return
         }
-        moving = Moving(row, clock())
-        listNote = ""
+        showMoving(row)
         post(effect("choose") { put("row", row) })
-        hostUi.value?.let { hostUi.value = it.copy(moving = row, note = "") }
+    }
+
+    private fun showMoving(row: Long): Moving {
+        val hint = Moving(row, clock())
+        moving.set(hint)
+        listNote = ""
+        hostUi.update { it?.copy(moving = row, note = "") }
+        return hint
+    }
+
+    private fun clearTakeHint(hint: Moving) {
+        if (moving.compareAndSet(hint, null)) {
+            hostUi.update { if (it?.moving == hint.row && moving.get() == null) it.copy(moving = null) else it }
+        }
     }
 
     /** "Play on this phone": core takes the offer (a deliberate start here) and says what to
@@ -744,7 +777,7 @@ internal class PhoneLink(
 
     private fun clearHost() {
         hostUi.value = null
-        moving = null
+        moving.set(null)
         listNote = ""
     }
 
@@ -776,8 +809,9 @@ internal class PhoneLink(
         // Core says which row the music is moving to (until it has moved, been refused, or
         // 30 s) and whether a take to this phone is under way; the tap's own moment shows
         // the spinner until core's view arrives.
-        val going = moving?.takeIf { going -> clock() - going.since < TAP_SHOWN_MS }
-        if (going == null) moving = null
+        val pendingHint = moving.get()
+        val going = pendingHint?.takeIf { it.row == HostUi.HERE || clock() - it.since < TAP_SHOWN_MS }
+        if (going == null) moving.compareAndSet(pendingHint, null)
         val taking = (view["take_under_way"] == JsonPrimitive(true)).takeIf { it }?.let { HostUi.HERE }
         val before = hostUi.value
         hostUi.value = HostUi(
@@ -1058,9 +1092,9 @@ internal class PhoneLink(
                 said = true
                 // One-host mode: words after a row was tapped belong to the list (design 3.1);
                 // the tap's own turn says only that the music is moving, as the spinner does.
-                if (oneHost && moving != null && !chooseTurn) {
+                val hint = moving.get()
+                if (oneHost && hint != null && hint.row != HostUi.HERE && !chooseTurn && moving.compareAndSet(hint, null)) {
                     listNote = it
-                    moving = null
                 }
             }
             effect.obj("continued")?.let { body ->
@@ -1162,7 +1196,11 @@ internal class PhoneLink(
         // in flight across sign-out, or the leave it queues, does not bring the old account's
         // host view back.)
         if (oneHost && showing() && fence.get() == oldFence && wanted() && detaching.get() == null) {
-            next?.host?.let { publishHost(it, next.remote?.handle?.takeIf { next.previewSong == null }) }
+            next?.host?.let {
+                // The tap's indication lasts until core can show the outcome of this take.
+                turn.takeHint?.let { hint -> moving.compareAndSet(hint, null) }
+                publishHost(it, next.remote?.handle?.takeIf { next.previewSong == null })
+            }
         }
         // Settings' line needs no line: with linking off at the server none ever opens.
         if (oneHost && fence.get() == oldFence) {

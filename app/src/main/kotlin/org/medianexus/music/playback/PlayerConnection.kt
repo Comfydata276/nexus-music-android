@@ -463,8 +463,8 @@ class PlayerConnection(
         applied()
     }
 
-    /** The aimed host takes the tap before there is a library read. The completed edit
-     * checks the same aim again, since the host or song can change during that read. */
+    /** Settle one-host routing before looking up a collection. The edit checks the full
+     * painted aim after the read, since the player, queue or song can change meanwhile. */
     internal fun findQueueSongs(
         aim: PlayerAim, lookup: suspend () -> List<Song>?, moved: () -> Unit, act: (List<Song>) -> Unit,
     ) {
@@ -476,9 +476,12 @@ class PlayerConnection(
                 if (accounts.state.value === account) act(songs) else moved()
             }
         }
-        if (aim is PlayerAim.Host) {
-            phoneLink?.checkQueueLookup(aim, read) ?: screenWords(context.getString(R.string.host_transport_changed))
-        } else read()
+        when (aim) {
+            is PlayerAim.Host -> phoneLink?.checkQueueLookup(aim, read)
+                ?: screenWords(context.getString(R.string.host_transport_changed))
+            is PlayerAim.Here -> phoneLink?.takeIf { it.oneHost }?.checkQueueLookup(aim, read) ?: read()
+            is PlayerAim.Steered -> read()
+        }
     }
 
     // Each of these names the queue entry it means by the entry's own number (`UpNext.uids`),

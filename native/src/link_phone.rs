@@ -200,7 +200,7 @@ enum Event {
 enum ScreenAction {
     Transport(Press),
     QueueSongs { songs: Vec<String>, next: bool },
-    CheckQueue,
+    CheckQueue { here: bool },
     TakeHere,
 }
 
@@ -1796,12 +1796,27 @@ impl Phone {
         let aimed_at = device.or_else(|| capture.map(|view| view.peer.device));
         let current = self.device.host_rule().map(|rule| rule.shown());
         let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
-        match current {
-            Some(Shown::Held { device }) if aimed_at == Some(device) => {
-                let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
-                staged.push(json!({"app_transport": "held", "host_name": name}));
-                Vec::new()
+        let lookup = matches!(action, ScreenAction::CheckQueue { .. });
+        if let Some(Shown::Held { device }) = current
+            && (lookup || aimed_at == Some(device))
+        {
+            let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
+            staged.push(json!({"app_transport": "held", "host_name": name}));
+            return Vec::new();
+        }
+        if let ScreenAction::CheckQueue { here } = action {
+            // The edit checks the queue and song once the library has supplied its songs.
+            let same_player = match current {
+                Some(Shown::There { device: host, .. }) => !here && device == Some(host),
+                _ => here,
+            };
+            if !same_player {
+                return changed();
             }
+            staged.push(json!({"app_transport": "queue_lookup"}));
+            return Vec::new();
+        }
+        match current {
             Some(Shown::There { device, .. }) if aimed_at == Some(device) => {
                 if matches!(action, ScreenAction::TakeHere) {
                     let current = self.device.selected_peer().is_some_and(|peer|
@@ -1822,10 +1837,6 @@ impl Phone {
                 {
                     return changed();
                 }
-                if matches!(action, ScreenAction::CheckQueue) {
-                    staged.push(json!({"app_transport": "queue_lookup"}));
-                    return Vec::new();
-                }
                 let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
                 Self::screen_action(&mut self.device, action, Some(capture), nonce, turn)
             }
@@ -1839,7 +1850,7 @@ impl Phone {
             ScreenAction::Transport(press) => device.press_on_player(capture, press, nonce, turn),
             ScreenAction::QueueSongs { songs, next } => device.add(&songs, next, nonce, turn)
                 .unwrap_or_else(|| vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]),
-            ScreenAction::CheckQueue | ScreenAction::TakeHere =>
+            ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere =>
                 vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
         }
     }

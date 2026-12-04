@@ -88,8 +88,10 @@ class PhoneLinkOneHostTest {
         assertEquals(buildJsonObject { put("choose", buildJsonObject { put("row", 5) }) }, events.last())
         // This phone's own row is a take.
         link.choose(HostUi.HERE, ui.transportDevice)
+        assertEquals(HostUi.HERE, link.host.value?.moving)
         runCurrent()
         assertEquals(Json.parseToJsonElement("""{"host_control":{"device":2,"action":"take_here"}}"""), events.last())
+        assertNull(link.host.value?.moving)
 
         // The worker gets the exact offer that was tapped, even after the next paint arrives.
         val older = "0a".repeat(16)
