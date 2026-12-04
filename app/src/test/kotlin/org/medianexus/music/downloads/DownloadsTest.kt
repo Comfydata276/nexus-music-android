@@ -2614,12 +2614,16 @@ class DownloadsTest {
             run { engine.download(listOf(song), list) }
             until("the cover entered DNS") { inDns.count == 0L }
             val removal = scope.async { engine.removeAll() }
-            until("Remove all answered while DNS was still blocked") {
-                shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS)
-                removal.isCompleted
-            }
+            // The Media3 idle callback comes from a real worker. Keep the writer deadline's
+            // shadow clock still while waiting for it, and use until's wall-clock limit.
+            until("Remove all answered while DNS was still blocked") { removal.isCompleted }
             @Suppress("OPT_IN_USAGE")
-            assertTrue("a DNS lookup prevented removal", removal.getCompleted())
+            val removed = removal.getCompleted()
+            if (!removed) {
+                val engineReason = synchronized(engineNotes) { engineNotes.toList() }
+                val catalogueReason = synchronized(notes) { notes.map { it.first } }
+                fail("Remove all returned false with cover DNS held. Engine: $engineReason. Catalogue: $catalogueReason")
+            }
             assertTrue(catalogue.state.value.ids.isEmpty())
             assertEquals(1L, requestFinished.count)
             leaveDns.countDown()

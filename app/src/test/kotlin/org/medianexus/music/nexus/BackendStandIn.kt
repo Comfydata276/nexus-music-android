@@ -10,7 +10,9 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import mockwebserver3.Dispatcher
@@ -333,26 +335,41 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
      * own way of being broken holds again once the account's objects are there (other threads'
      * work, waited for before a test begins).
      */
-    fun signIn(app: Application, username: String = "tester") {
+    fun signIn(app: Application, username: String = "tester", advanceClock: (() -> Unit)? = null) {
         val graph = app.graph
         signedInAs = username
         backendThere = true
+        var waitingFor = "Nexus startup"
         try {
             graph.started()
             runBlocking {
                 withTimeout(30_000) {
-                    while (graph.nexus?.started != true) kotlinx.coroutines.delay(10)
+                    while (graph.nexus?.started != true) delay(10)
                     graph.nexus!!.press(buildJsonObject {
                         put("sign_in", buildJsonObject { put("address", address); put("email", "$username@example.org"); put("password", "a password long enough") })
                     })
-                    val signedIn = graph.session.state.first { it is SessionState.SignedIn && it.account.username == username } as SessionState.SignedIn
-                    graph.accounts.state.first { it?.api === signedIn.api }
+                    val clock = advanceClock?.let { tick ->
+                        launch {
+                            while (true) {
+                                tick()
+                                delay(20)
+                            }
+                        }
+                    }
+                    try {
+                        waitingFor = "the signed-in session for $username"
+                        val signedIn = graph.session.state.first { it is SessionState.SignedIn && it.account.username == username } as SessionState.SignedIn
+                        waitingFor = "the account graph for $username"
+                        graph.accounts.state.first { it?.api === signedIn.api }
+                    } finally {
+                        clock?.cancel()
+                    }
                 }
             }
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
             // (What was asked and what is shown, said when a sign-in does not come through.)
             System.err.println("stand-in sign-in timed out: asked ${asked.toList()}; session ${graph.session.state.value.javaClass.simpleName} ${graph.session.signIn.value}; shown ${graph.nexus?.shown?.value?.let { it.screen + "/" + it.signIn.state + "/" + it.signIn.words + "/plays=" + it.plays }}; failure ${Nexus.lastFailure?.let { it.javaClass.name + ": " + it.message + " @ " + it.stackTrace.take(6).joinToString(" < ") }}")
-            throw e
+            throw AssertionError("stand-in sign-in timed out waiting for $waitingFor", e)
         } finally {
             backendThere = false
         }
