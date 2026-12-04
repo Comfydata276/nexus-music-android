@@ -3,6 +3,7 @@ package org.medianexus.music.ui.link
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.json.JsonPrimitive
 import org.medianexus.music.BuildConfig
 
 /**
@@ -44,7 +45,7 @@ data class HostUi(
     val trouble: Trouble? = null,
     /** The muted Settings line when the server has linking off or cannot judge; else empty. */
     val settings: String = "",
-    val transportDevice: kotlinx.serialization.json.JsonPrimitive? = null,
+    val transportDevice: JsonPrimitive? = null,
     val transportView: Long? = null,
     val heldUntilMs: Long? = null,
 ) {
@@ -72,7 +73,7 @@ data class HostUi(
         /** "Play on this phone", or empty while the host holds the car's lease. */
         val offer: String,
         /** The press the offer belongs to, handed back by [HostLink.takeOffer]. */
-        val press: Long,
+        val press: String?,
     )
 
     companion object {
@@ -85,11 +86,11 @@ interface HostLink {
     /** Null until the line has said who this device is, and always with the switch off. */
     val host: StateFlow<HostUi?>
 
-    /** A row of the list tapped: [HostUi.HERE] takes the music here; another moves or starts it there. */
-    fun choose(row: Long)
+    /** [HostUi.HERE] takes from the painted [from]; another row moves or starts music there. */
+    fun choose(row: Long, from: JsonPrimitive?)
 
     /** "Play on this phone" taken, for that press. */
-    fun takeOffer(press: Long)
+    fun takeOffer(press: String)
 
     /** The list was opened (a chance to ask the others how they stand). */
     fun devicesOpened() {}

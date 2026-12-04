@@ -181,7 +181,7 @@ enum Event {
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
     Takeover { routing: u64, stale: bool, origin: usize, input: usize },
     Play { row: u64, songs: Vec<String>, start: usize, context: String },
-    PlayHere,
+    PlayHere { peer: Option<PaintedPeer> },
     ContinueHere { press: u64, device: u64 },
     CancelContinue { press: u64 },
     FinishWork { work: u64, found: Vec<String> },
@@ -190,7 +190,7 @@ enum Event {
     PrepareMark { mark: u64, previous: Option<String> },
     MarkFinished { mark: u64, written: bool },
     /// One-host mode: "Play on this phone" taken. The local start that follows is deliberate.
-    TakeOffer,
+    TakeOffer { press: String },
     /// One-host mode: the words for a press that did not get through were seen.
     ClearTrouble,
 }
@@ -200,6 +200,22 @@ enum Event {
 enum ScreenAction {
     Transport(Press),
     QueueSongs { songs: Vec<String>, next: bool },
+    CheckQueue,
+    TakeHere,
+}
+
+#[derive(Deserialize)]
+struct PaintedPeer {
+    line: LineId,
+    place: String,
+    device: u64,
+}
+
+impl PaintedPeer {
+    fn identifies(&self, peer: LivePeer) -> bool {
+        self.line == peer.line && PlaceId::from_hex(&self.place) == Some(peer.place)
+            && self.device == peer.device.get()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1160,6 +1176,7 @@ impl Phone {
             }
             let due_keys = self.flush_legacy_keys(&mut turn);
             effects.extend(self.press_effects(due_keys));
+            let mut offer_press = None;
             if let Event::PrepareMark { mark, previous } = event {
                 let current = self.device.player_version(turn.player.facts().queue_number);
                 if let Some(request) = self.marks.get(&mark)
@@ -1187,6 +1204,10 @@ impl Phone {
                 }
                 presentation.set(steer && finishing_work);
                 let acted = match event {
+                    Event::TakeOffer { press } => {
+                        offer_press = Some(press);
+                        Vec::new()
+                    }
                     Event::HostControl { view, device, action } if !steer =>
                         self.app_host_transport(action, view, device.and_then(DeviceId::new), nonces.next(), &mut turn, &mut staged),
                     other => self.act(other, nonces.next(), &mut turn),
@@ -1207,6 +1228,10 @@ impl Phone {
             }
             let polled = self.device.poll(nonces.next(), &mut turn);
             effects.extend(self.press_effects(polled));
+            // The poll also expires the words and offer, even when the tap beat its timer.
+            if let Some(press) = offer_press {
+                effects.extend(self.take_offer(Nonce::from_hex(&press), now_ms));
+            }
             for (peer, want) in self.device.looks_due(now_ms) {
                 if let Some(nonce) = nonces.next() {
                     let ask = self.device.ask(peer, LiveAsk::Look(want), nonce, &turn);
@@ -1687,12 +1712,29 @@ impl Phone {
         self.place_kinds = Some((line, places.as_slice().iter().map(|row| (row.device, row.kind)).collect()));
     }
 
-    fn play_here(&mut self, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    fn take_selection(&mut self, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         // Two taps can reach the worker before Compose has drawn the waiting button.
-        if self.device.play_here_pending() || self.device.steering().is_none() {
+        if self.device.play_here_pending() {
             return Vec::new();
         }
-        nonce.map_or_else(Vec::new, |nonce| self.device.play_here(nonce, turn))
+        nonce.map_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())], |nonce| self.device.play_here(nonce, turn))
+    }
+
+    fn take_offer(&mut self, press: Option<Nonce>, now_ms: u64) -> Vec<LiveEffect> {
+        self.quiet_in_car();
+        // The player hides offers while it shows a held host.
+        let held = self.device.host_rule().is_some_and(|rule|
+            matches!(rule.shown(), nexus_core::link::host::Shown::Held { .. }));
+        let taken = press.filter(|press| !held && Some(*press) == self.device.host_trouble_press())
+            .and_then(|_| self.device.host_take_offer(now_ms));
+        let Some(taken) = taken else {
+            return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+        };
+        if let Some(side) = self.host.as_mut() {
+            side.offer_taken = Some(now_ms);
+        }
+        self.offer = Some(taken);
+        Vec::new()
     }
 
     fn begin_continue(&mut self, press: u64, source: DeviceId, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1761,6 +1803,15 @@ impl Phone {
                 Vec::new()
             }
             Some(Shown::There { device, .. }) if aimed_at == Some(device) => {
+                if matches!(action, ScreenAction::TakeHere) {
+                    let current = self.device.selected_peer().is_some_and(|peer|
+                        peer.device == device && (turn.authorized)(peer, turn.now_ms));
+                    return if current {
+                        self.take_selection(nonce, turn)
+                    } else {
+                        changed()
+                    };
+                }
                 let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
                     return changed();
                 };
@@ -1770,6 +1821,10 @@ impl Phone {
                     || capture.player.full.now.as_ref().map(|e| &e.id) != fresh.player.full.now.as_ref().map(|e| &e.id)
                 {
                     return changed();
+                }
+                if matches!(action, ScreenAction::CheckQueue) {
+                    staged.push(json!({"app_transport": "queue_lookup"}));
+                    return Vec::new();
                 }
                 let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
                 Self::screen_action(&mut self.device, action, Some(capture), nonce, turn)
@@ -1784,24 +1839,15 @@ impl Phone {
             ScreenAction::Transport(press) => device.press_on_player(capture, press, nonce, turn),
             ScreenAction::QueueSongs { songs, next } => device.add(&songs, next, nonce, turn)
                 .unwrap_or_else(|| vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]),
+            ScreenAction::CheckQueue | ScreenAction::TakeHere =>
+                vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
         }
     }
 
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         match event {
-            Event::Ingress | Event::Tick | Event::PrepareMark { .. } | Event::HostControl { .. } => Vec::new(),
-            Event::TakeOffer => {
-                // Core makes the deliberate start and says what to play: what was tapped, or
-                // (none) this phone's own player (4.6).
-                if let Some(taken) = self.device.host_take_offer(turn.now_ms) {
-                    if let Some(side) = self.host.as_mut() {
-                        side.offer_taken = Some(turn.now_ms);
-                    }
-                    self.offer = Some(taken);
-                }
-                Vec::new()
-            }
-
+            Event::Ingress | Event::Tick | Event::PrepareMark { .. } | Event::HostControl { .. }
+            | Event::TakeOffer { .. } => Vec::new(),
             Event::ClearTrouble => {
                 self.device.host_clear_trouble();
                 Vec::new()
@@ -1912,7 +1958,14 @@ impl Phone {
                     vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
                 }
             }
-            Event::PlayHere => self.play_here(nonce, turn),
+            Event::PlayHere { peer } => {
+                let selected = self.device.selected_peer().filter(|selected| (turn.authorized)(*selected, turn.now_ms));
+                if self.host.is_none() && peer.zip(selected).is_some_and(|(painted, selected)| painted.identifies(selected)) {
+                    self.take_selection(nonce, turn)
+                } else {
+                    vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+                }
+            }
             Event::ContinueHere { press, device } => {
                 let Some(device) = DeviceId::new(device) else {
                     self.device.let_go();
@@ -2248,6 +2301,13 @@ mod tests {
             let send = sends.next().expect("expected an outbound frame");
             assert!(sends.next().is_none(), "expected only one outbound frame");
             send
+        }
+
+        fn play_here(&mut self, id: u8) -> Vec<LiveEffect> {
+            let peer = self.phone.device.selected_peer().unwrap();
+            self.act(Event::PlayHere { peer: Some(PaintedPeer {
+                line: peer.line, place: peer.place.to_hex(), device: peer.device.get(),
+            }) }, id)
         }
 
         fn act(&mut self, event: Event, id: u8) -> Vec<LiveEffect> {
@@ -2719,7 +2779,7 @@ mod tests {
     #[test]
     fn waiting_phone_first_play_here_sends_one_queue_ask_on_full() {
         let mut link = WaitingPhone::new();
-        assert!(link.act(Event::PlayHere, 3).is_empty());
+        assert!(link.play_here(3).is_empty());
         let effects = link.release(3);
         let ask = WaitingPhone::send(&effects);
         assert_eq!(ask.nonce, WaitingPhone::nonce(3));
@@ -2734,18 +2794,18 @@ mod tests {
     #[test]
     fn waiting_phone_duplicate_play_here_is_ignored() {
         let mut link = WaitingPhone::new();
-        link.act(Event::PlayHere, 3);
-        assert!(link.act(Event::PlayHere, 4).is_empty());
+        link.play_here(3);
+        assert!(link.play_here(4).is_empty());
         let effects = link.release(3);
         assert_eq!(WaitingPhone::send(&effects).nonce, WaitingPhone::nonce(3));
         assert!(effects.iter().all(|effect| !matches!(effect, LiveEffect::Say(words) if words.contains("queued press"))));
-        assert!(link.act(Event::PlayHere, 5).is_empty());
+        assert!(link.play_here(5).is_empty());
     }
 
     #[test]
     fn waiting_phone_expired_lookup_uses_core_words_and_retires_the_reply() {
         let mut link = WaitingPhone::new();
-        link.act(Event::PlayHere, 3);
+        link.play_here(3);
         let expired = 1 + nexus_core::link::WAIT_MS;
         let effects = WaitingPhone::turn(expired, |turn| link.phone.device.poll(None, turn));
         assert!(effects.into_iter().filter_map(|effect| link.phone.effect(effect)).any(|effect|
@@ -2762,7 +2822,7 @@ mod tests {
             assert!(link.act(Event::Press { view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(press) },
                 3 + i as u8).is_empty());
         }
-        assert!(link.act(Event::PlayHere, 10).is_empty());
+        assert!(link.play_here(10).is_empty());
         let overflow = link.act(Event::Press {
             view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Toggle),
         }, 11);
@@ -3651,7 +3711,8 @@ mod tests {
             let mut phone = phone();
             let script = Script::new(Vec::new());
             let none = |_: LineId, _: Act, _: ClaimHold| None;
-            WaitingPhone::turn(500, |turn| phone.act(Event::TakeOffer, None, turn));
+            let refused = phone.take_offer(Some(Nonce::from_bytes([7; 16])), 500);
+            assert!(matches!(refused.as_slice(), [LiveEffect::Say(note)] if note == words::STEERING_VIEW_CHANGED));
             assert!(phone.offer.is_none());
             assert_eq!(phone.device.host_rule().unwrap().act(), None);
             // Core made the offer's deliberate activation; the start that plays it here is it.

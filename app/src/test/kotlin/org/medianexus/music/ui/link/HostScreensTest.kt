@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.getOrNull
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -248,12 +249,12 @@ class HostScreensTest {
 
     @Test
     fun theOfferIsForItsOwnPress() {
-        val taken = mutableListOf<Long>()
+        val taken = mutableListOf<String>()
         val activity = show { HostTroubleLine(F.notAnswering.trouble!!, { taken += it }) }
         val all = nodes(activity.window.decorView)
         assertNotNull(all.saying("STUDY-LAPTOP isn't answering."))
         all.saying("Play on this phone")!!.click()
-        assertEquals(listOf(7L), taken)
+        assertEquals(listOf("07".repeat(16)), taken)
     }
 
     @Test
@@ -268,8 +269,8 @@ class HostScreensTest {
         override val host = MutableStateFlow(start)
         val chosen = mutableListOf<Long>()
         var opened = 0
-        override fun choose(row: Long) { chosen += row }
-        override fun takeOffer(press: Long) {}
+        override fun choose(row: Long, from: JsonPrimitive?) { chosen += row }
+        override fun takeOffer(press: String) {}
         override fun devicesOpened() { opened++ }
     }
 

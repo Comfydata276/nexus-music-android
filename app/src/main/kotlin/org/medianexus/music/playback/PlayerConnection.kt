@@ -34,6 +34,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
 import org.medianexus.music.Accounts
+import org.medianexus.music.R
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.SettingsStore
@@ -112,6 +113,7 @@ class PlayerConnection(
     /** What songs are streamed as (the app's one place for it): the format line's, before
      *  the player has opened the song. */
     private val quality: StreamQuality = StreamQuality(settings.state),
+    private val screenWords: (String) -> Unit,
 ) {
     internal var phoneLink: PhoneLink? = null
 
@@ -461,13 +463,22 @@ class PlayerConnection(
         applied()
     }
 
-    /** A queue edit takes a choice only after its aimed player accepts it. */
-    internal fun findQueueSongs(lookup: suspend () -> List<Song>?, moved: () -> Unit, act: (List<Song>) -> Unit) {
+    /** The aimed host takes the tap before there is a library read. The completed edit
+     * checks the same aim again, since the host or song can change during that read. */
+    internal fun findQueueSongs(
+        aim: PlayerAim, lookup: suspend () -> List<Song>?, moved: () -> Unit, act: (List<Song>) -> Unit,
+    ) {
         val account = accounts.state.value
-        scope.launch(Dispatchers.Main.immediate) {
-            val songs = lookup() ?: return@launch
-            if (accounts.state.value === account) act(songs) else moved()
+        val read: () -> Unit = {
+            scope.launch(Dispatchers.Main.immediate) {
+                if (accounts.state.value !== account) return@launch moved()
+                val songs = lookup() ?: return@launch
+                if (accounts.state.value === account) act(songs) else moved()
+            }
         }
+        if (aim is PlayerAim.Host) {
+            phoneLink?.checkQueueLookup(aim, read) ?: screenWords(context.getString(R.string.host_transport_changed))
+        } else read()
     }
 
     // Each of these names the queue entry it means by the entry's own number (`UpNext.uids`),
@@ -594,7 +605,7 @@ class PlayerConnection(
         val press = PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0))
         if (aim !is PlayerAim.Here) {
             phoneLink?.control(press, aim)
-        } else if (phoneLink?.oneHost == true) {
+        } else if (songId != null || phoneLink?.oneHost == true) {
             controlHere(AppCommands.Control.SEEK, aim, songId) { putLong("position", positionMs) }
         } else seekHere(positionMs)
     }
@@ -641,14 +652,14 @@ class PlayerConnection(
         command: SessionCommand, args: Bundle, reservesStart: Boolean = false,
         changed: (() -> Unit)? = null, applied: (() -> Unit)? = null,
     ) {
-        val failed = changed ?: { phoneLink?.appTransportChanged(); Unit }
+        val failed = changed ?: { screenWords(context.getString(R.string.host_transport_changed)) }
         val dispatch = { controller: MediaController ->
             val sent = controller.sendCustomCommand(command, args)
             sent.addListener({
                 val result = runCatching { sent.get() }.getOrNull()
                 if (result?.resultCode != androidx.media3.session.SessionResult.RESULT_SUCCESS) {
                     val words = result?.sessionError?.message
-                    if (words == null || changed != null) failed() else phoneLink?.appTransportWords(words)
+                    if (words == null || changed != null) failed() else screenWords(words)
                 } else applied?.invoke()
                 if (command == AppCommands.CONTROL_HERE) positionNow.value = controller.currentPosition.coerceAtLeast(0)
             }, ContextCompat.getMainExecutor(context))

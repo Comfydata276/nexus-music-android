@@ -128,6 +128,7 @@ internal class PhoneLink(
         val continuation: ContinuePress? = null,
         val volumeKey: String? = null,
         val appTransport: Boolean = false,
+        val queueLookup: (() -> Unit)? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
         val then: Owner? = null,
@@ -197,8 +198,6 @@ internal class PhoneLink(
     private data class Moving(val row: Long, val since: Long)
     @Volatile private var moving: Moving? = null
     @Volatile private var listNote = ""
-    private val troublePresses = LinkedHashMap<String, Long>()
-    private var troublePress = 0L
     private var lookup = false
     private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
@@ -605,19 +604,16 @@ internal class PhoneLink(
         }
     }
 
-    private fun screenPress(aim: PlayerAim, deferred: Boolean, action: () -> JsonObject): Boolean {
+    internal fun checkQueueLookup(aim: PlayerAim.Host, ready: () -> Unit) {
+        screenPress(aim, deferred = false, queueLookup = ready) { JsonPrimitive("check_queue") }
+    }
+
+    private fun screenPress(
+        aim: PlayerAim, deferred: Boolean, queueLookup: (() -> Unit)? = null, action: () -> JsonElement,
+    ): Boolean {
         if (aim is PlayerAim.Here) return false
-        val current = door?.takeIf { wanted() }
-        if (current == null) {
-            speak(heldTransportWords(null))
-            return true
-        }
-        val account = owner
-        val session = refusalScope
-        val allowed = { owner == account && wanted() &&
-            (session == null || refusalScope?.sameSession(session) == true) }
-        val submit = {
-            val event = when (aim) {
+        aimedTurn(deferred, queueLookup) {
+            when (aim) {
                 is PlayerAim.Host -> effect("host_control") {
                     aim.view?.let { put("view", it) }
                     aim.device?.let { put("device", it) }
@@ -630,12 +626,27 @@ internal class PhoneLink(
                 }
                 is PlayerAim.Here -> error("A local press cannot go to the link worker")
             }
-            if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true))) {
-                speak(heldTransportWords(null))
-            }
+        }
+        return true
+    }
+
+    private fun aimedTurn(
+        deferred: Boolean = false, queueLookup: (() -> Unit)? = null, event: () -> JsonElement,
+    ) {
+        val current = door?.takeIf { wanted() }
+        if (current == null) {
+            speak(heldTransportWords(null))
+            return
+        }
+        val account = owner
+        val session = refusalScope
+        val allowed = { owner == account && wanted() &&
+            (session == null || refusalScope?.sameSession(session) == true) }
+        val submit = {
+            val turn = Turn(event(), door = current, allowed = allowed, appTransport = true, queueLookup = queueLookup)
+            if (!enqueue(turn)) speak(heldTransportWords(null))
         }
         if (deferred) scope.launch { submit() } else submit()
-        return true
     }
 
     fun displayedVolume(feedback: VolumeFeedback, captured: Snapshot?): Int? {
@@ -703,21 +714,8 @@ internal class PhoneLink(
         return captured.selectedRow
     }
 
-    fun playHere() {
-        if (target() != null && shown.value?.playHereWaiting != true) post(JsonPrimitive("play_here"))
-    }
-
-    /** One-host mode: a row of the devices list. This phone's own row takes the music here (a
-     * take); another moves the music there or starts it there, as core decides (`pick`). */
-    fun chooseHost(row: Long?) {
-        if (!oneHost) return
-        if (row == null) post(JsonPrimitive("play_here")) else post(effect("choose") { put("row", row) })
-    }
-
-    /** One-host mode: "Play on this phone" taken. Core is told first, so that the local start
-     * the caller makes next is reported as this person's deliberate choice (design D2 4.6). */
-    fun takeOffer() {
-        if (oneHost) post(JsonPrimitive("take_offer"))
+    fun playHere(peer: JsonObject?) {
+        aimedTurn { effect("play_here") { peer?.let { put("peer", it) } } }
     }
 
     /** One-host mode: the words for a press that did not get through were seen. */
@@ -725,19 +723,22 @@ internal class PhoneLink(
         if (oneHost) post(JsonPrimitive("clear_trouble"))
     }
 
-    override fun choose(row: Long) {
+    override fun choose(row: Long, from: JsonPrimitive?) {
         if (!oneHost) return
+        if (row == HostUi.HERE) {
+            screenPress(PlayerAim.Host(from, null), deferred = false) { JsonPrimitive("take_here") }
+            return
+        }
         moving = Moving(row, clock())
         listNote = ""
-        chooseHost(row.takeUnless { it == HostUi.HERE })
+        post(effect("choose") { put("row", row) })
         hostUi.value?.let { hostUi.value = it.copy(moving = row, note = "") }
     }
 
     /** "Play on this phone": core takes the offer (a deliberate start here) and says what to
      * play, which the next turn hands to [startHere]. */
-    override fun takeOffer(press: Long) {
-        if (!oneHost || hostUi.value?.trouble?.press != press) return
-        takeOffer()
+    override fun takeOffer(press: String) {
+        if (oneHost) aimedTurn { effect("take_offer") { put("press", press) } }
     }
 
 
@@ -745,7 +746,6 @@ internal class PhoneLink(
         hostUi.value = null
         moving = null
         listNote = ""
-        troublePresses.clear()
     }
 
     /** Core's HostView as the screens' HostUi. Nothing is decided here. */
@@ -772,9 +772,7 @@ internal class PhoneLink(
         val playOn = (view["play_on"] as? JsonArray).orEmpty().mapNotNull(::row)
         val notHere = (view["not_here"] as? JsonArray).orEmpty().mapNotNull(::row)
         val words = view.text("trouble").orEmpty()
-        // The press the words belong to, as core keys them, numbered here for the screens.
-        val press = view.text("trouble_press")?.let { hex -> troublePresses.getOrPut(hex) { ++troublePress } } ?: 0L
-        if (troublePresses.size > 32) troublePresses.keys.firstOrNull()?.let(troublePresses::remove)
+        val press = view.text("trouble_press")
         // Core says which row the music is moving to (until it has moved, been refused, or
         // 30 s) and whether a take to this phone is under way; the tap's own moment shows
         // the spinner until core's view arrives.
@@ -925,7 +923,8 @@ internal class PhoneLink(
             turn.volumeKey?.let(::volumeTurnDiscarded)
         }
         if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
-        val chooseTurn = (event as? JsonObject)?.containsKey("choose") == true || event == JsonPrimitive("play_here")
+        val chooseTurn = (event as? JsonObject)?.containsKey("choose") == true ||
+            (event as? JsonObject)?.obj("host_control")?.text("action") == "take_here"
         val choice = capture?.gate?.choice()
         val input = buildJsonObject {
             put("machine", door.machine)
@@ -1178,6 +1177,7 @@ internal class PhoneLink(
                     val name = transportResult?.text("host_name") ?: out.obj("snapshot")?.obj("host")?.text("host_name")
                     speak(heldTransportWords(name.orEmpty()))
                 }
+                transportResult?.text("app_transport") == "queue_lookup" -> turn.queueLookup?.invoke()
             }
         }
         val linkWake = out["next_ms"]?.jsonPrimitive?.longOrNull
@@ -1314,8 +1314,6 @@ internal class PhoneLink(
     internal fun anotherPlayerForScreen(): Boolean = !inCar && hostUi.value?.let { aim ->
         aim.another && (aim.heldUntilMs?.let { clock() < it } != false)
     } == true
-
-    internal fun appTransportWords(words: String) = speak(words)
 
     internal fun appTransportChanged() = speak(heldTransportWords(null))
 

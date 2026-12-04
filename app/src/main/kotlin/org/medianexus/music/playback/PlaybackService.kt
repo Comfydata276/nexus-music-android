@@ -3433,14 +3433,16 @@ class PlaybackService : MediaLibraryService() {
             SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.host_transport_changed)),
         )
 
-        private fun screenAimsHere() = !graph.signingOut() && graph.phoneLink?.anotherPlayerForScreen() != true
+        private fun screenAimsHere() = !graph.signingOut() && graph.phoneLink?.let { link ->
+            if (BuildConfig.NEXUS_ONE_HOST) !link.anotherPlayerForScreen() else link.target() == null
+        } != false
 
         private fun screenControl(args: Bundle, control: AppCommands.Control): SessionResult {
             val play = control == AppCommands.Control.PLAY
             if (!screenAimsHere() || !AppCommands.matchesAim(player.queue, args, unboundPlay = play)) return screenChanged()
             if (play && exo.playWhenReady) return SessionResult(SessionResult.RESULT_SUCCESS)
             fun commit() {
-                Choices.take()
+                if (BuildConfig.NEXUS_ONE_HOST) Choices.take()
                 claimQueue(PlaybackPress(PlaybackPress.Kind.Transport(control.command), PlaybackPress.Origin.APP))
                 main.removeCallbacks(keepAfterPress)
                 main.post(keepAfterPress)
@@ -3482,7 +3484,7 @@ class PlaybackService : MediaLibraryService() {
             if (customCommand.customAction == AppActions.CONTROL_HERE) {
                 val control = AppCommands.Control.entries.firstOrNull { it.name == args.getString("control") }
                     ?: return com.google.common.util.concurrent.Futures.immediateFuture(screenChanged())
-                if (!BuildConfig.NEXUS_ONE_HOST || !screenAimsHere()) {
+                if ((!BuildConfig.NEXUS_ONE_HOST && control != AppCommands.Control.SEEK) || !screenAimsHere()) {
                     return com.google.common.util.concurrent.Futures.immediateFuture(screenChanged())
                 }
                 if (control == AppCommands.Control.PLAY && player.queue.isEmpty) {

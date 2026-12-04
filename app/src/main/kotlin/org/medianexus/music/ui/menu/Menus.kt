@@ -150,12 +150,12 @@ private fun CollectionMenu(target: Collection, choose: (() -> Unit) -> Unit) {
     }
     Entry(R.drawable.ic_list_start, stringResource(R.string.play_next)) {
         choose {
-            ui.player.findQueueSongs(inOrder, moved) { ui.queueSongs(it, next = true, aim) }
+            ui.player.findQueueSongs(aim, inOrder, moved) { ui.queueSongs(it, next = true, aim) }
         }
     }
     Entry(R.drawable.ic_list_end, stringResource(R.string.add_to_queue)) {
         choose {
-            ui.player.findQueueSongs(inOrder, moved) { ui.queueSongs(it, next = false, aim) }
+            ui.player.findQueueSongs(aim, inOrder, moved) { ui.queueSongs(it, next = false, aim) }
         }
     }
     val download = {

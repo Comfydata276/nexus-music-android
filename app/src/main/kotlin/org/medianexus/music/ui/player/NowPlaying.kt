@@ -283,7 +283,7 @@ private fun Art(cover: String, side: Dp) {
 private fun ColumnScope.Controls(
     now: org.medianexus.music.net.Song, remote: Steered?, transportWaiting: Boolean, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
     queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {},
-    host: HostUi? = null, onDevices: () -> Unit = {}, onTakeOffer: (Long) -> Unit = {},
+    host: HostUi? = null, onDevices: () -> Unit = {}, onTakeOffer: (String) -> Unit = {},
 ) {
     val ui = LocalUi.current
     val res = androidx.compose.ui.platform.LocalResources.current

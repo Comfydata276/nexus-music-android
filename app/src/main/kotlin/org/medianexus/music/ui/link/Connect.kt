@@ -183,7 +183,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                             val waiting = snapshot.playHereWaiting
                             TextButton(
                                 playHere,
-                                onClick = link::playHere,
+                                onClick = { link.playHere(snapshot.selected) },
                                 enabled = !waiting,
                             )
                         }

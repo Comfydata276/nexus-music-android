@@ -128,7 +128,7 @@ private fun HostUi.reconnectingWords(): String =
 
 /** The line under the controls for a press that did not get through, and its one action. */
 @Composable
-fun HostTroubleLine(trouble: HostUi.Trouble, onTake: (Long) -> Unit, modifier: Modifier = Modifier) {
+fun HostTroubleLine(trouble: HostUi.Trouble, onTake: (String) -> Unit, modifier: Modifier = Modifier) {
     val colors = Theme.colors
     Row(
         modifier.fillMaxWidth().heightIn(min = Theme.dimens.touch),
@@ -139,7 +139,7 @@ fun HostTroubleLine(trouble: HostUi.Trouble, onTake: (Long) -> Unit, modifier: M
             Modifier.weight(1f).padding(vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = Theme.type.label.copy(color = colors.text), maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
-        if (trouble.offer.isNotEmpty()) LinkText(trouble.offer, { onTake(trouble.press) }, color = colors.accentBright)
+        if (trouble.offer.isNotEmpty() && trouble.press != null) LinkText(trouble.offer, { onTake(trouble.press) }, color = colors.accentBright)
     }
 }
 
@@ -221,7 +221,7 @@ fun HostDevicesPane(link: HostLink, signedInAs: String = "", onClose: () -> Unit
         if (host == null) onClose()
         else if (chosen?.let { host.hasMusic(it) } == true) onClose()
     }
-    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row) }, signedInAs = signedInAs)
+    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row, host.transportDevice) }, signedInAs = signedInAs)
 }
 
 /** The row has the music and nothing is moving: a choice of it is done. */

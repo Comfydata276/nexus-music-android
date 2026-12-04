@@ -33,8 +33,7 @@ object AppCommands {
     val CLEAR = SessionCommand(AppActions.CLEAR, Bundle.EMPTY)
     val JUMP = SessionCommand(AppActions.JUMP, Bundle.EMPTY)
 
-    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP) +
-        if (org.medianexus.music.BuildConfig.NEXUS_ONE_HOST) listOf(CONTROL_HERE) else emptyList()
+    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP, CONTROL_HERE)
 
     /** No entry: entry numbers start at 1. */
     const val NONE = -1L

@@ -78,27 +78,27 @@ class PhoneLinkOneHostTest {
         assertEquals(listOf(HostUi.Row(5, "Tablet", phone = true)), ui.playOn)
         assertEquals(listOf(6L), ui.notHere.map { it.key })
         assertEquals(HostUi.Row(HostUi.HERE, "This phone", phone = true, tappable = true), ui.thisPhone)
-        assertEquals(HostUi.Trouble("Den isn't answering.", "Play on this phone", 1), ui.trouble)
+        val offer = "0b".repeat(16)
+        assertEquals(HostUi.Trouble("Den isn't answering.", "Play on this phone", offer), ui.trouble)
 
         // A row tapped: core picks; the row shows it is moving until the music has moved.
-        link.choose(5)
+        link.choose(5, ui.transportDevice)
         assertEquals(5L, link.host.value?.moving)
         runCurrent()
         assertEquals(buildJsonObject { put("choose", buildJsonObject { put("row", 5) }) }, events.last())
         // This phone's own row is a take.
-        link.choose(HostUi.HERE)
+        link.choose(HostUi.HERE, ui.transportDevice)
         runCurrent()
-        assertEquals(JsonPrimitive("play_here"), events.last())
+        assertEquals(Json.parseToJsonElement("""{"host_control":{"device":2,"action":"take_here"}}"""), events.last())
 
-        // The offer taken for its own press only: core is told, and plays what it hands back.
-        val started = mutableListOf<PhoneLink.OfferPlay?>()
-        link.startHere = { started += it }
-        link.takeOffer(2)
+        // The worker gets the exact offer that was tapped, even after the next paint arrives.
+        val older = "0a".repeat(16)
+        link.takeOffer(older)
         runCurrent()
-        assertEquals(JsonPrimitive("play_here"), events.last())
-        link.takeOffer(1)
+        assertEquals(PhoneLink.effect("take_offer") { put("press", older) }, events.last())
+        link.takeOffer(offer)
         runCurrent()
-        assertEquals(JsonPrimitive("take_offer"), events.last())
+        assertEquals(PhoneLink.effect("take_offer") { put("press", offer) }, events.last())
     }
 
     @Test
@@ -446,8 +446,8 @@ class PhoneLinkOneHostTest {
         assertNull(link.host.value)
         var started = 0
         link.startHere = { started++ }
-        link.choose(5)
-        link.takeOffer(1)
+        link.choose(5, null)
+        link.takeOffer("01".repeat(16))
         link.clearTrouble()
         runCurrent()
         assertEquals(0, started)

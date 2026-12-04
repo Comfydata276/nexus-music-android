@@ -45,7 +45,9 @@ import org.medianexus.music.ui.link.LocalHostLink
 import org.medianexus.music.ui.lists.SongListPage
 import org.medianexus.music.ui.lists.Selection
 import org.medianexus.music.ui.lists.SelectionBar
+import org.medianexus.music.ui.menu.Collection
 import org.medianexus.music.ui.menu.SongMenuSheet
+import org.medianexus.music.ui.menu.openMenu
 import org.medianexus.music.ui.parts.HeroData
 import org.medianexus.music.ui.player.HostMiniPlayer
 import org.medianexus.music.ui.player.LyricsPanel
@@ -227,6 +229,23 @@ class OrderOfChoicesTest {
     }
 
     @Test
+    fun aLocalLyricTapKeepsItsSongWithTheSwitchOff() = changingPaint(withHost = false) { paint ->
+        server.answersById["getLyricsBySongId north"] =
+            """"lyricsList":{"structuredLyrics":[{"synced":true,"line":[{"start":45000,"value":"North chorus"}]}]}"""
+        val song = checkNotNull(app.graph.player.song.value)
+        val aim = PlayerAim.Here(app.graph.player.queue.value)
+        val activity = paint.show { LyricsPanel(song, aim = aim) }
+        val seek = paint.menuEntry(activity, "North chorus")
+        service.inside().player.seekToNext()
+        until("South is in the player") { service.inside().player.queue.current()?.id == "south" }
+        seek()
+        settle()
+        assertEquals("south", service.inside().player.queue.current()?.id)
+        assertTrue("the old lyric must not move the new song", service.inside().exo.currentPosition < 45_000)
+        assertEquals(listOf("Playback devices changed. Try again."), paint.words)
+    }
+
+    @Test
     fun aPlayPaintedForThisPhoneAndRefusedByTheServiceLeavesAnEarlierLookup() = changingPaint { paint ->
         val activity = paint.show { HostMiniPlayer() }
         val play = paint.nodes(activity).firstNotNullOfOrNull { node ->
@@ -323,6 +342,33 @@ class OrderOfChoicesTest {
     }
 
     @Test
+    fun heldCollectionQueuePressesSettleBeforeAnyLibraryRead() = changingPaint { paint ->
+        paint.denHosts(held = true)
+        server.refuses["getAlbum"] = "Album is unavailable."
+        server.refuses["getArtist"] = "Artist is unavailable."
+        val activity = paint.show {
+            (LocalUi.current.sheet as? Sheet.Drawn)?.content { action -> action() }
+        }
+        val before = Choices.latest
+        for ((collection, label) in listOf(
+            Collection.Album("p59-album", "Aster Album") to R.string.play_next,
+            Collection.Artist("p59-artist", "Willow Artist") to R.string.add_to_queue,
+        )) {
+            paint.ui.openMenu(collection)
+            val press = paint.menuEntry(activity, app.getString(label))
+            val expected = paint.words.size + 1
+            press()
+            until("the collection press settles") {
+                paint.scheduler.runCurrent()
+                paint.words.size == expected || server.asked.any { it.endsWith(collection.id) }
+            }
+            assertTrue("the hold must settle before starting the read", server.asked.none { it.endsWith(collection.id) })
+        }
+        assertEquals(List(2) { "Waiting to reconnect to Den. Try again shortly." }, paint.words)
+        assertEquals(before, Choices.latest)
+    }
+
+    @Test
     fun selectedLibrarySongsGetReconnectWordsWithoutStartingAChoice() = changingPaint { paint ->
         paint.denHosts(held = true)
         val selected = Selection().apply { toggle(0); toggle(1) }
@@ -348,8 +394,8 @@ class OrderOfChoicesTest {
         Song(id = "south", title = "South", duration = 120))
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun changingPaint(test: (Paint) -> Unit) {
-        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+    private fun changingPaint(withHost: Boolean = true, test: (Paint) -> Unit) {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST == withHost)
         val paint = Paint()
         val graphField = app.graph.javaClass.getDeclaredField("phoneLink").apply { isAccessible = true }
         val original = graphField.get(app.graph)
@@ -398,7 +444,7 @@ class OrderOfChoicesTest {
         private var held = false
         private var sendStarts = false
         val link = PhoneLink(scope, { true }, { words += it }, { emptyMap() },
-            clock = { scheduler.currentTime }, dispatcher = StandardTestDispatcher(scheduler), oneHost = true,
+            clock = { scheduler.currentTime }, dispatcher = StandardTestDispatcher(scheduler), oneHost = BuildConfig.NEXUS_ONE_HOST,
             nativeTurn = { input, _ ->
                 val event = input["event"] as? JsonObject
                 (event?.get("play") as? JsonObject)?.let(starts::add)

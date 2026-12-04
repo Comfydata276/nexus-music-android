@@ -142,8 +142,7 @@ object AppActions {
     const val CLEAR = "org.medianexus.music.app.CLEAR"
     const val JUMP = "org.medianexus.music.app.JUMP"
 
-    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP) +
-        if (org.medianexus.music.BuildConfig.NEXUS_ONE_HOST) listOf(CONTROL_HERE) else emptyList()
+    val all = listOf(PLAY, PLAY_SENT, ENQUEUE, MOVE, REMOVE, CLEAR, JUMP, CONTROL_HERE)
 }
 
 /**
