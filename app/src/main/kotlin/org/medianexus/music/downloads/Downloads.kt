@@ -223,6 +223,8 @@ class Downloads(
     private val downloadedLyricsBytes: () -> Long = { 0L },
     private val removeSelectedLyrics: (Set<String>) -> Boolean = { true },
     private val refreshListAfter: (String, Long) -> Unit = { _, _ -> },
+    /** The storage survey runs off main without taking a catalogue writer's turn. */
+    private val storageIo: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val unmetered: org.medianexus.music.net.UnmeteredRoutes =
         unmeteredRoutes ?: org.medianexus.music.net.DefaultRouteWhileUnmetered(network, http, scope)
@@ -1687,7 +1689,8 @@ class Downloads(
     }
 
     private fun measure() {
-        if (closing || clearing) return
+        // Startup requests a survey after the sweep, once its results are safe to show.
+        if (closing || clearing || opening) return
         if (measuring?.isActive == true) {
             measureAgain = true
             return
@@ -1695,7 +1698,7 @@ class Downloads(
         // (At most once every MEASURE_GAP_MILLIS: in a burst the folder changes with every song,
         // and walking thousands of files each time took a core of its own, P42.)
         val wait = lastMeasured?.let { (it + MEASURE_GAP_MILLIS - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0) } ?: 0L
-        measuring = scope.launch(Dispatchers.IO) {
+        measuring = scope.launch(storageIo) {
             if (wait > 0) delay(wait)
             val (total, removable) = spaceOnDisk()
             withContext(Dispatchers.Main.immediate) {

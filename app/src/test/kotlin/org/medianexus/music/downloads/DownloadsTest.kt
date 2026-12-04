@@ -26,6 +26,7 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +35,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -321,12 +323,14 @@ class DownloadsTest {
     private fun downloads(
         pinned: File? = null,
         removeLyricsExcept: suspend (Set<String>) -> Boolean = { true },
+        storageIo: CoroutineDispatcher = Dispatchers.IO,
     ): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
         val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") }, pinned = pinned)
         return Downloads(context, catalogue, api, OkHttpClient(), database, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
             // The songs here are not audio (what is and isn't a song is WholeDownloadTest's).
-            check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes, removeLyricsExcept = removeLyricsExcept)
+            check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes,
+            removeLyricsExcept = removeLyricsExcept, storageIo = storageIo)
             .also { made += it }
             .also { idle() }
     }
@@ -2409,12 +2413,34 @@ class DownloadsTest {
         assertTrue(audio.isFile)
         catalogue = Catalogue(catalogue.dir)
         assertTrue(audio.lastModified() > System.currentTimeMillis())
-        val restarted = downloads()
+        val storage = StandardTestDispatcher()
+        holding = true
+        val restarted = try {
+            val restarting = downloads(storageIo = storage)
+            until("Media3 initialized with the startup sweep held") {
+                restarting.state.value.settled && held.isNotEmpty()
+            }
+            assertTrue(audio.isFile)
+            // A storage-change signal can arrive while Media3 is idle and the disk worker
+            // has yet to sweep. The first survey must describe the recovered folder.
+            restarting.offlineLyricsChanged()
+            storage.scheduler.runCurrent()
+            idle()
+            assertEquals("storage was published before recovery", -1L, restarting.state.value.occupied)
+            restarting
+        } finally {
+            holding = false
+            while (true) serial.execute(held.poll() ?: break)
+        }
         run { restarted.download(emptyList()) }
         assertTrue(catalogue.state.value.ids.isEmpty())
         assertFalse("startup left audio whose removal was already on disk", audio.exists())
         index.getDownloads().use { assertEquals(0, it.count) }
-        until("startup measured storage") { restarted.state.value.occupied >= 0 }
+        until("startup measured storage") {
+            storage.scheduler.runCurrent()
+            restarted.state.value.occupied >= 0
+        }
+        assertEquals(catalogue.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }, restarted.state.value.occupied)
         assertFalse("storage still offered to remove unlisted audio", restarted.state.value.hasRemovableFiles)
     }
 
