@@ -2304,9 +2304,8 @@ mod tests {
         }
 
         fn play_here(&mut self, id: u8) -> Vec<LiveEffect> {
-            let peer = self.phone.device.selected_peer().unwrap();
             self.act(Event::PlayHere { peer: Some(PaintedPeer {
-                line: peer.line, place: peer.place.to_hex(), device: peer.device.get(),
+                line: self.line, place: self.full.from.to_hex(), device: self.full.device.get(),
             }) }, id)
         }
 
@@ -2792,14 +2791,15 @@ mod tests {
     }
 
     #[test]
-    fn waiting_phone_duplicate_play_here_is_ignored() {
+    fn waiting_phone_ignores_duplicate_play_here_until_the_selection_is_gone() {
         let mut link = WaitingPhone::new();
         link.play_here(3);
         assert!(link.play_here(4).is_empty());
         let effects = link.release(3);
         assert_eq!(WaitingPhone::send(&effects).nonce, WaitingPhone::nonce(3));
         assert!(effects.iter().all(|effect| !matches!(effect, LiveEffect::Say(words) if words.contains("queued press"))));
-        assert!(link.play_here(5).is_empty());
+        let stale = link.play_here(5);
+        assert!(matches!(stale.as_slice(), [LiveEffect::Say(note)] if note == words::STEERING_VIEW_CHANGED));
     }
 
     #[test]
