@@ -88,9 +88,6 @@ interface HostLink {
     /** "Play on this phone" taken, for that press. */
     fun takeOffer(press: Long)
 
-    /** Explains a transport tap on a view still waiting for the old host. */
-    fun heldTransportPressed() {}
-
     /** The list was opened (a chance to ask the others how they stand). */
     fun devicesOpened() {}
 

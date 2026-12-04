@@ -395,30 +395,30 @@ private fun TransportControls(
     val player = LocalUi.current.player
     val colors = Theme.colors
     val held = host?.dim == true
-    val heldPress = LocalHostLink.current?.takeIf { host?.reconnecting == true }?.let { it::heldTransportPressed }
+    val reconnecting = host?.reconnecting == true
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         IconButton(
             R.drawable.ic_shuffle,
             stringResource(if (shuffle) R.string.shuffle_off else R.string.shuffle),
-            heldPress ?: { player.setShuffle(!shuffle) },
+            { player.setShuffle(!shuffle) },
             active = shuffle,
-            enabled = heldPress != null || (modesEnabled && !held),
+            enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
         )
         IconButton(
-            R.drawable.ic_prev_fill, stringResource(R.string.previous), heldPress ?: player::previous,
+            R.drawable.ic_prev_fill, stringResource(R.string.previous), player::previous,
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
-            enabled = heldPress != null || (canPrevious && !held), dimmed = held,
+            enabled = reconnecting || (canPrevious && !held), dimmed = held,
         )
         BigPlay(
-            playing, enabled = heldPress != null || (!waiting && !held),
-            dimmed = held, onClick = heldPress ?: player::playPause,
+            playing, enabled = reconnecting || (!waiting && !held),
+            dimmed = held, onClick = player::playPause,
         )
         IconButton(
-            R.drawable.ic_next_fill, stringResource(R.string.next), heldPress ?: player::next,
+            R.drawable.ic_next_fill, stringResource(R.string.next), player::next,
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
-            enabled = heldPress != null || !held, dimmed = held,
+            enabled = reconnecting || !held, dimmed = held,
         )
         IconButton(
             if (repeat == Repeat.ONE) R.drawable.ic_repeat_1 else R.drawable.ic_repeat,
@@ -429,9 +429,9 @@ private fun TransportControls(
                     else -> R.string.repeat_off
                 },
             ),
-            heldPress ?: player::cycleRepeat,
+            player::cycleRepeat,
             active = repeat != Repeat.OFF,
-            enabled = heldPress != null || (modesEnabled && !held),
+            enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
         )

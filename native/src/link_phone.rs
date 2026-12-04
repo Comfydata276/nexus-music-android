@@ -13,7 +13,7 @@ use nexus_core::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
         command::Command,
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready},
-        host::{ClaimHold, LatestClaim, Pressed as HostPressed, Route},
+        host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
         message::{Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
@@ -985,6 +985,7 @@ impl Phone {
         self.drain_press_outcomes();
         let mut effects = Vec::new();
         let mut ingress_fault = false;
+        let mut other_host = None;
         match take_link_ingress(machine) {
             Ok(inputs) => for input in inputs {
                 let mut full = None;
@@ -1032,6 +1033,10 @@ impl Phone {
                     }
                     Ingress::Host(heard) => {
                         self.device.host_heard(heard, now_ms);
+                        other_host = self.device.host_rule().and_then(|rule| match rule.authority() {
+                            Authority::Host { device, .. } if rule.me().is_some_and(|me| device != me) => rule.line(),
+                            _ => None,
+                        });
                         Vec::new()
                     }
                 };
@@ -1054,6 +1059,9 @@ impl Phone {
         }
         let mut staged = Vec::new();
         if !ingress_fault {
+            if let Some(line) = other_host.filter(|line| self.device.host_rule().and_then(|rule| rule.line()) == Some(*line)) {
+                staged.push(json!({"other_host": line}));
+            }
             if let Some(pending) = self.legacy_keys.retain_peer(self.device.selected_peer()) {
                 self.end_legacy_run(pending, "discarded");
             }

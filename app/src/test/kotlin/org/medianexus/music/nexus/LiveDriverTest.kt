@@ -981,6 +981,71 @@ class LiveDriverTest {
         }
     }
 
+    @Test
+    fun aLockedPeerPausedHostCanOpenASecondLineAfterTheOrdinaryDeadline() {
+        ReplyWire(backend, oneHost = true).use { rig ->
+            rig.open()
+            rig.pause { true }
+            val first = rig.line
+            rig.now += 65_000
+            rig.live.cancelSocket()
+            assertEquals(first, rig.closed.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            rig.configure()
+
+            assertEquals("18446744073709551615", rig.deadline().toString())
+            assertTrue(rig.live.peerPauseForUpdate())
+            rig.open(2, startPlaying = false)
+            assertTrue(rig.live.canStartHostPause())
+            assertTrue(rig.live.canStartSteeredPause(rig.line))
+            assertFalse(rig.live.canStartSteeredPause(first))
+        }
+    }
+
+    @Test
+    fun aPeerPausedHostsServiceDestructionWritesLeavingBeforeClosing() {
+        judging = true
+        uses.set(LiveUse(foreground = false, playing = true, steering = true, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        driver.hostReport(report(77, sounding = true))
+        sound { it.long("act") == 77L }
+        val line = checkNotNull(writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS)).getValue("line").jsonObject
+
+        uses.set(uses.get().copy(playing = false, quietSince = elapsed()))
+        driver.peerPaused(line, { true }, { false })
+        driver.hostReport(report(77, sounding = false))
+        sound { it.long("act") == 77L && it["sounding"] == JsonPrimitive(false) }
+        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
+        driver.liveUseChanged()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertTrue(driver.canStartHostPause())
+
+        // PlaybackService.onDestroy ends the hold through this call, before the watcher runs.
+        driver.forgetSteeredPause(serviceEnding = true)
+        val leaving = sound { it["leaving"] == JsonPrimitive(true) }
+        assertEquals(1, leaving.first)
+        assertEquals("closed", next())
+    }
+
+
+    @Test
+    fun aRivalHostEndsTheExtraAllowanceAndLeavesTheOrdinaryPausedDeadline() {
+        ReplyWire(backend, oneHost = true).use { rig ->
+            rig.open()
+            rig.pause { true }
+            val pausedAt = rig.now
+            rig.now += 22_000
+
+            rig.live.hostNamedElsewhere(rig.line)
+            rig.configure()
+            assertFalse(rig.live.canStartHostPause())
+            assertFalse(rig.live.peerPauseForUpdate())
+            assertEquals(JsonPrimitive(pausedAt + LiveUse.PAUSED_LINE_MILLIS), rig.deadline())
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+        }
+    }
+
     internal class ReplyWire(private val backend: BackendStandIn, private val oneHost: Boolean = false) : AutoCloseable {
         private val uses = AtomicReference(LiveUse(foreground = false, playing = true, steering = true, oneHost = oneHost))
         private val worker = Executors.newSingleThreadScheduledExecutor()
@@ -1038,9 +1103,9 @@ class LiveDriverTest {
             }) })
         }
 
-        fun open(number: Int = 1) {
+        fun open(number: Int = 1, startPlaying: Boolean = true) {
             line = id(number)
-            playing(true)
+            if (startPlaying) playing(true)
             configure()
             worker.submit { live.apply(live.receive(effect("open", 1))) }.get(5, TimeUnit.SECONDS)
             assertEquals(line, upgraded.poll(5, TimeUnit.SECONDS))

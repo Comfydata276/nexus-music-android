@@ -91,7 +91,6 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val duration = player.duration.collectAsStateWithLifecycle()
     val res = androidx.compose.ui.platform.LocalResources.current
     val local = remote == null && !awaitingFull
-    val heldPress = link?.takeIf { host?.reconnecting == true }?.let { it::heldTransportPressed }
     MiniPlayerFace(
         cover = now?.coverArt.orEmpty(),
         title = now?.title ?: stringResource(R.string.nothing_playing),
@@ -106,13 +105,13 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         },
         playing = playing,
         playEnabled = !waiting,
-        onPlayPause = heldPress ?: player::playPause,
+        onPlayPause = player::playPause,
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
         duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
         onOpen = { ui.nowPlaying = true },
-        onNext = heldPress ?: player::next,
-        onPrevious = heldPress ?: player::previous,
+        onNext = player::next,
+        onPrevious = player::previous,
         modifier = modifier,
     )
 }

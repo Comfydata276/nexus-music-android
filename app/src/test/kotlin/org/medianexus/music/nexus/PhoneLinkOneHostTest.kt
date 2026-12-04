@@ -184,6 +184,38 @@ class PhoneLinkOneHostTest {
     }
 
     @Test
+    fun aCarConnectionReturnsAStillDimmedControlToTheLocalPlayer() = runTest {
+        val words = mutableListOf<String>()
+        var lost = false
+        var car: org.medianexus.music.playback.CarPresence.Seen? = null
+        val link = PhoneLink(backgroundScope, { true }, { words += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            oneHost = true, car = { car }, nativeTurn = { _, _ ->
+                val shown = if (lost) Json.parseToJsonElement("""{"held":{"device":2}}""")
+                    else view.jsonObject.getValue("shown")
+                buildJsonObject {
+                    put("effects", JsonArray(emptyList()))
+                    put("snapshot", buildJsonObject {
+                        put("host", JsonObject(view.jsonObject + mapOf("shown" to shown, "dim" to JsonPrimitive(lost))))
+                    })
+                }
+            })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        lost = true
+        link.transportLost(Json.parseToJsonElement(line).jsonObject)
+        runCurrent()
+        assertEquals(HostUi.Shown.HELD, link.host.value?.shown)
+
+        // Projection is present before this still-dimmed screen gets its next view.
+        car = org.medianexus.music.playback.CarPresence.Seen(true, testScheduler.currentTime, 1)
+        assertFalse("the waiting view must let the player take this Play", link.control(JsonPrimitive("toggle")))
+        assertTrue(words.isEmpty())
+    }
+
+
+    @Test
     fun withItsLineAwayThePhoneShowsTheHeldHostThenNobody() = runTest {
         // X6 fault 1, a tap while the line is away: core holds the last host for the server's
         // ten seconds and then shows nobody, so a Play pressed here then plays here. The view

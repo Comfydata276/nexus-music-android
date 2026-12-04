@@ -111,6 +111,7 @@ internal class PhoneLink(
         val fault: (JsonObject) -> Unit,
         /** One-host mode: the state owed to the line (core's `LineReport`). */
         val report: (JsonObject) -> Unit = {},
+        val otherHost: (JsonObject) -> Unit = {},
     )
 
     private data class Turn(
@@ -299,9 +300,12 @@ internal class PhoneLink(
         wake()
     }
 
-    fun open(machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit, report: (JsonObject) -> Unit = {}) {
+    fun open(
+        machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit,
+        report: (JsonObject) -> Unit = {}, otherHost: (JsonObject) -> Unit = {},
+    ) {
         synchronized(playerApply) {
-            door = Door(machine, send, fault, report)
+            door = Door(machine, send, fault, report, otherHost)
             detaching.set(null)
             authority = null
             lineAway = false
@@ -577,6 +581,8 @@ internal class PhoneLink(
     /** The rendered view can remain dimmed. App presses resume locally as soon as
      * C12 observes that the corresponding place has left. */
     fun control(press: JsonElement, captured: Long? = null): Boolean {
+        // Projection is already local while the screens are still showing the old host.
+        if (inCar && captured == null) return false
         if (oneHost && hostUi.value?.reconnecting == true) {
             heldTransportPressed()
             return true
@@ -803,7 +809,7 @@ internal class PhoneLink(
      * is not edited from here (the lead's ruling for stage A). */
     fun heldView(): Boolean = oneHost && hostUi.value?.dim == true
 
-    override fun heldTransportPressed() {
+    private fun heldTransportPressed() {
         if (!oneHost || !wanted()) return
         val name = hostUi.value?.takeIf { it.reconnecting }?.hostName
         speak(heldTransportWords(name))
@@ -1002,6 +1008,7 @@ internal class PhoneLink(
                 noteFallback()
             }
             effect.obj("send")?.let(door.send)
+            effect.obj("other_host")?.let(door.otherHost)
             effect.obj("host_report")?.let { report ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "report $report")
                 door.report(report)
