@@ -120,8 +120,10 @@ fun DownloadedListPage(route: Route.Downloaded) {
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     val ids = remember(songs) { songs.mapTo(HashSet()) { it.id } }
     val listDownload by remember(marks, ids) { derivedStateOf { ListDownload.of(marks.now, ids) } }
+    val removing by remember(marks, route.list) { derivedStateOf { marks.now.removingGroup == route.list } }
     Column(Modifier.fillMaxSize()) {
         TitleBar(if (scrolled) name else "", onBack = ui.navigator::back)
+        if (removing) GroupRemovalNotice()
         if (songs.isEmpty()) {
             // All of it removed (here, or from another page) since it was opened.
             PageStatus(PageState.Empty(stringResource(R.string.nothing_downloaded), stringResource(R.string.downloads_empty), R.drawable.ic_download))
@@ -142,7 +144,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 // button offers to remove it, as on a list's own page, and by the same path
                 // (`Downloads.removeGroup`): a song another downloaded list still needs
                 // stays, and that list stays downloaded whole.
-                download = DownloadButton(if (now.state == 1) 1 else 2, now.done, now.total, now.progress) {
+                download = if (removing) null else DownloadButton(if (now.state == 1) 1 else 2, now.done, now.total, now.progress) {
                     ui.changeGroupDownloads(context, route.list, songs.map { it.id }, cancelOnly = now.state == 1)
                 },
             )

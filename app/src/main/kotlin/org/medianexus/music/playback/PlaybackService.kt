@@ -1241,8 +1241,12 @@ class PlaybackService : MediaLibraryService() {
                 for (key in folders.mapNotNull { id -> CarIds.parse(id)?.let(next.tree::orderedBy) }.distinct()) {
                     if (!key.startsWith("playlist:")) continue
                     if (org.medianexus.music.library.ListView.opening(key, graph.settings.value.lists[key]).sort != org.medianexus.music.library.ListView.ADDED) continue
-                    if (!withContext(Dispatchers.Default) { next.tree.orderMoved(key) }) continue
-                    for (id in next.tree.reordered(folders, key)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
+                    val moved = withContext(Dispatchers.Default) {
+                        setOf(ListRef.Playlist(key.removePrefix("playlist:")), ListRef.DownloadedList(key))
+                            .filterTo(HashSet()) { next.tree.orderMoved(it) }
+                    }
+                    if (moved.isEmpty()) continue
+                    for (id in next.tree.reordered(folders, key, only = moved)) session.notifyChildrenChanged(id, Int.MAX_VALUE, null)
                 }
             }
         }
@@ -3131,8 +3135,13 @@ class PlaybackService : MediaLibraryService() {
                                 val shown = org.medianexus.music.library.ListView.opening(key, graph.settings.value.lists[key])
                                 menus.offer(list, shown)?.let { shown to it }
                             }
-                        }) { toldToLookAgain(era, parentId, params) }
-                            ?.let { ImmutableList.copyOf(slice(it, page, pageSize).map { carItem(it, era) }) }
+                        }) {
+                            // The kept-page observer already tells the playlist and its
+                            // numbered ranges. Choice aliases still need their own callback.
+                            if (tree.pageOf(requested)?.startsWith("playlist:") != true) {
+                                toldToLookAgain(era, parentId, params)
+                            }
+                        }?.let { ImmutableList.copyOf(slice(it, page, pageSize).map { carItem(it, era) }) }
                     } ?: return@answer LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
                     LibraryResult.ofItemList(items, params)
                 } catch (e: ApiError) {

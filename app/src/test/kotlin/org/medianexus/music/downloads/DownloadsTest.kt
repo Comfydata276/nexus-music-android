@@ -45,6 +45,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -484,6 +485,63 @@ class DownloadsTest {
         assertEquals(listOf(true, true), replies)
         assertNotNull(catalogue.collection(list.key))
         assertTrue(saved.isFile)
+    }
+
+    @Test
+    fun libraryPlaylistCancelResolvesTheWishOnDiskWhileASongIsBeingSaved() {
+        reach.value = Reach(manual = true)
+        val pending = song("s1")
+        val group = list("playlist:p1", listOf(pending))
+        val engine = downloads()
+        run { engine.download(listOf(pending), group) }
+        until("the playlist's song is queued") { pending.id in engine.pendingIds() }
+
+        val unrelated = song("s2")
+        val file = File(catalogue.dir, "s2.flac").apply { writeBytes(ByteArray(4)) }
+        val entry = Downloaded(unrelated, file.name, file.length(), 1, "flac")
+        val atAppend = CountDownLatch(1)
+        val finishAppend = CountDownLatch(1)
+        val write = FutureTask { catalogue.add(entry) }
+        val writer = Thread(write, "unrelated catalogue append")
+        val mainThread = Thread.currentThread()
+        val diskThread = serial.submit<Thread> { Thread.currentThread() }.get(10, TimeUnit.SECONDS)
+        CrashPoints.at = {
+            if (it == "appended") {
+                atAppend.countDown()
+                check(finishAppend.await(10, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            writer.start()
+            assertTrue(atAppend.await(10, TimeUnit.SECONDS))
+            val watching = FutureTask {
+                val threads = java.lang.management.ManagementFactory.getThreadMXBean()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+                try {
+                    var waiter: Thread? = null
+                    while (waiter == null && System.nanoTime() < deadline) {
+                        waiter = listOf(mainThread, diskThread).firstOrNull {
+                            threads.getThreadInfo(it.id)?.lockOwnerId == writer.id
+                        }
+                        if (waiter == null) Thread.sleep(1)
+                    }
+                    waiter
+                } finally {
+                    finishAppend.countDown()
+                }
+            }
+            Thread(watching, "observe Cancel waiting for the append").start()
+            assertEquals(Downloads.Toggled.Cancelled, run {
+                engine.toggle(group, listOf(pending), Downloads.ListIntent.CANCEL)
+            })
+            assertEquals("the catalogue lock was waited on by the UI", diskThread, watching.get(10, TimeUnit.SECONDS))
+            assertTrue(write.get(10, TimeUnit.SECONDS))
+            assertTrue(catalogue.has(unrelated.id))
+            assertEquals(null, catalogue.collection(group.key))
+        } finally {
+            finishAppend.countDown()
+            CrashPoints.at = null
+        }
     }
 
     @Test
@@ -1290,7 +1348,7 @@ class DownloadsTest {
     @Test
     fun theRoomDownloadsTakeCountsEverythingInTheirFolder() {
         val engine = downloads()
-        until("ready") { engine.state.value.settled }
+        run { engine.download(emptyList()) } // Wait for the startup sweep before laying out the test files.
         // What isn't a marked song and takes room all the same: a part of something on its
         // way, a cover kept with the downloads, something left lying.
         File(catalogue.dir, SongFetch.partName("zz.flac")).writeBytes(ByteArray(5_000))
@@ -1684,7 +1742,7 @@ class DownloadsTest {
         // The playlist's page arrives from the server, and the server is found to be back:
         // both used to fetch every cancelled song again.
         run { engine.follow(list("playlist:p1", songs), songs) }
-        run { engine.topUp { it to songs } }
+        run { engine.topUp { Downloads.ListUpdate(it, songs, System.nanoTime()) } }
         // (Something asked for afterwards has arrived: anything asked for before it would
         // have been asked of the server by now.)
         run { engine.download(listOf(song("s9"))) }
@@ -2328,6 +2386,39 @@ class DownloadsTest {
     }
 
     @Test
+    fun restartSweepsUnlistedAudioEvenWhenTheClockWentBackAfterRemoveAll() {
+        val song = savedForRemoval("s1")
+        val audio = checkNotNull(catalogue.fileOf(song.id))
+        // Simulate saving while the clock was ahead, then restarting at the current time.
+        val future = System.currentTimeMillis() + TimeUnit.DAYS.toMillis(1)
+        assertTrue(audio.setLastModified(future))
+        val index = DefaultDownloadIndex(database, "acct")
+        index.putDownload(indexed(song, Download.STATE_COMPLETED))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+
+        val death = object : Error("Process stopped before audio unlink") {}
+        CrashPoints.at = { if (it == "compact-emptied") throw death }
+        try {
+            assertTrue(runCatching { run { engine.removeAll() } }.exceptionOrNull() === death)
+        } finally {
+            CrashPoints.at = null
+        }
+        engine.release()
+        idle()
+        assertTrue(audio.isFile)
+        catalogue = Catalogue(catalogue.dir)
+        assertTrue(audio.lastModified() > System.currentTimeMillis())
+        val restarted = downloads()
+        run { restarted.download(emptyList()) }
+        assertTrue(catalogue.state.value.ids.isEmpty())
+        assertFalse("startup left audio whose removal was already on disk", audio.exists())
+        index.getDownloads().use { assertEquals(0, it.count) }
+        until("startup measured storage") { restarted.state.value.occupied >= 0 }
+        assertFalse("storage still offered to remove unlisted audio", restarted.state.value.hasRemovableFiles)
+    }
+
+    @Test
     fun restartSweepsAnUnreferencedPinnedCoverWithoutAnotherRemoveAll() {
         savedForRemoval("s1", cover = "orphan")
         val cover = File(catalogue.dir, "covers/orphan.640").apply { parentFile?.mkdirs(); writeBytes(ByteArray(4)) }
@@ -2407,9 +2498,28 @@ class DownloadsTest {
             }
         })
 
-        val result = run { engine.removeGroup(group.key, group.songs) }
+        val compacting = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        CrashPoints.at = { point ->
+            if (point == "compact-written") {
+                compacting.countDown()
+                check(finish.await(10, TimeUnit.SECONDS))
+            }
+        }
+        val removal = scope.async { engine.removeGroup(group.key, group.songs) }
+        try {
+            until("the large removal reached disk") { compacting.count == 0L }
+            val shown = engine.shown.value
+            assertEquals(group.key, shown.removingGroup)
+            assertFalse("selective removal must leave the Downloads page available", shown.removing)
+            assertEquals("s1", shown.active.single().song.id)
+        } finally {
+            finish.countDown()
+            CrashPoints.at = null
+        }
 
-        assertEquals(Downloads.Toggled.Removed, result)
+        assertEquals(Downloads.Toggled.Removed, run { removal.await() })
+        assertNull(engine.shown.value.removingGroup)
         assertTrue("removal paused the unrelated queue: $pauses", true !in pauses)
         assertEquals("s1", engine.state.value.active.single().song.id)
         assertFalse(catalogue.state.value.collections.any { it.key == group.key })
@@ -2515,6 +2625,38 @@ class DownloadsTest {
     }
 
     @Test
+    fun aCarPageReadAfterRekeepingAPlaylistFollowsItAcrossRemoveAll() {
+        reach.value = Reach(manual = true)
+        val removed = savedForRemoval("s1")
+        val retained = savedForRemoval("s2")
+        val new = song("s3")
+        val original = list("playlist:p1", listOf(removed, retained))
+        val engine = downloads()
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(removed, retained), original) })
+
+        InFlight.enter(catalogue.dir)
+        val removal = scope.async { engine.removeAll() }
+        val page = try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            val rekept = original.copy(songs = listOf(retained.id))
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(retained), rekept) })
+            reach.value = Reach()
+            scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                engine.follow(rekept.copy(name = "Refreshed in the car"), listOf(retained, new))
+            }
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        until("the removal and the fresh page both returned") { removal.isCompleted && page.isCompleted }
+        val list = checkNotNull(catalogue.collection(original.key))
+        assertEquals("Refreshed in the car", list.name)
+        assertEquals(listOf(retained.id, new.id), list.songs)
+        assertFalse(catalogue.has(removed.id))
+        assertTrue(catalogue.has(retained.id))
+        assertTrue("the fresh page's addition was not queued", new.id in engine.pendingIds() || catalogue.has(new.id))
+    }
+
+    @Test
     fun aPageWaitingAcrossRemoveAllDoesNotRestoreMembersToARekeptPlaylist() {
         reach.value = Reach(manual = true)
         val a = savedForRemoval("s1")
@@ -2522,6 +2664,7 @@ class DownloadsTest {
         val original = list("playlist:p1", listOf(a, b))
         val engine = downloads()
         assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(a, b), original) })
+        val oldRead = System.nanoTime()
         InFlight.enter(catalogue.dir)
         val removing = scope.async { engine.removeAll() }
         val waiting = try {
@@ -2533,9 +2676,49 @@ class DownloadsTest {
             InFlight.leave(catalogue.dir)
         }
         until("the removal and the old page both returned") { removing.isCompleted && waiting.isCompleted }
+        // The old page may also have been in flight until after the wish was kept again.
+        run { engine.follow(original, listOf(a, b), oldRead) }
         assertEquals(listOf(b.id), catalogue.collection(original.key)?.songs)
         assertFalse(catalogue.has(a.id))
         assertTrue(catalogue.has(b.id))
+    }
+
+    @Test
+    fun aSupersededPageWaitingAcrossRemoveAllCannotRestoreARemovedSong() {
+        reach.value = Reach(manual = true)
+        val a = savedForRemoval("s1")
+        val b = savedForRemoval("s2")
+        val original = list("playlist:p1", listOf(a, b))
+        val engine = downloads()
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(a, b), original) })
+
+        val cache = org.medianexus.music.store.PageCache(
+            folder.newFolder("playlist-pages"), scope, kotlinx.coroutines.Dispatchers.IO,
+        )
+        val spec = org.medianexus.music.store.PageSpec(original.key, org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "p1", name = "Car", songs = listOf(a, b))
+        }
+        InFlight.enter(catalogue.dir)
+        val removal = scope.async { engine.removeAll() }
+        val follow = try {
+            until("Remove all is waiting for the writer") { engine.state.value.removing }
+            val rekept = original.copy(songs = listOf(b.id))
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(b), rekept) })
+            val page = run { cache.freshChange(spec) }
+            reach.value = Reach()
+            val stale = scope.async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                engine.follow(rekept.copy(name = page.value.name), page.value.songs, page.beganAtNanos) { cache.isCurrent(page) }
+            }
+            // The successful phone edit has already installed the replacement page when the
+            // old collector is still inside follow, waiting for the writer and the clear.
+            run { cache.put(spec, page.value.copy(name = "Edited", songs = listOf(b))) }
+            stale
+        } finally {
+            InFlight.leave(catalogue.dir)
+        }
+        until("the removal and the waiting page returned") { removal.isCompleted && follow.isCompleted }
+        assertFalse("the superseded page put the removed song back", a.id in engine.pendingIds() || catalogue.has(a.id))
+        assertEquals(listOf(b.id), catalogue.collection(original.key)?.songs)
     }
 
     @Test

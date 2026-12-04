@@ -295,10 +295,13 @@ class CarTree(
 
     /** A playlist's songs and its name: see [first]. */
     private suspend fun playlistSongs(id: String, part: Boolean, phoneOnly: Boolean = false, reach: Reach = reachNow(), again: (Any?) -> Unit): Pair<List<Song>, String> {
-        val page = first(library.playlist(id), part, again, phoneOnly, reach) {
-            DownloadedViews.playlist(downloadsNow(), "playlist:$id")?.takeIf { it.songs.isNotEmpty() }?.let { Playlist(id = id, name = it.list.name, songs = it.songs, songCount = it.songs.size, coverArt = it.list.coverArt) }
-        }
+        val page = first(library.playlist(id), part, again, phoneOnly, reach) { downloadedPlaylist(id) }
         return page?.songs.orEmpty() to page?.name.orEmpty()
+    }
+
+    private fun downloadedPlaylist(id: String): Playlist? {
+        val kept = DownloadedViews.playlist(downloadsNow(), "playlist:$id")?.takeIf { it.songs.isNotEmpty() } ?: return null
+        return Playlist(id = id, name = kept.list.name, songs = kept.songs, songCount = kept.songs.size, coverArt = kept.list.coverArt)
     }
 
     /**
@@ -771,35 +774,52 @@ class CarTree(
     private fun shownOf(list: ListRef, songs: List<Song>): List<Int> {
         val key = orderKey(list) ?: return songs.indices.toList()
         val stamp = orderStamp(key)
-        lastOrder?.let { (was, rows) -> if (was.first == key && was.second === songs && was.third == stamp) return rows }
+        lastOrder?.let { (was, rows) -> if (was.first == list && was.second === songs && was.third == stamp) return rows }
         val rows = order(key, songs)?.asList() ?: songs.indices.toList()
-        lastOrder = Triple(key, songs, stamp) to rows
-        synchronized(shownLast) { shownLast[key] = rows.map { songs[it].id }.hashCode() }
+        lastOrder = Triple(list, songs, stamp) to rows
+        val shown = ShownOrder(sourceOrder(songs), sortedOrder(songs, rows))
+        synchronized(shownLast) { shownLast[list] = shown }
         return rows
     }
 
     @Volatile
-    private var lastOrder: Pair<Triple<String, List<Song>, Any?>, List<Int>>? = null
+    private var lastOrder: Pair<Triple<ListRef, List<Song>, Any?>, List<Int>>? = null
 
-    /** The order each list was last shown in (its songs' ids, as a hash), by key. */
-    private val shownLast = HashMap<String, Int>()
+    private data class ShownOrder(val source: Int, val sorted: Int)
+
+    /** The last source and displayed order for the Library and Downloads views separately. */
+    private val shownLast = HashMap<ListRef, ShownOrder>()
+
+    private fun sourceOrder(songs: List<Song>): Int = songs.fold(1) { hash, song -> 31 * hash + song.id.hashCode() }
+
+    private fun sortedOrder(songs: List<Song>, rows: List<Int>): Int =
+        rows.fold(1) { hash, row -> 31 * hash + songs[row].id.hashCode() }
 
     /**
-     * Whether the list under `key` would now be shown in another order than it was last shown
-     * in: its dates have changed (a date noted here, or arriving from another device). Asked
-     * of the phone's own copy of it, never the server. Only a list whose order really moved
-     * is read again by the car (review of P37, 3: a date in any playlist re-read every open
-     * one, which can take the driver back to the top of a list that did not change).
+     * A date notice moves rows only within the same source. A different membership or
+     * server order is already announced by its page or the download catalogue.
      */
-    suspend fun orderMoved(key: String): Boolean {
-        val was = synchronized(shownLast) { shownLast[key] } ?: return false
-        val songs = (if (key.startsWith("playlist:")) kept(library.playlist(key.removePrefix("playlist:")))?.songs else null)
-            ?: DownloadedViews.playlist(downloadsNow(), key)?.songs ?: return false
+    suspend fun orderMoved(list: ListRef): Boolean {
+        val key = orderKey(list) ?: return false
+        val was = synchronized(shownLast) { shownLast[list] } ?: return false
+        val songs = when (list) {
+            is ListRef.Playlist -> {
+                val reach = reachNow()
+                val page = kept(library.playlist(list.id))
+                // Compare against the same local fallback as the open Library folder.
+                if (reach.offline || !reach.sure) localPage(page) { downloadedPlaylist(list.id) }?.songs else page?.songs
+            }
+            is ListRef.DownloadedList -> DownloadedViews.playlist(downloadsNow(), key)?.songs
+            else -> null
+        } ?: return false
+        if (sourceOrder(songs) != was.source) return false
         val rows = order(key, songs)?.asList() ?: songs.indices.toList()
-        val now = rows.map { songs[it].id }.hashCode()
-        if (now == was) return false
-        synchronized(shownLast) { shownLast[key] = now }
-        return true
+        val next = sortedOrder(songs, rows)
+        return synchronized(shownLast) {
+            if (next == was.sorted || shownLast[list] != was) return@synchronized false
+            shownLast[list] = was.copy(sorted = next)
+            true
+        }
     }
 
     /**
@@ -837,23 +857,26 @@ class CarTree(
 
     /** The key whose chosen order a folder of the car shows (see [orderKey]): when that order
      *  changes, the folder, and every range of it, is to be read again. */
-    fun orderedBy(node: CarNode): String? = when (node) {
-        is CarNode.Part -> orderedBy(node.parent)
-        is CarNode.Order -> orderKey(node.list)
-        is CarNode.OrderChoice -> orderKey(node.list)
-        else -> folderList(node)?.let(::orderKey)
+    fun orderedBy(node: CarNode): String? = orderedList(node)?.let(::orderKey)
+
+    private fun orderedList(node: CarNode): ListRef? = when (node) {
+        is CarNode.Part -> orderedList(node.parent)
+        is CarNode.Order -> node.list
+        is CarNode.OrderChoice -> node.list
+        else -> folderList(node)
     }
 
     /** The folders the car holds whose order is the one chosen for `key`, which has just
      *  changed (see [stale]). */
-    fun reordered(asked: Collection<String>, key: String): List<String> {
-        val ranges = synchronized(split) { split.remove(key).orEmpty().toList() }
+    fun reordered(asked: Collection<String>, key: String, only: Set<ListRef>? = null): List<String> {
+        val ranges = synchronized(split) { (if (only == null) split.remove(key) else split[key]).orEmpty().toList() }
         val folders = when {
             key == library.liked().key -> listOf(CarNode.Liked, CarNode.DownloadedList(key))
             key.startsWith("playlist:") -> pageFolders(key) + CarNode.DownloadedList(key)
             else -> emptyList()
         }
-        return (folders.map(CarIds::format) + asked.filter { id -> CarIds.parse(id)?.let(::orderedBy) == key } + ranges).distinct()
+        val known = (folders.map(CarIds::format) + asked.filter { id -> CarIds.parse(id)?.let(::orderedBy) == key } + ranges).distinct()
+        return if (only == null) known else known.filter { id -> CarIds.parse(id)?.let(::orderedList)?.let(only::contains) == true }
     }
 
     /**

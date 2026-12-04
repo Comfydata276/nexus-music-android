@@ -3,7 +3,6 @@ package org.medianexus.music.store
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -50,6 +49,9 @@ data class Page<out T>(
 
 /** A page as the server gave it, and when it was asked for. */
 class Heard(val key: String, val value: Any?, val askedAt: Long)
+
+/** A kept page with the monotonic time its request or local change began. */
+data class PageChange<out T>(val key: String, val value: T, val beganAtNanos: Long, internal val revision: Long = -1L)
 
 /** One page that can be asked for: what it's kept under, how it's written down, and how it's
  *  fetched. `key` is what was asked for, so the same question always finds the same copy. */
@@ -100,6 +102,9 @@ class PageCache(
         var version = 0L
         /** The newest of them safely on disk. */
         var written = 0L
+        /** The current answer's request (or edit), and the newest wish it must follow. */
+        var beganAtNanos = Long.MIN_VALUE
+        var refreshAfterNanos = Long.MIN_VALUE
         /** What its value weighs, while held. */
         var weight = 0L
         val current = MutableStateFlow(Current(0, held = false, value = null, fresh = false, at = 0))
@@ -119,7 +124,10 @@ class PageCache(
     private val memory = LinkedHashMap<String, Slot>(32, 0.75f, true)
     private var held = 0L
 
-    private val inFlight = ConcurrentHashMap<String, Deferred<Any?>>()
+    private class Request(val version: Long, val beganAtNanos: Long, val result: Deferred<PageChange<Any?>>)
+
+    /** Guarded by state, with the page revision and refresh threshold. */
+    private val inFlight = HashMap<String, Request>()
 
     /** For tests: a page kept in memory waits here before it is written to disk. */
     internal var beforeWrite: suspend (key: String) -> Unit = {}
@@ -127,8 +135,8 @@ class PageCache(
     /** Every page as it is kept afresh (a fetch, or a change made here such as a like), with
      *  its key, in the order kept, none dropped. For whatever shows or plays a list to follow
      *  it. */
-    private val keptNow = MutableSharedFlow<Pair<String, Any?>>(extraBufferCapacity = Int.MAX_VALUE)
-    val changes: SharedFlow<Pair<String, Any?>> = keptNow.asSharedFlow()
+    private val keptNow = MutableSharedFlow<PageChange<Any?>>(extraBufferCapacity = Int.MAX_VALUE)
+    val changes: SharedFlow<PageChange<Any?>> = keptNow.asSharedFlow()
 
     /** Every answer from the server that was kept, with when it was asked for (by `clock`),
      *  in the order kept: for whatever follows what the server says about things that are on
@@ -146,6 +154,18 @@ class PageCache(
     private fun slotFor(key: String): Slot = synchronized(state) { slots.getOrPut(key) { Slot() } }
 
     private fun versionOf(key: String): Long = synchronized(state) { slots[key]?.version ?: 0L }
+
+    /** A playlist wish accepted after Remove all began needs an answer asked after the wish. */
+    internal fun refreshAfter(key: String, beganAtNanos: Long) = synchronized(state) {
+        val slot = slotFor(key)
+        slot.refreshAfterNanos = maxOf(slot.refreshAfterNanos, beganAtNanos)
+    }
+
+    /** Check again after a consumer has been suspended, even if the page was evicted. */
+    internal fun isCurrent(change: PageChange<*>): Boolean = synchronized(state) {
+        val slot = slots[change.key] ?: return@synchronized false
+        change.revision == slot.version && change.beganAtNanos > slot.refreshAfterNanos
+    }
 
     /** The page's value, if it is held in memory (and marks it used lately). Under `state`. */
     private fun heldValue(key: String, slot: Slot): Current? {
@@ -201,34 +221,46 @@ class PageCache(
      * was asked (a like made on another device, missed). The older answer, if its write comes
      * last, does not overwrite the newer ([store] numbers each in turn).
      */
-    suspend fun <T> fresh(spec: PageSpec<T>): T {
-        val shared = inFlight.computeIfAbsent(spec.key) { key ->
-            lateinit var self: Deferred<Any?>
-            // On the cache's own scope: a caller that gives up (a screen closed, the car moved
-            // on) doesn't cancel the request for anyone else, and the answer is kept anyway.
-            self = scope.async(io, start = CoroutineStart.LAZY) {
-                try {
-                    val since = versionOf(key)
-                    val askedAt = clock()
-                    val value = spec.fetch()
-                    val stored = store(spec, value, since, askedAt, kept = { inFlight.remove(key, self) })
-                    if (stored) value else kept(spec) ?: value
-                } finally {
-                    // (This request's own: another may have taken its place since it ended.)
-                    inFlight.remove(key, self)
+    suspend fun <T> fresh(spec: PageSpec<T>): T = freshChange(spec).value
+
+    internal suspend fun <T> freshChange(spec: PageSpec<T>): PageChange<T> {
+        val key = spec.key
+        val shared = synchronized(state) {
+            val slot = slotFor(key)
+            inFlight[key]?.takeIf {
+                it.version == slot.version && it.beganAtNanos > slot.refreshAfterNanos
+            } ?: run {
+                // Take the page's turn at admission. A request that predates an edit or a
+                // later wish can neither be joined nor publish over the new request.
+                val since = slot.version
+                val beganAt = System.nanoTime()
+                lateinit var request: Request
+                val result = scope.async(io, start = CoroutineStart.LAZY) {
+                    try {
+                        val askedAt = clock()
+                        val value = spec.fetch()
+                        store(spec, value, since, askedAt, request)
+                            ?: PageChange(key, kept(spec) ?: value, beganAt)
+                    } finally {
+                        synchronized(state) { if (inFlight[key] === request) inFlight.remove(key) }
+                    }
+                }
+                Request(since, beganAt, result).also {
+                    request = it
+                    inFlight[key] = it
                 }
             }
-            self
         }
-        shared.start()
+        shared.result.start()
         @Suppress("UNCHECKED_CAST")
-        return shared.await() as T
+        return shared.result.await() as PageChange<T>
     }
 
     /** The page as the server sent it within the last `withinMillis`, without asking again. */
-    private fun recent(key: String, withinMillis: Long): Current? {
-        val now = synchronized(state) { slots[key]?.let { heldValue(key, it) } } ?: return null
-        return if (now.fresh && clock() - now.at <= withinMillis) now else null
+    private fun recent(key: String, withinMillis: Long): Current? = synchronized(state) {
+        val slot = slots[key] ?: return@synchronized null
+        if (slot.beganAtNanos <= slot.refreshAfterNanos) return@synchronized null
+        heldValue(key, slot)?.takeIf { it.fresh && clock() - it.at <= withinMillis }
     }
 
     /**
@@ -373,26 +405,33 @@ class PageCache(
     /**
      * Keeps `value` as the page, as the newest change to it, and writes it to disk. With
      * `since`, only if the page hasn't changed since it stood at that number (what was begun
-     * then is older than what has happened since): false if it has, and nothing is kept.
-     * `askedAt`, for an answer from the server: when it was asked for (see [heard]). `kept`
-     * is told once it is kept in memory, before it is written (see [fresh]). Each change is
+     * then is older than what has happened since). Returns the kept revision, or null
+     * when superseded. `askedAt` is when the server was asked (see [heard]). Each change is
      * numbered as it is kept, and a write that comes after a newer one's is not made: an
      * older answer never overwrites a newer, in memory or on disk.
      */
-    private suspend fun <T> store(spec: PageSpec<T>, value: T, since: Long?, askedAt: Long?, kept: () -> Unit = {}): Boolean {
+    private suspend fun <T> store(
+        spec: PageSpec<T>,
+        value: T,
+        since: Long?,
+        askedAt: Long?,
+        request: Request? = null,
+    ): PageChange<T>? {
         val slot = slotFor(spec.key)
-        val mine = synchronized(state) {
-            if (since != null && slot.version != since) return false
+        val change = synchronized(state) {
+            if (since != null && slot.version != since) return null
+            if (request != null && (inFlight[spec.key] !== request || request.beganAtNanos <= slot.refreshAfterNanos)) return null
             slot.version++
+            slot.beganAtNanos = request?.beganAtNanos ?: System.nanoTime()
             hold(spec.key, slot, value, fresh = true)
-            // Told under the same lock that numbers the change: in its order, and (the buffer
-            // has no end) never dropped.
-            keptNow.tryEmit(spec.key to value)
+            // Kept and numbered: a new caller can ask again before the disk write.
+            if (request != null) inFlight.remove(spec.key)
+            val kept = PageChange(spec.key, value, slot.beganAtNanos, slot.version)
+            keptNow.tryEmit(kept)
             if (askedAt != null) heardNow.tryEmit(Heard(spec.key, value, askedAt))
-            slot.version
+            kept
         }
-        // Kept, and numbered: whatever is asked from now on is newer than this.
-        kept()
+        val mine = change.revision
         beforeWrite(spec.key)
         slot.disk.withLock {
             withContext(io) {
@@ -408,7 +447,7 @@ class PageCache(
                 }
             }
         }
-        return true
+        return change
     }
 
     /** Changes the kept copy, if there is one. Edits of one page take turns, and one that
@@ -419,7 +458,7 @@ class PageCache(
                 val since = versionOf(spec.key)
                 val kept = kept(spec) ?: return
                 val changed = change(kept)
-                if (changed == kept || store(spec, changed, since, askedAt = null)) return
+                if (changed == kept || store(spec, changed, since, askedAt = null) != null) return
             }
         }
     }
