@@ -83,6 +83,7 @@ class LiveDriverTest {
     private val continuePasswordWrite = CountDownLatch(1)
     private val asleep = java.util.concurrent.atomic.AtomicLong()
     @Volatile private var headerPark: HeaderPark? = null
+    @Volatile private var signOutWriteRelease: CountDownLatch? = null
     @Volatile private var readyFrame = READY
     private val started = System.nanoTime()
     private fun elapsed() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
@@ -295,7 +296,49 @@ class LiveDriverTest {
         }
     }
 
-    private fun parkFirstPasswordWrite() = HeaderPark().also {
+    @Test
+    fun signingOutClosesAPasswordPostAlreadyAtItsFirstSocketWrite() = runBlocking {
+        val park = parkFirstPasswordWrite()
+        begin(enabled = false)
+        pressPasswordChange()
+        signOutDuringFirstWrite(park)
+    }
+
+    @Test
+    fun signingOutClosesAnAppFeatureAlreadyAtItsFirstSocketWrite() = runBlocking {
+        val park = parkFirstWrite("/nexus/api/requests")
+        begin(enabled = false)
+        val scope = checkNotNull(driver.appSession.value).scope
+        val feature = async(Dispatchers.Default) {
+            Core.nexusRequestsStatus(FeatureEndpoint(driver, scope), previous = null)
+        }
+        signOutDuringFirstWrite(park)
+        val result = withTimeout(4_500) { feature.await() }
+        assertFalse("the retired feature cannot return a server result", result["decision"] == JsonPrimitive("server"))
+    }
+
+    private suspend fun signOutDuringFirstWrite(park: HeaderPark) {
+        val releaseTell = CountDownLatch(1)
+        signOutWriteRelease = releaseTell
+        try {
+            assertTrue("the first socket write did not park", park.entered.await(5, TimeUnit.SECONDS))
+            driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+            withTimeout(4_500) { driver.appSession.first { it == null } }
+            assertEquals("the old writer is still parked", 1L, park.release.count)
+            assertTrue("sign-out left the retired call's socket open for ${park.path}", park.closed.await(3, TimeUnit.SECONDS))
+            park.release.countDown()
+            assertTrue("the parked write did not release", park.writeFinished.await(3, TimeUnit.SECONDS))
+            assertTrue("the old POST reached the server", "POST ${park.path}" !in backend.asked)
+            assertTrue("the separate sign-out tell is still held", "POST /nexus/api/signout" !in backend.asked)
+        } finally {
+            park.release.countDown()
+            releaseTell.countDown()
+        }
+    }
+
+    private fun parkFirstPasswordWrite() = parkFirstWrite("/nexus/api/change-password")
+
+    private fun parkFirstWrite(path: String) = HeaderPark(path).also {
         headerPark = it
         Nexus.socketsForTests = it
     }
@@ -363,23 +406,43 @@ class LiveDriverTest {
     }
 
     /** Park the actual first socket output after OkHttp has prepared the connected POST. */
-    private class HeaderPark : SocketFactory() {
+    private class HeaderPark(val path: String) : SocketFactory() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val writeFinished = CountDownLatch(1)
         private val armed = ThreadLocal<Boolean>()
 
-        fun prepared() { armed.set(true) }
+        fun prepared(path: String) {
+            if (path == this.path) armed.set(true)
+        }
 
-        override fun createSocket(): Socket = object : Socket() {
+        override fun createSocket(): Socket = ParkedSocket()
+
+        private inner class ParkedSocket : Socket() {
+            @Volatile private var parked = false
+
+            override fun close() {
+                super.close()
+                if (parked) closed.countDown()
+            }
+
             override fun getOutputStream(): OutputStream = object : FilterOutputStream(super.getOutputStream()) {
                 override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
                 override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                    if (armed.get() == true) {
-                        armed.remove()
-                        entered.countDown()
-                        check(release.await(9, TimeUnit.SECONDS)) { "test did not release the parked header write" }
+                    if (armed.get() != true) {
+                        out.write(bytes, offset, length)
+                        return
                     }
-                    out.write(bytes, offset, length)
+                    armed.remove()
+                    parked = true
+                    entered.countDown()
+                    try {
+                        check(release.await(9, TimeUnit.SECONDS)) { "test did not release the parked header write" }
+                        out.write(bytes, offset, length)
+                    } finally {
+                        writeFinished.countDown()
+                    }
                 }
             }
         }
@@ -1887,7 +1950,10 @@ class LiveDriverTest {
             },
             awake = if (watchResume) ({ elapsed() - asleep.get() }) else null,
             afterHttpPreparedForTests = { path ->
-                if (path == "/nexus/api/change-password") headerPark?.prepared()
+                headerPark?.prepared(path)
+                if (path == "/nexus/api/signout") signOutWriteRelease?.let { release ->
+                    check(release.await(9, TimeUnit.SECONDS)) { "test did not release the sign-out tell" }
+                }
                 if (path == "/nexus/api/change-password") preparedPasswordWrite.getAndSet(null)?.let { parked ->
                     parked.countDown()
                     check(continuePasswordWrite.await(5, TimeUnit.SECONDS)) { "Test did not release the connected POST" }

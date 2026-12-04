@@ -164,7 +164,7 @@ class Nexus internal constructor(
     private val stopped = AtomicBoolean()
     private val signInQueued = AtomicBoolean()
     private var signingIn = false
-    private val inFlight = java.util.concurrent.ConcurrentHashMap<String, Call>()
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<JsonPrimitive, Call>()
     private val random = SecureRandom()
 
     private val featureSession = MutableStateFlow<AppSession?>(null)
@@ -710,9 +710,17 @@ class Nexus internal constructor(
     private fun cancelFeature(request: Long) {
         val flight = features.remove(request) ?: return
         featureResults.remove(request)
-        flight.ask?.let { inFlight[it.content]?.cancel() }
+        flight.ask?.let { inFlight[it]?.cancel() }
         flight.continuation.resume(FeatureResult.Stopped)
         tell(buildJsonObject { put("app_cancelled", buildJsonObject { put("request", request) }) })
+    }
+
+    /** Close retired calls before publishing app results or a new account. A call registered
+     * after this snapshot checks its own registration before trying to connect. */
+    private fun cancelRetiredAsks(calls: Map<JsonPrimitive, Call>) {
+        if (calls.isEmpty()) return
+        val retired = if (stopped.get()) calls.keys else Core.nexusRetiredAsks(machine, calls.keys)
+        retired.forEach { calls[it]?.cancel() }
     }
 
     /** A feature scope is usable only once the kept session and the journal agree with core. */
@@ -779,7 +787,7 @@ class Nexus internal constructor(
                     }
                 }.get(STOP_SECONDS, TimeUnit.SECONDS)
             }
-            quiet { inFlight.values.forEach { it.cancel() } }
+            quiet { cancelRetiredAsks(HashMap(inFlight)) }
             quiet { http?.connectionPool?.evictAll() }
             quiet { worker.shutdownNow() }
             quiet { calls.shutdownNow() }
@@ -852,6 +860,7 @@ class Nexus internal constructor(
             lastFailure = IllegalStateException("The shared machine refused an event.")
             return
         }
+        if (inFlight.isNotEmpty()) cancelRetiredAsks(HashMap(inFlight))
         // The account output owns a full wake replacement. Omission means that the
         // preceding deadline is no longer due, including on a phone without a live driver.
         val lineWire = out["line"] as? JsonObject ?: emptyLine
@@ -1261,7 +1270,6 @@ class Nexus internal constructor(
         val most = (ask["max_body"] as? JsonPrimitive)?.longOrNull ?: 4096L
         val client = backendHttp()
         calling.incrementAndGet()
-        val key = id.content
         var prepared: PreparedHttpWrite? = null
         val sent = try {
             exchange(
@@ -1280,11 +1288,11 @@ class Nexus internal constructor(
                     })
                 },
             ) { call ->
-                inFlight[key] = call
-                if (stopped.get()) call.cancel()
+                inFlight[id] = call
+                cancelRetiredAsks(mapOf(id to call))
             }
         } finally {
-            inFlight.remove(key)
+            inFlight.remove(id)
             calling.decrementAndGet()
             body.fill(0)
         }

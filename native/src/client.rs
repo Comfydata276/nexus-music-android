@@ -216,6 +216,24 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
 }
 
 #[derive(Deserialize)]
+struct AsksIn {
+    machine: u64,
+    asks: Vec<u64>,
+}
+
+/// Return asks whose registrations were retired. The caller cancels sockets after this read.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusRetiredAsks<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
+    call_private(env, input, |given: AsksIn| {
+        let all = machines().lock().map_err(|_| REFUSED.to_string())?;
+        let machine = all.get(&given.machine);
+        Ok(given.asks.into_iter().filter(|ask|
+            machine.is_none_or(|machine| !machine.client.knows_ask(*ask))
+        ).collect::<Vec<_>>())
+    })
+}
+
+#[derive(Deserialize)]
 struct KeptRecording {
     backend_id: String,
     account: u64,
