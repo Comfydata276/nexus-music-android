@@ -394,7 +394,7 @@ class PlaybackService : MediaLibraryService() {
             // Everyone but the app's own screens names a queue entry by its place.
             byPlace = { session.controllerForCurrentRequest?.let { callerOf(session, it) != Caller.OWN_INTERFACE } ?: false },
             // In the foreground before the player asks for the sound, whoever pressed Play.
-            mayPlay = ::mayPlay,
+            mayPlay = { mayPlay() },
             reservePlay = ::reservePlayerStart,
             notice = ::notice,
             // What Media3 sends after a hand-over that came to nothing does nothing: noted
@@ -832,7 +832,7 @@ class PlaybackService : MediaLibraryService() {
      * same: on Android 15 and 16 it is then refused the sound and sits paused with nothing
      * said, and on Android 17 it runs on in silence.
      */
-    private fun mayPlay(): Boolean {
+    private fun mayPlay(aimedHere: Boolean = false): Boolean {
         // Sign out was tapped: nothing plays until the account has gone (brief P34, R5; read
         // from the graph, so a tap made while this service was not running counts too).
         if (graph.signingOut()) return false
@@ -843,7 +843,7 @@ class PlaybackService : MediaLibraryService() {
         if (side?.applying != true && !BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
         if (side?.applying == true && !canStartFromLink()) return false
         val route = linkRouting
-        if (route?.steering == true && side?.startPasses(following = true) != true) {
+        if (!aimedHere && route?.steering == true && side?.startPasses(following = true) != true) {
             // An unattributed internal start, peer and future jam guest cannot take over.
             if (side?.applying == true || callback.takePlayPress() == null) return false
             if (!localRoute(Origin.LOCAL_MAY_PLAY, Input.PLAY)) return false
@@ -2985,10 +2985,18 @@ class PlaybackService : MediaLibraryService() {
 
         fun routePlayPause(play: Boolean): Boolean {
             if (linkSide?.applying == true) return true
-            if (!play || !BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
-            if (linkRouting?.steering != true) return true
+            if (!BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
+            if (linkRouting?.steering != true) {
+                if (BuildConfig.NEXUS_ONE_HOST && !play) forgetSteeredPause()
+                return true
+            }
             val press = takePlayPress() ?: return !play
-            return localRoute(press.origin, if (play) Input.PLAY else Input.PAUSE)
+            val allowed = localRoute(press.origin, if (play) Input.PLAY else Input.PAUSE)
+            if (allowed && BuildConfig.NEXUS_ONE_HOST && !play) forgetSteeredPause()
+            if (!allowed && BuildConfig.NEXUS_ONE_HOST) {
+                session.sendError(press.controller, SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.host_transport_changed)))
+            }
+            return allowed
         }
 
         @Deprecated("Media3 offers nothing else that is asked per command and per controller")
@@ -3011,9 +3019,12 @@ class PlaybackService : MediaLibraryService() {
             }
             // The person's press, about to be carried out: the queue is this phone's own
             // from now (see claimQueue).
-            if (playerCommand in PRESSES) {
-                val input = transportControl(playerCommand)
+            if (playerCommand in PRESSES || BuildConfig.NEXUS_ONE_HOST && playerCommand == Player.COMMAND_SET_REPEAT_MODE) {
+                val input = if (playerCommand == Player.COMMAND_SET_REPEAT_MODE) Input.REPEAT else transportControl(playerCommand)
                 if (input != null && !localRoute(Access.linkOrigin(caller, buttonOf(controller)), input)) {
+                    if (BuildConfig.NEXUS_ONE_HOST) {
+                        session.sendError(controller, SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.host_transport_changed)))
+                    }
                     return SessionError.ERROR_NOT_SUPPORTED
                 }
                 if (carController(controller) && playerCommand == Player.COMMAND_PLAY_PAUSE) {
@@ -3418,12 +3429,71 @@ class PlaybackService : MediaLibraryService() {
             transportPlays.remove(controller)?.let(playGate::playSettled)
         }
 
+        private fun screenChanged() = SessionResult(
+            SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.host_transport_changed)),
+        )
+
+        private fun screenAimsHere() = !graph.signingOut() && graph.phoneLink?.anotherPlayerForScreen() != true
+
+        private fun screenControl(args: Bundle, control: AppCommands.Control): SessionResult {
+            val play = control == AppCommands.Control.PLAY
+            if (!screenAimsHere() || !AppCommands.matchesAim(player.queue, args, unboundPlay = play)) return screenChanged()
+            if (play && exo.playWhenReady) return SessionResult(SessionResult.RESULT_SUCCESS)
+            fun commit() {
+                Choices.take()
+                claimQueue(PlaybackPress(PlaybackPress.Kind.Transport(control.command), PlaybackPress.Origin.APP))
+                main.removeCallbacks(keepAfterPress)
+                main.post(keepAfterPress)
+            }
+            when (control) {
+                AppCommands.Control.PLAY, AppCommands.Control.PAUSE -> {
+                    if (play && player.queue.isEmpty) return SessionResult(
+                        SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.nothing_to_play)),
+                    )
+                    if (!player.playFromScreen(play, allowed = { mayPlay(aimedHere = true) }, commit = {
+                            if (!play) forgetSteeredPause()
+                            commit()
+                        })
+                    ) return SessionResult(SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.car_open_to_play)))
+                }
+                else -> {
+                    if (player.queue.isEmpty && control in setOf(AppCommands.Control.NEXT, AppCommands.Control.PREVIOUS, AppCommands.Control.SEEK)) return screenChanged()
+                    commit()
+                    when (control) {
+                        AppCommands.Control.NEXT -> player.seekToNext()
+                        AppCommands.Control.PREVIOUS -> player.seekToPrevious()
+                        AppCommands.Control.SEEK -> player.seekTo(args.getLong("position").coerceAtLeast(0))
+                        AppCommands.Control.SHUFFLE -> player.setShuffle(args.getBoolean("shuffle"))
+                        AppCommands.Control.REPEAT -> player.setRepeat(args.getInt("repeat"))
+                        AppCommands.Control.PLAY, AppCommands.Control.PAUSE -> error("Play and pause have their own start check")
+                    }
+                }
+            }
+            return SessionResult(SessionResult.RESULT_SUCCESS)
+        }
+
         override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
             // Authorised here, where it is carried out, and not only by what the controller
             // was granted when it connected.
             val caller = callerOf(session, controller)
             if (!Access.mayCustom(caller, customCommand.customAction)) {
                 return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+            }
+            if (customCommand.customAction == AppActions.CONTROL_HERE) {
+                val control = AppCommands.Control.entries.firstOrNull { it.name == args.getString("control") }
+                    ?: return com.google.common.util.concurrent.Futures.immediateFuture(screenChanged())
+                if (!BuildConfig.NEXUS_ONE_HOST || !screenAimsHere()) {
+                    return com.google.common.util.concurrent.Futures.immediateFuture(screenChanged())
+                }
+                if (control == AppCommands.Control.PLAY && player.queue.isEmpty) {
+                    return scope.future {
+                        val current = withTimeoutOrNull(RESUME_WAIT_MILLIS) { eraOrNull() }
+                        if (current == null || withTimeoutOrNull(RESUME_WAIT_MILLIS) { current.restoring.await() } == null ||
+                            current !== this@PlaybackService.era
+                        ) screenChanged() else screenControl(args, control)
+                    }
+                }
+                return com.google.common.util.concurrent.Futures.immediateFuture(screenControl(args, control))
             }
             // The Activity sent a Media3 transport Play just before this command. The service
             // has received it and owns any pending preparation, so the Activity can release
@@ -3433,6 +3503,18 @@ class PlaybackService : MediaLibraryService() {
             }
             if (customCommand.customAction == AppActions.CLEAR && !AppCommands.clearMatches(player.queue, args)) {
                 return com.google.common.util.concurrent.Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+            }
+            if (BuildConfig.NEXUS_ONE_HOST && AppCommands.hasAim(args)) {
+                val action = customCommand.customAction
+                val queue = player.queue
+                val uid = args.getLong("uid", AppCommands.NONE)
+                val after = args.getLong("after", AppCommands.NONE)
+                val namesRow = action in setOf(AppActions.MOVE, AppActions.REMOVE, AppActions.JUMP)
+                if (!screenAimsHere() || !AppCommands.matchesAim(queue, args) ||
+                    namesRow && queue.placeOf(uid) <= queue.cursor ||
+                    action == AppActions.MOVE && after != AppCommands.NONE && queue.placeOf(after) <= queue.cursor
+                ) return com.google.common.util.concurrent.Futures.immediateFuture(screenChanged())
+                Choices.take()
             }
             val input = customControl(customCommand.customAction)
             if (input != null && caller != Caller.OWN_INTERFACE &&

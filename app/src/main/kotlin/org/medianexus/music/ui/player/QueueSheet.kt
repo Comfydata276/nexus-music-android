@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.player
 
+import org.medianexus.music.playback.UpNext
+import org.medianexus.music.ui.link.HostUi
 import org.medianexus.music.ui.shell.ConfirmWords
 import org.medianexus.music.ui.shell.ask
 import androidx.compose.foundation.layout.systemGestures
@@ -89,7 +91,6 @@ import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.LinkText
 import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.shell.LocalUi
-import org.medianexus.music.ui.shell.SongMenu
 import org.medianexus.music.ui.theme.Theme
 
 /**
@@ -165,46 +166,55 @@ private fun QueueList() {
     }
     val rows = drag.rows.toList()
     val shownRemote = drag.shownRemote
+    val shownQueue = drag.shownQueue
+    val painted = if (oneHost) host?.copy(transportView = remote?.handle) ?: HostUi(HostUi.Shown.NOBODY) else null
 
-    fun send(move: EntryMove?, view: Steered? = shownRemote) {
+    fun send(move: EntryMove?, view: Steered? = shownRemote, local: UpNext = shownQueue) {
         if (move == null) return
         if (!steering) {
-            player.move(move.uid, move.after, move.queued)
+            player.move(move.uid, move.after, move.queued, local)
             return
         }
         val places = view?.let { QueueRows.remoteMove(it.queue, move) }
         if (view == null || places == null) {
-            ui.graph.phoneLink?.queueViewChanged()
+            if (oneHost) ui.graph.phoneLink?.appTransportChanged()
+            else ui.graph.phoneLink?.queueViewChanged()
             return
         }
         val press = PhoneLink.press("move", JsonArray(listOf(
             JsonPrimitive(places.from), JsonPrimitive(places.to), JsonPrimitive(places.queued),
         )))
-        player.linkedControl(press, view.handle)
+        player.linkedControl(press, view.handle, painted)
     }
 
     fun remoteRowControl(action: String, row: QueueRow.Entry) {
-        val view = shownRemote ?: return
-        val index = view.queue.uids.indexOf(row.uid)
-        if (index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), view.handle)
+        val view = shownRemote
+        val index = view?.queue?.uids?.indexOf(row.uid) ?: -1
+        if (view != null && index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), view.handle, painted)
+        else if (oneHost) ui.graph.phoneLink?.appTransportChanged()
     }
 
     fun removeRow(row: QueueRow.Entry) {
         if (steering) remoteRowControl("remove", row) else {
             drag.removeNow(row.key)
-            player.remove(row.uid)
+            player.remove(row.uid, shownQueue)
         }
     }
 
     fun clear(queued: Boolean) {
         val captured = if (steering) shownRemote ?: return else null
-        val expected = captured?.queue ?: upNext
+        val expected = captured?.queue ?: if (oneHost) shownQueue else upNext
         val manual = expected.totalQueuedAhead
         val count = manual?.let { if (queued) it else expected.total - it }
         if (count != null && count <= 0) return
         val link = ui.graph.phoneLink
         val device = snapshot?.steering ?: host?.hostName.orEmpty()
         ui.ask(ConfirmWords.queue(queued, count)) {
+            if (oneHost) {
+                if (captured == null) player.clear(queued, expected) { ui.toast(ConfirmWords.queueChanged()) }
+                else player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), captured.handle, painted)
+                return@ask
+            }
             val latest = link?.state?.value
             val another = if (oneHost) link?.host?.value?.another == true else latest?.steering != null
             if (captured == null) {
@@ -221,6 +231,12 @@ private fun QueueList() {
                     else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), view.handle)
                 }
             }
+        }
+    }
+
+    fun playNext(row: QueueRow.Entry) {
+        player.queueSong(row.song, true, shownQueue, painted, shownRemote) {
+            ui.toast(ui.graph.resources.getString(R.string.playing_next))
         }
     }
 
@@ -294,7 +310,7 @@ private fun QueueList() {
         }
         item(key = "now-heading", contentType = "heading") { Heading(stringResource(R.string.now_playing)) }
         item(key = "now", contentType = "song") {
-            SongLine(now, current = true, playing = playing, onClick = player::playPause, onMenu = { ui.menu = SongMenu(now) })
+            SongLine(now, current = true, playing = playing, onClick = { player.playPause(painted, localQueue, wasPlaying = playing) }, onMenu = { ui.menu = ui.playerSongMenu(now, localQueue, painted, remote) })
         }
         item(key = "next-heading", contentType = "heading") {
             // As the rows show it, edits not yet answered included.
@@ -321,18 +337,18 @@ private fun QueueList() {
                         if (index > 0) add(CustomAccessibilityAction(moveUp) { send(drag.step(row.key, -1)); true })
                         if (index < rows.lastIndex) add(CustomAccessibilityAction(moveDown) { send(drag.step(row.key, 1)); true })
                         add(CustomAccessibilityAction(removeWord) { removeRow(row); true })
-                        add(CustomAccessibilityAction(playNextWord) { ui.playSongNext(row.song); true })
+                        add(CustomAccessibilityAction(playNextWord) { playNext(row); true })
                     }
-                    SwipeAway(row.key, onGone = { removeRow(row) }, modifier = place, onNext = { ui.playSongNext(row.song) }) {
+                    SwipeAway(row.key, onGone = { removeRow(row) }, modifier = place, onNext = { playNext(row) }) {
                         SongLine(
                             row.song,
                             current = false,
                             playing = false,
                             lifted = lifted,
                             onClick = {
-                                if (steering) remoteRowControl("jump", row) else player.jump(row.uid)
+                                if (steering) remoteRowControl("jump", row) else player.jump(row.uid, shownQueue)
                             },
-                            onMenu = { ui.menu = SongMenu(row.song, upcoming = row.uid, remove = { removeRow(row) }) },
+                            onMenu = { ui.menu = ui.playerSongMenu(row.song, shownQueue, painted, shownRemote, row.uid) { removeRow(row) } },
                             handle = Modifier.pointerInput(row.key, drag, shownRemote?.handle) {
                                 detectDragGestures(
                                     onDragStart = {
@@ -341,7 +357,9 @@ private fun QueueList() {
                                     },
                                     onDragEnd = {
                                         dragOffset = 0f
-                                        send(drag.drop(), shownRemote)
+                                        val fromRemote = drag.shownRemote
+                                        val fromQueue = drag.shownQueue
+                                        send(drag.drop(), fromRemote, fromQueue)
                                     },
                                     onDragCancel = {
                                         dragOffset = 0f

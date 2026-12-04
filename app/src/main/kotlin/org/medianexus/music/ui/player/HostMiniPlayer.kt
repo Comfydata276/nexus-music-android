@@ -80,6 +80,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     if (now == null && !awaitingFull && host?.reconnecting != true) return
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
+    val ownQueue by player.queue.collectAsStateWithLifecycle()
     val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
@@ -106,13 +107,13 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         },
         playing = playing,
         playEnabled = !waiting,
-        onPlayPause = { player.playPause(painted) },
+        onPlayPause = { player.playPause(painted, ownQueue, wasPlaying = playing) },
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
         duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
         onOpen = { ui.nowPlaying = true },
-        onNext = { player.next(painted) },
-        onPrevious = { player.previous(painted) },
+        onNext = { player.next(painted, ownQueue) },
+        onPrevious = { player.previous(painted, ownQueue) },
         modifier = modifier,
     )
 }
@@ -153,6 +154,7 @@ fun MiniPlayerFace(
     val nextLabel = stringResource(R.string.next)
     val previousLabel = stringResource(R.string.previous)
     val shape = RoundedCornerShape(Theme.dimens.radius)
+    val gestureButtons by rememberUpdatedState(Triple(onOpen, onNext, onPrevious))
     Box(
         modifier
             .fillMaxWidth()
@@ -164,15 +166,20 @@ fun MiniPlayerFace(
             .pointerInput(held, reconnecting) {
                 var dx = 0f
                 var dy = 0f
+                var pressed = gestureButtons
                 detectDragGestures(
-                    onDragStart = { dx = 0f; dy = 0f },
+                    onDragStart = {
+                        dx = 0f
+                        dy = 0f
+                        pressed = gestureButtons
+                    },
                     onDragEnd = {
                         val wide = size.width * 0.25f
                         when {
-                            dy < -48.dp.toPx() && abs(dy) > abs(dx) -> onOpen()
+                            dy < -48.dp.toPx() && abs(dy) > abs(dx) -> pressed.first()
                             held && !reconnecting -> Unit
-                            dx < -wide -> onNext()
-                            dx > wide -> onPrevious()
+                            dx < -wide -> pressed.second()
+                            dx > wide -> pressed.third()
                         }
                         scope.launch { slide.animateTo(0f, tween(180)) }
                     },

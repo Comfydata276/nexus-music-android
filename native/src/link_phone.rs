@@ -174,7 +174,7 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
-    HostControl { view: Option<u64>, device: Option<u64>, control: Press },
+    HostControl { view: Option<u64>, device: Option<u64>, action: HostAction },
     HardwareVolume { row: u64, direction: i8, intervals: u32, repeat: bool, key: String },
     #[cfg(test)]
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
@@ -193,6 +193,13 @@ enum Event {
     TakeOffer,
     /// One-host mode: the words for a press that did not get through were seen.
     ClearTrouble,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HostAction {
+    Transport(Press),
+    QueueSong { song: String, next: bool },
 }
 
 #[derive(Deserialize)]
@@ -1137,8 +1144,8 @@ impl Phone {
                 }
                 presentation.set(steer && finishing_work);
                 let acted = match event {
-                    Event::HostControl { view, device, control } if !steer =>
-                        self.app_host_transport(control, view, device.and_then(DeviceId::new), nonces.next(), &mut turn, &mut staged),
+                    Event::HostControl { view, device, action } if !steer =>
+                        self.app_host_transport(action, view, device.and_then(DeviceId::new), nonces.next(), &mut turn, &mut staged),
                     other => self.act(other, nonces.next(), &mut turn),
                 };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
@@ -1692,7 +1699,7 @@ impl Phone {
         self.device.close(line, at_ms)
     }
 
-    fn app_host_transport(&mut self, press: Press, view: Option<u64>, device: Option<DeviceId>,
+    fn app_host_transport(&mut self, action: HostAction, view: Option<u64>, device: Option<DeviceId>,
         nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
     ) -> Vec<LiveEffect> {
         use nexus_core::link::host::Shown;
@@ -1722,7 +1729,17 @@ impl Phone {
                     return changed();
                 }
                 let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
-                self.device.press_on_player(Some(capture), press, nonce, turn)
+                match action {
+                    HostAction::Transport(press) => self.device.press_on_player(Some(capture), press, nonce, turn),
+                    HostAction::QueueSong { song, next } => {
+                        let full = &capture.player.full;
+                        if full.now.iter().chain(&full.queue).any(|entry| entry.id == song) {
+                            self.device.add(&[song], next, nonce, turn).unwrap_or_else(changed)
+                        } else {
+                            changed()
+                        }
+                    }
+                }
             }
             _ => changed(),
         }

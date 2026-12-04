@@ -29,6 +29,7 @@ import org.medianexus.music.playback.Steered
 import org.medianexus.music.playback.QueuePlace
 import org.medianexus.music.ui.link.HostLink
 import org.medianexus.music.ui.link.HostUi
+import org.medianexus.music.ui.link.another
 
 /** C12 stays on the account worker, C15 on this worker, and Media3 on its own looper.
  * The player looper does not wait for a link turn or perform a song lookup. Its final
@@ -589,31 +590,8 @@ internal class PhoneLink(
     /** Only a press aimed at another device belongs to the link worker. */
     fun control(press: JsonElement, captured: Long? = null, painted: HostUi? = null): Boolean {
         // Projection is already local while the screens are still showing the old host.
-        if (inCar && captured == null) return false
-        if (oneHost) {
-            val aim = painted ?: hostUi.value
-            val other = aim?.shown == HostUi.Shown.THERE || aim?.shown == HostUi.Shown.HELD
-            val expired = painted == null && aim?.heldUntilMs?.let { clock() >= it } == true
-            if (captured == null && (!other || expired)) return false
-            val current = door?.takeIf { wanted() }
-            if (current == null) {
-                speak(heldTransportWords(null))
-                return true
-            }
-            val account = owner
-            val session = refusalScope
-            val event = effect("host_control") {
-                (captured ?: aim?.transportView)?.let { put("view", it) }
-                aim?.transportDevice?.let { put("device", it) }
-                put("control", press)
-            }
-            val allowed = { owner == account && wanted() &&
-                (session == null || refusalScope?.sameSession(session) == true) }
-            if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true))) {
-                speak(heldTransportWords(null))
-            }
-            return true
-        }
+        if (inCar && captured == null && painted == null) return false
+        if (oneHost) return hostControl(buildJsonObject { put("transport", press) }, captured, painted)
         val current = shown.value
         val handle = captured ?: current?.remote?.handle
         val event = effect("press") {
@@ -628,6 +606,35 @@ internal class PhoneLink(
             return true
         }
         return remoteAction(event) || captured != null
+    }
+
+    internal fun queueSong(song: String, next: Boolean, captured: Long?, painted: HostUi) {
+        hostControl(effect("queue_song") { put("song", song); put("next", next) }, captured, painted)
+    }
+
+    private fun hostControl(action: JsonObject, captured: Long?, painted: HostUi?): Boolean {
+        val aim = painted ?: hostUi.value
+        val other = aim?.shown == HostUi.Shown.THERE || aim?.shown == HostUi.Shown.HELD
+        val expired = painted == null && aim?.heldUntilMs?.let { clock() >= it } == true
+        if (captured == null && (!other || expired)) return false
+        val current = door?.takeIf { wanted() }
+        if (current == null) {
+            speak(heldTransportWords(null))
+            return true
+        }
+        val account = owner
+        val session = refusalScope
+        val event = effect("host_control") {
+            (captured ?: aim?.transportView)?.let { put("view", it) }
+            aim?.transportDevice?.let { put("device", it) }
+            put("action", action)
+        }
+        val allowed = { owner == account && wanted() &&
+            (session == null || refusalScope?.sameSession(session) == true) }
+        if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true))) {
+            speak(heldTransportWords(null))
+        }
+        return true
     }
 
     fun displayedVolume(feedback: VolumeFeedback, captured: Snapshot?): Int? {
@@ -1320,6 +1327,12 @@ internal class PhoneLink(
         val byte = it.toInt() and 255
         "${HEX[byte shr 4]}${HEX[byte and 15]}"
     }
+
+    internal fun anotherPlayerForScreen(): Boolean = !inCar && hostUi.value?.let { aim ->
+        aim.another && (aim.heldUntilMs?.let { clock() < it } != false)
+    } == true
+
+    internal fun appTransportWords(words: String) = speak(words)
 
     internal fun appTransportChanged() = speak(heldTransportWords(null))
 

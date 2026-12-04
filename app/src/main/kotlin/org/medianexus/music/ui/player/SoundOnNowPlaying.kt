@@ -55,6 +55,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.medianexus.music.playback.Steered
+import org.medianexus.music.playback.UpNext
+import org.medianexus.music.ui.link.HostUi
+import org.medianexus.music.ui.link.another
+import org.medianexus.music.ui.link.LocalHostLink
+import org.medianexus.music.ui.link.linkSnapshot
+import org.medianexus.music.ui.link.oneHost
 import org.medianexus.music.R
 import org.medianexus.music.lyrics.LyricsShown
 import org.medianexus.music.net.Song
@@ -195,7 +202,10 @@ object LyricsChoice {
  * Playing shows it when there are none.
  */
 @Composable
-fun LyricsPanel(song: Song, modifier: Modifier = Modifier) {
+internal fun LyricsPanel(
+    song: Song, modifier: Modifier = Modifier, host: HostUi? = null,
+    ownQueue: UpNext? = null, remote: Steered? = null,
+) {
     val ui = LocalUi.current
     val account = ui.account ?: return
     val shown by remember(account, song.id) { account.lyrics.forSong(song.id) }.collectAsStateWithLifecycle()
@@ -203,14 +213,23 @@ fun LyricsPanel(song: Song, modifier: Modifier = Modifier) {
     val playing by ui.player.song.collectAsStateWithLifecycle()
     val reported by ui.player.duration.collectAsStateWithLifecycle()
     val songMs = if (playing?.id == song.id && reported > 0) reported else song.duration * 1000L
+    val localQueue by ui.player.queue.collectAsStateWithLifecycle()
+    val shownHost = if (oneHost) {
+        host ?: LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value ?: HostUi(HostUi.Shown.NOBODY)
+    } else null
+    val drawn = remote ?: if (ownQueue == null && shownHost?.another == true) linkSnapshot()?.remote else null
+    val painted = shownHost?.copy(transportView = drawn?.takeIf { it.song?.id == song.id }?.handle)
+    val seek: (Long) -> Unit = {
+        if (oneHost) ui.player.seek(it, painted, ownQueue ?: localQueue, song.id) else ui.player.seek(it)
+    }
     Box(modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.radius)).background(Theme.colors.panel.copy(alpha = 0.6f))) {
         when (val s = shown) {
             LyricsShown.Looking -> Status(stringResource(R.string.looking_for_lyrics), null)
             is LyricsShown.None -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
                 Status(stringResource(R.string.no_lyrics), stringResource(if (s.offline) R.string.no_lyrics_offline else R.string.no_lyrics_detail), Modifier.fillMaxWidth())
-                UpNextList()
+                UpNextList(ownQueue ?: localQueue, painted, drawn)
             }
-            is LyricsShown.Lines -> Lines(s, songMs)
+            is LyricsShown.Lines -> Lines(s, songMs, seek)
         }
     }
 }
@@ -230,10 +249,10 @@ private fun Status(title: String, note: String?, modifier: Modifier = Modifier.f
 /** A glance at what's coming, as Windows' Now Playing has beside the cover when a song has
  *  no lyrics; the queue has the rest. */
 @Composable
-private fun UpNextList() {
+private fun UpNextList(ownQueue: UpNext, painted: HostUi?, remote: Steered?) {
     val ui = LocalUi.current
     val colors = Theme.colors
-    val queue by ui.player.queue.collectAsStateWithLifecycle()
+    val queue = if (painted?.another == true) remote?.queue ?: UpNext() else ownQueue
     BasicText(
         stringResource(if (queue.songs.isEmpty()) R.string.nothing_queued_after else R.string.up_next),
         Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() },
@@ -245,7 +264,12 @@ private fun UpNextList() {
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
-                .clickable(role = Role.Button) { uid?.let { ui.player.jump(it) } }
+                .clickable(role = Role.Button) {
+                    if (painted?.another == true) {
+                        ui.player.linkedControl(org.medianexus.music.nexus.PhoneLink.press("jump",
+                            kotlinx.serialization.json.JsonPrimitive(index)), remote?.handle, painted)
+                    } else uid?.let { ui.player.jump(it, ownQueue) }
+                }
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -260,7 +284,7 @@ private fun UpNextList() {
 }
 
 @Composable
-private fun Lines(lyrics: LyricsShown.Lines, songMs: Long) {
+private fun Lines(lyrics: LyricsShown.Lines, songMs: Long, seekTo: (Long) -> Unit) {
     val ui = LocalUi.current
     val colors = Theme.colors
     val list = rememberLazyListState()
@@ -308,7 +332,7 @@ private fun Lines(lyrics: LyricsShown.Lines, songMs: Long) {
             // (A line timed past the song's end is shown, but is no place to seek to.)
             val seek = if (lyrics.seekable(index, songMs)) {
                 val label = stringResource(R.string.lyric_line_seek)
-                Modifier.clickable(role = Role.Button, onClickLabel = label) { ui.player.seek(lyrics.times[index]) }
+                Modifier.clickable(role = Role.Button, onClickLabel = label) { seekTo(lyrics.times[index]) }
             } else {
                 Modifier
             }

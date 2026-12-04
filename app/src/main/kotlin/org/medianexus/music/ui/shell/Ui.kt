@@ -22,7 +22,10 @@ import org.medianexus.music.store.PageSpec
  *  own number when it was opened from the queue (it can then be taken out, and that entry,
  *  not whatever is in its place by the time the menu is used, is what goes). `remove` is the
  *  queue sheet's own way to take it out, so the sheet shows it gone at once. */
-data class SongMenu(val song: Song, val upcoming: Long? = null, val remove: (() -> Unit)? = null, val inPlaylist: InPlaylist? = null)
+data class SongMenu(
+    val song: Song, val upcoming: Long? = null, val remove: (() -> Unit)? = null, val inPlaylist: InPlaylist? = null,
+    val queueSong: ((Boolean) -> Unit)? = null,
+)
 
 /** A song's row in a playlist the account can change: the playlist as shown, and the row's
  *  place in it (what "Remove from this playlist" takes out, by the song and which copy). */
@@ -94,6 +97,15 @@ class Ui(val graph: Graph, val navigator: Navigator) {
     internal fun addSongToQueue(song: Song) {
         if (player.addToQueue(listOf(song))) toast(graph.resources.getString(org.medianexus.music.R.string.added_to_queue))
     }
+
+    internal fun playerSongMenu(
+        song: Song, ownQueue: org.medianexus.music.playback.UpNext, host: org.medianexus.music.ui.link.HostUi?,
+        remote: org.medianexus.music.playback.Steered?, upcoming: Long? = null, remove: (() -> Unit)? = null,
+    ): SongMenu = SongMenu(song, upcoming, remove, queueSong = if (org.medianexus.music.ui.link.oneHost) { next ->
+        player.queueSong(song, next, ownQueue, host, remote) {
+            toast(graph.resources.getString(if (next) org.medianexus.music.R.string.playing_next else org.medianexus.music.R.string.added_to_queue))
+        }
+    } else null)
 
     /** Plays a list from one of its songs (see `PlayerConnection.play`). */
     fun play(songs: List<Song>, start: Int, context: String, source: String = "", shuffle: Boolean? = null, anyStart: Boolean = false, view: org.medianexus.music.library.ListView? = null, shown: IntArray? = null) {
