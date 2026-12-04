@@ -502,13 +502,59 @@ fn an_app_transport_press_advances_the_held_deadline_before_routing() {
     let held = rig.turn(800, Event::Ingress, stopped(), &no_command, &|| None);
     assert_eq!(held.snapshot["host"]["shown"]["held"]["device"], rig.den.device.get());
 
-    let press = || Event::Press { view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Toggle) };
+    let device = rig.den.device.get();
+    let press = || Event::HostControl { view: None, device: Some(device), control: Press::Toggle };
     let before_expiry = rig.turn(10_299, press(), stopped(), &no_command, &|| None);
     let at_expiry = rig.turn(10_300, press(), stopped(), &no_command, &|| None);
-    assert!(at_expiry.effects.iter().any(|e| e["app_transport"] == "here"),
-        "the app's Play must take the local route at the deadline without an earlier tick");
+    assert!(at_expiry.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED),
+        "the old host's press is refused at the original deadline");
     assert!(before_expiry.effects.iter().any(|e| e["app_transport"] == "held"));
     assert!(!sends(&at_expiry).any(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
+}
+
+#[test]
+fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
+    use nexus_core::link::host::Heard;
+
+    let mut rig = Rig::new(Some(7));
+    rig.ask(1, LiveAsk::Look(Want::Brief));
+    let mut den = LiveState {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+        busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
+        steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full), queue: None,
+        can_start: None, intends: None, applied: None,
+    };
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: LINE,
+        word: line::Word {
+            n: 1, device: Some(rig.den.device), act: Act::new(77), away: false, car: false, seen: 0,
+        },
+    }));
+    let opened = rig.turn(200, Event::Ingress, stopped(), &no_command, &|| None);
+    let look = |stage: &str, out: &Output| sends(out).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("no {stage} Full in {:?}", out.effects));
+    let first = look("first", &opened);
+    rig.dispatch(PeerKind::Answer, first.nonce, first.number, den.payload().unwrap());
+    let painted = rig.turn(225, Event::Ingress, stopped(), &no_command, &|| None);
+    let old = painted.snapshot["remote"]["handle"].as_u64().unwrap();
+
+    let second = look("second", &rig.turn(5_300, Event::Tick, stopped(), &no_command, &|| None));
+    let song = den.full.as_mut().unwrap().now.as_mut().unwrap();
+    song.id = "south".into();
+    song.title = "South Arcade".into();
+    den.against.at.generation += 1;
+    rig.dispatch(PeerKind::Answer, second.nonce, second.number, den.payload().unwrap());
+
+    let device = Some(rig.den.device.get());
+    let stale = rig.turn(5_325, Event::HostControl { view: Some(old), device, control: Press::Seek(45.0) },
+        stopped(), &no_command, &|| None);
+    assert!(stale.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED));
+    assert!(sends(&stale).all(|f| !matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { .. }, _)))));
+    let current = stale.snapshot["remote"]["handle"].as_u64().unwrap();
+    let seek = rig.turn(5_350, Event::HostControl { view: Some(current), device, control: Press::Seek(45.0) },
+        stopped(), &no_command, &|| None);
+    assert!(sends(&seek).any(|f| matches!(LiveAsk::read(&f.payload),
+        Some((LiveAsk::Do { command: Command::Seek { to: 45.0 }, .. }, _)))));
 }
 
 fn volume_rig() -> (Rig, u64, LiveState, ToPeer) {

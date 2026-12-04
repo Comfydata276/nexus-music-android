@@ -35,6 +35,7 @@ import kotlinx.serialization.json.put
 import org.medianexus.music.Accounts
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.net.Song
+import org.medianexus.music.ui.link.HostUi
 import org.medianexus.music.store.SettingsStore
 
 /**
@@ -507,12 +508,10 @@ class PlayerConnection(
         withReservedPlay { it.sendCustomCommand(AppCommands.JUMP, Bundle().apply { putLong("uid", uid) }) }
     }
 
-    fun playPause() {
+    fun playPause(painted: HostUi? = null) {
         val link = phoneLink
         if (link?.oneHost == true) {
-            val place = Choices.take()
-            val here = { ownPlayPause(place) }
-            if (!link.control(JsonPrimitive("toggle"), local = here)) here()
+            if (!link.control(JsonPrimitive("toggle"), painted = painted)) ownPlayPause(takeChoice = true)
             return
         }
         if (linkedControl(JsonPrimitive("toggle"))) return
@@ -541,12 +540,15 @@ class PlayerConnection(
     fun pauseOwn() = withController { it.pause() }
 
     /** Play or pause on this phone's own player, whatever the screens are showing. */
-    fun ownPlayPause() = ownPlayPause(place = null)
+    fun ownPlayPause() = ownPlayPause(takeChoice = false)
 
-    private fun ownPlayPause(place: Long?) = withReservedPlay { c ->
-        if (place != null && (!c.isCommandAvailable(Player.COMMAND_PLAY_PAUSE) || !Choices.carryPlayPauseTap(place))) {
-            phoneLink?.appTransportChanged()
-            return@withReservedPlay null
+    private fun ownPlayPause(takeChoice: Boolean) = withReservedPlay { c ->
+        if (takeChoice) {
+            if (!c.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)) {
+                phoneLink?.appTransportChanged()
+                return@withReservedPlay null
+            }
+            Choices.tapPlayPause()
         }
         if (c.isPlaying || (c.playWhenReady && c.playbackState == Player.STATE_BUFFERING)) {
             c.pause()
@@ -563,12 +565,23 @@ class PlayerConnection(
         return controller.sendCustomCommand(AppCommands.PLAY_SENT, Bundle.EMPTY)
     }
 
-    fun next() = transport(JsonPrimitive("next")) { withController { it.seekToNext() } }
+    fun next(painted: HostUi? = null) = transport(JsonPrimitive("next"), painted) { withController { it.seekToNext() } }
 
-    fun previous() = transport(JsonPrimitive("previous")) { withController { it.seekToPrevious() } }
+    fun previous(painted: HostUi? = null) = transport(JsonPrimitive("previous"), painted) { withController { it.seekToPrevious() } }
 
     fun seek(positionMs: Long) = transport(PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0))) {
+        seekHere(positionMs)
+    }
+
+    internal fun seekHere(positionMs: Long, expectedEntry: Long? = null) {
         withController {
+            if (expectedEntry != null) {
+                val current = (it.currentMediaItem?.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid ?: AppCommands.NONE
+                if (current != expectedEntry) {
+                    phoneLink?.appTransportChanged()
+                    return@withController
+                }
+            }
             it.seekTo(positionMs)
             // The place the player holds, never the place that was asked for: a seek the
             // player did not take must not look as if it had been made. (This line used to
@@ -578,17 +591,19 @@ class PlayerConnection(
         }
     }
 
-    fun setShuffle(on: Boolean) = transport(JsonPrimitive("shuffle")) { withController { it.shuffleModeEnabled = on } }
+    fun setShuffle(on: Boolean, painted: HostUi? = null) =
+        transport(JsonPrimitive("shuffle"), painted) { withController { it.shuffleModeEnabled = on } }
 
-    fun setRepeat(mode: Int) = transport(JsonPrimitive("repeat")) { withController { it.repeatMode = QueuePlayer.exoRepeat(mode) } }
+    fun setRepeat(mode: Int, painted: HostUi? = null) =
+        transport(JsonPrimitive("repeat"), painted) { withController { it.repeatMode = QueuePlayer.exoRepeat(mode) } }
 
-    private fun transport(press: JsonElement, here: () -> Unit) {
-        if (phoneLink?.control(press, local = here) != true) here()
+    private fun transport(press: JsonElement, painted: HostUi? = null, here: () -> Unit) {
+        if (phoneLink?.control(press, painted = painted) != true) here()
     }
 
     /** Off, the whole queue, one song, and round again: the repeat button. */
-    fun cycleRepeat() {
-        setRepeat((repeatNow.value + 1) % 3)
+    fun cycleRepeat(painted: HostUi? = null) {
+        setRepeat((repeatNow.value + 1) % 3, painted)
     }
 
     /** Likes or unlikes the song playing. */
@@ -597,8 +612,8 @@ class PlayerConnection(
         accounts.state.value?.likes?.toggle(song)
     }
 
-    internal fun linkedControl(press: JsonElement, captured: Long? = null): Boolean =
-        phoneLink?.control(press, captured) == true
+    internal fun linkedControl(press: JsonElement, captured: Long? = null, painted: HostUi? = null): Boolean =
+        phoneLink?.control(press, captured, painted) == true
 
     private fun withController(unavailable: () -> Unit = {}, block: (MediaController) -> Unit) {
         val c = controller

@@ -174,6 +174,7 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
+    HostControl { view: Option<u64>, device: Option<u64>, control: Press },
     HardwareVolume { row: u64, direction: i8, intervals: u32, repeat: bool, key: String },
     #[cfg(test)]
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
@@ -1136,8 +1137,8 @@ impl Phone {
                 }
                 presentation.set(steer && finishing_work);
                 let acted = match event {
-                    Event::Press { origin: PhoneOrigin::App, input: PhoneInput::Control(press), view } if !steer =>
-                        self.app_host_transport(press, view, nonces.next(), &mut turn, &mut staged),
+                    Event::HostControl { view, device, control } if !steer =>
+                        self.app_host_transport(control, view, device.and_then(DeviceId::new), nonces.next(), &mut turn, &mut staged),
                     other => self.act(other, nonces.next(), &mut turn),
                 };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
@@ -1569,6 +1570,7 @@ impl Phone {
         }
         let rule = self.device.host_rule();
         wire["act"] = serde_json::to_value(rule.and_then(|rule| rule.act())).unwrap_or(Value::Null);
+        wire["held_until_ms"] = rule.and_then(|rule| rule.held_view_deadline()).into();
         // When that activation started (for the walks' logs and the app's tests; the screens
         // do not read it).
         wire["started_at_ms"] = rule.and_then(|rule| rule.state().started_at_ms).map_or(Value::Null, Value::from);
@@ -1690,47 +1692,45 @@ impl Phone {
         self.device.close(line, at_ms)
     }
 
-    fn app_host_transport(&mut self, press: Press, view: Option<u64>, nonce: Option<Nonce>,
-        turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
+    fn app_host_transport(&mut self, press: Press, view: Option<u64>, device: Option<DeviceId>,
+        nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
     ) -> Vec<LiveEffect> {
+        use nexus_core::link::host::Shown;
+
         if self.device.host_rule().and_then(|rule| rule.held_view_deadline()).is_some_and(|at| turn.now_ms >= at) {
             self.device.host_tick(turn.now_ms);
         }
-        let offer = self.host.as_ref().is_some_and(|side| side.offer_taken
-            .is_some_and(|taken| turn.now_ms <= taken.saturating_add(OFFER_TAKEN_MS)));
-        let route = if offer { Route::Here } else { self.device.host_route(HostPressed::Transport).unwrap_or(Route::Here) };
-        match route {
-            Route::Here => {
-                // A tap made on another device's queue must never edit the phone's queue.
-                staged.push(json!({"app_transport": if view.is_some() { "changed" } else { "here" }}));
-                Vec::new()
-            }
-            Route::Disabled => {
+        let capture = view.and_then(|handle| self.views.get(handle));
+        let aimed_at = device.or_else(|| capture.map(|view| view.peer.device));
+        let current = self.device.host_rule().map(|rule| rule.shown());
+        let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+        match current {
+            Some(Shown::Held { device }) if aimed_at == Some(device) => {
                 let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
                 staged.push(json!({"app_transport": "held", "host_name": name}));
                 Vec::new()
             }
-            Route::Host(_) => {
+            Some(Shown::There { device, .. }) if aimed_at == Some(device) => {
+                let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
+                    return changed();
+                };
+                if capture.peer != fresh.peer || fresh.stale
+                    || capture.against.queue_number != fresh.against.queue_number
+                    || capture.against.at.generation != fresh.against.at.generation
+                    || capture.player.full.now.as_ref().map(|e| &e.id) != fresh.player.full.now.as_ref().map(|e| &e.id)
+                {
+                    return changed();
+                }
                 let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
-                if let Some(handle) = view {
-                    return match self.views.get(handle) {
-                        Some(capture) => self.device.press_on_player(Some(capture), press, nonce, turn),
-                        None => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
-                    };
-                }
-                if matches!(press, Press::Seek(_)) {
-                    // This seek used the local rail. No other player's position is implied.
-                    return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
-                }
-                let fresh = self.device.view(turn.now_ms, turn.authorized);
-                self.device.press_on_player(fresh.as_ref(), press, nonce, turn)
+                self.device.press_on_player(Some(capture), press, nonce, turn)
             }
+            _ => changed(),
         }
     }
 
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         match event {
-            Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
+            Event::Ingress | Event::Tick | Event::PrepareMark { .. } | Event::HostControl { .. } => Vec::new(),
             Event::TakeOffer => {
                 // Core makes the deliberate start and says what to play: what was tapped, or
                 // (none) this phone's own player (4.6).

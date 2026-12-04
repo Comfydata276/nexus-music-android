@@ -90,10 +90,11 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val position = player.position.collectAsStateWithLifecycle()
     val duration = player.duration.collectAsStateWithLifecycle()
     val res = androidx.compose.ui.platform.LocalResources.current
-    val local = remote == null && !awaitingFull
+    val local = !follows
+    val painted = host?.copy(transportView = remote?.handle) ?: HostUi(HostUi.Shown.NOBODY)
     MiniPlayerFace(
         cover = now?.coverArt.orEmpty(),
-        title = now?.title ?: stringResource(R.string.nothing_playing),
+        title = now?.title.orEmpty(),
         artist = now?.artistLabel.orEmpty(),
         host = host,
         status = if (follows) null else error ?: if (buffering) stringResource(R.string.buffering) else null,
@@ -105,13 +106,13 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         },
         playing = playing,
         playEnabled = !waiting,
-        onPlayPause = player::playPause,
+        onPlayPause = { player.playPause(painted) },
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
         duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
         onOpen = { ui.nowPlaying = true },
-        onNext = player::next,
-        onPrevious = player::previous,
+        onNext = { player.next(painted) },
+        onPrevious = { player.previous(painted) },
         modifier = modifier,
     )
 }
@@ -200,7 +201,13 @@ fun MiniPlayerFace(
             Cover(cover, Modifier.size(44.dp), CoverShape.ROW)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 // With the host's name on line two, the artist joins the title (as in 3.1).
-                val first = if (follows && artist.isNotEmpty()) stringResource(R.string.host_song_by, title, artist) else title
+                val first = when {
+                    title.isEmpty() && reconnecting -> host?.hostName?.takeIf(String::isNotEmpty)
+                        ?: stringResource(R.string.host_reconnecting)
+                    title.isEmpty() -> stringResource(R.string.nothing_playing)
+                    follows && artist.isNotEmpty() -> stringResource(R.string.host_song_by, title, artist)
+                    else -> title
+                }
                 BasicText(first, style = Theme.type.rowTitle.copy(color = colors.text, fontSize = Theme.type.cardTitle.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 when {
                     host?.reconnecting == true -> MiniHostLine(host)

@@ -102,13 +102,65 @@ class OrderOfChoicesTest {
         return gate
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
-    fun resumingTakesAPlaceAtTheTap() {
+    fun aRefusedHeldPlayDoesNotTakeAnEarlierLookupsChoice() {
+        val scheduler = kotlinx.coroutines.test.TestCoroutineScheduler()
+        val said = mutableListOf<String>()
+        val link = org.medianexus.music.nexus.PhoneLink(scope, { true }, { said += it }, { emptyMap() },
+            clock = { scheduler.currentTime }, dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scheduler),
+            oneHost = true, nativeTurn = { input, _ ->
+                val effect = if (input["event"] is kotlinx.serialization.json.JsonObject)
+                    """[{"app_transport":"held","host_name":"Den"}]""" else "[]"
+                kotlinx.serialization.json.Json.decodeFromString(
+                    """{"effects":$effect,"snapshot":{"host":{"shown":{"held":{"device":2}},"host_name":"Den","dim":true}}}""",
+                )
+            })
+        val screens = app.graph.player
+        val original = screens.phoneLink
+        screens.phoneLink = link
+        try {
+            link.open(1, {}, {})
+            link.ingress(kotlinx.serialization.json.Json.decodeFromString(
+                """{"link_ready":true,"line":{"effects":[{"ready":{"line":{"account_generation":1,"line_generation":1},"ready":{"places":[]}}}]}}""",
+            ))
+            scheduler.runCurrent()
+            val acted = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val gate = lookupOut(acted, "album")
+            val before = Choices.latest
+            screens.playPause()
+            scheduler.runCurrent()
+            assertEquals(listOf("Waiting to reconnect to Den. Try again shortly."), said)
+            try {
+                assertEquals("a refused press cannot take a choice", before, Choices.latest)
+            } finally {
+                gate.complete(Unit)
+            }
+            until("the earlier lookup still acts") { acted.isNotEmpty() }
+            assertEquals(listOf("album"), acted.toList())
+        } finally {
+            screens.phoneLink = original
+            link.shut()
+        }
+    }
+
+    @Test
+    fun resumingTheLoadedSongTakesAPlace() {
+        app.graph.player.play(listOf(Song(id = "resume", title = "Resume")), 0, "A list")
+        until("the screens have the song to resume") { app.graph.player.song.value?.id == "resume" }
+        controller.pause()
+        until("paused before resuming") { !service.inside().exo.playWhenReady }
+
         val acted = java.util.Collections.synchronizedList(mutableListOf<String>())
         val gate = lookupOut(acted, "album")
         // Play on what is loaded, while the album's songs are still being looked up.
+        val before = Choices.latest
         app.graph.player.playPause()
-        gate.complete(Unit)
+        try {
+            org.junit.Assert.assertTrue("the resume takes effect on the connected local controller", Choices.latest > before)
+        } finally {
+            gate.complete(Unit)
+        }
         settle()
         assertEquals("the older lookup replaced what was resumed", emptyList<String>(), acted.toList())
     }

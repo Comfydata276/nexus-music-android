@@ -106,10 +106,11 @@ fun NowPlaying(onClose: () -> Unit) {
     val snapshot = linkSnapshot()
     // One-host mode: the host's player is shown while another device is the host.
     val hostLink = if (oneHost) LocalHostLink.current else null
-    val host = hostLink?.host?.collectAsStateWithLifecycle()?.value
-    val follows = !oneHost || host?.another == true
+    val hostState = hostLink?.host?.collectAsStateWithLifecycle()?.value
+    val follows = !oneHost || hostState?.another == true
     val preview = snapshot?.previewSong?.takeIf { follows }
     val remote = snapshot?.remote.takeUnless { preview != null }?.takeIf { follows }
+    val host = hostState?.copy(transportView = remote?.handle)
     val transportWaiting = follows && snapshot?.transportWaiting == true
     val awaitingFull = follows && snapshot?.awaitingFull == true
     val localSong by player.song.collectAsStateWithLifecycle()
@@ -373,7 +374,7 @@ private fun ColumnScope.Controls(
         overflow = TextOverflow.Ellipsis,
     )
     val held = host?.dim == true
-    if (!awaitingFull) SeekBar(remote, held)
+    if (!awaitingFull) SeekBar(remote, held, host)
     TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting, modesEnabled = !awaitingFull, host = host)
     if (host?.reconnecting != true) host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
@@ -396,27 +397,28 @@ private fun TransportControls(
     val colors = Theme.colors
     val held = host?.dim == true
     val reconnecting = host?.reconnecting == true
+    val painted = if (oneHost) host ?: HostUi(HostUi.Shown.NOBODY) else null
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         IconButton(
             R.drawable.ic_shuffle,
             stringResource(if (shuffle) R.string.shuffle_off else R.string.shuffle),
-            { player.setShuffle(!shuffle) },
+            { player.setShuffle(!shuffle, painted) },
             active = shuffle,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
         )
         IconButton(
-            R.drawable.ic_prev_fill, stringResource(R.string.previous), player::previous,
+            R.drawable.ic_prev_fill, stringResource(R.string.previous), { player.previous(painted) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || (canPrevious && !held), dimmed = held,
         )
         BigPlay(
             playing, enabled = reconnecting || (!waiting && !held),
-            dimmed = held, onClick = player::playPause,
+            dimmed = held, onClick = { player.playPause(painted) },
         )
         IconButton(
-            R.drawable.ic_next_fill, stringResource(R.string.next), player::next,
+            R.drawable.ic_next_fill, stringResource(R.string.next), { player.next(painted) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || !held, dimmed = held,
         )
@@ -429,7 +431,7 @@ private fun TransportControls(
                     else -> R.string.repeat_off
                 },
             ),
-            player::cycleRepeat,
+            { player.cycleRepeat(painted) },
             active = repeat != Repeat.OFF,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
@@ -464,7 +466,7 @@ internal fun BigPlay(playing: Boolean, enabled: Boolean, dimmed: Boolean = false
  *  afresh, and nothing is sent. The time shown while dragging goes whenever the drag ends,
  *  however it ends. */
 @Composable
-internal fun SeekBar(remote: Steered?, held: Boolean = false) {
+internal fun SeekBar(remote: Steered?, held: Boolean = false, host: HostUi? = null) {
     val player = LocalUi.current.player
     val colors = Theme.colors
     val localPosition by player.position.collectAsStateWithLifecycle()
@@ -491,8 +493,11 @@ internal fun SeekBar(remote: Steered?, held: Boolean = false) {
                     captured = null
                     drag.end(place, if (remote != null) entry else player.entry.value)?.let {
                         if (duration > 0 || held) {
-                            if (handle != null) player.linkedControl(PhoneLink.press("seek", JsonPrimitive(it * duration / 1_000.0)), handle)
-                            else player.seek((it * duration).toLong())
+                            if (handle != null || oneHost && host?.another == true) {
+                                player.linkedControl(PhoneLink.press("seek", JsonPrimitive(it * duration / 1_000.0)), handle, host)
+                            } else if (oneHost) {
+                                player.seekHere((it * duration).toLong(), entry)
+                            } else player.seek((it * duration).toLong())
                         }
                     }
                 },

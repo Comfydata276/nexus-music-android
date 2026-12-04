@@ -126,7 +126,6 @@ internal class PhoneLink(
         val continuation: ContinuePress? = null,
         val volumeKey: String? = null,
         val appTransport: Boolean = false,
-        val localTransport: (() -> Unit)? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
         val then: Owner? = null,
@@ -587,30 +586,30 @@ internal class PhoneLink(
         }
     }
 
-    /** One-host controls go to the link turn regardless of the currently painted host. */
-    fun control(press: JsonElement, captured: Long? = null, local: (() -> Unit)? = null): Boolean {
+    /** Only a press aimed at another device belongs to the link worker. */
+    fun control(press: JsonElement, captured: Long? = null, painted: HostUi? = null): Boolean {
         // Projection is already local while the screens are still showing the old host.
         if (inCar && captured == null) return false
         if (oneHost) {
-            val current = synchronized(playerApply) {
-                // With neither an admitted line nor a line that could have left a hold,
-                // the app's own player takes this unbound press immediately.
-                door?.takeIf { wanted() && (captured != null || authority != null || lineAway) }
-            }
+            val aim = painted ?: hostUi.value
+            val other = aim?.shown == HostUi.Shown.THERE || aim?.shown == HostUi.Shown.HELD
+            val expired = painted == null && aim?.heldUntilMs?.let { clock() >= it } == true
+            if (captured == null && (!other || expired)) return false
+            val current = door?.takeIf { wanted() }
             if (current == null) {
-                if (captured != null) speak(heldTransportWords(null))
-                return captured != null
+                speak(heldTransportWords(null))
+                return true
             }
             val account = owner
             val session = refusalScope
-            val event = effect("press") {
-                captured?.let { put("view", it) }
-                put("origin", "app")
-                put("input", buildJsonObject { put("control", press) })
+            val event = effect("host_control") {
+                (captured ?: aim?.transportView)?.let { put("view", it) }
+                aim?.transportDevice?.let { put("device", it) }
+                put("control", press)
             }
             val allowed = { owner == account && wanted() &&
                 (session == null || refusalScope?.sameSession(session) == true) }
-            if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true, localTransport = local))) {
+            if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true))) {
                 speak(heldTransportWords(null))
             }
             return true
@@ -736,7 +735,7 @@ internal class PhoneLink(
     }
 
     /** Core's HostView as the screens' HostUi. Nothing is decided here. */
-    private fun publishHost(view: JsonObject) {
+    private fun publishHost(view: JsonObject, transportView: Long?) {
         val shownWire = view["shown"]
         val shownKind = when {
             shownWire is JsonPrimitive && shownWire.contentOrNull == "here" -> HostUi.Shown.HERE
@@ -788,6 +787,11 @@ internal class PhoneLink(
             note = listNote,
             trouble = words.takeIf { it.isNotEmpty() }?.let { HostUi.Trouble(it, view.text("offer").orEmpty(), press) },
             settings = view.text("settings").orEmpty(),
+            transportDevice = (shownWire as? JsonObject)?.let { shown ->
+                (shown.obj("there") ?: shown.obj("held"))?.get("device") as? JsonPrimitive
+            },
+            transportView = transportView,
+            heldUntilMs = view.text("held_until_ms")?.toLongOrNull(),
         )
         // Debug builds say what the screens are given, for the walks (no names or songs).
         val after = hostUi.value
@@ -1168,7 +1172,9 @@ internal class PhoneLink(
         // (Under the same check as the rest of the screen, and only with a current line: a turn
         // in flight across sign-out, or the leave it queues, does not bring the old account's
         // host view back.)
-        if (oneHost && showing() && fence.get() == oldFence && wanted() && detaching.get() == null) next?.host?.let(::publishHost)
+        if (oneHost && showing() && fence.get() == oldFence && wanted() && detaching.get() == null) {
+            next?.host?.let { publishHost(it, next.remote?.handle?.takeIf { next.previewSong == null }) }
+        }
         // Settings' line needs no line: with linking off at the server none ever opens.
         if (oneHost && fence.get() == oldFence) {
             if (!wanted()) settings.value = ""
@@ -1181,13 +1187,6 @@ internal class PhoneLink(
                 transportResult?.text("app_transport") == "held" -> {
                     val name = transportResult?.text("host_name") ?: out.obj("snapshot")?.obj("host")?.text("host_name")
                     speak(heldTransportWords(name.orEmpty()))
-                }
-                transportResult?.text("app_transport") == "here" -> {
-                    val local = turn.localTransport
-                    withContext(Dispatchers.Main.immediate) {
-                        if (local != null && this@PhoneLink.door === door && turn.allowed()) local()
-                        else speak(heldTransportWords(null))
-                    }
                 }
             }
         }

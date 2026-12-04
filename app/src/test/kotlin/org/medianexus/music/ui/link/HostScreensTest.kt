@@ -143,6 +143,20 @@ class HostScreensTest {
     }
 
     @Test
+    fun theHeldMiniPlayerNamesTheDeviceWhenNoSongIsKnown() {
+        val position = mutableStateOf(0L)
+        val duration = mutableStateOf(0L)
+        val activity = show {
+            MiniPlayerFace("", "", "", F.held.copy(playingOn = null), null, false, null,
+                {}, false, true, {}, {}, position, duration, {}, {}, {})
+        }
+        val all = nodes(activity.window.decorView)
+        assertNotNull(all.saying("STUDY-LAPTOP"))
+        assertNotNull(all.saying("Reconnecting to STUDY-LAPTOP"))
+        assertNull(all.saying("Nothing is playing"))
+    }
+
+    @Test
     fun theListHasItsThreeGroupsAndOnlyLiveRowsCanBeTapped() {
         val chosen = mutableListOf<Long>()
         val activity = show { HostDevicesList(F.nobody, onChoose = { chosen += it }) }
