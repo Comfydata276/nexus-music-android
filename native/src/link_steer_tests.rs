@@ -72,7 +72,7 @@ impl Rig {
         let out = self.phone.turn_with_reply_read(Input {
             machine: self.machine, now_ms: at, event, player, nonces,
             choices: vec![], car: None, line_status: None, forget_host: false, events: vec![],
-        }, &|command, _, _, _, _, _, reply_peer| Some(apply(command, reply_peer)), &|_, _| {}, read);
+        }, &|command, _, _, _, _, _, reply_peer| Some(apply(command, reply_peer)), &|_, _| {}, read, &|_| {});
         assert!(!out.ingress_fault);
         assert!(out.contract_broken.is_empty());
         out

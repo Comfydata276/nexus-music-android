@@ -691,7 +691,7 @@ impl Phone {
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
         self.turn_with_reply_read(input, &|command, ready, who, revision, claim, continuing, _|
-            apply(command, ready, who, revision, claim, continuing), fence, read)
+            apply(command, ready, who, revision, claim, continuing), fence, read, &|_| {})
     }
 
     fn volume_effects(&mut self, effects: &[LiveEffect]) {
@@ -934,6 +934,7 @@ impl Phone {
         &mut self, input: Input,
         apply: &dyn Fn(&Command, &Ready, Who, u64, bool, bool, Option<LivePeer>) -> Option<ApplyResult>,
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
+        other_host_named: &dyn Fn(u64),
     ) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
         let mut contract_broken = Vec::new();
@@ -985,7 +986,6 @@ impl Phone {
         self.drain_press_outcomes();
         let mut effects = Vec::new();
         let mut ingress_fault = false;
-        let mut other_host = None;
         match take_link_ingress(machine) {
             Ok(inputs) => for input in inputs {
                 let mut full = None;
@@ -1032,11 +1032,16 @@ impl Phone {
                         self.device.close(line, now_ms)
                     }
                     Ingress::Host(heard) => {
+                        let previous = self.device.host_rule().map(|rule| rule.authority());
                         self.device.host_heard(heard, now_ms);
-                        other_host = self.device.host_rule().and_then(|rule| match rule.authority() {
-                            Authority::Host { device, .. } if rule.me().is_some_and(|me| device != me) => rule.line(),
-                            _ => None,
-                        });
+                        if let Some(rule) = self.device.host_rule()
+                            && let authority @ Authority::Host { device, .. } = rule.authority()
+                            && Some(authority) != previous
+                            && rule.me().is_some_and(|me| device != me)
+                            && let Some(line) = rule.line()
+                        {
+                            other_host_named(line.account_generation);
+                        }
                         Vec::new()
                     }
                 };
@@ -1059,9 +1064,6 @@ impl Phone {
         }
         let mut staged = Vec::new();
         if !ingress_fault {
-            if let Some(line) = other_host.filter(|line| self.device.host_rule().and_then(|rule| rule.line()) == Some(*line)) {
-                staged.push(json!({"other_host": line}));
-            }
             if let Some(pending) = self.legacy_keys.retain_peer(self.device.selected_peer()) {
                 self.end_legacy_run(pending, "discarded");
             }
@@ -1935,7 +1937,16 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLink<'l>(
             apply_player(&vm, &port, command, ready, who, revision, claim, continuing, reply_peer);
         let fence = |act: Act, set: bool| fence_player(&vm, &port, act, set);
         let read = || read_steered_player(&vm, &port);
-        let output = phone.lock().map_err(|_| UNAVAILABLE)?.turn_with_reply_read(input, &apply, &fence, &read);
+        let other_host_named = |generation: u64| {
+            let Ok(mut env) = vm.get_env() else { return };
+            let number = JValue::Long(i64::from_ne_bytes(generation.to_ne_bytes()));
+            let _ = env.call_method(port.as_obj(), "otherHostNamed", "(J)V", &[number]);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        };
+        let output = phone.lock().map_err(|_| UNAVAILABLE)?
+            .turn_with_reply_read(input, &apply, &fence, &read, &other_host_named);
         Ok(output)
     })
 }

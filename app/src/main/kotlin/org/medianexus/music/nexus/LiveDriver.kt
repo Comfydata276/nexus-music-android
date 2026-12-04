@@ -104,7 +104,7 @@ internal class LiveDriver(
     private data class Policy(
         val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean, val replyUntil: Long?,
     )
-    private var configured: Policy? = null
+    @Volatile private var configured: Policy? = null
     private var sharingWaiting = false
     private var wasForeground = false
     private var origin: HttpUrl? = null
@@ -149,14 +149,16 @@ internal class LiveDriver(
 
     private val hostPause = AtomicReference<HostPause?>()
 
-    /** The exact peer Pause stopped the player on an open line. */
+    /** An admitted peer Pause stopped the player. The host's record outlives its socket. */
     fun peerPaused(line: JsonObject, serviceForeground: () -> Boolean, inCall: () -> Boolean): Boolean {
-        val attempt = active?.takeIf { it.id == line } ?: return false
         val playback = PausedPlayback(serviceForeground, inCall)
         if (oneHost) {
-            if (now() < leaveBy || !attempt.eligiblePause(use(), serviceForeground(), inCall())) return false
-            hostPause.set(HostPause(attempt.scope, playback))
+            val scope = configured?.scope?.takeIf { it.wire["generation"] == line["account_generation"] }
+                ?: return false
+            if (!sameSession(scope) || !serviceForeground() || inCall()) return false
+            hostPause.set(HostPause(scope, playback))
         } else {
+            val attempt = active?.takeIf { it.id == line } ?: return false
             if (!allowed(attempt) || inCall() || !serviceForeground()) return false
             attempt.pausedByPeer.set(playback)
         }
@@ -185,6 +187,10 @@ internal class LiveDriver(
     fun forgetSteeredPause(serviceEnding: Boolean = false): Boolean {
         if (!oneHost) return active?.clearPause() == true
         val pause = hostPause.get() ?: return false
+        return forgetHostPause(pause, serviceEnding)
+    }
+
+    private fun forgetHostPause(pause: HostPause, serviceEnding: Boolean): Boolean {
         if (!pause.ending.compareAndSet(false, true)) return false
         try {
             worker.execute { endHostPause(pause, serviceEnding) }
@@ -194,9 +200,11 @@ internal class LiveDriver(
         return true
     }
 
-    /** A current judged word has given the seat to another device. */
-    fun hostNamedElsewhere(line: JsonObject) {
-        if (active?.id == line) forgetSteeredPause()
+    /** The bridge accepted a rival word. End this record before the bridge takes another input. */
+    fun hostNamedElsewhere(accountGeneration: ULong) {
+        val pause = hostPause.get() ?: return
+        val generation = (pause.scope.wire["generation"] as? JsonPrimitive)?.content?.toULongOrNull()
+        if (generation == accountGeneration) forgetHostPause(pause, serviceEnding = false)
     }
 
     private fun clearHostPause(pause: HostPause) {

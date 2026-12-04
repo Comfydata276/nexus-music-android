@@ -328,8 +328,8 @@ class Nexus internal constructor(
         machine = Core.nexusMachine(link = phoneLink != null, oneHost = phoneLink?.oneHost == true)
         phoneLink?.open(machine, send = { body ->
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
-        }, report = ::hostReport, otherHost = { line ->
-            onWorker { live?.hostNamedElsewhere(line) }
+        }, report = ::hostReport, otherHost = { generation ->
+            live?.hostNamedElsewhere(generation)
         }, fault = { line ->
             onWorker {
                 tellLine(buildJsonObject {

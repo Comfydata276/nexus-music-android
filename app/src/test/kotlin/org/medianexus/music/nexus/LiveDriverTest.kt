@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -61,6 +63,8 @@ class LiveDriverTest {
     private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
     /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
     @Volatile private var judging = false
+    @Volatile private var manualWords = false
+    private val lineTexts = LinkedBlockingQueue<Pair<String, JsonObject>>()
     private val frames = LinkedBlockingQueue<Pair<Int, JsonObject>>()
     private val sockets = java.util.concurrent.atomic.AtomicInteger()
     private val askChecks = java.util.concurrent.ConcurrentLinkedQueue<JsonObject>()
@@ -117,7 +121,7 @@ class LiveDriverTest {
                         val frame = Json.parseToJsonElement(text).jsonObject
                         frames.add(number to frame)
                         val seq = frame["sound"]?.jsonObject?.get("seq")?.toString()?.toLong() ?: return
-                        webSocket.send(word(++words, seq))
+                        if (!manualWords) webSocket.send(word(++words, seq))
                     }
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         wire.add("closed")
@@ -1036,7 +1040,7 @@ class LiveDriverTest {
             val pausedAt = rig.now
             rig.now += 22_000
 
-            rig.live.hostNamedElsewhere(rig.line)
+            rig.live.hostNamedElsewhere(1uL)
             rig.configure()
             assertFalse(rig.live.canStartHostPause())
             assertFalse(rig.live.peerPauseForUpdate())
@@ -1044,6 +1048,62 @@ class LiveDriverTest {
             rig.sendReply()
             assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
         }
+    }
+
+    @Test
+    fun aRivalWordEndsThePauseEvenWhenNobodyFollowsItInTheSameDrain() = rivalWordEndsPause(cancel = false)
+
+    @Test
+    fun aRivalWordEndsThePauseEvenWhenCancelFollowsItInTheSameDrain() = rivalWordEndsPause(cancel = true)
+
+    private fun rivalWordEndsPause(cancel: Boolean) = runTest {
+        manualWords = true
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() }, clock = ::elapsed,
+            dispatcher = StandardTestDispatcher(testScheduler), oneHost = true)
+        uses.set(LiveUse(foreground = false, playing = true, steering = true, oneHost = true))
+        begin(enabled = true, oneHost = true, link = link)
+        assertEquals("opened", next())
+        val original = awaitLineText(READY)
+        testScheduler.runCurrent()
+
+        uses.set(uses.get().copy(playing = false, quietSince = elapsed()))
+        driver.peerPaused(original, { true }, { false })
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertTrue("the paused service initially keeps the allowance", driver.peerPauseForUpdate())
+        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
+
+        assertTrue(socket.get()!!.close(1001, "replacement"))
+        assertEquals("closed", next())
+        assertEquals(original, awaitLineText("closed"))
+        assertEquals("opened", next())
+        val replacement = awaitLineText(READY)
+        assertTrue(original != replacement)
+        testScheduler.runCurrent()
+        assertTrue(driver.canStartHostPause())
+
+        val rival = """{"host":{"n":1,"device":2,"act":88,"away":false,"car":false,"seen":0}}"""
+        assertTrue(socket.get()!!.send(rival))
+        assertEquals(replacement, awaitLineText(rival))
+        if (cancel) {
+            assertTrue(socket.get()!!.close(1001, "after the rival word"))
+            assertEquals("closed", next())
+            assertEquals(replacement, awaitLineText("closed"))
+        } else {
+            val nobody = word(2, 0)
+            assertTrue(socket.get()!!.send(nobody))
+            assertEquals(replacement, awaitLineText(nobody))
+        }
+        // Both frames reached the native inbox before the player's worker takes its turn.
+        testScheduler.runCurrent()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertFalse("a valid word named another host", driver.peerPauseForUpdate())
+    }
+
+    private fun awaitLineText(expected: String): JsonObject {
+        val (body, line) = checkNotNull(lineTexts.poll(8, TimeUnit.SECONDS)) { "No line text reached the account worker" }
+        assertEquals(expected, body)
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        return line
     }
 
     internal class ReplyWire(private val backend: BackendStandIn, private val oneHost: Boolean = false) : AutoCloseable {
@@ -1563,8 +1623,8 @@ class LiveDriverTest {
 
     private fun next() = wire.poll(EVENT_SECONDS, TimeUnit.SECONDS)
 
-    private fun begin(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false) {
-        make(enabled, oneHost, watchResume)
+    private fun begin(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false, link: PhoneLink? = null) {
+        make(enabled, oneHost, watchResume, link)
         driver.press(buildJsonObject {
             put("sign_in", buildJsonObject {
                 put("address", backend.address)
@@ -1582,7 +1642,7 @@ class LiveDriverTest {
         runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
     }
 
-    private fun make(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false) {
+    private fun make(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false, link: PhoneLink? = null) {
         val box = object : SecretBox {
             override fun seal(plain: ByteArray): ByteArray {
                 if (failKeep.get()) throw java.io.IOException("test keep failed")
@@ -1609,6 +1669,7 @@ class LiveDriverTest {
             offlineNow = { offlineMode },
             liveUse = if (enabled) uses::get else null,
             elapsed = ::elapsed,
+            phoneLink = link,
             oneHostLine = oneHost,
             beforeReportReceiptForTests = { event ->
                 val permit = (event["host"] as? JsonObject)?.get("written")?.jsonObject?.get("permit")?.jsonObject
@@ -1620,6 +1681,14 @@ class LiveDriverTest {
             lineEventForTests = { event ->
                 (event["host"] as? JsonObject)?.get("written")?.jsonObject
                     ?.get("permit")?.jsonObject?.let(writtenToCore::add)
+                if (manualWords) {
+                    (event["text"] as? JsonObject)?.let { text ->
+                        lineTexts.add((text.getValue("body") as JsonPrimitive).content to text.getValue("line").jsonObject)
+                    }
+                    (event["closed"] as? JsonObject)?.let { closed ->
+                        lineTexts.add("closed" to closed.getValue("line").jsonObject)
+                    }
+                }
             },
             awake = if (watchResume) ({ elapsed() - asleep.get() }) else null,
             accountCallForTests = { call ->

@@ -47,7 +47,12 @@ class SteeredReplyTest {
         aLockedPause(serviceForeground = true, oneHost = true)
     }
 
-    private fun aLockedPause(serviceForeground: Boolean, oneHost: Boolean = false) {
+    @Test
+    fun anAppliedPeerPauseCanArmTheHostAfterItsSocketCloses() {
+        aLockedPause(serviceForeground = true, oneHost = true, loseLine = true)
+    }
+
+    private fun aLockedPause(serviceForeground: Boolean, oneHost: Boolean = false, loseLine: Boolean = false) {
         BackendStandIn.trust()
         val backend = BackendStandIn(BackendStandIn.Broken.ABSENT)
         backend.start()
@@ -71,9 +76,14 @@ class SteeredReplyTest {
                         rig.playing(exo.playWhenReady)
                         if (command.command["do"] == JsonPrimitive("pause")) {
                             assertFalse(exo.playWhenReady)
-                            // The writer must pass its eligibility check before this apply returns.
-                            rig.sendReply()
-                            assertEquals(rig.answer, rig.heard.poll(5, TimeUnit.SECONDS))
+                            if (loseLine) {
+                                // The player has changed. LinkSide has yet to arm the pause.
+                                rig.live.cancelSocket()
+                            } else {
+                                // The writer must pass its eligibility check before this apply returns.
+                                rig.sendReply()
+                                assertEquals(rig.answer, rig.heard.poll(5, TimeUnit.SECONDS))
+                            }
                         }
                         result
                     },
@@ -98,8 +108,12 @@ class SteeredReplyTest {
                 )
                 rig.now += if (oneHost) 65_000 else 10_000
                 rig.configure()
+                if (loseLine) {
+                    assertEquals(rig.line, rig.closed.poll(5, TimeUnit.SECONDS))
+                    rig.open(2, startPlaying = false)
+                }
                 val playAt = side.capture().revision
-                val play = pause.copy(command = buildJsonObject { put("do", "play") }, revision = playAt)
+                val play = pause.copy(command = buildJsonObject { put("do", "play") }, revision = playAt, replyLine = rig.line)
                 assertEquals(
                     if (serviceForeground) LinkSide.CHANGED else LinkSide.REFUSED,
                     side.apply(play, playAt, emptyMap()),

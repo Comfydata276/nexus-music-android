@@ -111,7 +111,7 @@ internal class PhoneLink(
         val fault: (JsonObject) -> Unit,
         /** One-host mode: the state owed to the line (core's `LineReport`). */
         val report: (JsonObject) -> Unit = {},
-        val otherHost: (JsonObject) -> Unit = {},
+        val otherHost: (ULong) -> Unit = {},
     )
 
     private data class Turn(
@@ -302,7 +302,7 @@ internal class PhoneLink(
 
     fun open(
         machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit,
-        report: (JsonObject) -> Unit = {}, otherHost: (JsonObject) -> Unit = {},
+        report: (JsonObject) -> Unit = {}, otherHost: (ULong) -> Unit = {},
     ) {
         synchronized(playerApply) {
             door = Door(machine, send, fault, report, otherHost)
@@ -1008,7 +1008,6 @@ internal class PhoneLink(
                 noteFallback()
             }
             effect.obj("send")?.let(door.send)
-            effect.obj("other_host")?.let(door.otherHost)
             effect.obj("host_report")?.let { report ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "report $report")
                 door.report(report)
@@ -1238,6 +1237,12 @@ internal class PhoneLink(
         @Keep
         fun fenceLifted(act: Long) {
             HostFence.unretire(act)
+        }
+
+        /** A rival word was taken before any following word or player apply in this turn. */
+        @Keep
+        fun otherHostNamed(accountGeneration: Long) {
+            if (source === door) source.otherHost(accountGeneration.toULong())
         }
 
         @Keep
