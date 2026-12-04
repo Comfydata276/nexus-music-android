@@ -114,8 +114,7 @@ class NeverWaitsTest(private val broken: Broken) {
 
     private val app = RuntimeEnvironment.getApplication()
     private val standIn = BackendStandIn(broken)
-    private val graphs = ArrayList<Graph>()
-    private val accountJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
+    private val graphs = LinkedHashMap<Graph, MutableSet<Job>>()
     private val services = ArrayList<android.app.Service>()
     private val holds = ComponentHolds(broken, standIn, app.filesDir) { what, done -> until(what, done) }
 
@@ -178,19 +177,13 @@ class NeverWaitsTest(private val broken: Broken) {
         } finally {
             for (service in services.asReversed()) runCatching { service.onDestroy() }
             runCatching { settle() }
-            graphs.forEach { runCatching { it.nexus?.stop() } }
+            graphs.keys.forEach { runCatching { it.nexus?.stop() } }
             // (What one test's music server refused is not the next test's.)
             org.medianexus.music.net.MusicLogin.Gate.forgetForTests()
-            graphs.forEach { it.scope.cancel() }
             try {
-                until("the fixture graphs are stopped") { graphs.all { it.scope.coroutineContext.job.isCompleted } }
-                for (graph in graphs) graph.accounts.state.value?.let { accountJobs += it.scope.coroutineContext.job }
-                // Account scopes have their own jobs, including the ones already signed out.
-                // A cancelled copy can still be walking its scratch directory.
-                accountJobs.forEach { it.cancel() }
-                until("the account work has finished before sandbox cleanup") { accountJobs.all { it.isCompleted } }
+                stopGraphWork(graphs.keys, "sandbox cleanup")
             } finally {
-                graphs.forEach { runCatching { it.http.connectionPool.evictAll() } }
+                graphs.keys.forEach { runCatching { it.http.connectionPool.evictAll() } }
                 standIn.stop()
             }
         }
@@ -308,12 +301,27 @@ class NeverWaitsTest(private val broken: Broken) {
     }
 
     private fun watchAccounts(graph: Graph) {
-        graphs += graph
+        val accountJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
+        graphs[graph] = accountJobs
         graph.scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             graph.accounts.state.collect { account ->
                 if (account != null) accountJobs += account.scope.coroutineContext.job
             }
         }
+    }
+
+    private fun stopGraphWork(ending: Collection<Graph>, before: String) {
+        ending.forEach { it.scope.cancel() }
+        until("the fixture graphs stopped before $before") { ending.all { it.scope.coroutineContext.job.isCompleted } }
+        val jobs = ending.flatMap { graph ->
+            val accounts = graphs.getValue(graph)
+            graph.accounts.state.value?.let { accounts += it.scope.coroutineContext.job }
+            accounts
+        }
+        // The account's library worker can still be using the shared cache after the
+        // graph's job has ended. A new process in this fixture uses the same files.
+        jobs.forEach { it.cancel() }
+        until("the account work finished before $before") { jobs.all { it.isCompleted } }
     }
 
     private fun becomeTheApp(graph: Graph) {
@@ -339,7 +347,7 @@ class NeverWaitsTest(private val broken: Broken) {
         settle()
         runBlocking { before.settings.flush() }
         before.nexus?.stop()
-        before.scope.cancel()
+        stopGraphWork(listOf(before), "the simulated restart")
         before.http.connectionPool.evictAll()
         // (The Play button's receiver looks for the kept sign-in's file; PlainBox wrote one.)
         holds.holdTheLauncherFromItsStart()
@@ -376,7 +384,7 @@ class NeverWaitsTest(private val broken: Broken) {
         standIn.signIn(app)
         runBlocking { before.settings.flush() }
         before.nexus?.stop()
-        before.scope.cancel()
+        stopGraphWork(listOf(before), "the simulated restart")
         // The app starts again, the client's launcher held from its first instruction where the
         // case holds it: the saved sign-in is read and the account published.
         holds.holdTheLauncherFromItsStart()

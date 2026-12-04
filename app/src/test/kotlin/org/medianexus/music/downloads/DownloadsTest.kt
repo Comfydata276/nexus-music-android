@@ -1154,17 +1154,20 @@ class DownloadsTest {
         run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.DOWNLOAD) }
         until("both") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
         assertEquals(Downloads.Toggled.Removed, run { engine.toggle(list("album:al-1", listOf(s1, s2)), listOf(s1, s2), Downloads.ListIntent.REMOVE) })
-        until("s2 gone") { !catalogue.has("s2") }
-        repeat(20) { idle() }
-        assertTrue(catalogue.has("s1"))
-        // Until it is itself removed, by hand.
-        engine.remove(listOf("s1"))
-        until("s1 gone") { !catalogue.has("s1") }
-        assertTrue(Catalogue(catalogue.dir).state.value.singles.isEmpty())
+        assertFalse("the album's own song survived removal", catalogue.has("s2"))
+        assertTrue("the separately wanted song did not survive album removal", catalogue.has("s1"))
+        // The song can disappear from the catalogue before the wish has been installed on disk.
+        val removal = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        engine.remove(listOf("s1")) { removal.complete(it) }
+        until("individual removal was acknowledged after updating the wish") { removal.isCompleted }
+        assertTrue("the individual removal did not succeed: $engineNotes", run { removal.await() })
+        val reopened = Catalogue(catalogue.dir).state.value
+        assertFalse("the individual song survived removal on disk", "s1" in reopened.ids)
+        assertTrue("the individual wish survived removal on disk: ${reopened.singles}", reopened.singles.isEmpty())
         // With nothing left downloaded, what the downloads are said to take is what is
         // really left in their folder (their own small lists), not what was there before.
         val left = catalogue.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-        until("measured again") { engine.state.value.occupied == catalogue.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
+        until("the post-removal storage survey reported $left bytes") { engine.state.value.occupied == left }
         assertTrue("$left bytes are left", left < 10_000)
     }
 
