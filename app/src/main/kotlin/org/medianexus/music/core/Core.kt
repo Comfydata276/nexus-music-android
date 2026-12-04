@@ -8,10 +8,12 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -426,6 +428,13 @@ object Core {
     /** One of the machine's calls, `{"machine": n, "call": <the core's envelope>}` (see
      *  `client/json.rs` in the core): gives what the core wrote, `{"generation", "do"}`. */
     fun nexusCall(input: JsonObject): JsonObject = acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusCall)
+
+    /** The account no longer has a registration for these HTTP asks. */
+    internal fun nexusRetiredAsks(machine: Long, asks: Collection<JsonPrimitive>): List<JsonPrimitive> =
+        acrossPrivately(buildJsonObject {
+            put("machine", machine)
+            put("asks", JsonArray(asks.toList()))
+        }, JsonObject.serializer(), ListSerializer(JsonPrimitive.serializer()), ::nexusRetiredAsks)
 
     /** Shared feedback for password and sign-in forms. The comparison can hold typed secrets. */
     internal fun nexusRecordingNotice(saved: JsonObject): JsonObject =
@@ -952,6 +961,7 @@ object Core {
     @JvmStatic private external fun nexusHello(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusMachine(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCall(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusRetiredAsks(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusRecordingNotice(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusForm(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?

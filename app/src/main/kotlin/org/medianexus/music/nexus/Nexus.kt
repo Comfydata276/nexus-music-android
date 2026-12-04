@@ -30,6 +30,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.internal.concurrent.TaskRunner
 import org.medianexus.music.core.Core
+import org.medianexus.music.core.CoreException
 
 /**
  * **The phone's side of the Nexus server, the backend of our own** (the Windows repository's
@@ -46,9 +47,9 @@ import org.medianexus.music.core.Core
  * made after the app is already usable, by something off every one of those paths, and asks only
  * after that.
  *
- * - **Threads of its own, all of them:** the machine's ("nexus-worker": every call to the core,
- *   every write of what is kept, every thing done), the requests' ("nexus-calls", which also
- *   connect: OkHttp's fast fallback is off), and **its own OkHttp task runner** for its connection
+ * - **Threads of its own, all of them:** the machine's ("nexus-worker": account reductions,
+ *   writes of what is kept and effects), the requests' ("nexus-calls", which connect and grant
+ *   at the first request write), and **its own OkHttp task runner** for its connection
  *   pool ("nexus-okhttp"), where the app's own client uses OkHttp's process-wide one. HTTP/1.1
  *   only. Shared with the rest of the app, and only these: the system's DNS and sockets, OkHttp's
  *   platform (TLS) and Okio's timeout watchdog.
@@ -87,6 +88,7 @@ class Nexus internal constructor(
     beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
     private val lineEventForTests: ((JsonObject) -> Unit)? = null,
     private val accountCallForTests: ((JsonObject) -> Unit)? = null,
+    private val afterHttpPreparedForTests: ((String) -> Unit)? = null,
     private val awake: (() -> Long)? = null,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
@@ -149,8 +151,8 @@ class Nexus internal constructor(
     /** Its HTTP client, once made. (For the tests.) */
     internal val transport: OkHttpClient? get() = http
 
-    /** The machine's number in the core; 0 until it is made. Only touched on [worker]. */
-    private var machine = 0L
+    /** The machine's number in the core; 0 until it is made. Set on [worker]. */
+    @Volatile private var machine = 0L
 
     /** What is kept, as last put in place. Only touched on [worker]. */
     private var parts = NexusKept.Parts.NONE
@@ -162,7 +164,7 @@ class Nexus internal constructor(
     private val stopped = AtomicBoolean()
     private val signInQueued = AtomicBoolean()
     private var signingIn = false
-    private val inFlight = java.util.concurrent.ConcurrentHashMap<String, Call>()
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<JsonPrimitive, Call>()
     private val random = SecureRandom()
 
     private val featureSession = MutableStateFlow<AppSession?>(null)
@@ -265,7 +267,7 @@ class Nexus internal constructor(
 
     /** The machine advanced past a sign-in or device key we could not keep. Only sign-out
      *  is processed after that, until the next process starts from disk. */
-    private var criticalKeepFailed = false
+    @Volatile private var criticalKeepFailed = false
 
     /** What the machine said after a change to the journal (taken, refused, life moved, send all
      *  again), in its order, waiting for the journal's writer to have made it: never waited for
@@ -432,7 +434,7 @@ class Nexus internal constructor(
     }
 
     /** Offline mode was switched on or off. (Told once: the send of an ask may have told it
-     *  first, see [waitsFor].) */
+     *  first, see [prepareHttpWrite].) */
     fun offline(on: Boolean) = onWorker {
         if (machine == 0L || on == toldOffline) return@onWorker
         tellOffline(on)
@@ -710,9 +712,24 @@ class Nexus internal constructor(
     private fun cancelFeature(request: Long) {
         val flight = features.remove(request) ?: return
         featureResults.remove(request)
-        flight.ask?.let { inFlight[it.content]?.cancel() }
+        flight.ask?.let { inFlight[it]?.cancel() }
         flight.continuation.resume(FeatureResult.Stopped)
         tell(buildJsonObject { put("app_cancelled", buildJsonObject { put("request", request) }) })
+    }
+
+    /** Close retired calls before publishing app results or a new account. A call registered
+     * after this snapshot checks its own registration before trying to connect. */
+    private fun cancelRetiredAsks(calls: Map<JsonPrimitive, Call>) {
+        if (calls.isEmpty()) return
+        if (stopped.get()) {
+            calls.values.forEach(Call::cancel)
+            return
+        }
+        // Only a request made with a session's authority belongs to the retired account.
+        // Core can stop waiting for an anonymous hello while its socket is still reading.
+        val accountCalls = calls.filterValues { it.request().header("Authorization") != null }
+        if (accountCalls.isEmpty()) return
+        Core.nexusRetiredAsks(machine, accountCalls.keys).forEach { accountCalls[it]?.cancel() }
     }
 
     /** A feature scope is usable only once the kept session and the journal agree with core. */
@@ -751,9 +768,8 @@ class Nexus internal constructor(
     }
 
     /**
-     * Lets it go: returns at once. **The machine is stopped** (`{"stop":{}}`: nothing asked for
-     * is acted on afterwards) and its place in the library released; what it is asking is
-     * cancelled, its threads ended, and whatever it still brings back dropped.
+     * Stops admitting requests and closes the account and its live line. The machine processes
+     * `{"stop":{}}` and releases its place in the library. Its outstanding requests are cancelled.
      */
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
@@ -780,7 +796,7 @@ class Nexus internal constructor(
                     }
                 }.get(STOP_SECONDS, TimeUnit.SECONDS)
             }
-            quiet { inFlight.values.forEach { it.cancel() } }
+            quiet { cancelRetiredAsks(HashMap(inFlight)) }
             quiet { http?.connectionPool?.evictAll() }
             quiet { worker.shutdownNow() }
             quiet { calls.shutdownNow() }
@@ -827,7 +843,11 @@ class Nexus internal constructor(
         if (criticalKeepFailed && !signOut) return
         accountCallForTests?.invoke(envelope)
         linkReduction {
-            val out = Core.nexusCall(buildJsonObject { put("machine", machine); put("call", envelope); put("offline_here", offlineNow()) })
+            val out = Core.nexusCall(buildJsonObject {
+                put("machine", machine)
+                put("call", envelope)
+                put("offline_here", offlineNow())
+            })
             phoneLink?.ingress(out)
             applyOut(out, atStart, signOut)
         }
@@ -849,6 +869,7 @@ class Nexus internal constructor(
             lastFailure = IllegalStateException("The shared machine refused an event.")
             return
         }
+        if (inFlight.isNotEmpty()) cancelRetiredAsks(HashMap(inFlight))
         // The account output owns a full wake replacement. Omission means that the
         // preceding deadline is no longer due, including on a phone without a live driver.
         val lineWire = out["line"] as? JsonObject ?: emptyLine
@@ -927,29 +948,42 @@ class Nexus internal constructor(
         }
     }
 
-    /** **Whether the machine still waits for the answer to this ask**: asked on its own thread
-     *  at the send itself (the request's connection made, nothing written yet), and the ask
-     *  dropped unsent if not (C10's contract). Offline switched on or off and not yet told is
-     *  told first, so the answer is never one from before it. */
-    private fun waitsFor(id: JsonPrimitive, request: Long?): Boolean = try {
-        worker.submit<Boolean> {
-            if (machine == 0L || stopped.get() || criticalKeepFailed) return@submit false
+    private data class PreparedHttpWrite(val machine: Long, val feature: FeatureFlight?)
+
+    /** Publish any offline or resume change before the transport reaches its header write. */
+    private fun prepareHttpWrite(request: Long?): PreparedHttpWrite? = try {
+        worker.submit<PreparedHttpWrite?> {
+            if (machine == 0L || stopped.get() || criticalKeepFailed) return@submit null
             checkResume()
-            if (criticalKeepFailed) return@submit false
-            val offlineNow = offlineNow()
-            if (offlineNow != toldOffline) tellOffline(offlineNow)
-            if (request != null) {
-                val flight = features[request] ?: return@submit false
-                if (!flight.continuation.isActive || !flight.allowed() || !canUseFeature(flight.scope)) return@submit false
-            }
-            val check = buildJsonObject {
-                put("waits_for", buildJsonObject { put("ask", id); put("at_ms", lineNow()) })
-            }
-            accountCallForTests?.invoke(check)
-            (Core.nexusCall(buildJsonObject { put("machine", machine); put("call", check) })["waits"] as? JsonPrimitive)?.booleanOrNull == true
+            if (criticalKeepFailed) return@submit null
+            val offline = offlineNow()
+            if (offline != toldOffline) tellOffline(offline)
+            if (offline) return@submit null
+            val feature = if (request == null) null else features[request] ?: return@submit null
+            if (feature != null && (!feature.continuation.isActive || !feature.allowed() || !canUseFeature(feature.scope))) return@submit null
+            PreparedHttpWrite(machine, feature)
         }.get()
-    } catch (e: Exception) {
-        false
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Sample the registered ask immediately before OkHttp starts writing its headers. */
+    private fun mayWriteHttp(prepared: PreparedHttpWrite, id: JsonPrimitive): Boolean {
+        if (machine != prepared.machine || stopped.get() || criticalKeepFailed || offlineNow()) return false
+        val feature = prepared.feature
+        if (feature != null && (!feature.continuation.isActive || !feature.allowed() ||
+            featureSession.value?.scope != feature.scope)) return false
+        val check = buildJsonObject {
+            put("waits_for", buildJsonObject { put("ask", id); put("at_ms", elapsed()) })
+        }
+        accountCallForTests?.invoke(check)
+        return try {
+            val answer = Core.nexusCall(buildJsonObject { put("machine", prepared.machine); put("call", check) })
+            !stopped.get() && !criticalKeepFailed && (answer["waits"] as? JsonPrimitive)?.booleanOrNull == true
+        } catch (closed: CoreException) {
+            if (!stopped.get()) throw closed
+            false
+        }
     }
 
     private fun given(): JsonObject {
@@ -1245,11 +1279,16 @@ class Nexus internal constructor(
         val most = (ask["max_body"] as? JsonPrimitive)?.longOrNull ?: 4096L
         val client = backendHttp()
         calling.incrementAndGet()
-        val key = id.content
+        var prepared: PreparedHttpWrite? = null
         val sent = try {
             exchange(
                 client, url, post, authorization, body, userAgent, within, most, reading,
-                stillWanted = { waitsFor(id, request) },
+                stillWanted = {
+                    prepared = prepareHttpWrite(request)
+                    if (prepared != null) afterHttpPreparedForTests?.invoke(url.encodedPath)
+                    prepared != null
+                },
+                mayWrite = { prepared?.let { mayWriteHttp(it, id) } == true },
                 diagnosticsOff = { recording?.diagnostics?.explicitlyOff == true },
                 clock = clock.takeIf { request != null },
                 heardBackend = { stamp ->
@@ -1258,11 +1297,11 @@ class Nexus internal constructor(
                     })
                 },
             ) { call ->
-                inFlight[key] = call
-                if (stopped.get()) call.cancel()
+                inFlight[id] = call
+                cancelRetiredAsks(mapOf(id to call))
             }
         } finally {
-            inFlight.remove(key)
+            inFlight.remove(id)
             calling.decrementAndGet()
             body.fill(0)
         }

@@ -148,6 +148,8 @@ internal class PhoneLink(
 
     private val volumeUpdates = Channel<VolumeFeedback>(Channel.CONFLATED)
     val volumeFeedback = volumeUpdates.receiveAsFlow()
+    private enum class VolumeEnd { APPLIED, COALESCED, OBSOLETE, REPORTED, REFUSED, EXPIRED, UNKNOWN, UNKNOWN_REPORTED }
+
     private val pendingVolumeKeys = ConcurrentHashMap.newKeySet<String>()
 
     private class Mark(val plan: LinkSide.MarkPlan, val valid: AtomicBoolean) {
@@ -240,12 +242,12 @@ internal class PhoneLink(
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    turn.volumeKey?.let { volumeEnded(it, "unknown") }
+                    turn.volumeKey?.let { volumeEnded(it, VolumeEnd.UNKNOWN)?.let(speak) }
                     if (turn.appTransport) speak(heldTransportWords(null))
                     failed(current, line)
                     null
                 } catch (_: LinkageError) {
-                    turn.volumeKey?.let { volumeEnded(it, "unknown") }
+                    turn.volumeKey?.let { volumeEnded(it, VolumeEnd.UNKNOWN)?.let(speak) }
                     if (turn.appTransport) speak(heldTransportWords(null))
                     failed(current, line)
                     null
@@ -369,7 +371,7 @@ internal class PhoneLink(
             lineAway = false
             fence.incrementAndGet()
         }
-        pendingVolumeKeys.forEach { volumeEnded(it, "unknown") }
+        pendingVolumeKeys.mapNotNull { volumeEnded(it, VolumeEnd.UNKNOWN) }.toSet().forEach(speak)
         refusalScope = null
         detaching.set(null)
         shown.value = null
@@ -658,13 +660,19 @@ internal class PhoneLink(
     }
 
     private fun volumeTurnDiscarded(key: String) {
-        if (volumeEnded(key, "discarded")) speak("Couldn't change the other device's volume.")
+        volumeEnded(key, VolumeEnd.OBSOLETE)?.let(speak)
     }
 
-    private fun volumeEnded(key: String, result: String): Boolean {
-        if (!pendingVolumeKeys.remove(key)) return false
-        LinkTrace.stamp("volume key $key $result")
-        return true
+    private fun volumeEnded(key: String, result: VolumeEnd): String? {
+        if (!pendingVolumeKeys.remove(key)) return null
+        LinkTrace.stamp("volume key $key ${result.name.lowercase()}")
+        return when (result) {
+            VolumeEnd.OBSOLETE, VolumeEnd.REFUSED -> "Couldn't change the other device's volume."
+            VolumeEnd.UNKNOWN -> "Couldn't confirm the other device's volume."
+            VolumeEnd.APPLIED, VolumeEnd.COALESCED, VolumeEnd.REPORTED, VolumeEnd.UNKNOWN_REPORTED -> null
+            // The bridge reports expired keys together, once for the run.
+            VolumeEnd.EXPIRED -> null
+        }
     }
 
     fun queueViewChanged() {
@@ -968,20 +976,21 @@ internal class PhoneLink(
         val out = nativeTurn(input, port)
         val effects = (out["effects"] as? JsonArray).orEmpty()
         // Terminal results survive a discarded view or a fault on the same turn.
-        var discardedVolume = false
+        val volumeWords = linkedSetOf<String>()
         for (value in effects) {
             val result = (value as? JsonObject)?.obj("volume_step_ended") ?: continue
             val key = result.text("key") ?: continue
-            val outcome = result.text("result") ?: continue
-            if (volumeEnded(key, outcome) && outcome == "discarded") discardedVolume = true
+            val name = result.text("result")
+            val outcome = VolumeEnd.entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: VolumeEnd.UNKNOWN
+            volumeEnded(key, outcome)?.let(volumeWords::add)
         }
         // The bridge ran (no ingress fault): it has taken the events, whatever follows.
         val ran = out["ingress_fault"] != JsonPrimitive(true)
-        if (!ran && turn.volumeKey?.let { volumeEnded(it, "discarded") } == true) discardedVolume = true
-        if (discardedVolume) speak("Couldn't change the other device's volume.")
+        if (!ran) turn.volumeKey?.let { volumeEnded(it, VolumeEnd.OBSOLETE)?.let(volumeWords::add) }
         if (effects.any { (it as? JsonObject)?.get("volume_keys_expired") != null }) {
-            speak("Some volume keys timed out before reaching the other device.")
+            volumeWords.add("Some volume keys timed out before reaching the other device.")
         }
+        volumeWords.forEach(speak)
         // (And on a retirement the bridge ran, with or without the player: what is kept is the
         // retired account's, and is never told under the next. Round 5, LATER 3a.)
         if (ran && (capture != null || forgetting)) pendingEvents.clear()
