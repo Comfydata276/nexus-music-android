@@ -26,6 +26,8 @@ pub(crate) enum Ingress {
     Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
+    /// The phone's socket closed before the account worker could mark its Cancel.
+    SocketLost { line: LineId, at_ms: u64 },
     /// One-host mode only: what the line hands up for the rule (C21's `HostLineEffect`).
     Host(Heard),
 }
@@ -155,6 +157,19 @@ impl Inbox {
 
     pub(crate) fn new(one_host: bool) -> Self {
         Self { one_host, ..Self::default() }
+    }
+
+    pub(crate) fn socket_lost(&mut self, line: LineId, at_ms: u64) -> bool {
+        if !self.one_host {
+            return false;
+        }
+        if self.marked.len() >= Self::CAPACITY {
+            self.marked.clear();
+            self.fault = true;
+        } else {
+            self.marked.push_back(Ingress::SocketLost { line, at_ms });
+        }
+        true
     }
 
     /// The effect names that wake the player worker.

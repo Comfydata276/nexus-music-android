@@ -234,7 +234,11 @@ class PlayerConnection(
         again.wanted()
         if (future != null) return
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-        val pending = MediaController.Builder(context, token).setListener(listener).buildAsync()
+        val builder = MediaController.Builder(context, token).setListener(listener)
+        if (phoneLink?.oneHost == true) builder.setConnectionHints(Bundle().apply {
+            putBoolean(AppCommands.SCREEN_TRANSPORT, true)
+        })
+        val pending = builder.buildAsync()
         future = pending
         pending.addListener({
             val connected = runCatching { pending.get() }.getOrNull()
@@ -504,6 +508,13 @@ class PlayerConnection(
     }
 
     fun playPause() {
+        val link = phoneLink
+        if (link?.oneHost == true) {
+            val place = Choices.take()
+            val here = { ownPlayPause(place) }
+            if (!link.control(JsonPrimitive("toggle"), local = here)) here()
+            return
+        }
         if (linkedControl(JsonPrimitive("toggle"))) return
         // Resuming (or pausing) takes its place at the tap (order of choices): a lookup still
         // out for something chosen before it gives way to it. Arriving, it takes no other.
@@ -530,7 +541,13 @@ class PlayerConnection(
     fun pauseOwn() = withController { it.pause() }
 
     /** Play or pause on this phone's own player, whatever the screens are showing. */
-    fun ownPlayPause() = withReservedPlay { c ->
+    fun ownPlayPause() = ownPlayPause(place = null)
+
+    private fun ownPlayPause(place: Long?) = withReservedPlay { c ->
+        if (place != null && (!c.isCommandAvailable(Player.COMMAND_PLAY_PAUSE) || !Choices.carryPlayPauseTap(place))) {
+            phoneLink?.appTransportChanged()
+            return@withReservedPlay null
+        }
         if (c.isPlaying || (c.playWhenReady && c.playbackState == Player.STATE_BUFFERING)) {
             c.pause()
             null
@@ -546,18 +563,11 @@ class PlayerConnection(
         return controller.sendCustomCommand(AppCommands.PLAY_SENT, Bundle.EMPTY)
     }
 
-    fun next() {
-        if (linkedControl(JsonPrimitive("next"))) return
-        withController { it.seekToNext() }
-    }
+    fun next() = transport(JsonPrimitive("next")) { withController { it.seekToNext() } }
 
-    fun previous() {
-        if (linkedControl(JsonPrimitive("previous"))) return
-        withController { it.seekToPrevious() }
-    }
+    fun previous() = transport(JsonPrimitive("previous")) { withController { it.seekToPrevious() } }
 
-    fun seek(positionMs: Long) {
-        if (linkedControl(PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0)))) return
+    fun seek(positionMs: Long) = transport(PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0))) {
         withController {
             it.seekTo(positionMs)
             // The place the player holds, never the place that was asked for: a seek the
@@ -568,14 +578,12 @@ class PlayerConnection(
         }
     }
 
-    fun setShuffle(on: Boolean) {
-        if (linkedControl(JsonPrimitive("shuffle"))) return
-        withController { it.shuffleModeEnabled = on }
-    }
+    fun setShuffle(on: Boolean) = transport(JsonPrimitive("shuffle")) { withController { it.shuffleModeEnabled = on } }
 
-    fun setRepeat(mode: Int) {
-        if (linkedControl(JsonPrimitive("repeat"))) return
-        withController { it.repeatMode = QueuePlayer.exoRepeat(mode) }
+    fun setRepeat(mode: Int) = transport(JsonPrimitive("repeat")) { withController { it.repeatMode = QueuePlayer.exoRepeat(mode) } }
+
+    private fun transport(press: JsonElement, here: () -> Unit) {
+        if (phoneLink?.control(press, local = here) != true) here()
     }
 
     /** Off, the whole queue, one song, and round again: the repeat button. */

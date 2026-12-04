@@ -408,6 +408,13 @@ object Core {
     internal fun nexusLink(input: JsonObject, port: Any): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer()) { nexusLink(it, port) }
 
+    internal fun nexusLinkSocketLost(machine: Long, line: JsonObject, at: Long): Boolean =
+        acrossPrivately(buildJsonObject {
+            put("machine", machine)
+            put("line", line)
+            put("at_ms", at)
+        }, JsonObject.serializer(), Boolean.serializer(), ::nexusLinkSocketLost)
+
     /** Read the current account's peer authority while player apply excludes account reductions. */
     internal fun nexusLinkPeerAllowed(machine: Long, peer: JsonObject, at: Long): Boolean =
         acrossPrivately(buildJsonObject {
@@ -948,6 +955,7 @@ object Core {
     @JvmStatic private external fun nexusRecordingNotice(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusForm(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?
+    @JvmStatic private external fun nexusLinkSocketLost(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLinkPeerAllowed(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusSharing(input: ByteArray): ByteArray?

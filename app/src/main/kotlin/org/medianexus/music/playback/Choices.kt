@@ -34,6 +34,13 @@ object Choices {
         return take()
     }
 
+    /** The app's routed control has reached its own controller, at its original choice. */
+    fun carryPlayPauseTap(place: Long): Boolean {
+        if (!stands(place)) return false
+        tapsOnTheWay.incrementAndGet()
+        return true
+    }
+
     /** Play or Pause from the app's screens has reached the player: whether it was a tap
      *  whose place was taken at the tap ([tapPlayPause]). One that wasn't takes its place now. */
     fun arrivedFromTap(): Boolean = tapsOnTheWay.getAndUpdate { if (it > 0) it - 1 else 0 } > 0

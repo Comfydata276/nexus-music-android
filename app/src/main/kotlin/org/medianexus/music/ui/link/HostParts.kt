@@ -239,10 +239,21 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
     ) {
         if (signedInAs.isNotEmpty()) item(key = "account") { SignedInAs(signedInAs) }
         val top = host.playingOn ?: thisPhone.takeIf { host.shown == HostUi.Shown.HERE }
-        if (top != null) {
+        if (host.reconnecting && top == null) {
+            item(key = "held") {
+                BasicText(
+                    host.reconnectingWords(),
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp).semantics {
+                        heading()
+                        liveRegion = LiveRegionMode.Polite
+                    },
+                    style = Theme.type.heading.copy(color = colors.muted),
+                )
+            }
+        } else if (top != null) {
             item(key = "h-playing") { GroupHeading(stringResource(R.string.host_playing_on)) }
             item(key = "playing") {
-                val row = if (host.reconnecting) top.copy(about = stringResource(R.string.host_reconnecting)) else top
+                val row = if (host.reconnecting) top.copy(about = host.reconnectingWords()) else top
                 HostDeviceRow(row, current = true, moving = false, dim = host.dim, onChoose = {})
             }
         } else if (host.nothingPlaying.isNotEmpty()) {
@@ -254,7 +265,10 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
             }
         }
         val playOn = listOfNotNull(thisPhone.takeIf { host.shown != HostUi.Shown.HERE }) + host.playOn
-        item(key = "h-play-on") { GroupHeading(stringResource(R.string.host_play_on), rule = top != null || host.nothingPlaying.isNotEmpty()) }
+        item(key = "h-play-on") {
+            GroupHeading(stringResource(R.string.host_play_on),
+                rule = top != null || host.reconnecting || host.nothingPlaying.isNotEmpty())
+        }
         items(playOn, key = { "p${it.key}" }) { row ->
             HostDeviceRow(row, current = false, moving = host.moving == row.key, dim = false, onChoose = { onChoose(row.key) })
         }

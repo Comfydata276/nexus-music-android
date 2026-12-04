@@ -112,6 +112,7 @@ internal class PhoneLink(
         /** One-host mode: the state owed to the line (core's `LineReport`). */
         val report: (JsonObject) -> Unit = {},
         val otherHost: (ULong) -> Unit = {},
+        val socketLost: (JsonObject, Long) -> Unit = { _, _ -> },
     )
 
     private data class Turn(
@@ -124,6 +125,8 @@ internal class PhoneLink(
         val allowed: () -> Boolean = { true },
         val continuation: ContinuePress? = null,
         val volumeKey: String? = null,
+        val appTransport: Boolean = false,
+        val localTransport: (() -> Unit)? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
         val then: Owner? = null,
@@ -210,6 +213,7 @@ internal class PhoneLink(
                 val current = door
                 if (current == null || turn.door != null && turn.door !== current) {
                     turn.volumeKey?.let(::volumeTurnDiscarded)
+                    if (turn.appTransport) speak(heldTransportWords(null))
                     turn.then?.let { owner = it.person }
                     turn.continuation?.result?.complete(ContinueResult.CANCELLED)
                     turn.stamp?.let { stamp ->
@@ -236,10 +240,12 @@ internal class PhoneLink(
                     throw cancelled
                 } catch (_: Exception) {
                     turn.volumeKey?.let { volumeEnded(it, "unknown") }
+                    if (turn.appTransport) speak(heldTransportWords(null))
                     failed(current, line)
                     null
                 } catch (_: LinkageError) {
                     turn.volumeKey?.let { volumeEnded(it, "unknown") }
+                    if (turn.appTransport) speak(heldTransportWords(null))
                     failed(current, line)
                     null
                 } finally {
@@ -303,9 +309,10 @@ internal class PhoneLink(
     fun open(
         machine: Long, send: (JsonObject) -> Unit, fault: (JsonObject) -> Unit,
         report: (JsonObject) -> Unit = {}, otherHost: (ULong) -> Unit = {},
+        socketLost: (JsonObject, Long) -> Unit = { _, _ -> },
     ) {
         synchronized(playerApply) {
-            door = Door(machine, send, fault, report, otherHost)
+            door = Door(machine, send, fault, report, otherHost, socketLost)
             detaching.set(null)
             authority = null
             lineAway = false
@@ -406,9 +413,11 @@ internal class PhoneLink(
 
     /** A terminal socket callback can precede C12's turn while the journal is kept. */
     fun transportLost(line: JsonObject) {
+        val at = if (oneHost) clock() else 0L
         synchronized(playerApply) {
             retired.set(line)
             if (authority?.line != line) return
+            if (oneHost) door?.socketLost?.invoke(line, at)
             authority = null
             lineAway = oneHost
             fence.incrementAndGet()
@@ -578,13 +587,32 @@ internal class PhoneLink(
         }
     }
 
-    /** The rendered view can remain dimmed. App presses resume locally as soon as
-     * C12 observes that the corresponding place has left. */
-    fun control(press: JsonElement, captured: Long? = null): Boolean {
+    /** One-host controls go to the link turn regardless of the currently painted host. */
+    fun control(press: JsonElement, captured: Long? = null, local: (() -> Unit)? = null): Boolean {
         // Projection is already local while the screens are still showing the old host.
         if (inCar && captured == null) return false
-        if (oneHost && hostUi.value?.reconnecting == true) {
-            heldTransportPressed()
+        if (oneHost) {
+            val current = synchronized(playerApply) {
+                // With neither an admitted line nor a line that could have left a hold,
+                // the app's own player takes this unbound press immediately.
+                door?.takeIf { wanted() && (captured != null || authority != null || lineAway) }
+            }
+            if (current == null) {
+                if (captured != null) speak(heldTransportWords(null))
+                return captured != null
+            }
+            val account = owner
+            val session = refusalScope
+            val event = effect("press") {
+                captured?.let { put("view", it) }
+                put("origin", "app")
+                put("input", buildJsonObject { put("control", press) })
+            }
+            val allowed = { owner == account && wanted() &&
+                (session == null || refusalScope?.sameSession(session) == true) }
+            if (!enqueue(Turn(event, door = current, allowed = allowed, appTransport = true, localTransport = local))) {
+                speak(heldTransportWords(null))
+            }
             return true
         }
         val current = shown.value
@@ -803,24 +831,11 @@ internal class PhoneLink(
 
     /** One-host mode: core shows another device as the host (followed or held), so the app's
      * own presses are not this phone's to play. */
-    private fun hostShown() = hostUi.value?.shown.let { it == HostUi.Shown.THERE || it == HostUi.Shown.HELD }
-
     /** One-host mode: the view is held (the host away, or this phone's line down): the queue
      * is not edited from here (the lead's ruling for stage A). */
     fun heldView(): Boolean = oneHost && hostUi.value?.dim == true
 
-    private fun heldTransportPressed() {
-        if (!oneHost || !wanted()) return
-        val name = hostUi.value?.takeIf { it.reconnecting }?.hostName
-        speak(heldTransportWords(name))
-    }
-
     private fun remoteAction(event: JsonElement): Boolean {
-        if (oneHost && hostShown()) {
-            // Consumed even if the press cannot be sent now: core resolves it, never this player.
-            post(event)
-            return true
-        }
         if (target() == null) {
             if (shown.value?.steering != null) detachLocal()
             return false
@@ -998,9 +1013,13 @@ internal class PhoneLink(
         // One-host mode: a turn without the player (the line away) has seen no choice; the last
         // one stands, so a press made meanwhile is told on the first turn with the player.
         lastChoice = port.appliedChoice ?: choice ?: lastChoice?.takeIf { oneHost }
-        if (this.door !== door) return null
+        if (this.door !== door) {
+            if (turn.appTransport) speak(heldTransportWords(null))
+            return null
+        }
         var said = false
         var offerStart: (() -> Unit)? = null
+        var transportResult: JsonObject? = null
         for (value in effects) {
             val effect = value as? JsonObject ?: continue
             if (effect["takeover_fallback"] == JsonPrimitive(true)) {
@@ -1008,6 +1027,7 @@ internal class PhoneLink(
                 noteFallback()
             }
             effect.obj("send")?.let(door.send)
+            if (turn.appTransport && "app_transport" in effect) transportResult = effect
             effect.obj("host_report")?.let { report ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "report $report")
                 door.report(report)
@@ -1155,6 +1175,22 @@ internal class PhoneLink(
             else out.obj("snapshot")?.let { settings.value = it.obj("host")?.text("settings").orEmpty() }
         }
         offerStart?.invoke()
+        if (turn.appTransport) {
+            when {
+                event != turn.event || transportResult?.text("app_transport") == "changed" -> speak(heldTransportWords(null))
+                transportResult?.text("app_transport") == "held" -> {
+                    val name = transportResult?.text("host_name") ?: out.obj("snapshot")?.obj("host")?.text("host_name")
+                    speak(heldTransportWords(name.orEmpty()))
+                }
+                transportResult?.text("app_transport") == "here" -> {
+                    val local = turn.localTransport
+                    withContext(Dispatchers.Main.immediate) {
+                        if (local != null && this@PhoneLink.door === door && turn.allowed()) local()
+                        else speak(heldTransportWords(null))
+                    }
+                }
+            }
+        }
         val linkWake = out["next_ms"]?.jsonPrimitive?.longOrNull
         val startDeadline = capture?.steer?.state?.deadline?.takeIf { it > sampledAt }
         return listOfNotNull(linkWake, startDeadline).minOrNull()
@@ -1285,6 +1321,8 @@ internal class PhoneLink(
         val byte = it.toInt() and 255
         "${HEX[byte shr 4]}${HEX[byte and 15]}"
     }
+
+    internal fun appTransportChanged() = speak(heldTransportWords(null))
 
     companion object {
         /** How long a tapped row shows it is moving before core's own view says. */

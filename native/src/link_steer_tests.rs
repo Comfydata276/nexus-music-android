@@ -483,6 +483,34 @@ fn a_judged_peer_pause_names_its_line_at_the_player() {
     assert_eq!(LiveAnswer::read(&reply), Some(LiveAnswer::Done));
 }
 
+#[test]
+fn an_app_transport_press_advances_the_held_deadline_before_routing() {
+    use nexus_core::link::host::Heard;
+
+    let mut rig = Rig::new(Some(7));
+    rig.turn(100, Event::Ingress, stopped(), &no_command, &|| None);
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: LINE,
+        word: line::Word {
+            n: 1, device: Some(rig.den.device), act: Act::new(77), away: false, car: false, seen: 0,
+        },
+    }));
+    let there = rig.turn(200, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(there.snapshot["host"]["shown"]["there"]["device"], rig.den.device.get());
+    assert!(crate::client::link_socket_lost(rig.machine, LINE, 300));
+    test_push_ingress(rig.machine, Ingress::Cancel { line: LINE });
+    let held = rig.turn(800, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(held.snapshot["host"]["shown"]["held"]["device"], rig.den.device.get());
+
+    let press = || Event::Press { view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Toggle) };
+    let before_expiry = rig.turn(10_299, press(), stopped(), &no_command, &|| None);
+    let at_expiry = rig.turn(10_300, press(), stopped(), &no_command, &|| None);
+    assert!(at_expiry.effects.iter().any(|e| e["app_transport"] == "here"),
+        "the app's Play must take the local route at the deadline without an earlier tick");
+    assert!(before_expiry.effects.iter().any(|e| e["app_transport"] == "held"));
+    assert!(!sends(&at_expiry).any(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
+}
+
 fn volume_rig() -> (Rig, u64, LiveState, ToPeer) {
     let mut rig = Rig::new(None);
     rig.ask(1, LiveAsk::Look(Want::Brief));

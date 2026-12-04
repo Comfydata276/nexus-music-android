@@ -3026,7 +3026,11 @@ class PlaybackService : MediaLibraryService() {
             }
             // Play or Pause tapped on the app's own screens took its place at the tap; carried
             // out now (straight after this, on this thread), it takes no other.
-            if (caller == Caller.OWN_INTERFACE && playerCommand == Player.COMMAND_PLAY_PAUSE && Choices.arrivedFromTap()) {
+            val screenTransport = !BuildConfig.NEXUS_ONE_HOST ||
+                controller.connectionHints.getBoolean(AppCommands.SCREEN_TRANSPORT)
+            if (caller == Caller.OWN_INTERFACE && playerCommand == Player.COMMAND_PLAY_PAUSE &&
+                screenTransport && Choices.arrivedFromTap()
+            ) {
                 player.placeTakenAtTap = true
                 main.post { player.placeTakenAtTap = false }
             }

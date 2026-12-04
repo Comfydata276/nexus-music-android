@@ -1,10 +1,13 @@
 package org.medianexus.music.nexus
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -145,7 +148,9 @@ class PhoneLinkOneHostTest {
                     else -> JsonPrimitive("nobody")
                 }
                 buildJsonObject {
-                    put("effects", JsonArray(emptyList()))
+                    val press = (input["event"] as? JsonObject)?.get("press")
+                    val result = if (held && press != null) buildJsonObject { put("app_transport", "held") } else null
+                    put("effects", JsonArray(listOfNotNull(result)))
                     put("snapshot", buildJsonObject {
                         put("host", JsonObject(view.jsonObject + mapOf("shown" to shown, "dim" to JsonPrimitive(held))))
                     })
@@ -172,7 +177,7 @@ class PhoneLinkOneHostTest {
         assertTrue(link.control(JsonPrimitive("toggle")))
         runCurrent()
         assertEquals(listOf("Waiting to reconnect to Den. Try again shortly."), words)
-        assertEquals(beforePress, inputs.size)
+        assertEquals(beforePress + 1, inputs.size)
 
         advanceTimeBy(6_999)
         runCurrent()
@@ -180,7 +185,68 @@ class PhoneLinkOneHostTest {
         advanceTimeBy(1)
         runCurrent()
         assertEquals(HostUi.Shown.NOBODY, link.host.value?.shown)
-        assertFalse(link.control(JsonPrimitive("toggle")))
+    }
+
+    @Test
+    fun aPressQueuedBeforeHeldGetsTheWordsFromItsOwnTurn() = transportAcrossAChange("loss")
+
+    @Test
+    fun aPressBeforeTheDeadlineWakeUsesTheCurrentClock() = transportAcrossAChange("deadline")
+
+    @Test
+    fun aSeekOnTheOldRailGetsTheWordsFromItsOwnTurn() =
+        transportAcrossAChange("loss", PhoneLink.press("seek", JsonPrimitive(53)), captured = 4)
+
+    private fun transportAcrossAChange(change: String, press: JsonElement = JsonPrimitive("toggle"),
+        captured: Long? = null,
+    ) = runTest {
+        val words = mutableListOf<String>()
+        val presses = mutableListOf<JsonObject>()
+        var now = 0L
+        var lost = false
+        val link = PhoneLink(backgroundScope, { true }, { words += it }, { emptyMap() },
+            clock = { now }, dispatcher = StandardTestDispatcher(testScheduler), oneHost = true,
+            nativeTurn = { input, _ ->
+                val held = lost && now < 10_000
+                val press = (input["event"] as? JsonObject)?.get("press")
+                if (press != null) presses += input
+                val shown = if (held) Json.parseToJsonElement("""{"held":{"device":2}}""")
+                    else if (lost) JsonPrimitive("nobody") else view.jsonObject.getValue("shown")
+                buildJsonObject {
+                    put("effects", JsonArray(if (press == null) emptyList() else listOf(
+                        buildJsonObject { put("app_transport", if (held) "held" else "here") },
+                    )))
+                    put("snapshot", buildJsonObject {
+                        put("host", JsonObject(view.jsonObject + mapOf("shown" to shown, "dim" to JsonPrimitive(held))))
+                    })
+                    if (held) put("next_ms", 10_000)
+                }
+            })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        assertEquals(HostUi.Shown.THERE, link.host.value?.shown)
+
+        lost = true
+        link.transportLost(Json.parseToJsonElement(line).jsonObject)
+        if (change != "loss") {
+            runCurrent()
+            assertEquals(HostUi.Shown.HELD, link.host.value?.shown)
+        }
+        if (change == "deadline") now = 10_001
+
+        var playedHere = 0
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            assertTrue(link.control(press, captured) { playedHere++ })
+            assertTrue(words.isEmpty())
+            runCurrent()
+        } finally {
+            Dispatchers.resetMain()
+        }
+        assertEquals("the tap must reach the link turn", 1, presses.size)
+        assertEquals(if (change == "deadline") 1 else 0, playedHere)
+        assertEquals(if (change == "loss") listOf("Waiting to reconnect to Den. Try again shortly.") else emptyList(), words)
     }
 
     @Test

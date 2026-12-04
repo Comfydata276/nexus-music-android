@@ -464,7 +464,7 @@ internal fun BigPlay(playing: Boolean, enabled: Boolean, dimmed: Boolean = false
  *  afresh, and nothing is sent. The time shown while dragging goes whenever the drag ends,
  *  however it ends. */
 @Composable
-private fun SeekBar(remote: Steered?, held: Boolean = false) {
+internal fun SeekBar(remote: Steered?, held: Boolean = false) {
     val player = LocalUi.current.player
     val colors = Theme.colors
     val localPosition by player.position.collectAsStateWithLifecycle()
@@ -490,7 +490,7 @@ private fun SeekBar(remote: Steered?, held: Boolean = false) {
                     val handle = captured ?: remote?.handle
                     captured = null
                     drag.end(place, if (remote != null) entry else player.entry.value)?.let {
-                        if (duration > 0) {
+                        if (duration > 0 || held) {
                             if (handle != null) player.linkedControl(PhoneLink.press("seek", JsonPrimitive(it * duration / 1_000.0)), handle)
                             else player.seek((it * duration).toLong())
                         }
@@ -500,7 +500,8 @@ private fun SeekBar(remote: Steered?, held: Boolean = false) {
                     captured = null
                     drag.cancel()
                 },
-                enabled = duration > 0 && remote?.stale != true && !held,
+                enabled = held || duration > 0 && remote?.stale != true,
+                dimmed = held,
             )
             Row(Modifier.fillMaxWidth()) {
                 BasicText(clock((shown / 1000).toInt()), style = Theme.type.caption.copy(color = colors.muted))

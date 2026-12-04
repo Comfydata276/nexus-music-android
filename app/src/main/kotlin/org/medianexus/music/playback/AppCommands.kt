@@ -38,6 +38,7 @@ object AppCommands {
 
     const val CLEAR_REVISION = "clear_revision"
     const val CLEAR_ENTRY = "clear_entry"
+    internal const val SCREEN_TRANSPORT = "nexus_screen_transport"
 
     /** The segment the screen described still belongs to this queue and playing occurrence. */
     internal fun clearMatches(queue: Queue, args: Bundle): Boolean =

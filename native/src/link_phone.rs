@@ -1065,15 +1065,8 @@ impl Phone {
                         }
                     },
                     Ingress::Delivery { line, reply } => self.device.delivery_on_turn(line, reply, &turn),
-                    Ingress::Cancel { line } => {
-                        if self.incoming_mark.is_some_and(|(key, _)| key.line == line) {
-                            self.incoming_mark = None;
-                        }
-                        if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
-                            self.place_kinds = None;
-                        }
-                        self.device.close(line, now_ms)
-                    }
+                    Ingress::Cancel { line } => self.close_player_line(line, now_ms),
+                    Ingress::SocketLost { line, at_ms } => self.close_player_line(line, at_ms.min(now_ms)),
                     Ingress::Host(heard) => {
                         let previous = self.device.host_rule().map(|rule| rule.authority());
                         self.device.host_heard(heard, now_ms);
@@ -1142,7 +1135,11 @@ impl Phone {
                     });
                 }
                 presentation.set(steer && finishing_work);
-                let acted = self.act(event, nonces.next(), &mut turn);
+                let acted = match event {
+                    Event::Press { origin: PhoneOrigin::App, input: PhoneInput::Control(press), view } if !steer =>
+                        self.app_host_transport(press, view, nonces.next(), &mut turn, &mut staged),
+                    other => self.act(other, nonces.next(), &mut turn),
+                };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
                         LiveEffect::WriteMark(request) => Some(request.key()),
@@ -1680,6 +1677,54 @@ impl Phone {
             && !moving.cancelled
         {
             self.continue_result = Some((moving.press, "declined"));
+        }
+    }
+
+    fn close_player_line(&mut self, line: LineId, at_ms: u64) -> Vec<LiveEffect> {
+        if self.incoming_mark.is_some_and(|(key, _)| key.line == line) {
+            self.incoming_mark = None;
+        }
+        if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
+            self.place_kinds = None;
+        }
+        self.device.close(line, at_ms)
+    }
+
+    fn app_host_transport(&mut self, press: Press, view: Option<u64>, nonce: Option<Nonce>,
+        turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
+    ) -> Vec<LiveEffect> {
+        if self.device.host_rule().and_then(|rule| rule.held_view_deadline()).is_some_and(|at| turn.now_ms >= at) {
+            self.device.host_tick(turn.now_ms);
+        }
+        let offer = self.host.as_ref().is_some_and(|side| side.offer_taken
+            .is_some_and(|taken| turn.now_ms <= taken.saturating_add(OFFER_TAKEN_MS)));
+        let route = if offer { Route::Here } else { self.device.host_route(HostPressed::Transport).unwrap_or(Route::Here) };
+        match route {
+            Route::Here => {
+                // A tap made on another device's queue must never edit the phone's queue.
+                staged.push(json!({"app_transport": if view.is_some() { "changed" } else { "here" }}));
+                Vec::new()
+            }
+            Route::Disabled => {
+                let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
+                staged.push(json!({"app_transport": "held", "host_name": name}));
+                Vec::new()
+            }
+            Route::Host(_) => {
+                let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
+                if let Some(handle) = view {
+                    return match self.views.get(handle) {
+                        Some(capture) => self.device.press_on_player(Some(capture), press, nonce, turn),
+                        None => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
+                    };
+                }
+                if matches!(press, Press::Seek(_)) {
+                    // This seek used the local rail. No other player's position is implied.
+                    return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+                }
+                let fresh = self.device.view(turn.now_ms, turn.authorized);
+                self.device.press_on_player(fresh.as_ref(), press, nonce, turn)
+            }
         }
     }
 
