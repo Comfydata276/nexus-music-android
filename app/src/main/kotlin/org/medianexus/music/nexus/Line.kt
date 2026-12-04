@@ -52,7 +52,7 @@ internal fun nexusHttp(calls: ExecutorService, runner: TaskRunner, sent: AtomicI
             call.request().tag(Flight::class.java)?.let { FirstHeaders(it, sent) } ?: EventListener.NONE
         }
         // One ask is one request on the wire. With the connection made, prepare the
-        // account before FirstHeaders acquires the write permit. OkHttp sends a follow-up for
+        // account before FirstHeaders checks the ask at its write. OkHttp sends a follow-up for
         // some answers whatever is switched off (a 503 with "Retry-After: 0", a 408, a 421, a
         // 401's authenticator): the first answer is read here, whole and bounded, and a second
         // attempt is never written: the first answer is what the ask is given.
@@ -108,14 +108,13 @@ private class Flight(
     val clock: SharingClock?,
     val heardBackend: (String) -> Unit,
     val stillWanted: () -> Boolean,
-    val grantWrite: (() -> AutoCloseable?)?,
+    val mayWrite: () -> Boolean,
     val diagnosticsOn: () -> Boolean,
 ) {
     val attempts = AtomicInteger()
     val opened = AtomicBoolean()
     val secure = AtomicBoolean()
     var started: SharingClock.Moment? = null
-    var writePermit: AutoCloseable? = null
     var droppedBeforeHeaders = false
         private set
     @Volatile var first: Sent? = null
@@ -126,12 +125,6 @@ private class Flight(
         // Close this attempt so an unsent request never waits for that response.
         call.cancel()
         throw NotWaited()
-    }
-
-    fun releaseWrite() {
-        val permit = writePermit
-        writePermit = null
-        permit?.close()
     }
 }
 
@@ -146,32 +139,11 @@ private class FirstHeaders(private val flight: Flight, private val sent: AtomicI
 
     override fun requestHeadersStart(call: Call) {
         if (!flight.diagnosticsOn()) flight.dropBeforeHeaders(call)
-        val grant = flight.grantWrite
-        if (grant != null) flight.writePermit = grant() ?: flight.dropBeforeHeaders(call)
+        if (!flight.mayWrite()) flight.dropBeforeHeaders(call)
         if (!flight.diagnosticsOn()) flight.dropBeforeHeaders(call)
         flight.started = flight.clock?.take()
         sent.incrementAndGet()
     }
-
-    override fun requestHeadersEnd(call: Call, request: Request) {
-        try {
-            // This hook runs after header encoding, which can leave all bytes in Okio.
-            // Flush that exact HTTP/1.1 exchange while the account permit is held.
-            flushHeaders(call)
-        } finally {
-            flight.releaseWrite()
-        }
-    }
-
-    override fun requestFailed(call: Call, ioe: IOException) = flight.releaseWrite()
-}
-
-@OptIn(okhttp3.internal.OkHttpInternalApi::class)
-@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
-private fun flushHeaders(call: Call) {
-    val exchange = (call as? okhttp3.internal.connection.RealCall)?.interceptorScopedExchange
-        ?: throw IOException("No active HTTP exchange.")
-    exchange.flushRequest()
 }
 
 /** OkHttp would have sent the ask a second time: it is given the first answer instead. */
@@ -219,13 +191,13 @@ internal fun exchange(
     diagnosticsOff: () -> Boolean = { false },
     clock: SharingClock? = null,
     heardBackend: (String) -> Unit = {},
-    grantWrite: (() -> AutoCloseable?)? = null,
+    mayWrite: () -> Boolean = { true },
     onCall: (Call) -> Unit = {},
 ): Sent {
     val diagnostics = url.encodedPath == "/nexus/api/diag/send"
     val diagnosticsOn = { !diagnostics || !diagnosticsOff() }
     val flight = Flight(most, reading, clock.takeIf { authorization.isNotEmpty() }, heardBackend,
-        { stillWanted() && diagnosticsOn() }, grantWrite, diagnosticsOn)
+        { stillWanted() && diagnosticsOn() }, mayWrite, diagnosticsOn)
     val watching = http.newBuilder().callTimeout(withinMs, TimeUnit.MILLISECONDS).apply {
         // (A test that holds a request for its whole length gives it that long between bytes too.)
         if (withinMs > Nexus.READ_SECONDS * 1000) readTimeout(withinMs, TimeUnit.MILLISECONDS)
@@ -260,8 +232,6 @@ internal fun exchange(
                 else -> "connect"
             },
         )
-    } finally {
-        flight.releaseWrite()
     }
 }
 

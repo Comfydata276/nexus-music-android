@@ -1,14 +1,23 @@
 package org.medianexus.music.nexus
 
 import java.io.File
+import java.io.FilterOutputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -73,6 +82,8 @@ class LiveDriverTest {
     private val preparedPasswordWrite = AtomicReference<CountDownLatch?>()
     private val continuePasswordWrite = CountDownLatch(1)
     private val asleep = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var headerPark: HeaderPark? = null
+    @Volatile private var readyFrame = READY
     private val started = System.nanoTime()
     private fun elapsed() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
 
@@ -96,6 +107,7 @@ class LiveDriverTest {
                     val capable = JsonObject(json + ("has" to buildJsonArray {
                         add(JsonPrimitive("accounts"))
                         if (advertiseLinking) add(JsonPrimitive("live"))
+                        if (headerPark != null) add(JsonPrimitive("requests"))
                     }))
                     MockResponse.Builder().code(hello.status).body(capable.toString()).build()
                 }
@@ -116,7 +128,7 @@ class LiveDriverTest {
                             webSocket.close(1001, "going away")
                             return
                         }
-                        if (readyForThisSocket) webSocket.send(READY)
+                        if (readyForThisSocket) webSocket.send(readyFrame)
                         if (judging && request.headers["X-Nexus-Host"] == "1") webSocket.send(word(++words, 0))
                     }
                     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -132,6 +144,7 @@ class LiveDriverTest {
                         wire.add("closed")
                     }
                 }).build()
+                "/nexus/api/requests" -> backend.feature("requests_ready")
                 else -> backend.there(request)
             }
         }
@@ -140,6 +153,10 @@ class LiveDriverTest {
 
     @After
     fun stop() {
+        headerPark?.let {
+            it.release.countDown()
+            Nexus.socketsForTests = null
+        }
         if (::driver.isInitialized) driver.stop()
         backend.stop()
         BackendStandIn.untrust()
@@ -203,13 +220,7 @@ class LiveDriverTest {
         val parked = CountDownLatch(1)
         preparedPasswordWrite.set(parked)
         try {
-            driver.press(buildJsonObject {
-                put("change_password", buildJsonObject {
-                    put("current", "a made-up test password")
-                    put("new", "Another made-up password")
-                    put("again", "Another made-up password")
-                })
-            })
+            pressPasswordChange()
             assertTrue("POST never reached the connected transport", parked.await(5, TimeUnit.SECONDS))
             offlineMode = true
             driver.offline(true)
@@ -220,6 +231,163 @@ class LiveDriverTest {
         val dropped = droppedAsks.poll(5, TimeUnit.SECONDS)
         assertTrue("no ask_cancelled reached core", dropped?.long("ask") != null)
         assertTrue(backend.asked.none { it == "POST /nexus/api/change-password" })
+    }
+
+    @Test
+    fun aParkedHttpHeaderWriteDoesNotDelayTheLiveNext() {
+        val park = parkFirstPasswordWrite()
+        readyFrame = READY.replace("}],", """},{"place":"$DEN_PLACE","device":2,"name":"Den","kind":"pc","speaks":[1,1]}],""")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val player = NextPlayer()
+        val link = PhoneLink(scope, { true }, {}, { emptyMap() }, clock = ::elapsed,
+            nativeTurn = { input, _ -> Core.nexusLink(JsonObject(input + ("player" to player.capture)), player) })
+        try {
+            uses.set(uses.get().copy(playing = true))
+            begin(enabled = true, link = link)
+            state("ready")
+            assertEquals("opened", next())
+            val brief = askDen(1, Json.parseToJsonElement("""{"t":"look","want":"brief","speaks":2}""").jsonObject)
+            val before = checkNotNull(answerFor(brief, 5_000)) { "Den could not see the playing phone" }
+            assertEquals(JsonPrimitive("North Arcade"), before["title"])
+            pressPasswordChange()
+            assertTrue("the first socket write did not park", park.entered.await(5, TimeUnit.SECONDS))
+            val at = elapsed()
+            val press = askDen(2, buildJsonObject {
+                put("t", "do")
+                put("do", "next")
+                put("speaks", before.getValue("speaks"))
+                put("at", before.getValue("at"))
+                put("queue_number", before.getValue("queue_number"))
+            })
+            val answer = answerFor(press, 4_500)
+            assertEquals("Next must answer while the HTTP writer is still parked", JsonPrimitive(true), answer?.get("changed"))
+            assertEquals("South Arcade", player.title)
+            assertEquals(1L, park.release.count)
+            println("Next answered in ${elapsed() - at} ms with the HTTP writer parked.")
+        } finally {
+            park.release.countDown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun aSecondConnectionCanWriteForTheSameAccountWhileTheFirstIsParked() = runBlocking {
+        val park = parkFirstPasswordWrite()
+        begin(enabled = false)
+        val scope = checkNotNull(driver.appSession.value).scope
+        pressPasswordChange()
+        try {
+            assertTrue("the first socket write did not park", park.entered.await(5, TimeUnit.SECONDS))
+            val at = elapsed()
+            val second = async(Dispatchers.Default) {
+                Core.nexusRequestsStatus(FeatureEndpoint(driver, scope), previous = null)
+            }
+            val result = withTimeout(4_500) { second.await() }
+            assertEquals("the second request must succeed while the first is parked", JsonPrimitive("server"), result["decision"])
+            assertTrue("the second request reached the server", "POST /nexus/api/requests" in backend.asked)
+            println("The independent request finished in ${elapsed() - at} ms with the first writer parked.")
+            assertEquals(1L, park.release.count)
+            assertEquals(scope, driver.appSession.value?.scope)
+            assertTrue("the held request has not yet reached the server",
+                backend.asked.none { it == "POST /nexus/api/change-password" })
+        } finally {
+            park.release.countDown()
+        }
+    }
+
+    private fun parkFirstPasswordWrite() = HeaderPark().also {
+        headerPark = it
+        Nexus.socketsForTests = it
+    }
+
+    private fun pressPasswordChange() = driver.press(buildJsonObject {
+        put("change_password", buildJsonObject {
+            put("current", "a made-up test password")
+            put("new", "Another made-up password")
+            put("again", "Another made-up password")
+        })
+    })
+
+    private fun askDen(number: Int, payload: JsonObject): String {
+        val nonce = number.toString(16).padStart(2, '0').repeat(16)
+        assertTrue(checkNotNull(socket.get()).send(
+            """{"peer":{"from":"$DEN_PLACE","device":2,"kind":"ask","nonce":"$nonce","number":$number,"payload":$payload}}""",
+        ))
+        return nonce
+    }
+
+    private fun answerFor(nonce: String, withinMs: Long): JsonObject? {
+        val limit = elapsed() + withinMs
+        while (elapsed() < limit) {
+            val frame = frames.poll((limit - elapsed()).coerceAtLeast(0), TimeUnit.MILLISECONDS)?.second ?: return null
+            val peer = frame["peer"] as? JsonObject ?: continue
+            if (peer["nonce"] == JsonPrimitive(nonce) && peer["kind"] == JsonPrimitive("answer")) {
+                return peer["payload"]?.jsonObject
+            }
+        }
+        return null
+    }
+
+    /** The normal live socket and native player turn use a small player in this fixture. */
+    private class NextPlayer {
+        @Volatile var title = "North Arcade"
+            private set
+        val capture: JsonObject
+            get() = buildJsonObject {
+                put("playing", true)
+                put("queue_number", 7)
+                put("sounding_queue", 7)
+                put("accepts_control", true)
+                put("full", buildJsonObject {
+                    put("now", buildJsonObject {
+                        put("id", title.substringBefore(' ').lowercase())
+                        put("title", title)
+                        put("duration", 120)
+                    })
+                })
+            }
+
+        @Suppress("unused") // Native player port.
+        fun readSteeredPlayer(): ByteArray = capture.toString().encodeToByteArray()
+
+        @Suppress("unused") // Native player port.
+        fun applyLinkCommand(input: ByteArray): ByteArray {
+            val request = Json.parseToJsonElement(input.decodeToString()).jsonObject
+            check(request["command"]?.jsonObject?.get("do") == JsonPrimitive("next"))
+            title = "South Arcade"
+            return buildJsonObject {
+                put("changed", 1)
+                put("player", capture)
+            }.toString().encodeToByteArray()
+        }
+    }
+
+    /** Park the actual first socket output after OkHttp has prepared the connected POST. */
+    private class HeaderPark : SocketFactory() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        private val armed = ThreadLocal<Boolean>()
+
+        fun prepared() { armed.set(true) }
+
+        override fun createSocket(): Socket = object : Socket() {
+            override fun getOutputStream(): OutputStream = object : FilterOutputStream(super.getOutputStream()) {
+                override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
+                override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                    if (armed.get() == true) {
+                        armed.remove()
+                        entered.countDown()
+                        check(release.await(9, TimeUnit.SECONDS)) { "test did not release the parked header write" }
+                    }
+                    out.write(bytes, offset, length)
+                }
+            }
+        }
+
+        override fun createSocket(host: String, port: Int): Socket = error("Only unconnected sockets are used")
+        override fun createSocket(host: InetAddress, port: Int): Socket = error("Only unconnected sockets are used")
+        override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = error("Only unconnected sockets are used")
+        override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = error("Only unconnected sockets are used")
     }
 
     @Test
@@ -1719,6 +1887,7 @@ class LiveDriverTest {
             },
             awake = if (watchResume) ({ elapsed() - asleep.get() }) else null,
             afterHttpPreparedForTests = { path ->
+                if (path == "/nexus/api/change-password") headerPark?.prepared()
                 if (path == "/nexus/api/change-password") preparedPasswordWrite.getAndSet(null)?.let { parked ->
                     parked.countDown()
                     check(continuePasswordWrite.await(5, TimeUnit.SECONDS)) { "Test did not release the connected POST" }
@@ -1745,6 +1914,7 @@ class LiveDriverTest {
         const val EVENT_SECONDS = 30L
 
         fun word(n: Int, seen: Long) = """{"host":{"n":$n,"device":null,"act":null,"away":false,"car":false,"seen":$seen}}"""
+        val DEN_PLACE = "02".repeat(16)
         const val READY = """{"ready":{"place":"01010101010101010101010101010101","places":[{"place":"01010101010101010101010101010101","device":1,"name":"Test phone","kind":"phone","speaks":[1,1]}],"revisions":{"record":0,"queue":0,"recent":0}}}"""
     }
 }
