@@ -574,8 +574,11 @@ fn p53_review_a_measured_full_after_unknown_reopens_volume_once() {
     let routine = rig.turn(6_100, Event::Tick, stopped(), &no_command, &|| None);
     let full = sends(&routine).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
     let timeout = rig.turn(13_100, Event::Tick, stopped(), &no_command, &|| None);
-    assert!(timeout.effects.iter().any(|e| e["volume_step_ended"]["key"] == key.to_hex()
-        && e["volume_step_ended"]["result"] == "unknown"));
+    let outcomes: Vec<_> = timeout.effects.iter().filter_map(|e| e.get("volume_step_ended"))
+        .filter(|end| end["key"] == key.to_hex()).collect();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["result"], "unknown_reported");
+    assert_eq!(timeout.effects.iter().filter(|e| e["refusal"].as_str().is_some_and(|s| s.ends_with("cause no-answer"))).count(), 1);
     assert!(!timeout.effects.iter().any(|e| e.get("volume_recovered").is_some()));
     den.against.at.generation = 2;
     den.full.as_mut().unwrap().volume = 0.75;
@@ -608,7 +611,7 @@ fn p53_review_late_apply_keeps_recovery_open_for_180_seconds() {
     let before_apply = measured(&den, json!({"sample": 2, "volume": 0.0}));
     let timeout = rig.turn(13_100, Event::Tick, stopped(), &no_command, &|| None);
     assert!(timeout.effects.iter().any(|effect| effect["volume_step_ended"]["key"] == key.to_hex()
-        && effect["volume_step_ended"]["result"] == "unknown"));
+        && effect["volume_step_ended"]["result"] == "unknown_reported"));
 
     // Den applies the held Up before this earlier Full arrives and its changed notice follows.
     rig.dispatch(PeerKind::Answer, read.nonce, read.number, before_apply);

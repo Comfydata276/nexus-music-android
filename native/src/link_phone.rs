@@ -563,7 +563,7 @@ enum VolumeStatus { Queued, Sent, Applied, Failed }
 /// Terminal results for this phone's hardware keys. Reported means core supplied the words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum VolumeEnd { Applied, Coalesced, Obsolete, Reported, Refused, Expired, Unknown }
+enum VolumeEnd { Applied, Coalesced, Obsolete, Reported, Refused, Expired, Unknown, UnknownReported }
 
 
 struct VolumeKey {
@@ -879,7 +879,8 @@ impl Phone {
                 (id.nonce, Some(id.peer), Some(id.peer.line), result)
             }
             LiveEffect::NotDelivered(id) => (id.nonce, Some(id.peer), Some(id.peer.line), VolumeEnd::Reported),
-            LiveEffect::Unknown(id) => (id.nonce, Some(id.peer), Some(id.peer.line), VolumeEnd::Unknown),
+            // Core's sent volume commands have a named notice alongside their timeout outcome.
+            LiveEffect::Unknown(id) => (id.nonce, Some(id.peer), Some(id.peer.line), VolumeEnd::UnknownReported),
             LiveEffect::PressRefused { peer, line, nonce, reason, announced } => {
                 use PressRefusalReason::*;
                 let mentioned = if *announced { VolumeEnd::Reported } else { VolumeEnd::Refused };
@@ -912,7 +913,7 @@ impl Phone {
             peer.is_none_or(|peer| peer == *pending) && line.is_none_or(|line| line == pending.line))
         {
             let (pending, _) = self.volume_steps.remove(&nonce).unwrap();
-            if result == VolumeEnd::Unknown && selected_device == Some(pending.into()) {
+            if result == VolumeEnd::UnknownReported && selected_device == Some(pending.into()) {
                 self.volume_unknown = Some(pending.into());
             }
             if result == VolumeEnd::Expired {

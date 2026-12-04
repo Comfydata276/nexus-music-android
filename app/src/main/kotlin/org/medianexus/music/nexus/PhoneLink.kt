@@ -144,7 +144,7 @@ internal class PhoneLink(
 
     private val volumeUpdates = Channel<VolumeFeedback>(Channel.CONFLATED)
     val volumeFeedback = volumeUpdates.receiveAsFlow()
-    private enum class VolumeEnd { APPLIED, COALESCED, OBSOLETE, REPORTED, REFUSED, EXPIRED, UNKNOWN }
+    private enum class VolumeEnd { APPLIED, COALESCED, OBSOLETE, REPORTED, REFUSED, EXPIRED, UNKNOWN, UNKNOWN_REPORTED }
 
     private val pendingVolumeKeys = ConcurrentHashMap.newKeySet<String>()
 
@@ -636,7 +636,7 @@ internal class PhoneLink(
         return when (result) {
             VolumeEnd.OBSOLETE, VolumeEnd.REFUSED -> "Couldn't change the other device's volume."
             VolumeEnd.UNKNOWN -> "Couldn't confirm the other device's volume."
-            VolumeEnd.APPLIED, VolumeEnd.COALESCED, VolumeEnd.REPORTED -> null
+            VolumeEnd.APPLIED, VolumeEnd.COALESCED, VolumeEnd.REPORTED, VolumeEnd.UNKNOWN_REPORTED -> null
             // The bridge reports expired keys together, once for the run.
             VolumeEnd.EXPIRED -> null
         }

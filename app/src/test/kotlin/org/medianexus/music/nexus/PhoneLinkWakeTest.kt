@@ -198,6 +198,42 @@ class PhoneLinkWakeTest {
     }
 
     @Test
+    fun anOrdinaryVolumeKeyTimeoutShowsOnlyCoresNotice() = runTest {
+        val line = """{"account_generation":1,"line_generation":2}"""
+        val den = """{"device":8,"place":"den"}"""
+        val spoken = mutableListOf<String>()
+        val words = "Den changed, or didn't answer. Check what is playing before you press again."
+        var key: JsonElement? = null
+        var timedOut = false
+        val link = PhoneLink(backgroundScope, { true }, { spoken += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                val event = input["event"] as? JsonObject
+                (event?.get("hardware_volume") as? JsonObject)?.let { key = it.getValue("key") }
+                val effects = if (timedOut) {
+                    timedOut = false
+                    """[{"volume_step_ended":{"key":$key,"row":8,"result":"unknown_reported"}},
+                        {"say":${JsonPrimitive(words)}}]"""
+                } else "[]"
+                Json.decodeFromString<JsonObject>("""{"effects":$effects,"snapshot":{
+                    "controls_remote":true,"selected":{"line":$line,"device":8,"place":"den"},
+                    "selected_row":8,"volume_reading":{"level":0.8}}}""")
+            })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[$den]}}}"""))
+        runCurrent()
+        assertTrue(link.hardwareVolume(8L, -1, 15, repeat = false))
+        runCurrent()
+        assertTrue(key != null)
+        assertTrue(spoken.isEmpty())
+
+        timedOut = true
+        link.wake()
+        runCurrent()
+        assertEquals(listOf(words), spoken)
+    }
+
+    @Test
     fun startsTheWorkerOnlyForAReadyLineAndSleepsUntilItsDeadline() = runTest {
         var wanted = false
         var deadline: Long? = null
