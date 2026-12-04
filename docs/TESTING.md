@@ -2308,6 +2308,10 @@ release APK 6,583,390 bytes), and the whole suite twice in a row with `--no-buil
 which failed in M5b's runs, passed in all three: the fault in the app it met was fixed in
 8e0ce28.)
 
+## Volume-step contract note
+
+When a key ends Unknown, Home can reopen for changed measured levels for 180 seconds from the latest Unknown on the phone's clock, after which the next key or look shows the measured level.
+
 ## In step with other devices: what was checked
 
 The phone writes into a record the Windows app on the person's PCs reads and trusts. Its
