@@ -10,6 +10,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -126,7 +127,7 @@ class PhoneLinkWakeTest {
                     sent += press
                     if (sent.size == 1) {
                         selected = 9
-                        """[{"volume_step_ended":{"key":${press.getValue("key")},"row":8,"result":"discarded"}}]"""
+                        """[{"volume_step_ended":{"key":${press.getValue("key")},"row":8,"result":"obsolete"}}]"""
                     } else "[]"
                 } else "[]"
                 val place = if (selected == 8L) "den" else "annex"
@@ -156,6 +157,44 @@ class PhoneLinkWakeTest {
             assertNull(key["to"])
         }
         assertEquals(1, spoken.size)
+    }
+
+    @Test
+    fun anAdmittedVolumeKeyShowsItsObsoleteOutcomeAfterSelectionChanges() = runTest {
+        val line = """{"account_generation":1,"line_generation":2}"""
+        val den = """{"device":8,"place":"den"}"""
+        val annex = """{"device":9,"place":"annex"}"""
+        val spoken = mutableListOf<String>()
+        var selected = 8L
+        var key: JsonElement? = null
+        fun settled() = """[{"volume_step_ended":{"key":$key,"row":8,"result":"obsolete"}}]"""
+        val link = PhoneLink(backgroundScope, { true }, { spoken += it }, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                val event = input["event"] as? JsonObject
+                (event?.get("hardware_volume") as? JsonObject)?.let { key = it.getValue("key") }
+                if (event?.containsKey("choose") == true) selected = 9L
+                val effects = if (selected == 9L) settled() else "[]"
+                val place = if (selected == 8L) "den" else "annex"
+                Json.decodeFromString<JsonObject>("""{"effects":$effects,"snapshot":{
+                    "controls_remote":true,"selected":{"line":$line,"device":$selected,"place":"$place"},
+                    "selected_row":$selected,"volume_reading":{"level":0.8}}}""")
+            })
+        link.open(1, {}, {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[$den,$annex]}}}"""))
+        runCurrent()
+        assertTrue(link.hardwareVolume(8L, -1, 15, repeat = false))
+        runCurrent()
+        assertTrue(key != null)
+        assertTrue(spoken.isEmpty())
+
+        link.post(PhoneLink.effect("choose") { put("row", 9L) })
+        runCurrent()
+        assertEquals(9L, link.target())
+        assertEquals(listOf("Couldn't change the other device's volume."), spoken)
+        link.wake()
+        runCurrent()
+        assertEquals("the terminal outcome is shown once", 1, spoken.size)
     }
 
     @Test

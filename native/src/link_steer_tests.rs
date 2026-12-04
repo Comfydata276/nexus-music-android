@@ -423,7 +423,7 @@ fn refused_step_gets_due_read_and_the_batch_ends_each_waiting_key() {
     rig.dispatch(PeerKind::Answer, sent.nonce, sent.number, LiveAnswer::Refused(Why::Cannot).payload().unwrap());
     let refused = rig.turn(1_155, Event::Ingress, stopped(), &no_command, &|| None);
     assert!(refused.effects.iter().any(|e| e["volume_step_ended"]["key"] == first.to_hex()
-        && e["volume_step_ended"]["result"] == "refused"));
+        && e["volume_step_ended"]["result"] == "reported"));
     let is_full = |f: &ToPeer| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)));
     let read = sends(&refused).find(&is_full).map(|f| (1_155, f)).unwrap_or_else(|| {
         let deadline = refused.next_ms.unwrap().max(2_075);
@@ -513,6 +513,32 @@ fn confirm_volume(rig: &mut Rig, den: &LiveState, offer: &ToPeer) {
     rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, measured(den, json!({"mask": 17, "sample": 1})));
     let confirmed = rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
     assert_eq!(confirmed.snapshot["volume_steps"], true);
+}
+
+#[test]
+fn a_legacy_volume_key_waiting_behind_pause_ends_when_selection_is_dropped() {
+    let (mut rig, row, den, offer) = volume_rig();
+    rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, den.payload().unwrap());
+    rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
+    let pause = rig.turn(1_100, Event::Press {
+        view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Play(false)),
+    }, stopped(), &no_command, &|| None);
+    assert!(sends(&pause).any(|f| matches!(LiveAsk::read(&f.payload),
+        Some((LiveAsk::Do { command: Command::Pause, .. }, _)))));
+
+    let key = Nonce::from_bytes([8; 16]);
+    let waiting = rig.turn(1_125, Event::HardwareVolume {
+        row, direction: -1, intervals: 15, repeat: false, key: key.to_hex(),
+    }, stopped(), &no_command, &|| None);
+    assert!(rig.phone.legacy_in_flight.contains_key(&key));
+    assert!(sends(&waiting).all(|f| f.nonce != key));
+    assert!(waiting.effects.iter().all(|e| e["volume_step_ended"].is_null()));
+
+    let left = rig.turn(1_150, Event::Leave, stopped(), &no_command, &|| None);
+    let ends: Vec<_> = left.effects.iter().filter_map(|e| e.get("volume_step_ended")).collect();
+    assert_eq!(ends, vec![&json!({"key": key.to_hex(), "row": row, "result": "obsolete"})]);
+    let later = rig.turn(1_175, Event::Tick, stopped(), &no_command, &|| None);
+    assert!(later.effects.iter().all(|e| e["volume_step_ended"].is_null()));
 }
 
 #[test]
@@ -635,7 +661,7 @@ fn p53_review_waiting_volume_keys_expire_with_one_notice_for_the_run() {
     let expired = rig.turn(31_101, Event::Tick, stopped(), &no_command, &|| None);
     let results: Vec<_> = expired.effects.iter().filter_map(|e| e.get("volume_step_ended")).collect();
     for key in &keys[1..] {
-        assert!(results.iter().any(|e| e["key"] == key.to_hex() && e["result"] == "Expired"), "{results:?}");
+        assert!(results.iter().any(|e| e["key"] == key.to_hex() && e["result"] == "expired"), "{results:?}");
     }
     assert_eq!(expired.effects.iter().filter_map(|e| e["volume_keys_expired"].as_u64()).collect::<Vec<_>>(), vec![2]);
 }
