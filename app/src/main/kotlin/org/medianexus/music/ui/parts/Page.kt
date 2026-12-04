@@ -1,6 +1,7 @@
 package org.medianexus.music.ui.parts
 
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,7 +25,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -96,12 +100,26 @@ fun SectionTitle(
 /** Faint bars standing in for rows that are still loading. */
 @Composable
 fun SkeletonRows(modifier: Modifier = Modifier, rows: Int = 6) {
-    val bar = RoundedCornerShape(6.dp)
-    Column(modifier.fillMaxWidth()) {
+    val density = LocalDensity.current
+    val rowHeight = with(density) { Theme.dimens.rowHeight.roundToPx() }
+    val height = with(density) { (rowHeight * rows).toDp() }
+    Canvas(modifier.fillMaxWidth().height(height)) {
+        val horizontal = Theme.dimens.pagePad.roundToPx().toFloat()
+        val vertical = 14.dp.roundToPx().toFloat()
+        val width = size.width - horizontal * 2
+        if (width <= 0f) return@Canvas
         repeat(rows) { index ->
-            Box(Modifier.fillMaxWidth().height(Theme.dimens.rowHeight).padding(horizontal = Theme.dimens.pagePad, vertical = 14.dp)) {
-                Box(Modifier.fillMaxSize().alpha(1f - index * 0.13f).background(SKELETON, bar))
-            }
+            val top = (index * rowHeight).toFloat()
+            val barHeight = minOf(rowHeight.toFloat(), size.height - top) - vertical * 2
+            if (barHeight <= 0f) return@Canvas
+            val radius = minOf(6.dp.toPx(), width / 2, barHeight / 2)
+            drawRoundRect(
+                color = SKELETON,
+                topLeft = Offset(horizontal, top + vertical),
+                size = Size(width, barHeight),
+                cornerRadius = CornerRadius(radius),
+                alpha = (1f - index * 0.13f).coerceAtLeast(0f),
+            )
         }
     }
 }

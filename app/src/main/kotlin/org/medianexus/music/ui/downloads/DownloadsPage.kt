@@ -352,7 +352,11 @@ private fun GroupRow(group: DownloadedGroup, facts: String, onClick: () -> Unit)
         if (group.liked) {
             LikedTile(Modifier.size(56.dp), shape = shape)
         } else {
-            Cover(group.cover, Modifier.size(56.dp), CoverShape.ROW, if (group.list.startsWith("album:")) R.drawable.ic_disc_3 else R.drawable.ic_list_music)
+            Cover(
+                group.cover, Modifier.size(56.dp), CoverShape.ROW,
+                if (group.list.startsWith("album:")) R.drawable.ic_disc_3 else R.drawable.ic_list_music,
+                fixedSide = 56.dp,
+            )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             BasicText(group.title, style = Theme.type.rowTitle.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis)

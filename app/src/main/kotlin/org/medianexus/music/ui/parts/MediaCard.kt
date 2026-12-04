@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.medianexus.music.R
 import org.medianexus.music.ui.theme.Theme
@@ -66,6 +67,7 @@ fun MediaCard(
      *  and `playLabel` says what it does. */
     adds: Boolean = false,
     playLabel: String? = null,
+    coverSide: Dp = Dp.Unspecified,
 ) {
     val colors = Theme.colors
     val shape = RoundedCornerShape(Theme.dimens.radius)
@@ -118,6 +120,7 @@ fun MediaCard(
                     else -> R.drawable.ic_disc_3
                 },
                 web = card.web,
+                fixedSide = coverSide,
             )
             if (onPlay != null) {
                 PlayButton(

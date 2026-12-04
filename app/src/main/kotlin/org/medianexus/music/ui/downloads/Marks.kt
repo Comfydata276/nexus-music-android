@@ -131,18 +131,22 @@ data class ListDownload(val state: Int, val done: Int, val total: Int, val progr
  * of.
  */
 @Composable
-fun playableOffline(): List<Song>? {
-    val ui = LocalUi.current
+fun playableOffline(): List<Song>? = playableOffline { it }
+
+/** Project only the part a screen needs while making the offline list. */
+@Composable
+internal fun <T : Any> playableOffline(project: (List<Song>) -> T): T? {
     val marks = rememberDownloadMarks()
     val offline by remember(marks) { derivedStateOf { marks.offline } }
-    // What is downloaded, and nothing else about the downloads: it changes when a song
-    // arrives or goes, not as each one does.
+    if (!offline) return null
     val downloaded by remember(marks) { derivedStateOf { marks.now.downloaded } }
-    val availability = ui.account?.availability
-    val playable by androidx.compose.runtime.produceState<List<Song>?>(null, offline, downloaded, availability) {
-        value = if (!offline || availability == null) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { availability.playable() }
+    val availability = LocalUi.current.account?.availability
+    val playable by androidx.compose.runtime.produceState<T?>(null, downloaded, availability) {
+        value = availability?.let {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { project(it.playable()) }
+        }
     }
-    return if (offline) playable else null
+    return playable
 }
 
 /**
@@ -157,11 +161,12 @@ fun playlistsOffline(kept: List<org.medianexus.music.net.Playlist>?): List<org.m
     val ui = LocalUi.current
     val marks = rememberDownloadMarks()
     val offline by remember(marks) { derivedStateOf { marks.offline } }
+    if (!offline) return null
     val lists by remember(marks) { derivedStateOf { marks.now.collections } }
     val downloaded by remember(marks) { derivedStateOf { marks.now.downloaded } }
     val account = ui.account
-    val shown by androidx.compose.runtime.produceState<List<org.medianexus.music.net.Playlist>?>(null, offline, kept, lists, downloaded, account) {
-        value = if (!offline || account == null) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+    val shown by androidx.compose.runtime.produceState<List<org.medianexus.music.net.Playlist>?>(null, kept, lists, downloaded, account) {
+        value = if (account == null) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val whole = org.medianexus.music.downloads.DownloadedViews.playlists(marks.now)
                 .filter { it.list.key.startsWith("playlist:") && it.songs.isNotEmpty() }
                 .map { org.medianexus.music.net.Playlist(id = it.list.key.removePrefix("playlist:"), name = it.list.name, owner = it.list.by, songCount = it.songs.size, coverArt = it.list.coverArt.ifEmpty { it.songs.firstOrNull { s -> s.coverArt.isNotEmpty() }?.coverArt.orEmpty() }) }
@@ -175,5 +180,5 @@ fun playlistsOffline(kept: List<org.medianexus.music.net.Playlist>?): List<org.m
             org.medianexus.music.library.OnThePhone.playlists(kept, whole) { it.id in playing }
         }
     }
-    return if (offline) shown ?: emptyList() else null
+    return shown ?: emptyList()
 }

@@ -87,6 +87,7 @@ fun Shelf(
                     onPlay = onPlay?.takeIf { playable(card) }?.let { play -> { play(card) } },
                     adds = adds,
                     playLabel = playLabel?.invoke(card),
+                    coverSide = cardWidth,
                 )
             }
         }

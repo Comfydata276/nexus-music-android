@@ -159,7 +159,7 @@ fun TrackRow(
                 }
             }
             if (showCover) {
-                Cover(track.cover, Modifier.size(Theme.dimens.rowCover), CoverShape.ROW)
+                Cover(track.cover, Modifier.size(Theme.dimens.rowCover), CoverShape.ROW, fixedSide = Theme.dimens.rowCover)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 BasicText(

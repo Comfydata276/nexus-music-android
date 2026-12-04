@@ -28,7 +28,10 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.dp
 import org.medianexus.music.R
 import org.medianexus.music.store.CoverStore
@@ -64,9 +67,12 @@ fun Cover(
     /** `cover` is a web address (an album or artist that isn't in the library): fetched by
      *  [WebCovers], under its rule, and never asked for again once it has failed. */
     web: Boolean = false,
+    /** The side of a cover whose caller gives it a fixed square. */
+    fixedSide: Dp = Dp.Unspecified,
 ) {
     val useCellSize = !large && !web && cover.isNotEmpty()
-    var cellPixels by remember { mutableIntStateOf(0) }
+    val initialSide = if (useCellSize && fixedSide.isSpecified) with(LocalDensity.current) { fixedSide.roundToPx() } else 0
+    var cellPixels by remember(initialSide) { mutableIntStateOf(initialSide) }
     val displayedPixels = if (useCellSize) cellPixels else 0
     val requestedSize = when {
         !useCellSize -> CoverStore.SIZE

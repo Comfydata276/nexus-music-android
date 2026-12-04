@@ -87,8 +87,10 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
     var left by remember { mutableFloatStateOf(0f) }
     var shift by remember { mutableFloatStateOf(0f) }
 
+    val moving = shift > 0f
     Box(
-        modifier.fillMaxWidth().clipToBounds().onGloballyPositioned { left = it.positionInWindow().x }
+        modifier.fillMaxWidth().then(if (moving) Modifier.clipToBounds() else Modifier)
+            .onGloballyPositioned { left = it.positionInWindow().x }
             .pointerInput(edge, trigger, haptics) {
                 var returning: Job? = null
                 awaitEachGesture {
@@ -139,7 +141,7 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
                 }
             },
     ) {
-        if (shift > 0f) {
+        if (moving) {
             Box(Modifier.matchParentSize()) {
                 Box(
                     Modifier.fillMaxHeight().width(with(density) { shift.toDp() }).background(colors.accentBright)
@@ -150,6 +152,7 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
                 }
             }
         }
-        content(Modifier.graphicsLayer { translationX = shift })
+        // Vertical scrolling can draw the resting row directly into its parent.
+        content(if (moving) Modifier.graphicsLayer { translationX = shift } else Modifier)
     }
 }

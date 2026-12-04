@@ -73,8 +73,13 @@ fun HomePage() {
     val frequent = rememberPageFeed("home:frequent") { it.albums(AlbumList.Frequent, 0, HomeModel.FREQUENT) }
     val random = rememberPageFeed("home:random") { it.albums(AlbumList.Random, 0, HomeModel.ROW) }
     val feeds = listOf(recent, newest, frequent, random)
-    val phone = org.medianexus.music.ui.downloads.playableOffline()
-    val playing = remember(phone) { phone?.let { org.medianexus.music.library.OnThePhone.albumIds(it) } }
+    val phone = org.medianexus.music.ui.downloads.playableOffline { songs ->
+        HomePlayables(
+            org.medianexus.music.library.OnThePhone.albumIds(songs),
+            songs.mapTo(HashSet()) { it.id },
+        )
+    }
+    val playing = phone?.albums
     val tiles = remember(recent.value, newest.value, playing) { HomeModel.tiles(recent.value.orEmpty(), newest.value.orEmpty()).playable(playing) }
     val shelves = remember(recent.value, newest.value, frequent.value, random.value, playing) {
         HomeModel.shelves(recent.value.orEmpty(), newest.value.orEmpty(), frequent.value.orEmpty(), random.value.orEmpty(), System.currentTimeMillis() / 1000)
@@ -99,7 +104,7 @@ fun HomePage() {
     // row fills in when it is ready (Windows puts it first of the shelves). Offline, each mix
     // holds the songs that can be played, and one with none isn't shown.
     val mixes = org.medianexus.music.ui.mixes.mixesNow()
-    val playableIds = org.medianexus.music.ui.mixes.playableIds()
+    val playableIds = phone?.songs
     val made = remember(mixes, playableIds, res) {
         mixes?.mixes.orEmpty().map { org.medianexus.music.ui.mixes.MixText.playable(it, playableIds) }.filter { it.size > 0 || (playableIds == null && it.kind == org.medianexus.music.library.Mix.Kind.RULES) }.map { mix ->
             org.medianexus.music.ui.parts.CardData(org.medianexus.music.ui.parts.CardKind.MIX, mix.id, org.medianexus.music.ui.mixes.MixText.title(res, mix), org.medianexus.music.ui.mixes.MixText.about(res, mix), mix.cardCover)
@@ -157,6 +162,8 @@ fun HomePage() {
     }
 }
 
+private class HomePlayables(val albums: Set<String>, val songs: Set<String>)
+
 /** One of Home's shelves of albums. */
 @Composable
 private fun HomeShelfRow(shelf: HomeShelf) {
@@ -197,7 +204,10 @@ private fun QuickTile(album: Album, modifier: Modifier, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(56.dp)) {
-            Cover(album.coverArt, Modifier.fillMaxSize(), placeholder = R.drawable.ic_disc_3, shape = org.medianexus.music.ui.parts.CoverShape.SQUARE)
+            Cover(
+                album.coverArt, Modifier.fillMaxSize(), placeholder = R.drawable.ic_disc_3,
+                shape = org.medianexus.music.ui.parts.CoverShape.SQUARE, fixedSide = 56.dp,
+            )
         }
         TileName(album.name, Modifier.weight(1f).padding(horizontal = 10.dp))
     }
