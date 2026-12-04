@@ -16,7 +16,11 @@ import java.io.File
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -111,6 +115,7 @@ class NeverWaitsTest(private val broken: Broken) {
     private val app = RuntimeEnvironment.getApplication()
     private val standIn = BackendStandIn(broken)
     private val graphs = ArrayList<Graph>()
+    private val accountJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
     private val services = ArrayList<android.app.Service>()
     private val holds = ComponentHolds(broken, standIn, app.filesDir) { what, done -> until(what, done) }
 
@@ -155,6 +160,7 @@ class NeverWaitsTest(private val broken: Broken) {
     fun start() {
         DownloadKeeper.visible = false
         holds.beforeAppStarts()
+        watchAccounts(app.graph)
         standIn.start()
         holds.inUse(app.graph)
         runBlocking { app.graph.session.restored() }
@@ -172,12 +178,21 @@ class NeverWaitsTest(private val broken: Broken) {
         } finally {
             for (service in services.asReversed()) runCatching { service.onDestroy() }
             runCatching { settle() }
-            (graphs + app.graph).forEach { runCatching { it.nexus?.stop() } }
+            graphs.forEach { runCatching { it.nexus?.stop() } }
             // (What one test's music server refused is not the next test's.)
             org.medianexus.music.net.MusicLogin.Gate.forgetForTests()
             graphs.forEach { it.scope.cancel() }
-            (graphs + app.graph).forEach { runCatching { it.http.connectionPool.evictAll() } }
-            standIn.stop()
+            try {
+                until("the fixture graphs are stopped") { graphs.all { it.scope.coroutineContext.job.isCompleted } }
+                for (graph in graphs) graph.accounts.state.value?.let { accountJobs += it.scope.coroutineContext.job }
+                // Account scopes have their own jobs, including the ones already signed out.
+                // A cancelled copy can still be walking its scratch directory.
+                accountJobs.forEach { it.cancel() }
+                until("the account work has finished before sandbox cleanup") { accountJobs.all { it.isCompleted } }
+            } finally {
+                graphs.forEach { runCatching { it.http.connectionPool.evictAll() } }
+                standIn.stop()
+            }
         }
     }
 
@@ -292,6 +307,15 @@ class NeverWaitsTest(private val broken: Broken) {
         }
     }
 
+    private fun watchAccounts(graph: Graph) {
+        graphs += graph
+        graph.scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            graph.accounts.state.collect { account ->
+                if (account != null) accountJobs += account.scope.coroutineContext.job
+            }
+        }
+    }
+
     private fun becomeTheApp(graph: Graph) {
         App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, graph)
     }
@@ -303,7 +327,7 @@ class NeverWaitsTest(private val broken: Broken) {
      * launcher is held from its first instruction in [Broken.WORKERS_HELD].
      */
     private fun processStartedAgain(): Pair<Graph, GatedBox> {
-        val before = Graph(app, PlainBox).also { graphs += it }
+        val before = Graph(app, PlainBox).also(::watchAccounts)
         becomeTheApp(before)
         standIn.signIn(app)
         val first = service(Foreground())
@@ -320,7 +344,7 @@ class NeverWaitsTest(private val broken: Broken) {
         // (The Play button's receiver looks for the kept sign-in's file; PlainBox wrote one.)
         holds.holdTheLauncherFromItsStart()
         val box = GatedBox()
-        val graph = Graph(app, box).also { graphs += it }
+        val graph = Graph(app, box).also(::watchAccounts)
         becomeTheApp(graph)
         holds.appStarted(graph)
         holds.inUse(graph)
@@ -347,7 +371,7 @@ class NeverWaitsTest(private val broken: Broken) {
     @Test
     fun coldStartPublishesTheSavedAccount() {
         // Someone signed in, through the Nexus server, what it left kept; the app is ended.
-        val before = Graph(app, PlainBox).also { graphs += it }
+        val before = Graph(app, PlainBox).also(::watchAccounts)
         becomeTheApp(before)
         standIn.signIn(app)
         runBlocking { before.settings.flush() }
@@ -359,7 +383,7 @@ class NeverWaitsTest(private val broken: Broken) {
         // (Timed from the making of the app's objects.)
         var made: Graph? = null
         val restored = timed("cold_start_publishes_the_saved_account", "restored") {
-            val graph = Graph(app, PlainBox).also { graphs += it; made = it }
+            val graph = Graph(app, PlainBox).also(::watchAccounts).also { made = it }
             holds.appStarted(graph)
             holds.inUse(graph)
             runBlocking { withTimeout(LIMIT_SECONDS * 1_000) { graph.accounts.restored() } }
@@ -767,9 +791,15 @@ class NeverWaitsTest(private val broken: Broken) {
         timed(test, "next_account") {
             app.graph.nexus!!.press(kotlinx.serialization.json.buildJsonObject { put("sign_out", kotlinx.serialization.json.buildJsonObject {}) })
             until("signed out") { app.graph.session.state.value == SessionState.SignedOut }
-            // A second sign-in to the same origin can start after the hello floor.
+            // A verification may finish after the initial jump and start a new hello floor.
             ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
-            standIn.signIn(app, username = "another")
+            val earlierSignIns = standIn.asked.count { it == "POST /nexus/api/signin" }
+            standIn.signIn(app, username = "another") {
+                if (standIn.asked.count { it == "POST /nexus/api/signin" } == earlierSignIns) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    app.graph.nexus?.network(true)
+                }
+            }
             assertEquals("another", account().account.username)
             assertTrue(app.graph.session.state.value is SessionState.SignedIn)
         }

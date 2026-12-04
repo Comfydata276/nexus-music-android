@@ -2,10 +2,15 @@ package org.medianexus.music.playback
 
 import android.app.Notification
 import android.os.Looper
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -186,27 +191,49 @@ class ContinueHereTest {
 
     @Test
     fun aLookWaitingForTheSavedQueueWhenTheServiceIsDestroyedGivesUpItsTurn() {
-        val held = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val step = anotherAccountWithItsQueueStillBeingPutBack(held)
-        // A look finds another device's queue to take up, and waits for the phone's own to
-        // be back first...
-        val asked = server.asked.count { it.startsWith("getPlayQueue") }
+        val held = CompletableDeferred<Unit>()
+        service.holdingRestore = held
+        server.signIn(app, "second")
+        val step = checkNotNull(app.graph.accounts.state.value?.queueStep)
+        turnUntil("the second account has a player") { step.here != null }
+        val player = checkNotNull(step.here)
+        var waiting: Deferred<Boolean>? = null
+        step.here = object : QueueHere by player {
+            override suspend fun replace(
+                songs: List<Song>, cursor: Int, positionMs: Long, stamp: Long, taken: String,
+                choice: Long?, asOf: Long, stampThen: Long, still: () -> Boolean,
+            ): Boolean = coroutineScope {
+                // replace runs inline to its first suspension. With this era's restore held,
+                // that's the real player's wait for its saved queue.
+                val replacement = async(start = CoroutineStart.UNDISPATCHED) {
+                    player.replace(songs, cursor, positionMs, stamp, taken, choice, asOf, stampThen, still)
+                }
+                assertFalse("the replacement returned before waiting for restore", replacement.isCompleted)
+                waiting = replacement
+                replacement.await()
+            }
+        }
+        // An automatic look can also find the queue. Let the first actual waiter establish
+        // the turn order, whichever look reached the player first.
+        server.answers["getPlayQueue"] = savedElsewhere()
         val first = scope.async { step.check() }
-        turnUntil("the look has read the server") { server.asked.count { it.startsWith("getPlayQueue") } > asked }
-        repeat(20) { settle(); Thread.sleep(5) }
-        assertFalse("the look is waiting for the saved queue", first.isCompleted)
-        // ...when Android destroys the service. What it was waiting for will never come:
-        // the look gives up, does nothing, and lets its turn go.
+        turnUntil("a look is suspended in the saved-queue restore wait") { waiting != null }
+        val replacement = checkNotNull(waiting)
+
         service.onDestroy()
-        turnUntil("the look gave up") { first.isCompleted }
-        // A service again, and a later look: it has its turn, and takes the queue up.
+        turnUntil("the destroyed service released the saved-queue restore wait") { replacement.isCompleted }
+        assertFalse("the destroyed service accepted a replacement queue", runBlocking { replacement.await() })
+        turnUntil("the first explicit look released its turn") { first.isCompleted }
+        runBlocking { first.await() }
+
         service = Robolectric.buildService(PlaybackService::class.java).create().get()
         service.foreground = Android()
         inside = service.inside()
-        settle()
+        turnUntil("the recreated service has attached its player") { step.here != null }
         val later = scope.async { step.check() }
-        turnUntil("a later look ran") { later.isCompleted }
-        turnUntil("the queue was taken up") { inside.player.queue.current()?.id == "pc1" }
+        turnUntil("a later look acquired and released the turn") { later.isCompleted }
+        runBlocking { later.await() }
+        turnUntil("the recreated service took up pc1") { inside.player.queue.current()?.id == "pc1" }
     }
 
     @Test

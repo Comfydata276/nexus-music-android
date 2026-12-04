@@ -4,7 +4,7 @@ import android.app.Application
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -78,13 +78,18 @@ class StandInServer {
     fun signIn(app: Application, username: String = "tester") {
         // (After the machine's own start, which reads what is kept and publishes from it: a
         // sign-in written under it would be published twice, the second replacing the first.)
-        runBlocking { withTimeout(30_000) { app.graph.session.restored() } }
+        checkNotNull(runBlocking { withTimeoutOrNull(30_000) { app.graph.session.restored() } }) {
+            "timed out waiting for the stand-in's initial session restoration"
+        }
         app.graph.session.signIn(address, username, "a password")
-        runBlocking {
-            withTimeout(30_000) {
+        var waitingFor = "the signed-in session for $username"
+        val account = runBlocking {
+            withTimeoutOrNull(30_000) {
                 val signedIn = app.graph.session.state.first { it is org.medianexus.music.SessionState.SignedIn && it.account.username == username } as org.medianexus.music.SessionState.SignedIn
+                waitingFor = "the account graph for $username"
                 app.graph.accounts.state.first { it?.api === signedIn.api }
             }
         }
+        checkNotNull(account) { "timed out waiting for $waitingFor" }
     }
 }
