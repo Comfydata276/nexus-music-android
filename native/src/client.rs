@@ -26,7 +26,7 @@ use serde_json::value::RawValue;
 
 use nexus_core::link::host::ClaimHold;
 use nexus_core::nexus::account::{RequestHead, Stamp};
-use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows};
+use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows, LineId};
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
 use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
@@ -57,6 +57,26 @@ const REFUSED: &str = "The shared library was handed something it doesn't take."
 
 pub(crate) fn take_link_ingress(machine: u64) -> Result<VecDeque<Ingress>, ()> {
     machines().lock().map_err(|_| ())?.get_mut(&machine).ok_or(())?.link.as_mut().ok_or(())?.inbox.take()
+}
+
+pub(crate) fn link_socket_lost(machine: u64, line: LineId, at_ms: u64) -> bool {
+    machines().lock().ok().and_then(|mut all|
+        all.get_mut(&machine)?.link.as_mut().map(|link| link.inbox.socket_lost(line, at_ms))
+    ).unwrap_or(false)
+}
+
+#[derive(Deserialize)]
+struct SocketLoss {
+    machine: u64,
+    line: LineId,
+    at_ms: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLinkSocketLost<'l>(
+    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
+) -> jbyteArray {
+    call_private(env, input, |loss: SocketLoss| Ok(link_socket_lost(loss.machine, loss.line, loss.at_ms)))
 }
 
 /// Tests: a machine with a link and no server behind it, whose inbox the test fills.

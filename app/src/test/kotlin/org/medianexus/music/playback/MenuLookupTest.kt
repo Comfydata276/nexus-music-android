@@ -38,6 +38,7 @@ class MenuLookupTest {
     private val app = RuntimeEnvironment.getApplication()
     private lateinit var service: PlaybackService
     private lateinit var controller: MediaController
+    private var server: StandInServer? = null
     /** As the menus' work runs: on a background dispatcher, failures not thrown at the test. */
     private val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + kotlinx.coroutines.CoroutineExceptionHandler { _, e -> errors += e })
@@ -59,9 +60,11 @@ class MenuLookupTest {
     @After
     fun stop() {
         scope.cancel()
+        app.graph.player.release()
         controller.release()
         service.onDestroy()
         settle()
+        server?.stop()
     }
 
     private fun settle() = shadowOf(Looper.getMainLooper()).idle()
@@ -90,18 +93,27 @@ class MenuLookupTest {
 
     @Test
     fun aLookupOvertakenBySomethingChosenSinceDoesNothing() {
+        val standIn = StandInServer().also { server = it; it.start() }
+        standIn.signIn(app)
+        val screens = app.graph.player
+        screens.connect()
+        until("the screens have the restored queue revision") { screens.reported.value }
         var acted = false
         val gate = CompletableDeferred<Unit>()
         val reached = CompletableDeferred<Unit>()
-        app.graph.player.afterLookup(scope, {
+        screens.afterLookup(scope, {
             reached.complete(Unit)
             gate.await()
             listOf(Song(id = "s1"))
         }) { acted = true }
         until("the lookup is out") { reached.isCompleted }
-        // Something else is chosen while it is out.
-        app.graph.player.addToQueue(listOf(Song(id = "s9")))
-        gate.complete(Unit)
+        try {
+            // The older lookup returns only after the player has accepted the newer edit.
+            screens.queueSongs(listOf(Song(id = "s9")), next = false, PlayerAim.Here(screens.queue.value)) {}
+            until("the newer song is queued") { service.inside().player.queue.current()?.id == "s9" }
+        } finally {
+            gate.complete(Unit)
+        }
         settle()
         assertEquals(false, acted)
     }

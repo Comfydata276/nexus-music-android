@@ -49,6 +49,7 @@ import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.FastScroll
 import org.medianexus.music.ui.parts.initialOf
 import org.medianexus.music.ui.parts.songCount
+import org.medianexus.music.ui.player.paintedListPlayback
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.SongMenu
 import org.medianexus.music.ui.shell.likedSongs
@@ -92,9 +93,9 @@ fun SongsContent() {
     val marks = rememberDownloadMarks()
     val likedSet = likedSongs()
     val player = ui.player
-    val from by player.from.collectAsStateWithLifecycle()
-    val queueShuffle by player.shuffle.collectAsStateWithLifecycle()
-    val shuffle = if (key == from.source) queueShuffle else settings.lists[key]?.shuffle ?: false
+    val playback = paintedListPlayback()
+    val from = playback.from
+    val shuffle = if (from.isList(key)) playback.shuffle else settings.lists[key]?.shuffle ?: false
     val list = rememberLazyListState()
     val now = shown
     val table = now?.list?.songs
@@ -150,9 +151,9 @@ fun SongsContent() {
                         title = context,
                         canPlay = now?.order?.isNotEmpty() == true,
                         playing = from.isList(key) && !from.paused,
-                        onPlay = { if (from.isList(key)) player.playPause() else play(0, any = true) },
+                        onPlay = { if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) else play(0, any = true) },
                         shuffle = shuffle,
-                        onShuffle = { ui.toggleListShuffle(key, from.source, queueShuffle) },
+                        onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
                         inline = inline,
                     )
                 }

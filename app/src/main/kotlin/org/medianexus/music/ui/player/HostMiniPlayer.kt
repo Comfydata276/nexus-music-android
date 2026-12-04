@@ -80,7 +80,8 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     if (now == null && !awaitingFull && host?.reconnecting != true) return
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
-    val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
+    val ownQueue by player.queue.collectAsStateWithLifecycle()
+    val playing = if (follows) remote?.playButtonShowsPause == true else ownPlaying
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
@@ -90,28 +91,29 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val position = player.position.collectAsStateWithLifecycle()
     val duration = player.duration.collectAsStateWithLifecycle()
     val res = androidx.compose.ui.platform.LocalResources.current
-    val local = remote == null && !awaitingFull
+    val local = !follows
+    val aim = paintedPlayer(ownQueue, host, snapshot, remote)
     MiniPlayerFace(
         cover = now?.coverArt.orEmpty(),
-        title = now?.title ?: stringResource(R.string.nothing_playing),
+        title = now?.title.orEmpty(),
         artist = now?.artistLabel.orEmpty(),
         host = host,
         status = if (follows) null else error ?: if (buffering) stringResource(R.string.buffering) else null,
         statusIsError = !follows && error != null,
         liked = liked.takeIf { now != null && !follows },
         onLike = {
-            player.toggleLike()
+            now?.let(player::toggleLike)
             ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
         },
         playing = playing,
         playEnabled = !waiting,
-        onPlayPause = player::playPause,
+        onPlayPause = { player.playPause(aim, wasPlaying = playing) },
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
         duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
         onOpen = { ui.nowPlaying = true },
-        onNext = player::next,
-        onPrevious = player::previous,
+        onNext = { player.next(aim) },
+        onPrevious = { player.previous(aim) },
         modifier = modifier,
     )
 }
@@ -152,6 +154,7 @@ fun MiniPlayerFace(
     val nextLabel = stringResource(R.string.next)
     val previousLabel = stringResource(R.string.previous)
     val shape = RoundedCornerShape(Theme.dimens.radius)
+    val gestureButtons by rememberUpdatedState(Triple(onOpen, onNext, onPrevious))
     Box(
         modifier
             .fillMaxWidth()
@@ -163,15 +166,20 @@ fun MiniPlayerFace(
             .pointerInput(held, reconnecting) {
                 var dx = 0f
                 var dy = 0f
+                var pressed = gestureButtons
                 detectDragGestures(
-                    onDragStart = { dx = 0f; dy = 0f },
+                    onDragStart = {
+                        dx = 0f
+                        dy = 0f
+                        pressed = gestureButtons
+                    },
                     onDragEnd = {
                         val wide = size.width * 0.25f
                         when {
-                            dy < -48.dp.toPx() && abs(dy) > abs(dx) -> onOpen()
+                            dy < -48.dp.toPx() && abs(dy) > abs(dx) -> pressed.first()
                             held && !reconnecting -> Unit
-                            dx < -wide -> onNext()
-                            dx > wide -> onPrevious()
+                            dx < -wide -> pressed.second()
+                            dx > wide -> pressed.third()
                         }
                         scope.launch { slide.animateTo(0f, tween(180)) }
                     },
@@ -200,7 +208,13 @@ fun MiniPlayerFace(
             Cover(cover, Modifier.size(44.dp), CoverShape.ROW)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 // With the host's name on line two, the artist joins the title (as in 3.1).
-                val first = if (follows && artist.isNotEmpty()) stringResource(R.string.host_song_by, title, artist) else title
+                val first = when {
+                    title.isEmpty() && reconnecting -> host?.hostName?.takeIf(String::isNotEmpty)
+                        ?: stringResource(R.string.host_reconnecting)
+                    title.isEmpty() -> stringResource(R.string.nothing_playing)
+                    follows && artist.isNotEmpty() -> stringResource(R.string.host_song_by, title, artist)
+                    else -> title
+                }
                 BasicText(first, style = Theme.type.rowTitle.copy(color = colors.text, fontSize = Theme.type.cardTitle.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 when {
                     host?.reconnecting == true -> MiniHostLine(host)

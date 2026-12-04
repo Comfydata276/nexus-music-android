@@ -2,21 +2,62 @@ package org.medianexus.music.playback
 
 import android.app.Notification
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.view.inspector.WindowInspector
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.media3.session.MediaController
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
+import org.medianexus.music.BuildConfig
+import org.medianexus.music.R
 import org.medianexus.music.graph
 import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.LinkRouting
+import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.ui.link.LocalHostLink
+import org.medianexus.music.ui.lists.SongListPage
+import org.medianexus.music.ui.lists.Selection
+import org.medianexus.music.ui.lists.SelectionBar
+import org.medianexus.music.ui.menu.SongMenuSheet
+import org.medianexus.music.ui.parts.HeroData
+import org.medianexus.music.ui.player.HostMiniPlayer
+import org.medianexus.music.ui.player.LyricsPanel
+import org.medianexus.music.ui.player.QueueList
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.PageFeed
+import org.medianexus.music.ui.shell.Sheet
+import org.medianexus.music.ui.shell.SongMenu
+import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -102,23 +143,389 @@ class OrderOfChoicesTest {
         return gate
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
-    fun resumingTakesAPlaceAtTheTap() {
+    fun aRefusedHeldPlayDoesNotTakeAnEarlierLookupsChoice() {
+        val scheduler = kotlinx.coroutines.test.TestCoroutineScheduler()
+        val said = mutableListOf<String>()
+        val link = org.medianexus.music.nexus.PhoneLink(scope, { true }, { said += it }, { emptyMap() },
+            clock = { scheduler.currentTime }, dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scheduler),
+            oneHost = true, nativeTurn = { input, _ ->
+                val effect = if (input["event"] is kotlinx.serialization.json.JsonObject)
+                    """[{"app_transport":"held","host_name":"Den"}]""" else "[]"
+                kotlinx.serialization.json.Json.decodeFromString(
+                    """{"effects":$effect,"snapshot":{"host":{"shown":{"held":{"device":2}},"host_name":"Den","dim":true}}}""",
+                )
+            })
+        val screens = app.graph.player
+        val original = screens.phoneLink
+        screens.phoneLink = link
+        try {
+            link.open(1, {}, {})
+            link.ingress(kotlinx.serialization.json.Json.decodeFromString(
+                """{"link_ready":true,"line":{"effects":[{"ready":{"line":{"account_generation":1,"line_generation":1},"ready":{"places":[]}}}]}}""",
+            ))
+            scheduler.runCurrent()
+            val acted = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val gate = lookupOut(acted, "album")
+            val before = Choices.latest
+            screens.playPause(PlayerAim.Host(link.host.value?.transportDevice, link.host.value?.transportView), wasPlaying = false)
+            scheduler.runCurrent()
+            assertEquals(listOf("Waiting to reconnect to Den. Try again shortly."), said)
+            try {
+                assertEquals("a refused press cannot take a choice", before, Choices.latest)
+            } finally {
+                gate.complete(Unit)
+            }
+            until("the earlier lookup still acts") { acted.isNotEmpty() }
+            assertEquals(listOf("album"), acted.toList())
+        } finally {
+            screens.phoneLink = original
+            link.shut()
+        }
+    }
+
+    @Test
+    fun aNextPaintedForThisPhoneGetsWordsIfDenBecameHost() = changingPaint { paint ->
+        val activity = paint.show { HostMiniPlayer() }
+        val next = paint.nextFrom(activity)
+        paint.denHosts()
+        next()
+        settle()
+        assertEquals("north", service.inside().player.queue.current()?.id)
+        assertEquals(emptyList<JsonObject>(), paint.remotePresses)
+        assertEquals(listOf("Playback devices changed. Try again."), paint.words)
+    }
+
+    @Test
+    fun aNextPaintedForThisPhoneAdvancesItWhileItStillOwnsTheQueue() = changingPaint { paint ->
+        paint.nextFrom(paint.show { HostMiniPlayer() })()
+        until("the service advances the painted queue") { service.inside().player.queue.current()?.id == "south" }
+        assertEquals(emptyList<JsonObject>(), paint.remotePresses)
+        assertEquals(emptyList<String>(), paint.words)
+    }
+
+    @Test
+    fun aLyricLinePaintedForThisPhoneNeverSeeksOnDen() = changingPaint { paint ->
+        server.answersById["getLyricsBySongId north"] =
+            """"lyricsList":{"structuredLyrics":[{"synced":true,"line":[{"start":0,"value":"North begins"},{"start":45000,"value":"North chorus"}]}]}"""
+        val song = checkNotNull(app.graph.player.song.value)
+        val aim = PlayerAim.Here(app.graph.player.queue.value)
+        val activity = paint.show { LyricsPanel(song, aim = aim) }
+        fun line() = paint.nodes(activity).find {
+            it.config.getOrNull(SemanticsProperties.Text)?.any { line -> line.text == "North chorus" } == true
+        }
+        until("the north chorus is painted") { line() != null }
+        val seek = checkNotNull(line()?.config?.getOrNull(SemanticsActions.OnClick)?.action)
+        paint.denHosts()
+        seek()
+        paint.scheduler.runCurrent()
+        settle()
+        assertEquals("A lyric tap must stay aimed at North on the phone", emptyList<JsonObject>(), paint.remotePresses)
+        assertEquals("north", service.inside().player.queue.current()?.id)
+        assertEquals(listOf("Playback devices changed. Try again."), paint.words)
+    }
+
+    @Test
+    fun aPlayPaintedForThisPhoneAndRefusedByTheServiceLeavesAnEarlierLookup() = changingPaint { paint ->
+        val activity = paint.show { HostMiniPlayer() }
+        val play = paint.nodes(activity).firstNotNullOfOrNull { node ->
+            node.config.getOrNull(SemanticsActions.OnClick)?.action?.takeIf {
+                app.getString(org.medianexus.music.R.string.play) in
+                    node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+            }
+        } ?: error("the playback control is painted")
+        val acted = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val gate = lookupOut(acted, "album")
+        val before = Choices.latest
+        try {
+            paint.denHosts()
+            play()
+            settle()
+            assertEquals("the refused Play must not take a choice", before, Choices.latest)
+            assertEquals(listOf("Playback devices changed. Try again."), paint.words)
+            assertFalse(service.inside().exo.playWhenReady)
+        } finally {
+            gate.complete(Unit)
+        }
+        until("the earlier lookup can still start") { acted.isNotEmpty() }
+        assertEquals(listOf("album"), acted.toList())
+    }
+
+    @Test
+    fun aPaintedAlbumPlayDoesNotResumeDensUnrelatedMusic() = changingPaint { paint ->
+        val title = "The painted queue"
+        val feed = PageFeed<Unit>()
+        val activity = paint.show {
+            SongListPage("album:painted", HeroData("Album", title), paintedSongs, title, feed, "Empty")
+        }
+        val play = paint.button(activity, app.getString(R.string.play_named, title))
+        paint.denHosts()
+        play()
+        paint.scheduler.runCurrent()
+        settle()
+        assertEquals("the local album button cannot resume the other device's song", emptyList<JsonObject>(), paint.remotePresses)
+        assertFalse(service.inside().exo.playWhenReady)
+        assertEquals(listOf("Playback devices changed. Try again."), paint.words)
+    }
+
+    @Test
+    fun aRemotePlayerWithoutAListIdentityLeavesTheAlbumOnItsStartAction() = changingPaint { paint ->
+        controller.play()
+        until("the local album is playing in its saved player") { !app.graph.player.from.value.paused }
+        paint.denHosts(starts = true)
+        val title = "The painted queue"
+        val feed = PageFeed<Unit>()
+        val activity = paint.show {
+            SongListPage("album:painted", HeroData("Album", title), paintedSongs, title, feed, "Empty")
+        }
+        paint.button(activity, app.getString(R.string.play_named, title))()
+        until("the ordinary start carries the album's songs") {
+            paint.scheduler.runCurrent()
+            paint.starts.isNotEmpty()
+        }
+        assertEquals(paintedSongs.map { JsonPrimitive(it.id) }, paint.starts.single()["songs"]?.jsonArray)
+        assertTrue(paint.remotePresses.isEmpty())
+    }
+
+    @Test
+    @Config(qualifiers = "w600dp-h1000dp")
+    fun aRefusedQueueMenuRemovalStillShowsThePlayersRow() = changingPaint { paint ->
+        until("the player publishes South in its queue") { app.graph.player.queue.value.songs.any { it.id == "south" } }
+        val activity = paint.show { QueueList() }
+        paint.button(activity, app.getString(R.string.more_options_for, "South"))()
+        val remove = checkNotNull(paint.ui.menu?.remove)
+        service.inside().player.enqueue(listOf(Song(id = "east", title = "East", duration = 120)), playNext = false)
+        until("the queue sheet shows the new revision") { paint.hasText(activity, "East") }
+        remove()
+        until("the service refuses the old removal") { paint.words.isNotEmpty() }
+        shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertTrue(app.graph.player.queue.value.songs.any { it.id == "south" })
+        assertTrue("the unchanged South row must still be visible", paint.hasText(activity, "South"))
+        assertEquals(listOf("Playback devices changed. Try again."), paint.words)
+    }
+
+    @Test
+    fun librarySongMenuGivesBothQueuePressesReconnectWords() = changingPaint { paint ->
+        paint.denHosts(held = true)
+        val menu = SongMenu(Song(id = "east", title = "East", duration = 120))
+        val activity = paint.show { SongMenuSheet(menu) {} }
+        val next = paint.menuEntry(activity, app.getString(R.string.play_next))
+        val add = paint.menuEntry(activity, app.getString(R.string.add_to_queue))
+        next()
+        add()
+        until("both queue presses settle") {
+            paint.scheduler.runCurrent()
+            paint.words.size >= 2
+        }
+        assertEquals(List(2) { "Waiting to reconnect to Den. Try again shortly." }, paint.words)
+        assertTrue(app.graph.player.queue.value.songs.none { it.id == "east" })
+    }
+
+    @Test
+    fun selectedLibrarySongsGetReconnectWordsWithoutStartingAChoice() = changingPaint { paint ->
+        paint.denHosts(held = true)
+        val selected = Selection().apply { toggle(0); toggle(1) }
+        val activity = paint.show {
+            SelectionBar(selected, { paintedSongs })
+            (LocalUi.current.sheet as? Sheet.Drawn)?.content { action -> action() }
+        }
+        paint.button(activity, app.getString(R.string.more))()
+        val before = Choices.latest
+        paint.menuEntry(activity, app.getString(R.string.add_to_queue))()
+        until("the queued selection gets its words") {
+            paint.scheduler.runCurrent()
+            paint.words.isNotEmpty()
+        }
+        assertEquals(listOf("Waiting to reconnect to Den. Try again shortly."), paint.words)
+        assertEquals(before, Choices.latest)
+        assertEquals(paintedSongs.map { JsonPrimitive(it.id) },
+            paint.remotePresses.single()["host_control"]?.jsonObject?.get("action")?.jsonObject
+                ?.get("queue_songs")?.jsonObject?.get("songs")?.jsonArray)
+    }
+
+    private val paintedSongs = listOf(Song(id = "north", title = "North", duration = 120),
+        Song(id = "south", title = "South", duration = 120))
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun changingPaint(test: (Paint) -> Unit) {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val paint = Paint()
+        val graphField = app.graph.javaClass.getDeclaredField("phoneLink").apply { isAccessible = true }
+        val original = graphField.get(app.graph)
+        val screens = app.graph.player
+        val oldLink = screens.phoneLink
+        graphField.set(app.graph, paint.link)
+        screens.release()
+        screens.phoneLink = paint.link
+        screens.connect()
+        val watching = scope.launch(Dispatchers.Main.immediate, start = CoroutineStart.UNDISPATCHED) {
+            app.graph.toasts.shown.collect { paint.words += it }
+        }
+        try {
+            paint.link.open(1, {}, {})
+            paint.link.ingress(Json.decodeFromString(
+                """{"link_ready":true,"line":{"effects":[{"ready":{"line":${paint.line},"ready":{"places":[${paint.denPlace}]}}}]}}""",
+            ))
+            paint.scheduler.runCurrent()
+            server.holdStreams = true
+            screens.play(paintedSongs, 0, "The painted queue", source = "album:painted")
+            until("the local queue is painted") { screens.song.value?.id == "north" }
+            controller.pause()
+            until("the local player is paused") { !screens.playing.value }
+            paint.words.clear()
+            test(paint)
+        } finally {
+            watching.cancel()
+            paint.activity?.finish()
+            paint.link.shut()
+            screens.phoneLink = oldLink
+            graphField.set(app.graph, original)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private inner class Paint {
+        var activity: ComponentActivity? = null
+        lateinit var ui: Ui
+        val scheduler = TestCoroutineScheduler()
+        val words = mutableListOf<String>()
+        val remotePresses = mutableListOf<JsonObject>()
+        val starts = mutableListOf<JsonObject>()
+        val line = """{"account_generation":1,"line_generation":1}"""
+        val denPlace = """{"device":2,"place":"${"02".repeat(16)}","name":"Den","kind":"pc","speaks":[1,1]}"""
+        private var den = false
+        private var held = false
+        private var sendStarts = false
+        val link = PhoneLink(scope, { true }, { words += it }, { emptyMap() },
+            clock = { scheduler.currentTime }, dispatcher = StandardTestDispatcher(scheduler), oneHost = true,
+            nativeTurn = { input, _ ->
+                val event = input["event"] as? JsonObject
+                (event?.get("play") as? JsonObject)?.let(starts::add)
+                val press = event?.takeIf { "host_control" in it }
+                press?.let(remotePresses::add)
+                buildJsonObject {
+                    if (held && press != null) put("effects", Json.parseToJsonElement("""[{"app_transport":"held","host_name":"Den"}]"""))
+                    put("snapshot", buildJsonObject {
+                        put("routing", buildJsonObject { put("steering", den) })
+                        put("route_actions", JsonArray(List(10) { JsonArray(List(15) { index ->
+                            JsonPrimitive(when {
+                                sendStarts && index == LinkRouting.Input.START.ordinal -> LinkRouting.Action.REMOTE_START.ordinal
+                                den -> LinkRouting.Action.REMOTE.ordinal
+                                else -> LinkRouting.Action.EXISTING.ordinal
+                            })
+                        }) }))
+                        put("route_handle", 1)
+                        if (sendStarts) {
+                            put("controls_remote", true)
+                            put("selected_row", 8)
+                            put("selected", JsonObject(Json.parseToJsonElement(denPlace).jsonObject + ("line" to Json.parseToJsonElement(line))))
+                        }
+                        put("host", buildJsonObject {
+                            val place = if (held) "held" else "there"
+                            put("shown", if (den) Json.parseToJsonElement("""{"$place":{"device":2}}""") else JsonPrimitive("nobody"))
+                            if (den) put("host_name", "Den")
+                            if (held) put("dim", true)
+                        })
+                        if (den) put("remote", Json.parseToJsonElement(
+                            """{"handle":9,"view":{"against":{"queue_number":3,"at":{"generation":4}},"player":{"full":{"now":{"id":"den-song","title":"Den Song","duration":120}}}}}""",
+                        ))
+                    })
+                }
+            })
+
+        fun denHosts(held: Boolean = false, starts: Boolean = false) {
+            den = true
+            this.held = held
+            sendStarts = starts
+            link.wake()
+            scheduler.runCurrent()
+            assertEquals(true, service.linkRouting?.steering)
+        }
+
+        fun show(content: @Composable () -> Unit): ComponentActivity {
+            ui = Ui(app.graph, Navigator.fresh()).apply { account = app.graph.accounts.state.value }
+            return Robolectric.buildActivity(ComponentActivity::class.java).setup().get().also {
+                activity = it
+                it.setContent {
+                    CompositionLocalProvider(LocalUi provides ui, LocalHostLink provides link) {
+                        NexusTheme(THEMES[0], content = content)
+                    }
+                }
+                shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+        }
+
+        fun nextFrom(screen: ComponentActivity): () -> Boolean =
+            nodes(screen).flatMap { it.config.getOrNull(SemanticsActions.CustomActions).orEmpty() }
+                .first { it.label == app.getString(org.medianexus.music.R.string.next) }.action
+
+        fun button(screen: ComponentActivity, label: String): () -> Boolean = findAction(screen, label) {
+            label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+        }
+
+        fun menuEntry(screen: ComponentActivity, label: String): () -> Boolean = findAction(screen, label) { textIs(it, label) }
+
+        fun hasText(screen: ComponentActivity, label: String): Boolean = nodes(screen).any { textIs(it, label) }
+
+        private fun textIs(node: SemanticsNode, label: String): Boolean =
+            node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == label }
+
+        private fun findAction(screen: ComponentActivity, label: String, matches: (SemanticsNode) -> Boolean): () -> Boolean {
+            fun action() = nodes(screen).firstNotNullOfOrNull { node ->
+                node.config.getOrNull(SemanticsActions.OnClick)?.action?.takeIf { matches(node) }
+            }
+            until("the action for $label is painted") { action() != null }
+            return checkNotNull(action())
+        }
+
+        fun nodes(screen: ComponentActivity): List<SemanticsNode> {
+            fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
+            fun under(view: View): List<SemanticsNode> = when (view) {
+                is ViewRootForTest -> all(view.semanticsOwner.rootSemanticsNode)
+                is ViewGroup -> (0 until view.childCount).flatMap { under(view.getChildAt(it)) }
+                else -> emptyList()
+            }
+            return (listOf(screen.window.decorView) + WindowInspector.getGlobalWindowViews()).distinct().flatMap(::under)
+        }
+    }
+
+    @Test
+    fun resumingTheLoadedSongTakesAPlace() {
+        app.graph.player.play(listOf(Song(id = "resume", title = "Resume")), 0, "A list")
+        until("the screens have the song to resume") { app.graph.player.song.value?.id == "resume" }
+        controller.pause()
+        until("paused before resuming") { !service.inside().exo.playWhenReady }
+
         val acted = java.util.Collections.synchronizedList(mutableListOf<String>())
         val gate = lookupOut(acted, "album")
         // Play on what is loaded, while the album's songs are still being looked up.
-        app.graph.player.playPause()
-        gate.complete(Unit)
+        val before = Choices.latest
+        app.graph.player.let { it.playPause(PlayerAim.Here(it.queue.value), it.playing.value) }
+        try {
+            until("the resume takes effect on the connected local controller") { Choices.latest > before }
+        } finally {
+            gate.complete(Unit)
+        }
         settle()
         assertEquals("the older lookup replaced what was resumed", emptyList<String>(), acted.toList())
     }
 
     @Test
-    fun aTapOnAnEntryOfTheQueueTakesAPlaceAtTheTap() {
+    fun aJumpToAStillCurrentQueueEntryTakesAPlace() {
+        val player = app.graph.player
+        server.holdStreams = true
+        player.play(listOf(Song(id = "first"), Song(id = "next")), 0, "A list")
+        until("the queue is on screen") { player.queue.value.songs.singleOrNull()?.id == "next" }
+        val painted = player.queue.value
         val acted = java.util.Collections.synchronizedList(mutableListOf<String>())
         val gate = lookupOut(acted, "album")
-        app.graph.player.jump(42L)
-        gate.complete(Unit)
+        try {
+            player.jump(painted.uids.single(), painted)
+            until("the service jumped to the painted entry") { service.inside().player.queue.current()?.id == "next" }
+        } finally {
+            gate.complete(Unit)
+        }
         settle()
         assertFalse("the older lookup replaced the entry tapped", "album" in acted)
     }
@@ -301,9 +708,9 @@ class OrderOfChoicesTest {
         }) { songs -> app.graph.player.play(songs, 0, "The album") }
         until("the lookup is out") { reached.isCompleted }
         // Pause, and Play again, quickly: the second Play is on what is loaded.
-        app.graph.player.playPause()
+        app.graph.player.let { it.playPause(PlayerAim.Here(it.queue.value), it.playing.value) }
         settle()
-        app.graph.player.playPause()
+        app.graph.player.let { it.playPause(PlayerAim.Here(it.queue.value), it.playing.value) }
         settle()
         // Then the album's songs arrive.
         gate.complete(Unit)
@@ -321,7 +728,7 @@ class OrderOfChoicesTest {
         until("the list played") { inside.player.queue.current()?.id == "here0" && inside.exo.playWhenReady }
         until("the screens see it playing") { app.graph.player.playing.value }
         val before = Choices.latest
-        app.graph.player.playPause()
+        app.graph.player.let { it.playPause(PlayerAim.Here(it.queue.value), it.playing.value) }
         until("paused") { !inside.exo.playWhenReady }
         settle()
         assertEquals("a Pause tapped on the phone took other than one place", before + 1, Choices.latest)
@@ -344,7 +751,7 @@ class OrderOfChoicesTest {
         // (As the screens see it: their Play/Pause button is a Pause.)
         until("the screens see it playing") { app.graph.player.playing.value }
         // Pause, on the phone: its delivery held (the player's thread not let run).
-        app.graph.player.playPause()
+        app.graph.player.let { it.playPause(PlayerAim.Here(it.queue.value), it.playing.value) }
         // Play on a list, straight after.
         val chosen = List(3) { Song(id = "chosen$it", title = "Chosen $it") }
         app.graph.player.play(chosen, 0, "Chosen")

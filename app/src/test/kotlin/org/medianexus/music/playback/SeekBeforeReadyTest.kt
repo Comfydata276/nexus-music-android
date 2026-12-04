@@ -173,7 +173,7 @@ class SeekBeforeReadyTest {
         val shows = shown(screens)
 
         // The person drags the bar on the app's own player to 1:00.
-        screens.seek(60_000)
+        screens.seek(60_000, PlayerAim.Here(screens.queue.value))
         settle()
 
         // The place is moved in the player, and the screen shows the place the player holds.
@@ -214,11 +214,11 @@ class SeekBeforeReadyTest {
         val shows = shown(screens)
 
         // A drag on the paused song's bar, then Play.
-        screens.seek(45_000)
+        screens.seek(45_000, PlayerAim.Here(screens.queue.value))
         settle()
         assertEquals("the place in the player", 45_000L, inside.exo.currentPosition)
         assertEquals("the place on the screen", 45_000L, shows())
-        screens.playPause()
+        screens.playPause(PlayerAim.Here(screens.queue.value), screens.playing.value)
         until("the player is asked to play") { inside.exo.playWhenReady }
         assertEquals("s1", inside.player.queue.current()?.id)
         assertTrue("it starts from ${inside.exo.currentPosition} ms, not from the dragged place", inside.exo.currentPosition in 45_000L..47_000L)
@@ -266,7 +266,7 @@ class SeekBeforeReadyTest {
         // place the player holds, whatever was asked for.
         val screens = screens()
         val shows = shown(screens)
-        screens.seek(30_000)
+        screens.seek(30_000, PlayerAim.Here(screens.queue.value))
         settle()
         assertEquals(0L, inside.exo.currentPosition)
         assertEquals(0L, shows())
@@ -285,7 +285,7 @@ class SeekBeforeReadyTest {
         assertEquals("2026-01-01T00:00:00Z", here().taken())
         assertEquals(2, inside.player.ahead)
 
-        screens.clear(queued = false)
+        screens.clear(queued = false, expected = screens.queue.value)
         until("what was to come is gone") { inside.player.ahead == 0 }
         assertEquals("pc0", inside.player.queue.current()?.id)
         // The person's own doing: this phone's queue from the tap, by this phone's clock.

@@ -330,6 +330,8 @@ class Nexus internal constructor(
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
         }, report = ::hostReport, otherHost = { generation ->
             live?.hostNamedElsewhere(generation)
+        }, socketLost = { line, at ->
+            Core.nexusLinkSocketLost(machine, line, at)
         }, fault = { line ->
             onWorker {
                 tellLine(buildJsonObject {

@@ -44,6 +44,9 @@ data class HostUi(
     val trouble: Trouble? = null,
     /** The muted Settings line when the server has linking off or cannot judge; else empty. */
     val settings: String = "",
+    val transportDevice: kotlinx.serialization.json.JsonPrimitive? = null,
+    val transportView: Long? = null,
+    val heldUntilMs: Long? = null,
 ) {
     val reconnecting: Boolean get() = shown == Shown.HELD
 

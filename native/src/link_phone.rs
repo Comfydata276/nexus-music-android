@@ -174,11 +174,12 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
+    HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction },
+    SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction },
     HardwareVolume { row: u64, direction: i8, intervals: u32, repeat: bool, key: String },
     #[cfg(test)]
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
     Takeover { routing: u64, stale: bool, origin: usize, input: usize },
-    Add { row: u64, songs: Vec<String>, next: bool },
     Play { row: u64, songs: Vec<String>, start: usize, context: String },
     PlayHere,
     ContinueHere { press: u64, device: u64 },
@@ -192,6 +193,13 @@ enum Event {
     TakeOffer,
     /// One-host mode: the words for a press that did not get through were seen.
     ClearTrouble,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScreenAction {
+    Transport(Press),
+    QueueSongs { songs: Vec<String>, next: bool },
 }
 
 #[derive(Deserialize)]
@@ -1065,15 +1073,8 @@ impl Phone {
                         }
                     },
                     Ingress::Delivery { line, reply } => self.device.delivery_on_turn(line, reply, &turn),
-                    Ingress::Cancel { line } => {
-                        if self.incoming_mark.is_some_and(|(key, _)| key.line == line) {
-                            self.incoming_mark = None;
-                        }
-                        if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
-                            self.place_kinds = None;
-                        }
-                        self.device.close(line, now_ms)
-                    }
+                    Ingress::Cancel { line } => self.close_player_line(line, now_ms),
+                    Ingress::SocketLost { line, at_ms } => self.close_player_line(line, at_ms.min(now_ms)),
                     Ingress::Host(heard) => {
                         let previous = self.device.host_rule().map(|rule| rule.authority());
                         self.device.host_heard(heard, now_ms);
@@ -1142,7 +1143,11 @@ impl Phone {
                     });
                 }
                 presentation.set(steer && finishing_work);
-                let acted = self.act(event, nonces.next(), &mut turn);
+                let acted = match event {
+                    Event::HostControl { view, device, action } if !steer =>
+                        self.app_host_transport(action, view, device.and_then(DeviceId::new), nonces.next(), &mut turn, &mut staged),
+                    other => self.act(other, nonces.next(), &mut turn),
+                };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
                         LiveEffect::WriteMark(request) => Some(request.key()),
@@ -1572,6 +1577,7 @@ impl Phone {
         }
         let rule = self.device.host_rule();
         wire["act"] = serde_json::to_value(rule.and_then(|rule| rule.act())).unwrap_or(Value::Null);
+        wire["held_until_ms"] = rule.and_then(|rule| rule.held_view_deadline()).into();
         // When that activation started (for the walks' logs and the app's tests; the screens
         // do not read it).
         wire["started_at_ms"] = rule.and_then(|rule| rule.state().started_at_ms).map_or(Value::Null, Value::from);
@@ -1683,9 +1689,64 @@ impl Phone {
         }
     }
 
+    fn close_player_line(&mut self, line: LineId, at_ms: u64) -> Vec<LiveEffect> {
+        if self.incoming_mark.is_some_and(|(key, _)| key.line == line) {
+            self.incoming_mark = None;
+        }
+        if self.place_kinds.as_ref().is_some_and(|(current, _)| *current == line) {
+            self.place_kinds = None;
+        }
+        self.device.close(line, at_ms)
+    }
+
+    fn app_host_transport(&mut self, action: ScreenAction, view: Option<u64>, device: Option<DeviceId>,
+        nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
+    ) -> Vec<LiveEffect> {
+        use nexus_core::link::host::Shown;
+
+        if self.device.host_rule().and_then(|rule| rule.held_view_deadline()).is_some_and(|at| turn.now_ms >= at) {
+            self.device.host_tick(turn.now_ms);
+        }
+        let capture = view.and_then(|handle| self.views.get(handle));
+        let aimed_at = device.or_else(|| capture.map(|view| view.peer.device));
+        let current = self.device.host_rule().map(|rule| rule.shown());
+        let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+        match current {
+            Some(Shown::Held { device }) if aimed_at == Some(device) => {
+                let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
+                staged.push(json!({"app_transport": "held", "host_name": name}));
+                Vec::new()
+            }
+            Some(Shown::There { device, .. }) if aimed_at == Some(device) => {
+                let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
+                    return changed();
+                };
+                if capture.peer != fresh.peer || fresh.stale
+                    || capture.against.queue_number != fresh.against.queue_number
+                    || capture.against.at.generation != fresh.against.at.generation
+                    || capture.player.full.now.as_ref().map(|e| &e.id) != fresh.player.full.now.as_ref().map(|e| &e.id)
+                {
+                    return changed();
+                }
+                let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
+                Self::screen_action(&mut self.device, action, Some(capture), nonce, turn)
+            }
+            _ => changed(),
+        }
+    }
+
+    fn screen_action(device: &mut LiveDevice, action: ScreenAction, capture: Option<&RemoteView>,
+        nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        match action {
+            ScreenAction::Transport(press) => device.press_on_player(capture, press, nonce, turn),
+            ScreenAction::QueueSongs { songs, next } => device.add(&songs, next, nonce, turn)
+                .unwrap_or_else(|| vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]),
+        }
+    }
+
     fn act(&mut self, event: Event, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         match event {
-            Event::Ingress | Event::Tick | Event::PrepareMark { .. } => Vec::new(),
+            Event::Ingress | Event::Tick | Event::PrepareMark { .. } | Event::HostControl { .. } => Vec::new(),
             Event::TakeOffer => {
                 // Core makes the deliberate start and says what to play: what was tapped, or
                 // (none) this phone's own player (4.6).
@@ -1736,6 +1797,19 @@ impl Phone {
             }),
             Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.pause_row(peer, nonce, turn)),
+            Event::SteerControl { row, view, action } => {
+                let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+                let Some(peer) = row.and_then(|row| self.rows.get(row)).copied() else { return changed() };
+                if Some(peer) != self.device.selected_peer() || !(turn.authorized)(peer, turn.now_ms) {
+                    return changed();
+                }
+                let captured = view.and_then(|handle| self.views.get(handle));
+                if view.is_some() && captured.is_none_or(|capture| capture.peer != peer) {
+                    return changed();
+                }
+                let Some(nonce) = nonce else { return changed() };
+                Self::screen_action(&mut self.device, action, captured, nonce, turn)
+            }
             Event::Press { view: Some(handle), origin: PhoneOrigin::App, input: PhoneInput::Control(press @ Press::Move(..)) } => {
                 match (self.views.get(handle), nonce) {
                     (Some(view), Some(nonce)) => self.device.press(Some(view), press, nonce, turn),
@@ -1787,13 +1861,6 @@ impl Phone {
                     if may_send { VolumeStatus::Queued } else { VolumeStatus::Failed },
                 });
                 if may_send { self.device.press_on_player(None, Press::Volume(to), nonce, turn) } else { Vec::new() }
-            }
-            Event::Add { row, songs, next } => {
-                if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {
-                    nonce.and_then(|nonce| self.device.add(&songs, next, nonce, turn)).unwrap_or_default()
-                } else {
-                    vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
-                }
             }
             Event::Play { row, songs, start, context } => {
                 if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {

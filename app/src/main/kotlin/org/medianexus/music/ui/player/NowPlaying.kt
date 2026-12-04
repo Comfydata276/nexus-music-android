@@ -67,10 +67,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
-import kotlinx.serialization.json.JsonPrimitive
-import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.playback.Repeat
 import org.medianexus.music.playback.Steered
+import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.ui.link.ConnectSheet
 import org.medianexus.music.ui.link.SteeringLine
 import org.medianexus.music.ui.link.canConnect
@@ -90,7 +89,6 @@ import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.shell.LocalNetworkBar
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
-import org.medianexus.music.ui.shell.SongMenu
 import org.medianexus.music.ui.theme.Theme
 
 /**
@@ -106,14 +104,16 @@ fun NowPlaying(onClose: () -> Unit) {
     val snapshot = linkSnapshot()
     // One-host mode: the host's player is shown while another device is the host.
     val hostLink = if (oneHost) LocalHostLink.current else null
-    val host = hostLink?.host?.collectAsStateWithLifecycle()?.value
-    val follows = !oneHost || host?.another == true
+    val hostState = hostLink?.host?.collectAsStateWithLifecycle()?.value
+    val follows = !oneHost || hostState?.another == true
     val preview = snapshot?.previewSong?.takeIf { follows }
     val remote = snapshot?.remote.takeUnless { preview != null }?.takeIf { follows }
+    val host = hostState?.copy(transportView = remote?.handle)
     val transportWaiting = follows && snapshot?.transportWaiting == true
     val awaitingFull = follows && snapshot?.awaitingFull == true
     val localSong by player.song.collectAsStateWithLifecycle()
     val localQueue by player.queue.collectAsStateWithLifecycle()
+    val aim = paintedPlayer(localQueue, host, snapshot, remote)
     val steered = if (oneHost) host?.another == true else snapshot?.steering != null
     val song = if (steered) preview ?: remote?.song else localSong
     val queue = remote?.queue ?: localQueue.takeIf { !steered } ?: org.medianexus.music.playback.UpNext()
@@ -215,7 +215,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     IconButton(R.drawable.ic_list_music, stringResource(R.string.queue), { ui.queueOpen = true }, tint = colors.text)
                 }
                 if (now != null && !awaitingFull) {
-                    IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more_options_for, now.title), { ui.menu = SongMenu(now) }, tint = colors.text)
+                    IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more_options_for, now.title), { ui.menu = ui.playerSongMenu(now, aim) }, tint = colors.text)
                 } else {
                     Spacer(Modifier.width(Theme.dimens.touch))
                 }
@@ -229,7 +229,7 @@ fun NowPlaying(onClose: () -> Unit) {
                         Column(Modifier.width(360.dp).padding(horizontal = 24.dp)) {
                             TransportControls(
                                 playing = false, shuffle = false, repeat = Repeat.OFF, canPrevious = true,
-                                waiting = transportWaiting, modesEnabled = false, host = host,
+                                waiting = transportWaiting, modesEnabled = false, host = host, aim = aim,
                             )
                             if (host?.reconnecting == true) PlayerDeviceLine(host, onOpen = { connectOpen = true })
                             else host?.trouble?.let { HostTroubleLine(it, hostLink::takeOffer) }
@@ -248,8 +248,8 @@ fun NowPlaying(onClose: () -> Unit) {
                     // type makes them taller than a short screen.
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
-                        if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side)) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, transportWaiting, awaitingFull, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side), aim, remote) else Art(now.coverArt, side)
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, transportWaiting, awaitingFull, aim = aim, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -261,8 +261,8 @@ fun NowPlaying(onClose: () -> Unit) {
                         verticalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Spacer(Modifier.height(8.dp))
-                        if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side)) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, transportWaiting, awaitingFull, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side), aim, remote) else Art(now.coverArt, side)
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, transportWaiting, awaitingFull, aim = aim, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 }
             }
@@ -281,7 +281,7 @@ private fun Art(cover: String, side: Dp) {
 
 @Composable
 private fun ColumnScope.Controls(
-    now: org.medianexus.music.net.Song, remote: Steered?, transportWaiting: Boolean, awaitingFull: Boolean, showAlbum: Boolean,
+    now: org.medianexus.music.net.Song, remote: Steered?, transportWaiting: Boolean, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
     queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {},
     host: HostUi? = null, onDevices: () -> Unit = {}, onTakeOffer: (Long) -> Unit = {},
 ) {
@@ -291,7 +291,7 @@ private fun ColumnScope.Controls(
     val colors = Theme.colors
     val liked by player.liked.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
-    val playing = !awaitingFull && (remote?.playButtonShowsPause ?: localPlaying)
+    val playing = if (aim is PlayerAim.Here) localPlaying else remote?.playButtonShowsPause == true
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
     // The service words it for the car ("When it's safe, open Nexus Music…"); on the phone
@@ -303,9 +303,9 @@ private fun ColumnScope.Controls(
     val error = if (reported != null && blocked) stringResource(R.string.local_network_short) else reported ?: refusal?.words
     val format by player.format.collectAsStateWithLifecycle()
     val localShuffle by player.shuffle.collectAsStateWithLifecycle()
-    val shuffle = remote?.shuffle ?: localShuffle
+    val shuffle = if (aim is PlayerAim.Here) localShuffle else remote?.shuffle == true
     val localRepeat by player.repeat.collectAsStateWithLifecycle()
-    val repeat = remote?.repeat ?: localRepeat
+    val repeat = if (aim is PlayerAim.Here) localRepeat else remote?.repeat ?: Repeat.OFF
     val canPrevious by player.canPrevious.collectAsStateWithLifecycle()
 
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -343,7 +343,7 @@ private fun ColumnScope.Controls(
             stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
             {
                 // As on Windows, a like says so.
-                player.toggleLike()
+                player.toggleLike(now)
                 ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
             },
             tint = if (liked) colors.warm else colors.muted,
@@ -373,8 +373,8 @@ private fun ColumnScope.Controls(
         overflow = TextOverflow.Ellipsis,
     )
     val held = host?.dim == true
-    if (!awaitingFull) SeekBar(remote, held)
-    TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting, modesEnabled = !awaitingFull, host = host)
+    if (!awaitingFull) SeekBar(remote, aim, held)
+    TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting, modesEnabled = !awaitingFull, host = host, aim = aim)
     if (host?.reconnecting != true) host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -390,7 +390,7 @@ private fun ColumnScope.Controls(
 @Composable
 private fun TransportControls(
     playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean, waiting: Boolean, modesEnabled: Boolean,
-    host: HostUi? = null,
+    host: HostUi?, aim: PlayerAim,
 ) {
     val player = LocalUi.current.player
     val colors = Theme.colors
@@ -400,23 +400,23 @@ private fun TransportControls(
         IconButton(
             R.drawable.ic_shuffle,
             stringResource(if (shuffle) R.string.shuffle_off else R.string.shuffle),
-            { player.setShuffle(!shuffle) },
+            { player.setShuffle(!shuffle, aim) },
             active = shuffle,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
         )
         IconButton(
-            R.drawable.ic_prev_fill, stringResource(R.string.previous), player::previous,
+            R.drawable.ic_prev_fill, stringResource(R.string.previous), { player.previous(aim) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || (canPrevious && !held), dimmed = held,
         )
         BigPlay(
             playing, enabled = reconnecting || (!waiting && !held),
-            dimmed = held, onClick = player::playPause,
+            dimmed = held, onClick = { player.playPause(aim, wasPlaying = playing) },
         )
         IconButton(
-            R.drawable.ic_next_fill, stringResource(R.string.next), player::next,
+            R.drawable.ic_next_fill, stringResource(R.string.next), { player.next(aim) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || !held, dimmed = held,
         )
@@ -429,7 +429,7 @@ private fun TransportControls(
                     else -> R.string.repeat_off
                 },
             ),
-            player::cycleRepeat,
+            { player.cycleRepeat(aim, wasRepeat = repeat) },
             active = repeat != Repeat.OFF,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
@@ -463,8 +463,10 @@ internal fun BigPlay(playing: Boolean, enabled: Boolean, dimmed: Boolean = false
  *  same song twice in a row is two): when the entry changes it is abandoned, the bar starts
  *  afresh, and nothing is sent. The time shown while dragging goes whenever the drag ends,
  *  however it ends. */
+private data class SeekAim(val player: PlayerAim, val duration: Long)
+
 @Composable
-private fun SeekBar(remote: Steered?, held: Boolean = false) {
+internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean) {
     val player = LocalUi.current.player
     val colors = Theme.colors
     val localPosition by player.position.collectAsStateWithLifecycle()
@@ -473,26 +475,29 @@ private fun SeekBar(remote: Steered?, held: Boolean = false) {
     val position = remote?.positionMs ?: localPosition
     val duration = remote?.durationMs ?: localDuration
     val entry = remote?.generation ?: localEntry
-    key(remote?.queueNumber, entry) {
+    key((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row, remote?.queueNumber, entry) {
         val drag = remember { SeekDrag(entry) }
-        var captured by remember { mutableStateOf<Long?>(null) }
+        val paint = SeekAim(aim, duration)
+        var captured by remember { mutableStateOf<SeekAim?>(null) }
         val shown = drag.at?.let { (it * duration).toLong() } ?: position
         Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
             Slider(
                 value = if (duration > 0) position.toFloat() / duration else 0f,
                 label = stringResource(R.string.seek),
                 onMove = {
-                    if (drag.at == null) captured = remote?.handle
+                    if (drag.at == null) captured = paint
                     drag.move(it)
                 },
                 onRelease = { place ->
                     // Let go after the entry has changed: the old view still owns the seek.
-                    val handle = captured ?: remote?.handle
+                    val aim = captured ?: paint
                     captured = null
-                    drag.end(place, if (remote != null) entry else player.entry.value)?.let {
-                        if (duration > 0) {
-                            if (handle != null) player.linkedControl(PhoneLink.press("seek", JsonPrimitive(it * duration / 1_000.0)), handle)
-                            else player.seek((it * duration).toLong())
+                    val stillOnRail = if (oneHost || remote != null) entry else player.entry.value
+                    drag.end(place, stillOnRail)?.let {
+                        val shownDuration = if (oneHost) aim.duration else duration
+                        if (shownDuration > 0 || held) {
+                            val positionMs = (it * shownDuration).toLong()
+                            player.seek(positionMs, aim.player)
                         }
                     }
                 },
@@ -500,7 +505,8 @@ private fun SeekBar(remote: Steered?, held: Boolean = false) {
                     captured = null
                     drag.cancel()
                 },
-                enabled = duration > 0 && remote?.stale != true && !held,
+                enabled = held || duration > 0 && remote?.stale != true,
+                dimmed = held,
             )
             Row(Modifier.fillMaxWidth()) {
                 BasicText(clock((shown / 1000).toInt()), style = Theme.type.caption.copy(color = colors.muted))
