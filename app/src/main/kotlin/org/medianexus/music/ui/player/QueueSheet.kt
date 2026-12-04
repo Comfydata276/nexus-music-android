@@ -210,25 +210,19 @@ private fun QueueList() {
         val link = ui.graph.phoneLink
         val device = snapshot?.steering ?: host?.hostName.orEmpty()
         ui.ask(ConfirmWords.queue(queued, count)) {
-            if (oneHost) {
-                if (captured == null) player.clear(queued, expected) { ui.toast(ConfirmWords.queueChanged()) }
-                else player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), captured.handle, painted)
-                return@ask
-            }
             val latest = link?.state?.value
-            val another = if (oneHost) link?.host?.value?.another == true else latest?.steering != null
             if (captured == null) {
-                if (another || player.queue.value != expected) {
+                if (!oneHost && (latest?.steering != null || player.queue.value != expected)) {
                     ui.toast(ConfirmWords.queueChanged())
                 } else {
                     player.clear(queued, expected) { ui.toast(ConfirmWords.queueChanged()) }
                 }
             } else {
-                val view = latest?.remote
+                val view = if (oneHost) captured else latest?.takeIf { it.steering != null }?.remote?.takeUnless { it.stale }
                 when {
-                    !another || view == null || view.stale -> ui.toast(ConfirmWords.deviceUnavailable(device))
-                    !captured.sameQueueAs(view) -> ui.toast(ConfirmWords.queueChanged())
-                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), view.handle)
+                    view == null -> ui.toast(ConfirmWords.deviceUnavailable(device))
+                    !oneHost && !captured.sameQueueAs(view) -> ui.toast(ConfirmWords.queueChanged())
+                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), view.handle, painted)
                 }
             }
         }
