@@ -559,6 +559,35 @@ fn waiting_legacy_volume_key_ends(line_closed: bool) {
 }
 
 #[test]
+fn a_full_control_queue_gives_a_volume_key_only_cores_notice() {
+    let (mut rig, row, den, offer) = volume_rig();
+    rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, den.payload().unwrap());
+    rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
+    let pause = rig.turn(1_100, Event::Press {
+        view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Play(false)),
+    }, stopped(), &no_command, &|| None);
+    assert!(sends(&pause).any(|frame| matches!(LiveAsk::read(&frame.payload),
+        Some((LiveAsk::Do { command: Command::Pause, .. }, _)))));
+    for offset in 1..=8 {
+        let queued = rig.turn(1_100 + offset, Event::Press {
+            view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Next),
+        }, stopped(), &no_command, &|| None);
+        assert!(sends(&queued).all(|frame| !matches!(LiveAsk::read(&frame.payload),
+            Some((LiveAsk::Do { command: Command::Next, .. }, _)))));
+        assert!(queued.effects.iter().all(|effect| effect["say"].is_null()));
+    }
+
+    let key = Nonce::from_bytes([8; 16]);
+    let refused = rig.turn(1_125, Event::HardwareVolume {
+        row, direction: -1, intervals: 15, repeat: false, key: key.to_hex(),
+    }, stopped(), &no_command, &|| None);
+    let notices: Vec<_> = refused.effects.iter().filter_map(|effect| effect["say"].as_str()).collect();
+    assert_eq!(notices, [words::steering_presses_full("Den")]);
+    let outcomes: Vec<_> = refused.effects.iter().filter_map(|effect| effect.get("volume_step_ended")).collect();
+    assert_eq!(outcomes, [&json!({"key": key.to_hex(), "row": row, "result": "reported"})]);
+}
+
+#[test]
 fn p53_review_a_down_uses_the_steps_confirmed_in_its_ingress_turn() {
     let (mut rig, row, den, offer) = volume_rig();
     let after_timeout = rig.turn(13_070, Event::Tick, stopped(), &no_command, &|| None);

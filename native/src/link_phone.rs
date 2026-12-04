@@ -771,7 +771,8 @@ impl Phone {
             self.volume_shown = Some((device, None));
         }
         self.volume_steps.insert(key.nonce, (peer, key.row));
-        self.device.step_volume(key.direction, key.nonce, turn)
+        let effects = self.device.step_volume(key.direction, key.nonce, turn);
+        self.press_effects_for(effects, Some((key.nonce, false)))
     }
 
     fn legacy_level(&mut self, peer: LivePeer, turn: &LiveTurn<'_>) -> Option<f64> {
@@ -810,8 +811,7 @@ impl Phone {
             let keys = self.legacy_keys.forget().unwrap();
             let mut out = Vec::new();
             for key in keys.keys {
-                let sent = self.hardware_step(peer, key, turn);
-                out.extend(self.press_effects(sent));
+                out.extend(self.hardware_step(peer, key, turn));
             }
             return out;
         }
@@ -833,7 +833,8 @@ impl Phone {
         self.legacy_keys.sent(peer, nonce, level, turn.now_ms);
         self.legacy_in_flight.insert(nonce, keys);
         self.volume_key = Some(VolumeKey { peer, nonce, status: VolumeStatus::Queued });
-        self.device.press_on_player(None, Press::Volume(level), nonce, turn)
+        let effects = self.device.press_on_player(None, Press::Volume(level), nonce, turn);
+        self.press_effects_for(effects, Some((nonce, true)))
     }
 
     fn hardware_volume(&mut self, key: HardwareKey, repeat: bool, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -865,7 +866,7 @@ impl Phone {
         self.flush_legacy_keys(turn)
     }
 
-    fn settle_volume_step(&mut self, effect: &LiveEffect) {
+    fn settle_volume_step(&mut self, effect: &LiveEffect, refusal_notice: bool) {
         // Closing a line can itself settle an unanswered step as Unknown.
         let selected_device = self.device.selected_peer().map(VolumeDevice::from)
             .or_else(|| self.volume_shown.map(|(device, _)| device));
@@ -881,9 +882,9 @@ impl Phone {
             LiveEffect::NotDelivered(id) => (id.nonce, Some(id.peer), Some(id.peer.line), VolumeEnd::Reported),
             // Core's sent volume commands have a named notice alongside their timeout outcome.
             LiveEffect::Unknown(id) => (id.nonce, Some(id.peer), Some(id.peer.line), VolumeEnd::UnknownReported),
-            LiveEffect::PressRefused { peer, line, nonce, reason, announced } => {
+            LiveEffect::PressRefused { peer, line, nonce, reason, .. } => {
                 use PressRefusalReason::*;
-                let result = match (reason, *announced) {
+                let result = match (reason, refusal_notice) {
                     (_, true) => VolumeEnd::Reported,
                     (LetGo | SelectionChanged | NoSelection, false) => VolumeEnd::Obsolete,
                     (Expired, false) => VolumeEnd::Expired,
@@ -934,11 +935,30 @@ impl Phone {
     /// Settle each input's ordinary receipts and drained outcomes before the next input
     /// can replace a key or publish a Full. A drain also belongs to calls with no effects.
     fn press_effects(&mut self, effects: Vec<LiveEffect>) -> Vec<LiveEffect> {
+        self.press_effects_for(effects, None)
+    }
+
+    fn press_effects_for(&mut self, effects: Vec<LiveEffect>, volume_press: Option<(Nonce, bool)>) -> Vec<LiveEffect> {
         let outcomes = self.device.take_press_outcomes();
         self.volume_effects(&effects);
         self.volume_effects(&outcomes);
+        let plain_notice = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty()));
+        let has_notice = plain_notice || effects.iter().any(|effect|
+            matches!(effect, LiveEffect::ScopedRefusal(refusal) if !refusal.said.words.is_empty()));
         for effect in effects.iter().chain(&outcomes) {
-            self.settle_volume_step(effect);
+            let refusal_notice = match effect {
+                LiveEffect::PressRefused { nonce, reason, announced, .. } => {
+                    use PressRefusalReason::*;
+                    // These immediate helpers issue a plain notice without setting `announced`.
+                    // Count it only for the key that made this call, before another key or
+                    // incoming receipt can add its own notice. An absolute press can also
+                    // lose its selection here; the step helper makes that refusal quietly.
+                    (*announced && has_notice) || plain_notice && volume_press.is_some_and(|(press, absolute)|
+                        press == *nonce && (*reason == QueueFull || absolute && matches!(reason, SelectionChanged | NoSelection)))
+                }
+                _ => false,
+            };
+            self.settle_volume_step(effect, refusal_notice);
             match effect {
                 LiveEffect::VolumeApplied { id, level } if self.volume_key.as_ref().is_some_and(|key|
                     key.peer == id.peer && key.nonce == id.nonce && key.status == VolumeStatus::Applied) => {
@@ -2207,7 +2227,7 @@ mod tests {
             assert_eq!(link.phone.device.steering_volume(turn.now_ms, turn.authorized), Some((0.75, true)));
         });
         assert_eq!(link.phone.volume_steps_ended, vec![(key, row, VolumeEnd::Applied)]);
-        link.phone.settle_volume_step(&LiveEffect::Unknown(AskId { peer, number: sent.number.unwrap(), nonce: key }));
+        link.phone.settle_volume_step(&LiveEffect::Unknown(AskId { peer, number: sent.number.unwrap(), nonce: key }), false);
         assert_eq!(link.phone.volume_steps_ended.len(), 1);
     }
 
@@ -2220,11 +2240,11 @@ mod tests {
         let second = WaitingPhone::nonce(13);
         link.phone.volume_steps.extend([(first, (peer, row)), (second, (peer, row))]);
         let id = AskId { peer, number: link.full.number.unwrap(), nonce: first };
-        link.phone.settle_volume_step(&LiveEffect::Answered { id, answer: Some(LiveAnswer::AlreadySo) });
-        link.phone.settle_volume_step(&LiveEffect::PressOutcomesLost);
+        link.phone.settle_volume_step(&LiveEffect::Answered { id, answer: Some(LiveAnswer::AlreadySo) }, false);
+        link.phone.settle_volume_step(&LiveEffect::PressOutcomesLost, false);
         link.phone.settle_volume_step(&LiveEffect::Answered {
             id: AskId { nonce: second, ..id }, answer: Some(LiveAnswer::Changed),
-        });
+        }, false);
         assert!(link.phone.volume_steps.is_empty());
         assert_eq!(link.phone.volume_steps_ended, vec![
             (first, row, VolumeEnd::Applied), (second, row, VolumeEnd::Unknown),
