@@ -1187,6 +1187,78 @@ class LiveDriverTest {
         }
     }
 
+    /** P64 read round, ruling 1: the account worker parked on a durable save cannot postpone
+     *  an Ask's deadline. The socket is held past the deadline while the worker stays parked;
+     *  the writer's own timer cancels the socket at the deadline, so when the socket is let go
+     *  nothing of the late Ask reaches the relay, and the line is retired. */
+    @Test
+    fun anAccountWorkerParkedOnASaveCannotPostponeAnAsksDeadline() {
+        val late = LateWire()
+        ReplyWire(backend, wire = late::wrap).use { rig ->
+            rig.open()
+            late.arm.set(true)
+            rig.writeByMs = rig.now + 300
+            rig.sendReply()
+            val save = rig.parkWorker()
+            try {
+                assertTrue("the Ask did not reach the socket", late.entered.await(5, TimeUnit.SECONDS))
+                assertTrue("the deadline waited for the parked account worker",
+                    late.cancelled.await(3, TimeUnit.SECONDS))
+                late.release.countDown()
+                assertNull("a late Ask reached the relay", rig.heard.poll(500, TimeUnit.MILLISECONDS))
+            } finally {
+                save.countDown()
+            }
+            assertEquals(rig.line, rig.closed.poll(5, TimeUnit.SECONDS))
+            assertNull(rig.heard.poll(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    /** A write that comes back from the socket after its deadline (the timer had not yet run)
+     *  is the cancelled attempt, never Written: the line is retired. */
+    @Test
+    fun anAskWhoseWriteReturnsAfterItsDeadlineIsNotTakenAsWritten() {
+        val late = LateWire()
+        ReplyWire(backend, wire = late::wrap).use { rig ->
+            rig.open()
+            late.arm.set(true)
+            val by = rig.now + 60_000
+            rig.writeByMs = by
+            rig.sendReply()
+            assertTrue("the Ask did not reach the socket", late.entered.await(5, TimeUnit.SECONDS))
+            rig.now = by + 1
+            late.release.countDown()
+            assertEquals("a write past its deadline was taken as written", rig.line, rig.closed.poll(5, TimeUnit.SECONDS))
+        }
+    }
+
+    /** A socket whose next armed write waits until it is let go, or fails if it is cancelled first. */
+    internal class LateWire {
+        val arm = java.util.concurrent.atomic.AtomicBoolean()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+
+        fun wrap(real: okio.Socket): okio.Socket = object : okio.Socket by real {
+            override val sink = object : okio.ForwardingSink(real.sink) {
+                override fun write(source: okio.Buffer, byteCount: Long) {
+                    if (arm.compareAndSet(true, false)) {
+                        entered.countDown()
+                        while (!release.await(10, TimeUnit.MILLISECONDS)) {
+                            if (cancelled.count == 0L) throw java.io.IOException("cancelled while held")
+                        }
+                        if (cancelled.count == 0L) throw java.io.IOException("cancelled while held")
+                    }
+                    super.write(source, byteCount)
+                }
+            }
+
+            override fun cancel() {
+                try { real.cancel() } finally { cancelled.countDown() }
+            }
+        }
+    }
+
     @Test
     fun thePeerPauseNeedsEveryConditionOfItsOwnLine() {
         for (bits in 0 until 128) {
@@ -1552,6 +1624,15 @@ class LiveDriverTest {
 
         fun sendReply() {
             worker.submit { live.apply(live.receive(effect("send", 2))) }.get(5, TimeUnit.SECONDS)
+        }
+
+        /** The account worker busy (a durable save) until the latch is let go. */
+        fun parkWorker(): CountDownLatch {
+            val save = CountDownLatch(1)
+            val parked = CountDownLatch(1)
+            worker.execute { parked.countDown(); save.await(10, TimeUnit.SECONDS) }
+            check(parked.await(5, TimeUnit.SECONDS))
+            return save
         }
 
         fun playing(playing: Boolean) {
