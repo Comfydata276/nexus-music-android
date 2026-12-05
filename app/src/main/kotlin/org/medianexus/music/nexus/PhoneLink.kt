@@ -65,7 +65,7 @@ internal class PhoneLink(
         }
     },
 ) : HostLink {
-    internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
+    internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
         private val measuredVolume = wire.obj("steering_volume")
         val volumeSteps get() = live && wire["volume_steps"] == JsonPrimitive(true)
@@ -173,7 +173,6 @@ internal class PhoneLink(
     // Only the account worker enters or leaves a reduction. A nested line turn
     // is still part of the account turn publishing its fences.
     private var reducingDepth = 0
-    private val clearNote = AtomicBoolean()
     private val wakeQueued = AtomicBoolean()
     private val room = Any()
     private var roomEpoch = 0L
@@ -199,9 +198,7 @@ internal class PhoneLink(
     data class OfferPlay(val songs: List<String>, val index: Int, val context: String)
     private data class Moving(val row: Long, val since: Long)
     private val moving = AtomicReference<Moving?>()
-    @Volatile private var listNote = ""
     private var lookup = false
-    private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
 
     /** The time the last turn handed the bridge, and the clock's backstop (P44). On the worker. */
@@ -339,7 +336,6 @@ internal class PhoneLink(
             hadLine
         }
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
-        clearNote.set(true)
         detaching.set(null)
         shown.value = null
         clearHost()
@@ -757,8 +753,7 @@ internal class PhoneLink(
     private fun showMoving(row: Long): Moving {
         val hint = Moving(row, clock())
         moving.set(hint)
-        listNote = ""
-        hostUi.update { it?.copy(moving = row, note = "") }
+        hostUi.update { it?.copy(moving = row) }
         return hint
     }
 
@@ -778,7 +773,6 @@ internal class PhoneLink(
     private fun clearHost() {
         hostUi.value = null
         moving.set(null)
-        listNote = ""
     }
 
     /** Core's HostView as the screens' HostUi. Nothing is decided here. */
@@ -830,7 +824,6 @@ internal class PhoneLink(
             playOn = playOn,
             notHere = notHere,
             moving = coreMoving ?: taking ?: going?.row,
-            note = listNote,
             trouble = words.takeIf { it.isNotEmpty() }?.let { HostUi.Trouble(it, view.text("offer").orEmpty(), press) },
             settings = view.text("settings").orEmpty(),
             transportDevice = (shownWire as? JsonObject)?.let { shown ->
@@ -910,7 +903,6 @@ internal class PhoneLink(
     }
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
-        if (clearNote.getAndSet(false)) note = null
         val forgetting = forgetHost.getAndSet(false)
         val oldSide = player
         val before = shown.value
@@ -934,7 +926,7 @@ internal class PhoneLink(
         } else null
         val sampledAt = if (oneHost) 0L else clock()
         val snapshot = capture?.wire(sampledAt) ?: JsonObject(emptyMap())
-        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, continuing.get())
+        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, capture, continuing.get())
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
             effect("takeover") {
@@ -956,7 +948,6 @@ internal class PhoneLink(
         if (event != turn.event) {
             turn.volumeKey?.let(::volumeTurnDiscarded)
         }
-        if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val chooseTurn = (event as? JsonObject)?.containsKey("choose") == true ||
             (event as? JsonObject)?.obj("host_control")?.text("action") == "take_here"
         val choice = capture?.gate?.choice()
@@ -1087,14 +1078,12 @@ internal class PhoneLink(
             }
             notice.text("refusal")?.let { line -> refused(line, noticeOwner) }
             notice.text("say")?.let {
-                note = it
                 speak(it)
                 said = true
-                // One-host mode: words after a row was tapped belong to the list (design 3.1);
-                // the tap's own turn says only that the music is moving, as the spinner does.
+                // A later answer ends the immediate indication for the tapped row.
                 val hint = moving.get()
-                if (oneHost && hint != null && hint.row != HostUi.HERE && !chooseTurn && moving.compareAndSet(hint, null)) {
-                    listNote = it
+                if (oneHost && hint != null && hint.row != HostUi.HERE && !chooseTurn) {
+                    moving.compareAndSet(hint, null)
                 }
             }
             effect.obj("continued")?.let { body ->
@@ -1174,7 +1163,7 @@ internal class PhoneLink(
                 marks.remove(handle)?.let(::rollback)
             }
         }
-        val next = out.obj("snapshot")?.let { Snapshot(it, note) }
+        val next = out.obj("snapshot")?.let { Snapshot(it) }
         if (turn === detaching.get() && next?.route?.steering != true) {
             detaching.compareAndSet(turn, null)
         }
@@ -1275,6 +1264,7 @@ internal class PhoneLink(
         private val expectedFence: Long,
         private val songs: Map<String, Song>,
         private val original: JsonObject,
+        private var captured: LinkSide.Capture?,
         private val continuing: ContinuePress?,
     ) {
         var appliedChoice: LinkSide.ChoiceState? = null
@@ -1330,12 +1320,13 @@ internal class PhoneLink(
                         if (side == null || side !== player || source !== door || !wanted()) return@carryOut null
                         if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
                         if (sender != null && !Core.nexusLinkPeerAllowed(source.machine, sender, clock())) return@carryOut null
-                        val result = side.apply(request, request.revision, songs)
+                        val result = side.apply(request, request.revision, songs, captured)
                         if (result == LinkSide.REFUSED) null else result to side.capture()
                     }
                 }
             }
             val updated = applied?.second
+            if (updated != null) captured = updated
             appliedChoice = updated?.gate?.choice()
             return buildJsonObject {
                 put("changed", applied?.first ?: LinkSide.REFUSED)

@@ -40,7 +40,6 @@ data class HostUi(
     /** The row whose move or start is under way (a spinner on it), or null. */
     val moving: Long? = null,
     /** Words for the list, shown until replaced: e.g. why a move did not happen. */
-    val note: String = "",
     /** A press that did not get through, its words and the offer. */
     val trouble: Trouble? = null,
     /** The muted Settings line when the server has linking off or cannot judge; else empty. */

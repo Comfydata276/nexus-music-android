@@ -70,7 +70,7 @@ class LinkVolumeTest {
             """{"selected_row":7,"controls_remote":true,"volume_steps":true,
                 "steering_volume":{"level":0.35,"can_set":true},"volume_reading":{"level":0.8}}""",
         ) as kotlinx.serialization.json.JsonObject
-        val snapshot = org.medianexus.music.nexus.PhoneLink.Snapshot(wire, null)
+        val snapshot = org.medianexus.music.nexus.PhoneLink.Snapshot(wire)
         assertNull(snapshot.remote)
         assertEquals(35, snapshot.volumeForStepDisplay(7))
         assertNull(snapshot.volumeForStepDisplay(8))

@@ -29,8 +29,6 @@ internal object HostFixtures {
     )
     val alone = HostUi(Shown.NOBODY, nothingPlaying = "Nothing is playing", playsHere = "Music you start plays on this phone.")
     val moving = here.copy(moving = 12)
-    val couldNotMove = here.copy(note = "Living room PC didn't start in time, so this phone was left playing.")
-    val emptyThere = nobody.copy(note = "Nothing to play on Living room PC.")
 
     private fun trouble(words: String, offer: String = "Play on this phone") = Trouble(words, offer, press = "07".repeat(16))
     val notAnswering = there.copy(trouble = trouble("STUDY-LAPTOP isn't answering."))

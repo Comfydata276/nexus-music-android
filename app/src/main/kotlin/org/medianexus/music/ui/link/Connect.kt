@@ -6,7 +6,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import org.medianexus.music.ui.parts.ToastSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.serialization.json.*
 import org.medianexus.music.R
+import org.medianexus.music.nexus.ConnectShows
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.IconButton
@@ -82,9 +83,16 @@ private fun steeringLabel(name: String, status: String): String {
     return if (status.isEmpty()) heading else "$heading · $status"
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ConnectSheet(onClose: () -> Unit) {
+    val nexus = LocalUi.current.graph.nexus ?: return
+    val shows by nexus.connectShows.collectAsStateWithLifecycle()
+    ConnectSheet(shows, onClose)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
     val graph = LocalUi.current.graph
     val link = graph.phoneLink ?: return
     val nexus = graph.nexus ?: return
@@ -94,7 +102,6 @@ internal fun ConnectSheet(onClose: () -> Unit) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = Theme.colors
-    val shows by nexus.connectShows.collectAsStateWithLifecycle()
     val canShow = settings.linkMyDevices && shows?.hidden == false
     val linking = shows?.linking == true
     LaunchedEffect(nexus, canShow, linking) {
@@ -132,7 +139,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
     } else localName
     val steering = snapshot?.steering
     val selected = snapshot?.selected?.text("device")
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
+    ToastSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
         LazyColumn(
             Modifier.fillMaxWidth().heightIn(max = 620.dp), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
         ) {
@@ -191,7 +198,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                     }
                 }
             }
-            val note = snapshot?.note ?: status?.words
+            val note = status?.words
             if (!note.isNullOrEmpty()) item {
                 BasicText(note, Modifier.padding(8.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.body.copy(color = colors.muted))
             }

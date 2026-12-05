@@ -363,7 +363,7 @@ class SystemEntryPointTest(private val case: Case) {
             "route_actions":$route, "stale_route_actions":$route
         }""")
         activeRoute = wire
-        val snapshot = PhoneLink.Snapshot(wire, null)
+        val snapshot = PhoneLink.Snapshot(wire)
         ReflectionHelpers.getField<MutableStateFlow<PhoneLink.Snapshot?>>(link, "shown").value = snapshot
         return snapshot
     }

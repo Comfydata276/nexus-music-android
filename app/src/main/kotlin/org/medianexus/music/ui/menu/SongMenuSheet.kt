@@ -17,7 +17,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import org.medianexus.music.ui.parts.ToastSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -69,7 +69,7 @@ fun SongMenuSheet(menu: SongMenu, onClose: () -> Unit) {
         action()
         scope.launch { state.hide() }.invokeOnCompletion { onClose() }
     }
-    ModalBottomSheet(
+    ToastSheet(
         onDismissRequest = onClose,
         sheetState = state,
         containerColor = colors.overlay,
