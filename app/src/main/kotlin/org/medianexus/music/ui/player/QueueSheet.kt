@@ -72,6 +72,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import org.medianexus.music.R
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.playback.Steered
 import org.medianexus.music.ui.link.ConnectSheet
 import org.medianexus.music.ui.link.SteeringLine
@@ -189,15 +190,18 @@ internal fun QueueList() {
         player.linkedControl(press, paintedPlayer(local, host, snapshot, view))
     }
 
-    fun remoteRowControl(action: String, row: QueueRow.Entry) {
-        val (at, view) = pressedRows.forPress()
+    // A row's press names the aim and the view its place was read from, as its caller took
+    // them: a tap at its finger down (`forPress`), a swipe at its finger down (SwipeAway keeps
+    // the removal it saw then), a menu when it opened, an accessibility action at its moment.
+    fun remoteRowControl(action: String, row: QueueRow.Entry, painted: Pair<PlayerAim, Steered?>) {
+        val (at, view) = painted
         val index = view?.queue?.uids?.indexOf(row.uid) ?: -1
         if (view != null && index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), at)
         else if (oneHost) ui.graph.phoneLink?.appTransportChanged()
     }
 
-    fun removeRow(row: QueueRow.Entry) {
-        if (steering) remoteRowControl("remove", row) else {
+    fun removeRow(row: QueueRow.Entry, painted: Pair<PlayerAim, Steered?> = aim to shownRemote) {
+        if (steering) remoteRowControl("remove", row, painted) else {
             drag.removeNow(row.key)
             player.remove(row.uid, shownQueue)
         }
@@ -335,7 +339,7 @@ internal fun QueueList() {
                             playing = false,
                             lifted = lifted,
                             onClick = {
-                                if (steering) remoteRowControl("jump", row) else player.jump(row.uid, shownQueue)
+                                if (steering) remoteRowControl("jump", row, pressedRows.forPress()) else player.jump(row.uid, shownQueue)
                             },
                             onMenu = { ui.menu = ui.playerSongMenu(row.song, aim) { removeRow(row) } },
                             handle = Modifier.pointerInput(row.key, drag, shownRemote?.handle) {

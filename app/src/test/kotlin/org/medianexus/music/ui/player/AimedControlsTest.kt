@@ -20,7 +20,8 @@ import org.junit.Test
  * lyric line's seek names its song); `queueSongs` (a menu takes its aim when it opens, and the
  * songs are named); `Ui.toggleListShuffle`'s own `setShuffle` (its callers hand it `forPress()`);
  * the queue's drag and step moves (`send`: a move is worked out on the rows a view gave, and the
- * press names that same view).
+ * press names that same view). The queue's row actions (`remoteRowControl`) are handed their aim
+ * by their callers, which are pinned here.
  */
 class AimedControlsTest {
     private val screens = File("src/main/kotlin/org/medianexus/music/ui")
@@ -59,6 +60,8 @@ class AimedControlsTest {
                 val function = call.groupValues[1]
                 if (function in exempt[name].orEmpty()) continue
                 if (name == "player/QueueSheet.kt" && function == "linkedControl" && enclosingFun(text, call.range.first) == "send") continue
+                // The queue's row actions are handed their aim by the caller (checked below).
+                if (name == "player/QueueSheet.kt" && function == "linkedControl" && enclosingFun(text, call.range.first) == "remoteRowControl") continue
                 if (text.substring(maxOf(0, call.range.first - 30), call.range.first).contains("fun ")) continue
                 seen++
                 val args = argumentsAt(text, call.range.last)
@@ -77,6 +80,12 @@ class AimedControlsTest {
                 if (!text.contains("aimAtFingerDown($at)")) wrong += "$name: $at is never noted at finger down"
             }
         }
+        // The queue's row actions: a tap hands over forPress(); a swipe (SwipeAway keeps the
+        // removal it saw at finger down), a menu (made when it opened) and an accessibility action
+        // (its one moment) hand over what their own moment captured, never the paint at the press.
+        val queue = File(screens, "player/QueueSheet.kt").readText()
+        val rowCalls = Regex("""remoteRowControl\(("\w+"), row, ([^)]*\)?)\)""").findAll(queue).map { it.groupValues[1] to it.groupValues[2] }.toList()
+        if (rowCalls != listOf("\"remove\"" to "painted", "\"jump\"" to "pressedRows.forPress()")) wrong += "QueueSheet row actions: $rowCalls"
         assertEquals("aimed presses that read the aim painted at finger up", emptyList<String>(), wrong)
         assertTrue("the scan found the aimed controls ($seen)", seen >= 20)
     }
