@@ -320,6 +320,7 @@
     <string name="download_cancelled">Download cancelled</string>
     <string name="nothing_left_to_cancel">Nothing is left to cancel</string>
     <string name="download_removal_pending">A previous removal couldn\'t finish. Try again, or use Remove all.</string>
+    <string name="download_queue_unavailable">The download queue couldn\'t be saved. Try again or restart the app.</string>
     <string name="download_remove_incomplete">The phone couldn\'t remove every download. Try again.</string>
     <string name="downloads_cancelled">Downloads cancelled</string>
     <string name="removed_from_downloads">Removed from downloads</string>

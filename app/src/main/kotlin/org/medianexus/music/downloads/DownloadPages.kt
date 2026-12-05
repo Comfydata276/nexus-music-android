@@ -90,6 +90,7 @@ object DownloadPages {
         Asked.AlreadyDownloaded -> context.getString(R.string.already_downloaded)
         Asked.ListNotSaved -> context.getString(R.string.download_list_not_saved)
         Asked.RemovalPending -> context.getString(R.string.download_removal_pending)
+        Asked.QueueUnavailable -> context.getString(R.string.download_queue_unavailable)
         is Asked.NoRoom -> context.getString(R.string.no_room, Downloads.sizeLabel(asked.needed), Downloads.sizeLabel(asked.free))
         Asked.Offline -> context.getString(R.string.downloads_wait_offline)
     }

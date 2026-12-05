@@ -8,6 +8,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.DatabaseProvider
+import androidx.media3.database.VersionTable
 import androidx.media3.exoplayer.offline.DefaultDownloadIndex
 import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadManager
@@ -161,6 +162,7 @@ sealed interface Asked {
     data object AlreadyDownloaded : Asked
     data object ListNotSaved : Asked
     data object RemovalPending : Asked
+    data object QueueUnavailable : Asked
     /** Not enough room: `needed` and `free` in bytes (half a gigabyte is always left). */
     data class NoRoom(val needed: Long, val free: Long) : Asked
     data object Offline : Asked
@@ -253,10 +255,11 @@ class Downloads(
     val browseChanges: StateFlow<Long> = browseNow.asStateFlow()
 
     private lateinit var manager: DownloadManager
-    private val index = DefaultDownloadIndex(database, accountKey)
+    private var index = DefaultDownloadIndex(database, accountKey)
     // DefaultDownloadIndex is named by the account. Its manager reads and upgrades
     // this table before ready completes. Bulk removal changes rows in that same table.
-    private val indexTable = "\"${DatabaseProvider.TABLE_PREFIX}Downloads$accountKey\""
+    private val indexName = "${DatabaseProvider.TABLE_PREFIX}Downloads$accountKey"
+    private val indexTable = "\"$indexName\""
     private var reopening: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
     /** Done once Media3's manager has read what was waiting and the start-up sweep of the
@@ -619,6 +622,7 @@ class Downloads(
         // on the phone stays until the new one has taken its place.)
         val fresh = proper.filter(::needsQueueRow)
         val needed = fresh.sumOf { expectedBytes(it, quality) }
+        if ((fresh.isNotEmpty() || proper.any { it.id in asks }) && !ensureQueueIndex()) return Asked.QueueUnavailable
         if (fresh.isNotEmpty()) {
             val owed = owed()
             val free = withContext(Dispatchers.IO) { catalogue.dir.usableSpace }
@@ -1136,6 +1140,101 @@ class Downloads(
         for (chunk in ids.chunked(INDEX_DELETE_CHUNK)) {
             db.delete(indexTable, "id IN (${chunk.joinToString(",") { "?" }})", chunk.toTypedArray())
         }
+    }
+
+    private enum class QueueIndex { Present, MissingTable, Unavailable }
+
+    private fun databaseFileIsPresent(db: android.database.sqlite.SQLiteDatabase): Boolean =
+        db.path == ":memory:" || File(db.path).isFile
+
+    private fun hasIndexTable(db: android.database.sqlite.SQLiteDatabase): Boolean =
+        db.rawQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", arrayOf(indexName))
+            .use { it.moveToFirst() }
+
+    /** Called under the request lock, before recording a wish that needs new queue rows. */
+    private suspend fun ensureQueueIndex(): Boolean {
+        val state = onDisk {
+            try {
+                val db = database.readableDatabase
+                when {
+                    !databaseFileIsPresent(db) -> QueueIndex.Unavailable
+                    hasIndexTable(db) -> QueueIndex.Present
+                    else -> QueueIndex.MissingTable
+                }
+            } catch (_: android.database.SQLException) {
+                QueueIndex.Unavailable
+            } catch (_: IllegalStateException) {
+                QueueIndex.Unavailable
+            }
+        }
+        if (state == QueueIndex.Present) return true
+        if (state == QueueIndex.MissingTable && reopenMissingQueueIndex()) return true
+        note("downloads: new requests could not be stored in the queue")
+        return false
+    }
+
+    /** Rebuild only this account's missing table. The provider is shared with playback.
+     * Parked requests still live in Media3 and must survive its replacement. */
+    private suspend fun reopenMissingQueueIndex(): Boolean {
+        val previous = manager
+        if (previous.currentDownloads.any {
+                it.state != Download.STATE_QUEUED && it.state != Download.STATE_STOPPED
+            } || (previous.currentDownloads.isNotEmpty() && !previous.downloadsPaused)
+        ) return false
+        val reopened = kotlinx.coroutines.CompletableDeferred<Unit>()
+        reopening = reopened
+        try {
+            if (!previous.isIdle) {
+                val idle = kotlinx.coroutines.CompletableDeferred<Unit>()
+                whenIdle += idle
+                try {
+                    if (kotlinx.coroutines.withTimeoutOrNull(LET_GO_MILLIS) { idle.await() } == null) return false
+                } finally {
+                    whenIdle -= idle
+                }
+            }
+            requireOpen()
+            val parked = previous.currentDownloads.toList()
+            if (parked.any { it.state != Download.STATE_QUEUED && it.state != Download.STATE_STOPPED } ||
+                (parked.isNotEmpty() && !previous.downloadsPaused)) return false
+            val replacement = onDisk {
+                rebuildMissingQueueIndex(parked)
+            } ?: return false
+            previous.release()
+            index = replacement
+            openManager(reopened)
+            reopened.await()
+            requireOpen()
+            return onDisk { indexIsReadable() }
+        } finally {
+            if (reopening === reopened) reopening = null
+            reopened.complete(Unit)
+            gate()
+        }
+    }
+
+    private fun rebuildMissingQueueIndex(parked: List<Download>): DefaultDownloadIndex? = try {
+        val db = database.writableDatabase
+        if (!databaseFileIsPresent(db)) null else {
+            db.beginTransactionNonExclusive()
+            try {
+                val replacement = DefaultDownloadIndex(database, accountKey)
+                if (!hasIndexTable(db)) {
+                    // Otherwise Media3 trusts the current version and skips table creation.
+                    VersionTable.removeVersion(db, VersionTable.FEATURE_OFFLINE, accountKey)
+                }
+                replacement.getDownloads().close()
+                parked.forEach(replacement::putDownload)
+                db.setTransactionSuccessful()
+                replacement
+            } finally {
+                db.endTransaction()
+            }
+        }
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        note("downloads: the missing index could not be rebuilt (${e.javaClass.simpleName})")
+        null
     }
 
     /** SQLite may have discarded a damaged database while the manager still holds
@@ -2134,7 +2233,7 @@ class Downloads(
     private suspend fun refetch(songs: List<Song>) {
         if (songs.isEmpty()) return
         val asked = ask(songs, null, own = false)
-        if (asked == Asked.RemovalPending) return
+        if (asked == Asked.RemovalPending || asked == Asked.QueueUnavailable) return
         if (asked is Asked.NoRoom) {
             note("downloads: ${songs.size} to be fetched again could not be queued: not enough room on the phone. They are listed as failed")
             onDisk { for (song in songs) if (catalogue.entry(song.id)?.stale != false) catalogue.failed(Failed(song, "Not enough room on the phone to download it again.")) }

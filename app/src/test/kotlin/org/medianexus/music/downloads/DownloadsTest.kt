@@ -2753,17 +2753,70 @@ class DownloadsTest {
             assertFalse("$mode unexpectedly recreated the table in the same engine", hasTable())
             val fresh = song("fresh-1")
             assertEquals(Asked.Offline, run { engine.download(listOf(fresh)) })
-            until("the new request was listed in memory") { engine.state.value.active.any { it.song.id == fresh.id } }
-            assertFalse("$mode persisted a new queue without an index table", hasTable())
+            assertTrue("$mode must recreate a usable index before accepting a new request", hasTable())
+            val newIndex = DefaultDownloadIndex(database, "acct")
+            until("$mode persisted the new queue row") { newIndex.getDownload(fresh.id) != null }
             engine.release()
             idle()
 
             val restarted = downloads()
             run { restarted.download(emptyList()) }
-            assertTrue("a new engine recreated the index", hasTable())
-            assertTrue("the unrecorded request did not survive the engine", restarted.state.value.active.isEmpty())
+            assertEquals(listOf(fresh.id), restarted.state.value.active.map { it.song.id })
+            assertTrue(run { restarted.removeAll() })
             restarted.release()
             idle()
+        }
+    }
+
+    @Test
+    fun recreatingTheMissingDownloadTablePreservesAnOlderWaitingRequest() {
+        reach.value = Reach(manual = true)
+        val index = DefaultDownloadIndex(database, "acct")
+        val older = song("waiting-1")
+        index.putDownload(indexed(older, Download.STATE_QUEUED))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        assertEquals(setOf(older.id), engine.state.value.active.map { it.song.id }.toSet())
+
+        // Leave Media3's version marker in place to reproduce a missing table with an
+        // already initialized manager and a real request in memory.
+        val db = database.writableDatabase
+        db.execSQL("DROP TABLE ExoPlayerDownloadsacct")
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(older), own = true) })
+        assertTrue("acceptance of a waiting song requires a recreated table", db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE name = 'ExoPlayerDownloadsacct'", null,
+        ).use { it.moveToFirst() })
+        val later = song("waiting-2")
+        assertEquals(Asked.Offline, run { engine.download(listOf(later), own = true) })
+        val restored = DefaultDownloadIndex(database, "acct")
+        until("both waiting requests reached the new index") {
+            restored.getDownload(older.id) != null && restored.getDownload(later.id) != null
+        }
+        engine.release()
+        idle()
+        val restarted = downloads()
+        run { restarted.download(emptyList()) }
+        assertEquals(setOf(older.id, later.id), restarted.state.value.active.map { it.song.id }.toSet())
+        assertEquals(setOf(older.id, later.id), catalogue.state.value.singles)
+    }
+
+    @Test
+    fun aMissingIndexCannotSilentlyAcceptASongWhileATransferStillOwnsTheManager() {
+        val downloading = song("s1", size = 2_400_000)
+        val gate = gate(downloading.id)
+        val engine = downloads()
+        run { engine.download(listOf(downloading), own = true) }
+        reached(gate)
+        try {
+            database.writableDatabase.execSQL("DROP TABLE ExoPlayerDownloadsacct")
+            val later = song("s2")
+            val answer = run { engine.download(listOf(later), own = true) }
+            assertEquals(Asked.QueueUnavailable, answer)
+            assertTrue(DownloadPages.said(context, answer).contains("queue"))
+            assertEquals(setOf(downloading.id), catalogue.state.value.singles)
+            assertEquals(listOf(downloading.id), engine.state.value.active.map { it.song.id })
+        } finally {
+            gate.letThrough()
         }
     }
 
