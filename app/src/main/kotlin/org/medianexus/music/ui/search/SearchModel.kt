@@ -43,6 +43,11 @@ data class SearchState(
      *  moment: until the search has caught up with the box (a keystroke ago), the rows of
      *  the words before are not shown, nor tappable. */
     fun resultsFor(typed: String): Results? = results?.takeIf { it.query == query && it.query == typed.trim() }
+
+    /** A gesture can finish after the list was hidden or a replacement answer arrived.
+     * An identical refresh may be conflated by Compose. Its rows still name the same answer. */
+    internal fun accepts(drawn: Results?, typed: CharSequence): Boolean =
+        drawn != null && resultsFor(typed.toString()) == drawn
 }
 
 /**

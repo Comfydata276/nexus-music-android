@@ -98,6 +98,7 @@ fun TrackRow(
     actions: List<androidx.compose.ui.semantics.CustomAccessibilityAction> = emptyList(),
     /** The song's own menu action, available on a rightward swipe and to TalkBack. */
     queueSong: Song? = null,
+    canQueue: (() -> Boolean)? = null,
 ) {
     val colors = Theme.colors
     val unavailable = mark.unavailable
@@ -123,7 +124,7 @@ fun TrackRow(
     val add: (() -> Unit)? = queueSong?.takeIf { !unavailable && it.id.isNotEmpty() && it.radioUrl.isEmpty() }?.let { song ->
         val ui = LocalUi.current
         val aim = org.medianexus.music.ui.player.paintedPlayer()
-        ({ ui.queueSongs(listOf(song), next = false, aim) })
+        ({ if (canQueue?.invoke() != false) ui.queueSongs(listOf(song), next = false, aim) })
     }
     val addLabel = stringResource(R.string.add_to_queue)
     QueueSwipeRow(modifier, add) { surface ->
