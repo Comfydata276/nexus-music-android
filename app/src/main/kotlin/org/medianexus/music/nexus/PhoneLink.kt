@@ -332,7 +332,7 @@ internal class PhoneLink(
             if (player !== side) return
             player = null
         }
-        detachLocal()
+        // The service supplies the local player only. The account link still owns following.
         wake()
     }
 

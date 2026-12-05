@@ -644,8 +644,11 @@ class PlaybackService : MediaLibraryService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) return
         Choices.take()
-        val nexus = graph.nexus
-        if (!BuildConfig.NEXUS_ONE_HOST || nexus == null) return pauseAndStop()
+        if (!BuildConfig.NEXUS_ONE_HOST) {
+            graph.phoneLink?.detachLocal()
+            return pauseAndStop()
+        }
+        val nexus = graph.nexus ?: return pauseAndStop()
         // One-host mode: paused at once; the line says this phone is leaving (bounded to two
         // seconds) before the service stops (review MUST 4).
         for (each in sessions) each.player.playWhenReady = false
