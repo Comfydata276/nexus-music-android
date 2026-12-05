@@ -79,7 +79,20 @@ internal class PhoneLink(
                 else -> it
             }
         }
-        val previewSong = wire.obj("remote_preview")?.takeIf { live }?.let(Steered::songOf)
+        /** C48: the shown player's facts, as core gives them for the peer and the player version
+         *  painted (`remote_facts`): its sound's words, the list it plays from, its song, its
+         *  mute. Absent unless that player is steered or followed and reports them. */
+        private val facts get() = wire.obj("remote_facts")?.takeIf { live }
+        val remoteWords get() = facts?.text("words")?.takeIf(String::isNotEmpty)
+        val remoteList get() = facts?.text("list")?.takeIf(String::isNotEmpty)
+        val remoteSong get() = facts?.text("song")?.takeIf(String::isNotEmpty)
+        val remotePlayWanted get() = facts?.get("play_wanted")?.jsonPrimitive?.booleanOrNull
+        val remoteMuted get() = facts?.get("muted")?.jsonPrimitive?.booleanOrNull == true
+        // A push names no song: with the song's ID among the facts, its cover is the song's.
+        val previewSong = wire.obj("remote_preview")?.takeIf { live }?.let(Steered::songOf)?.let { song ->
+            val id = remoteSong
+            if (song.id.isEmpty() && id != null) song.copy(id = id, coverArt = id) else song
+        }
         val steering get() = wire.text("steering")
         val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
         val route = LinkRouting.read(wire, live, remote?.handle)
@@ -132,6 +145,9 @@ internal class PhoneLink(
         val volumeKey: String? = null,
         val appTransport: Boolean = false,
         val queueLookup: (() -> Unit)? = null,
+        /** A press painted for a list that the player shown no longer plays from: what the
+         *  page does instead (P57: a lapsed aim is never dropped). */
+        val lapsed: (() -> Unit)? = null,
         /** C48: the list a peer's start named, found in this account's library by the lookup
          *  of that start's songs (`finish`); only then is it installed with the queue. */
         val list: String? = null,
@@ -595,8 +611,8 @@ internal class PhoneLink(
     }
 
     /** Only a press aimed at another device belongs to the link worker. */
-    internal fun control(press: JsonElement, aim: PlayerAim): Boolean =
-        screenPress(aim, deferred = false) { buildJsonObject { put("transport", press) } }
+    internal fun control(press: JsonElement, aim: PlayerAim, lapsed: (() -> Unit)? = null): Boolean =
+        screenPress(aim, deferred = false, lapsed) { buildJsonObject { put("transport", press) } }
 
     internal fun queueSongs(songs: List<Song>, next: Boolean, aim: PlayerAim) {
         screenPress(aim, deferred = true) {
@@ -621,18 +637,20 @@ internal class PhoneLink(
         }
     }
 
-    private fun screenPress(aim: PlayerAim, deferred: Boolean, action: () -> JsonObject): Boolean {
+    private fun screenPress(aim: PlayerAim, deferred: Boolean, lapsed: (() -> Unit)? = null, action: () -> JsonObject): Boolean {
         if (aim is PlayerAim.Here) return false
-        aimedTurn(deferred) {
+        aimedTurn(deferred, lapsed = lapsed) {
             when (aim) {
                 is PlayerAim.Host -> effect("host_control") {
                     aim.view?.let { put("view", it) }
                     aim.device?.let { put("device", it) }
+                    aim.list?.let { put("list", it) }
                     put("action", action())
                 }
                 is PlayerAim.Steered -> effect("steer_control") {
                     aim.row?.let { put("row", it) }
                     aim.view?.let { put("view", it) }
+                    aim.list?.let { put("list", it) }
                     put("action", action())
                 }
                 is PlayerAim.Here -> error("A local press cannot go to the link worker")
@@ -643,7 +661,7 @@ internal class PhoneLink(
 
     private fun aimedTurn(
         deferred: Boolean = false, queueLookup: (() -> Unit)? = null, takingHere: Boolean = false,
-        event: () -> JsonElement,
+        lapsed: (() -> Unit)? = null, event: () -> JsonElement,
     ) {
         val current = door?.takeIf { wanted() }
         if (current == null) {
@@ -657,7 +675,7 @@ internal class PhoneLink(
         val submit = {
             val hint = if (takingHere) showMoving(HostUi.HERE) else null
             val turn = Turn(event(), door = current, allowed = allowed, appTransport = true,
-                queueLookup = queueLookup, takeHint = hint)
+                queueLookup = queueLookup, takeHint = hint, lapsed = lapsed)
             if (!enqueue(turn)) {
                 hint?.let(::clearTakeHint)
                 speak(heldTransportWords(null))
@@ -665,6 +683,11 @@ internal class PhoneLink(
         }
         if (deferred) scope.launch { submit() } else submit()
     }
+
+    /** C48: the player the volume notice is for says its own mute is on (not merely zero). */
+    fun displayedMuted(feedback: VolumeFeedback, captured: Snapshot?): Boolean =
+        door?.machine == feedback.machine && captured != null && target(captured) == feedback.row &&
+            captured.controlsRemote && captured.remoteMuted
 
     fun displayedVolume(feedback: VolumeFeedback, captured: Snapshot?): Int? {
         if (door?.machine != feedback.machine || target(captured) != feedback.row || captured == null) return null
@@ -818,6 +841,7 @@ internal class PhoneLink(
             hostName = view.text("host_name").orEmpty(),
             hostPhone = view.text("host_kind") == "phone",
             line = view.text("line").orEmpty(),
+            sound = view.text("sound_words").orEmpty(),
             dim = view["dim"] == JsonPrimitive(true),
             playingOn = playingOn,
             nothingPlaying = view.text("nothing_playing").orEmpty(),
@@ -1217,6 +1241,9 @@ internal class PhoneLink(
                     speak(heldTransportWords(name.orEmpty()))
                 }
                 transportResult?.text("app_transport") == "queue_lookup" -> turn.queueLookup?.invoke()
+                transportResult?.text("app_transport") == "list_lapsed" -> turn.lapsed?.let { instead ->
+                    if (turn.allowed()) scope.launch(Dispatchers.Main) { instead() }
+                }
             }
         }
         val linkWake = out["next_ms"]?.jsonPrimitive?.longOrNull

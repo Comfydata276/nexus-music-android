@@ -176,7 +176,8 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
                 BasicText(now?.title ?: stringResource(R.string.nothing_playing), style = Theme.type.rowTitle.copy(color = colors.text, fontSize = Theme.type.cardTitle.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val status = when {
                     awaitingFull && now == null -> stringResource(R.string.link_steering, snapshot?.steering.orEmpty())
-                    snapshot?.steering != null -> null
+                    // C48: the steered player's own words (Starting…, Buffering…, Playback stalled).
+                    snapshot?.steering != null -> snapshot.remoteWords
                     error != null -> error
                     buffering -> stringResource(R.string.buffering)
                     else -> null

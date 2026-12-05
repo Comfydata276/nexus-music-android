@@ -196,7 +196,13 @@ fun SongListPage(
                     playing = playingHere,
                     onPlay = {
                         when {
-                            from.isList(key) -> player.playPause(playback.aim, wasPlaying = !from.paused)
+                            from.isList(key) -> player.playPause(playback.aim, wasPlaying = !from.paused) {
+                                // The list stopped playing there meanwhile: what the button does then.
+                                when {
+                                    playOverride != null -> playOverride()
+                                    !songs.isNullOrEmpty() -> shown?.firstOrNull()?.let { play(it, anyStart = true) }
+                                }
+                            }
                             playOverride != null -> playOverride()
                             !songs.isNullOrEmpty() -> shown?.firstOrNull()?.let { play(it, anyStart = true) }
                         }

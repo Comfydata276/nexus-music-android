@@ -288,6 +288,7 @@ private fun ColumnScope.Controls(
     val ui = LocalUi.current
     val res = androidx.compose.ui.platform.LocalResources.current
     val player = ui.player
+    val snapshot = linkSnapshot()
     val colors = Theme.colors
     val liked by player.liked.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
@@ -353,7 +354,8 @@ private fun ColumnScope.Controls(
     }
     // What the player is waiting on, in words, where the format line goes; else the format.
     val waiting = when {
-        remote != null || awaitingFull -> null
+        // C48 (steer): the steered player's sound words; one-host says them on the device line.
+        remote != null || awaitingFull -> snapshot?.remoteWords?.takeIf { !oneHost }
         error != null -> error
         buffering -> stringResource(R.string.buffering)
         else -> null

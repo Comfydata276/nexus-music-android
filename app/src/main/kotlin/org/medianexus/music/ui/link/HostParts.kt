@@ -100,7 +100,10 @@ fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modi
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(deviceIcon(host.hostPhone), size = 18.dp, tint = color)
-        BasicText(name, style = Theme.type.label.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        BasicText(name, Modifier.weight(1f, fill = false), style = Theme.type.label.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!host.reconnecting && host.sound.isNotEmpty()) {
+            BasicText("\u00B7 ${host.sound}", style = Theme.type.label.copy(color = colors.muted), maxLines = 1, softWrap = false)
+        }
     }
 }
 
@@ -117,7 +120,10 @@ fun MiniHostLine(host: HostUi, modifier: Modifier = Modifier) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(deviceIcon(host.hostPhone), size = 14.dp, tint = color)
-        BasicText(name, style = Theme.type.rowDetail.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        BasicText(name, Modifier.weight(1f, fill = false), style = Theme.type.rowDetail.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!host.reconnecting && host.sound.isNotEmpty()) {
+            BasicText("\u00B7 ${host.sound}", style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, softWrap = false)
+        }
     }
 }
 

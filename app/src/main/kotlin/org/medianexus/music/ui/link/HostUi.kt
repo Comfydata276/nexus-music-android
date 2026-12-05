@@ -25,6 +25,9 @@ data class HostUi(
     val hostPhone: Boolean = false,
     /** Core's device line ("Playing on …"); empty unless another device is the host. */
     val line: String = "",
+    /** C48: the followed host's sound in words (Starting…, Buffering…, Playback stalled), shown
+     *  after its name; empty when playing, paused, held or unknown. */
+    val sound: String = "",
     /** Transport and device line dimmed and not pressable (the host away, or this phone's line down). */
     val dim: Boolean = false,
     /** "Playing on": the host's row when another device is the host. */

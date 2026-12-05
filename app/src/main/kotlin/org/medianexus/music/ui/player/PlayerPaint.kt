@@ -44,6 +44,18 @@ internal fun paintedListPlayback(): ListPlayback {
         val list = aim.copy(source = from.source.takeIf(String::isNotEmpty), song = from.songId.takeIf(String::isNotEmpty))
         ListPlayback(list, from, player.shuffle.collectAsStateWithLifecycle().value)
     } else {
-        ListPlayback(aim, PlayingFrom(), false)
+        // C48: the player shown says which list it plays from (core's facts for that peer and
+        // version): that page offers Pause, and the press is aimed at that list.
+        val snapshot = linkSnapshot()
+        val list = snapshot?.remoteList
+        if (list == null) return ListPlayback(aim, PlayingFrom(), false)
+        val remote = snapshot.remote?.takeUnless { snapshot.previewSong != null }
+        val playing = snapshot.remotePlayWanted ?: remote?.playButtonShowsPause ?: false
+        val aimed = when (aim) {
+            is PlayerAim.Host -> aim.copy(list = list)
+            is PlayerAim.Steered -> aim.copy(list = list)
+            is PlayerAim.Here -> aim
+        }
+        ListPlayback(aimed, PlayingFrom(source = list, songId = snapshot.remoteSong ?: list, paused = !playing), false)
     }
 }

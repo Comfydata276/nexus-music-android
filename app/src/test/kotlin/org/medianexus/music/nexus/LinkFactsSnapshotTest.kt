@@ -1,0 +1,77 @@
+package org.medianexus.music.nexus
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** C48 (P64 Part B): what the screens read of another player's facts from the bridge's snapshot. */
+class LinkFactsSnapshotTest {
+    private fun wire(text: String): JsonObject = Json.parseToJsonElement(text).jsonObject
+
+    private fun remote(extra: String = "") = """
+        {"handle": 4, "position_ms": 1000 $extra, "view": {"peer": {"device": 2}, "stale": false, "pending": false,
+          "confirmed_playing": true, "can_set_volume": true,
+          "against": {"at": {"generation": 1, "minute": 1}, "queue_number": 9},
+          "player": {"playing": true, "full": {"now": {"id": "song-184", "title": "North Arcade", "duration": 230}, "queue": []}}}}
+    """.trimIndent()
+
+    private val facts = """{"song": "song-184", "sound": "stalled", "words": "Playback stalled", "list": "album:al-north", "muted": true, "play_wanted": false}"""
+
+    @Test
+    fun theFactsGiveTheWordsTheListTheSongAndTheMute() {
+        val snapshot = PhoneLink.Snapshot(wire("""{"remote_facts": $facts}"""))
+        assertEquals("Playback stalled", snapshot.remoteWords)
+        assertEquals("album:al-north", snapshot.remoteList)
+        assertEquals("song-184", snapshot.remoteSong)
+        assertEquals(false, snapshot.remotePlayWanted)
+        assertTrue(snapshot.remoteMuted)
+    }
+
+    @Test
+    fun withoutFactsOrWordsNothingIsPainted() {
+        val none = PhoneLink.Snapshot(wire("""{}"""))
+        assertNull(none.remoteWords)
+        assertNull(none.remoteList)
+        assertNull(none.remotePlayWanted)
+        assertFalse(none.remoteMuted)
+        val playing = PhoneLink.Snapshot(wire("""{"remote_facts": {"song": null, "sound": "playing", "words": "", "list": null, "muted": false}}"""))
+        assertNull(playing.remoteWords)
+        assertNull(playing.remoteList)
+        assertNull(playing.remoteSong)
+    }
+
+    @Test
+    fun aSnapshotNoLongerLivePaintsNoFacts() {
+        val gone = PhoneLink.Snapshot(wire("""{"remote_facts": $facts}"""), live = false)
+        assertNull(gone.remoteWords)
+        assertNull(gone.remoteList)
+        assertFalse(gone.remoteMuted)
+    }
+
+    @Test
+    fun aPushThatNamesNoSongTakesTheSongIdForItsCover() {
+        val snapshot = PhoneLink.Snapshot(wire("""{"remote_preview": {"title": "North Arcade", "artist": "Fable"}, "remote_facts": $facts}"""))
+        assertEquals("song-184", snapshot.previewSong?.id)
+        assertEquals("song-184", snapshot.previewSong?.coverArt)
+        val unknown = PhoneLink.Snapshot(wire("""{"remote_preview": {"title": "North Arcade", "artist": "Fable"}}"""))
+        assertEquals("", unknown.previewSong?.coverArt)
+    }
+
+    @Test
+    fun aSoundStatusSaysPlayWantedApartFromSounding() {
+        val starting = PhoneLink.Snapshot(wire("""{"remote": ${remote(""", "play_wanted": true, "sounding": false""")}}""")).remote!!
+        assertTrue(starting.playButtonShowsPause)
+        assertFalse(starting.playing)
+        val stalled = PhoneLink.Snapshot(wire("""{"remote": ${remote(""", "play_wanted": false, "sounding": false""")}}""")).remote!!
+        assertFalse(stalled.playButtonShowsPause)
+        // Without a status, the legacy projection stands, as for a released player.
+        val legacy = PhoneLink.Snapshot(wire("""{"remote": ${remote()}}""")).remote!!
+        assertTrue(legacy.playButtonShowsPause)
+        assertTrue(legacy.playing)
+    }
+}

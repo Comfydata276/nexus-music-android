@@ -14,7 +14,7 @@ use nexus_core::{
         command::{Command, SourceList},
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready},
         host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
-        message::{Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want},
+        message::{Against, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
         rule::Waiting,
@@ -228,13 +228,16 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
-    HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction },
-    SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction },
+    /// C48: `list` is the source list a collection page painted as playing on that player
+    /// (its route key): the press is for that list, and lapses with it (P57).
+    HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String> },
+    SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String> },
     HardwareVolume { row: u64, direction: i8, intervals: u32, repeat: bool, key: String },
     #[cfg(test)]
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
     Takeover { routing: u64, stale: bool, origin: usize, input: usize },
-    Play { row: u64, songs: Vec<String>, start: usize, context: String },
+    /// C48: `list` is the route key of the list the songs were started from, if known.
+    Play { row: u64, songs: Vec<String>, start: usize, context: String, #[serde(default)] list: Option<String> },
     PlayHere { peer: Option<PaintedPeer> },
     ContinueHere { press: u64, device: u64 },
     CancelContinue { press: u64 },
@@ -480,6 +483,8 @@ fn host_actions(device: &LiveDevice, stale: bool, offer: bool) -> [[u8; INPUTS.l
 
 struct RemotePreview {
     peer: LivePeer,
+    /// The player version the push was for: the version its player facts are painted for.
+    against: Against,
     order: (u64, u64, u64),
     until_ms: u64,
     song: Value,
@@ -508,7 +513,7 @@ impl RemotePreview {
             || json!({"title": state.title, "artist": state.artist}),
             |entry| json!(entry),
         );
-        Some(Self { peer, order, until_ms: now_ms.saturating_add(5_000), song })
+        Some(Self { peer, against: state.against, order, until_ms: now_ms.saturating_add(5_000), song })
     }
 }
 
@@ -1286,8 +1291,13 @@ impl Phone {
                         offer_press = Some(press);
                         Vec::new()
                     }
-                    Event::HostControl { view, device, action } if !steer =>
-                        self.app_host_transport(action, view, device.and_then(DeviceId::new), nonces.next(), &mut turn, &mut staged),
+                    Event::HostControl { view, device, action, list } if !steer =>
+                        self.app_host_transport(action, view, device.and_then(DeviceId::new), list.as_deref(), nonces.next(), &mut turn, &mut staged),
+                    Event::SteerControl { row, ref list, .. } if steer && self.list_lapsed(list.as_deref(),
+                        row.and_then(|row| self.rows.get(row)).map(|peer| peer.device), now_ms, turn.authorized) => {
+                        staged.push(json!({"app_transport": "list_lapsed"}));
+                        Vec::new()
+                    }
                     other => self.act(other, nonces.next(), &mut turn),
                 };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
@@ -1445,13 +1455,44 @@ impl Phone {
         let play_here_waiting = controls_remote && self.device.play_here_pending();
         let transport_waiting = controls_remote && self.device.transport_waiting_for_full();
         let action_waiting = play_here_waiting || transport_waiting || view.as_ref().is_some_and(|view| view.pending);
+        // C48: the selected (steer) or followed (one-host) peer's player facts, for the version
+        // painted: the push preview's, else the current view's, never a stale one; none while a
+        // one-host view is held, whose reason comes first (contract, "Android integration").
+        let painted = self.painted_version(view.as_ref(), selected, controls_remote, now_ms, &authorized);
+        let facts = painted.map(|(peer, version)| self.device.remote_player_facts(peer, version, now_ms, &authorized))
+            .unwrap_or_default();
+        let sound_words = facts.sound.and_then(|sound| sound.status.words()).unwrap_or_default();
+        let legacy_playing = view.as_ref().is_some_and(|view| !view.stale && view.player.playing);
+        let painted_title = self.preview.as_ref().and_then(|preview| preview.song.get("title").and_then(Value::as_str).map(str::to_owned))
+            .or_else(|| view.as_ref().and_then(|view| view.player.full.now.as_ref().map(|entry| entry.title.clone())))
+            .unwrap_or_default();
+        // The selected row says what that player is doing, as Windows' summary does.
+        let painted_row = painted.map(|(peer, _)| self.rows.remember(peer));
+        let rows: Vec<Value> = rows.into_iter().map(|mut row| {
+            if let (Some(sound), Some(handle)) = (facts.sound, painted_row)
+                && sound.status.words().is_some() && row["handle"] == handle
+            {
+                row["row"]["about"] = sound.status.about(&painted_title).into();
+            }
+            row
+        }).collect();
         // One-host mode: while the view is held, the screens show the host's last player.
         let view = view.or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized)
             .and_then(|host| host.host_player)).flatten());
         let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
             let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
-            json!({"handle": handle, "view": view, "position_ms": position_ms})
+            let mut envelope = json!({"handle": handle, "view": view, "position_ms": position_ms});
+            // With a sound status for this very version: the clock runs only while Playing,
+            // and the play button says what the player means to do (Windows' `play_wanted`).
+            if let Some(sample) = facts.sound.filter(|_| painted == Some((view.peer, view.against))) {
+                let duration = view.player.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration));
+                let position = nexus_core::link::sound::position(sample, view.player.position(facts.heard_ms), duration, facts.heard_ms, now_ms);
+                envelope["position_ms"] = ((position.max(0.0) * 1000.0) as u64).into();
+                envelope["play_wanted"] = sample.status.play_wanted(view.player.playing).into();
+                envelope["sounding"] = (sample.status == SoundStatus::Playing).into();
+            }
+            envelope
         });
         let selected_row = selected.map(|peer| self.rows.remember(peer));
         self.route_peer = routing.steering().then(|| selected.or(self.route_peer)).flatten();
@@ -1469,7 +1510,7 @@ impl Phone {
         self.quiet_in_car();
         self.drain_press_outcomes();
         let brief = turn.player.brief();
-        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
+        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words));
         let next_ms = if self.host.is_some() {
             // (Core schedules a declined stop's retry in `next_deadline_ms`; a stop still under
             // way finishes on the turn the player's change wakes.)
@@ -1484,7 +1525,14 @@ impl Phone {
             "route_actions": route_actions, "stale_route_actions": stale_route_actions,
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
             "play_here_waiting": play_here_waiting, "transport_waiting": transport_waiting,
-            "steering_status": if action_waiting { "" } else { steering_words.status },
+            // A staged press awaiting its answer first, then the player's sound, then an owed
+            // Full or other steering status (contract, "Android integration").
+            "steering_status": if action_waiting { "" } else if !sound_words.is_empty() { sound_words } else { steering_words.status },
+            "remote_facts": painted.map(|_| json!({
+                "song": facts.song, "sound": facts.sound.map(|sound| sound.status), "words": sound_words,
+                "list": facts.list.as_ref().map(SourceList::route_key), "muted": facts.muted,
+                "play_wanted": facts.sound.map(|sound| sound.status.play_wanted(legacy_playing)),
+            })),
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE,
         });
@@ -1705,7 +1753,44 @@ impl Phone {
 
     /// What the screens read in one-host mode: core's `HostView`, with each row's handle for
     /// a tap, and the activation the writer's fence is asked about.
-    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief) -> Value {
+    /// The peer and player version whose C48 facts the screens may paint: the selected peer
+    /// while it is steered (steer) or followed as the host (one-host, not held or dimmed), at
+    /// the version shown: the push preview's, else the current view's; never a stale view.
+    fn painted_version(&self, view: Option<&RemoteView>, selected: Option<LivePeer>, controls_remote: bool,
+        now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<(LivePeer, Against)>
+    {
+        let shown = if self.host.is_some() {
+            self.device.host_view(now_ms, authorized).is_some_and(|host|
+                !host.dim && matches!(host.shown, nexus_core::link::host::Shown::There { .. }))
+                && selected.is_some_and(|peer| authorized(peer, now_ms))
+        } else {
+            controls_remote
+        };
+        if !shown {
+            return None;
+        }
+        self.preview.as_ref().map(|preview| (preview.peer, preview.against))
+            .or_else(|| view.filter(|view| !view.stale).map(|view| (view.peer, view.against)))
+            .filter(|(peer, _)| Some(*peer) == selected)
+    }
+
+    /// A press painted for a list (a collection page's Pause) is for that list on that player
+    /// (`aimed`: the device it was painted for). It has lapsed unless the player shown now is
+    /// that one and still plays from that list (P57, and Windows' `controls_shown_list`: the
+    /// page then does what it does with nothing playing from it, and the press is not dropped).
+    fn list_lapsed(&self, list: Option<&str>, aimed: Option<DeviceId>, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> bool {
+        let Some(list) = list else { return false };
+        let selected = self.device.selected_peer();
+        let controls = selected.is_some_and(|peer| authorized(peer, now_ms));
+        let view = self.device.view(now_ms, authorized);
+        let Some((peer, version)) = self.painted_version(view.as_ref(), selected, controls, now_ms, authorized) else { return true };
+        if aimed != Some(peer.device) {
+            return true;
+        }
+        self.device.remote_player_facts(peer, version, now_ms, authorized).list.map(|known| known.route_key()).as_deref() != Some(list)
+    }
+
+    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief, sound_words: &str) -> Value {
         let Some(view) = self.device.host_view(now_ms, authorized) else { return Value::Null };
         let mut wire = serde_json::to_value(&view).unwrap_or(Value::Null);
         let rows = std::iter::once(&view.playing_on).flatten().chain(&view.play_on).chain(&view.not_here);
@@ -1737,6 +1822,15 @@ impl Phone {
         // The press the trouble words belong to (for the offer), and a take under way here.
         wire["trouble_press"] = self.device.host_trouble_press().map_or(Value::Null, |press| press.to_hex().into());
         wire["take_under_way"] = self.device.take_under_way().into();
+        // C48: the followed host's sound, with its name (Windows' device line). (Empty while
+        // held: no facts are painted then, and the held reason stands.)
+        wire["sound_words"] = sound_words.into();
+        if !sound_words.is_empty() && let Some(name) = view.host_name.as_deref() {
+            wire["line"] = format!("{name} \u{b7} {sound_words}").into();
+            if let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
+                row["about"] = sound_words.into();
+            }
+        }
         // (The held host's player goes to the screens as the remote view instead.)
         if let Some(object) = wire.as_object_mut() {
             object.remove("host_player");
@@ -1891,7 +1985,7 @@ impl Phone {
     }
 
     fn app_host_transport(&mut self, action: ScreenAction, view: Option<u64>, device: Option<DeviceId>,
-        nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
+        list: Option<&str>, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
     ) -> Vec<LiveEffect> {
         use nexus_core::link::host::Shown;
 
@@ -1908,6 +2002,10 @@ impl Phone {
         {
             let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
             staged.push(json!({"app_transport": "held", "host_name": name}));
+            return Vec::new();
+        }
+        if self.list_lapsed(list, aimed_at, turn.now_ms, turn.authorized) {
+            staged.push(json!({"app_transport": "list_lapsed"}));
             return Vec::new();
         }
         if let ScreenAction::CheckQueue { here } = action {
@@ -2003,7 +2101,7 @@ impl Phone {
             }),
             Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.pause_row(peer, nonce, turn)),
-            Event::SteerControl { row, view, action } => {
+            Event::SteerControl { row, view, action, .. } => {
                 let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
                 let Some(peer) = row.and_then(|row| self.rows.get(row)).copied() else { return changed() };
                 if Some(peer) != self.device.selected_peer() || !(turn.authorized)(peer, turn.now_ms) {
@@ -2068,9 +2166,12 @@ impl Phone {
                 });
                 if may_send { self.device.press_on_player(None, Press::Volume(to), nonce, turn) } else { Vec::new() }
             }
-            Event::Play { row, songs, start, context } => {
+            Event::Play { row, songs, start, context, list } => {
                 if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {
-                    nonce.and_then(|nonce| self.device.play(&songs, start, &context, nonce, turn)).unwrap_or_default()
+                    // C48: the start's list goes with it (core keeps it only for a peer that
+                    // confirmed list identity, and drops it to fit).
+                    let list = list.as_deref().and_then(SourceList::from_route_key);
+                    nonce.and_then(|nonce| self.device.play_from(&songs, start, &context, list, nonce, turn)).unwrap_or_default()
                 } else {
                     vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
                 }
@@ -4064,7 +4165,7 @@ mod tests {
             phone.quiet_in_car();
             assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
             assert_eq!(host_actions(&phone.device, true, false)[0][0], 0, "nothing disabled in the car");
-            let view = phone.host_snapshot(300, &|_, _| true, &brief);
+            let view = phone.host_snapshot(300, &|_, _| true, &brief, "");
             assert_eq!(view["shown"], "nobody");
             assert_eq!(view["line"], "");
             assert_eq!(view["dim"], false);
@@ -4134,7 +4235,7 @@ mod tests {
             let mut phone = phone();
             phone.place_kinds = Some((LINE, [(DeviceId::new(2).unwrap(), DeviceKind::Pc)].into_iter().collect()));
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() });
+            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() }, "");
             assert_eq!(view["host_name"], "Den");
             assert_eq!(view["line"], words::playing_on("Den"));
             let row = &view["playing_on"];

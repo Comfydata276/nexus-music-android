@@ -151,7 +151,8 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                 canPlay = view.songs.isNotEmpty(),
                 playing = from.isList(key) && !from.paused,
                 onPlay = {
-                    if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) else ui.play(view.songs, 0, title, key, anyStart = true)
+                    if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) { ui.play(view.songs, 0, title, key, anyStart = true) }
+                    else ui.play(view.songs, 0, title, key, anyStart = true)
                 },
                 shuffle = shuffle,
                 onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },

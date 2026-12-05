@@ -67,8 +67,9 @@ data class UpNext(
 @Immutable
 internal sealed interface PlayerAim {
     data class Here(val queue: UpNext, val source: String? = null, val song: String? = null) : PlayerAim
-    data class Host(val device: JsonPrimitive?, val view: Long?) : PlayerAim
-    data class Steered(val row: Long?, val view: Long?) : PlayerAim
+    /** `list`: the source list a collection page painted as playing on that player (C48). */
+    data class Host(val device: JsonPrimitive?, val view: Long?, val list: String? = null) : PlayerAim
+    data class Steered(val row: Long?, val view: Long?, val list: String? = null) : PlayerAim
 }
 
 /**
@@ -404,6 +405,9 @@ class PlayerConnection(
                 if (!Choices.stands(asked) || accounts.state.value !== account) return@launch
                 link.post(PhoneLink.effect("play") {
                     put("row", target)
+                    // C48: the list these songs are, by its route key (core keeps it only for a
+                    // player that confirmed list identity).
+                    args.getString("source")?.takeIf(String::isNotEmpty)?.let { put("list", it) }
                     put("start", start.coerceAtLeast(0))
                     put("context", args.getString("context").orEmpty())
                     put("songs", buildJsonArray {
@@ -548,9 +552,9 @@ class PlayerConnection(
         return true
     }
 
-    internal fun playPause(aim: PlayerAim, wasPlaying: Boolean) {
+    internal fun playPause(aim: PlayerAim, wasPlaying: Boolean, lapsed: (() -> Unit)? = null) {
         if (aim !is PlayerAim.Here) {
-            phoneLink?.control(PhoneLink.press("play", JsonPrimitive(!wasPlaying)), aim)
+            phoneLink?.control(PhoneLink.press("play", JsonPrimitive(!wasPlaying)), aim, lapsed)
             return
         }
         if (phoneLink?.oneHost == true) {

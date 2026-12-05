@@ -151,7 +151,7 @@ fun SongsContent() {
                         title = context,
                         canPlay = now?.order?.isNotEmpty() == true,
                         playing = from.isList(key) && !from.paused,
-                        onPlay = { if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) else play(0, any = true) },
+                        onPlay = { if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) { play(0, any = true) } else play(0, any = true) },
                         shuffle = shuffle,
                         onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
                         inline = inline,

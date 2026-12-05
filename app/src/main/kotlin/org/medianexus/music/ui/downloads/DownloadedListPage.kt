@@ -138,7 +138,10 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 title = name,
                 canPlay = true,
                 playing = from.isList(key) && !from.paused,
-                onPlay = { if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) else arranged?.let { a -> ui.play(a.list, rows.firstOrNull() ?: 0, name, key, anyStart = true, view = a.view, shown = order) } },
+                onPlay = {
+                    val start = { arranged?.let { a -> ui.play(a.list, rows.firstOrNull() ?: 0, name, key, anyStart = true, view = a.view, shown = order) } }
+                    if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) { start() } else start()
+                },
                 shuffle = shuffle,
                 onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
                 inline = inline,
