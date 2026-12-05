@@ -234,7 +234,7 @@ internal class LinkSide(
      *  has been flushed or is there (any entry). The tracker is told of one within the same
      *  entry. */
     fun soundSeeked(entry: Long?, newEntry: Long?, beforeMs: Long, adjusted: Boolean = false) {
-        if (!adjusted) output.seeked(exo.currentPosition)
+        if (!adjusted) output.seeked(exo.currentPosition, beforeMs)
         if (entry == null || entry != newEntry) return
         sound.seeked(entry, beforeMs)
         soundTurn()

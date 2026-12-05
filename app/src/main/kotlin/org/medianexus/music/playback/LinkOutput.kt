@@ -4,7 +4,6 @@ import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
-import kotlin.math.abs
 
 /**
  * What the audio output last said (C48, the link's sound): written on Media3's playback
@@ -228,12 +227,16 @@ internal class LinkOutput(
         "gen=${r.generation} outUs=${r.positionUs} entryMs=${r.entryMs} seg=${r.segment} readToEnd=${r.readToEnd} readingAhead=${r.readingAhead}"
 
     /** Media3 was asked to seek to [targetMs] (`DISCONTINUITY_REASON_SEEK`, told on the
-     *  player's looper, which can be before the playback thread has flushed the old output). */
-    fun seeked(targetMs: Long) {
+     *  player's looper, which can be before the playback thread has flushed the old output),
+     *  from [fromMs], its own position before the seek. Media3 does nothing for a seek to its
+     *  own position to the millisecond: only that seek is in place. Any other, however short,
+     *  is not the output's until the output has been flushed (P64 read round). */
+    fun seeked(targetMs: Long, fromMs: Long? = null) {
         val reading = clock.reading()
         // Flushed since the last reading and not running yet: nothing from before the seek
         // can be read from here on.
-        seek = if (reading.generation != generation && reading.positionUs == null) null else Seek(reading.generation, targetMs)
+        seek = if (reading.generation != generation && reading.positionUs == null || fromMs == targetMs) null
+            else Seek(reading.generation, targetMs)
         trace?.invoke("seeked target=$targetMs pending=${seek != null} ${describe(reading)}")
     }
 
@@ -283,8 +286,7 @@ internal class LinkOutput(
         val known = heard == cursor && !ahead
         val place = reading.entryMs.takeIf { known }
         seek?.let {
-            val settled = reading.generation != it.generation || place != null && abs(place - it.targetMs) <= SEEK_IN_PLACE_MS
-            if (!settled) return Seen(Output.Unreadable, finished)
+            if (reading.generation == it.generation) return Seen(Output.Unreadable, finished)
             seek = null
         }
         if (!intent) {
@@ -310,10 +312,5 @@ internal class LinkOutput(
             else -> lastMs?.let(Output::At) ?: Output.Silent
         }
         return Seen(output, finished)
-    }
-
-    private companion object {
-        /** A seek to where the output already is (to the millisecond, Media3 does nothing). */
-        const val SEEK_IN_PLACE_MS = 100L
     }
 }

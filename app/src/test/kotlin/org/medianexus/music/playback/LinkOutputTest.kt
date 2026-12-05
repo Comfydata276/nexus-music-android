@@ -255,7 +255,7 @@ class LinkOutputTest {
         // Media3 does nothing for a seek to its own position (to the millisecond).
         playingA()
         positionMs = 30_000
-        output.seeked(30_000)
+        output.seeked(30_000, fromMs = 30_000)
         sound.seeked(A, 30_000)
         aAt(30_050_000)
         at(200)
@@ -263,6 +263,34 @@ class LinkOutputTest {
         val sample = at(300)
         assertEquals("playing", sample?.status)
         assertEquals(30_100L, sample?.positionMs)
+    }
+
+    /** P64 read round: a genuine short seek (80 ms ahead) is not in place. The old output,
+     *  still advancing before its flush, reaches the place sought; that is never Playing
+     *  there. Only the flushed output's advance is. */
+    @Test
+    fun aShortSeekIsNotTakenFromTheOldOutputReachingItsPlace() {
+        playingA()
+        positionMs = 30_080
+        output.seeked(30_080, fromMs = 30_000)
+        sound.seeked(A, 30_000)
+        aAt(30_060_000)
+        at(100)
+        // The old output arrives at the place sought, advancing, with no flush yet.
+        aAt(30_080_000)
+        val early = at(150)
+        assertNotEquals("playing", early?.status)
+        aAt(30_100_000)
+        assertNotEquals("playing", at(200)?.status)
+        sink.flush()
+        clock.positionReset(A_START)
+        aAt(30_080_000)
+        at(250)
+        output.advancing(A)
+        aAt(30_120_000)
+        val heard = at(350)
+        assertEquals("playing", heard?.status)
+        assertEquals(30_120L, heard?.positionMs)
     }
 
     @Test
