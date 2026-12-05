@@ -9,9 +9,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,7 +81,11 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
     val ownQueue by player.queue.collectAsStateWithLifecycle()
-    val playing = if (follows) remote?.playButtonShowsPause == true else ownPlaying
+    val playing = when {
+        !follows -> ownPlaying
+        preview != null -> snapshot.previewPlaying
+        else -> remote?.playButtonShowsPause == true
+    }
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
@@ -142,6 +146,8 @@ fun MiniPlayerFace(
     onNext: () -> Unit,
     onPrevious: () -> Unit,
     modifier: Modifier = Modifier,
+    /** For the screens' tests: the host line's name and words as laid out. */
+    hostTextLaidOut: (name: Boolean, androidx.compose.ui.text.TextLayoutResult) -> Unit = { _, _ -> },
 ) {
     val colors = Theme.colors
     val follows = host?.another == true
@@ -159,7 +165,8 @@ fun MiniPlayerFace(
         modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
-            .height(Theme.dimens.miniPlayer)
+            // Taller only when the host's words need a line of their own (ruling 5).
+            .heightIn(min = Theme.dimens.miniPlayer)
             .clip(shape)
             .background(colors.overlay)
             .progressLine(position, duration, colors.text, colors.track)
@@ -201,7 +208,7 @@ fun MiniPlayerFace(
             },
     ) {
         Row(
-            Modifier.fillMaxSize().graphicsLayer { translationX = slide.value }.padding(start = 8.dp, end = 4.dp),
+            Modifier.fillMaxWidth().heightIn(min = Theme.dimens.miniPlayer).graphicsLayer { translationX = slide.value }.padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -219,7 +226,7 @@ fun MiniPlayerFace(
                 when {
                     host?.reconnecting == true -> MiniHostLine(host)
                     trouble != null -> BasicText(trouble.words, style = Theme.type.rowDetail.copy(color = colors.warm), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    follows -> MiniHostLine(host)
+                    follows -> MiniHostLine(host, nameLaidOut = { hostTextLaidOut(true, it) }, wordsLaidOut = { hostTextLaidOut(false, it) })
                     else -> BasicText(
                         status ?: artist,
                         style = Theme.type.rowDetail.copy(color = if (statusIsError) colors.warm else colors.muted),

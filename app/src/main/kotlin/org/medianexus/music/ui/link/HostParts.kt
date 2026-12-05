@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -116,21 +117,58 @@ fun PlayerDeviceLine(
 
 /** The mini player's second line while another device is the host: its name, in the accent. */
 @Composable
-fun MiniHostLine(host: HostUi, modifier: Modifier = Modifier, nameLaidOut: (TextLayoutResult) -> Unit = {}) {
+fun MiniHostLine(
+    host: HostUi, modifier: Modifier = Modifier, nameLaidOut: (TextLayoutResult) -> Unit = {},
+    wordsLaidOut: (TextLayoutResult) -> Unit = {},
+) {
     val colors = Theme.colors
     val name = if (host.reconnecting) host.reconnectingWords() else host.hostName
     val words = if (host.reconnecting) name else host.line.ifEmpty { host.hostName }
     val color = if (host.reconnecting) colors.muted else colors.accentBright
-    Row(
-        modifier.alpha(if (host.dim && !host.reconnecting) DIMMED else 1f).semantics(mergeDescendants = true) { contentDescription = words },
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(deviceIcon(host.hostPhone), size = 14.dp, tint = color)
-        // As on the device line: the host's name keeps its room, the words take what is left.
-        BasicText(name, style = Theme.type.rowDetail.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = nameLaidOut)
-        if (!host.reconnecting && host.sound.isNotEmpty()) {
-            BasicText("\u00B7 ${host.sound}", Modifier.weight(1f, fill = false), style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val sound = host.sound.takeIf { !host.reconnecting && it.isNotEmpty() }
+    val wordsStyle = Theme.type.rowDetail.copy(color = colors.muted)
+    // Both must be read (P64 read round, ruling 5): the words go beside the name when both fit
+    // whole; otherwise they take a line of their own, so neither is ever squeezed to nothing.
+    Layout(
+        content = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(deviceIcon(host.hostPhone), size = 14.dp, tint = color)
+                BasicText(name, style = Theme.type.rowDetail.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = nameLaidOut)
+            }
+            if (sound != null) {
+                BasicText("\u00B7 $sound", style = wordsStyle, maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = wordsLaidOut)
+                BasicText(sound, style = wordsStyle, maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = wordsLaidOut)
+            }
+        },
+        modifier = modifier.alpha(if (host.dim && !host.reconnecting) DIMMED else 1f).clearAndSetSemantics { contentDescription = words },
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val nameRow = measurables[0]
+        if (measurables.size == 1) {
+            val placed = nameRow.measure(loose)
+            return@Layout layout(placed.width, placed.height) { placed.place(0, 0) }
+        }
+        val gap = 6.dp.roundToPx()
+        val beside = measurables[1]
+        val nameWidth = nameRow.maxIntrinsicWidth(constraints.maxHeight)
+        val besideWidth = beside.maxIntrinsicWidth(constraints.maxHeight)
+        if (nameWidth + gap + besideWidth <= constraints.maxWidth) {
+            val first = nameRow.measure(loose.copy(maxWidth = nameWidth))
+            val second = beside.measure(loose.copy(maxWidth = besideWidth))
+            val height = maxOf(first.height, second.height)
+            layout(first.width + gap + second.width, height) {
+                first.place(0, (height - first.height) / 2)
+                second.place(first.width + gap, (height - second.height) / 2)
+            }
+        } else {
+            val first = nameRow.measure(loose)
+            // Under the name, after the icon, the words have the whole width.
+            val indent = (14.dp + 6.dp).roundToPx().coerceAtMost(constraints.maxWidth / 4)
+            val second = measurables[2].measure(loose.copy(maxWidth = (constraints.maxWidth - indent).coerceAtLeast(0)))
+            layout(maxOf(first.width, indent + second.width), first.height + second.height) {
+                first.place(0, 0)
+                second.place(indent, first.height)
+            }
         }
     }
 }
