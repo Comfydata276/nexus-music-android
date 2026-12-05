@@ -5,6 +5,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -563,17 +564,81 @@ class Catalogue(
         SelectedResult.DONE
     }
 
-    /** A large group changes the existing snapshot once, then gives back its files. */
-    private fun removeMany(ids: Set<String>): Boolean = synchronized(lock) {
+    /** Resume the same selection even if the song marks or the list wish have already
+     *  been written. Other wishes are checked again before touching any of its files. */
+    internal fun removeSavedPlaylist(
+        removal: SavedPlaylistRemoval,
+        busy: Set<String>,
+        begin: (() -> Unit)?,
+        removeIndex: (Set<String>) -> Unit,
+        removeLyrics: (Set<String>) -> Boolean,
+        removeCovers: () -> Boolean,
+    ): SelectedResult = synchronized(lock) {
+        val kept = wantedBesides(removal.playlist) + busy
+        val files = removal.files.filter { (id, file) ->
+            id !in kept && songs[id]?.file?.let { it == file } != false
+        }
+        val wishes = prepareSelected(removal.playlist, emptySet()) ?: return@synchronized SelectedResult.WISH_UNCHANGED
+        val before = now.value
+        try {
+            if (!removeMany(files.keys, files.values, begin)) throw IOException("The selected files could not all be removed")
+            removeIndex(files.keys)
+            CrashPoints.reached("playlist-index-removed")
+            if (!removeParts(files.keys) || !removeLyrics(files.keys)) throw IOException("The selected files could not all be removed")
+            CrashPoints.reached("playlist-files-removed")
+            wishes.replacement?.install(durable = true)
+            if (wishes.replacement != null) replaceWishes(wishes.next)
+            if (wishes.replacement != null || now.value.songs !== before.songs) publish()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            // If this stopped after unmarking, what is left of the request can be retried
+            // from its record. Tell the car about any change already made.
+            if (now.value.browseRevision == before.browseRevision && now.value.songs !== before.songs) publish()
+            note("downloads: the saved playlist's removal could not be finished")
+            return@synchronized SelectedResult.FILES_INCOMPLETE
+        } finally {
+            wishes.discard()
+        }
+        // The playlist is gone. Startup can sweep any pin that would not unlink.
+        CrashPoints.reached("playlist-wish-removed")
+        try {
+            if (!removeCovers()) note("downloads: leftover playlist covers will be swept at startup")
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            note("downloads: leftover playlist covers will be swept at startup")
+        }
+        CrashPoints.reached("playlist-removal-finishing")
+        try {
+            SavedPlaylistRemoval.finish(dir)
+        } catch (_: IOException) {
+            note("downloads: the completed playlist removal record could not be cleared")
+        }
+        SelectedResult.DONE
+    }
+
+    /** A large group changes the existing snapshot once, then gives back its files.
+     *  With a saved-playlist record, advance the browse revision at the wish commit. */
+    private fun removeMany(
+        ids: Set<String>,
+        recordedFiles: Collection<String>? = null,
+        begin: (() -> Unit)? = null,
+    ): Boolean = synchronized(lock) {
         val entries = ids.mapNotNull(songs::get)
         if (entries.isNotEmpty()) {
             val was = songs
             for (id in ids) editSong(id, songs.remove(id))
+            var placed = false
             try {
-                compact()
+                compact(beforeReplacing = { begin?.invoke() }, onPlaced = { placed = true })
+                if (recordedFiles != null) CrashPoints.reached("playlist-catalogue-kept")
             } catch (_: IOException) {
                 songs = was
                 editedSongs.clear()
+                if (begin != null && !placed) {
+                    // This attempt could not place its snapshot. The backup and log still
+                    // name every file. Withdraw the uncommitted intent before admitting work.
+                    SavedPlaylistRemoval.finish(dir, durable = true)
+                }
                 note("downloads: the group's removal could not be written")
                 return@synchronized false
             }
@@ -581,12 +646,14 @@ class Catalogue(
         val failed = dropFailures(ids)
         if (failed) writeFailures()
         if (entries.isNotEmpty() || failed) {
-            publish(removedSongs = entries.isNotEmpty(), changedFailures = if (failed) ids else emptyList())
+            publish(browseChanged = recordedFiles == null, removedSongs = entries.isNotEmpty(),
+                changedFailures = if (failed) ids else emptyList())
         }
         var gone = true
-        for (entry in entries) {
-            val file = File(dir, entry.file)
+        for ((position, name) in (recordedFiles ?: entries.map { it.file }).withIndex()) {
+            val file = File(dir, name)
             if (!file.delete() && file.exists()) gone = false
+            if (position == 0 && recordedFiles != null) CrashPoints.reached("playlist-first-audio-removed")
         }
         gone
     }
@@ -850,7 +917,7 @@ class Catalogue(
     /** The list written whole, and then the log emptied: in the order the class describes,
      *  so that a stop at any step leaves a list and a log that together say everything. */
     @Throws(IOException::class)
-    private fun compact() {
+    private fun compact(beforeReplacing: () -> Unit = {}, onPlaced: () -> Unit = {}) {
         val main = File(dir, SONGS_FILE)
         val temp = temporaryFor(main)
         try {
@@ -859,9 +926,11 @@ class Catalogue(
                 out.fd.sync()
             }
             CrashPoints.reached("compact-written")
+            beforeReplacing()
             if (main.isFile) Files.move(main.toPath(), File(dir, BACKUP_FILE).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             CrashPoints.reached("compact-aside")
             Files.move(temp.toPath(), main.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            onPlaced()
             CrashPoints.reached("compact-placed")
         } catch (e: IOException) {
             temp.delete()
@@ -979,7 +1048,8 @@ class Catalogue(
         /** The key the songs asked for by themselves are kept under, among the lists (it is
          *  not one, and is never shown as one). */
         const val SINGLES = "songs"
-        private val OWN_FILES = setOf(SONGS_FILE, BACKUP_FILE, LOG_FILE, LISTS_FILE, FAILED_FILE, CONVERT_FILE)
+        private val OWN_FILES = setOf(SONGS_FILE, BACKUP_FILE, LOG_FILE, LISTS_FILE, FAILED_FILE, CONVERT_FILE,
+            SavedPlaylistRemoval.NAME)
 
         /** What "Remove all" leaves in the folder: the (now empty) list and its log, and
          *  what is known of the phone's decoders. */
