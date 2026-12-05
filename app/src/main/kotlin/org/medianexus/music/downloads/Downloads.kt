@@ -195,7 +195,7 @@ class Downloads(
     private val http: OkHttpClient,
     private val database: DatabaseProvider,
     /** The account's key: the name of its table in Media3's database. */
-    accountKey: String,
+    private val accountKey: String,
     private val settings: StateFlow<Settings>,
     private val reach: StateFlow<Reach>,
     private val covers: CoverStore,
@@ -543,6 +543,10 @@ class Downloads(
         ready.await()
         reopening?.await()
         requireOpen()
+        if (savedRemovalPending) {
+            val busy = manager.currentDownloads.mapTo(HashSet()) { it.request.id } + asks.keys
+            if (!onDisk { recoverSavedPlaylist(busy) }) throw CancellationException("Saved playlist removal still needs recovery")
+        }
     }
 
     /** A write to the catalogue from the main thread's side: done on [disk], in order. */
@@ -971,14 +975,27 @@ class Downloads(
 
     private var selectedRows: SelectedRows? = null
     private var removingGroup: String? = null
+    private val savedRemovalRecord = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+    @Volatile private var savedRemovalPending = false
     private val selectedParts: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     private suspend fun drop(ids: Set<String>, key: String? = null, members: Set<String> = ids): Catalogue.SelectedResult {
+        val large = ids.size >= LARGE_REMOVAL
+        if (large && key?.startsWith("playlist:") == true && ids.none(asks::containsKey) &&
+            manager.currentDownloads.none { it.request.id in ids }) {
+            val snapshot = catalogue.state.value
+            val playlist = snapshot.collections.firstOrNull { it.key == key }
+            val saved = ids.mapNotNull(snapshot.songs::get)
+            if (playlist != null && saved.size == ids.size && saved.none { it.stale }) {
+                val removal = SavedPlaylistRemoval(accountKey, key, saved.associate { it.song.id to it.file },
+                    saved.mapTo(HashSet()) { it.song.coverArt } + playlist.coverArt)
+                return removeSavedPlaylist(removal)
+            }
+        }
         val wishes = onDisk { catalogue.prepareSelected(key, members) } ?: return Catalogue.SelectedResult.WISH_UNCHANGED
         val current = manager.currentDownloads
         val waiting = current.mapNotNullTo(LinkedHashSet()) { it.request.id.takeIf(ids::contains) }
         asks.keys.filterTo(waiting, ids::contains)
-        val large = ids.size >= LARGE_REMOVAL
         calledOff += ids
         if (large) selectedParts += waiting
         try {
@@ -1032,6 +1049,65 @@ class Downloads(
             publish()
             measure()
         }
+    }
+
+    private suspend fun removeSavedPlaylist(removal: SavedPlaylistRemoval): Catalogue.SelectedResult {
+        val done = try {
+            onDisk {
+                InFlight.enter(catalogue.dir)
+                try {
+                    finishSavedPlaylist(removal, emptySet()) {
+                        try {
+                            removal.record(catalogue.dir)
+                        } finally {
+                            savedRemovalPending = savedRemovalRecord.exists()
+                        }
+                        CrashPoints.reached("playlist-removal-recorded")
+                    }
+                } finally {
+                    InFlight.leave(catalogue.dir)
+                }
+            }
+        } finally {
+            measure()
+        }
+        if (done == Catalogue.SelectedResult.DONE) batch.removeAll(removal.files.keys)
+        return done
+    }
+
+    private fun finishSavedPlaylist(
+        removal: SavedPlaylistRemoval,
+        busy: Set<String>,
+        begin: () -> Unit = {},
+    ): Catalogue.SelectedResult = try {
+        catalogue.removeSavedPlaylist(removal, busy, begin,
+            removeIndex = { ids ->
+                calledOff += ids
+                if (ids.isNotEmpty()) try {
+                    deleteIndexIds(database.writableDatabase, ids)
+                } catch (e: android.database.SQLException) {
+                    throw IOException("The selected rows could not be removed from the index", e)
+                }
+            },
+            removeLyrics = removeSelectedLyrics,
+            removeCovers = {
+                val coversDir = File(catalogue.dir, "covers")
+                unpin(removal.covers) && (!coversDir.isDirectory || org.medianexus.music.store.syncDir(coversDir))
+            },
+        )
+    } finally {
+        savedRemovalPending = savedRemovalRecord.exists()
+    }
+
+    /** No requests are admitted before the previous confirmed removal has reached its end. */
+    private fun recoverSavedPlaylist(busy: Set<String>): Boolean = try {
+        val removal = SavedPlaylistRemoval.read(catalogue.dir, accountKey)
+        removal == null || finishSavedPlaylist(removal, busy) == Catalogue.SelectedResult.DONE
+    } catch (_: IOException) {
+        note("downloads: the saved playlist's removal record could not be cleared")
+        false
+    } finally {
+        savedRemovalPending = savedRemovalRecord.exists()
     }
 
     private fun deleteIndexIds(db: android.database.sqlite.SQLiteDatabase, ids: Collection<String>) {
@@ -1257,6 +1333,7 @@ class Downloads(
             if (generation != allRemovals && (rekeptDuringRemoval == null || allRemovals != generation + 1)) return@afterRemoval
             val latestRekeep = lastRekeptAt[list.key]
             if (latestRekeep != null && beganAtNanos <= latestRekeep) return@afterRemoval
+            awaitReady()
             val kept = onDisk {
                 val was = catalogue.collection(list.key)
                 if (was !== wish || !stillCurrent()) return@onDisk false
@@ -1383,16 +1460,20 @@ class Downloads(
     }
 
     /** Lets go of the covers nothing downloaded uses any more. (Off the main thread.) */
-    private fun unpin(coverIds: List<String>) {
-        if (coverIds.isEmpty()) return
+    private fun unpin(coverIds: Collection<String>): Boolean {
+        if (coverIds.isEmpty()) return true
         val still = HashSet<String>()
         catalogue.state.value.songs.values.mapTo(still) { it.song.coverArt }
         catalogue.state.value.collections.mapTo(still) { it.coverArt }
         var changed = false
+        var gone = true
         for (id in coverIds.filter { it.isNotEmpty() && it !in still }.distinct()) {
+            val name = CoverStore.fileName(id) ?: continue
             if (covers.unpin(id)) changed = true
+            else if (File(catalogue.dir, "covers/$name").exists()) gone = false
         }
         if (changed) measureOnMain()
+        return gone
     }
 
     // ---- What Media3 says -------------------------------------------------------------------
@@ -1421,6 +1502,7 @@ class Downloads(
             // any work is accepted ([ready]), so nothing asked for from here on can have a
             // file of its own in the folder while the sweep looks.
             scope.launch(disk) {
+                var recovered = false
                 try {
                     // A quick sign-out and sign-in to the same account makes this engine while
                     // the last one's fetches are still unwinding (Media3 interrupts its tasks
@@ -1430,15 +1512,22 @@ class Downloads(
                         note("downloads: an earlier fetch had not let go of the folder after half a minute; carried on without waiting longer")
                         catalogue.opened
                     }
+                    if (savedRemovalRecord.exists() &&
+                        (protectSince != null || !recoverSavedPlaylist(busy))) return@launch
+                    recovered = true
                     catalogue.sweep(busy, began = protectSince)
                     val lyricsRemoved = removeLyricsExcept(catalogue.state.value.ids)
                     withContext(Dispatchers.Main.immediate) { lyricsRemovalIncomplete = !lyricsRemoved }
                 } finally {
-                    ready.complete(Unit)
-                    main.post {
-                        opening = false
-                        gate()
-                        measure()
+                    if (recovered) {
+                        ready.complete(Unit)
+                        main.post {
+                            opening = false
+                            gate()
+                            measure()
+                        }
+                    } else {
+                        ready.completeExceptionally(CancellationException("Saved playlist removal still needs recovery"))
                     }
                 }
             }

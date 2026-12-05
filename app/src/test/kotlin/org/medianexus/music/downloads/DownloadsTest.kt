@@ -323,6 +323,7 @@ class DownloadsTest {
     private fun downloads(
         pinned: File? = null,
         removeLyricsExcept: suspend (Set<String>) -> Boolean = { true },
+        removeSelectedLyrics: (Set<String>) -> Boolean = { true },
         storageIo: CoroutineDispatcher = Dispatchers.IO,
     ): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
@@ -330,7 +331,7 @@ class DownloadsTest {
         return Downloads(context, catalogue, api, OkHttpClient(), database, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
             // The songs here are not audio (what is and isn't a song is WholeDownloadTest's).
             check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes,
-            removeLyricsExcept = removeLyricsExcept, storageIo = storageIo)
+            removeLyricsExcept = removeLyricsExcept, removeSelectedLyrics = removeSelectedLyrics, storageIo = storageIo)
             .also { made += it }
             .also { idle() }
     }
@@ -2555,6 +2556,109 @@ class DownloadsTest {
         gate.letThrough()
         until("the unrelated song finished on its original request") { catalogue.has(other.id) }
         assertEquals(1, via(other.id).size)
+    }
+
+    @Test
+    fun aCutDuringSavedPlaylistRemovalLeavesEitherTheWholePlaylistOrTheExactSurvivors() {
+        val points = listOf("compact-written", "playlist-removal-recorded", "compact-placed", "compact-emptied",
+            "playlist-catalogue-kept", "playlist-index-removed", "playlist-removal-finishing")
+        for (point in points) {
+            reach.value = Reach(manual = true)
+            catalogue = Catalogue(folder.newFolder())
+            val index = DefaultDownloadIndex(database, "acct")
+            val selection = (100..165).map {
+                savedForRemoval("selected-$it", if (it < 102) "shared-cover" else "selected-cover")
+            }
+            val other = savedForRemoval("unrelated-9", "other-cover")
+            val shared = selection[0]
+            val single = selection[1]
+            val keep = setOf(other.id, shared.id, single.id)
+            val all = selection + other
+            val playlist = DownloadedList("playlist:selection", coverArt = "list-cover", songs = selection.map { it.id })
+            val unrelated = DownloadedList("playlist:other", songs = listOf(other.id, shared.id))
+            assertTrue(catalogue.keep(playlist))
+            assertTrue(catalogue.keep(unrelated))
+            assertTrue(catalogue.single(listOf(single.id)))
+            val covers = File(catalogue.dir, "covers").apply { mkdirs() }
+            for (cover in listOf("list-cover", "selected-cover", "shared-cover", "other-cover")) {
+                File(covers, "$cover.640").writeText("cover")
+            }
+            val lyrics = folder.newFolder()
+            for (song in all) {
+                index.putDownload(indexed(song, Download.STATE_COMPLETED))
+                File(lyrics, "${song.id}.json").writeText("null")
+            }
+            val removeLyrics: (Set<String>) -> Boolean = { ids -> ids.all { id ->
+                val file = File(lyrics, "$id.json")
+                file.delete() || !file.exists()
+            } }
+            val survivorFiles = keep.associateWith { checkNotNull(catalogue.fileOf(it)).readBytes().toList() }
+
+            val engine = downloads(pinned = covers, removeSelectedLyrics = removeLyrics)
+            run { engine.download(emptyList()) }
+            val death = object : Error("Process stopped at $point") {}
+            CrashPoints.at = { if (it == point) throw death }
+            try {
+                assertTrue("$point was reached", runCatching { run { engine.removeGroup(playlist.key, playlist.songs) } }.exceptionOrNull() === death)
+            } finally {
+                CrashPoints.at = null
+            }
+
+            engine.release()
+            idle()
+            catalogue = Catalogue(catalogue.dir)
+            val restarted = downloads(pinned = covers, removeSelectedLyrics = removeLyrics)
+            run { restarted.download(emptyList()) }
+            if (point == "compact-written") {
+                assertEquals("Before a removal is recorded, keep the playlist", playlist, catalogue.collection(playlist.key))
+                assertEquals(all.mapTo(HashSet()) { it.id }, catalogue.state.value.ids)
+                for (song in all) assertNotNull("$point lost the Media3 row for ${song.id}", index.getDownload(song.id))
+                val browseRevision = catalogue.state.value.browseRevision
+                assertEquals(Downloads.Toggled.Removed, run { restarted.removeGroup(playlist.key, playlist.songs) })
+                assertEquals("the car is told once for this removal", browseRevision + 1, catalogue.state.value.browseRevision)
+            }
+            assertNull("$point left the playlist wish", catalogue.collection(playlist.key))
+            assertEquals(unrelated, catalogue.collection(unrelated.key))
+            assertEquals(setOf(single.id), catalogue.state.value.singles)
+            assertEquals(keep, catalogue.state.value.ids)
+            assertEquals(survivorFiles, keep.associateWith { checkNotNull(catalogue.fileOf(it)).readBytes().toList() })
+            assertEquals(keep.size, catalogue.dir.listFiles().orEmpty().count { it.extension == "flac" })
+            assertEquals(setOf("other-cover.640", "shared-cover.640"), covers.list().orEmpty().toSet())
+            assertEquals(keep.map { "$it.json" }.toSet(), lyrics.list().orEmpty().toSet())
+            assertFalse("the record remained after $point", File(catalogue.dir, SavedPlaylistRemoval.NAME).exists())
+            reach.value = Reach()
+            run { restarted.follow(playlist, selection) }
+            assertEquals(0, restarted.state.value.active.size)
+            index.getDownloads().use { cursor ->
+                val completed = buildSet { while (cursor.moveToNext()) add(cursor.download.request.id) }
+                assertEquals("$point left the wrong Media3 rows", keep, completed)
+            }
+            restarted.release()
+            idle()
+        }
+    }
+
+    @Test
+    fun startupDiscardsUnreadableOrForeignSavedPlaylistRemovalRecords() {
+        reach.value = Reach(manual = true)
+        val song = savedForRemoval("s1")
+        val index = DefaultDownloadIndex(database, "acct")
+        index.putDownload(indexed(song, Download.STATE_COMPLETED))
+        val playlist = DownloadedList("playlist:morning", songs = listOf(song.id))
+        assertTrue(catalogue.keep(playlist))
+        val record = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+        repeat(2) { test ->
+            if (test == 0) record.writeText("{")
+            else SavedPlaylistRemoval("another-account", playlist.key, mapOf(song.id to "s1.flac"), emptySet()).record(catalogue.dir)
+            val engine = downloads()
+            run { engine.download(emptyList()) }
+            assertFalse(record.exists())
+            assertEquals(playlist, catalogue.collection(playlist.key))
+            assertEquals(4L, checkNotNull(catalogue.wholeFileOf(song.id)).length())
+            assertNotNull(index.getDownload(song.id))
+            engine.release()
+            idle()
+        }
     }
 
     @Test

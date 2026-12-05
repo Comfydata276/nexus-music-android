@@ -19,6 +19,11 @@ package org.medianexus.music.downloads
  * not yet synced, the log still whole), `compact-emptied` (the log cut to nothing, not yet
  * synced).
  *
+ * For a saved playlist's removal, `compact-written` precedes the recovery record.
+ * `playlist-removal-recorded` follows its sync, `playlist-catalogue-kept` follows
+ * compaction, `playlist-index-removed` follows Media3's commit, and
+ * `playlist-removal-finishing` is the last point before deleting the record.
+ *
  * The Cancel tests use `cancel-checked` after finding pending songs and before recording
  * the withdrawal of their wishes, while holding the catalogue lock.
  *
