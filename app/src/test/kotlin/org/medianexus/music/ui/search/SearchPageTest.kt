@@ -2,6 +2,7 @@ package org.medianexus.music.ui.search
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -9,13 +10,15 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusManager
@@ -26,6 +29,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -43,8 +47,13 @@ import coil3.fetch.Fetcher
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -251,6 +260,11 @@ class SearchPageTest {
             }
         }
         private val field = TextFieldState("a")
+        // The suite reuses Android/Compose static state. Give each window a fresh
+        // main-looper dispatcher and advance its own recomposer as we draw the frames.
+        private val frameClock = BroadcastFrameClock()
+        private val rendering = CoroutineScope(SupervisorJob() + Handler(Looper.getMainLooper()).asCoroutineDispatcher().immediate + frameClock)
+        private val recomposer = Recomposer(rendering.coroutineContext)
         private var clock = SystemClock.uptimeMillis()
         val loader = ImageLoader.Builder(activity).diskCache(null).components {
             add(Fetcher.Factory<CoverArt> { art, _, _ ->
@@ -272,7 +286,11 @@ class SearchPageTest {
 
         init {
             SingletonImageLoader.setUnsafe(loader)
-            activity.setContent {
+            rendering.launch { recomposer.runRecomposeAndApplyChanges() }
+            val compose = ComposeView(activity)
+            compose.setParentCompositionContext(recomposer)
+            activity.setContentView(compose)
+            compose.setContent {
                 focus = LocalFocusManager.current
                 val haptic = object : HapticFeedback {
                     override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
@@ -290,7 +308,11 @@ class SearchPageTest {
         }
 
         fun frame(ms: Long = 50) {
-            shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS)
+            val looper = shadowOf(Looper.getMainLooper())
+            looper.idleFor(ms, TimeUnit.MILLISECONDS)
+            Snapshot.sendApplyNotifications()
+            frameClock.sendFrame(SystemClock.uptimeMillis() * 1_000_000L)
+            looper.idle()
             if (root.width <= 0 || root.height <= 0) return
             val image = pixels ?: Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { pixels = it }
             image.eraseColor(android.graphics.Color.BLACK)
@@ -298,6 +320,8 @@ class SearchPageTest {
         }
 
         fun close() {
+            recomposer.cancel()
+            rendering.cancel()
             pixels?.recycle()
         }
 
