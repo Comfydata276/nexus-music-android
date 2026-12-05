@@ -14,7 +14,12 @@ class LinkSoundTest {
     private var positionMs = 0L
     private var serverWait = false
 
-    private val sound = LinkSound({ LinkSound.Read(now, entry, null, intent, sounding, positionMs, serverWait) })
+    // (The output as LinkOutput reports it: at the position while sounding or parked, else
+    // silent. LinkOutputTest drives the sink's own clock.)
+    private val sound = LinkSound({
+        val output = if (sounding || !intent) LinkOutput.Output.At(positionMs) else LinkOutput.Output.Silent
+        LinkSound.Read(now, entry, null, intent, positionMs, output, decoderFinished = false, serverWait = serverWait)
+    })
 
     private fun at(ms: Long): String? { now = ms; return sound.sample()?.status }
 
@@ -109,6 +114,64 @@ class LinkSoundTest {
         intent = false
         sound.intentChanged()
         assertEquals("paused", at(40))
+    }
+
+    // ---- P64 audit, MUST 3: a person's press reaches the tracker where it is taken -------------
+
+    @Test
+    fun aPersonsPauseOnAFailedEntryTheServiceStoppedIsPausedThoughItsIntentDoesNotChange() {
+        sounding = true
+        positionMs = 4_000
+        assertEquals("playing", at(0))
+        // The ten-minute give-up: the service pauses the player, then says it gave up.
+        sounding = false
+        intent = false
+        sound.intentChanged()
+        sound.failed()
+        assertEquals("stalled", at(20))
+        // A person's Pause, the player already paused: no change of intent, and still a press.
+        sound.pressed(false)
+        assertEquals("paused", at(40))
+    }
+
+    @Test
+    fun aPlayThatRetriesTheFailedEntryClearsTheFailureAndIsStartingUntilItSounds() {
+        sounding = true
+        positionMs = 4_000
+        assertEquals("playing", at(0))
+        // A terminal error: Media3 idle at the entry, still meaning to play.
+        sounding = false
+        sound.idle(11L)
+        sound.failed()
+        assertEquals("stalled", at(20))
+        // Play: Media3 prepares the same entry again and plays it. Its intent never changed.
+        sound.preparing(11L)
+        sound.pressed(true)
+        assertEquals("starting", at(40))
+        assertEquals("starting", at(5_000))
+        sounding = true
+        positionMs = 4_200
+        assertEquals("playing", at(5_250))
+    }
+
+    // ---- P64 audit, MUST 6: only the current entry's wait is a server wait ------------------
+
+    @Test
+    fun anotherEntrysRenewalWaitDoesNotStallTheEntryPlayingFromThePhone() {
+        // A failed on the music login and is held for the renewal; B, downloaded, plays.
+        val heldA = Recovery.Retry(generation = 3, uid = 10L)
+        entry = 11L
+        serverWait = Recovery.waitsForServer(null, heldA, 3, entry, failed = false)
+        sounding = true
+        positionMs = 1_000
+        assertEquals("playing", at(0))
+        // B's first brief non-advance: Buffering, as for any brief wait, not Stalled.
+        sounding = false
+        assertEquals("buffering", at(300))
+        // A's own wait, with A at the cursor in the same turn, is one.
+        assertEquals(true, Recovery.waitsForServer(null, heldA, 3, 10L, failed = false))
+        assertEquals(false, Recovery.waitsForServer(null, heldA, 4, 10L, failed = false))
+        assertEquals(true, Recovery.waitsForServer(Recovery.Retry(3, 11L), heldA, 3, 11L, failed = false))
     }
 
     @Test

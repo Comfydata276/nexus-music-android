@@ -10,7 +10,7 @@ import org.medianexus.music.net.Song
  * checks, `remote_source_known`).
  */
 internal object LinkLists {
-    suspend fun known(key: String, start: Song?, knowsPlaylist: suspend (String) -> Boolean): Boolean = when {
+    fun known(key: String, start: Song?, knowsPlaylist: (String) -> Boolean): Boolean = when {
         key == SONGS || key == DOWNLOADS -> true
         key.startsWith(ALBUM) -> key.length > ALBUM.length && start?.albumId == key.removePrefix(ALBUM)
         key.startsWith(PLAYLIST) -> key.length > PLAYLIST.length && knowsPlaylist(key.removePrefix(PLAYLIST))

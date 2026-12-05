@@ -25,24 +25,28 @@ import kotlinx.serialization.json.put
 internal class LinkSound(
     private val read: () -> Read,
     private val call: (JsonObject) -> JsonObject = org.medianexus.music.core.Core::linkSound,
+    /** Runs a task after the player's current looper turn (null: every sample is taken anew). */
+    private val afterTurn: ((Runnable) -> Unit)? = null,
 ) {
     /**
-     * One reading of the player, as Media3 says it.
+     * One reading of the player, as Media3 and its audio sink say it.
      * - `entry`: the queue entry the player is at (null: none); `next`: the one armed after it.
      * - `intent`: the player means to sound now (Play, and no call or other app holding the
      *   sound: the phone's own controls show Pause).
-     * - `sounding`: audio from `entry` is coming out (Media3 playing, and its audio sink has
-     *   advanced since it last stopped).
-     * - `positionMs`: the entry's playback position.
-     * - `serverWait`: the player is held waiting for the music server.
+     * - `positionMs`: Media3's position in the entry (where a press or a seek parks it).
+     * - `output`: what the sink says of `entry`'s audio ([LinkOutput]): unreadable, silent, or
+     *   at a position (moved on since the last reading only when the sink itself moved on).
+     * - `decoderFinished`: the audio engine has read the entry to its end.
+     * - `serverWait`: the player is held waiting for the music server, for this entry.
      */
     data class Read(
         val now: Long,
         val entry: Long?,
         val next: Long?,
         val intent: Boolean,
-        val sounding: Boolean,
         val positionMs: Long,
+        val output: LinkOutput.Output,
+        val decoderFinished: Boolean,
         val serverWait: Boolean,
     )
 
@@ -62,6 +66,14 @@ internal class LinkSound(
     /** The player has just given up: its own stop that follows is no Pause pressed (the
      *  contract keeps a failure Stalled until a person's Play or Pause). */
     private var failing = false
+    /** A press told by [pressed] whose change of intent, if it makes one, is still to come from
+     *  Media3: that change is the same press, not another. Until the next sample. */
+    private var pressedTo: Boolean? = null
+
+    /** Should 8 of the P64 audit: one native call per looper turn for one reading. */
+    private var lastRead: Read? = null
+    private var lastSample: Sample? = null
+    private var turnOpen = false
 
     /** The latest reading's sample: what a capture hands the link. */
     @Volatile var latest: Sample? = null
@@ -82,6 +94,11 @@ internal class LinkSound(
         if (intent == now.intent) return
         val first = intent == null
         intent = now.intent
+        if (pressedTo == now.intent) {
+            pressedTo = null
+            failing = false
+            return
+        }
         // (The first reading is no press: the tracker starts from what it sees. Nor is the
         // player stopping itself after it gave up.)
         val stopsAfterFailure = failing && !now.intent
@@ -90,6 +107,24 @@ internal class LinkSound(
         events += buildJsonObject {
             put("press", buildJsonObject {
                 put("playing", now.intent)
+                if (now.entry != null) put("parked", seconds(now.positionMs)) else put("parked", JsonNull)
+            })
+        }
+    }
+
+    /**
+     * A person's Play or Pause, taken by the player where it was pressed (the screens, the
+     * notification, a headset, the car, a linked device): a press even when the player's
+     * intent does not change (a Pause on a failed entry that is already stopped; a Play that
+     * retries the entry Media3 still means to play).
+     */
+    fun pressed(playing: Boolean) {
+        val now = read()
+        failing = false
+        pressedTo = playing
+        events += buildJsonObject {
+            put("press", buildJsonObject {
+                put("playing", playing)
                 if (now.entry != null) put("parked", seconds(now.positionMs)) else put("parked", JsonNull)
             })
         }
@@ -127,6 +162,8 @@ internal class LinkSound(
     fun sample(): Sample? {
         val now = read()
         noteIntent(now)
+        // The same reading again in the same looper turn, nothing told meanwhile: the same answer.
+        if (turnOpen && events.isEmpty() && lastRead?.copy(now = 0) == now.copy(now = 0)) return lastSample
         val entry = now.entry
         val current = entry?.let(::token) ?: 0L
         val next = now.next?.takeIf { it != entry }?.let(::token) ?: 0L
@@ -142,31 +179,40 @@ internal class LinkSound(
                     put("playing", now.intent)
                     put("current", current)
                     put("next", next)
-                    put("decoder_finished", false)
-                    put("readable", true)
-                    if (now.sounding && entry != null) put("sounding", buildJsonObject {
+                    put("decoder_finished", now.decoderFinished)
+                    put("readable", now.output != LinkOutput.Output.Unreadable)
+                    // The cursor's entry at the output's position (paused: where it is parked).
+                    val at = now.output as? LinkOutput.Output.At
+                    if (at != null && entry != null) put("sounding", buildJsonObject {
                         put("token", current)
-                        put("seconds", seconds(now.positionMs))
-                    }) else if (!now.intent && entry != null) put("sounding", buildJsonObject {
-                        // Paused: where it is parked (the tracker keeps it for a resume).
-                        put("token", current)
-                        put("seconds", seconds(now.positionMs))
+                        put("seconds", seconds(at.positionMs))
                     })
                     put("server_wait", now.serverWait)
                 })
             })
         } catch (_: RuntimeException) {
-            return null.also { latest = null }
+            return null.also { latest = null; lastRead = null }
         } catch (_: LinkageError) {
-            return null.also { latest = null }
+            return null.also { latest = null; lastRead = null }
         }
         events.clear()
+        pressedTo = null
         tracker = (answer["tracker"] as? JsonPrimitive)?.longOrNull ?: 0L
         val sample = answer["sample"] as? JsonObject
         val status = (sample?.get("status") as? JsonPrimitive)?.contentOrNull
         return (if (entry != null && status != null) {
             Sample(entry, status, (sample["position_ms"] as? JsonPrimitive)?.longOrNull)
-        } else null).also { latest = it }
+        } else null).also {
+            latest = it
+            lastRead = now
+            lastSample = it
+            afterTurn?.let { post ->
+                if (!turnOpen) {
+                    turnOpen = true
+                    post(Runnable { turnOpen = false })
+                }
+            }
+        }
     }
 
     /** The player is gone: its tracker is let go. */

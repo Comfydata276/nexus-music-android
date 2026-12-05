@@ -28,7 +28,6 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.util.EventLogger
 import androidx.media3.session.CommandButton
@@ -409,6 +408,7 @@ class PlaybackService : MediaLibraryService() {
             carried = { ticket -> if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else linkSide?.startLoaded(ticket) },
         )
         player.observeTransport = ::observeTransport
+        player.pressed = { playing -> linkSide?.soundPressed(playing) }
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
             followVolumeKeys(link)
@@ -432,8 +432,10 @@ class PlaybackService : MediaLibraryService() {
                 peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground, ::inCall) },
                 // C48: held for the server (a try put off, a renewal awaited, a failure being
                 // retried), and the music stream's own mute.
-                serverWait = { waitingFor != null || heldForRenewal != null || exo.playerError != null },
+                serverWait = ::waitsForServer,
                 muted = volume::muted,
+                sinkClock = sinkClock,
+                person = { era?.account?.account?.nexusPerson },
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)
@@ -1112,7 +1114,7 @@ class PlaybackService : MediaLibraryService() {
             super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback, audioSink, eventHandler, eventListener, out)
             // Media3's renderer, with the trim for MP3 put right (see Mp3Trim).
             val at = out.indexOfFirst { it is androidx.media3.exoplayer.audio.MediaCodecAudioRenderer }
-            if (at >= 0) out[at] = GaplessAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink) { graph.diagnostics.note(it) }
+            if (at >= 0) out[at] = GaplessAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink, readToEnd = sinkClock::read) { graph.diagnostics.note(it) }
         }
 
         // Media3's sink with the sound processor in it, and after it, in debug builds only, a
@@ -1120,15 +1122,8 @@ class PlaybackService : MediaLibraryService() {
         // release build.
         override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
             val sink = sound.sink(context, enableFloatOutput, enableAudioTrackPlaybackParams, DebugAudio.processors(context))
-            return object : ForwardingAudioSink(sink) {
-                override fun getCurrentPositionUs(sourceEnded: Boolean): Long =
-                    super.getCurrentPositionUs(sourceEnded).also { journalOutputPositionUs = it }
-
-                override fun flush() {
-                    journalOutputPositionUs = AudioSink.CURRENT_POSITION_NOT_SET
-                    super.flush()
-                }
-            }
+            // The sink's own clock, for listening history and the link's sound (C48).
+            return ClockedSink(sink, sinkClock)
         }
     }
 
@@ -2069,7 +2064,8 @@ class PlaybackService : MediaLibraryService() {
 
     // Media3 can advance its player clock on a standalone timer. A gapless Start also
     // needs progress in the sink, where the renderer samples the audio output clock.
-    @Volatile private var journalOutputPositionUs = AudioSink.CURRENT_POSITION_NOT_SET
+    private val sinkClock = SinkClock()
+    private val journalOutputPositionUs get() = sinkClock.outputUs
 
     private data class GaplessStart(val entry: Long, val position: Long, val outputPositionUs: Long, val deadline: Long)
     private var journalGapless: GaplessStart? = null
@@ -2499,6 +2495,16 @@ class PlaybackService : MediaLibraryService() {
             }
             exo.prepare()
         }
+    }
+
+    /** C48: the player is held waiting for the music server for the entry at the cursor, in
+     *  this account's turn: a try put off or a renewal awaited, with the same boundary as the
+     *  try itself (an old entry's wait is not this one's), or this entry's own failure. */
+    private fun waitsForServer(): Boolean {
+        val generation = era?.number
+        val uid = player.queue.currentUid()
+        val failed = failedNow()
+        return Recovery.waitsForServer(waitingFor, heldForRenewal, generation, uid, failed)
     }
 
     /** Whether the player has failed and is waiting to be asked again: ExoPlayer's word,

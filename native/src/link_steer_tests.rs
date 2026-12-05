@@ -1134,3 +1134,88 @@ fn a_confirmed_peers_start_with_a_list_reaches_the_lookup_with_it() {
     let work = out.effects.iter().find_map(|effect| effect.get("work")).expect("a lookup");
     assert!(work.get("list").is_none(), "{work}");
 }
+
+// ---- P64 audit round ---------------------------------------------------------------------------
+
+/// MUST 1: the preview of a pushed state comes only from a push core takes as ordinary. A
+/// sound notice for a newer song, from a player that confirmed no song bit, is dropped by
+/// core, so it must not be painted ahead either.
+#[test]
+fn a_sound_notice_core_drops_is_never_painted_as_a_preview() {
+    for notice in [true, false] {
+        let (mut rig, _row, den, offer) = volume_rig();
+        confirm_volume(&mut rig, &den, &offer);
+        let before = rig.turn(1_100, Event::Tick, stopped(), &no_command, &|| None);
+        assert!(before.snapshot["remote_preview"].is_null());
+        let mut push = den.clone();
+        push.full = None;
+        push.against.at.generation += 1;
+        push.title = "South Pier".into();
+        let mut applied = json!({"state_sample": 2, "song": "song-200", "sound": "playing", "position_ms": 0});
+        if notice {
+            applied["sound_notice"] = true.into();
+        }
+        rig.dispatch(PeerKind::State, Nonce::from_bytes([9; 16]), None, measured(&push, applied));
+        let after = rig.turn(1_125, Event::Ingress, stopped(), &no_command, &|| None);
+        if notice {
+            assert!(after.snapshot["remote_preview"].is_null(), "{}", after.snapshot["remote_preview"]);
+            assert_eq!(after.snapshot["remote"]["view"], before.snapshot["remote"]["view"]);
+            assert_eq!(after.snapshot["remote"]["handle"], before.snapshot["remote"]["handle"]);
+        } else {
+            assert_eq!(after.snapshot["remote_preview"]["title"], "South Pier", "the control: an ordinary push previews");
+        }
+    }
+}
+
+/// MUST 4: a player captured under one account is told only on that account's line. The
+/// app took the player for account 1; before the turn ran, account 2 signed in on the same
+/// machine and its Ready and a C48 peer's Full arrived. That Full gets no song, list or title
+/// of account 1's queue. The control: a player captured under account 2 is told.
+#[test]
+fn a_player_captured_under_one_account_is_never_told_on_the_next_accounts_line() {
+    for (one_host, offer) in [(Some(7), 102), (None, 119)] {
+        for captured in [1, 2] {
+            let mut rig = Rig::new(one_host);
+            let player = || {
+                let mut player = with_facts(state(LOADED, 12.0, true, true, true), "playing", Some(12_000));
+                player.account = Some(1);
+                player
+            };
+            rig.turn(500, Event::Ingress, player(), &no_command, &|| Some(player()));
+            let next = LineId { account_generation: 2, line_generation: 1 };
+            let place = |id, name, kind| line::Place {
+                place: PlaceId::from_bytes([id; 16]), device: DeviceId::new(u64::from(id)).unwrap(),
+                name: Name::new(name).unwrap(), kind, speaks: Speaks::new(1, 1).unwrap(),
+            };
+            test_push_ingress(rig.machine, Ingress::Ready { line: next, ready: line::Ready {
+                place: PlaceId::from_bytes([1; 16]),
+                places: PlaceList::new(vec![place(1, "Phone", DeviceKind::Phone), rig.den.clone()]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            } });
+            let speaks = rig.phone.device.mode().speaks();
+            let nonce = Nonce::from_bytes([3; 16]);
+            let payload = Payload::read(json!({"applied_v1": offer, "speaks": speaks, "t": "look", "want": "full"}).to_string().as_bytes()).unwrap();
+            test_dispatch(rig.machine, LivePeer { line: next, place: rig.den.place, device: rig.den.device }, &FromPeer {
+                from: rig.den.place, device: rig.den.device, kind: PeerKind::Ask, nonce, number: RequestId::new(3), payload,
+            });
+            let stamped = || {
+                let mut player = player();
+                player.account = Some(captured);
+                player
+            };
+            let out = rig.turn(1_000, Event::Ingress, stamped(), &no_command, &|| Some(stamped()));
+            let Some(payload) = answer(&out, nonce) else {
+                assert_eq!(captured, 1, "{one_host:?}: the next account's own player is answered");
+                continue;
+            };
+            let text = std::str::from_utf8(payload.bytes()).unwrap();
+            if captured == 1 {
+                for member in [SONG, "al-north", "North Arcade"] {
+                    assert!(!text.contains(member), "{one_host:?}: {member} told on the next account's line: {text}");
+                }
+            } else {
+                assert_eq!(applied(&payload)["song"], SONG, "{one_host:?}: {text}");
+            }
+        }
+    }
+}

@@ -85,6 +85,41 @@ class LinkSideFactsTest {
         assertEquals("", side.wire()["list"]?.jsonPrimitive?.content)
     }
 
+    private val pause = LinkSide.PlayerCommand(
+        command = Json.parseToJsonElement("""{"do":"pause"}""").jsonObject,
+        ready = kotlinx.serialization.json.JsonNull, who = "elsewhere", revision = 0, claim = false,
+    )
+
+    /** P64 audit, Should 7: the mute is told, never compared before a command. */
+    @Test
+    fun theStreamMutedAloneIsNoReasonToRefuseAPeersCommand() {
+        for (oneHost in listOf(true, false)) {
+            muted = false
+            val (side, player) = side(oneHost)
+            player.play(songs, 0, "North", source = "album:al-north", playNow = false)
+            shadowOf(Looper.getMainLooper()).idle()
+            val seen = side.capture().revision
+            muted = true
+            assertEquals(LinkSide.ALREADY, side.apply(pause, seen, emptyMap()))
+            side.release()
+        }
+    }
+
+    /** P64 audit, MUST 3: a peer's Pause on an entry the player gave up on and stopped itself
+     *  is a person's press: Paused, though the player was paused already. */
+    @Test
+    fun aPeersPauseOnAFailedEntryAlreadyStoppedReadsPaused() {
+        val (side, player) = side(oneHost = false)
+        player.play(songs, 0, "North", source = "album:al-north", playNow = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        side.soundFailed()
+        assertEquals("stalled", side.sound.latest?.status)
+        assertEquals(LinkSide.ALREADY, side.apply(pause, side.capture().revision, emptyMap()))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("paused", side.wire()["sound"]?.jsonObject?.get("status")?.jsonPrimitive?.content)
+        side.release()
+    }
+
     @Test
     fun aStartFromAPeerWithoutAListLeavesTheMovedQueueWithoutOne() {
         val (side, player) = side(oneHost = true)

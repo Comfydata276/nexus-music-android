@@ -210,10 +210,18 @@ class GaplessAudioRenderer(
     handler: Handler?,
     listener: AudioRendererEventListener?,
     sink: AudioSink,
+    /** C48: told after each render whether the current stream has been read to its end (the
+     *  audio engine has all of the entry and only plays out what it holds; see [SinkClock]). */
+    private val readToEnd: (Boolean) -> Unit = {},
     /** Told, once for each decoder met, which one plays MP3 and what is trimmed for it. */
     private val note: (String) -> Unit = {},
 ) : MediaCodecAudioRenderer(context, codecs, selector, decoderFallback, handler, listener, sink) {
     private var said: String? = null
+
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        super.render(positionUs, elapsedRealtimeUs)
+        readToEnd(hasReadStreamToEnd())
+    }
 
     override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
         var given = format

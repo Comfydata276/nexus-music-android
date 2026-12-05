@@ -42,7 +42,7 @@ internal class PhoneLink(
     private val speak: (String) -> Unit,
     private val find: suspend (List<String>) -> Map<String, Song>,
     /** C48: whether this account has the playlist with this ID (its kept list of playlists). */
-    private val knowsPlaylist: suspend (String) -> Boolean = { false },
+    private val knowsPlaylist: (String) -> Boolean = { false },
     private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
@@ -920,7 +920,7 @@ internal class PhoneLink(
         val oldSide = player
         val before = shown.value
         val oldFence = playerCommandFence()
-        val capture = if (!oneHost) {
+        val taken = if (!oneHost) {
             oldSide?.takeIf { it === player && playerTurns() }?.let { side ->
                 side.takeBroken()?.let { clause -> error("port contract broken: $clause") }
                 side.latestSteered()
@@ -938,7 +938,12 @@ internal class PhoneLink(
             }
         } else null
         val sampledAt = if (oneHost) 0L else clock()
-        val snapshot = capture?.wire(sampledAt) ?: JsonObject(emptyMap())
+        // A queue captured for someone other than whoever is signed in now (a sign-out and a
+        // sign-in while this turn waited) is not this account's to tell: the turn goes on
+        // without it (P64 audit, MUST 4).
+        val owned = taken?.let { forAccount(it, sampledAt) }
+        val capture = taken?.takeIf { owned != null }
+        val snapshot = owned ?: JsonObject(emptyMap())
         val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, continuing.get(), turn.list)
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
@@ -1304,7 +1309,7 @@ internal class PhoneLink(
         @Keep
         fun readSteeredPlayer(): ByteArray? {
             val latest = side?.takeIf { it === player && fence.get() == expectedFence && wanted() }?.latestSteered()
-            return latest?.wire(clock())?.toString()?.encodeToByteArray()
+            return latest?.let { forAccount(it, clock()) }?.toString()?.encodeToByteArray()
         }
 
         /** One-host mode, on the link's turn and before the player is stopped: the writer's fence. */
@@ -1358,9 +1363,23 @@ internal class PhoneLink(
             appliedChoice = updated?.gate?.choice()
             return buildJsonObject {
                 put("changed", applied?.first ?: LinkSide.REFUSED)
-                put("player", updated?.wire(if (oneHost) 0L else clock()) ?: original)
+                put("player", updated?.let { forAccount(it, if (oneHost) 0L else clock()) } ?: original)
             }.toString().encodeToByteArray()
         }
+    }
+
+    /**
+     * P64 audit, MUST 4: the capture's wire for the signed-in account only, stamped with that
+     * account's generation (the number its lines carry), so the bridge uses it only on that
+     * account's line; null when the queue captured is another person's. A capture of nobody's
+     * queue (nothing loaded for an account) is told as it is.
+     */
+    private fun forAccount(capture: LinkSide.Capture, now: Long): JsonObject? {
+        val scope = refusalScope
+        if (capture.person != null && capture.person != scope?.person) return null
+        val wire = capture.wire(now)
+        val generation = (scope?.wire?.get("generation") as? JsonPrimitive)?.longOrNull ?: return wire
+        return JsonObject(wire + ("account" to JsonPrimitive(generation)))
     }
 
     private fun nonce(): String = ByteArray(16).also(random::nextBytes).joinToString("") {

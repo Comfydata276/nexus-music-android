@@ -69,6 +69,9 @@ struct PlayerState {
     list: String,
     /// C48: the platform music stream's mute flag (not the player's own volume).
     muted: Option<bool>,
+    /// The account generation the app captured this under (the number its lines carry):
+    /// the player is told only on that account's line (P64 audit, MUST 4). Absent: as before.
+    account: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -83,16 +86,34 @@ struct Player<'a> {
     state: PlayerState,
     apply: &'a Apply<'a>,
     presentation: Option<&'a Cell<bool>>,
+    /// Set once this turn meets a line of an account other than the one the player was
+    /// captured under: from then on the turn tells no player at all (P64 audit, MUST 4).
+    withheld: Option<&'a Cell<bool>>,
+    blank: PlayerState,
 }
 
 impl<'a> Player<'a> {
     fn new(state: PlayerState, apply: &'a Apply<'a>) -> Self {
-        Self { state, apply, presentation: None }
+        Self { state, apply, presentation: None, withheld: None, blank: PlayerState::default() }
     }
 
     fn presenting(mut self, flag: &'a Cell<bool>) -> Self {
         self.presentation = Some(flag);
         self
+    }
+
+    fn withholding(mut self, flag: &'a Cell<bool>) -> Self {
+        self.withheld = Some(flag);
+        self
+    }
+
+    fn held_back(&self) -> bool {
+        self.withheld.is_some_and(Cell::get)
+    }
+
+    /// The player as this turn may tell it: nothing once it is held back.
+    fn s(&self) -> &PlayerState {
+        if self.held_back() { &self.blank } else { &self.state }
     }
 }
 
@@ -104,7 +125,7 @@ impl LivePlayer for Player<'_> {
     }
 
     fn facts(&self) -> LiveFacts {
-        let s = &self.state;
+        let s = self.s();
         let shown = s.steer_playing.filter(|_| self.presentation.is_some_and(Cell::get));
         LiveFacts {
             queue_number: s.queue_number,
@@ -116,37 +137,37 @@ impl LivePlayer for Player<'_> {
     }
 
     fn brief(&self) -> Brief {
-        let now = self.state.full.now.as_ref();
+        let now = self.s().full.now.as_ref();
         Brief {
-            playing: self.state.playing,
+            playing: self.s().playing,
             title: now.map_or_else(String::new, |entry| entry.title.clone()),
             artist: now.map_or_else(String::new, |entry| entry.artist.clone()),
         }
     }
 
     fn full(&self) -> Full {
-        let f = &self.state.full;
+        let f = &self.s().full;
         Full::fitted(f.position, f.now.clone(), f.queue.iter().cloned(), self.to_come(), &f.context, f.shuffle, f.repeat, f.volume)
     }
 
     fn applied_song(&self) -> Option<String> {
-        self.state.song.clone().filter(|_| self.has_song())
+        self.s().song.clone().filter(|_| self.has_song())
     }
 
     fn applied_sound(&self) -> Option<SoundSample> {
-        self.state.sound.filter(|_| self.has_song()).map(crate::link_sound::SoundOut::sample)
+        self.s().sound.filter(|_| self.has_song()).map(crate::link_sound::SoundOut::sample)
     }
 
     fn applied_list(&self) -> Option<SourceList> {
-        self.has_song().then(|| SourceList::from_route_key(&self.state.list)).flatten()
+        self.has_song().then(|| SourceList::from_route_key(&self.s().list)).flatten()
     }
 
     fn applied_muted(&self) -> Option<bool> {
-        self.state.muted
+        self.s().muted
     }
 
     fn applied_volume(&self) -> Option<f64> {
-        self.state.applied_volume.filter(|level| level.is_finite() && (0.0..=1.0).contains(level))
+        self.s().applied_volume.filter(|level| level.is_finite() && (0.0..=1.0).contains(level))
     }
 
     fn apply_volume_step(&mut self, count: i8) -> Carried {
@@ -155,17 +176,20 @@ impl LivePlayer for Player<'_> {
     }
 
     fn handed(&self) -> Handed {
-        let s = &self.state;
+        let s = self.s();
         Handed::fitted(&s.movable, s.queued, s.full.position, &s.full.context)
     }
 
-    fn has_song(&self) -> bool { self.state.full.now.is_some() }
-    fn can_start(&self) -> bool { self.state.can_start.unwrap_or(self.state.accepts_control) }
-    fn entry_at(&self, at: usize) -> Option<String> { self.state.ahead.get(at).cloned() }
-    fn ahead(&self) -> Vec<String> { self.state.ahead.clone() }
-    fn to_come(&self) -> usize { self.state.ahead.len() }
+    fn has_song(&self) -> bool { self.s().full.now.is_some() }
+    fn can_start(&self) -> bool { self.s().can_start.unwrap_or(self.s().accepts_control) }
+    fn entry_at(&self, at: usize) -> Option<String> { self.s().ahead.get(at).cloned() }
+    fn ahead(&self) -> Vec<String> { self.s().ahead.clone() }
+    fn to_come(&self) -> usize { self.s().ahead.len() }
 
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried {
+        if self.held_back() {
+            return Carried::Refused;
+        }
         let mut ways = Ways::default();
         ways.begin(who, true);
         let owed = ways.touch(who, command.touches());
@@ -1109,7 +1133,13 @@ impl Phone {
         };
         let presentation = Cell::new(false);
         let audio_start = player.audio_start;
-        let mut player = Player::new(player, &apply).presenting(&presentation);
+        // P64 audit, MUST 4: a player captured under one account is told only on that
+        // account's lines (a sign-out and a sign-in while the app's turn waited: the next
+        // account's Ready and asks arrive in this turn); on any other line it is not told.
+        let account = player.account;
+        let foreign = |line: LineId| account.is_some_and(|account| line.account_generation != account);
+        let withheld = Cell::new(self.place_kinds.as_ref().is_some_and(|(line, _)| foreign(*line)));
+        let mut player = Player::new(player, &apply).presenting(&presentation).withholding(&withheld);
         let authorized = |peer, at| link_authorized(machine, peer, at);
         let mut nonces = nonces.iter().filter_map(|text| Nonce::from_hex(text));
         let mut ways = Ways::default();
@@ -1135,6 +1165,11 @@ impl Phone {
         let mut ingress_fault = false;
         match take_link_ingress(machine) {
             Ok(inputs) => for input in inputs {
+                // (Judged by the line each input came over: a player of account 1 is not told
+                // on account 2's line, and is told again on its own.)
+                if let Some(line) = input.line() {
+                    withheld.set(foreign(line));
+                }
                 let mut full = None;
                 let was_volume = self.device.steering_volume(now_ms, &authorized).map(|(level, _)| level);
                 let received = match input {
@@ -1152,7 +1187,7 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch { marked, preview, look, volume } => {
+                    Ingress::Dispatch { line, marked, preview, look, volume } => {
                         if let Some((peer, state)) = preview
                             && self.device.selected_peer() == Some(peer) && authorized(peer, now_ms)
                             && let Some(before) = self.views.values.values().rev().find(|view| view.peer == peer)
@@ -1162,7 +1197,9 @@ impl Phone {
                             self.preview = Some(next);
                         }
                         if look {
-                            read().map_or_else(Vec::new, |current| self.receive_steered_look(marked, current, &turn))
+                            // (A fresh reading is told only on its own account's line too.)
+                            read().filter(|current| !withheld.get() && current.account.is_none_or(|account| account == line.account_generation))
+                                .map_or_else(Vec::new, |current| self.receive_steered_look(marked, current, &turn))
                         } else {
                             full = volume;
                             self.device.receive(marked, &mut turn)
@@ -1206,6 +1243,8 @@ impl Phone {
                 effects.extend(self.press_effects(Vec::new()));
             }
         }
+        // The rest of the turn speaks on the current line.
+        withheld.set(self.place_kinds.as_ref().is_some_and(|(line, _)| foreign(*line)));
         let mut staged = Vec::new();
         if !ingress_fault {
             if let Some(pending) = self.legacy_keys.retain_peer(self.device.selected_peer()) {
