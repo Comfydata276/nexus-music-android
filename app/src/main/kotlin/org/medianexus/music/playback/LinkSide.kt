@@ -46,7 +46,7 @@ internal class LinkSide(
     private var queueNumber = 0L
     private var gate: Gate? = null
     private var gateNumber = 0L
-    private var nextGateNumber = 0L
+    private var pressGateNumber = 0L
     private var choosing: Long? = null
     private var heardQueue: Long? = null
     private val steer = SteeredPlayback()
@@ -336,7 +336,7 @@ internal class LinkSide(
          * can change after an accepted start. Only a new player choice advances Ways. */
         fun choice() = ChoiceState(intent, whole, queueRevision, current, playing, shuffle, repeat, volume, press)
 
-        fun sameForNext(now: Gate) = copy(sounds = now.sounds) == now
+        fun sameForPress(now: Gate) = copy(sounds = now.sounds) == now
     }
 
     /** `at`: when it was pressed, on the clock that counts through sleep. */
@@ -364,7 +364,7 @@ internal class LinkSide(
         val current = gate()
         if (gate != current) {
             gateNumber = numbers.incrementAndGet()
-            if (gate?.sameForNext(current) != true) nextGateNumber = gateNumber
+            if (gate?.sameForPress(current) != true) pressGateNumber = gateNumber
             gate = current
         }
         if (whole != current.whole) {
@@ -389,7 +389,7 @@ internal class LinkSide(
         }
         return Capture(
             gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
-            queue.context, list, sample, nextGateNumber,
+            queue.context, list, sample, pressGateNumber,
         ).holdExpiredPosition(steered).also { if (!oneHost) steered = it }
     }
 
@@ -407,17 +407,23 @@ internal class LinkSide(
     var steeredStartLine: JsonObject? = null
         private set
 
+    private fun canApply(what: String?, expected: Long, captured: Capture?): Boolean {
+        if (!ready()) return false
+        // A volume step is relative to the live level, without a captured player.
+        if (what == "volume_step") return !oneHost && choosing?.let(player::stands) != true
+        val now = gate()
+        // Handoff operations still require the exact sound evidence sampled for the move.
+        if (what == "moved" || what == "adopt" || captured?.revision != expected) {
+            return expected == gateNumber && now == gate
+        }
+        // First sound changes reports. The press still belongs to the same loaded entry.
+        return captured.pressGateRevision == pressGateNumber && gate?.sameForPress(now) == true
+    }
+
     /** Compare on the player turn immediately before invoking any player operation. */
     fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>, captured: Capture? = null): Int {
         val what = command.command["do"]?.jsonPrimitive?.contentOrNull
-        if (!ready()) return REFUSED
-        if (what == "volume_step") {
-            if (oneHost || choosing?.let(player::stands) == true) return REFUSED
-        } else if (what == "next" && captured?.revision == expected) {
-            // Audio can begin after a Next captured the newly loaded song. That evidence
-            // changes reports, but does not change the song or authorize another queue.
-            if (captured.nextGateRevision != nextGateNumber || gate?.sameForNext(gate()) != true) return REFUSED
-        } else if (expected != gateNumber || gate() != gate) return REFUSED
+        if (!canApply(what, expected, captured)) return REFUSED
         applying = true
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
@@ -597,7 +603,7 @@ internal class LinkSide(
         val context: String,
         val list: CapturedQueue,
         val steer: SteeredSample? = null,
-        val nextGateRevision: Long = revision,
+        val pressGateRevision: Long = revision,
     ) {
         fun holdExpiredPosition(previous: Capture?): Capture {
             val sample = steer ?: return this

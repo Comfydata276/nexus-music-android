@@ -37,7 +37,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import org.medianexus.music.ui.parts.ToastSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,12 +54,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,7 +86,6 @@ import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.LinkText
-import org.medianexus.music.ui.parts.LinkToastHost
 import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.theme.Theme
@@ -116,17 +113,14 @@ fun QueueSheet(onClose: () -> Unit) {
     // (In a short window on its side this is little: what it holds scrolls, and the heading
     // stays in sight rather than being pushed up under the status bar.)
     val height = (window - statusBar - NOW_PLAYING_BAR - SHEET_HANDLE - navigation).coerceAtLeast(160.dp)
-    ModalBottomSheet(
+    ToastSheet(
         onDismissRequest = onClose,
         sheetState = state,
         containerColor = colors.panel,
         contentColor = colors.text,
         dragHandle = { BottomSheetDefaults.DragHandle(color = colors.faint) },
     ) {
-        Box(Modifier.height(height)) {
-            QueueList()
-            LinkToastHost(Modifier.align(Alignment.BottomCenter))
-        }
+        Box(Modifier.height(height)) { QueueList() }
     }
 }
 
@@ -281,13 +275,6 @@ internal fun QueueList() {
         // where it had got to (Windows' queue panel has the same card, in the same words).
         if (steering && !oneHost) item(key = "steering") {
             SteeringLine(snapshot) { ui.waitingForServer(); connectOpen = true }
-            snapshot?.note?.let { note ->
-                BasicText(
-                    note,
-                    Modifier.padding(horizontal = Theme.dimens.pagePad).semantics { liveRegion = LiveRegionMode.Polite },
-                    style = Theme.type.caption.copy(color = colors.muted),
-                )
-            }
         }
         (sharedElsewhere ?: elsewhere)?.takeUnless { steering }?.let { there ->
             item(key = "elsewhere", contentType = "elsewhere") {

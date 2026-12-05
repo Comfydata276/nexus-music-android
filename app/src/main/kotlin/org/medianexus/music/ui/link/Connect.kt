@@ -6,7 +6,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import org.medianexus.music.ui.parts.ToastSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -28,7 +28,6 @@ import org.medianexus.music.nexus.ConnectShows
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.IconButton
-import org.medianexus.music.ui.parts.LinkToastHost
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.theme.Theme
@@ -140,7 +139,7 @@ internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
     } else localName
     val steering = snapshot?.steering
     val selected = snapshot?.selected?.text("device")
-    val contents: @Composable () -> Unit = {
+    ToastSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
         LazyColumn(
             Modifier.fillMaxWidth().heightIn(max = 620.dp), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
         ) {
@@ -199,7 +198,7 @@ internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
                     }
                 }
             }
-            val note = snapshot?.note ?: status?.words
+            val note = status?.words
             if (!note.isNullOrEmpty()) item {
                 BasicText(note, Modifier.padding(8.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.body.copy(color = colors.muted))
             }
@@ -229,12 +228,6 @@ internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
                 )
             }
             }
-        }
-    }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
-        Box {
-            contents()
-            LinkToastHost(Modifier.align(Alignment.BottomCenter))
         }
     }
 }

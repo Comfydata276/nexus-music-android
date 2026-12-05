@@ -239,7 +239,6 @@ class Graph(
             wanted = { (BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices) && !settings.value.offline },
             oneHost = BuildConfig.NEXUS_ONE_HOST,
             speak = { words -> toasts.show(words) },
-            speakInSheet = { words -> toasts.showLink(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
@@ -476,7 +475,10 @@ class Graph(
         }
     }
 
-    val toasts = Toasts()
+    val toasts = Toasts(
+        account = { (session.state.value as? SessionState.SignedIn)?.account?.key },
+        onNotice = { recording.diagnostics.note(org.medianexus.music.nexus.DiagnosticNote.APP_MESSAGE) },
+    )
 
     /** What the server last said in refusing something asked from the car (see [Refusals]). */
     val refusals = Refusals()
@@ -696,7 +698,10 @@ class Graph(
         }
         scope.launch { front.collect { recording.diagnostics.visible(it) } }
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
-        scope.launch { toasts.all.collect { recording.diagnostics.note(org.medianexus.music.nexus.DiagnosticNote.APP_MESSAGE) } }
+        scope.launch {
+            session.state.map { (it as? SessionState.SignedIn)?.account?.key }.distinctUntilChanged()
+                .collect { toasts.accountChanged() }
+        }
         scope.launch(Dispatchers.IO) {
             accounts.state.collect {
                 recording.diagnostics.about(org.medianexus.music.nexus.PhoneDiagnostics(

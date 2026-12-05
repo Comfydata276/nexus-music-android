@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,11 +42,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.R
+import org.medianexus.music.Toasts
 import org.medianexus.music.ui.link.HostFixtures as F
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.Slider
+import org.medianexus.music.ui.parts.ToastHost
 import org.medianexus.music.ui.player.BigPlay
 import org.medianexus.music.ui.player.MiniPlayerFace
 import org.medianexus.music.ui.theme.NexusTheme
@@ -103,8 +107,10 @@ class HostScreensShotsTest {
         Scene("sheet-here", crop = false) { Sheet(F.here) },
         Scene("sheet-nobody", crop = false) { Sheet(F.nobody) },
         Scene("sheet-moving", crop = false) { Sheet(F.moving) },
-        Scene("sheet-could-not-move", crop = false) { Sheet(F.couldNotMove) },
-        Scene("sheet-nothing-to-play", crop = false) { Sheet(F.emptyThere) },
+        Scene("sheet-could-not-move", crop = false) {
+            Sheet(F.here, notice = "Living room PC didn't start in time, so this phone was left playing.")
+        },
+        Scene("sheet-nothing-to-play", crop = false) { Sheet(F.nobody, notice = "Nothing to play on Living room PC.") },
         Scene("sheet-alone", crop = false) { Sheet(F.alone) },
         Scene("sheet-signed-in", crop = false) { Sheet(F.there, "Ashwini Ramaswamy-Okonkwo (ashwini.ramaswamy-okonkwo@example.org)") },
         Scene("queue-last-played", crop = true) { Queue("STUDY-LAPTOP") },
@@ -240,7 +246,7 @@ private fun Player(host: HostUi, local: Boolean = false) {
 
 /** The list in a sheet from the bottom, over a dimmed player. */
 @Composable
-private fun Sheet(host: HostUi, signedInAs: String = "") {
+private fun Sheet(host: HostUi, signedInAs: String = "", notice: String? = null) {
     val colors = Theme.colors
     Box(Modifier.fillMaxSize()) {
         Player(host)
@@ -252,6 +258,11 @@ private fun Sheet(host: HostUi, signedInAs: String = "") {
         ) {
             Box(Modifier.padding(vertical = 22.dp).width(32.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(colors.muted))
             HostDevicesList(host, onChoose = {}, signedInAs = signedInAs)
+        }
+        if (notice != null) {
+            val toasts = remember { Toasts() }
+            LaunchedEffect(notice) { toasts.show(notice) }
+            ToastHost(toasts, Modifier.align(Alignment.BottomCenter))
         }
     }
 }

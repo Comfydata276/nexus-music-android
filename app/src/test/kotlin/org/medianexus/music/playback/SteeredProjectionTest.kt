@@ -21,10 +21,10 @@ class SteeredProjectionTest {
     fun previewDisablesTrackSpecificControlsEvenWhenAnEarlierFullIsKept() {
         val base = mapOf("controls_remote" to JsonPrimitive(true), "remote" to view(stale = false))
         val preview = JsonObject(mapOf("id" to JsonPrimitive("next"), "title" to JsonPrimitive("Next track")))
-        assertFalse(PhoneLink.Snapshot(JsonObject(base), null).awaitingFull)
-        assertTrue(PhoneLink.Snapshot(JsonObject(base + ("remote_preview" to preview)), null).awaitingFull)
-        assertTrue(PhoneLink.Snapshot(JsonObject(base - "remote"), null).awaitingFull)
-        assertFalse(PhoneLink.Snapshot(JsonObject(emptyMap()), null).awaitingFull)
+        assertFalse(PhoneLink.Snapshot(JsonObject(base)).awaitingFull)
+        assertTrue(PhoneLink.Snapshot(JsonObject(base + ("remote_preview" to preview))).awaitingFull)
+        assertTrue(PhoneLink.Snapshot(JsonObject(base - "remote")).awaitingFull)
+        assertFalse(PhoneLink.Snapshot(JsonObject(emptyMap())).awaitingFull)
     }
 
     @Test

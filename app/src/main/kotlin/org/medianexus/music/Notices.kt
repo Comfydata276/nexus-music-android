@@ -1,10 +1,7 @@
 package org.medianexus.music
 
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -37,46 +34,117 @@ class Notices {
  * out of sight (a like the server refused), shown for a moment at the foot of the screen as
  * the Windows app's toast. Unlike a notice, nothing waits to be dismissed.
  */
-class Toasts {
-    /** One toast: its words, and what its one button says and does, if it has one (Windows'
-     *  "Undo"). `shown` is told when it is actually put on the screen with the app in front
-     *  (an arrival's note: only then has it been said). The button's `onAction` stays last, so a
-     *  trailing block is always what the button does. */
+class Toasts(
+    private val account: () -> String? = { null },
+    private val onNotice: () -> Unit = {},
+) {
+    /** `shown` runs once when the words reach the screen, even if the window changes later. */
     data class Toast(val text: String, val action: String? = null, val shown: (() -> Unit)? = null, val onAction: (() -> Unit)? = null)
 
-    private val said = MutableSharedFlow<Toast>(extraBufferCapacity = 8)
-    val all: SharedFlow<Toast> = said.asSharedFlow()
-    private val linkSheets = mutableListOf<SendChannel<Toast>>()
+    internal class Presentation(val window: Any, val toast: Toast, val actionTaken: Boolean)
+    private class Pending(val toast: Toast, var announced: Boolean = false, var actionTaken: Boolean = false)
+    private data class Window(val id: Any, val modal: Boolean)
 
-    internal fun showLink(text: String) {
-        synchronized(linkSheets) {
-            if (linkSheets.lastOrNull()?.trySend(Toast(text))?.isSuccess != true) show(text)
+    private val lock = Any()
+    private val pending = ArrayDeque<Pending>()
+    private val windows = mutableListOf<Window>()
+    private var owner: String? = null
+    private val current = MutableStateFlow<Presentation?>(null)
+    internal val presentation = current.asStateFlow()
+
+    private val arrivals = MutableSharedFlow<String>(extraBufferCapacity = 8)
+
+    /** Observe new words independently of how long or where they are painted. */
+    val shown: kotlinx.coroutines.flow.Flow<String> = arrivals
+
+    fun show(text: String) = offer(Toast(text))
+
+    fun show(text: String, action: String, onAction: () -> Unit) =
+        offer(Toast(text, action, onAction = onAction))
+
+    fun show(text: String, action: String, onAction: () -> Unit, shown: () -> Unit) =
+        offer(Toast(text, action, shown, onAction))
+
+    private fun offer(toast: Toast) = synchronized(lock) {
+        clearFormerAccount()
+        pending.addLast(Pending(toast))
+        onNotice()
+        arrivals.tryEmit(toast.text)
+        present()
+    }
+
+    /** Modal windows enter in window order. The activity is underneath even if it recomposes. */
+    internal fun open(window: Any, modal: Boolean): () -> Unit {
+        val entry = Window(window, modal)
+        synchronized(lock) {
+            windows.add(entry)
+            clearFormerAccount()
+            present()
+        }
+        return {
+            synchronized(lock) {
+                windows.remove(entry)
+                clearFormerAccount()
+                present()
+            }
         }
     }
 
-    /** The last open sheet has its own window over the activity's toast host. */
-    internal fun showLinkIn(sheet: SendChannel<Toast>): () -> Unit {
-        synchronized(linkSheets) { linkSheets.add(sheet) }
-        return { synchronized(linkSheets) { linkSheets.remove(sheet) } }
+    internal fun accountChanged() = synchronized(lock) {
+        clearFormerAccount()
+        present()
     }
 
-    /** The words of each toast, as they are shown. */
-    val shown: kotlinx.coroutines.flow.Flow<String> = kotlinx.coroutines.flow.flow { said.collect { emit(it.text) } }
-
-    fun show(text: String) {
-        said.tryEmit(Toast(text))
+    private fun clearFormerAccount() {
+        val now = account()
+        if (now != owner) {
+            owner = now
+            pending.clear()
+        }
     }
 
-    /** A toast with a button (shown for longer, so there's time to press it: Windows'
-     *  `toast_with_undo`). */
-    fun show(text: String, action: String, onAction: () -> Unit) {
-        said.tryEmit(Toast(text, action, onAction = onAction))
+    private fun present() {
+        val window = (windows.lastOrNull { it.modal } ?: windows.lastOrNull())?.id
+        val head = pending.firstOrNull()
+        val before = current.value
+        if (before?.window !== window || before?.toast !== head?.toast) {
+            current.value = if (window != null && head != null) Presentation(window, head.toast, head.actionTaken) else null
+        }
     }
 
-    /** The same, told when it is on the screen (see [Toast.shown]). One that never gets
-     *  there (replaced before it went up, the account changed, the app hidden) is never told. */
-    fun show(text: String, action: String, onAction: () -> Unit, shown: () -> Unit) {
-        said.tryEmit(Toast(text, action, shown = shown, onAction = onAction))
+    internal fun painted(presentation: Presentation): Boolean {
+        val announce = synchronized(lock) {
+            clearFormerAccount()
+            present()
+            if (current.value !== presentation) return false
+            pending.first().takeUnless { it.announced }?.also { it.announced = true }?.toast?.shown
+        }
+        announce?.invoke()
+        return true
+    }
+
+    internal fun takeAction(presentation: Presentation): Boolean {
+        val act = synchronized(lock) {
+            clearFormerAccount()
+            present()
+            if (current.value !== presentation) return false
+            val head = pending.first()
+            if (head.actionTaken) return false
+            val action = head.toast.onAction ?: return false
+            head.actionTaken = true
+            action
+        }
+        act()
+        return true
+    }
+
+    internal fun finish(presentation: Presentation): Boolean = synchronized(lock) {
+        clearFormerAccount()
+        present()
+        if (current.value !== presentation) return false
+        pending.removeFirst()
+        present()
+        true
     }
 }
 

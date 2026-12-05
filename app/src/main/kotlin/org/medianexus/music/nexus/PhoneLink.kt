@@ -64,9 +64,8 @@ internal class PhoneLink(
             else -> "Waiting to reconnect to $name. Try again shortly."
         }
     },
-    private val speakInSheet: (String) -> Unit = speak,
 ) : HostLink {
-    internal data class Snapshot(val wire: JsonObject, val note: String?, val live: Boolean = true) {
+    internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
         private val measuredVolume = wire.obj("steering_volume")
         val volumeSteps get() = live && wire["volume_steps"] == JsonPrimitive(true)
@@ -174,7 +173,6 @@ internal class PhoneLink(
     // Only the account worker enters or leaves a reduction. A nested line turn
     // is still part of the account turn publishing its fences.
     private var reducingDepth = 0
-    private val clearNote = AtomicBoolean()
     private val wakeQueued = AtomicBoolean()
     private val room = Any()
     private var roomEpoch = 0L
@@ -200,9 +198,7 @@ internal class PhoneLink(
     data class OfferPlay(val songs: List<String>, val index: Int, val context: String)
     private data class Moving(val row: Long, val since: Long)
     private val moving = AtomicReference<Moving?>()
-    @Volatile private var listNote = ""
     private var lookup = false
-    private var note: String? = null
     private val marks = mutableMapOf<Long, Mark>()
 
     /** The time the last turn handed the bridge, and the clock's backstop (P44). On the worker. */
@@ -219,7 +215,7 @@ internal class PhoneLink(
                 if (current == null || turn.door != null && turn.door !== current) {
                     turn.volumeKey?.let(::volumeTurnDiscarded)
                     turn.takeHint?.let(::clearTakeHint)
-                    if (turn.appTransport) speakInSheet(heldTransportWords(null))
+                    if (turn.appTransport) speak(heldTransportWords(null))
                     turn.then?.let { owner = it.person }
                     turn.continuation?.result?.complete(ContinueResult.CANCELLED)
                     turn.stamp?.let { stamp ->
@@ -245,13 +241,13 @@ internal class PhoneLink(
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    turn.volumeKey?.let { volumeEnded(it, VolumeEnd.UNKNOWN)?.let(speakInSheet) }
-                    if (turn.appTransport) speakInSheet(heldTransportWords(null))
+                    turn.volumeKey?.let { volumeEnded(it, VolumeEnd.UNKNOWN)?.let(speak) }
+                    if (turn.appTransport) speak(heldTransportWords(null))
                     failed(current, line)
                     null
                 } catch (_: LinkageError) {
-                    turn.volumeKey?.let { volumeEnded(it, VolumeEnd.UNKNOWN)?.let(speakInSheet) }
-                    if (turn.appTransport) speakInSheet(heldTransportWords(null))
+                    turn.volumeKey?.let { volumeEnded(it, VolumeEnd.UNKNOWN)?.let(speak) }
+                    if (turn.appTransport) speak(heldTransportWords(null))
                     failed(current, line)
                     null
                 } finally {
@@ -340,7 +336,6 @@ internal class PhoneLink(
             hadLine
         }
         continuing.getAndSet(null)?.result?.complete(ContinueResult.CANCELLED)
-        clearNote.set(true)
         detaching.set(null)
         shown.value = null
         clearHost()
@@ -375,7 +370,7 @@ internal class PhoneLink(
             lineAway = false
             fence.incrementAndGet()
         }
-        pendingVolumeKeys.mapNotNull { volumeEnded(it, VolumeEnd.UNKNOWN) }.toSet().forEach(speakInSheet)
+        pendingVolumeKeys.mapNotNull { volumeEnded(it, VolumeEnd.UNKNOWN) }.toSet().forEach(speak)
         refusalScope = null
         detaching.set(null)
         shown.value = null
@@ -647,7 +642,7 @@ internal class PhoneLink(
     ) {
         val current = door?.takeIf { wanted() }
         if (current == null) {
-            speakInSheet(heldTransportWords(null))
+            speak(heldTransportWords(null))
             return
         }
         val account = owner
@@ -660,7 +655,7 @@ internal class PhoneLink(
                 queueLookup = queueLookup, takeHint = hint)
             if (!enqueue(turn)) {
                 hint?.let(::clearTakeHint)
-                speakInSheet(heldTransportWords(null))
+                speak(heldTransportWords(null))
             }
         }
         if (deferred) scope.launch { submit() } else submit()
@@ -688,7 +683,7 @@ internal class PhoneLink(
     }
 
     private fun volumeTurnDiscarded(key: String) {
-        volumeEnded(key, VolumeEnd.OBSOLETE)?.let(speakInSheet)
+        volumeEnded(key, VolumeEnd.OBSOLETE)?.let(speak)
     }
 
     private fun volumeEnded(key: String, result: VolumeEnd): String? {
@@ -758,8 +753,7 @@ internal class PhoneLink(
     private fun showMoving(row: Long): Moving {
         val hint = Moving(row, clock())
         moving.set(hint)
-        listNote = ""
-        hostUi.update { it?.copy(moving = row, note = "") }
+        hostUi.update { it?.copy(moving = row) }
         return hint
     }
 
@@ -779,7 +773,6 @@ internal class PhoneLink(
     private fun clearHost() {
         hostUi.value = null
         moving.set(null)
-        listNote = ""
     }
 
     /** Core's HostView as the screens' HostUi. Nothing is decided here. */
@@ -831,7 +824,6 @@ internal class PhoneLink(
             playOn = playOn,
             notHere = notHere,
             moving = coreMoving ?: taking ?: going?.row,
-            note = listNote,
             trouble = words.takeIf { it.isNotEmpty() }?.let { HostUi.Trouble(it, view.text("offer").orEmpty(), press) },
             settings = view.text("settings").orEmpty(),
             transportDevice = (shownWire as? JsonObject)?.let { shown ->
@@ -911,7 +903,6 @@ internal class PhoneLink(
     }
 
     private suspend fun takeTurn(door: Door, turn: Turn): Long? {
-        if (clearNote.getAndSet(false)) note = null
         val forgetting = forgetHost.getAndSet(false)
         val oldSide = player
         val before = shown.value
@@ -957,7 +948,6 @@ internal class PhoneLink(
         if (event != turn.event) {
             turn.volumeKey?.let(::volumeTurnDiscarded)
         }
-        if (event == JsonPrimitive("leave") || (event as? JsonObject)?.containsKey("choose") == true) note = null
         val chooseTurn = (event as? JsonObject)?.containsKey("choose") == true ||
             (event as? JsonObject)?.obj("host_control")?.text("action") == "take_here"
         val choice = capture?.gate?.choice()
@@ -1024,7 +1014,7 @@ internal class PhoneLink(
         if (effects.any { (it as? JsonObject)?.get("volume_keys_expired") != null }) {
             volumeWords.add("Some volume keys timed out before reaching the other device.")
         }
-        volumeWords.forEach(speakInSheet)
+        volumeWords.forEach(speak)
         // (And on a retirement the bridge ran, with or without the player: what is kept is the
         // retired account's, and is never told under the next. Round 5, LATER 3a.)
         if (ran && (capture != null || forgetting)) pendingEvents.clear()
@@ -1042,7 +1032,7 @@ internal class PhoneLink(
         // one stands, so a press made meanwhile is told on the first turn with the player.
         lastChoice = port.appliedChoice ?: choice ?: lastChoice?.takeIf { oneHost }
         if (this.door !== door) {
-            if (turn.appTransport) speakInSheet(heldTransportWords(null))
+            if (turn.appTransport) speak(heldTransportWords(null))
             return null
         }
         var said = false
@@ -1088,14 +1078,12 @@ internal class PhoneLink(
             }
             notice.text("refusal")?.let { line -> refused(line, noticeOwner) }
             notice.text("say")?.let {
-                note = it
-                if (oneHost && turn.appTransport) speakInSheet(it) else speak(it)
+                speak(it)
                 said = true
-                // One-host mode: words after a row was tapped belong to the list (design 3.1);
-                // the tap's own turn says only that the music is moving, as the spinner does.
+                // A later answer ends the immediate indication for the tapped row.
                 val hint = moving.get()
-                if (oneHost && hint != null && hint.row != HostUi.HERE && !chooseTurn && moving.compareAndSet(hint, null)) {
-                    listNote = it
+                if (oneHost && hint != null && hint.row != HostUi.HERE && !chooseTurn) {
+                    moving.compareAndSet(hint, null)
                 }
             }
             effect.obj("continued")?.let { body ->
@@ -1175,7 +1163,7 @@ internal class PhoneLink(
                 marks.remove(handle)?.let(::rollback)
             }
         }
-        val next = out.obj("snapshot")?.let { Snapshot(it, note) }
+        val next = out.obj("snapshot")?.let { Snapshot(it) }
         if (turn === detaching.get() && next?.route?.steering != true) {
             detaching.compareAndSet(turn, null)
         }
@@ -1211,10 +1199,10 @@ internal class PhoneLink(
         offerStart?.invoke()
         if (turn.appTransport) {
             when {
-                event != turn.event || transportResult?.text("app_transport") == "changed" -> speakInSheet(heldTransportWords(null))
+                event != turn.event || transportResult?.text("app_transport") == "changed" -> speak(heldTransportWords(null))
                 transportResult?.text("app_transport") == "held" -> {
                     val name = transportResult?.text("host_name") ?: out.obj("snapshot")?.obj("host")?.text("host_name")
-                    speakInSheet(heldTransportWords(name.orEmpty()))
+                    speak(heldTransportWords(name.orEmpty()))
                 }
                 transportResult?.text("app_transport") == "queue_lookup" -> turn.queueLookup?.invoke()
             }
@@ -1276,7 +1264,7 @@ internal class PhoneLink(
         private val expectedFence: Long,
         private val songs: Map<String, Song>,
         private val original: JsonObject,
-        private val captured: LinkSide.Capture?,
+        private var captured: LinkSide.Capture?,
         private val continuing: ContinuePress?,
     ) {
         var appliedChoice: LinkSide.ChoiceState? = null
@@ -1338,6 +1326,7 @@ internal class PhoneLink(
                 }
             }
             val updated = applied?.second
+            if (updated != null) captured = updated
             appliedChoice = updated?.gate?.choice()
             return buildJsonObject {
                 put("changed", applied?.first ?: LinkSide.REFUSED)
@@ -1355,7 +1344,7 @@ internal class PhoneLink(
         aim.another && (aim.heldUntilMs?.let { clock() < it } != false)
     } == true
 
-    internal fun appTransportChanged() = speakInSheet(heldTransportWords(null))
+    internal fun appTransportChanged() = speak(heldTransportWords(null))
 
     companion object {
         /** How long a tapped row shows it is moving before core's own view says. */

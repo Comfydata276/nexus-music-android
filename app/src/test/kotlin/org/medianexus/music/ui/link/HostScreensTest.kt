@@ -316,22 +316,23 @@ class HostScreensTest {
         assertFalse(F.moving.hasMusic(12))
         assertFalse(pcHosts.copy(moving = 12).hasMusic(12))
         assertTrue(pcHosts.hasMusic(12))
-        assertFalse(F.couldNotMove.hasMusic(12))
+        assertFalse(F.here.hasMusic(12))
         assertFalse(F.there.hasMusic(HostUi.HERE))
         assertTrue(F.here.hasMusic(HostUi.HERE))
     }
 
     @Test
-    fun theListStaysWithItsWordsWhenTheMusicCouldNotMove() {
+    fun theListStaysOpenWhenTheMusicCouldNotMove() {
         val link = FakeLink(F.here)
         var closed = 0
         val activity = show { HostDevicesPane(link) { closed++ } }
         frames(500)
         nodes(activity.window.decorView).starting("Living room PC")!!.click()
-        link.host.value = F.couldNotMove
+        link.host.value = F.here.copy(moving = 12)
+        frames()
+        link.host.value = F.here
         frames()
         assertEquals(0, closed)
-        assertNotNull(nodes(activity.window.decorView).saying("Living room PC didn't start in time, so this phone was left playing."))
     }
 
     @Test

@@ -7,8 +7,12 @@ import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -43,6 +47,7 @@ import org.medianexus.music.nexus.ConnectShows
 import org.medianexus.music.nexus.LinkRouting
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.ui.link.ConnectSheet
+import org.medianexus.music.ui.link.HostDevicesSheet
 import org.medianexus.music.ui.link.LocalHostLink
 import org.medianexus.music.ui.lists.SongListPage
 import org.medianexus.music.ui.lists.Selection
@@ -53,6 +58,7 @@ import org.medianexus.music.ui.menu.openMenu
 import org.medianexus.music.ui.parts.HeroData
 import org.medianexus.music.ui.player.HostMiniPlayer
 import org.medianexus.music.ui.player.LyricsPanel
+import org.medianexus.music.ui.parts.LocalToasts
 import org.medianexus.music.ui.parts.ToastHost
 import org.medianexus.music.ui.player.QueueList
 import org.medianexus.music.ui.player.QueueSheet
@@ -335,11 +341,10 @@ class OrderOfChoicesTest {
     fun aStaleRemoteRemoveExplainsItselfInTheOpenQueue() = changingPaint { paint ->
         paint.useAppToasts = true
         paint.remoteQueue("East", "South", "West")
-        val activity = paint.show {
-            ToastHost(app.graph.toasts.all)
+        val activity = paint.showWithNotices {
             QueueSheet {}
         }
-        shadowOf(Looper.getMainLooper()).idleFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        paint.frames(500)
         assertTrue("the Queue dialog is painted", paint.sheetHasText(activity, "Queue"))
         assertEquals(listOf("East", "South", "West"), paint.link.state.value?.remote?.queue?.songs?.map { it.title })
         assertEquals(org.medianexus.music.ui.link.HostUi.Shown.THERE, paint.link.host.value?.shown)
@@ -355,7 +360,7 @@ class OrderOfChoicesTest {
             paint.scheduler.runCurrent()
             paint.words.isNotEmpty()
         }
-        shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+        paint.frames(300)
         val words = "That control was for an older player view. Check the player and press again."
         assertEquals(listOf(words), paint.words)
         assertTrue(paint.sheetHasText(activity, "South"))
@@ -370,8 +375,7 @@ class OrderOfChoicesTest {
         paint.useAppToasts = true
         app.graph.settings.update { it.copy(linkMyDevices = true) }
         val open = androidx.compose.runtime.mutableStateOf(true)
-        val activity = paint.show {
-            ToastHost(app.graph.toasts.all)
+        val activity = paint.showWithNotices {
             if (open.value) ConnectSheet(ConnectShows("unavailable", "fixture", "")) { open.value = false }
         }
         assertTrue("Connect is open", paint.sheetHasText(activity, "Connect"))
@@ -379,15 +383,117 @@ class OrderOfChoicesTest {
         paint.scheduler.runCurrent()
         paint.link.post(PhoneLink.effect("choose") { put("row", 9) })
         paint.scheduler.runCurrent()
-        shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+        paint.frames(300)
 
         val words = "Couldn't change the other device's volume."
         assertEquals(listOf(words), paint.words)
         assertTrue("the notice is on the open Connect sheet", paint.sheetHasText(activity, words))
         assertFalse(paint.mainHasText(activity, words))
+        paint.frames(3_600)
+        assertFalse("the notice has finished its time in Connect", paint.sheetHasText(activity, words))
         open.value = false
-        shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+        paint.frames()
         assertFalse("closing Connect does not repeat the key's notice", paint.mainHasText(activity, words))
+    }
+
+    @Test
+    @Config(qualifiers = "w600dp-h1000dp")
+    fun heldTakeSpeaksInDevicesAndIsRecordedOnce() = changingPaint { paint ->
+        paint.useAppToasts = true
+        paint.denHosts(held = true)
+        val before = paint.noticeCount()
+        val activity = paint.showWithNotices {
+            HostDevicesSheet(paint.link) {}
+        }
+        paint.frames()
+        val words = "Waiting to reconnect to Den. Try again shortly."
+        assertTrue(paint.sheetHasText(activity, "Reconnecting to Den"))
+        paint.button(activity, "This phone")()
+        paint.scheduler.runCurrent()
+        paint.frames()
+        assertEquals(listOf(words), paint.words)
+        assertTrue("the held take speaks inside Devices", paint.sheetHasText(activity, words))
+        assertFalse(paint.mainHasText(activity, words))
+        assertEquals(before + 1, paint.noticeCount())
+    }
+
+    @Test
+    @Config(qualifiers = "w600dp-h1000dp")
+    fun aLaterRemoteRefusalSpeaksInQueueAndIsRecordedOnce() = changingPaint { paint ->
+        paint.useAppToasts = true
+        paint.remoteQueue("East", "South", "West")
+        val before = paint.noticeCount()
+        val activity = paint.showWithNotices {
+            QueueSheet {}
+        }
+        val remove = paint.southRemove(activity)
+        val words = "The other device could not change the queue."
+        remove()
+        paint.scheduler.runCurrent()
+        assertEquals(1, paint.remotePresses.size)
+        assertTrue(paint.words.isEmpty())
+        paint.remoteQueue("East", "South")
+        paint.lateNotice = words
+        paint.link.post(JsonPrimitive("ingress"))
+        paint.scheduler.runCurrent()
+        paint.frames()
+        assertEquals(listOf(words), paint.words)
+        assertTrue(paint.sheetHasText(activity, "South"))
+        assertTrue("the remote answer speaks inside Queue", paint.sheetHasText(activity, words))
+        assertFalse(paint.mainHasText(activity, words))
+        assertEquals(before + 1, paint.noticeCount())
+    }
+
+    @Test
+    @Config(qualifiers = "w600dp-h1000dp")
+    fun closingConnectTransfersTheObsoleteKeyNoticeAndRecordsItOnce() = changingPaint(withHost = false) { paint ->
+        paint.useAppToasts = true
+        app.graph.settings.update { it.copy(linkMyDevices = true) }
+        val before = paint.noticeCount()
+        val open = androidx.compose.runtime.mutableStateOf(true)
+        val activity = paint.showWithNotices {
+            if (open.value) ConnectSheet(ConnectShows("unavailable", "fixture", "")) { open.value = false }
+        }
+        assertTrue(paint.sheetHasText(activity, "Connect"))
+        assertTrue(paint.link.hardwareVolume(8, 1, 15, false))
+        paint.scheduler.runCurrent()
+
+        val words = "Couldn't change the other device's volume."
+        open.value = false
+        paint.link.post(PhoneLink.effect("choose") { put("row", 9) })
+        paint.scheduler.runCurrent()
+        assertFalse(paint.sheetHasText(activity, words))
+        paint.frames()
+        assertEquals(listOf(words), paint.words)
+        assertTrue("the obsolete key survives dismissal before paint", paint.mainHasText(activity, words))
+        paint.frames(3_600)
+        assertFalse(paint.mainHasText(activity, words))
+        assertEquals(before + 1, paint.noticeCount())
+    }
+
+    @Test
+    @Config(qualifiers = "w600dp-h1000dp")
+    fun closingQueueTransfersARefusalNoticeAndRecordsItOnce() = changingPaint { paint ->
+        paint.useAppToasts = true
+        paint.remoteQueue("East", "South", "West")
+        val before = paint.noticeCount()
+        val open = androidx.compose.runtime.mutableStateOf(true)
+        val activity = paint.showWithNotices {
+            if (open.value) QueueSheet { open.value = false }
+        }
+        val remove = paint.southRemove(activity)
+        paint.remoteQueue("East", "South")
+        open.value = false
+        remove()
+        paint.scheduler.runCurrent()
+        val words = "That control was for an older player view. Check the player and press again."
+        assertFalse(paint.sheetHasText(activity, words))
+        paint.frames()
+        assertEquals(listOf(words), paint.words)
+        assertTrue("the stale removal survives dismissal before paint", paint.mainHasText(activity, words))
+        paint.frames(3_600)
+        assertFalse(paint.mainHasText(activity, words))
+        assertEquals(before + 1, paint.noticeCount())
     }
 
     @Test
@@ -535,18 +641,13 @@ class OrderOfChoicesTest {
         private var remoteView = 9
         private var waitingVolume: JsonElement? = null
         var useAppToasts = false
+        var lateNotice: String? = null
         private fun say(words: String) {
             this.words += words
             if (useAppToasts) app.graph.toasts.show(words)
         }
         val link = PhoneLink(scope, { true }, ::say, { emptyMap() },
             clock = { scheduler.currentTime }, dispatcher = StandardTestDispatcher(scheduler), oneHost = BuildConfig.NEXUS_ONE_HOST,
-            speakInSheet = {
-                if (useAppToasts) {
-                    words += it
-                    app.graph.toasts.showLink(it)
-                } else say(it)
-            },
             nativeTurn = { input, _ ->
                 val event = input["event"] as? JsonObject
                 (event?.get("play") as? JsonObject)?.let(starts::add)
@@ -558,6 +659,10 @@ class OrderOfChoicesTest {
                     if (held && press != null) put("effects", Json.parseToJsonElement("""[{"app_transport":"held","host_name":"Den"}]"""))
                     else if (action?.containsKey("transport") == true && hostControl["view"] != JsonPrimitive(remoteView)) {
                         put("effects", Json.parseToJsonElement("""[{"say":"That control was for an older player view. Check the player and press again."}]"""))
+                    }
+                    if (input["event"] == JsonPrimitive("ingress")) lateNotice?.let { words ->
+                        put("effects", buildJsonArray { add(buildJsonObject { put("say", words) }) })
+                        lateNotice = null
                     }
                     (event?.get("hardware_volume") as? JsonObject)?.get("key")?.let { waitingVolume = it }
                     if (event?.containsKey("choose") == true) waitingVolume?.let { key ->
@@ -585,7 +690,10 @@ class OrderOfChoicesTest {
                             val place = if (held) "held" else "there"
                             put("shown", if (den) Json.parseToJsonElement("""{"$place":{"device":2}}""") else JsonPrimitive("nobody"))
                             if (den) put("host_name", "Den")
-                            if (held) put("dim", true)
+                            if (held) {
+                                put("dim", true)
+                                put("may_take", true)
+                            }
                         })
                         if (den) put("remote", buildJsonObject {
                             put("handle", remoteView)
@@ -622,17 +730,26 @@ class OrderOfChoicesTest {
             assertEquals(true, service.linkRouting?.steering)
         }
 
+        fun showWithNotices(content: @Composable () -> Unit): ComponentActivity = show {
+            Box(Modifier.fillMaxSize()) {
+                content()
+                ToastHost(app.graph.toasts, Modifier.align(Alignment.BottomCenter))
+            }
+        }
+
         fun show(content: @Composable () -> Unit): ComponentActivity {
             ui = Ui(app.graph, Navigator.fresh()).apply { account = app.graph.accounts.state.value }
             val window = Robolectric.buildActivity(ComponentActivity::class.java).setup()
             activity = window
             return window.get().also {
                 it.setContent {
-                    CompositionLocalProvider(LocalUi provides ui, LocalHostLink provides link) {
+                    CompositionLocalProvider(
+                        LocalUi provides ui, LocalHostLink provides link, LocalToasts provides app.graph.toasts,
+                    ) {
                         NexusTheme(THEMES[0], content = content)
                     }
                 }
-                shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+                frames(300)
             }
         }
 
@@ -657,6 +774,25 @@ class OrderOfChoicesTest {
 
         fun sheetHasText(screen: ComponentActivity, label: String): Boolean =
             sheetRoots(screen).flatMap(::nodesUnder).any { textIs(it, label) }
+
+        fun frames(millis: Long = 500) =
+            shadowOf(Looper.getMainLooper()).idleFor(millis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+        fun southRemove(screen: ComponentActivity): () -> Unit {
+            frames()
+            scrollQueueTo(screen, 6)
+            button(screen, app.getString(R.string.more_options_for, "South"))()
+            return checkNotNull(ui.menu?.remove)
+        }
+
+        fun noticeCount(): Int = kotlinx.coroutines.runBlocking {
+            val result = CompletableDeferred<String?>()
+            val diagnostics = app.graph.recording.diagnostics
+            diagnostics.readForMachine(scheduleKept = true) { result.complete(it) }
+            Regex("""App message shown(?:  \((\d+) times since)?""")
+                .findAll(kotlinx.coroutines.withTimeout(5_000) { result.await() }.orEmpty())
+                .sumOf { it.groupValues[1].toIntOrNull() ?: 1 }
+        }
 
         fun scrollQueueTo(screen: ComponentActivity, index: Int) {
             val scroll = sheetRoots(screen).flatMap(::nodesUnder).firstNotNullOfOrNull {

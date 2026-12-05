@@ -36,7 +36,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
+import org.medianexus.music.ui.parts.ToastDialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
@@ -185,7 +185,7 @@ internal fun ListeningDialogFrame(
     actions: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    Dialog(onDismissRequest = close, properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissible)) {
+    ToastDialog(onDismissRequest = close, properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissible)) {
         val scroll = rememberScrollState()
         val frameScroll = if (scrollAll) Modifier.verticalScroll(scroll) else Modifier
         Column(

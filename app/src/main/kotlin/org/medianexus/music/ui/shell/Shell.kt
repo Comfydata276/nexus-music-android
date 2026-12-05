@@ -197,7 +197,7 @@ fun Shell(graph: Graph) {
                 NowPlaying(onClose = { ui.nowPlaying = false })
             }
             ToastHost(
-                graph.toasts.all,
+                graph.toasts,
                 Modifier
                     .align(Alignment.BottomCenter)
                     // Above the keyboard too, when it's up (searching).
@@ -210,7 +210,6 @@ fun Shell(graph: Graph) {
                             else -> 64.dp + Theme.dimens.miniPlayer + 8.dp
                         },
                     ),
-                account = account,
             )
         }
         if (ui.queueOpen) QueueSheet(onClose = { ui.queueOpen = false })

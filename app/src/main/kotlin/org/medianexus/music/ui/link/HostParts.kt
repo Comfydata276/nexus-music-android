@@ -19,7 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import org.medianexus.music.ui.parts.ToastSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -185,7 +185,7 @@ fun LastPlayedRow(by: String?, title: String, artist: String, onPlayHere: () -> 
 fun HostDevicesSheet(link: HostLink, signedInAs: String = "", onClose: () -> Unit) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = Theme.colors
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
+    ToastSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
         HostDevicesPane(link, signedInAs, onClose)
     }
 }
@@ -277,12 +277,6 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
             items(host.notHere, key = { "n${it.key}" }) { row ->
                 HostDeviceRow(row.copy(tappable = false), current = false, moving = false, dim = true, onChoose = {})
             }
-        }
-        if (host.note.isNotEmpty()) item(key = "note") {
-            BasicText(
-                host.note, Modifier.padding(horizontal = 8.dp, vertical = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                style = Theme.type.body.copy(color = colors.muted),
-            )
         }
     }
 }
