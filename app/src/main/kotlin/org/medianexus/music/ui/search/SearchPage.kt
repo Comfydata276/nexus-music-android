@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
 import androidx.lifecycle.repeatOnLifecycle
@@ -188,8 +189,8 @@ fun SearchPage() {
         // Several of the songs found chosen together (a long press starts it): for the words
         // that found them, by their place among the songs found.
         val selection = org.medianexus.music.ui.lists.rememberSelection(results)
-        // Keep the last answer composed during the loading frame. It has no placement
-        // until the live answer matches the field, so none of its old rows can be seen or hit.
+        // Keep the last answer composed during the loading frame. Until the live answer
+        // matches the field, the result rows sit outside the clipped viewport.
         val answer = state.results
         val view = remember(answer, shownPlaylists, kind, pinned) {
             answer?.let { SearchView.of(it.query, it.found, shownPlaylists, SearchKind.entries[kind], pinned) }
@@ -341,7 +342,7 @@ fun SearchPage() {
     }
 }
 
-/** Keep the lazy items composed. Only the answer for the current words has placement. */
+/** Keep the lazy items placed across queries. The clip hides the inactive answer. */
 @Composable
 private fun SearchResultsList(
     showing: State<Boolean>,
@@ -352,12 +353,10 @@ private fun SearchResultsList(
         val list = rememberSearchScroll(showing)
         CompositionLocalProvider(LocalCardMenu provides cardMenu) {
             LazyColumn(
-                Modifier.fillMaxSize().layout { child, constraints ->
-                    if (showing.value) {
-                        val measured = child.measure(constraints)
-                        layout(measured.width, measured.height) { measured.placeRelative(0, 0) }
-                    } else {
-                        layout(constraints.maxWidth, constraints.maxHeight) {}
+                Modifier.fillMaxSize().clipToBounds().layout { child, constraints ->
+                    val measured = child.measure(constraints)
+                    layout(measured.width, measured.height) {
+                        measured.placeRelative(0, if (showing.value) 0 else measured.height)
                     }
                 },
                 state = list,
