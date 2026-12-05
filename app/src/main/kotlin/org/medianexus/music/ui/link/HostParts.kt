@@ -19,7 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import org.medianexus.music.ui.parts.ToastSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -74,8 +74,8 @@ fun DevicesButton(host: HostUi?, onOpen: () -> Unit, modifier: Modifier = Modifi
 
 /**
  * The player's device line, bottom left under the controls: the host's name in the accent
- * while another device is the host, else the plain devices icon. Dimmed and not pressable
- * while the view is held.
+ * while another device is the host, else the plain devices icon. The held line still
+ * opens the list while the player controls wait.
  */
 @Composable
 fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modifier) {
@@ -93,7 +93,7 @@ fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modi
             .heightIn(min = Theme.dimens.touch)
             .alpha(if (host.dim && !host.reconnecting) DIMMED else 1f)
             .clip(RoundedCornerShape(Theme.dimens.radius))
-            .clickable(enabled = !host.dim, role = Role.Button, onClickLabel = choose, onClick = onOpen)
+            .clickable(enabled = !host.dim || host.reconnecting, role = Role.Button, onClickLabel = choose, onClick = onOpen)
             .padding(horizontal = 8.dp)
             .clearAndSetSemantics { contentDescription = words },
         verticalAlignment = Alignment.CenterVertically,
@@ -185,7 +185,7 @@ fun LastPlayedRow(by: String?, title: String, artist: String, onPlayHere: () -> 
 fun HostDevicesSheet(link: HostLink, signedInAs: String = "", onClose: () -> Unit) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = Theme.colors
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
+    ToastSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
         HostDevicesPane(link, signedInAs, onClose)
     }
 }
@@ -277,12 +277,6 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
             items(host.notHere, key = { "n${it.key}" }) { row ->
                 HostDeviceRow(row.copy(tappable = false), current = false, moving = false, dim = true, onChoose = {})
             }
-        }
-        if (host.note.isNotEmpty()) item(key = "note") {
-            BasicText(
-                host.note, Modifier.padding(horizontal = 8.dp, vertical = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                style = Theme.type.body.copy(color = colors.muted),
-            )
         }
     }
 }

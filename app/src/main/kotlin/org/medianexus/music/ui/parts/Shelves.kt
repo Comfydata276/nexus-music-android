@@ -1,13 +1,6 @@
 package org.medianexus.music.ui.parts
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -16,9 +9,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -29,27 +20,15 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.flow.SharedFlow
 import org.medianexus.music.R
 import org.medianexus.music.ui.theme.Theme
 
@@ -149,91 +128,5 @@ fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modif
             overflow = TextOverflow.Ellipsis,
         )
         LinkText(stringResource(R.string.try_again), onRetry, color = colors.text)
-    }
-}
-
-/**
- * The toast: a few words at the foot of the screen for three seconds, as the Windows app's
- * (a pill in the text colour with the words in the background's). The newest replaces any
- * still showing. Screen readers read it out.
- *
- * 0.5.1's host, with three things added and nothing else changed: `account` is whoever is
- * signed in, and when it changes the note showing goes; an arrival's note is told it was
- * seen (`Toast.shown`) in the same effect that starts its time, so only once it is on screen
- * with the app in front; and a button acts on the screen alive when it is pressed, which is
- * the callers' part (`LiveScreen`). And a fourth, which the walk found: a note's time starts
- * in the effect that runs after it has been composed, as in 0.5.1, but only once the app is in
- * front and the note has been drawn (Compose runs the effect while the app is behind too, so
- * in 0.5.1 a note that came then could spend its time unseen).
- */
-@Composable
-fun ToastHost(toasts: SharedFlow<org.medianexus.music.Toasts.Toast>, modifier: Modifier = Modifier, account: Any? = null) {
-    var toast by remember { mutableStateOf(org.medianexus.music.Toasts.Toast("")) }
-    var shown by remember { mutableStateOf(false) }
-    var said by remember { mutableIntStateOf(0) }
-    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(toasts) {
-        toasts.collect {
-            toast = it
-            shown = true
-            said++
-        }
-    }
-    // Sign-out, or another account: nothing said under the last one stays up under this one.
-    LaunchedEffect(account) { shown = false }
-    LaunchedEffect(said) {
-        if (said == 0) return@LaunchedEffect
-        // Its time starts once it is on screen: the app in front, and the note drawn. (Compose
-        // goes on composing, and running this, while the app is behind: in 0.5.1 a note that
-        // came then had spent its time before the app was back.)
-        lifecycle.currentStateFlow.first { it.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) }
-        withFrameNanos { }
-        // On screen now: an arrival's note has been seen.
-        if (shown) toast.shown?.invoke()
-        // One with a button stays long enough to press it (Windows' eight seconds).
-        delay(if (toast.action != null) 8_000 else 3_200)
-        shown = false
-    }
-    val colors = Theme.colors
-    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
-        AnimatedVisibility(shown, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
-            Row(
-                Modifier
-                    .padding(horizontal = 24.dp, vertical = 12.dp)
-                    .widthIn(max = 560.dp)
-                    .shadow(12.dp, RoundedCornerShape(22.dp))
-                    .background(colors.text, RoundedCornerShape(22.dp))
-                    .heightIn(min = 44.dp)
-                    .padding(start = 20.dp, end = if (toast.action != null) 6.dp else 20.dp)
-                    .semantics { liveRegion = LiveRegionMode.Polite },
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                BasicText(
-                    toast.text,
-                    Modifier.padding(vertical = 11.dp).then(if (toast.action != null) Modifier.weight(1f, fill = false) else Modifier),
-                    style = Theme.type.button.copy(color = colors.base, textAlign = TextAlign.Center),
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val action = toast.action
-                val onAction = toast.onAction
-                if (action != null && onAction != null) {
-                    Box(
-                        Modifier
-                            .padding(start = 8.dp)
-                            .heightIn(min = Theme.dimens.touch)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = action) {
-                                shown = false
-                                onAction()
-                            }
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        BasicText(action, style = Theme.type.button.copy(color = colors.accent))
-                    }
-                }
-            }
-        }
     }
 }

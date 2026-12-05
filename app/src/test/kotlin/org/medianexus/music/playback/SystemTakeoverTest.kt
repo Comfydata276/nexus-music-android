@@ -203,7 +203,7 @@ class SystemTakeoverTest {
             "steering":"Desk", "route_handle":3, "route_target":2,
             "routing":{"steering":true, "displayed_playing":true},
             "route_actions":$route, "stale_route_actions":$route
-        }"""), null)
+        }"""))
         ReflectionHelpers.getField<MutableStateFlow<PhoneLink.Snapshot?>>(link, "shown").value = snapshot
         return snapshot
     }

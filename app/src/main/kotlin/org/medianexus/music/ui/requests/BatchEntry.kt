@@ -20,7 +20,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
+import org.medianexus.music.ui.parts.ToastDialog
 import org.medianexus.music.R
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.Toggle
@@ -37,7 +37,7 @@ internal fun BatchEntry(
     val state = remember { TextFieldState() }
     val title = stringResource(R.string.nexus_batch_request)
     val labels = stringResource(R.string.nexus_batch_lines)
-    Dialog(onDismissRequest = close) {
+    ToastDialog(onDismissRequest = close) {
         Column(
             Modifier.fillMaxWidth().background(Theme.colors.raised, RoundedCornerShape(12.dp)).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),

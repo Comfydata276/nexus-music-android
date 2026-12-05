@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -34,6 +35,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import org.medianexus.music.nexus.PhoneLink.VolumeFeedback
+import org.medianexus.music.ui.parts.LocalToasts
+import org.medianexus.music.ui.parts.ToastHost
 import org.medianexus.music.ui.shell.NoticeList
 import org.medianexus.music.ui.shell.Shell
 import org.medianexus.music.ui.signin.SignInScreen
@@ -65,7 +68,7 @@ class MainActivity : ComponentActivity() {
                     link.displayedVolume(feedback, snapshot)
                 }
             }
-            Root(graph, level)
+            CompositionLocalProvider(LocalToasts provides graph.toasts) { Root(graph, level) }
         }
         // The screens talk to the player only while they can be seen, and only once someone
         // is signed in: before that there's nothing it could play, and binding to it would
@@ -205,9 +208,6 @@ private fun Root(graph: Graph, volumeLevel: Int?) {
                     val message = org.medianexus.music.ui.signin.signedInWithoutPlaybackMessage(shown, phone)
                     if (message != null && shown != null) {
                         org.medianexus.music.ui.signin.SignedInNoMusic(graph, shown, message)
-                        org.medianexus.music.ui.parts.ToastHost(
-                            graph.toasts.all, Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.navigationBars),
-                        )
                     } else {
                         SignInScreen(graph)
                     }
@@ -226,6 +226,9 @@ private fun Root(graph: Graph, volumeLevel: Int?) {
                         if (shown != null) org.medianexus.music.ui.signin.NexusNotice(graph, shown)
                     }
                 }
+            }
+            if (session !is SessionState.SignedIn || resigning && shown?.screen == "sign_in") {
+                ToastHost(graph.toasts, Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.navigationBars))
             }
             if (volumeLevel != null) {
                 Surface(

@@ -54,6 +54,7 @@ internal class LinkSide(
     private var queueNumber = 0L
     private var gate: Gate? = null
     private var gateNumber = 0L
+    private var pressGateNumber = 0L
     private var choosing: Long? = null
     private var heardQueue: Long? = null
     private val steer = SteeredPlayback()
@@ -432,6 +433,8 @@ internal class LinkSide(
         /** Evidence of sound, route permission and Media3's asynchronous bookkeeping
          * can change after an accepted start. Only a new player choice advances Ways. */
         fun choice() = ChoiceState(intent, whole, queueRevision, current, playing, shuffle, repeat, volume, press)
+
+        fun sameForPress(now: Gate) = copy(sounds = now.sounds) == now
     }
 
     /** `at`: when it was pressed, on the clock that counts through sleep. */
@@ -458,8 +461,9 @@ internal class LinkSide(
     fun capture(): Capture {
         val current = gate()
         if (gate != current) {
-            gate = current
             gateNumber = numbers.incrementAndGet()
+            if (gate?.sameForPress(current) != true) pressGateNumber = gateNumber
+            gate = current
         }
         if (whole != current.whole) {
             whole = current.whole
@@ -485,7 +489,7 @@ internal class LinkSide(
         val heard = sound.sample().also { soundShown = it?.status }
         return Capture(
             gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
-            queue.context, list, sample,
+            queue.context, list, sample, pressGateNumber,
             song = playing?.takeIf { it.radioUrl.isEmpty() && it.id.isNotEmpty() }?.id,
             source = queue.playingSource,
             sound = heard?.takeIf { it.entry == current.current },
@@ -509,13 +513,27 @@ internal class LinkSide(
     var steeredStartLine: JsonObject? = null
         private set
 
+    private fun canApply(who: String, what: String?, expected: Long, captured: Capture?): Boolean {
+        if (!ready()) return false
+        // Incoming adoptions carry the giver's choice but still require a handover reading.
+        val peerPress = who == "elsewhere" && what != "adopt"
+        // A volume step is relative to the live level, without a captured player.
+        if (peerPress && what == "volume_step") return !oneHost && choosing?.let(player::stands) != true
+        val now = gate()
+        // Steering keeps its report as before. Check permission before continuing play,
+        // including when Android has entered call mode ahead of Media3's focus callback.
+        if (peerPress && !oneHost && now.playing && what in CONTINUING_TRANSPORT && !canStart()) return false
+        if (!peerPress || captured?.revision != expected) {
+            return expected == gateNumber && now == gate
+        }
+        // First sound changes reports. The press still belongs to the same loaded entry.
+        return captured.pressGateRevision == pressGateNumber && gate?.sameForPress(now) == true
+    }
+
     /** Compare on the player turn immediately before invoking any player operation. */
-    fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>): Int {
+    fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>, captured: Capture? = null): Int {
         val what = command.command["do"]?.jsonPrimitive?.contentOrNull
-        if (!ready()) return REFUSED
-        if (what == "volume_step") {
-            if (oneHost || choosing?.let(player::stands) == true) return REFUSED
-        } else if (expected != gateNumber || gate() != gate) return REFUSED
+        if (!canApply(command.who, what, expected, captured)) return REFUSED
         applying = true
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
@@ -700,6 +718,7 @@ internal class LinkSide(
         val context: String,
         val list: CapturedQueue,
         val steer: SteeredSample? = null,
+        val pressGateRevision: Long = revision,
         /** C48: the playing entry's library ID, the list the queue came from, the sound. */
         val song: String? = null,
         val source: String = "",
@@ -818,6 +837,7 @@ internal class LinkSide(
         const val ANSWERED_MOST_MS = 30_000L
 
         private val numbers = AtomicLong()
+        private val CONTINUING_TRANSPORT = setOf("play", "next", "previous", "seek")
         const val REFUSED = 0
         const val CHANGED = 1
         const val ALREADY = 2

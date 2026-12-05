@@ -76,18 +76,18 @@ impl Rig {
     fn turn(&mut self, at: u64, event: Event, player: PlayerState,
         apply: &dyn Fn(&Command) -> ApplyResult, read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
-        self.turn_with_reply(at, event, player, &|command, _| apply(command), read)
+        self.turn_with_reply(at, event, player, &|command, _, _| apply(command), read)
     }
 
     fn turn_with_reply(&mut self, at: u64, event: Event, player: PlayerState,
-        apply: &dyn Fn(&Command, Option<LivePeer>) -> ApplyResult, read: &dyn Fn() -> Option<PlayerState>,
+        apply: &dyn Fn(&Command, Who, Option<LivePeer>) -> ApplyResult, read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
         let nonces = (self.nonce..self.nonce + 4).map(|n| format!("{n:02x}").repeat(16)).collect();
         self.nonce += 4;
         let out = self.phone.turn_with_reply_read(Input {
             machine: self.machine, now_ms: at, event, player, nonces,
             choices: vec![], car: None, line_status: None, forget_host: false, events: vec![],
-        }, &|command, _, _, _, _, _, reply_peer| Some(apply(command, reply_peer)), &|_, _| {}, read, &|_| {});
+        }, &|command, _, who, _, _, _, reply_peer| Some(apply(command, who, reply_peer)), &|_, _| {}, read, &|_| {});
         assert!(!out.ingress_fault);
         assert!(out.contract_broken.is_empty());
         out
@@ -239,8 +239,9 @@ fn peer_pause_and_incoming_handoff_owe_replies_but_a_local_selection_pause_does_
         let out = rig.turn(1_050, Event::Ingress, playing(), &no_command, &|| None);
         let work = out.effects.iter().find_map(|effect| effect["work"]["handle"].as_u64()).unwrap();
         let sender = LivePeer { line: LINE, place: rig.den.place, device: rig.den.device };
-        let stopped_with_reply = |given: &Command, reply_peer| {
+        let stopped_with_reply = |given: &Command, who, reply_peer| {
             assert_eq!(given, &command);
+            assert_eq!(who, command.chosen_by());
             assert_eq!(reply_peer, Some(sender));
             ApplyResult { changed: 1, player: stopped() }
         };
@@ -262,8 +263,9 @@ fn peer_pause_and_incoming_handoff_owe_replies_but_a_local_selection_pause_does_
     let target = LivePeer { line: LINE, place: rig.den.place, device: rig.den.device };
     let row = rig.phone.rows.remember(target);
     let applied = Cell::new(false);
-    rig.turn_with_reply(1_050, Event::Choose { row }, playing(), &|command, reply_peer| {
+    rig.turn_with_reply(1_050, Event::Choose { row }, playing(), &|command, who, reply_peer| {
         assert_eq!(*command, Command::Pause);
+        assert_eq!(who, Who::Nobody);
         assert_eq!(reply_peer, None);
         applied.set(true);
         ApplyResult { changed: 1, player: stopped() }
@@ -339,8 +341,10 @@ fn steer_adopt_waits_for_real_sound_before_answering_changed() {
             assert_eq!(LiveAnswer::read(&answer(&out, nonce).unwrap()), Some(LiveAnswer::Changed));
         } else {
             let pauses = Cell::new(0);
-            let out = rig.turn(loaded_at + START_MS, Event::Tick, starting(), &|command| {
+            let out = rig.turn_with_reply(loaded_at + START_MS, Event::Tick, starting(), &|command, who, peer| {
                 assert_eq!(*command, Command::Pause);
+                assert_eq!(who, Who::Nobody);
+                assert_eq!(peer, None);
                 pauses.set(pauses.get() + 1);
                 ApplyResult { changed: 1, player: state(LOADED, 0.0, false, false, false) }
             }, &|| None);
@@ -356,7 +360,7 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
         peer.kind == PeerKind::Ask &&
             matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Do { command: Command::Moved, .. }, _)))
     });
-    for real_sound in [false, true] {
+    for (real_sound, starts_at_apply) in [(false, false), (false, true), (true, false)] {
         let mut rig = Rig::new(None);
         rig.brief(1_000);
         let pressed_at = 1_050;
@@ -385,10 +389,17 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
             assert!(moved(&out));
         } else {
             let pauses = Cell::new(0);
-            let out = rig.turn(pressed_at + MOVE_MS + 1, Event::Tick, starting(), &|command| {
+            let out = rig.turn_with_reply(pressed_at + MOVE_MS + 1, Event::Tick, starting(), &|command, who, peer| {
                 assert_eq!(*command, Command::Pause);
+                assert_eq!(who, Who::Nobody);
+                assert_eq!(peer, None);
                 pauses.set(pauses.get() + 1);
-                ApplyResult { changed: 1, player: state(LOADED, 0.0, false, false, false) }
+                if starts_at_apply {
+                    // First sound after this poll makes the Android apply refuse the Pause.
+                    ApplyResult { changed: 0, player: starting() }
+                } else {
+                    ApplyResult { changed: 1, player: state(LOADED, 0.0, false, false, false) }
+                }
             }, &|| None);
             assert_eq!(pauses.get(), 1);
             assert!(!moved(&out));
@@ -488,8 +499,9 @@ fn a_judged_peer_pause_names_its_line_at_the_player() {
     let admitted = rig.turn(1_050, Event::Ingress, playing(), &no_command, &|| None);
     let work = admitted.effects.iter().find_map(|effect| effect["work"]["handle"].as_u64()).unwrap();
     let sender = LivePeer { line: LINE, place: rig.den.place, device: rig.den.device };
-    let pause = |command: &Command, peer| {
+    let pause = |command: &Command, who, peer| {
         assert_eq!(*command, Command::Pause);
+        assert_eq!(who, Who::Elsewhere);
         assert_eq!(peer, Some(sender), "the paused foreground service belongs to this line");
         ApplyResult { changed: 1, player: stopped() }
     };
