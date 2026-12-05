@@ -8,6 +8,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -128,6 +130,31 @@ class HostScreensTest {
         } finally {
             window.pause().stop().destroy()
             frames()
+        }
+    }
+
+    /** C48, P64 Part B walk at 360 dp: the host's name stays whole when its sound words do not
+     *  fit beside it, on the device line and on the mini player's line; the words give way. */
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE) // (real text widths)
+    fun theHostsNameKeepsItsRoomWhenItsWordsDoNotFit() {
+        val stalled = F.there.copy(hostName = "Cedar", sound = "Playback stalled")
+        var line: androidx.compose.ui.text.TextLayoutResult? = null
+        var mini: androidx.compose.ui.text.TextLayoutResult? = null
+        show {
+            androidx.compose.foundation.layout.Column {
+                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(120.dp)) {
+                    PlayerDeviceLine(stalled, {}, nameLaidOut = { line = it })
+                }
+                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(110.dp)) {
+                    MiniHostLine(stalled, nameLaidOut = { mini = it })
+                }
+            }
+        }
+        for ((where, laid) in listOf("device line" to line, "mini player" to mini)) {
+            assertNotNull("$where: the name was laid out", laid)
+            assertEquals("$where: the whole name", "Cedar", laid!!.layoutInput.text.text)
+            assertFalse("$where: the name is cut short", laid.isLineEllipsized(0) || laid.hasVisualOverflow)
         }
     }
 

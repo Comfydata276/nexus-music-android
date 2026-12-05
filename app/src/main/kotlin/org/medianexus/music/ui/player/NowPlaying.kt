@@ -353,8 +353,12 @@ private fun ColumnScope.Controls(
         )
     }
     // What the player is waiting on, in words, where the format line goes; else the format.
+    // C48 (one-host): the host's sound words, here where there is a whole line for them; the
+    // device line below keeps the host's name.
+    val hostWords = host?.takeIf { it.another && !it.reconnecting }?.sound?.ifEmpty { null }
     val waiting = when {
-        // C48 (steer): the steered player's sound words; one-host says them on the device line.
+        oneHost && hostWords != null -> hostWords
+        // C48 (steer): the steered player's sound words.
         remote != null || awaitingFull -> snapshot?.remoteWords?.takeIf { !oneHost }
         error != null -> error
         buffering -> stringResource(R.string.buffering)
@@ -381,7 +385,7 @@ private fun ColumnScope.Controls(
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         // One-host mode: the device line, bottom left (design D2 3.1).
-        if (host != null) Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { PlayerDeviceLine(host, onDevices) }
+        if (host != null) Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { PlayerDeviceLine(host, onDevices, sound = false) }
         SleepButton()
         IconButton(R.drawable.ic_mic_vocal, stringResource(if (lyrics) R.string.hide_lyrics else R.string.lyrics), onLyrics, active = lyrics)
         if (host == null) Spacer(Modifier.weight(1f))

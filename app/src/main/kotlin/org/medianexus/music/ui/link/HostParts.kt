@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import org.medianexus.music.ui.parts.ToastSheet
@@ -78,7 +79,12 @@ fun DevicesButton(host: HostUi?, onOpen: () -> Unit, modifier: Modifier = Modifi
  * opens the list while the player controls wait.
  */
 @Composable
-fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modifier) {
+fun PlayerDeviceLine(
+    host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modifier,
+    /** The host's sound words after its name (Now Playing says them on its own line instead). */
+    sound: Boolean = true,
+    nameLaidOut: (TextLayoutResult) -> Unit = {},
+) {
     if (!host.another) {
         DevicesButton(host, onOpen, modifier)
         return
@@ -100,16 +106,17 @@ fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modi
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(deviceIcon(host.hostPhone), size = 18.dp, tint = color)
-        BasicText(name, Modifier.weight(1f, fill = false), style = Theme.type.label.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (!host.reconnecting && host.sound.isNotEmpty()) {
-            BasicText("\u00B7 ${host.sound}", style = Theme.type.label.copy(color = colors.muted), maxLines = 1, softWrap = false)
+        // The host's name is measured first and keeps its room; the words take what is left.
+        BasicText(name, style = Theme.type.label.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = nameLaidOut)
+        if (sound && !host.reconnecting && host.sound.isNotEmpty()) {
+            BasicText("\u00B7 ${host.sound}", Modifier.weight(1f, fill = false), style = Theme.type.label.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 /** The mini player's second line while another device is the host: its name, in the accent. */
 @Composable
-fun MiniHostLine(host: HostUi, modifier: Modifier = Modifier) {
+fun MiniHostLine(host: HostUi, modifier: Modifier = Modifier, nameLaidOut: (TextLayoutResult) -> Unit = {}) {
     val colors = Theme.colors
     val name = if (host.reconnecting) host.reconnectingWords() else host.hostName
     val words = if (host.reconnecting) name else host.line.ifEmpty { host.hostName }
@@ -120,9 +127,10 @@ fun MiniHostLine(host: HostUi, modifier: Modifier = Modifier) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(deviceIcon(host.hostPhone), size = 14.dp, tint = color)
-        BasicText(name, Modifier.weight(1f, fill = false), style = Theme.type.rowDetail.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // As on the device line: the host's name keeps its room, the words take what is left.
+        BasicText(name, style = Theme.type.rowDetail.copy(color = color), maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = nameLaidOut)
         if (!host.reconnecting && host.sound.isNotEmpty()) {
-            BasicText("\u00B7 ${host.sound}", style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, softWrap = false)
+            BasicText("\u00B7 ${host.sound}", Modifier.weight(1f, fill = false), style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
