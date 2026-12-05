@@ -189,7 +189,7 @@ internal class LinkSide(
         // What the phone's own controls show: Play, and nothing (a call) holding the sound.
         val intent = exo.playWhenReady && !queue.isEmpty &&
             exo.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        val seen = output.read(entry, next, intent, exo.currentPosition)
+        val seen = output.read(entry, next, intent)
         return LinkSound.Read(
             now = android.os.SystemClock.elapsedRealtime(),
             entry = entry,
@@ -227,8 +227,12 @@ internal class LinkSide(
         soundTurn()
     }
 
-    /** A seek within the same entry (`DISCONTINUITY_REASON_SEEK`). */
-    fun soundSeeked(entry: Long?, newEntry: Long?, beforeMs: Long) {
+    /** A seek (`DISCONTINUITY_REASON_SEEK`, or its adjustment), told in Media3's callback,
+     *  where its cursor already has the place sought: the output is not the seek's until it
+     *  has been flushed or is there (any entry). The tracker is told of one within the same
+     *  entry. */
+    fun soundSeeked(entry: Long?, newEntry: Long?, beforeMs: Long, adjusted: Boolean = false) {
+        if (!adjusted) output.seeked(exo.currentPosition)
         if (entry == null || entry != newEntry) return
         sound.seeked(entry, beforeMs)
         soundTurn()

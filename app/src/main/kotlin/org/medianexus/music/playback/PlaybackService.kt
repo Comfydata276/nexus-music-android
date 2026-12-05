@@ -1114,7 +1114,7 @@ class PlaybackService : MediaLibraryService() {
             super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback, audioSink, eventHandler, eventListener, out)
             // Media3's renderer, with the trim for MP3 put right (see Mp3Trim).
             val at = out.indexOfFirst { it is androidx.media3.exoplayer.audio.MediaCodecAudioRenderer }
-            if (at >= 0) out[at] = GaplessAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink, readToEnd = sinkClock::read) { graph.diagnostics.note(it) }
+            if (at >= 0) out[at] = GaplessAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink, clock = sinkClock) { graph.diagnostics.note(it) }
         }
 
         // Media3's sink with the sound processor in it, and after it, in debug builds only, a
@@ -2209,7 +2209,10 @@ class PlaybackService : MediaLibraryService() {
             // second of the same song too, which the queue's time can't show).
             if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) queueRevision++
             if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
-                linkSide?.soundSeeked(uidOfItem(oldPosition.mediaItem), uidOfItem(newPosition.mediaItem), oldPosition.positionMs)
+                linkSide?.soundSeeked(
+                    uidOfItem(oldPosition.mediaItem), uidOfItem(newPosition.mediaItem), oldPosition.positionMs,
+                    adjusted = reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT,
+                )
             }
             linkSide?.publishSteered()
             val from = oldPosition.positionMs / 1000.0
