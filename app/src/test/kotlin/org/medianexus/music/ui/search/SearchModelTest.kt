@@ -38,7 +38,10 @@ class SearchModelTest {
         advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
         runCurrent()
         assertEquals(listOf("lant"), asked)
-        assertEquals(SearchState("lant", Results("lant", found("lant"))), model.state.value)
+        assertEquals("lant", model.state.value.query)
+        assertEquals(found("lant"), model.state.value.found)
+        assertFalse(model.state.value.searching)
+        assertNull(model.state.value.error)
     }
 
     @Test
@@ -118,7 +121,10 @@ class SearchModelTest {
         // The old answer arriving late changes nothing.
         slow.complete(found("old"))
         advanceUntilIdle()
-        assertEquals(SearchState("new", Results("new", found("new"))), model.state.value)
+        assertEquals("new", model.state.value.query)
+        assertEquals(found("new"), model.state.value.found)
+        assertFalse(model.state.value.searching)
+        assertNull(model.state.value.error)
     }
 
     @Test
@@ -179,7 +185,7 @@ class SearchModelTest {
         assertTrue(model.state.value.searching)
         advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
         runCurrent()
-        assertEquals(Results("lanterns", found("lanterns")), model.state.value.results)
+        assertEquals(found("lanterns"), model.state.value.found)
     }
 
     @Test
@@ -196,7 +202,7 @@ class SearchModelTest {
         val now = SearchState("wide", replacement)
         assertFalse(now.accepts(drawn, "wide"))
         assertTrue(now.accepts(replacement, "wide"))
-        assertTrue(now.accepts(replacement.copy(), "wide"))
+        assertFalse(now.accepts(Results("wide", replacement.found), "wide"))
     }
 
     @Test
@@ -253,7 +259,7 @@ class SearchModelTest {
         runCurrent()
         slowRetry.complete(found("old"))
         advanceUntilIdle()
-        assertEquals(Results("new", found("new")), model.state.value.results)
+        assertEquals(found("new"), model.state.value.found)
         assertEquals("new", model.state.value.query)
     }
     @Test
@@ -274,7 +280,7 @@ class SearchModelTest {
         advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
         runCurrent()
         assertEquals(listOf("lantern", "lantern"), asked)
-        assertEquals(Results("lantern", found("lantern")), model.state.value.results)
+        assertEquals(found("lantern"), model.state.value.found)
         assertFalse(model.state.value.searching)
     }
 
@@ -295,7 +301,10 @@ class SearchModelTest {
         assertTrue(model.state.value.searching)
         advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
         runCurrent()
-        assertEquals(SearchState("new", Results("new", found("new"))), model.state.value)
+        assertEquals("new", model.state.value.query)
+        assertEquals(found("new"), model.state.value.found)
+        assertFalse(model.state.value.searching)
+        assertNull(model.state.value.error)
     }
 
     @Test
@@ -305,7 +314,7 @@ class SearchModelTest {
         model.type("lantern")
         advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
         runCurrent()
-        assertEquals(Results("lantern", found("lantern")), model.state.value.resultsFor("lantern"))
+        assertEquals(found("lantern"), model.state.value.resultsFor("lantern")?.found)
         // A key pressed, drawn before the model has heard of it: the rows of "lantern" are
         // not the box's, and are neither shown nor tapped.
         assertNull(model.state.value.resultsFor("lanterns"))
@@ -333,7 +342,7 @@ class SearchModelTest {
         advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
         runCurrent()
         assertEquals(listOf("lantern", "lantern"), asked)
-        assertEquals(Results("lantern", found("lantern")), model.state.value.results)
+        assertEquals(found("lantern"), model.state.value.found)
         // Answered once, it isn't asked again on coming back.
         again.cancel()
         backgroundScope.launch { model.run() }

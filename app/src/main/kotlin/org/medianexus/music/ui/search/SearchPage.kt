@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -33,11 +34,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
 import androidx.lifecycle.repeatOnLifecycle
@@ -46,17 +52,23 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material3.LinearProgressIndicator
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.medianexus.music.R
 import org.medianexus.music.ui.menu.startRadio
 import org.medianexus.music.library.SearchLimits
+import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Found
 import org.medianexus.music.net.Song
 import org.medianexus.music.ui.lists.CardGrid
+import org.medianexus.music.ui.lists.SelectionBar
+import org.medianexus.music.ui.lists.rememberSelection
 import org.medianexus.music.ui.parts.CardData
 import org.medianexus.music.ui.parts.CardKind
 import org.medianexus.music.ui.parts.ChipRow
@@ -87,6 +99,7 @@ import org.medianexus.music.ui.downloads.RowMark
 import org.medianexus.music.ui.downloads.rememberDownloadMarks
 import org.medianexus.music.ui.downloads.rowMark
 import org.medianexus.music.ui.requests.Asker
+import org.medianexus.music.ui.requests.OutsideSearch
 import org.medianexus.music.ui.requests.notInYourLibrary
 
 /**
@@ -102,8 +115,9 @@ fun SearchPage() = SearchPage(null, rememberTextFieldState(), null, playSong = U
 internal fun SearchPage(
     search: SearchModel?,
     box: TextFieldState,
-    outsideAnswer: StateFlow<org.medianexus.music.ui.requests.OutsideSearch.State>?,
+    outsideAnswer: StateFlow<OutsideSearch.State>?,
     downloadMarks: DownloadMarks? = null,
+    onResultsComposed: (() -> Unit)? = null,
     playSong: (Ui, Song) -> Unit,
 ) {
     val ui = LocalUi.current
@@ -142,7 +156,19 @@ internal fun SearchPage(
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
     LaunchedEffect(model) { snapshotFlow { box.text.toString() }.collect { model.type(it) } }
-    val state by model.state.collectAsStateWithLifecycle()
+    val state = model.state.collectAsStateWithLifecycle()
+    // Results only need to hear that the display changed. More keystrokes during
+    // one hold still go to the field and the search effects, without invalidating it.
+    val input by remember(state, box) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val typed = box.text.toString().trim()
+            val live = state.value
+            SearchInput(
+                live.resultsFor(typed), live.error?.takeIf { live.query == typed },
+                genres = typed.isEmpty(), searching = live.searching || live.query != typed,
+            )
+        }
+    }
     var kind by rememberSaveable { mutableIntStateOf(0) }
     // Offline: the playlists on the phone (every one downloaded whole, kept list or no; and
     // none that has nothing to play), as Library lists them.
@@ -155,9 +181,10 @@ internal fun SearchPage(
     // "Not in your library" (requests): a look of its own beyond the library, for the words in
     // the box, which the library's own results never wait for.
     val here = org.medianexus.music.ui.requests.requestsHere()
-    val outside = org.medianexus.music.ui.requests.rememberOutsideSearch(here, box.text.toString())
-    val look by (outsideAnswer ?: outside?.state ?: NO_LOOK).collectAsStateWithLifecycle()
+    val outside = org.medianexus.music.ui.requests.rememberOutsideSearch(here, box)
+    val look = (outsideAnswer ?: outside?.state ?: NO_LOOK).collectAsStateWithLifecycle()
     val asker = here?.let { org.medianexus.music.ui.requests.rememberAsker(it) }
+    var retained by remember(model) { mutableStateOf<SearchProjection?>(null) }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = 8.dp, bottom = 4.dp)) {
             Field(
@@ -185,15 +212,14 @@ internal fun SearchPage(
                 androidx.compose.foundation.text.BasicText(stringResource(R.string.searching_phone), style = Theme.type.rowDetail.copy(color = Theme.colors.warm))
             }
         }
-        if (state.query.isEmpty() && box.text.isBlank()) {
+        if (input.genres) {
+            SideEffect { retained = null }
             Genres()
             return@Column
         }
         ChipRow(kinds, selected = kind, onChoose = { kind = it })
-        // Only the answer for the words actually in the box can take an action. The
-        // model can hear the edit a frame after the field has already drawn it.
-        val typed = box.text.toString()
-        val results = state.resultsFor(typed)
+        val results = input.answer
+        val error = input.error?.takeUnless { offline && it is ApiError.Network }
         // A debug build says how soon after a keystroke its results were on the screen (the
         // frame after they were composed); never the words.
         if (org.medianexus.music.BuildConfig.DEBUG && results != null) {
@@ -205,9 +231,6 @@ internal fun SearchPage(
         // Offline, the playlists are those downloaded whole.
         val downloadedLists = remember(marks) { derivedStateOf { marks.now.collections.mapTo(HashSet()) { it.key } } }
         val settings = graph.settings.state.collectAsStateWithLifecycle()
-        // Several of the songs found chosen together (a long press starts it): for the words
-        // that found them, by their place among the songs found.
-        val selection = org.medianexus.music.ui.lists.rememberSelection(results)
         val chip = SearchKind.entries[kind]
         val projection = results?.let { answer ->
             val shownPlaylists = if (offline) {
@@ -218,7 +241,7 @@ internal fun SearchPage(
             val view = remember(answer, shownPlaylists, chip, pinned) {
                 SearchView.of(answer.query, answer.found, shownPlaylists, chip, pinned)
             }
-            val beyond = look.takeIf { (outside != null || outsideAnswer != null) && it.query == answer.query && it.shownUnder(chip) }
+            val beyond = look.value.takeIf { (outside != null || outsideAnswer != null) && it.query == answer.query && it.shownUnder(chip) }
             val beyondAsker = asker.takeIf { beyond != null }
             val emptyMessage = if (view.isEmpty && beyond == null) {
                 when {
@@ -227,59 +250,111 @@ internal fun SearchPage(
                     else -> res.getString(R.string.search_nothing_of_kind, kinds[kind].lowercase(), answer.query)
                 }
             } else null
-            remember(answer, view, chip, beyond, beyondAsker, emptyMessage) {
-                SearchProjection(answer, view, chip, beyond, beyondAsker, emptyMessage)
+            remember(answer, view, chip, beyond, beyondAsker, emptyMessage, error) {
+                SearchProjection(answer, view, chip, beyond, beyondAsker, emptyMessage, error?.message)
             }
         }
-        // A chip, playlist or outside reply can change while we wait. Keep the last
-        // rendered projection intact until there is an answer for the new words.
-        var retained by remember(model) { mutableStateOf<SearchProjection?>(null) }
-        if (projection != null) SideEffect { retained = projection }
-        val display = SearchDisplay(projection, if (projection == null) retained else null)
-        val drawn = display.drawn
-        val view = drawn?.view
-        val interactive = rememberUpdatedState(display.interactive)
-        val drawnAnswer = rememberUpdatedState(results)
-        val drawnView = rememberUpdatedState(view)
-        val currentSelection = rememberUpdatedState(selection)
-        val outsideLookup = rememberUpdatedState(outside)
-        val liked = rememberUpdatedState(likedNow)
-        val canChoose = remember(model, box) { { model.state.value.accepts(drawnAnswer.value, box.text) } }
-        if (results != null && selection.active) {
-            org.medianexus.music.ui.lists.SelectionBar(
-                selection, songs = {
-                    if (canChoose()) selection.places.sorted().mapNotNull { results.found.songs.getOrNull(it) } else emptyList()
-                }, top = false,
-            )
+        // Only a results area that actually drew can be held. The other pages
+        // retire it on the same composition that takes its place.
+        val display = when {
+            results == null && error != null -> {
+                SideEffect { retained = null }
+                PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
+                null
+            }
+            projection?.emptyMessage != null -> {
+                SideEffect { retained = null }
+                if (input.searching) SkeletonRows() else PageStatus(PageState.Empty(projection.emptyMessage))
+                null
+            }
+            projection != null -> {
+                SideEffect { retained = projection }
+                remember(projection) { SearchDisplay(projection, interactive = true) }
+            }
+            else -> retained?.let { answer -> remember(answer) { SearchDisplay(answer, interactive = false) } }
+                ?: run {
+                    SkeletonRows()
+                    null
+                }
         }
-        val canChooseSong = remember(canChoose) {
-            { index: Int, song: Song -> canChoose() && drawnView.value?.songs?.getOrNull(index) == song }
+        if (display != null) {
+            val liked = rememberUpdatedState(likedNow)
+            val answer = display.drawn.answer
+            val canChoose = remember(model, box, answer) {
+                { model.state.value.accepts(answer, box.text) }
+            }
+            val showAllSongs = remember { { kind = SearchKind.SONGS.ordinal } }
+            val tryOutsideAgain: () -> Unit = remember(outside, ui) {
+                {
+                    ui.waitingForServer()
+                    outside?.again(tryAgain = true)
+                }
+            }
+            Box(Modifier.fillMaxSize()) {
+                SearchAnswer(
+                    display, maxWidthOfPage, liked, marks, canChoose, showAllSongs,
+                    model::retry, tryOutsideAgain, playSong, onResultsComposed,
+                )
+                if (!display.interactive) HeldSearchProgress(Modifier.align(Alignment.TopCenter))
+            }
         }
-        val canChooseCard = remember(canChoose) {
-            { card: CardData -> canChoose() && drawnView.value?.contains(card) == true }
-        }
-        val openCard: (CardData) -> Unit = { card ->
-            if (canChooseCard(card)) ui.open(card)
-        }
-        val cardMenu = if (display.interactive) LocalCardMenu.current else null
-        val openCardMenu = remember(cardMenu, canChooseCard) {
-            cardMenu?.let { menu -> { card: CardData -> if (canChooseCard(card)) menu(card) } }
-        }
-        val error = state.error?.takeIf { state.query == typed.trim() && !(offline && it is org.medianexus.music.net.ApiError.Network) }
-        val beyond = drawn?.beyond
-        // Typing can change the playlist shelf without changing the visible songs or albums.
-        val songs = remember(view?.songs) { view?.songs.orEmpty() }
-        val artistsFound = remember(view?.artists) { view?.artists.orEmpty() }
-        val albums = remember(view?.albums) { view?.albums.orEmpty() }
-        when {
-            results == null && error != null -> PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
-            drawn == null || view == null -> SkeletonRows()
-            drawn.emptyMessage != null -> PageStatus(PageState.Empty(drawn.emptyMessage), Modifier.answerInput(display.interactive))
-            else -> SearchResultsList(drawn.answer.query, interactive, openCardMenu) {
+    }
+}
+
+@Composable
+private fun SearchAnswer(
+    display: SearchDisplay,
+    maxWidthOfPage: Dp,
+    liked: State<Set<String>>,
+    marks: DownloadMarks,
+    canChoose: () -> Boolean,
+    showAllSongs: () -> Unit,
+    retry: () -> Unit,
+    tryOutsideAgain: () -> Unit,
+    playSong: (Ui, Song) -> Unit,
+    onResultsComposed: (() -> Unit)?,
+) {
+    if (onResultsComposed != null) SideEffect(onResultsComposed)
+    val ui = LocalUi.current
+    val res = LocalResources.current
+    val drawn = display.drawn
+    val view = drawn.view
+    val selection = rememberSelection(drawn.answer)
+    val interactive = rememberUpdatedState(display.interactive)
+    var paintedSelection by remember(selection) { mutableStateOf(false) }
+    val showSelection = if (display.interactive) {
+        val active = selection.active
+        SideEffect { paintedSelection = active }
+        active
+    } else paintedSelection
+    val canChooseSong = remember(canChoose, view.songs) {
+        { index: Int, song: Song -> canChoose() && view.songs.getOrNull(index) == song }
+    }
+    val canChooseCard = remember(canChoose, view) { { card: CardData -> canChoose() && view.contains(card) } }
+    val openCard: (CardData) -> Unit = { card -> if (canChooseCard(card)) ui.open(card) }
+    val cardMenu = if (display.interactive) LocalCardMenu.current else null
+    val openCardMenu = remember(cardMenu, canChooseCard) {
+        cardMenu?.let { menu -> { card: CardData -> if (canChooseCard(card)) menu(card) } }
+    }
+    val songs = remember(view.songs) { view.songs }
+    val artistsFound = remember(view.artists) { view.artists }
+    val albums = remember(view.albums) { view.albums }
+    val beyond = drawn.beyond
+    // During the hold the field and progress indicator can redraw independently
+    // of this layer's recorded result layout.
+    CompositionLocalProvider(LocalContentInteractive provides interactive, LocalCardMenu provides openCardMenu) {
+        Column(Modifier.fillMaxSize().graphicsLayer().answerInput(display.interactive)) {
+            if (showSelection) {
+                SelectionBar(
+                    selection, songs = { selection.places.sorted().mapNotNull { drawn.answer.found.songs.getOrNull(it) } },
+                    top = false, current = canChoose,
+                )
+            }
+            SearchResultsList(drawn.answer.scrollKey, display.interactive) {
                 val width = maxWidthOfPage
-                val shelfKey = drawn.answer.shelfKey
-                if (error != null) item(key = "failed") {
-                    FailedStrip(error.message.orEmpty(), onRetry = { if (canChoose()) model.retry() })
+                val shelfKey = drawn.answer.scrollKey
+                drawn.refreshFailure?.let { failure ->
+                    item(key = "failed") { FailedStrip(failure, onRetry = { if (canChoose()) retry() }) }
                 }
                 val artists = @Composable {
                     if (artistsFound.isNotEmpty()) {
@@ -297,14 +372,14 @@ internal fun SearchPage(
                 if (view.artistsFirst && artistsFound.isNotEmpty()) item(key = "artists-first", contentType = "shelf") { artists() }
                 if (songs.isNotEmpty()) {
                     item(key = "songs-title", contentType = "title") {
-                        SectionTitle(stringResource(R.string.songs), onShowAll = if (view.moreSongs) ({ if (canChoose()) kind = SearchKind.SONGS.ordinal }) else null)
+                        SectionTitle(stringResource(R.string.songs), onShowAll = if (view.moreSongs) ({ if (canChoose()) showAllSongs() }) else null)
                     }
                     itemsIndexed(songs, key = { index, song -> "song/$index/${song.id}" }, contentType = { _, _ -> "song" }) { index, song ->
                         // Keep the geometry of the drawn row without reading its live inputs.
                         val last = remember(song) { RetainedRowAppearance() }
                         val appearance = if (LocalContentInteractive.current.value) {
-                            val selected by remember(index) { derivedStateOf { index in currentSelection.value.places } }
-                            val selecting by remember { derivedStateOf { currentSelection.value.active } }
+                            val selected by remember(index, selection) { derivedStateOf { index in selection.places } }
+                            val selecting by remember(selection) { derivedStateOf { selection.active } }
                             val current = RowAppearance(marks.rowMark(song), song.id in liked.value, selected, selecting)
                             SideEffect { last.value = current }
                             current
@@ -313,19 +388,19 @@ internal fun SearchPage(
                         TrackRow(
                             remember(song) { TrackRowData(song.id, song.title, song.artistLabel + if (song.album.isNotEmpty()) " • ${song.album}" else "", song.coverArt, duration = clock(song.duration)) }
                                 .copy(liked = appearance.liked, selected = appearance.selected),
-                            onLongClick = { if (stillCurrent()) currentSelection.value.toggle(index) },
+                            onLongClick = { if (stillCurrent()) selection.toggle(index) },
                             // As on Windows: a song chosen from search starts its radio (that song,
                             // then others like it), rather than playing the results.
                             onClick = {
                                 if (stillCurrent()) {
-                                    if (currentSelection.value.active) currentSelection.value.toggle(index) else playSong(ui, song)
+                                    if (selection.active) selection.toggle(index) else playSong(ui, song)
                                 }
                             },
                             // TrackRow retires the aim and gesture at the same gate while
                             // keeping the layout of the ordinary row in place.
                             queueSong = song.takeUnless { appearance.selecting },
                             onMore = { if (stillCurrent()) ui.menu = SongMenu(song) },
-                            canQueue = { stillCurrent() && !currentSelection.value.active },
+                            canQueue = { stillCurrent() && !selection.active },
                             mark = appearance.mark,
                         )
                     }
@@ -372,14 +447,30 @@ internal fun SearchPage(
                     }
                     notInYourLibrary(
                         beyond, chosen, columns, ruled = !view.isEmpty, asker = drawn.asker,
-                        onShowAllSongs = { kind = SearchKind.SONGS.ordinal },
-                        onTryAgain = { ui.waitingForServer(); outsideLookup.value?.again(tryAgain = true) },
-                        current = { canChoose() && box.text.toString().trim() == beyond.query },
+                        onShowAllSongs = showAllSongs,
+                        onTryAgain = tryOutsideAgain,
+                        current = canChoose,
                         shelfState = { rememberShelfScroll(shelfKey) },
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun HeldSearchProgress(modifier: Modifier) {
+    var show by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(300)
+        show = true
+    }
+    if (show) {
+        val label = stringResource(R.string.searching)
+        LinearProgressIndicator(
+            modifier.fillMaxWidth().height(2.dp).semantics { contentDescription = label },
+            color = Theme.colors.accentBright, trackColor = Theme.colors.raised,
+        )
     }
 }
 
@@ -396,38 +487,39 @@ private data class SearchProjection(
     val answer: Results,
     val view: SearchView,
     val kind: SearchKind,
-    val beyond: org.medianexus.music.ui.requests.OutsideSearch.State?,
+    val beyond: OutsideSearch.State?,
     val asker: Asker?,
     val emptyMessage: String?,
+    val refreshFailure: String?,
 )
 
-private class SearchDisplay(current: SearchProjection?, previous: SearchProjection?) {
-    val drawn = current ?: previous
-    val interactive = current != null
-}
+private data class SearchInput(
+    val answer: Results?,
+    val error: ApiError?,
+    val genres: Boolean,
+    val searching: Boolean,
+)
 
-/** A pending answer can draw in place with the input and accessibility of its rows suspended. */
+private data class SearchDisplay(val drawn: SearchProjection, val interactive: Boolean)
+
+/** Only the lazy scroll state changes identity. Shared row compositions can still be reused. */
 @Composable
 private fun SearchResultsList(
-    query: String,
-    interactive: State<Boolean>,
-    cardMenu: ((CardData) -> Unit)?,
+    answerKey: String,
+    interactive: Boolean,
     content: LazyListScope.() -> Unit,
 ) {
-    val canUse = interactive.value
-    val list = rememberResultsScroll(query)
-    if (!canUse && list.isScrollInProgress) LaunchedEffect(list) {
+    val list = key(answerKey) { rememberLazyListState() }
+    if (!interactive && list.isScrollInProgress) LaunchedEffect(list) {
         list.stopScroll(MutatePriority.PreventUserInput)
     }
-    CompositionLocalProvider(LocalContentInteractive provides interactive, LocalCardMenu provides cardMenu) {
-        LazyColumn(
-            Modifier.fillMaxSize().answerInput(canUse),
-            state = list,
-            userScrollEnabled = canUse,
-            contentPadding = PaddingValues(bottom = 24.dp),
-            content = content,
-        )
-    }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        state = list,
+        userScrollEnabled = interactive,
+        contentPadding = PaddingValues(bottom = 24.dp),
+        content = content,
+    )
 }
 
 private fun Modifier.answerInput(interactive: Boolean): Modifier =
@@ -437,18 +529,6 @@ private fun Modifier.answerInput(interactive: Boolean): Modifier =
 @Composable
 private fun rememberShelfScroll(answer: String): LazyListState = key(answer) { rememberLazyListState() }
 
-private class ResultsScroll(var query: String)
-
-@Composable
-private fun rememberResultsScroll(query: String): LazyListState {
-    val list = rememberLazyListState()
-    val shown = remember { ResultsScroll(query) }
-    if (shown.query != query) SideEffect {
-        shown.query = query
-        if (list.firstVisibleItemIndex != 0 || list.firstVisibleItemScrollOffset != 0) list.requestScrollToItem(0)
-    }
-    return list
-}
 
 private fun SearchView.contains(card: CardData): Boolean = when (card.kind) {
     CardKind.ARTIST -> artists.any { it.id == card.id }

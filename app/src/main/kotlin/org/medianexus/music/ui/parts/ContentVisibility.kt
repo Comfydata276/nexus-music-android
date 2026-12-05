@@ -6,7 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 
-private val interactiveContent: State<Boolean> = mutableStateOf(true)
+internal val interactiveContent: State<Boolean> = mutableStateOf(true)
 
 /** Whether painted content can be used, scroll, or start artwork work. Search can
  * still paint an earlier answer while its input and live work are suspended. */

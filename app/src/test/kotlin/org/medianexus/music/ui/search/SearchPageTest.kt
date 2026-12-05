@@ -80,6 +80,7 @@ import org.medianexus.music.library.Search
 import org.medianexus.music.library.SearchLimits
 import org.medianexus.music.library.ServerSearch
 import org.medianexus.music.net.Album
+import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Found
 import org.medianexus.music.net.Song
@@ -107,6 +108,223 @@ class SearchPageTest {
     private val app get() = RuntimeEnvironment.getApplication() as App
     private val oldSong = Song(id = "a", title = "WWWWWWWWWWWW")
     private val newSong = Song(id = "b", title = "B")
+
+    @Test
+    fun aSelectedAnswerKeepsItsBarAndRowsInPlaceWhileHeld() = screen(firstAnswer = tracks("a")) { window ->
+        window.find("a track 2")
+        val first = window.node("a track 1").boundsInRoot
+        val press = window.down(first.center)
+        window.frame(600)
+        window.up(press, first.center)
+        val selected = app.getString(R.string.selected_count_one)
+        window.find(selected)
+        val bar = window.node(selected).boundsInRoot
+        val track = window.node("a track 2").boundsInRoot
+        val area = Rect(0f, bar.top, track.right, track.bottom)
+        val painted = window.pixelsIn(area)
+        window.edit("b")
+        window.until("B is held and the selection is inert") {
+            window.waitingForB.isCompleted && !window.accessible(selected)
+        }
+        assertArrayEquals("the bar and its rows stay in place", painted, window.pixelsIn(area))
+        window.tap(Offset(track.right - 24f, bar.center.y))
+        assertNull(window.ui.sheet)
+        assertTrue(window.played.isEmpty())
+        window.release.complete(tracks("b"))
+        window.find("b track 2")
+        assertFalse(window.visible(selected))
+    }
+
+    @Test
+    fun aRefreshFailureStripStaysPaintedWhenItsAnswerIsHeld() {
+        val failure = ApiError.Server(0, "refresh fixture")
+        val refresh = CompletableDeferred<Found>()
+        val refreshStarted = CompletableDeferred<Unit>()
+        val next = CompletableDeferred<Found>()
+        val nextStarted = CompletableDeferred<Unit>()
+        var aRequests = 0
+        screen(networkSearch = Search { query, _ ->
+            when {
+                query == "b" -> { nextStarted.complete(Unit); next.await() }
+                ++aRequests == 1 -> tracks("a")
+                else -> { refreshStarted.complete(Unit); refresh.await() }
+            }
+        }) { window ->
+            window.find("a track 2")
+            window.model.libraryChanged()
+            window.until("the refresh request is in flight") { refreshStarted.isCompleted }
+            refresh.completeExceptionally(failure)
+            window.until("the refresh response is a failure") { window.model.state.value.error === failure }
+            window.scrollVertically(-600f)
+            window.find(checkNotNull(failure.message))
+            val strip = window.node(checkNotNull(failure.message)).boundsInRoot
+            val row = window.node("a track 2").boundsInRoot
+            val area = Rect(0f, strip.top, row.right, row.bottom)
+            val painted = window.pixelsIn(area)
+            window.edit("b")
+            window.until("B is in flight and the old strip is inaccessible") {
+                nextStarted.isCompleted && !window.accessible(checkNotNull(failure.message))
+            }
+            assertArrayEquals("the old strip and rows stay in place", painted, window.pixelsIn(area))
+            next.complete(tracks("b"))
+            window.find("b track 2")
+        }
+    }
+
+    @Test
+    fun retryAfterATerminalErrorDoesNotBringBackThePreviousAnswer() {
+        val next = CompletableDeferred<Found>()
+        val retryStarted = CompletableDeferred<Unit>()
+        var bRequests = 0
+        screen(
+            networkSearch = Search { query, _ ->
+                when {
+                    query == "a" -> tracks("a", cover = "cover-a")
+                    ++bRequests == 1 -> throw ApiError.Server(0, "terminal fixture")
+                    else -> { retryStarted.complete(Unit); next.await() }
+                }
+            },
+            loadedCover = "cover-a",
+        ) { window ->
+            window.find("a track 2")
+            val row = window.node("a track 1").boundsInRoot
+            val title = Rect(row.left + 69, row.top + 5, row.left + 146, row.top + 30)
+            assertTrue(window.litPixels(title) > 0)
+            window.edit("b")
+            val retry = app.getString(R.string.try_again)
+            window.find(retry)
+            window.tap(window.node(retry).boundsInRoot.center)
+            window.until("B's second request is held") { retryStarted.isCompleted }
+            repeat(5) { window.frame(16) }
+            assertEquals("the retired A title must not return during retry", 0, window.litPixels(title))
+            next.complete(tracks("b"))
+            window.find("b track 2")
+        }
+    }
+
+    @Test
+    fun aFreshAnswerForTheSameWordsStartsAtTheTop() {
+        val bStarted = CompletableDeferred<Unit>()
+        val replacement = tracks("a").let { it.copy(songs = listOf(it.songs.first().copy(title = "A fresh first track")) + it.songs.drop(1)) }
+        var aRequests = 0
+        screen(networkSearch = Search { query, _ ->
+            if (query == "a") if (++aRequests == 1) tracks("a") else replacement
+            else { bStarted.complete(Unit); awaitCancellation() }
+        }) { window ->
+            window.find("a track 2")
+            window.chooseChip(app.getString(R.string.songs))
+            window.scrollVertically(1200f)
+            assertFalse("A scrolled past its first result", window.visible("a track 1"))
+            window.edit("b")
+            window.until("B is held") { bStarted.isCompleted }
+            window.edit("a")
+            window.until("new A arrived") { window.model.state.value.found == replacement }
+            repeat(5) { window.frame(16) }
+            assertTrue("new A must start at its first result", window.visible("A fresh first track"))
+        }
+    }
+
+    @Test
+    fun aNewFirstShelfDoesNotKeepTheOldFirstRowAsAnAnchor() {
+        val first = tracks("a")
+        val second = first.copy(artists = listOf(Artist(id = "artist-b", name = "B first artist")), artistFirst = true)
+        screen(firstAnswer = first) { window ->
+            window.find("a track 2")
+            window.edit("b")
+            window.until("B is waiting") { window.waitingForB.isCompleted }
+            window.release.complete(second)
+            window.until("the artist-first answer is current") { window.model.state.value.found == second }
+            repeat(5) { window.frame(16) }
+            assertTrue("the new top shelf should be above the old first row", window.visible("B first artist"))
+        }
+    }
+
+    @Test
+    fun typingDoesNotRecomposeAnAlreadyHeldAnswer() {
+        var composed = 0
+        val replacement = CompletableDeferred<Found>()
+        screen(
+            networkSearch = Search { query, _ ->
+                when (query) {
+                    "a" -> tracks("a")
+                    "finished" -> replacement.await()
+                    else -> awaitCancellation()
+                }
+            },
+            onResultsComposed = { composed++ },
+        ) { window ->
+            window.find("a track 2")
+            assertTrue("the result recomposition probe is attached", composed > 0)
+            window.edit("b")
+            window.until("A is held") { window.model.state.value.query == "b" && !window.accessible("a track 2") }
+            repeat(3) { window.frame(16) }
+            val before = composed
+            for (i in 1..10) {
+                val query = "b" + "c".repeat(i)
+                window.edit(query)
+                window.until("the field and model processed edit $i") { window.model.state.value.query == query }
+                window.frame(16)
+            }
+            assertEquals("typing recomposed the held result area", 0, composed - before)
+            window.edit("finished")
+            replacement.complete(tracks("b"))
+            window.find("b track 2")
+            assertTrue("the probe counts a real replacement", composed > before)
+        }
+    }
+
+    @Test
+    fun searchingLineOverlaysAfterAQuietHoldAndGoesAtTheAnswer() = screen(firstAnswer = tracks("a")) { window ->
+        val label = app.getString(R.string.searching)
+        window.find("a track 2")
+        val row = window.node("a track 2").boundsInRoot
+        window.edit("b")
+        window.until("B is held") { window.waitingForB.isCompleted && !window.accessible("a track 2") }
+        window.frame(200)
+        assertNull("a brief hold should not draw the cue", window.description(label))
+        val painted = window.pixelsIn(row)
+        window.frame(140)
+        val cue = checkNotNull(window.description(label))
+        assertFalse(cue.config.contains(SemanticsActions.RequestFocus))
+        assertFalse(cue.config.contains(SemanticsActions.OnClick))
+        assertArrayEquals("the cue must not move the results", painted, window.pixelsIn(row))
+        window.release.complete(tracks("b"))
+        window.find("b track 2")
+        assertNull("the answer should remove its cue in the same frame", window.description(label))
+    }
+
+    @Test
+    fun anEmptyPageOrGenresRetireThePreviouslyPaintedResults() = screen(networkSearch = Search { query, _ ->
+        when (query) {
+            "a" -> tracks("a")
+            "b" -> Found()
+            else -> awaitCancellation()
+        }
+    }) { window ->
+        window.find("a track 2")
+        val row = window.node("a track 1").boundsInRoot
+        val title = Rect(row.left + 69, row.top + 5, row.left + 146, row.top + 30)
+        assertTrue(window.litPixels(title) > 0)
+        window.edit("b")
+        window.find(app.getString(R.string.search_nothing, "b"))
+        window.edit("c")
+        window.until("waiting after the empty answer") { window.model.state.value.query == "c" }
+        window.frame(350)
+        assertEquals("no older answer can return from an empty page", 0, window.litPixels(title))
+        assertNull(window.description(app.getString(R.string.searching)))
+        window.edit("a")
+        window.find("a track 2")
+        window.edit("")
+        window.until("Genres replaced A") { window.model.state.value.query.isEmpty() && !window.visible("a track 2") }
+        window.edit("d")
+        window.until("waiting from Genres") { window.model.state.value.query == "d" }
+        window.frame(350)
+        assertEquals("Genres retired the previous answer", 0, window.litPixels(title))
+        assertNull(window.description(app.getString(R.string.searching)))
+    }
+
+    private fun tracks(query: String, cover: String = "") =
+        Found(songs = (1..24).map { Song(id = "$query-track-$it", title = "$query track $it", coverArt = cover) })
 
     @Test
     fun aHeldServerReplyKeepsThePreviousAnswerPainted() {
@@ -397,10 +615,11 @@ class SearchPageTest {
         withDownloadMarks: Boolean = false,
         networkSearch: Search? = null,
         loadedCover: String? = null,
+        onResultsComposed: (() -> Unit)? = null,
         check: (Window) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks, networkSearch, loadedCover)
+        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks, networkSearch, loadedCover, onResultsComposed)
         try {
             window.frame(150)
             check(window)
@@ -416,6 +635,7 @@ class SearchPageTest {
     private inner class Window(
         val activity: ComponentActivity, song: Song?, hasOutside: Boolean, keepFirstWaiting: Boolean,
         firstAnswer: Found?, withDownloadMarks: Boolean, networkSearch: Search?, loadedCover: String?,
+        onResultsComposed: (() -> Unit)?,
     ) {
         val ui = Ui(app.graph, Navigator.fresh())
         val played = arrayListOf<String>()
@@ -510,7 +730,7 @@ class SearchPageTest {
                 CompositionLocalProvider(LocalUi provides ui, LocalHapticFeedback provides haptic, LocalInputModeManager provides inputMode) {
                     NexusTheme(THEMES[0]) {
                         Box(Modifier.fillMaxSize().background(Color.Black)) {
-                            SearchPage(model, field, outside.takeIf { hasOutside }, downloadMarks) { _, picked -> played += picked.id }
+                            SearchPage(model, field, outside.takeIf { hasOutside }, downloadMarks, onResultsComposed) { _, picked -> played += picked.id }
                         }
                     }
                 }
@@ -555,6 +775,9 @@ class SearchPageTest {
             fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
             return owner(root)?.semanticsOwner?.rootSemanticsNode?.let(::descendants).orEmpty()
         }
+
+        fun description(text: String): SemanticsNode? =
+            nodes().firstOrNull { text in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() }
 
         fun visible(text: String): Boolean = nodes().any { it.has(text) && !it.boundsInRoot.isEmpty }
         fun accessible(text: String): Boolean {

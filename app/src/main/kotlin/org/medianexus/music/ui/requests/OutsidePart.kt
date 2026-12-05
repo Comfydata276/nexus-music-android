@@ -17,9 +17,10 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,8 +29,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.collectLatest
 import org.medianexus.music.R
 import org.medianexus.music.core.ArtistOffer
 import org.medianexus.music.core.Offer
@@ -59,7 +60,7 @@ import org.medianexus.music.ui.theme.Theme
  * (or anywhere) has it look again, so that it says "Requested".
  */
 @Composable
-fun rememberOutsideSearch(here: RequestsHere?, typed: String): OutsideSearch? {
+fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSearch? {
     if (here == null || !here.connected) return null
     val key = here.key
     val pages = here.pages
@@ -81,18 +82,21 @@ fun rememberOutsideSearch(here: RequestsHere?, typed: String): OutsideSearch? {
         }, kept = AskedChanges.of(here.account).outsideKept?.takeIf { it.first == key }?.second,
             couldNotLook = org.medianexus.music.core.Core.say("requests.could_not_look"))
     }
-    LaunchedEffect(model, typed) { model.type(typed) }
+    LaunchedEffect(model, box) { snapshotFlow { box.text.toString() }.collect(model::type) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
     val asked = askedCount(here)
     val askedBefore = remember(model) { asked }
     LaunchedEffect(model, asked) { if (asked != askedBefore) model.again() }
-    val state by model.state.collectAsStateWithLifecycle()
-    // (A look that finished whole is kept for when the search comes back with the same words;
-    // one whose lookups failed never is.)
-    LaunchedEffect(model, state) { if (state.whole) AskedChanges.of(here.account).outsideKept = key to state }
-    // (Told requests are switched off: they are checked again, as the Requests page would.)
-    LaunchedEffect(model, state) { if (state.done && state.found?.off == true) pages.recheck() }
+    LaunchedEffect(model, lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            model.state.collectLatest { state ->
+                // Keep a complete look for the same words. Recheck Requests if it was switched off.
+                if (state.whole) AskedChanges.of(here.account).outsideKept = key to state
+                if (state.done && state.found?.off == true) pages.recheck()
+            }
+        }
+    }
     return model
 }
 

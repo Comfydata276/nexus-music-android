@@ -75,7 +75,9 @@ fun Cover(
         contentAlignment = Alignment.Center,
     ) {
         var lastPainter by remember(cover) { mutableStateOf<Painter?>(null) }
-        if (!LocalContentInteractive.current.value) {
+        val interaction = LocalContentInteractive.current
+        val retainForSearch = interaction !== interactiveContent
+        if (!interaction.value) {
             // Keep the last successful art, while disposing Coil and its retry subscription.
             val painter = lastPainter
             if (painter != null) Image(painter, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
@@ -105,7 +107,10 @@ fun Cover(
                 val art = remember(cover) { WebCover(cover) }
                 AsyncImage(
                     art, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop,
-                    onSuccess = { lastPainter = it.painter; shown = true },
+                    onSuccess = {
+                        if (retainForSearch) lastPainter = it.painter
+                        shown = true
+                    },
                 )
             }
             return@Box
@@ -161,7 +166,7 @@ fun Cover(
                         modifier = Modifier.matchParentSize(),
                         contentScale = ContentScale.Crop,
                         onSuccess = {
-                            lastPainter = it.painter
+                            if (useCellSize || retainForSearch) lastPainter = it.painter
                             ready = true
                             shown = true
                             failed = false
@@ -178,7 +183,7 @@ fun Cover(
                     modifier = Modifier.matchParentSize(),
                     contentScale = ContentScale.Crop,
                     onSuccess = {
-                        lastPainter = it.painter
+                        if (retainForSearch) lastPainter = it.painter
                         shown = true
                         largeShown = true
                         largeFailed = false
