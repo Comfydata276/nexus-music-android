@@ -230,7 +230,10 @@ enum Event {
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
     /// C48: `list` is the source list a collection page painted as playing on that player
     /// (its route key): the press is for that list, and lapses with it (P57).
-    HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String> },
+    /// `summary`: the handle of core's summary the surface painted when the gesture began
+    /// (rule A); a press with neither a view nor a summary aims at nothing painted.
+    HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String>,
+        #[serde(default)] summary: Option<u64> },
     SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String> },
     HardwareVolume { row: u64, direction: i8, intervals: u32, repeat: bool, key: String },
     #[cfg(test)]
@@ -381,6 +384,43 @@ struct Output {
 
 fn is_zero(count: &u64) -> bool {
     *count == 0
+}
+
+/// A press's name in its words, as Windows' `host_press_name`.
+fn press_name(action: &ScreenAction) -> Option<&'static str> {
+    Some(match action {
+        ScreenAction::Transport(press) => match press {
+            Press::Toggle => "Play/Pause",
+            Press::Play(true) => "Play",
+            Press::Play(false) => "Pause",
+            Press::Next => "Next",
+            Press::Previous => "Previous",
+            Press::Seek(_) => "Seek",
+            // A volume press has its own outcome (the volume steps' notices).
+            Press::Volume(_) => return None,
+            Press::Remove(_) => "Remove from queue",
+            Press::Jump(_) => "Play queue entry",
+            Press::Move(..) => "Move queue entry",
+            Press::Clear(_) => "Clear queue",
+            Press::Shuffle => "Shuffle",
+            Press::Repeat => "Repeat",
+        },
+        ScreenAction::QueueSongs { .. } => "Add to queue",
+        // A queue lookup is not a press; a take here has its own outcome (the offer's).
+        ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere => return None,
+    })
+}
+
+/// The words for a press that ended unannounced (Windows' `HostPresses::settle`).
+fn press_not_sent(name: &str, target: Option<&str>, reason: PressRefusalReason) -> String {
+    let why = match reason {
+        PressRefusalReason::SelectionChanged => "The host or its connection changed. ",
+        PressRefusalReason::Expired => "The request timed out. ",
+        PressRefusalReason::ViewUnavailable => "The player information wasn\u{2019}t available. ",
+        _ => "",
+    };
+    let to = target.map_or_else(String::new, |target| format!(" to {target}"));
+    format!("{name} wasn\u{2019}t sent{to}. {why}Check Connect and try again.")
 }
 
 #[derive(Default)]
@@ -701,6 +741,14 @@ pub(crate) struct Phone {
     /// Core's display of the shown player while its Full catches up (a notice or a command
     /// answer's Brief moved it on), as last painted: presses on that painting quote it.
     shown_summary: Option<SteeringSummary>,
+    /// The summaries painted, by handle: a press quotes the one its surface showed when the
+    /// gesture began, never the bridge's latest (P64 closing round, rule A).
+    summaries: Slots<SteeringSummary>,
+    /// Each press of the person's still owed an outcome, with its name and where it went: a
+    /// refusal core does not announce is given words here, as Windows' `HostPresses` (rule B).
+    presses: VecDeque<(Nonce, &'static str, Option<String>)>,
+    /// The press this call made (its own plain notice already says what became of it).
+    calling_press: Option<Nonce>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
     rows: Slots<LivePeer>,
@@ -780,6 +828,9 @@ impl Phone {
             test_mutation: None,
             preview: None,
             shown_summary: None,
+            summaries: Slots { next: 0, values: BTreeMap::new() },
+            presses: VecDeque::new(),
+            calling_press: None,
             continuing: None,
             continue_result: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
@@ -1036,6 +1087,9 @@ impl Phone {
 
     fn press_effects_for(&mut self, effects: Vec<LiveEffect>, volume_press: Option<(Nonce, bool)>) -> Vec<LiveEffect> {
         let outcomes = self.device.take_press_outcomes();
+        let mut effects = effects;
+        let said = self.settle_presses(&effects, &outcomes);
+        effects.extend(said);
         self.volume_effects(&effects);
         self.volume_effects(&outcomes);
         let plain_notice = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty()));
@@ -1074,6 +1128,52 @@ impl Phone {
             }
         }
         effects
+    }
+
+    /// Note a press of the person's as it is made: its name, and the player it went to.
+    fn note_press(&mut self, name: Option<&'static str>, nonce: Option<Nonce>) {
+        self.calling_press = None;
+        let (Some(name), Some(nonce)) = (name, nonce) else { return };
+        self.calling_press = Some(nonce);
+        let target = self.device.steering().map(str::to_owned);
+        self.presses.push_back((nonce, name, target));
+        while self.presses.len() > 64 {
+            self.presses.pop_front();
+        }
+    }
+
+    /// Rule B, as Windows' `HostPresses::settle`: every press ends in one outcome the person
+    /// can see. An outcome core announced, an answer, or a press routed here ends it as it is;
+    /// a refusal core marks as not announced is given words here, unless the person's own
+    /// newer press replaced it (S39) or this very call already said why.
+    fn settle_presses(&mut self, effects: &[LiveEffect], outcomes: &[LiveEffect]) -> Vec<LiveEffect> {
+        let plain_notice = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty())
+            || matches!(effect, LiveEffect::ScopedRefusal(refusal) if !refusal.said.words.is_empty()));
+        let mut said = Vec::new();
+        let mut take = |presses: &mut VecDeque<(Nonce, &'static str, Option<String>)>, nonce: &Nonce| {
+            presses.iter().position(|(noted, _, _)| noted == nonce).and_then(|at| presses.remove(at))
+        };
+        for effect in effects.iter().chain(outcomes) {
+            match effect {
+                LiveEffect::PressRefused { nonce, reason, announced, .. } => {
+                    let Some((_, name, target)) = take(&mut self.presses, nonce) else { continue };
+                    let own_notice = plain_notice && self.calling_press == Some(*nonce);
+                    if *announced || own_notice || *reason == PressRefusalReason::Superseded {
+                        continue;
+                    }
+                    said.push(LiveEffect::Say(press_not_sent(name, target.as_deref(), *reason)));
+                }
+                LiveEffect::Answered { id, .. } | LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => {
+                    take(&mut self.presses, &id.nonce);
+                }
+                LiveEffect::PressRoutedHere { nonce } => {
+                    take(&mut self.presses, nonce);
+                }
+                LiveEffect::PressOutcomesLost => self.presses.clear(),
+                _ => {}
+            }
+        }
+        said
     }
 
     fn drain_press_outcomes(&mut self) {
@@ -1295,14 +1395,28 @@ impl Phone {
                         offer_press = Some(press);
                         Vec::new()
                     }
-                    Event::HostControl { view, device, action, list } if !steer =>
-                        self.app_host_transport(action, view, device.and_then(DeviceId::new), list.as_deref(), nonces.next(), &mut turn, &mut staged),
+                    Event::HostControl { view, device, action, list, summary } if !steer => {
+                        let nonce = nonces.next();
+                        self.note_press(press_name(&action), nonce);
+                        self.app_host_transport(action, view, summary, device.and_then(DeviceId::new), list.as_deref(), nonce, &mut turn, &mut staged)
+                    }
                     Event::SteerControl { row, ref list, .. } if steer && self.list_lapsed(list.as_deref(),
                         row.and_then(|row| self.rows.get(row)).map(|peer| peer.device), now_ms, turn.authorized) => {
                         staged.push(json!({"app_transport": "list_lapsed"}));
                         Vec::new()
                     }
-                    other => self.act(other, nonces.next(), &mut turn),
+                    other => {
+                        let nonce = nonces.next();
+                        let name = match &other {
+                            Event::SteerControl { action, .. } => press_name(action),
+                            Event::Play { .. } => Some("Play"),
+                            Event::PauseRow { .. } => Some("Pause"),
+                            Event::Press { input: PhoneInput::Control(press), .. } => press_name(&ScreenAction::Transport(*press)),
+                            _ => None,
+                        };
+                        self.note_press(name, nonce);
+                        self.act(other, nonce, &mut turn)
+                    }
                 };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
@@ -1315,6 +1429,7 @@ impl Phone {
                     self.incoming_mark = Some((key, peer));
                 }
                 effects.extend(self.press_effects(acted));
+                self.calling_press = None;
                 presentation.set(false);
                 reply_peer.set(None);
             }
@@ -1532,7 +1647,7 @@ impl Phone {
         self.quiet_in_car();
         self.drain_press_outcomes();
         let brief = turn.player.brief();
-        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words));
+        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words, waiting_about.as_deref()));
         let next_ms = if self.host.is_some() {
             // (Core schedules a declined stop's retry in `next_deadline_ms`; a stop still under
             // way finishes on the turn the player's change wakes.)
@@ -1547,7 +1662,10 @@ impl Phone {
             .or_else(|| self.preview.as_ref().map(|preview| preview.song.clone()));
         let snapshot = json!({
             "rows": rows, "remote": view, "remote_preview": remote_preview,
-            "remote_summary": self.shown_summary.as_ref().map(|summary| json!({"playing": summary.playing})),
+            "remote_summary": self.shown_summary.clone().map(|summary| {
+                let playing = summary.playing;
+                json!({"handle": self.summaries.remember(summary), "playing": playing})
+            }),
             "routing": routing, "steering": self.device.steering(),
             "route_handle": routing_handle, "route_target": route_target,
             "route_actions": route_actions, "stale_route_actions": stale_route_actions,
@@ -1847,7 +1965,8 @@ impl Phone {
         self.device.remote_player_facts(peer, version, now_ms, authorized).list.map(|known| known.route_key()).as_deref() != Some(list)
     }
 
-    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief, sound_words: &str) -> Value {
+    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief, sound_words: &str,
+        waiting_about: Option<&str>) -> Value {
         let Some(view) = self.device.host_view(now_ms, authorized) else { return Value::Null };
         let mut wire = serde_json::to_value(&view).unwrap_or(Value::Null);
         let rows = std::iter::once(&view.playing_on).flatten().chain(&view.play_on).chain(&view.not_here);
@@ -1887,6 +2006,13 @@ impl Phone {
             if let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
                 row["about"] = sound_words.into();
             }
+        }
+        // The one projection of a waiting press (built with the snapshot, rule C): core's row
+        // says the sound it measured, so while a press waits the host's row says the press.
+        if let Some(about) = waiting_about
+            && let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object())
+        {
+            row["about"] = about.into();
         }
         // (The held host's player goes to the screens as the remote view instead.)
         if let Some(object) = wire.as_object_mut() {
@@ -2041,7 +2167,7 @@ impl Phone {
         self.device.close(line, at_ms)
     }
 
-    fn app_host_transport(&mut self, action: ScreenAction, view: Option<u64>, device: Option<DeviceId>,
+    fn app_host_transport(&mut self, action: ScreenAction, view: Option<u64>, summary: Option<u64>, device: Option<DeviceId>,
         list: Option<&str>, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
     ) -> Vec<LiveEffect> {
         use nexus_core::link::host::Shown;
@@ -2089,10 +2215,12 @@ impl Phone {
                     };
                 }
                 // Painted from core's summary while the Full catches up: transport goes through
-                // core's summary-bound entry (S39: an early Pause to a phone host), with no view.
+                // core's summary-bound entry (S39: an early Pause to a phone host), with no view,
+                // guarded by the summary that surface painted, never the latest (rule A).
                 if capture.is_none()
                     && let ScreenAction::Transport(press @ (Press::Next | Press::Play(_) | Press::Toggle)) = &action
-                    && let Some(summary) = self.shown_summary.clone().filter(|summary| summary.peer.device == device)
+                    && let Some(summary) = summary.and_then(|handle| self.summaries.get(handle)).cloned()
+                        .filter(|summary| summary.peer.device == device)
                 {
                     let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
                     return self.device.press_on_host_player(None, Some(&summary), *press, nonce, turn);
@@ -4258,7 +4386,7 @@ mod tests {
             phone.quiet_in_car();
             assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
             assert_eq!(host_actions(&phone.device, true, false)[0][0], 0, "nothing disabled in the car");
-            let view = phone.host_snapshot(300, &|_, _| true, &brief, "");
+            let view = phone.host_snapshot(300, &|_, _| true, &brief, "", None);
             assert_eq!(view["shown"], "nobody");
             assert_eq!(view["line"], "");
             assert_eq!(view["dim"], false);
@@ -4328,7 +4456,7 @@ mod tests {
             let mut phone = phone();
             phone.place_kinds = Some((LINE, [(DeviceId::new(2).unwrap(), DeviceKind::Pc)].into_iter().collect()));
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() }, "");
+            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() }, "", None);
             assert_eq!(view["host_name"], "Den");
             assert_eq!(view["line"], words::playing_on("Den"));
             let row = &view["playing_on"];

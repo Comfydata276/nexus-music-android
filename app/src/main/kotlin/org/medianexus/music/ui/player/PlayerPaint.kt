@@ -16,7 +16,9 @@ import org.medianexus.music.ui.shell.LocalUi
 
 internal fun paintedPlayer(queue: UpNext, host: HostUi?, snapshot: PhoneLink.Snapshot?, remote: Steered?): PlayerAim {
     if (oneHost) {
-        if (host?.another == true) return PlayerAim.Host(host.transportDevice, remote?.handle)
+        // Painted from core's summary (no Full shown): the press quotes that summary.
+        if (host?.another == true) return PlayerAim.Host(host.transportDevice, remote?.handle,
+            summary = snapshot?.summaryHandle?.takeIf { remote == null })
     } else if (snapshot != null && (snapshot.controlsRemote || snapshot.steering != null)) {
         return PlayerAim.Steered(snapshot.selectedRow, remote?.handle)
     }

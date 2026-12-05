@@ -99,6 +99,9 @@ internal class PhoneLink(
         /** The play button while [previewSong] is painted: what the player means to do, from its
          *  sound for that very version, else core's summary. */
         val previewPlaying get() = remotePlayWanted ?: summaryPlaying ?: false
+        /** The handle of core's summary painted as [previewSong]: a press on that painting
+         *  quotes it (rule A). */
+        val summaryHandle: Long? get() = wire.obj("remote_summary")?.takeIf { live }?.get("handle")?.jsonPrimitive?.longOrNull
         val steering get() = wire.text("steering")
         val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
         val route = LinkRouting.read(wire, live, remote?.handle)
@@ -649,6 +652,7 @@ internal class PhoneLink(
             when (aim) {
                 is PlayerAim.Host -> effect("host_control") {
                     aim.view?.let { put("view", it) }
+                    aim.summary?.let { put("summary", it) }
                     aim.device?.let { put("device", it) }
                     aim.list?.let { put("list", it) }
                     put("action", action())
@@ -665,16 +669,23 @@ internal class PhoneLink(
         return true
     }
 
-    /** Each press or choice of the person's that goes to the link, in order: a lapsed press's
-     *  page action never takes the place of a later one (P64 read round). */
+    /** Each press or device chosen that goes to the link, in order (rule D, with the app's
+     *  order of choices). */
     private val decisions = AtomicLong()
 
     private fun aimedTurn(
         deferred: Boolean = false, queueLookup: (() -> Unit)? = null, takingHere: Boolean = false,
         lapsed: (() -> Unit)? = null, event: () -> JsonElement,
     ) {
+        // Rule D: a lapsed press's page action acts only if the person has chosen nothing of
+        // any kind since the press: no later press or device chosen here (this order), and no
+        // song, list, pause or stop taking a place in the app's one order of choices. The press
+        // itself takes no place there (a held or refused press must not overtake a lookup).
         val decision = decisions.incrementAndGet()
-        val lapsed = lapsed?.let { instead -> { if (decisions.get() == decision) instead() } }
+        val choice = org.medianexus.music.playback.Choices.latest
+        val lapsed = lapsed?.let { instead -> {
+            if (decisions.get() == decision && org.medianexus.music.playback.Choices.stands(choice)) instead()
+        } }
         val current = door?.takeIf { wanted() }
         if (current == null) {
             speak(heldTransportWords(null))

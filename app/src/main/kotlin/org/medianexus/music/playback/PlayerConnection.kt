@@ -68,7 +68,9 @@ data class UpNext(
 internal sealed interface PlayerAim {
     data class Here(val queue: UpNext, val source: String? = null, val song: String? = null) : PlayerAim
     /** `list`: the source list a collection page painted as playing on that player (C48). */
-    data class Host(val device: JsonPrimitive?, val view: Long?, val list: String? = null) : PlayerAim
+    /** `summary`: the handle of core's summary the surface painted (no view), quoted by the
+     *  press as it was when the gesture began (P64 closing round, rule A). */
+    data class Host(val device: JsonPrimitive?, val view: Long?, val list: String? = null, val summary: Long? = null) : PlayerAim
     data class Steered(val row: Long?, val view: Long?, val list: String? = null) : PlayerAim
 }
 

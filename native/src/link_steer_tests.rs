@@ -530,7 +530,7 @@ fn an_app_transport_press_advances_the_held_deadline_before_routing() {
     assert_eq!(held.snapshot["host"]["shown"]["held"]["device"], rig.den.device.get());
 
     let device = rig.den.device.get();
-    let queued = rig.turn(10_298, Event::HostControl { list: None,
+    let queued = rig.turn(10_298, Event::HostControl { list: None, summary: None,
         view: None, device: Some(device),
         action: ScreenAction::QueueSongs { songs: vec!["east".into(), "west".into()], next: false },
     }, stopped(), &no_command, &|| None);
@@ -538,19 +538,19 @@ fn an_app_transport_press_advances_the_held_deadline_before_routing() {
     let lookup = serde_json::from_value(json!({"host_control": {"device": device, "action": {"check_queue": {"here": false}}}})).unwrap();
     let held_lookup = rig.turn(10_298, lookup, stopped(), &no_command, &|| None);
     assert!(held_lookup.effects.iter().any(|effect| effect["app_transport"] == "held"));
-    let local_lookup = rig.turn(10_298, Event::HostControl { list: None,
+    let local_lookup = rig.turn(10_298, Event::HostControl { list: None, summary: None,
         device: None, view: None, action: ScreenAction::CheckQueue { here: true },
     }, stopped(), &no_command, &|| None);
     assert!(local_lookup.effects.iter().any(|effect| effect["app_transport"] == "held"));
     assert!(sends(&queued).all(|frame| !matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
-    let press = || Event::HostControl { list: None, view: None, device: Some(device), action: ScreenAction::Transport(Press::Toggle) };
+    let press = || Event::HostControl { list: None, summary: None, view: None, device: Some(device), action: ScreenAction::Transport(Press::Toggle) };
     let before_expiry = rig.turn(10_299, press(), stopped(), &no_command, &|| None);
     let at_expiry = rig.turn(10_300, press(), stopped(), &no_command, &|| None);
     assert!(at_expiry.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED),
         "the old host's press is refused at the original deadline");
     assert!(before_expiry.effects.iter().any(|e| e["app_transport"] == "held"));
     assert!(!sends(&at_expiry).any(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
-    let local_after_expiry = rig.turn(10_300, Event::HostControl { list: None,
+    let local_after_expiry = rig.turn(10_300, Event::HostControl { list: None, summary: None,
         device: None, view: None, action: ScreenAction::CheckQueue { here: true },
     }, stopped(), &no_command, &|| None);
     assert!(local_after_expiry.effects.iter().any(|effect| effect["app_transport"] == "queue_lookup"));
@@ -590,7 +590,7 @@ fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
     rig.dispatch(PeerKind::Answer, second.nonce, second.number, den.payload().unwrap());
 
     let device = Some(rig.den.device.get());
-    let stale = rig.turn(5_325, Event::HostControl { list: None, view: Some(old), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
+    let stale = rig.turn(5_325, Event::HostControl { list: None, summary: None, view: Some(old), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
         stopped(), &no_command, &|| None);
     assert!(stale.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED));
     assert!(sends(&stale).all(|f| !matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { .. }, _)))));
@@ -599,7 +599,7 @@ fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
     let permitted = rig.turn(5_340, lookup, stopped(), &no_command, &|| None);
     assert!(permitted.effects.iter().any(|effect| effect["app_transport"] == "queue_lookup"));
     assert!(sends(&permitted).all(|f| !matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { .. }, _)))));
-    let seek = rig.turn(5_350, Event::HostControl { list: None, view: Some(current), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
+    let seek = rig.turn(5_350, Event::HostControl { list: None, summary: None, view: Some(current), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
         stopped(), &no_command, &|| None);
     assert!(sends(&seek).any(|f| matches!(LiveAsk::read(&f.payload),
         Some((LiveAsk::Do { command: Command::Seek { to: 45.0 }, .. }, _)))));
@@ -940,14 +940,14 @@ fn taking_music_here_cannot_ask_a_host_named_after_the_paint() {
         line: LINE,
         word: line::Word { n: 2, device: Some(annex), act: Act::new(78), away: false, car: false, seen: 0 },
     }));
-    let taken = rig.turn(250, Event::HostControl { list: None,
+    let taken = rig.turn(250, Event::HostControl { list: None, summary: None,
         device: Some(rig.den.device.get()), view: None, action: ScreenAction::TakeHere,
     }, stopped(), &no_command, &|| None);
     assert_eq!(taken.snapshot["host"]["shown"]["there"]["device"], annex.get());
     assert!(!rig.phone.device.play_here_pending(), "no pull may queue against Annex");
     assert!(taken.effects.iter().any(|effect| effect["say"] == words::STEERING_VIEW_CHANGED));
 
-    rig.turn(275, Event::HostControl { list: None, device: Some(annex.get()), view: None, action: ScreenAction::TakeHere },
+    rig.turn(275, Event::HostControl { list: None, summary: None, device: Some(annex.get()), view: None, action: ScreenAction::TakeHere },
         stopped(), &no_command, &|| None);
     assert!(rig.phone.device.play_here_pending(), "an aimed take still queues for its host");
 }
@@ -986,14 +986,14 @@ fn the_collection_lookup_can_start_while_the_same_hosts_full_is_refreshing() {
     let refresh = sends(&refused).find(|frame| matches!(LiveAsk::read(&frame.payload),
         Some((LiveAsk::Look(Want::Full), _)))).unwrap();
 
-    let check = rig.turn(700, Event::HostControl { list: None, device, view: Some(view), action: ScreenAction::CheckQueue { here: false } },
+    let check = rig.turn(700, Event::HostControl { list: None, summary: None, device, view: Some(view), action: ScreenAction::CheckQueue { here: false } },
         stopped(), &no_command, &|| None);
     assert!(check.effects.iter().any(|effect| effect["app_transport"] == "queue_lookup"),
         "the same host can be checked without fresh playback evidence: {:?}", check.effects);
     assert!(sends(&check).all(|frame| !matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
 
     rig.dispatch(PeerKind::Answer, refresh.nonce, refresh.number, den.payload().unwrap());
-    let add = rig.turn(750, Event::HostControl { list: None,
+    let add = rig.turn(750, Event::HostControl { list: None, summary: None,
         device, view: Some(view), action: ScreenAction::QueueSongs { songs: vec!["willow".into()], next: false },
     }, stopped(), &no_command, &|| None);
     assert!(sends(&add).any(|frame| matches!(LiveAsk::read(&frame.payload),
@@ -1461,6 +1461,7 @@ fn a_followed_hosts_next_song_is_painted_before_its_full_and_its_pause_is_taken(
     assert_eq!(out.snapshot["host"]["sound_words"], "Starting…");
     let pause = serde_json::from_value::<Event>(json!({"host_control": {
         "device": rig.den.device.get(), "action": {"transport": {"play": false}},
+        "summary": out.snapshot["remote_summary"]["handle"],
     }})).unwrap();
     let pressed = rig.turn(320, pause, stopped(), &no_command, &|| None);
     assert!(pressed.effects.iter().all(|effect| effect["say"] != words::STEERING_VIEW_CHANGED), "{:?}", pressed.effects);
@@ -1524,4 +1525,175 @@ fn a_waiting_press_is_shown_over_sound_measured_before_it_until_its_answer() {
     assert_eq!(settled.snapshot["remote"]["view"]["pending"], false, "{}", settled.snapshot["remote"]);
     assert_eq!(settled.snapshot["remote_facts"]["words"], "Playback stalled", "{}", settled.snapshot);
     assert_eq!(selected_row(&settled, row)["row"]["about"], "Playback stalled \u{b7} North Arcade");
+}
+
+// ---- P64 closing round: what a press quotes, how it ends, and one projection ----
+
+/// Den's state for a song after B ("Cedar Lane"), same queue, a newer generation.
+fn cedar(rig: &Rig, full: bool) -> LiveState {
+    let mut state = harbour(rig);
+    state.against = Against { at: At { generation: 3, minute: 1 }, queue_number: 10 };
+    state.title = "Cedar Lane".into();
+    if full {
+        state.full = Some(Full {
+            now: Some(Entry { id: "song-301".into(), title: "Cedar Lane".into(), duration: 200, ..Default::default() }),
+            volume: 0.8, ..Default::default()
+        });
+    }
+    state
+}
+
+fn cedar_facts(sample: u64) -> Value {
+    json!({"mask": 102, "sample": sample, "state_sample": sample, "song": "song-301", "sound": "starting",
+        "position_ms": 0, "list": {"kind": "album", "id": "al-harbour"}, "muted": false, "sound_notice": true})
+}
+
+/// The followed host painted from core's summary of B ("Harbour Road"); its summary's handle.
+fn followed_on_harbour() -> (Rig, Output, u64) {
+    let mut applied = facts(1, "playing", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, _) = followed_den(applied);
+    let b = harbour(&rig);
+    let mut notice = harbour_facts(true);
+    notice["mask"] = 102.into();
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([62; 16]), None, measured(&b, notice));
+    let out = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(out.snapshot["remote_preview"]["title"], "Harbour Road", "{}", out.snapshot);
+    let handle = out.snapshot["remote_summary"]["handle"].as_u64().expect("the painted summary's handle");
+    (rig, out, handle)
+}
+
+fn host_next(device: u64, summary: Option<u64>) -> Event {
+    serde_json::from_value(json!({"host_control": {"device": device, "action": {"transport": "next"}, "summary": summary}})).unwrap()
+}
+
+fn said(out: &Output) -> Vec<String> {
+    out.effects.iter().filter_map(|effect| effect["say"].as_str().map(str::to_owned)).collect()
+}
+
+fn nexts<'a>(outs: impl IntoIterator<Item = &'a Output>) -> usize {
+    outs.into_iter().flat_map(sends)
+        .filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Next, .. }, _)))).count()
+}
+
+/// Rule A: a Next begun on B and taken after the summary became C is guarded by B, the song
+/// that surface painted, not by the bridge's latest summary. When C's Full arrives the press
+/// is refused in words and nothing is skipped.
+#[test]
+fn a_press_quotes_the_summary_painted_when_its_gesture_began() {
+    let (mut rig, _, on_b) = followed_on_harbour();
+    let c = cedar(&rig, false);
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([64; 16]), None, measured(&c, cedar_facts(3)));
+    let moved = rig.turn(400, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(moved.snapshot["remote_preview"]["title"], "Cedar Lane", "{}", moved.snapshot);
+    assert_ne!(moved.snapshot["remote_summary"]["handle"].as_u64(), Some(on_b));
+    let den = rig.den.device.get();
+    let pressed = rig.turn(450, host_next(den, Some(on_b)), stopped(), &no_command, &|| None);
+    let tick = rig.turn(500, Event::Tick, stopped(), &no_command, &|| None);
+    let look = sends(&pressed).chain(sends(&tick))
+        .find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("the Full the press waits for: {:?} {:?}", pressed.effects, tick.effects));
+    rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&cedar(&rig, true), cedar_facts(4)));
+    let answered = rig.turn(600, Event::Ingress, stopped(), &no_command, &|| None);
+    let after = rig.turn(700, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&pressed, &tick, &answered, &after]), 0, "C was skipped: {:?}", answered.effects);
+    let words: Vec<String> = [&pressed, &tick, &answered, &after].into_iter().flat_map(said).collect();
+    assert!(words.iter().any(|w| w.contains("Den") && (w.contains("which song") || w.contains("changed"))), "{words:?}");
+    // A press that quotes nothing painted aims at nothing: it is refused, not filled in.
+    let bare = rig.turn(800, host_next(den, None), stopped(), &no_command, &|| None);
+    assert!(said(&bare).iter().any(|w| w == words::STEERING_VIEW_CHANGED), "{:?}", bare.effects);
+    assert_eq!(nexts([&bare]), 0);
+}
+
+/// Rule B: a summary-bound Next whose Full never comes expires in core unannounced; the phone
+/// says so in words, once. (Answered in time, it says nothing of the kind.)
+#[test]
+fn a_summary_bound_press_that_expires_unannounced_ends_in_words() {
+    let (mut rig, _, on_b) = followed_on_harbour();
+    let den = rig.den.device.get();
+    let mut outs = vec![rig.turn(450, host_next(den, Some(on_b)), stopped(), &no_command, &|| None)];
+    for at in [1_000, 6_000, 12_600, 20_000, 31_000, 44_000] {
+        outs.push(rig.turn(at, Event::Tick, stopped(), &no_command, &|| None));
+    }
+    assert_eq!(nexts(&outs), 0);
+    let words: Vec<String> = outs.iter().flat_map(said).collect();
+    let ended: Vec<_> = words.iter().filter(|w| w.starts_with("Next wasn\u{2019}t sent")).collect();
+    assert_eq!(ended.len(), 1, "{words:?}");
+    assert!(ended[0].contains("timed out"), "{ended:?}");
+}
+
+/// Rule C: one projection for every surface, one-host too. A Pause waiting on a slow answer
+/// is what the host's Devices row says, not the Buffering measured before it.
+#[test]
+fn a_followed_hosts_row_says_the_waiting_press_not_the_old_sound() {
+    let mut applied = facts(1, "buffering", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    assert_eq!(out.snapshot["host"]["sound_words"], "Buffering…", "{}", out.snapshot["host"]);
+    assert!(out.snapshot["host"]["playing_on"]["about"].as_str().unwrap_or_default().contains("Buffering"));
+    let view = out.snapshot["remote"]["handle"].as_u64();
+    let pause = serde_json::from_value::<Event>(json!({"host_control": {
+        "device": rig.den.device.get(), "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    for (at, event) in [(250, pause), (600, Event::Tick)] {
+        let waiting = rig.turn(at, event, stopped(), &no_command, &|| None);
+        let host = &waiting.snapshot["host"];
+        assert_eq!(waiting.snapshot["remote"]["view"]["pending"], true, "{}", waiting.snapshot["remote"]);
+        assert_eq!(waiting.snapshot["remote"]["view"]["player"]["playing"], false);
+        assert_eq!(host["sound_words"], "", "{host}");
+        assert_eq!(host["playing_on"]["about"], "Paused on North Arcade", "{host}");
+        assert!(!host["line"].as_str().unwrap_or_default().contains("Buffering"), "{host}");
+        assert_eq!(waiting.snapshot["remote_facts"]["words"], "");
+    }
+}
+
+/// P68 across a press: a real waiting Pause is held while the playback service is gone (the
+/// turns hand the bridge no player), its answer and the Full it owes arrive meanwhile, and a
+/// new service attaches. The press is settled once, nothing is applied to either port, and the
+/// resumed surface paints the answered player with its own words, not the old ones.
+#[test]
+fn a_waiting_press_is_settled_across_the_service_going_and_coming_back() {
+    let mut applied = facts(1, "buffering", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    let view = out.snapshot["remote"]["handle"].as_u64();
+    let den = rig.den.device.get();
+    let pause = serde_json::from_value::<Event>(json!({"host_control": {
+        "device": den, "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let pressed = rig.turn(250, pause, stopped(), &no_command, &|| None);
+    let ask = sends(&pressed).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))))
+        .expect("the Pause is sent");
+    // The service stops: no player is handed over (PhoneLink's empty player).
+    let gone = rig.turn(400, Event::Ingress, PlayerState::default(), &no_command, &|| None);
+    assert_eq!(gone.snapshot["remote"]["view"]["pending"], true, "the press is held: {}", gone.snapshot["remote"]);
+    rig.dispatch(PeerKind::Answer, ask.nonce, ask.number, LiveAnswer::Changed.payload().unwrap());
+    let answered = rig.turn(500, Event::Ingress, PlayerState::default(), &no_command, &|| None);
+    let mut outs = vec![answered];
+    let owed = sends(&outs[0]).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))));
+    if let Some(look) = owed {
+        let paused = live_state! {
+            speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 2 }, queue_number: 9 },
+            busy: false, playing: false, title: "North Arcade".into(), artist: "Fable".into(),
+            steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, false, false, false).full),
+            queue: None, can_start: None, intends: None, applied: None,
+        };
+        let mut facts = facts(2, "paused", "al-north");
+        facts["mask"] = 102.into();
+        rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&paused, facts));
+        outs.push(rig.turn(600, Event::Ingress, PlayerState::default(), &no_command, &|| None));
+    }
+    // A new service attaches with its own (stopped) player.
+    let resumed = rig.turn(900, Event::Ingress, stopped(), &no_command, &|| None);
+    let snapshot = &resumed.snapshot;
+    assert_eq!(snapshot["remote"]["view"]["pending"], false, "{}", snapshot["remote"]);
+    assert_eq!(snapshot["remote"]["view"]["player"]["playing"], false, "{}", snapshot["remote"]);
+    assert_eq!(snapshot["host"]["sound_words"], "", "{}", snapshot["host"]);
+    assert!(!snapshot["host"]["playing_on"]["about"].as_str().unwrap_or_default().contains("Buffering"), "{}", snapshot["host"]);
+    assert_ne!(snapshot["remote_summary"]["playing"], true, "{}", snapshot);
+    assert_eq!(snapshot["remote_facts"]["play_wanted"], false, "{}", snapshot["remote_facts"]);
+    outs.push(resumed);
+    let pauses = outs.iter().flat_map(sends)
+        .filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _)))).count();
+    assert_eq!(pauses, 0, "the press was sent again");
 }

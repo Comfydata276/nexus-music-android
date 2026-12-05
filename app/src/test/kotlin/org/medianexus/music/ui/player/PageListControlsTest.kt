@@ -24,7 +24,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.graph
+import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.ui.link.HostUi
 import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.playback.PlayingFrom
 import org.medianexus.music.ui.shell.Navigator
@@ -71,9 +73,16 @@ class PageListControlsTest {
         }
     }
 
-    private class Turns {
+    private class Turns(routed: Boolean = false) {
         val events = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
+        val starts = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
         @Volatile var hold: CountDownLatch? = null
+        /** A snapshot whose route sends a start from the app to the steered player (steer row
+         *  1), so a song started from a page goes to the link as it does in use. */
+        private val idle = if (!routed) JsonObject(emptyMap()) else Json.parseToJsonElement("""{"effects":[],"snapshot":{
+            "routing":{"steering":true},"route_handle":3,"route_target":1,"controls_remote":true,"steering":"Den",
+            "selected":{"device":8,"place":"den","line":{"account_generation":1,"line_generation":2}},"selected_row":1,
+            "route_actions":[[1,1,1,1,1,2,4,1,1,1,1,1,1,1,1]]}}""").jsonObject
         val reply: (JsonObject, Any) -> JsonObject = { input, _ ->
             val event = input["event"] as? JsonObject
             if (event != null && ("steer_control" in event || "host_control" in event)) {
@@ -82,7 +91,10 @@ class PageListControlsTest {
                 buildJsonObject {
                     put("effects", JsonArray(listOf(buildJsonObject { put("app_transport", "list_lapsed") })))
                 }
-            } else JsonObject(emptyMap())
+            } else {
+                if (event != null && "play" in event) starts.add(event)
+                idle
+            }
         }
     }
 
@@ -159,6 +171,70 @@ class PageListControlsTest {
             repeat(10) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
             assertEquals(1, instead)
             assertFalse(turns.events.isNotEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /** P64 closing round, rule D: the person's latest choice wins whatever kind it was. A
+     *  lapsed page Pause waiting in the link does not act over a song started meanwhile from
+     *  the phone's own page (a real start through the player connection, not a link press). */
+    @Test
+    @Config(application = App::class)
+    fun aLapsedPagePressNeverTakesThePlaceOfALaterSongStart() {
+        val app = RuntimeEnvironment.getApplication()
+        val ui = Ui(app.graph, Navigator.fresh())
+        val turns = Turns(routed = true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            ui.player.phoneLink = opened(turns, scope)
+            ui.player.phoneLink?.wake()
+            until("the route is painted") { ui.player.phoneLink?.startTarget() != null }
+            var instead = 0
+            turns.hold = CountDownLatch(1)
+            ui.player.playPause(PlayerAim.Steered(1, 11, north), wasPlaying = true) { instead++ }
+            checkNotNull(turns.events.poll(5, TimeUnit.SECONDS))
+            // A song of album C chosen on its page while the Pause is still being taken.
+            ui.player.play(listOf(Song(id = "song-c1", title = "Cedar One")), 0, "Album C", "album:al-c")
+            turns.hold?.countDown()
+            val started = checkNotNull(turns.starts.poll(5, TimeUnit.SECONDS)) { "the song start reached the link" }
+            assertEquals(JsonPrimitive("album:al-c"), started.getValue("play").jsonObject["list"])
+            repeat(30) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
+            assertEquals("the lapsed Pause's page action ran over the later song start", 0, instead)
+        } finally {
+            ui.player.phoneLink = null
+            scope.cancel()
+        }
+    }
+
+    /** P64 closing round, rule A: a press on a player painted from core's summary quotes that
+     *  summary's handle, as the surface painted it, to the link. */
+    @Test
+    fun aPressOnAPaintedSummaryQuotesThatSummary() {
+        val turns = Turns()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val snapshot = PhoneLink.Snapshot(Json.parseToJsonElement("""{
+                "remote_preview": {"title": "Harbour Road", "artist": "Fable"},
+                "remote_summary": {"handle": 17, "playing": true}
+            }""").jsonObject)
+            assertEquals(17L, snapshot.summaryHandle)
+            val host = HostUi(HostUi.Shown.THERE, hostName = "Den", transportDevice = JsonPrimitive(8))
+            val aim = paintedPlayer(org.medianexus.music.playback.UpNext(), host, snapshot, null)
+            if (org.medianexus.music.ui.link.oneHost) {
+                assertEquals(17L, (aim as PlayerAim.Host).summary)
+                // With a Full painted, the press quotes its view instead.
+                val full = snapshot.copy(wire = JsonObject(snapshot.wire + ("remote" to Json.parseToJsonElement(
+                    """{"handle": 4, "view": {"against": {"queue_number": 9}, "player": {"playing": true, "full": {"now": {"id": "s", "title": "S"}}}}}""",
+                ))))
+                val viewAim = paintedPlayer(org.medianexus.music.playback.UpNext(), host, full, full.remote) as PlayerAim.Host
+                assertNull(viewAim.summary)
+            }
+            val link = opened(turns, scope)
+            link.control(JsonPrimitive("next"), PlayerAim.Host(JsonPrimitive(8), null, summary = 17))
+            val sent = checkNotNull(turns.events.poll(5, TimeUnit.SECONDS)).getValue("host_control").jsonObject
+            assertEquals(JsonPrimitive(17), sent["summary"])
+            assertNull(sent["view"])
         } finally {
             scope.cancel()
         }
