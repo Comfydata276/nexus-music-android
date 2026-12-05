@@ -64,6 +64,8 @@ class PressWhileAwayTest {
             player, exo, revision = { 0 }, ready = { true }, canStart = { canStart }, canSetVolume = { false },
             volume = { 1.0 }, setVolume = { false }, changed = {}, markQueue = { _, _ -> null }, acceptedMark = {},
             choice = { _, run -> run() }, oneHost = true,
+            // (The service names whose queue it holds: a queue is always loaded under an account.)
+            person = { "fixture-person" },
         )
         exo.addListener(object : androidx.media3.common.Player.Listener {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = side.playerChanged()

@@ -62,6 +62,8 @@ class OneHostRuleTest {
         player, exo, revision = { 0 }, ready = { true }, canStart = { true }, canSetVolume = { false },
         volume = { 1.0 }, setVolume = { false }, changed = {}, markQueue = { _, _ -> null }, acceptedMark = {},
         choice = { _, run -> run() }, oneHost = true,
+        // (The service names whose queue it holds: a queue is always loaded under an account.)
+        person = { "fixture-person" },
     )
     private val songs = List(4) { Song(id = "rule$it", title = "Rule $it") }
     private val others = List(3) { Song(id = "other$it", title = "Other $it") }

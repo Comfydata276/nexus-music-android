@@ -1362,12 +1362,16 @@ internal class PhoneLink(
     /**
      * P64 audit, MUST 4: the capture's wire for the signed-in account only, stamped with that
      * account's generation (the number its lines carry), so the bridge uses it only on that
-     * account's line; null when the queue captured is another person's. A capture of nobody's
-     * queue (nothing loaded for an account) is told as it is. Before the bridge has an account
-     * session (no line can be that account's yet), an account's queue is told stamped with a
-     * generation no line carries: the device's own rules read it, no line is told it.
+     * account's line; null when the queue captured is another person's. Only an empty player
+     * is nobody's: it is told as it is, stamped for the account signed in (a blank player for
+     * its lines until its own queue is captured). A queue with nobody's name on it (an account
+     * retired, its queue not yet cleared: ruling 4 of the round-2 witness) is null, never
+     * given another account's number. Before the bridge has an account session (no line can
+     * be that account's yet), an account's queue is told stamped with a generation no line
+     * carries: the device's own rules read it, no line is told it.
      */
     private fun forAccount(capture: LinkSide.Capture, now: Long): JsonObject? {
+        if (capture.person == null && capture.holds) return null
         val scope = refusalScope
         if (scope != null && capture.person != null && capture.person != scope.person) return null
         val wire = capture.wire(now)

@@ -500,6 +500,7 @@ internal class LinkSide(
             // (Told, never compared before a command: a mute is no reason to refuse one.)
             muted = muted(),
             person = person(),
+            holds = !queue.isEmpty || queue.context.isNotEmpty() || queue.playingSource.isNotEmpty(),
         ).holdExpiredPosition(steered).also { if (!oneHost) steered = it }
     }
 
@@ -735,6 +736,10 @@ internal class LinkSide(
         val muted: Boolean? = null,
         /** Whose queue this is (the Nexus person the service played it for; null: nobody's). */
         val person: String? = null,
+        /** Ruling 4 (round 2): the player holds a queue (an entry, rows, a list or its name).
+         *  One held with nobody's name on it (the account retired, its queue not yet cleared)
+         *  is never told under any account. */
+        val holds: Boolean = true,
     ) {
         fun holdExpiredPosition(previous: Capture?): Capture {
             val sample = steer ?: return this
