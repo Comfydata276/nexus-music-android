@@ -2422,7 +2422,9 @@ mod tests {
     #[test]
     fn phone_offers_steps_and_sends_a_notch_after_confirmation() {
         let mut link = WaitingPhone::new();
-        assert_eq!(link.first_full_offer, Some(17));
+        // The steer offer: volume and steps, and since C48 the four player facts (119). A peer
+        // that confirms only the volume bits (17) still gets the notch.
+        assert_eq!(link.first_full_offer, Some(119));
         let mut full: Value = serde_json::from_slice(link.full.payload.bytes()).unwrap();
         full["applied"] = json!({"mask": 17, "sample": 1});
         full["full"]["volume"] = json!(0.8);
