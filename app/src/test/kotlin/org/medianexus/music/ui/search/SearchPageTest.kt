@@ -1,0 +1,538 @@
+package org.medianexus.music.ui.search
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.BroadcastFrameClock
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.neverEqualPolicy
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusManager
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextRange
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.annotation.DelicateCoilApi
+import coil3.fetch.FetchResult
+import coil3.fetch.Fetcher
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.android.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.App
+import org.medianexus.music.R
+import org.medianexus.music.Reach
+import org.medianexus.music.core.ArtistOffer
+import org.medianexus.music.core.Offer
+import org.medianexus.music.core.Outside
+import org.medianexus.music.core.SongOffer
+import org.medianexus.music.downloads.Active
+import org.medianexus.music.downloads.DownloadsState
+import org.medianexus.music.downloads.SongState
+import org.medianexus.music.net.Album
+import org.medianexus.music.net.Artist
+import org.medianexus.music.net.Found
+import org.medianexus.music.net.Song
+import org.medianexus.music.ui.downloads.DownloadMarks
+import org.medianexus.music.ui.parts.CoverArt
+import org.medianexus.music.ui.requests.OutsideSearch
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = App::class, qualifiers = "w360dp-h680dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@OptIn(DelicateCoilApi::class)
+class SearchPageTest {
+    private val app get() = RuntimeEnvironment.getApplication() as App
+    private val oldSong = Song(id = "a", title = "WWWWWWWWWWWW")
+    private val newSong = Song(id = "b", title = "B")
+
+    @Test
+    fun theHeldAnswerIsNotDrawnAndCannotTakeATapPressOrSwipe() = screen { window ->
+        window.find(oldSong.title)
+        val row = window.node(oldSong.title).boundsInRoot
+        val target = row.center
+        // Both titles begin at the same place. Only A reaches this part of its row.
+        val oldTitle = Rect(row.left + 122, row.top + 6, row.left + 186, row.top + 32)
+        assertTrue("the bitmap probe can see A's title", window.litPixels(oldTitle) > 0)
+        assertTrue("Android exposes the visible answer", window.accessible(oldSong.title))
+        val before = window.ui.player.queue.value
+        val playing = window.ui.player.song.value
+        val stale = linkedSetOf<String>()
+        fun observeFrame(phase: String) {
+            if (window.accessible(oldSong.title)) stale += "A was accessible during $phase"
+            if (window.litPixels(oldTitle) != 0) stale += "A was drawn during $phase"
+        }
+        val pressed = window.down(target)
+        window.edit("b")
+        window.until("B is waiting for its answer") { window.waitingForB.isCompleted }
+
+        repeat(3) { window.frame(16); observeFrame("loading") }
+        window.frame(600)
+        window.up(pressed, target)
+        window.tap(target)
+        assertNull(window.ui.menu)
+        assertFalse(window.nodes().any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.has(oldSong.title) })
+        assertEquals(before, window.ui.player.queue.value)
+        assertEquals(playing, window.ui.player.song.value)
+        assertTrue(window.played.isEmpty())
+
+        window.edit("a")
+        window.find(oldSong.title)
+        val origin = Offset(row.left + 85, target.y)
+        val swipe = window.down(origin)
+        window.move(swipe, origin + Offset(32f, 0f))
+        window.edit("b")
+        window.frame(32)
+        val hapticsBefore = window.haptics.size
+        window.move(swipe, origin + Offset(200f, 0f))
+        window.up(swipe, origin + Offset(200f, 0f))
+        observeFrame("loading after the swipe")
+        assertNull(window.ui.menu)
+        assertEquals(before, window.ui.player.queue.value)
+        assertEquals(playing, window.ui.player.song.value)
+        assertTrue(window.played.isEmpty())
+
+        window.release.complete(Found(songs = listOf(newSong)))
+        repeat(6) {
+            window.frame(16)
+            observeFrame("reveal")
+        }
+        window.find(newSong.title)
+        window.tap(window.node(newSong.title).boundsInRoot.center)
+        assertEquals(listOf(newSong.id), window.played)
+        assertTrue(stale.joinToString(), stale.isEmpty())
+        assertEquals("the old swipe reached its haptic threshold while hidden", hapticsBefore, window.haptics.size)
+    }
+
+    @Test
+    fun tabVisitsOnlyVisibleControlsWhileTheNewAnswerIsHeld() = screen { window ->
+        window.find(oldSong.title)
+        window.focusField()
+        window.edit("b")
+        window.until("B is held") { window.waitingForB.isCompleted }
+        val visited = mutableSetOf<String>()
+        repeat(10) {
+            val handled = window.tab()
+            val focused = window.nodes().filter { it.config.getOrNull(SemanticsProperties.Focused) == true }
+            assertFalse("Tab focused the hidden result subtree", focused.any { it.has(oldSong.title) || it.boundsInRoot.isEmpty })
+            assertTrue("Tab lost visible focus (handled $handled)", focused.isNotEmpty())
+            for (node in focused) {
+                visited += node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            }
+        }
+        assertTrue("Tab should reach the chips, visited $visited", app.getString(R.string.songs) in visited)
+    }
+
+    @Test
+    fun changingChipsWhileHeldDoesNotStartArtworkForTheOldAnswer() = screen(oldSong.copy(coverArt = "cover-a"), keepFirstWaiting = true) { window ->
+        window.chooseChip(app.getString(R.string.playlists))
+        window.firstMayAnswer.complete(Unit)
+        window.until("A arrived under Playlists") { window.model.state.value.results?.query == "a" }
+        window.frame(100)
+        assertTrue(window.covers.isEmpty())
+        window.edit("b")
+        window.until("B is held") { window.waitingForB.isCompleted }
+        window.chooseChip(app.getString(R.string.songs))
+        repeat(12) { window.frame(16); Thread.sleep(5) }
+        assertTrue("the hidden answer requested artwork: ${window.covers}", window.covers.isEmpty())
+    }
+
+    @Test
+    fun hidingTheAnswerCancelsItsArtworkRequest() = screen(oldSong.copy(coverArt = "cover-a")) { window ->
+        window.until("A's cover request is in flight") { "cover-a" in window.covers }
+        window.edit("b")
+        window.until("hiding A cancelled its Coil fetch") { "cover-a" in window.cancelledCovers }
+    }
+
+    @Test
+    fun anOutsideAlbumShelfStartsAtItsFirstCardForTheNextAnswer() = screen(outside = true) { window ->
+        window.find("Album a 1")
+        val row = window.node("Album a 2").boundsInRoot
+        val start = Offset(270f, row.top + 32)
+        val drag = window.down(start)
+        for (x in 245 downTo 30 step 25) window.move(drag, Offset(x.toFloat(), start.y))
+        window.up(drag, Offset(30f, start.y))
+        window.until("A's shelf moved its first card out of the viewport") { !window.visible("Album a 1") }
+        window.edit("b")
+        window.until("B is held") { window.waitingForB.isCompleted }
+        window.outside.value = look("b")
+        window.release.complete(Found())
+        window.until("a shelf for B is visible") { (1..12).any { window.visible("Album b $it") } }
+        assertTrue("B inherited A's horizontal position", window.visible("Album b 1"))
+    }
+
+    @Test
+    fun anOffscreenShelfCannotRestoreItsPositionIntoTheNextAnswer() = screen(
+        outside = true, firstAnswer = filled("a"),
+    ) { window ->
+        window.outside.value = look("a", padded = true)
+        window.find("a library song 1")
+        window.scrollVertically(2400f)
+        window.find("Album a 1")
+        window.scrollShelf("Album a 2")
+        window.until("A's shelf has scrolled past its first card") { !window.visible("Album a 1") }
+
+        window.scrollVertically(-2400f)
+        window.until("A's outside shelf has left composition") {
+            window.visible("a library song 1") &&
+                window.nodes().none { node -> (1..12).any { node.has("Album a $it") } }
+        }
+        window.edit("b")
+        window.until("B is held while its shelf is offscreen") { window.waitingForB.isCompleted }
+        window.outside.value = look("b", padded = true)
+        window.release.complete(filled("b"))
+        window.find("b library song 1")
+        window.scrollVertically(2400f)
+        window.until("B's outside shelf is visible") { (1..12).any { window.visible("Album b $it") } }
+        assertTrue("B's shelf restored the scrolled-off shelf from A", window.visible("Album b 1"))
+    }
+
+    @Test
+    fun progressDoesNotReachAHiddenRowAndTheRevealedRowReadsItsOwnMark() = screen(
+        withDownloadMarks = true,
+    ) { window ->
+        window.publishProgress(0.2f, 0.3f)
+        window.until("the visible A row has its download progress") { window.progress(oldSong.title) == 0.2f }
+        assertTrue("the mark probe observes the visible result", window.markReads > 0)
+        window.edit("b")
+        window.until("B is held and A is hidden") { window.waitingForB.isCompleted && !window.accessible(oldSong.title) }
+        repeat(3) { window.frame(16) }
+        window.publishProgress(0.5f, 0.8f)
+        repeat(8) { window.frame(16) }
+        val hiddenReads = window.markReads
+
+        window.release.complete(Found(songs = listOf(newSong)))
+        window.until("B's first visible frame has its latest download mark") {
+            if (!window.visible(newSong.title)) false else {
+                assertEquals(0.8f, window.progress(newSong.title) ?: -1f, 0f)
+                true
+            }
+        }
+        assertEquals("A read download progress while hidden", 0, hiddenReads)
+    }
+
+    private fun filled(query: String) = Found(
+        songs = (1..4).map { Song(id = "$query-library-song-$it", title = "$query library song $it") },
+        albums = (1..6).map { Album(id = "$query-library-album-$it", name = "$query library album $it") },
+        artists = (1..6).map { Artist(id = "$query-library-artist-$it", name = "$query library artist $it") },
+        artistFirst = false,
+    )
+
+    private fun look(query: String, padded: Boolean = false) = OutsideSearch.State(
+        query,
+        Outside(
+            albums = (1..12).map { Offer("album-$query-$it", "artist", "Album $query $it", "Performer") },
+            artists = if (padded) (1..6).map { ArtistOffer("outside-$query-$it", "Outside artist $query $it") } else emptyList(),
+            songs = if (padded) (1..4).map { SongOffer(title = "Outside song $query $it") to false } else emptyList(),
+        ),
+        done = true,
+    )
+
+    private fun screen(
+        song: Song? = oldSong,
+        outside: Boolean = false,
+        keepFirstWaiting: Boolean = false,
+        firstAnswer: Found? = null,
+        withDownloadMarks: Boolean = false,
+        check: (Window) -> Unit,
+    ) {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks)
+        try {
+            window.frame(150)
+            check(window)
+        } finally {
+            controller.pause().stop().destroy()
+            window.close()
+            shadowOf(Looper.getMainLooper()).idle()
+            window.loader.shutdown()
+            SingletonImageLoader.reset()
+        }
+    }
+
+    private inner class Window(
+        val activity: ComponentActivity, song: Song?, hasOutside: Boolean, keepFirstWaiting: Boolean,
+        firstAnswer: Found?, withDownloadMarks: Boolean,
+    ) {
+        val ui = Ui(app.graph, Navigator.fresh())
+        val played = arrayListOf<String>()
+        val haptics = arrayListOf<HapticFeedbackType>()
+        val covers = CopyOnWriteArrayList<String>()
+        val cancelledCovers = CopyOnWriteArrayList<String>()
+        val firstMayAnswer = CompletableDeferred<Unit>().apply { if (!keepFirstWaiting) complete(Unit) }
+        val waitingForB = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Found>()
+        val outside = MutableStateFlow(if (hasOutside) look("a") else OutsideSearch.State())
+        val model = SearchModel(null, search = {
+            if (it == "b") {
+                waitingForB.complete(Unit)
+                release.await()
+            } else {
+                firstMayAnswer.await()
+                firstAnswer ?: Found(songs = if (hasOutside) emptyList() else listOfNotNull(song))
+            }
+        }, waitMillis = 0)
+        private val downloads = mutableStateOf(DownloadsState(), neverEqualPolicy())
+        private val downloadMarks = if (withDownloadMarks) DownloadMarks(downloads, mutableStateOf(Reach())) { true } else null
+        var markReads = 0
+            private set
+
+        fun publishProgress(a: Float, b: Float) {
+            downloads.value = DownloadsState(active = object : AbstractList<Active>() {
+                private val rows = listOf(Active(oldSong, SongState.Fetching(a)), Active(newSong, SongState.Fetching(b)))
+                override val size get() = rows.size
+                override fun get(index: Int): Active {
+                    markReads++
+                    return rows[index]
+                }
+            })
+            markReads = 0
+        }
+
+        private lateinit var focus: FocusManager
+        private val mode = mutableStateOf(InputMode.Touch)
+        private val inputMode = object : InputModeManager {
+            override val inputMode get() = mode.value
+
+            override fun requestInputMode(inputMode: InputMode): Boolean {
+                mode.value = inputMode
+                return true
+            }
+        }
+        private val field = TextFieldState("a")
+        // The suite reuses Android/Compose static state. Give each window a fresh
+        // main-looper dispatcher and advance its own recomposer as we draw the frames.
+        private val frameClock = BroadcastFrameClock()
+        private val rendering = CoroutineScope(SupervisorJob() + Handler(Looper.getMainLooper()).asCoroutineDispatcher().immediate + frameClock)
+        private val recomposer = Recomposer(rendering.coroutineContext)
+        private var clock = SystemClock.uptimeMillis()
+        val loader = ImageLoader.Builder(activity).diskCache(null).components {
+            add(Fetcher.Factory<CoverArt> { art, _, _ ->
+                object : Fetcher {
+                    override suspend fun fetch(): FetchResult? {
+                        covers += art.id
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            cancelledCovers += art.id
+                        }
+                    }
+                }
+            })
+        }.build()
+        private val root: View
+            get() = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+        private var pixels: Bitmap? = null
+
+        init {
+            SingletonImageLoader.setUnsafe(loader)
+            rendering.launch { recomposer.runRecomposeAndApplyChanges() }
+            val compose = ComposeView(activity)
+            compose.setParentCompositionContext(recomposer)
+            activity.setContentView(compose)
+            compose.setContent {
+                focus = LocalFocusManager.current
+                val haptic = object : HapticFeedback {
+                    override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                        haptics += hapticFeedbackType
+                    }
+                }
+                CompositionLocalProvider(LocalUi provides ui, LocalHapticFeedback provides haptic, LocalInputModeManager provides inputMode) {
+                    NexusTheme(THEMES[0]) {
+                        Box(Modifier.fillMaxSize().background(Color.Black)) {
+                            SearchPage(model, field, outside.takeIf { hasOutside }, downloadMarks) { _, picked -> played += picked.id }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun frame(ms: Long = 50) {
+            val looper = shadowOf(Looper.getMainLooper())
+            looper.idleFor(ms, TimeUnit.MILLISECONDS)
+            Snapshot.sendApplyNotifications()
+            frameClock.sendFrame(SystemClock.uptimeMillis() * 1_000_000L)
+            looper.idle()
+            if (root.width <= 0 || root.height <= 0) return
+            val image = pixels ?: Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { pixels = it }
+            image.eraseColor(android.graphics.Color.BLACK)
+            root.draw(Canvas(image))
+        }
+
+        fun close() {
+            recomposer.cancel()
+            rendering.cancel()
+            pixels?.recycle()
+        }
+
+        fun until(description: String, check: () -> Boolean) {
+            val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            do {
+                frame(16)
+                if (check()) return
+                Thread.sleep(5)
+            } while (System.nanoTime() < limit)
+            assertTrue("$description (model ${model.state.value}; texts ${nodes().mapNotNull { it.config.getOrNull(SemanticsProperties.Text) }})", check())
+        }
+
+        private fun owner(view: View): ViewRootForTest? = when (view) {
+            is ViewRootForTest -> view
+            is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { owner(view.getChildAt(it)) }
+            else -> null
+        }
+
+        fun nodes(): List<SemanticsNode> {
+            fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+            return owner(root)?.semanticsOwner?.rootSemanticsNode?.let(::descendants).orEmpty()
+        }
+
+        fun visible(text: String): Boolean = nodes().any { it.has(text) && !it.boundsInRoot.isEmpty }
+        fun accessible(text: String): Boolean {
+            val provider = (owner(root) as? View)?.accessibilityNodeProvider ?: return false
+            return nodes().filter { it.has(text) }.any { node -> provider.createAccessibilityNodeInfo(node.id)?.isVisibleToUser == true }
+        }
+
+        fun find(text: String) = until("visible: $text") { visible(text) }
+
+        fun node(text: String) = nodes().first { it.has(text) && !it.boundsInRoot.isEmpty }
+
+        fun edit(text: String) {
+            field.edit { replace(0, length, text); selection = TextRange(text.length) }
+        }
+
+        private fun touch(action: Int, down: Long, at: Offset) {
+            clock = maxOf(clock + 10, SystemClock.uptimeMillis())
+            val event = MotionEvent.obtain(down, clock, action, at.x, at.y, 0)
+            root.dispatchTouchEvent(event)
+            event.recycle()
+            frame(16)
+        }
+
+        fun down(at: Offset): Long = maxOf(clock + 1, SystemClock.uptimeMillis()).also { touch(MotionEvent.ACTION_DOWN, it, at) }
+        fun move(down: Long, at: Offset) = touch(MotionEvent.ACTION_MOVE, down, at)
+        fun up(down: Long, at: Offset) = touch(MotionEvent.ACTION_UP, down, at)
+        fun tap(at: Offset) = up(down(at), at)
+        fun scrollShelf(card: String) {
+            fun contains(node: SemanticsNode): Boolean = node.has(card) || node.children.any(::contains)
+            val shelf = nodes().first {
+                it.config.contains(SemanticsProperties.HorizontalScrollAxisRange) && contains(it)
+            }
+            scroll(shelf, 500f, 0f)
+        }
+
+        fun scrollVertically(by: Float) {
+            val list = nodes().first { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+            scroll(list, 0f, by)
+        }
+
+        private fun scroll(node: SemanticsNode, x: Float, y: Float) {
+            assertTrue(checkNotNull(node.config.getOrNull(SemanticsActions.ScrollBy)?.action)(x, y))
+            repeat(30) { frame(16) }
+        }
+
+        fun progress(title: String): Float? = nodes().firstOrNull {
+            it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().contains(
+                app.getString(R.string.downloading_named, title),
+            )
+        }?.config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)?.current
+
+        fun chooseChip(label: String) {
+            find(label)
+            val chip = nodes().first { it.has(label) && it.config.contains(SemanticsProperties.Selected) }
+            assertTrue(checkNotNull(chip.config.getOrNull(SemanticsActions.OnClick)?.action)())
+            frame()
+            assertTrue("the $label chip is selected", nodes().any {
+                it.has(label) && it.config.getOrNull(SemanticsProperties.Selected) == true
+            })
+        }
+
+        fun focusField() {
+            // A direct View dispatch bypasses Android's switch out of touch mode.
+            mode.value = InputMode.Keyboard
+            frame()
+            val host = owner(root) as View
+            assertTrue("the Compose view takes Android window focus", host.requestFocus())
+            val field = nodes().first { it.config.contains(SemanticsActions.SetText) }
+            assertTrue(checkNotNull(field.config.getOrNull(SemanticsActions.RequestFocus)?.action)())
+            frame()
+        }
+
+        fun tab(): Boolean {
+            val host = owner(root) as View
+            val handled = host.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))
+            // Dispatching directly to a View does not run Android's post-IME focus
+            // stage. An unhandled hardware Tab goes through the same sequential search.
+            if (!handled) focus.moveFocus(FocusDirection.Next)
+            host.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_TAB))
+            frame(16)
+            return handled
+        }
+
+        fun litPixels(area: Rect): Int {
+            val image = checkNotNull(pixels)
+            var count = 0
+            for (x in area.left.toInt() until area.right.toInt()) {
+                for (y in area.top.toInt() until area.bottom.toInt()) {
+                    if (android.graphics.Color.red(image.getPixel(x, y)) >= 160) count++
+                }
+            }
+            return count
+        }
+    }
+
+    private fun SemanticsNode.has(text: String): Boolean =
+        config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text }
+}

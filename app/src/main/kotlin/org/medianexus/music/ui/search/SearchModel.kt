@@ -19,7 +19,10 @@ import org.medianexus.music.library.SearchRank
 
 /** What was found, and the words it was found for: the two go together everywhere (what is
  *  shown, and what tapping a song plays), so results are never shown under other words. */
-data class Results(val query: String, val found: Found)
+data class Results(val query: String, val found: Found) {
+    /** A saveable key for horizontal positions belonging to this displayed answer. */
+    internal val shelfKey: String = java.util.UUID.randomUUID().toString()
+}
 
 /** A search that failed, and the words it was for. */
 data class Failure(val query: String, val error: ApiError)
@@ -43,6 +46,11 @@ data class SearchState(
      *  moment: until the search has caught up with the box (a keystroke ago), the rows of
      *  the words before are not shown, nor tappable. */
     fun resultsFor(typed: String): Results? = results?.takeIf { it.query == query && it.query == typed.trim() }
+
+    /** A gesture can finish after the list was hidden or a replacement answer arrived.
+     * An identical refresh may be conflated by Compose. Its rows still name the same answer. */
+    internal fun accepts(drawn: Results?, typed: CharSequence): Boolean =
+        drawn != null && resultsFor(typed.toString()) == drawn
 }
 
 /**

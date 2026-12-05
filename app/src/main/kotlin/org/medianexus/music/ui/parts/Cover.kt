@@ -67,12 +67,6 @@ fun Cover(
 ) {
     val useCellSize = !large && !web && cover.isNotEmpty()
     var cellPixels by remember { mutableIntStateOf(0) }
-    val displayedPixels = if (useCellSize) cellPixels else 0
-    val requestedSize = when {
-        !useCellSize -> CoverStore.SIZE
-        displayedPixels == 0 -> 0
-        else -> CoverStore.sizeFor(displayedPixels, round = shape == CoverShape.ROUND)
-    }
     val measure = if (useCellSize) Modifier.onSizeChanged { bounds ->
         cellPixels = maxOf(bounds.width, bounds.height)
     } else Modifier
@@ -80,6 +74,14 @@ fun Cover(
         modifier.then(measure).clip(shapeOf(shape)).background(Theme.colors.raised),
         contentAlignment = Alignment.Center,
     ) {
+        // Removing the painters also releases Coil's calls and the retry subscription.
+        if (!LocalContentShown.current.value) return@Box
+        val displayedPixels = if (useCellSize) cellPixels else 0
+        val requestedSize = when {
+            !useCellSize -> CoverStore.SIZE
+            displayedPixels == 0 -> 0
+            else -> CoverStore.sizeFor(displayedPixels, round = shape == CoverShape.ROUND)
+        }
         var shown by remember(cover) { mutableStateOf(false) }
         var lastPainter by remember(cover) { mutableStateOf<Painter?>(null) }
         // Now Playing's large copy, once it has drawn: the usual one was only standing in

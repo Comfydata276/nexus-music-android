@@ -17,16 +17,23 @@ internal data class SavedPlaylistRemoval(
     val playlist: String,
     val files: Map<String, String>,
     val covers: Set<String>,
+    val ids: Set<String> = files.keys,
+    val singles: Set<String> = emptySet(),
+    val registered: Boolean = true,
+    val compact: Boolean = true,
 ) {
     private fun belongsTo(key: String): Boolean =
-        account == key && playlist.startsWith("playlist:") && playlist.length > "playlist:".length &&
-            files.isNotEmpty() && files.all { (id, name) ->
+        account == key &&
+            (playlist == "liked" || playlist.startsWith("playlist:") && playlist.length > "playlist:".length ||
+                playlist.startsWith("album:") && playlist.length > "album:".length) &&
+            (registered && singles.isEmpty() || !registered && playlist.startsWith("album:")) &&
+            files.all { (id, name) ->
                 val stem = SongFetch.stem(id)
-                stem.isNotEmpty() && name.startsWith("$stem.") && File(name).name == name
+                id in ids && stem.isNotEmpty() && name.startsWith("$stem.") && File(name).name == name
             }
 
     fun record(dir: File) {
-        if (!belongsTo(account)) throw IOException("Invalid saved playlist selection")
+        if (!belongsTo(account)) throw IOException("Invalid download group selection")
         writeAtomically(File(dir, NAME), json.encodeToString(serializer(), this).toByteArray(), durable = true)
     }
 

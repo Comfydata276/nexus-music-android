@@ -10,18 +10,34 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
 import androidx.lifecycle.repeatOnLifecycle
@@ -32,18 +48,22 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.medianexus.music.R
 import org.medianexus.music.ui.menu.startRadio
 import org.medianexus.music.library.SearchLimits
 import org.medianexus.music.net.Found
+import org.medianexus.music.net.Song
 import org.medianexus.music.ui.lists.CardGrid
 import org.medianexus.music.ui.parts.CardData
 import org.medianexus.music.ui.parts.CardKind
 import org.medianexus.music.ui.parts.ChipRow
 import org.medianexus.music.ui.parts.FailedStrip
 import org.medianexus.music.ui.parts.Field
+import org.medianexus.music.ui.parts.LocalCardMenu
+import org.medianexus.music.ui.parts.LocalContentShown
 import org.medianexus.music.ui.parts.PageState
 import org.medianexus.music.ui.parts.PageStatus
 import org.medianexus.music.ui.parts.SectionTitle
@@ -57,11 +77,16 @@ import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.songCount
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.SongMenu
+import org.medianexus.music.ui.shell.Ui
 import org.medianexus.music.ui.shell.likedSongs
 import org.medianexus.music.ui.shell.open
 import org.medianexus.music.ui.shell.rememberPageFeed
 import org.medianexus.music.ui.theme.Theme
+import org.medianexus.music.ui.downloads.DownloadMarks
+import org.medianexus.music.ui.downloads.RowMark
+import org.medianexus.music.ui.downloads.rememberDownloadMarks
 import org.medianexus.music.ui.downloads.rowMark
+import org.medianexus.music.ui.requests.Asker
 import org.medianexus.music.ui.requests.notInYourLibrary
 
 /**
@@ -71,12 +96,21 @@ import org.medianexus.music.ui.requests.notInYourLibrary
  * searches only the songs on the phone (`LocalSearch`, as the car does), and says so.
  */
 @Composable
-fun SearchPage() {
+fun SearchPage() = SearchPage(null, rememberTextFieldState(), null, playSong = Ui::startRadio)
+
+@Composable
+internal fun SearchPage(
+    search: SearchModel?,
+    box: TextFieldState,
+    outsideAnswer: StateFlow<org.medianexus.music.ui.requests.OutsideSearch.State>?,
+    downloadMarks: DownloadMarks? = null,
+    playSong: (Ui, Song) -> Unit,
+) {
     val ui = LocalUi.current
     val res = LocalResources.current
     val account = ui.account
     val graph = ui.graph
-    val model = remember(account) {
+    val model = search ?: remember(account) {
         SearchModel(null, search = { query ->
             if (graph.watch.offline && account != null) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -93,7 +127,7 @@ fun SearchPage() {
             }
         })
     }
-    val marks = org.medianexus.music.ui.downloads.rememberDownloadMarks()
+    val marks = downloadMarks ?: rememberDownloadMarks()
     val offline by remember(marks) { androidx.compose.runtime.derivedStateOf { marks.offline } }
     // Offline, or back: the words in the box are looked for again, in the other place. And
     // when the phone's whole copy of the library arrives (or a newer one), or what is liked
@@ -107,7 +141,6 @@ fun SearchPage() {
     // It searches only while the app is in front, as the pages' feeds fetch.
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
-    val box = rememberTextFieldState()
     LaunchedEffect(model) { snapshotFlow { box.text.toString() }.collect { model.type(it) } }
     val state by model.state.collectAsStateWithLifecycle()
     var kind by rememberSaveable { mutableIntStateOf(0) }
@@ -123,7 +156,7 @@ fun SearchPage() {
     // the box, which the library's own results never wait for.
     val here = org.medianexus.music.ui.requests.requestsHere()
     val outside = org.medianexus.music.ui.requests.rememberOutsideSearch(here, box.text.toString())
-    val look by (outside?.state ?: NO_LOOK).collectAsStateWithLifecycle()
+    val look by (outsideAnswer ?: outside?.state ?: NO_LOOK).collectAsStateWithLifecycle()
     val asker = here?.let { org.medianexus.music.ui.requests.rememberAsker(it) }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = 8.dp, bottom = 4.dp)) {
@@ -171,29 +204,68 @@ fun SearchPage() {
             }
         }
         // Offline, the playlists are those downloaded whole.
-        val downloadedLists by remember(marks) { androidx.compose.runtime.derivedStateOf { marks.now.collections.mapTo(HashSet()) { it.key } } }
-        val shownPlaylists = remember(playlists, offline, downloadedLists) { if (offline) playlists.filter { "playlist:${it.id}" in downloadedLists } else playlists }
-        val settings by graph.settings.state.collectAsStateWithLifecycle()
-        val pinned = settings.pinnedPlaylists
+        val downloadedLists = remember(marks) { derivedStateOf { marks.now.collections.mapTo(HashSet()) { it.key } } }
+        val settings = graph.settings.state.collectAsStateWithLifecycle()
         // Several of the songs found chosen together (a long press starts it): for the words
         // that found them, by their place among the songs found.
         val selection = org.medianexus.music.ui.lists.rememberSelection(results)
-        if (selection.active && results != null) {
-            org.medianexus.music.ui.lists.SelectionBar(selection, { selection.places.sorted().mapNotNull { results.found.songs.getOrNull(it) } }, top = false)
+        val chip = SearchKind.entries[kind]
+        val projection = results?.let { answer ->
+            val shownPlaylists = if (offline) {
+                val kept = downloadedLists.value
+                remember(playlists, kept) { playlists.filter { "playlist:${it.id}" in kept } }
+            } else playlists
+            val pinned = settings.value.pinnedPlaylists
+            val view = remember(answer, shownPlaylists, chip, pinned) {
+                SearchView.of(answer.query, answer.found, shownPlaylists, chip, pinned)
+            }
+            val beyond = look.takeIf { (outside != null || outsideAnswer != null) && it.query == answer.query && it.shownUnder(chip) }
+            val beyondAsker = asker.takeIf { beyond != null }
+            remember(answer, view, chip, beyond, beyondAsker) { SearchProjection(answer, view, chip, beyond, beyondAsker) }
         }
-        val view = remember(results, shownPlaylists, kind, pinned) {
-            results?.let { SearchView.of(it.query, it.found, shownPlaylists, SearchKind.entries[kind], pinned) }
+        // A chip, playlist or outside reply can change while we wait. Keep the last
+        // rendered projection intact until there is an answer for the new words.
+        var retained by remember(model) { mutableStateOf<SearchProjection?>(null) }
+        if (projection != null) SideEffect { retained = projection }
+        val drawn = projection ?: retained
+        val view = drawn?.view
+        val showing = rememberUpdatedState(results != null)
+        val drawnAnswer = rememberUpdatedState(results)
+        val drawnView = rememberUpdatedState(view)
+        val currentSelection = rememberUpdatedState(selection)
+        val outsideLookup = rememberUpdatedState(outside)
+        val liked = rememberUpdatedState(likedNow)
+        val canChoose = remember(model, box) { { model.state.value.accepts(drawnAnswer.value, box.text) } }
+        if (results != null && selection.active) {
+            org.medianexus.music.ui.lists.SelectionBar(
+                selection, songs = {
+                    if (canChoose()) selection.places.sorted().mapNotNull { results.found.songs.getOrNull(it) } else emptyList()
+                }, top = false,
+            )
         }
-        val liked = likedSongs()
+        val canChooseSong = remember(canChoose) {
+            { index: Int, song: Song -> canChoose() && drawnView.value?.songs?.getOrNull(index) == song }
+        }
+        val canChooseCard = remember(canChoose) {
+            { card: CardData -> canChoose() && drawnView.value?.contains(card) == true }
+        }
+        val openCard: (CardData) -> Unit = { card ->
+            if (canChooseCard(card)) ui.open(card)
+        }
+        val cardMenu = if (showing.value) LocalCardMenu.current else null
+        val openCardMenu = remember(cardMenu, canChooseCard) {
+            cardMenu?.let { menu -> { card: CardData -> if (canChooseCard(card)) menu(card) } }
+        }
         val error = state.error?.takeIf { state.query == typed.trim() && !(offline && it is org.medianexus.music.net.ApiError.Network) }
-        // What is found beyond the library is shown only for the words in the box, and under
-        // a chip only if there is something of that kind (or it is still being looked for).
-        val chosen = SearchKind.entries[kind]
-        val beyond = look.takeIf { outside != null && it.query == typed.trim() && it.shownUnder(chosen) }
+        val beyond = drawn?.beyond
+        // Typing can change the playlist shelf without changing the visible songs or albums.
+        val songs = remember(view?.songs) { view?.songs.orEmpty() }
+        val artistsFound = remember(view?.artists) { view?.artists.orEmpty() }
+        val albums = remember(view?.albums) { view?.albums.orEmpty() }
         when {
-            view == null && error != null -> PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
-            view == null -> SkeletonRows()
-            view.isEmpty && beyond == null -> PageStatus(
+            results == null && error != null -> PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
+            drawn == null || view == null -> SkeletonRows()
+            results != null && view.isEmpty && beyond == null -> PageStatus(
                 PageState.Empty(
                     when {
                         offline -> res.getString(R.string.search_nothing_phone, state.query)
@@ -202,77 +274,182 @@ fun SearchPage() {
                     },
                 ),
             )
-            else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            else -> SearchResultsList(showing, openCardMenu) {
                 val width = maxWidthOfPage
-                if (error != null) item(key = "failed") { FailedStrip(error.message.orEmpty(), model::retry) }
+                val shelfKey = drawn.answer.shelfKey
+                if (error != null) item(key = "failed") {
+                    FailedStrip(error.message.orEmpty(), onRetry = { if (canChoose()) model.retry() })
+                }
                 val artists = @Composable {
-                    if (view.artists.isNotEmpty()) {
+                    if (artistsFound.isNotEmpty()) {
                         Shelf(
                             stringResource(R.string.artists),
-                            remember(view.artists) { view.artists.map { CardData(CardKind.ARTIST, it.id, it.name, albumCount(res, it.albumCount), it.coverArt) } },
-                            onOpen = { ui.open(it) },
+                            remember(artistsFound) { artistsFound.map { CardData(CardKind.ARTIST, it.id, it.name, albumCount(res, it.albumCount), it.coverArt) } },
+                            onOpen = openCard,
                             cardWidth = 128.dp,
+                            state = rememberShelfScroll(shelfKey),
                         )
                     }
                 }
-                val wide = kind != 0
-                if (view.artistsFirst && view.artists.isNotEmpty()) item(key = "artists-first", contentType = "shelf") { artists() }
-                if (view.songs.isNotEmpty()) {
+                val chosen = drawn.kind
+                val wide = chosen != SearchKind.ALL
+                if (view.artistsFirst && artistsFound.isNotEmpty()) item(key = "artists-first", contentType = "shelf") { artists() }
+                if (songs.isNotEmpty()) {
                     item(key = "songs-title", contentType = "title") {
-                        SectionTitle(stringResource(R.string.songs), onShowAll = if (view.moreSongs) ({ kind = SearchKind.SONGS.ordinal }) else null)
+                        SectionTitle(stringResource(R.string.songs), onShowAll = if (view.moreSongs) ({ if (canChoose()) kind = SearchKind.SONGS.ordinal }) else null)
                     }
-                    itemsIndexed(view.songs, key = { index, song -> "song/$index/${song.id}" }, contentType = { _, _ -> "song" }) { index, song ->
+                    itemsIndexed(songs, key = { index, song -> "song/$index/${song.id}" }, contentType = { _, _ -> "song" }) { index, song ->
+                        // Keep the geometry of the drawn row without reading its live inputs.
+                        val last = remember(song) { RetainedRowAppearance() }
+                        val appearance = if (LocalContentShown.current.value) {
+                            val selected by remember(index) { derivedStateOf { index in currentSelection.value.places } }
+                            val selecting by remember { derivedStateOf { currentSelection.value.active } }
+                            val current = RowAppearance(marks.rowMark(song), song.id in liked.value, selected, selecting)
+                            SideEffect { last.value = current }
+                            current
+                        } else last.value
+                        val stillCurrent = remember(index, song, canChooseSong) { { canChooseSong(index, song) } }
                         TrackRow(
                             remember(song) { TrackRowData(song.id, song.title, song.artistLabel + if (song.album.isNotEmpty()) " • ${song.album}" else "", song.coverArt, duration = clock(song.duration)) }
-                                .copy(liked = song.id in liked, selected = index in selection.places),
-                            onLongClick = { selection.toggle(index) },
+                                .copy(liked = appearance.liked, selected = appearance.selected),
+                            onLongClick = { if (stillCurrent()) currentSelection.value.toggle(index) },
                             // As on Windows: a song chosen from search starts its radio (that song,
                             // then others like it), rather than playing the results.
-                            onClick = { if (selection.active) selection.toggle(index) else results?.takeIf { it.query == box.text.toString().trim() }?.let { ui.startRadio(song) } },
-                            queueSong = song.takeUnless { selection.active },
-                            onMore = { ui.menu = SongMenu(song) },
-                            mark = marks.rowMark(song),
+                            onClick = {
+                                if (stillCurrent()) {
+                                    if (currentSelection.value.active) currentSelection.value.toggle(index) else playSong(ui, song)
+                                }
+                            },
+                            // TrackRow retires the aim and gesture at the same gate while
+                            // keeping the layout of the ordinary row in place.
+                            queueSong = song.takeUnless { appearance.selecting },
+                            onMore = { if (stillCurrent()) ui.menu = SongMenu(song) },
+                            canQueue = { stillCurrent() && !currentSelection.value.active },
+                            mark = appearance.mark,
                         )
                     }
                 }
                 val columns = org.medianexus.music.ui.lists.gridColumns(width)
-                if (wide && view.artists.isNotEmpty()) {
+                if (wide && artistsFound.isNotEmpty()) {
                     // In full, a line of cards at a time, so only the lines on screen draw.
-                    gridLines("artists", view.artists.map { CardData(CardKind.ARTIST, it.id, it.name, albumCount(res, it.albumCount), it.coverArt) }, columns) { ui.open(it) }
-                } else if (!view.artistsFirst && view.artists.isNotEmpty()) {
+                    gridLines("artists", artistsFound.map { CardData(CardKind.ARTIST, it.id, it.name, albumCount(res, it.albumCount), it.coverArt) }, columns, onOpen = openCard)
+                } else if (!view.artistsFirst && artistsFound.isNotEmpty()) {
                     item(key = "artists", contentType = "shelf") { artists() }
                 }
-                if (view.albums.isNotEmpty()) {
+                if (albums.isNotEmpty()) {
                     if (wide) {
-                        gridLines("albums", view.albums.map { it.card() }, columns) { ui.open(it) }
+                        gridLines("albums", albums.map { it.card() }, columns, onOpen = openCard)
                     } else {
                         item(key = "albums", contentType = "shelf") {
-                            Shelf(stringResource(R.string.albums), remember(view.albums) { view.albums.map { it.card() } }, onOpen = { ui.open(it) })
+                            Shelf(
+                                stringResource(R.string.albums),
+                                remember(albums) { albums.map { it.card() } },
+                                onOpen = openCard,
+                                state = rememberShelfScroll(shelfKey),
+                            )
                         }
                     }
                 }
                 if (view.playlists.isNotEmpty()) {
                     val cards = view.playlists.map { CardData(CardKind.PLAYLIST, it.id, it.name, songCount(res, it.songCount), it.coverArt) }
                     if (wide) {
-                        gridLines("playlists", cards, columns) { ui.open(it) }
+                        gridLines("playlists", cards, columns, onOpen = openCard)
                     } else {
-                        item(key = "playlists", contentType = "shelf") { Shelf(stringResource(R.string.playlists), cards, onOpen = { ui.open(it) }) }
+                        item(key = "playlists", contentType = "shelf") {
+                            Shelf(stringResource(R.string.playlists), cards, onOpen = openCard, state = rememberShelfScroll(shelfKey))
+                        }
                     }
                 }
                 if (beyond != null) {
                     // (Nothing of the library's matched: said, as on Windows, above what is beyond it.)
                     if (view.isEmpty && chosen == SearchKind.ALL) item(key = "nothing-here", contentType = "empty") {
                         androidx.compose.foundation.text.BasicText(
-                            res.getString(R.string.search_nothing, state.query),
+                            res.getString(R.string.search_nothing, drawn.answer.query),
                             Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 12.dp),
                             style = Theme.type.body.copy(color = Theme.colors.muted),
                         )
                     }
-                    notInYourLibrary(beyond, chosen, columns, ruled = !view.isEmpty, asker = asker, onShowAllSongs = { kind = SearchKind.SONGS.ordinal }, onTryAgain = { ui.waitingForServer(); outside?.again(tryAgain = true) })
+                    notInYourLibrary(
+                        beyond, chosen, columns, ruled = !view.isEmpty, asker = drawn.asker,
+                        onShowAllSongs = { kind = SearchKind.SONGS.ordinal },
+                        onTryAgain = { ui.waitingForServer(); outsideLookup.value?.again(tryAgain = true) },
+                        current = { canChoose() && box.text.toString().trim() == beyond.query },
+                        shelfState = { rememberShelfScroll(shelfKey) },
+                    )
                 }
             }
         }
     }
+}
+
+private data class RowAppearance(
+    val mark: RowMark = RowMark.NONE,
+    val liked: Boolean = false,
+    val selected: Boolean = false,
+    val selecting: Boolean = false,
+)
+
+private class RetainedRowAppearance(var value: RowAppearance = RowAppearance())
+
+private data class SearchProjection(
+    val answer: Results,
+    val view: SearchView,
+    val kind: SearchKind,
+    val beyond: org.medianexus.music.ui.requests.OutsideSearch.State?,
+    val asker: Asker?,
+)
+
+/** The result layout stays placed. Its descendants read the same eligibility used here. */
+@Composable
+private fun SearchResultsList(
+    showing: State<Boolean>,
+    cardMenu: ((CardData) -> Unit)?,
+    content: LazyListScope.() -> Unit,
+) {
+    val visible = showing.value
+    Box(Modifier.fillMaxSize()) {
+        val list = rememberResultsScroll(showing)
+        val hidden = if (visible) Modifier else Modifier
+            .focusProperties { canFocus = false }
+            .clearAndSetSemantics { hideFromAccessibility() }
+        CompositionLocalProvider(LocalContentShown provides showing, LocalCardMenu provides cardMenu) {
+            LazyColumn(
+                Modifier.fillMaxSize().clipToBounds().then(hidden).layout { child, constraints ->
+                    val measured = child.measure(constraints)
+                    layout(measured.width, measured.height) {
+                        measured.placeRelative(0, if (showing.value) 0 else measured.height)
+                    }
+                },
+                state = list,
+                userScrollEnabled = visible,
+                contentPadding = PaddingValues(bottom = 24.dp),
+                content = content,
+            )
+        }
+        if (!visible) SkeletonRows()
+    }
+}
+
+/** A shelf can keep its composition across answers, but cannot restore another answer's scroll. */
+@Composable
+private fun rememberShelfScroll(answer: String): LazyListState = key(answer) { rememberLazyListState() }
+
+@Composable
+private fun rememberResultsScroll(showing: State<Boolean>): LazyListState {
+    val list = rememberLazyListState()
+    if (!showing.value) LaunchedEffect(list) {
+        if (list.firstVisibleItemIndex != 0 || list.firstVisibleItemScrollOffset != 0) {
+            list.requestScrollToItem(0)
+        }
+    }
+    return list
+}
+
+private fun SearchView.contains(card: CardData): Boolean = when (card.kind) {
+    CardKind.ARTIST -> artists.any { it.id == card.id }
+    CardKind.ALBUM -> albums.any { it.id == card.id }
+    CardKind.PLAYLIST -> playlists.any { it.id == card.id }
+    else -> false
 }
 
 /** Cards of one kind in full, a few to a line, each line an item of the results' list. */

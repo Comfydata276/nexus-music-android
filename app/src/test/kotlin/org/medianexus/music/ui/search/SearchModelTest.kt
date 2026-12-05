@@ -183,6 +183,50 @@ class SearchModelTest {
     }
 
     @Test
+    fun aRetainedAnswerStopsAcceptingActionsBeforeTheModelHearsTheKey() {
+        val drawn = Results("wide", found("wide"))
+        val old = SearchState("wide", drawn)
+        assertTrue(old.accepts(drawn, " wide "))
+        assertFalse(old.accepts(drawn, "wider"))
+        assertFalse(old.accepts(null, "wide"))
+        assertFalse(SearchState("wider", drawn, searching = true).accepts(drawn, "wider"))
+        assertNull(old.resultsFor("wider"))
+
+        val replacement = Results("wide", found("another song"))
+        val now = SearchState("wide", replacement)
+        assertFalse(now.accepts(drawn, "wide"))
+        assertTrue(now.accepts(replacement, "wide"))
+        assertTrue(now.accepts(replacement.copy(), "wide"))
+    }
+
+    @Test
+    fun thePreviewAndFullSectionsKeepTheRankedOrder() {
+        val found = Found(
+            songs = listOf("z", "c", "b", "e", "a").map { Song(id = it) },
+            artists = listOf(Artist(id = "artist-z"), Artist(id = "artist-a")),
+            albums = listOf(Album(id = "album-z"), Album(id = "album-a")),
+            artistFirst = true,
+        )
+        val playlists = listOf(
+            Playlist(id = "z", name = "Wide Z"),
+            Playlist(id = "a", name = "Wide A"),
+            Playlist(id = "b", name = "Wide B"),
+            Playlist(id = "unmatched", name = "Narrow"),
+        )
+        val all = SearchView.of("wide", found, playlists, SearchKind.ALL, pinned = listOf("z"))
+        assertTrue(all.artistsFirst)
+        assertTrue(all.moreSongs)
+        assertEquals(listOf("z", "c", "b", "e"), all.songs.map { it.id })
+        assertEquals(listOf("artist-z", "artist-a"), all.artists.map { it.id })
+        assertEquals(listOf("album-z", "album-a"), all.albums.map { it.id })
+        assertEquals(listOf("z", "a", "b"), all.playlists.map { it.id })
+        assertEquals(found.songs, SearchView.of("wide", found, playlists, SearchKind.SONGS).songs)
+        assertEquals(found.artists, SearchView.of("wide", found, playlists, SearchKind.ARTISTS).artists)
+        assertEquals(found.albums, SearchView.of("wide", found, playlists, SearchKind.ALBUMS).albums)
+        assertEquals(all.playlists, SearchView.of("wide", found, playlists, SearchKind.PLAYLISTS, pinned = listOf("z")).playlists)
+    }
+
+    @Test
     fun aSlowRetryCantOverwriteANewerSearch() = runTest {
         var fail = true
         val slowRetry = CompletableDeferred<Found>()

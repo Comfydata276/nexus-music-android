@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,11 +52,14 @@ fun Shelf(
      *  as `playLabel` says, and only on the cards `playable` allows. */
     adds: Boolean = false,
     playLabel: ((CardData) -> String)? = null,
+    state: LazyListState = rememberLazyListState(),
     playable: (CardData) -> Boolean = { true },
 ) {
     Column(modifier.fillMaxWidth()) {
         SectionTitle(title, onShowAll = onShowAll)
         LazyRow(
+            state = state,
+            userScrollEnabled = LocalContentShown.current.value,
             contentPadding = PaddingValues(horizontal = Theme.dimens.pagePad),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {

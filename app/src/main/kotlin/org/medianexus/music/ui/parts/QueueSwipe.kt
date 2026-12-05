@@ -87,59 +87,65 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
     var left by remember { mutableFloatStateOf(0f) }
     var shift by remember { mutableFloatStateOf(0f) }
 
+    val shown = LocalContentShown.current.value
     Box(
         modifier.fillMaxWidth().clipToBounds().onGloballyPositioned { left = it.positionInWindow().x }
-            .pointerInput(edge, trigger, haptics) {
+            .whenContentShown { pointerInput(edge, trigger, haptics) {
                 var returning: Job? = null
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val aimed = onAdd
-                    val gesture = QueueSwipeGesture(left + down.position.x, edge, viewConfiguration.touchSlop, minOf(trigger, size.width * .4f))
-                    if (gesture.state == QueueSwipeGesture.State.IGNORED) return@awaitEachGesture
-                    var buzzed = false
-                    try {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (change.isConsumed || event.changes.any { it.id != down.id && it.pressed }) break
-                            if (change.changedToUpIgnoreConsumed()) {
-                                if (gesture.state == QueueSwipeGesture.State.MOVING) {
-                                    change.consume()
-                                    gesture.finish { aimed() }
+                try {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val aimed = onAdd
+                        val gesture = QueueSwipeGesture(left + down.position.x, edge, viewConfiguration.touchSlop, minOf(trigger, size.width * .4f))
+                        if (gesture.state == QueueSwipeGesture.State.IGNORED) return@awaitEachGesture
+                        var buzzed = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed || event.changes.any { it.id != down.id && it.pressed }) break
+                                if (change.changedToUpIgnoreConsumed()) {
+                                    if (gesture.state == QueueSwipeGesture.State.MOVING) {
+                                        change.consume()
+                                        gesture.finish { aimed() }
+                                    }
+                                    break
                                 }
-                                break
+                                if (gesture.state == QueueSwipeGesture.State.WAITING &&
+                                    change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
+                                ) break
+                                val moved = change.position - down.position
+                                when (gesture.move(moved.x, moved.y)) {
+                                    QueueSwipeGesture.State.IGNORED -> break
+                                    QueueSwipeGesture.State.WAITING -> Unit
+                                    QueueSwipeGesture.State.MOVING -> {
+                                        returning?.cancel()
+                                        change.consume()
+                                        shift = gesture.distance.coerceAtMost(size.width.toFloat())
+                                        if (gesture.ready && !buzzed) {
+                                            buzzed = true
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    }
+                                }
                             }
-                            if (gesture.state == QueueSwipeGesture.State.WAITING &&
-                                change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
-                            ) break
-                            val moved = change.position - down.position
-                            when (gesture.move(moved.x, moved.y)) {
-                                QueueSwipeGesture.State.IGNORED -> break
-                                QueueSwipeGesture.State.WAITING -> Unit
-                                QueueSwipeGesture.State.MOVING -> {
-                                    returning?.cancel()
-                                    change.consume()
-                                    shift = gesture.distance.coerceAtMost(size.width.toFloat())
-                                    if (gesture.ready && !buzzed) {
-                                        buzzed = true
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        } finally {
+                            if (shift > 0f && returning?.isActive != true) {
+                                returning = scope.launch {
+                                    animate(shift, 0f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) { value, _ ->
+                                        shift = value.coerceAtLeast(0f)
                                     }
                                 }
                             }
                         }
-                    } finally {
-                        if (shift > 0f && returning?.isActive != true) {
-                            returning = scope.launch {
-                                animate(shift, 0f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) { value, _ ->
-                                    shift = value.coerceAtLeast(0f)
-                                }
-                            }
-                        }
                     }
+                } finally {
+                    returning?.cancel()
+                    shift = 0f
                 }
-            },
+            } },
     ) {
-        if (shift > 0f) {
+        if (shown && shift > 0f) {
             Box(Modifier.matchParentSize()) {
                 Box(
                     Modifier.fillMaxHeight().width(with(density) { shift.toDp() }).background(colors.accentBright)
@@ -150,6 +156,6 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
                 }
             }
         }
-        content(Modifier.graphicsLayer { translationX = shift })
+        content(Modifier.graphicsLayer { translationX = if (shown) shift else 0f })
     }
 }
