@@ -15,14 +15,17 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -31,6 +34,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
 import androidx.lifecycle.repeatOnLifecycle
@@ -41,6 +47,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.medianexus.music.R
@@ -55,6 +62,7 @@ import org.medianexus.music.ui.parts.ChipRow
 import org.medianexus.music.ui.parts.FailedStrip
 import org.medianexus.music.ui.parts.Field
 import org.medianexus.music.ui.parts.LocalCardMenu
+import org.medianexus.music.ui.parts.LocalContentShown
 import org.medianexus.music.ui.parts.PageState
 import org.medianexus.music.ui.parts.PageStatus
 import org.medianexus.music.ui.parts.SectionTitle
@@ -68,6 +76,7 @@ import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.songCount
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.SongMenu
+import org.medianexus.music.ui.shell.Ui
 import org.medianexus.music.ui.shell.likedSongs
 import org.medianexus.music.ui.shell.open
 import org.medianexus.music.ui.shell.rememberPageFeed
@@ -82,12 +91,20 @@ import org.medianexus.music.ui.requests.notInYourLibrary
  * searches only the songs on the phone (`LocalSearch`, as the car does), and says so.
  */
 @Composable
-fun SearchPage() {
+fun SearchPage() = SearchPage(null, rememberTextFieldState(), null, Ui::startRadio)
+
+@Composable
+internal fun SearchPage(
+    search: SearchModel?,
+    box: TextFieldState,
+    outsideAnswer: StateFlow<org.medianexus.music.ui.requests.OutsideSearch.State>?,
+    playSong: (Ui, Song) -> Unit,
+) {
     val ui = LocalUi.current
     val res = LocalResources.current
     val account = ui.account
     val graph = ui.graph
-    val model = remember(account) {
+    val model = search ?: remember(account) {
         SearchModel(null, search = { query ->
             if (graph.watch.offline && account != null) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -118,7 +135,6 @@ fun SearchPage() {
     // It searches only while the app is in front, as the pages' feeds fetch.
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
-    val box = rememberTextFieldState()
     LaunchedEffect(model) { snapshotFlow { box.text.toString() }.collect { model.type(it) } }
     val state by model.state.collectAsStateWithLifecycle()
     var kind by rememberSaveable { mutableIntStateOf(0) }
@@ -134,7 +150,7 @@ fun SearchPage() {
     // the box, which the library's own results never wait for.
     val here = org.medianexus.music.ui.requests.requestsHere()
     val outside = org.medianexus.music.ui.requests.rememberOutsideSearch(here, box.text.toString())
-    val look by (outside?.state ?: NO_LOOK).collectAsStateWithLifecycle()
+    val look by (outsideAnswer ?: outside?.state ?: NO_LOOK).collectAsStateWithLifecycle()
     val asker = here?.let { org.medianexus.music.ui.requests.rememberAsker(it) }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = 8.dp, bottom = 4.dp)) {
@@ -189,12 +205,20 @@ fun SearchPage() {
         // Several of the songs found chosen together (a long press starts it): for the words
         // that found them, by their place among the songs found.
         val selection = org.medianexus.music.ui.lists.rememberSelection(results)
-        // Keep the last answer composed during the loading frame. Until the live answer
-        // matches the field, the result rows sit outside the clipped viewport.
-        val answer = state.results
-        val view = remember(answer, shownPlaylists, kind, pinned) {
-            answer?.let { SearchView.of(it.query, it.found, shownPlaylists, SearchKind.entries[kind], pinned) }
+        val chip = SearchKind.entries[kind]
+        val projection = results?.let { answer ->
+            val view = remember(answer, shownPlaylists, chip, pinned) {
+                SearchView.of(answer.query, answer.found, shownPlaylists, chip, pinned)
+            }
+            val beyond = look.takeIf { (outside != null || outsideAnswer != null) && it.query == answer.query && it.shownUnder(chip) }
+            remember(view, chip, beyond) { SearchProjection(view, chip, beyond) }
         }
+        // A chip, playlist or outside reply can change while we wait. Keep the last
+        // rendered projection intact until there is an answer for the new words.
+        var retained by remember(model) { mutableStateOf<SearchProjection?>(null) }
+        if (projection != null) SideEffect { retained = projection }
+        val drawn = projection ?: retained
+        val view = drawn?.view
         val showing = rememberUpdatedState(results != null)
         val drawnAnswer = rememberUpdatedState(results)
         val drawnView = rememberUpdatedState(view)
@@ -222,17 +246,14 @@ fun SearchPage() {
         }
         val liked = likedSongs()
         val error = state.error?.takeIf { state.query == typed.trim() && !(offline && it is org.medianexus.music.net.ApiError.Network) }
-        // What is found beyond the library is shown only for the words in the box, and under
-        // a chip only if there is something of that kind (or it is still being looked for).
-        val chosen = SearchKind.entries[kind]
-        val beyond = look.takeIf { outside != null && it.query == typed.trim() && it.shownUnder(chosen) }
+        val beyond = drawn?.beyond
         // Typing can change the playlist shelf without changing the visible songs or albums.
         val songs = remember(view?.songs) { view?.songs.orEmpty() }
         val artistsFound = remember(view?.artists) { view?.artists.orEmpty() }
         val albums = remember(view?.albums) { view?.albums.orEmpty() }
         when {
             results == null && error != null -> PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
-            view == null -> SkeletonRows()
+            drawn == null || view == null -> SkeletonRows()
             results != null && view.isEmpty && beyond == null -> PageStatus(
                 PageState.Empty(
                     when {
@@ -258,7 +279,8 @@ fun SearchPage() {
                         )
                     }
                 }
-                val wide = kind != 0
+                val chosen = drawn.kind
+                val wide = chosen != SearchKind.ALL
                 if (view.artistsFirst && artistsFound.isNotEmpty()) item(key = "artists-first", contentType = "shelf") { artists() }
                 if (songs.isNotEmpty()) {
                     item(key = "songs-title", contentType = "title") {
@@ -280,7 +302,7 @@ fun SearchPage() {
                             // then others like it), rather than playing the results.
                             onClick = {
                                 if (stillCurrent()) {
-                                    if (currentSelection.value.active) currentSelection.value.toggle(index) else ui.startRadio(song)
+                                    if (currentSelection.value.active) currentSelection.value.toggle(index) else playSong(ui, song)
                                 }
                             },
                             queueSong = song.takeUnless { selecting },
@@ -335,6 +357,7 @@ fun SearchPage() {
                         onShowAllSongs = { kind = SearchKind.SONGS.ordinal },
                         onTryAgain = { ui.waitingForServer(); outside?.again(tryAgain = true) },
                         current = { canChoose() && box.text.toString().trim() == beyond.query },
+                        shelfState = { rememberSearchScroll(showing) },
                     )
                 }
             }
@@ -342,40 +365,49 @@ fun SearchPage() {
     }
 }
 
-/** Keep the lazy items placed across queries. The clip hides the inactive answer. */
+private data class SearchProjection(
+    val view: SearchView,
+    val kind: SearchKind,
+    val beyond: org.medianexus.music.ui.requests.OutsideSearch.State?,
+)
+
+/** The result layout stays placed. Its descendants read the same eligibility used here. */
 @Composable
 private fun SearchResultsList(
     showing: State<Boolean>,
     cardMenu: ((CardData) -> Unit)?,
     content: LazyListScope.() -> Unit,
 ) {
+    val visible = showing.value
     Box(Modifier.fillMaxSize()) {
         val list = rememberSearchScroll(showing)
-        CompositionLocalProvider(LocalCardMenu provides cardMenu) {
+        val hidden = if (visible) Modifier else Modifier
+            .focusProperties { canFocus = false }
+            .clearAndSetSemantics { hideFromAccessibility() }
+        CompositionLocalProvider(LocalContentShown provides showing, LocalCardMenu provides cardMenu) {
             LazyColumn(
-                Modifier.fillMaxSize().clipToBounds().layout { child, constraints ->
+                Modifier.fillMaxSize().clipToBounds().then(hidden).layout { child, constraints ->
                     val measured = child.measure(constraints)
                     layout(measured.width, measured.height) {
                         measured.placeRelative(0, if (showing.value) 0 else measured.height)
                     }
                 },
                 state = list,
+                userScrollEnabled = visible,
                 contentPadding = PaddingValues(bottom = 24.dp),
                 content = content,
             )
         }
-        if (!showing.value) SkeletonRows()
+        if (!visible) SkeletonRows()
     }
 }
 
 @Composable
 private fun rememberSearchScroll(showing: State<Boolean>): LazyListState {
     val list = rememberLazyListState()
-    LaunchedEffect(list, showing) {
-        snapshotFlow { showing.value }.collect { visible ->
-            if (!visible && (list.firstVisibleItemIndex != 0 || list.firstVisibleItemScrollOffset != 0)) {
-                list.requestScrollToItem(0)
-            }
+    if (!showing.value) LaunchedEffect(list) {
+        if (list.firstVisibleItemIndex != 0 || list.firstVisibleItemScrollOffset != 0) {
+            list.requestScrollToItem(0)
         }
     }
     return list

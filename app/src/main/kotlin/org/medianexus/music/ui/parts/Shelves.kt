@@ -59,6 +59,7 @@ fun Shelf(
         SectionTitle(title, onShowAll = onShowAll)
         LazyRow(
             state = state,
+            userScrollEnabled = LocalContentShown.current.value,
             contentPadding = PaddingValues(horizontal = Theme.dimens.pagePad),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {

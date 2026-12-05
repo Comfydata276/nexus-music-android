@@ -112,19 +112,19 @@ fun TrackRow(
         else -> null
     }
     val menu by rememberUpdatedState(onLongClick ?: onMore)
-    val press = if (unavailable) {
-        // Nothing to play, so no play action for a finger or a screen reader; the menu still
-        // opens on a long press.
-        Modifier
-            .pointerInput(Unit) { detectTapGestures(onLongPress = { menu() }) }
-            .semantics { onLongClick { menu(); true } }
-    } else {
-        Modifier.combinedClickable(onClickLabel = stringResource(R.string.play), onLongClick = { menu() }, onClick = onClick)
+    val press = Modifier.whenContentShown {
+        if (unavailable) {
+            // The menu is still available by long press when the song can't play.
+            pointerInput(Unit) { detectTapGestures(onLongPress = { menu() }) }
+                .semantics { onLongClick { menu(); true } }
+        } else {
+            combinedClickable(onClickLabel = stringResource(R.string.play), onLongClick = { menu() }, onClick = onClick)
+        }
     }
     val add: (() -> Unit)? = queueSong?.takeIf { !unavailable && it.id.isNotEmpty() && it.radioUrl.isEmpty() }?.let { song ->
         val ui = LocalUi.current
-        val aim = org.medianexus.music.ui.player.paintedPlayer()
-        ({ if (canQueue?.invoke() != false) ui.queueSongs(listOf(song), next = false, aim) })
+        val aim = if (LocalContentShown.current.value) org.medianexus.music.ui.player.paintedPlayer() else null
+        ({ if (aim != null && canQueue?.invoke() != false) ui.queueSongs(listOf(song), next = false, aim) })
     }
     val addLabel = stringResource(R.string.add_to_queue)
     QueueSwipeRow(modifier, add) { surface ->

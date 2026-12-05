@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
@@ -43,6 +44,7 @@ import org.medianexus.music.ui.parts.MediaCard
 import org.medianexus.music.ui.parts.SectionTitle
 import org.medianexus.music.ui.parts.Shelf
 import org.medianexus.music.ui.parts.SkeletonRows
+import org.medianexus.music.ui.parts.whenContentShown
 import org.medianexus.music.ui.search.SearchKind
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
@@ -111,6 +113,7 @@ fun LazyListScope.notInYourLibrary(
     onShowAllSongs: () -> Unit,
     onTryAgain: () -> Unit,
     current: () -> Boolean,
+    shelfState: @Composable () -> LazyListState,
 ) {
     if (kind == SearchKind.PLAYLISTS || look.query.isEmpty()) return
     val found = look.found
@@ -150,7 +153,7 @@ fun LazyListScope.notInYourLibrary(
             item(key = "outside-artists", contentType = "shelf") {
                 val ui = LocalUi.current
                 val res = androidx.compose.ui.platform.LocalResources.current
-                Shelf(stringResource(R.string.artists), remember(artists, res) { artists.map { it.card(res) } }, onOpen = { if (current()) ui.openOutsideArtist(it) }, cardWidth = 128.dp)
+                Shelf(stringResource(R.string.artists), remember(artists, res) { artists.map { it.card(res) } }, onOpen = { if (current()) ui.openOutsideArtist(it) }, cardWidth = 128.dp, state = shelfState())
             }
         } else {
             outsideGrid("outside-artists", artists, columns, { res -> card(res) }, onAsk = null, current = current)
@@ -168,6 +171,7 @@ fun LazyListScope.notInYourLibrary(
                     onPlay = { card -> if (current()) albums.firstOrNull { it.album == card.id }?.let { offer -> asker?.album(offer.album, offer.title, offer.artist, kind = offer.kind, under = look.connection) } },
                     adds = true,
                     playLabel = { card -> res.getString(R.string.request_named, card.title) },
+                    state = shelfState(),
                     playable = { card -> albums.firstOrNull { it.album == card.id }?.requested == false },
                 )
             }
@@ -245,7 +249,7 @@ fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> U
         Modifier
             .fillMaxWidth()
             .height(Theme.dimens.rowHeight)
-            .combinedClickable(enabled = song.album.isNotEmpty(), onClick = onOpen)
+            .whenContentShown { combinedClickable(enabled = song.album.isNotEmpty(), onClick = onOpen) }
             .semantics(mergeDescendants = true) {}
             .padding(start = Theme.dimens.pagePad, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,

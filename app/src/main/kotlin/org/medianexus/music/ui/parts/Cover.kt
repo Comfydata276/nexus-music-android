@@ -80,6 +80,8 @@ fun Cover(
         modifier.then(measure).clip(shapeOf(shape)).background(Theme.colors.raised),
         contentAlignment = Alignment.Center,
     ) {
+        // Removing the painters also releases Coil's calls and the retry subscription.
+        if (!LocalContentShown.current.value) return@Box
         var shown by remember(cover) { mutableStateOf(false) }
         var lastPainter by remember(cover) { mutableStateOf<Painter?>(null) }
         // Now Playing's large copy, once it has drawn: the usual one was only standing in
