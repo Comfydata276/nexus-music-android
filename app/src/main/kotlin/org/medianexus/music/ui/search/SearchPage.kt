@@ -68,7 +68,7 @@ import org.medianexus.music.net.Found
 import org.medianexus.music.net.Song
 import org.medianexus.music.ui.lists.CardGrid
 import org.medianexus.music.ui.lists.SelectionBar
-import org.medianexus.music.ui.lists.rememberSelection
+import org.medianexus.music.ui.lists.Selection
 import org.medianexus.music.ui.parts.CardData
 import org.medianexus.music.ui.parts.CardKind
 import org.medianexus.music.ui.parts.ChipRow
@@ -165,7 +165,7 @@ internal fun SearchPage(
             val live = state.value
             SearchInput(
                 live.resultsFor(typed), live.error?.takeIf { live.query == typed },
-                genres = typed.isEmpty(), searching = live.searching || live.query != typed,
+                genres = typed.isEmpty(),
             )
         }
     }
@@ -264,7 +264,7 @@ internal fun SearchPage(
             }
             projection?.emptyMessage != null -> {
                 SideEffect { retained = null }
-                if (input.searching) SkeletonRows() else PageStatus(PageState.Empty(projection.emptyMessage))
+                PageStatus(PageState.Empty(projection.emptyMessage))
                 null
             }
             projection != null -> {
@@ -316,7 +316,11 @@ private fun SearchAnswer(
     val res = LocalResources.current
     val drawn = display.drawn
     val view = drawn.view
-    val selection = rememberSelection(drawn.answer)
+    val submissionKey = drawn.answer.submissionKey
+    // A selection names the ordered song rows. A fresh copy of their metadata
+    // (for example a like) can keep those choices.
+    val songIds = remember(view.songs) { view.songs.map { it.id } }
+    val selection = remember(submissionKey, songIds) { Selection() }
     val interactive = rememberUpdatedState(display.interactive)
     var paintedSelection by remember(selection) { mutableStateOf(false) }
     val showSelection = if (display.interactive) {
@@ -347,9 +351,9 @@ private fun SearchAnswer(
                     top = false, current = canChoose,
                 )
             }
-            SearchResultsList(drawn.answer.scrollKey, display.interactive) {
+            SearchResultsList(submissionKey, display.interactive) {
                 val width = maxWidthOfPage
-                val shelfKey = drawn.answer.scrollKey
+                val shelfKey = submissionKey
                 drawn.refreshFailure?.let { failure ->
                     item(key = "failed") { FailedStrip(failure, onRetry = { if (canChoose()) retry() }) }
                 }
@@ -366,7 +370,7 @@ private fun SearchAnswer(
                 }
                 val chosen = drawn.kind
                 val wide = chosen != SearchKind.ALL
-                if (view.artistsFirst && artistsFound.isNotEmpty()) item(key = "artists-first", contentType = "shelf") { artists() }
+                if (view.artistsFirst && artistsFound.isNotEmpty()) item(key = "artists", contentType = "shelf") { artists() }
                 if (songs.isNotEmpty()) {
                     item(key = "songs-title", contentType = "title") {
                         SectionTitle(stringResource(R.string.songs), onShowAll = if (view.moreSongs) ({ if (canChoose()) showAllSongs() }) else null)
@@ -499,19 +503,18 @@ private data class SearchInput(
     val answer: Results?,
     val error: ApiError?,
     val genres: Boolean,
-    val searching: Boolean,
 )
 
 private data class SearchDisplay(val drawn: SearchProjection, val interactive: Boolean)
 
-/** Only the lazy scroll state changes identity. Shared row compositions can still be reused. */
+/** The scroll state belongs to the submission. Row compositions can be reused across replies. */
 @Composable
 private fun SearchResultsList(
-    answerKey: String,
+    submissionKey: String,
     interactive: Boolean,
     content: LazyListScope.() -> Unit,
 ) {
-    val list = key(answerKey) { rememberLazyListState() }
+    val list = key(submissionKey) { rememberLazyListState() }
     if (!interactive && list.isScrollInProgress) LaunchedEffect(list) {
         list.stopScroll(MutatePriority.PreventUserInput)
     }
@@ -527,9 +530,9 @@ private fun SearchResultsList(
 private fun Modifier.answerInput(interactive: Boolean): Modifier =
     if (interactive) this else focusProperties { canFocus = false }.clearAndSetSemantics { hideFromAccessibility() }
 
-/** A shelf can keep its composition across answers, but cannot restore another answer's scroll. */
+/** A shelf can keep its composition across replies, with fresh scroll state for a new submission. */
 @Composable
-private fun rememberShelfScroll(answer: String): LazyListState = key(answer) { rememberLazyListState() }
+private fun rememberShelfScroll(submission: String): LazyListState = key(submission) { rememberLazyListState() }
 
 
 private fun SearchView.contains(card: CardData): Boolean = when (card.kind) {

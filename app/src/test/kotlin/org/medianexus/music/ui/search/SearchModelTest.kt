@@ -58,14 +58,17 @@ class SearchModelTest {
         advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
         runCurrent()
         assertEquals(listOf("lantern" to 1), observations)
+        val submission = checkNotNull(model.state.value.results).submissionKey
         count = 2
         model.libraryChanged()
         runCurrent()
         assertEquals(2, model.state.value.found?.songs?.size)
+        assertEquals(submission, model.state.value.results?.submissionKey)
         assertEquals(listOf("lantern" to 1), observations)
         model.retry()
         runCurrent()
         assertEquals(listOf("lantern" to 1, "lantern" to 2), observations)
+        assertTrue(submission != checkNotNull(model.state.value.results).submissionKey)
     }
 
     @Test

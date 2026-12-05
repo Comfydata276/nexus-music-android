@@ -51,6 +51,7 @@ import coil3.decode.DataSource
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -59,6 +60,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -66,6 +68,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.medianexus.music.AccountGraph
+import org.medianexus.music.AccountWiring
 import org.medianexus.music.App
 import org.medianexus.music.R
 import org.medianexus.music.Reach
@@ -83,8 +87,12 @@ import org.medianexus.music.net.Album
 import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Found
+import org.medianexus.music.net.OfflineSwitch
 import org.medianexus.music.net.Song
 import org.medianexus.music.net.Subsonic
+import org.medianexus.music.store.Account
+import org.medianexus.music.store.AccountDirs
+import org.medianexus.music.store.Settings
 import org.medianexus.music.ui.downloads.DownloadMarks
 import org.medianexus.music.ui.parts.CoverArt
 import org.medianexus.music.ui.requests.OutsideSearch
@@ -108,6 +116,153 @@ class SearchPageTest {
     private val app get() = RuntimeEnvironment.getApplication() as App
     private val oldSong = Song(id = "a", title = "WWWWWWWWWWWW")
     private val newSong = Song(id = "b", title = "B")
+
+    @Test
+    fun likingASongRefreshesTheSameScrolledListInPlace() = withAccount { account ->
+        screen(firstAnswer = tracks("a"), account = account) { window ->
+            window.scrollBeyondFirstResults()
+            val title = "a track 13"
+            val position = window.scrollPosition()
+            val before = checkNotNull(window.model.state.value.results)
+            val more = app.getString(R.string.more_options_for, title)
+            window.tap(checkNotNull(window.description(more)).boundsInRoot.center)
+            val menu = checkNotNull(window.ui.menu)
+            assertEquals(title, menu.song.title)
+            // The song sheet's Like action acts on the song chosen from the row.
+            account.likes.toggle(menu.song)
+            window.ui.menu = null
+            window.awaitReplacement(before)
+            assertEquals("liking the row kept the list's place", position, window.scrollPosition(), 0.001f)
+            window.until("the like icon is painted on the same row") {
+                val liked = app.getString(R.string.liked)
+                window.nodes().any { it.has(title) && liked in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() }
+            }
+        }
+    }
+
+    @Test
+    fun likingASelectionRefreshesTheSameScrolledListInPlace() = withAccount { account ->
+        screen(firstAnswer = tracks("a"), account = account) { window ->
+            window.scrollBeyondFirstResults()
+            val position = window.scrollPosition()
+            val before = checkNotNull(window.model.state.value.results)
+            window.select("a track 12")
+            window.tap(window.node("a track 13").boundsInRoot.center)
+            window.find(app.getString(R.string.selected_count, 2))
+            val like = checkNotNull(window.description(app.getString(R.string.add_to_liked)))
+            window.tap(like.boundsInRoot.center)
+            window.until("both selected songs are liked") {
+                account.likes.isLiked("a-track-12") && account.likes.isLiked("a-track-13")
+            }
+            window.awaitReplacement(before)
+            assertEquals("liking the selection kept the list's place", position, window.scrollPosition(), 0.001f)
+            assertFalse(window.visible(app.getString(R.string.selected_count, 2)))
+        }
+    }
+
+    @Test
+    fun finishingTheLibraryCopyKeepsTheScrolledSearchInPlace() {
+        mockwebserver3.MockWebServer().use { server ->
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest): mockwebserver3.MockResponse {
+                    val body = when (request.url.encodedPath.substringAfterLast('/')) {
+                        "getScanStatus.view" -> ""","scanStatus":{"scanning":false,"count":1}"""
+                        "search3.view" -> ""","searchResult3":{"song":[{"id":"library-copy","title":"Copy song"}]}"""
+                        else -> ""
+                    }
+                    return mockwebserver3.MockResponse.Builder().body(
+                        """{"subsonic-response":{"status":"ok","version":"1.16.1"$body}}""",
+                    ).build()
+                }
+            }
+            server.start()
+            withAccount(Subsonic(server.url("/").toString(), "tester", "pass", okhttp3.OkHttpClient())) { account ->
+                val first = tracks("a")
+                val changed = first.copy(songs = first.songs.dropLast(2) + first.songs.takeLast(2).reversed())
+                screen(account = account, networkSearch = Search { _, _ -> if (account.copy.ready == null) first else changed }) { window ->
+                    window.scrollBeyondFirstResults()
+                    window.select("a track 12")
+                    val position = window.scrollPosition()
+                    val before = checkNotNull(window.model.state.value.results)
+                    assertNull(account.copy.ready)
+                    assertTrue(runBlocking { account.copy.check() })
+                    window.until("the replacement from the finished copy is drawn") {
+                        window.model.state.value.found == changed
+                    }
+                    window.awaitReplacement(before)
+                    assertEquals("the copy kept the list's place", position, window.scrollPosition(), 0.001f)
+                    assertFalse("changed rows cleared the selection", window.visible(app.getString(R.string.selected_count_one)))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun switchingOfflineKeepsTheScrolledAnswerLiveAndRetainsItsSelection() {
+        val entered = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<Found>()
+        val first = tracks("a")
+        var calls = 0
+        screen(withDownloadMarks = true, networkSearch = Search { _, _ ->
+            if (++calls == 1) first else { entered.complete(Unit); reply.await() }
+        }) { window ->
+            window.scrollBeyondFirstResults()
+            window.select("a track 12")
+            val position = window.scrollPosition()
+            val before = checkNotNull(window.model.state.value.results)
+            window.setOffline(true)
+            window.until("the offline refresh is waiting") { entered.isCompleted }
+            window.frame(380)
+            assertTrue("the previous rows are still live", window.accessible("a track 12"))
+            assertNull(window.description(app.getString(R.string.searching)))
+            reply.complete(first.copy(songs = first.songs.map { it.copy(artist = "Local artist") }))
+            window.awaitReplacement(before)
+            assertEquals("going offline kept the list's place", position, window.scrollPosition(), 0.001f)
+            assertTrue("same rows kept the selection", window.visible(app.getString(R.string.selected_count_one)))
+        }
+    }
+
+    @Test
+    fun anOfflineEmptyAnswerStaysAnEmptyMessageDuringTheOnlineRefresh() {
+        val entered = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<Found>()
+        var calls = 0
+        screen(withDownloadMarks = true, startsOffline = true, networkSearch = Search { _, _ ->
+            if (++calls == 1) Found() else { entered.complete(Unit); reply.await() }
+        }) { window ->
+            val offline = app.getString(R.string.search_nothing_phone, "a")
+            val online = app.getString(R.string.search_nothing, "a")
+            window.find(offline)
+            window.setOffline(false)
+            window.until("the server refresh is waiting") { entered.isCompleted }
+            window.frame(380)
+            assertTrue("the empty answer stayed visible during refresh", window.visible(offline) || window.visible(online))
+            assertNull(window.description(app.getString(R.string.searching)))
+            reply.complete(tracks("a"))
+            window.find("a track 2")
+        }
+    }
+
+    private fun withAccount(
+        api: Subsonic = Subsonic("http://127.0.0.1:9", "tester", "pass", okhttp3.OkHttpClient(), OfflineSwitch(true)),
+        check: (AccountGraph) -> Unit,
+    ) {
+        val dir = Files.createTempDirectory("search-account").toFile()
+        val dirs = AccountDirs(dir.resolve("data"), dir.resolve("cache"))
+        val account = AccountGraph(
+            Account(api.server, api.username, "fixture", dirs), api,
+            wiring = AccountWiring(MutableStateFlow(Settings()), MutableStateFlow(Reach(manual = true)), {}),
+        )
+        try {
+            check(account)
+        } finally {
+            runBlocking {
+                account.close().join()
+                account.scope.coroutineContext[kotlinx.coroutines.Job]?.join()
+            }
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun aSelectedAnswerKeepsItsBarAndRowsInPlaceWhileHeld() = screen(firstAnswer = tracks("a")) { window ->
@@ -417,12 +572,22 @@ class SearchPageTest {
         assertTrue(window.played.isEmpty())
 
         window.edit("a")
-        window.find(oldSong.title)
+        window.until("fresh A can take a gesture") { window.accessible(oldSong.title) }
+        val swipeRow = window.node(oldSong.title).boundsInRoot
+        val strip = Rect(swipeRow.left, swipeRow.top, swipeRow.left + 20, swipeRow.bottom)
+        val rowAtRest = window.pixelsIn(swipeRow)
+        val noStrip = window.pixelsIn(strip)
         val origin = Offset(row.left + 85, target.y)
         val swipe = window.down(origin)
-        window.move(swipe, origin + Offset(32f, 0f))
+        window.move(swipe, origin + Offset(64f, 0f))
+        assertFalse("the live swipe painted a displaced row", rowAtRest.contentEquals(window.pixelsIn(swipeRow)))
+        assertFalse("the live swipe painted its queue strip", noStrip.contentEquals(window.pixelsIn(strip)))
         window.edit("b")
-        window.frame(32)
+        window.frame(16)
+        // Cancellation takes precedence over holding the swipe's painted displacement.
+        assertFalse("A is inert on the first held frame", window.accessible(oldSong.title))
+        assertArrayEquals("the cancelled row rests on the first held frame", rowAtRest, window.pixelsIn(swipeRow))
+        assertArrayEquals("the cancelled strip is gone on the first held frame", noStrip, window.pixelsIn(strip))
         val hapticsBefore = window.haptics.size
         window.move(swipe, origin + Offset(200f, 0f))
         window.up(swipe, origin + Offset(200f, 0f))
@@ -620,10 +785,13 @@ class SearchPageTest {
         networkSearch: Search? = null,
         loadedCover: String? = null,
         onResultsComposed: (() -> Unit)? = null,
+        account: AccountGraph? = null,
+        startsOffline: Boolean = false,
         check: (Window) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks, networkSearch, loadedCover, onResultsComposed)
+        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks,
+            networkSearch, loadedCover, onResultsComposed, account, startsOffline)
         try {
             window.frame(150)
             check(window)
@@ -640,8 +808,9 @@ class SearchPageTest {
         val activity: ComponentActivity, song: Song?, hasOutside: Boolean, keepFirstWaiting: Boolean,
         firstAnswer: Found?, withDownloadMarks: Boolean, networkSearch: Search?, loadedCover: String?,
         onResultsComposed: (() -> Unit)?,
+        account: AccountGraph?, startsOffline: Boolean,
     ) {
-        val ui = Ui(app.graph, Navigator.fresh())
+        val ui = Ui(app.graph, Navigator.fresh()).apply { this.account = account }
         val played = arrayListOf<String>()
         val haptics = arrayListOf<HapticFeedbackType>()
         val covers = CopyOnWriteArrayList<String>()
@@ -662,7 +831,8 @@ class SearchPageTest {
             }
         }, waitMillis = 0)
         private val downloads = mutableStateOf(DownloadsState(), neverEqualPolicy())
-        private val downloadMarks = if (withDownloadMarks) DownloadMarks(downloads, mutableStateOf(Reach())) { true } else null
+        private val reach = mutableStateOf(Reach(manual = startsOffline))
+        private val downloadMarks = if (withDownloadMarks) DownloadMarks(downloads, reach) { true } else null
         var markReads = 0
             private set
 
@@ -820,6 +990,35 @@ class SearchPageTest {
         fun scrollVertically(by: Float) {
             val list = nodes().first { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
             scroll(list, 0f, by)
+        }
+
+        fun scrollPosition(): Float = nodes().firstNotNullOf {
+            it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
+        }.value()
+
+        fun scrollBeyondFirstResults() {
+            find("a track 2")
+            chooseChip(app.getString(R.string.songs))
+            scrollVertically(570f)
+            find("a track 13")
+            assertTrue("the fixture scrolled beyond the first result", scrollPosition() > 4f)
+        }
+
+        fun select(title: String) {
+            val target = node(title).boundsInRoot.center
+            val press = down(target)
+            frame(600)
+            up(press, target)
+            find(app.getString(R.string.selected_count_one))
+        }
+
+        fun awaitReplacement(before: Results) {
+            until("the submitted words got an automatic replacement") { model.state.value.results?.let { it !== before } == true }
+            repeat(3) { frame(16) }
+        }
+
+        fun setOffline(offline: Boolean) {
+            reach.value = Reach(manual = offline)
         }
 
         private fun scroll(node: SemanticsNode, x: Float, y: Float) {

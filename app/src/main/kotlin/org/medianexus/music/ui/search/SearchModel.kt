@@ -17,12 +17,12 @@ import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
 import org.medianexus.music.library.SearchRank
 
-/** One reply with its own selection and scroll positions, even if its contents match
- *  a previous reply. Its query is the one that can use it. */
-class Results(val query: String, val found: Found) {
-    /** A saveable key for the scroll positions belonging to this reply. */
-    internal val scrollKey: String = java.util.UUID.randomUUID().toString()
-}
+/** One reply, with a saveable identity shared by the replies to the same submission. */
+class Results(
+    val query: String,
+    val found: Found,
+    internal val submissionKey: String = java.util.UUID.randomUUID().toString(),
+)
 
 /** A search that failed, and the words it was for. */
 data class Failure(val query: String, val error: ApiError)
@@ -73,8 +73,9 @@ class SearchModel(
     /** A submitted search's observation, given its count when the request finishes. */
     private val observe: (String) -> ((Int) -> Unit)? = { null },
 ) {
-    /** Automatic replacements keep the submission and its single observation. */
+    /** Automatic replacements keep the scroll positions and single observation of a submission. */
     private class Submission {
+        val key: String by lazy { java.util.UUID.randomUUID().toString() }
         private var began = false
         private var observation: ((Int) -> Unit)? = null
 
@@ -169,7 +170,7 @@ class SearchModel(
             return
         }
         done = ask.serial
-        if (typed.value.serial == ask.serial) now.value = SearchState(query, Results(query, found))
+        if (typed.value.serial == ask.serial) now.value = SearchState(query, Results(query, found, ask.submission.key))
         finish(ask, found.songs.size + found.albums.size + found.artists.size)
     }
 
