@@ -68,7 +68,9 @@ internal class LinkSide(
      *  player's looper: at each capture, on the player's callbacks, and every
      *  [SOUND_EVERY_MS] while the player means to play or its status can move by itself. */
     private val looper = android.os.Handler(android.os.Looper.myLooper() ?: android.os.Looper.getMainLooper())
-    private val output = LinkOutput(sinkClock)
+    private val output = LinkOutput(sinkClock, trace = if (org.medianexus.music.BuildConfig.DEBUG) { line ->
+        android.util.Log.i("NexusLinkTrace", "$line media3Ms=${exo.currentPosition} media3Entry=${exo.currentMediaItemIndex}")
+    } else null)
     val sound = LinkSound(::soundRead, afterTurn = { looper.post(it) })
     private var soundShown: String? = null
     private val soundTick = Runnable { soundTurn() }

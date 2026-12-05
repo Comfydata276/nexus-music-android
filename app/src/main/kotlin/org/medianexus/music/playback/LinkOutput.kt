@@ -178,7 +178,11 @@ internal class ClockedSink(sink: AudioSink, private val clock: SinkClock) : Forw
  *   since, or already at the place sought (Media3 had nothing to do). Until then what it
  *   plays is from before the seek.
  */
-internal class LinkOutput(private val clock: SinkClock) {
+internal class LinkOutput(
+    private val clock: SinkClock,
+    /** Debug builds: each reading, for the walks' trace (logcat `NexusLinkTrace`). */
+    private val trace: ((String) -> Unit)? = null,
+) {
     sealed interface Output {
         /** The output could not be read (the tracker keeps its word until its stall deadline). */
         data object Unreadable : Output
@@ -217,7 +221,11 @@ internal class LinkOutput(private val clock: SinkClock) {
         }
         heard = entry
         ahead = reading.readingAhead
+        trace?.invoke("advancing entry=$entry ${describe(reading)}")
     }
+
+    private fun describe(r: SinkClock.Reading) =
+        "gen=${r.generation} outUs=${r.positionUs} entryMs=${r.entryMs} seg=${r.segment} readToEnd=${r.readToEnd} readingAhead=${r.readingAhead}"
 
     /** Media3 was asked to seek to [targetMs] (`DISCONTINUITY_REASON_SEEK`, told on the
      *  player's looper, which can be before the playback thread has flushed the old output). */
@@ -226,6 +234,7 @@ internal class LinkOutput(private val clock: SinkClock) {
         // Flushed since the last reading and not running yet: nothing from before the seek
         // can be read from here on.
         seek = if (reading.generation != generation && reading.positionUs == null) null else Seek(reading.generation, targetMs)
+        trace?.invoke("seeked target=$targetMs pending=${seek != null} ${describe(reading)}")
     }
 
     private fun begin(reading: SinkClock.Reading) {
@@ -260,6 +269,12 @@ internal class LinkOutput(private val clock: SinkClock) {
      */
     fun read(cursor: Long?, next: Long?, intent: Boolean): Seen {
         val reading = clock.reading()
+        val seen = readNow(reading, cursor, next, intent)
+        trace?.invoke("read cursor=$cursor next=$next intent=$intent heard=$heard ahead=$ahead seek=${seek?.targetMs} ${describe(reading)} -> ${seen.output} finished=${seen.decoderFinished}")
+        return seen
+    }
+
+    private fun readNow(reading: SinkClock.Reading, cursor: Long?, next: Long?, intent: Boolean): Seen {
         begin(reading)
         follow(reading)
         if (heard != null && heard == cursor && !ahead) heardNext = next
