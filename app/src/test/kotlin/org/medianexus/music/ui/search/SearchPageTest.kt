@@ -42,10 +42,14 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextRange
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
+import coil3.asImage
 import coil3.annotation.DelicateCoilApi
 import coil3.fetch.FetchResult
 import coil3.fetch.Fetcher
+import coil3.fetch.ImageFetchResult
+import coil3.decode.DataSource
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +59,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -71,10 +76,14 @@ import org.medianexus.music.core.SongOffer
 import org.medianexus.music.downloads.Active
 import org.medianexus.music.downloads.DownloadsState
 import org.medianexus.music.downloads.SongState
+import org.medianexus.music.library.Search
+import org.medianexus.music.library.SearchLimits
+import org.medianexus.music.library.ServerSearch
 import org.medianexus.music.net.Album
 import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Found
 import org.medianexus.music.net.Song
+import org.medianexus.music.net.Subsonic
 import org.medianexus.music.ui.downloads.DownloadMarks
 import org.medianexus.music.ui.parts.CoverArt
 import org.medianexus.music.ui.requests.OutsideSearch
@@ -100,20 +109,76 @@ class SearchPageTest {
     private val newSong = Song(id = "b", title = "B")
 
     @Test
-    fun theHeldAnswerIsNotDrawnAndCannotTakeATapPressOrSwipe() = screen { window ->
+    fun aHeldServerReplyKeepsThePreviousAnswerPainted() {
+        val askedForB = CountDownLatch(1)
+        val releaseB = CountDownLatch(1)
+        mockwebserver3.MockWebServer().use { server ->
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest): mockwebserver3.MockResponse {
+                    val song = when (request.url.queryParameter("query")) {
+                        "a" -> oldSong
+                        "b" -> {
+                            askedForB.countDown()
+                            check(releaseB.await(10, TimeUnit.SECONDS))
+                            newSong
+                        }
+                        else -> error("Unexpected search path: ${request.url.encodedPath}")
+                    }
+                    return mockwebserver3.MockResponse.Builder().body(
+                        """{"subsonic-response":{"status":"ok","version":"1.16.1","searchResult3":{"song":[{"id":"${song.id}","title":"${song.title}"}]}}}""",
+                    ).build()
+                }
+            }
+            server.start()
+            val search = ServerSearch(Subsonic(server.url("/").toString(), "tester", "pass", okhttp3.OkHttpClient()))
+            try {
+                screen(networkSearch = search) { window ->
+                    window.find(oldSong.title)
+                    val bounds = window.node(oldSong.title).boundsInRoot
+                    val title = Rect(bounds.left + 122, bounds.top + 6, bounds.left + 186, bounds.top + 32)
+                    assertTrue("the device canvas can see the first title", window.litPixels(title) > 0)
+                    val painted = window.pixelsIn(title)
+                    window.edit("b")
+                    window.until("the server is holding B") { askedForB.count == 0L }
+                    repeat(4) {
+                        window.frame(16)
+                        assertArrayEquals("A's title pixels while the server holds B", painted, window.pixelsIn(title))
+                        assertFalse(window.accessible(oldSong.title))
+                    }
+                    window.tap(bounds.center)
+                    assertTrue(window.played.isEmpty())
+                    assertNull(window.ui.menu)
+                    releaseB.countDown()
+                    window.find(newSong.title)
+                    window.tap(window.node(newSong.title).boundsInRoot.center)
+                    assertEquals(listOf(newSong.id), window.played)
+                }
+            } finally {
+                releaseB.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun theHeldAnswerStaysPaintedAndCannotTakeATapPressOrSwipe() = screen { window ->
         window.find(oldSong.title)
         val row = window.node(oldSong.title).boundsInRoot
         val target = row.center
         // Both titles begin at the same place. Only A reaches this part of its row.
         val oldTitle = Rect(row.left + 122, row.top + 6, row.left + 186, row.top + 32)
         assertTrue("the bitmap probe can see A's title", window.litPixels(oldTitle) > 0)
+        val painted = window.pixelsIn(oldTitle)
         assertTrue("Android exposes the visible answer", window.accessible(oldSong.title))
         val before = window.ui.player.queue.value
         val playing = window.ui.player.song.value
         val stale = linkedSetOf<String>()
         fun observeFrame(phase: String) {
             if (window.accessible(oldSong.title)) stale += "A was accessible during $phase"
-            if (window.litPixels(oldTitle) != 0) stale += "A was drawn during $phase"
+            if (window.accessible(newSong.title)) {
+                if (window.litPixels(oldTitle) != 0) stale += "A was still drawn after B arrived"
+            } else if (!painted.contentEquals(window.pixelsIn(oldTitle))) {
+                stale += "A's title changed while the answer was held during $phase"
+            }
         }
         val pressed = window.down(target)
         window.edit("b")
@@ -195,6 +260,49 @@ class SearchPageTest {
         window.until("A's cover request is in flight") { "cover-a" in window.covers }
         window.edit("b")
         window.until("hiding A cancelled its Coil fetch") { "cover-a" in window.cancelledCovers }
+    }
+
+    @Test
+    fun aLoadedCoverStaysPaintedWithoutNewArtworkWork() = screen(
+        oldSong.copy(coverArt = "cover-a"), loadedCover = "cover-a",
+    ) { window ->
+        window.find(oldSong.title)
+        val row = window.node(oldSong.title).boundsInRoot
+        val cover = Rect(row.left + 24, row.center.y - 6, row.left + 36, row.center.y + 6)
+        window.until("A's cover has been painted") {
+            window.pixelsIn(cover).any { it == android.graphics.Color.MAGENTA }
+        }
+        val painted = window.pixelsIn(cover)
+        val requests = window.covers.toList()
+        window.edit("b")
+        window.until("B is held") { window.waitingForB.isCompleted }
+        repeat(6) {
+            window.frame(16)
+            assertArrayEquals("A's already loaded cover stays painted", painted, window.pixelsIn(cover))
+        }
+        assertEquals(requests, window.covers.toList())
+    }
+
+    @Test
+    fun theHeldAnswerKeepsItsVerticalPositionUntilTheReplacement() = screen(
+        outside = true, firstAnswer = filled("a"),
+    ) { window ->
+        window.find("a library song 1")
+        window.scrollVertically(2400f)
+        window.find("Album a 1")
+        val card = window.node("Album a 1").boundsInRoot
+        val title = Rect(card.left, card.bottom - 47, card.right, card.bottom - 12)
+        val painted = window.pixelsIn(title)
+        window.edit("b")
+        window.until("B is held at A's scroll position") { window.waitingForB.isCompleted }
+        repeat(6) {
+            window.frame(16)
+            assertArrayEquals("A's shelf should remain at its scroll position", painted, window.pixelsIn(title))
+            assertFalse(window.accessible("Album a 1"))
+        }
+        window.outside.value = look("b")
+        window.release.complete(filled("b"))
+        window.find("b library song 1")
     }
 
     @Test
@@ -287,10 +395,12 @@ class SearchPageTest {
         keepFirstWaiting: Boolean = false,
         firstAnswer: Found? = null,
         withDownloadMarks: Boolean = false,
+        networkSearch: Search? = null,
+        loadedCover: String? = null,
         check: (Window) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks)
+        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks, networkSearch, loadedCover)
         try {
             window.frame(150)
             check(window)
@@ -305,7 +415,7 @@ class SearchPageTest {
 
     private inner class Window(
         val activity: ComponentActivity, song: Song?, hasOutside: Boolean, keepFirstWaiting: Boolean,
-        firstAnswer: Found?, withDownloadMarks: Boolean,
+        firstAnswer: Found?, withDownloadMarks: Boolean, networkSearch: Search?, loadedCover: String?,
     ) {
         val ui = Ui(app.graph, Navigator.fresh())
         val played = arrayListOf<String>()
@@ -317,7 +427,9 @@ class SearchPageTest {
         val release = CompletableDeferred<Found>()
         val outside = MutableStateFlow(if (hasOutside) look("a") else OutsideSearch.State())
         val model = SearchModel(null, search = {
-            if (it == "b") {
+            if (networkSearch != null) {
+                networkSearch.find(it, SearchLimits())
+            } else if (it == "b") {
                 waitingForB.complete(Unit)
                 release.await()
             } else {
@@ -364,6 +476,11 @@ class SearchPageTest {
                 object : Fetcher {
                     override suspend fun fetch(): FetchResult? {
                         covers += art.id
+                        if (art.id == loadedCover) {
+                            val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+                            bitmap.eraseColor(android.graphics.Color.MAGENTA)
+                            return ImageFetchResult(bitmap.asImage(), isSampled = false, dataSource = DataSource.MEMORY)
+                        }
                         try {
                             awaitCancellation()
                         } finally {
@@ -519,6 +636,15 @@ class SearchPageTest {
             host.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_TAB))
             frame(16)
             return handled
+        }
+
+        fun pixelsIn(area: Rect): IntArray {
+            val image = checkNotNull(pixels)
+            val width = area.right.toInt() - area.left.toInt()
+            val height = area.bottom.toInt() - area.top.toInt()
+            return IntArray(width * height).also {
+                image.getPixels(it, 0, width, area.left.toInt(), area.top.toInt(), width, height)
+            }
         }
 
         fun litPixels(area: Rect): Int {

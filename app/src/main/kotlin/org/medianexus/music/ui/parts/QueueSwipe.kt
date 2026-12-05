@@ -87,10 +87,10 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
     var left by remember { mutableFloatStateOf(0f) }
     var shift by remember { mutableFloatStateOf(0f) }
 
-    val shown = LocalContentShown.current.value
+    val shown = LocalContentInteractive.current.value
     Box(
         modifier.fillMaxWidth().clipToBounds().onGloballyPositioned { left = it.positionInWindow().x }
-            .whenContentShown { pointerInput(edge, trigger, haptics) {
+            .whenContentInteractive { pointerInput(edge, trigger, haptics) {
                 var returning: Job? = null
                 try {
                     awaitEachGesture {

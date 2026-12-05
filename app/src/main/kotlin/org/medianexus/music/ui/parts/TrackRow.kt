@@ -112,7 +112,7 @@ fun TrackRow(
         else -> null
     }
     val menu by rememberUpdatedState(onLongClick ?: onMore)
-    val press = Modifier.whenContentShown {
+    val press = Modifier.whenContentInteractive {
         if (unavailable) {
             // The menu is still available by long press when the song can't play.
             pointerInput(Unit) { detectTapGestures(onLongPress = { menu() }) }
@@ -123,7 +123,7 @@ fun TrackRow(
     }
     val add: (() -> Unit)? = queueSong?.takeIf { !unavailable && it.id.isNotEmpty() && it.radioUrl.isEmpty() }?.let { song ->
         val ui = LocalUi.current
-        val aim = if (LocalContentShown.current.value) org.medianexus.music.ui.player.paintedPlayer() else null
+        val aim = if (LocalContentInteractive.current.value) org.medianexus.music.ui.player.paintedPlayer() else null
         ({ if (aim != null && canQueue?.invoke() != false) ui.queueSongs(listOf(song), next = false, aim) })
     }
     val addLabel = stringResource(R.string.add_to_queue)

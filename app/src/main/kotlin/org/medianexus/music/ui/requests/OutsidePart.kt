@@ -44,7 +44,7 @@ import org.medianexus.music.ui.parts.MediaCard
 import org.medianexus.music.ui.parts.SectionTitle
 import org.medianexus.music.ui.parts.Shelf
 import org.medianexus.music.ui.parts.SkeletonRows
-import org.medianexus.music.ui.parts.whenContentShown
+import org.medianexus.music.ui.parts.whenContentInteractive
 import org.medianexus.music.ui.search.SearchKind
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
@@ -249,7 +249,7 @@ fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> U
         Modifier
             .fillMaxWidth()
             .height(Theme.dimens.rowHeight)
-            .whenContentShown { combinedClickable(enabled = song.album.isNotEmpty(), onClick = onOpen) }
+            .whenContentInteractive { combinedClickable(enabled = song.album.isNotEmpty(), onClick = onOpen) }
             .semantics(mergeDescendants = true) {}
             .padding(start = Theme.dimens.pagePad, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
