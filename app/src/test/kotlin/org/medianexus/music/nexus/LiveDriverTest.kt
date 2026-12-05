@@ -1197,13 +1197,16 @@ class LiveDriverTest {
         ReplyWire(backend, wire = late::wrap).use { rig ->
             rig.open()
             late.arm.set(true)
-            rig.writeByMs = rig.now + 300
+            rig.writeByMs = rig.now + 1_500
             rig.sendReply()
+            // The worker is parked only once the Ask is in the socket: its grant is checked on
+            // the worker first, so parking sooner could hold the Ask back before any write
+            // (a race the gates once lost). Its deadline is armed by then and falls inside the park.
+            assertTrue("the Ask did not reach the socket", late.entered.await(5, TimeUnit.SECONDS))
             val save = rig.parkWorker()
             try {
-                assertTrue("the Ask did not reach the socket", late.entered.await(5, TimeUnit.SECONDS))
                 assertTrue("the deadline waited for the parked account worker",
-                    late.cancelled.await(3, TimeUnit.SECONDS))
+                    late.cancelled.await(5, TimeUnit.SECONDS))
                 late.release.countDown()
                 assertNull("a late Ask reached the relay", rig.heard.poll(500, TimeUnit.MILLISECONDS))
             } finally {
