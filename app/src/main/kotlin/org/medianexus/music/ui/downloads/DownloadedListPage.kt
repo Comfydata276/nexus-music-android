@@ -33,7 +33,9 @@ import org.medianexus.music.ui.parts.TrackRow
 import org.medianexus.music.ui.parts.TrackRowData
 import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.songCount
+import org.medianexus.music.ui.player.aimAtFingerDown
 import org.medianexus.music.ui.player.paintedListPlayback
+import org.medianexus.music.ui.player.rememberPaintedAt
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.SongMenu
@@ -88,6 +90,8 @@ fun DownloadedListPage(route: Route.Downloaded) {
     val key = "${DownloadedViews.SOURCE}:${route.list}"
     val player = ui.player
     val playback = paintedListPlayback()
+    // The header's presses are aimed at what was painted when their finger went down (rule A).
+    val pressed = rememberPaintedAt(playback)
     val from = playback.from
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     val shuffle = if (from.isList(key)) playback.shuffle else settings.lists[key]?.shuffle ?: false
@@ -140,10 +144,12 @@ fun DownloadedListPage(route: Route.Downloaded) {
                 playing = from.isList(key) && !from.paused,
                 onPlay = {
                     val start = { arranged?.let { a -> ui.play(a.list, rows.firstOrNull() ?: 0, name, key, anyStart = true, view = a.view, shown = order) } }
-                    if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) { start() } else start()
+                    val at = pressed.forPress()
+                    if (at.from.isList(key)) player.playPause(at.aim, wasPlaying = !at.from.paused) { start() } else start()
                 },
                 shuffle = shuffle,
-                onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
+                onShuffle = { ui.toggleListShuffle(key, pressed.forPress(), shuffle) },
+                modifier = Modifier.aimAtFingerDown(pressed),
                 inline = inline,
                 // Everything here is downloaded (or on its way back after a retry): the
                 // button offers to remove it, as on a list's own page, and by the same path

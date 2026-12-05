@@ -81,10 +81,10 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
     val ownQueue by player.queue.collectAsStateWithLifecycle()
+    // Following: the bridge's one decision for the painted entry (rule C, second closing round).
     val playing = when {
         !follows -> ownPlaying
-        preview != null -> snapshot.previewPlaying
-        else -> remote?.playButtonShowsPause == true
+        else -> snapshot?.shownPlaying ?: if (preview != null) snapshot.previewPlaying else remote?.playButtonShowsPause == true
     }
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
@@ -97,6 +97,9 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val res = androidx.compose.ui.platform.LocalResources.current
     val local = !follows
     val aim = paintedPlayer(ownQueue, host, snapshot, remote)
+    // Each press (button, swipe, accessibility action) is aimed at what was painted when its
+    // finger went down, or at that moment for an accessibility action (rule A).
+    val pressed = rememberPaintedAt(aim)
     MiniPlayerFace(
         cover = now?.coverArt.orEmpty(),
         title = now?.title.orEmpty(),
@@ -111,14 +114,14 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         },
         playing = playing,
         playEnabled = !waiting,
-        onPlayPause = { player.playPause(aim, wasPlaying = playing) },
+        onPlayPause = { player.playPause(pressed.forPress(), wasPlaying = playing) },
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
         duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
         onOpen = { ui.nowPlaying = true },
-        onNext = { player.next(aim) },
-        onPrevious = { player.previous(aim) },
-        modifier = modifier,
+        onNext = { player.next(pressed.forPress()) },
+        onPrevious = { player.previous(pressed.forPress()) },
+        modifier = modifier.aimAtFingerDown(pressed),
     )
 }
 

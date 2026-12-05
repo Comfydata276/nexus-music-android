@@ -207,6 +207,46 @@ class PageListControlsTest {
         }
     }
 
+    /** P64 second closing round, rule D: Stop steering is a choice about where sound should be.
+     *  A lapsed page action already posted to Main, but not yet run, when the person taps Stop
+     *  steering (Connect's button, [PhoneLink.stopSteering]) does not start the album here. */
+    @Test
+    @Config(application = App::class)
+    fun aLapsedPageActionPostedBeforeStopSteeringNeverRuns() {
+        val app = RuntimeEnvironment.getApplication()
+        val ui = Ui(app.graph, Navigator.fresh())
+        val turns = Turns(routed = true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val link = opened(turns, scope)
+            ui.player.phoneLink = link
+            link.wake()
+            until("the route is painted") { link.startTarget() != null }
+            var instead = 0
+            turns.hold = CountDownLatch(1)
+            link.control(JsonPrimitive("shuffle"), PlayerAim.Steered(1, 11, north)) { instead++ }
+            checkNotNull(turns.events.poll(5, TimeUnit.SECONDS))
+            turns.hold?.countDown()
+            // The bridge finds the press lapsed and its page action is posted to Main; Main has
+            // not run it yet when Stop steering is tapped.
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (shadowOf(Looper.getMainLooper()).isIdle && System.nanoTime() < end) Thread.sleep(5)
+            Thread.sleep(100)
+            link.stopSteering()
+            repeat(30) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
+            assertEquals("the lapsed page action ran after Stop steering", 0, instead)
+            // The control: with nothing chosen after the press, the same page action runs once.
+            link.wake()
+            until("the route is painted again") { link.startTarget() != null }
+            link.control(JsonPrimitive("shuffle"), PlayerAim.Steered(1, 11, north)) { instead++ }
+            checkNotNull(turns.events.poll(5, TimeUnit.SECONDS))
+            until("the lapsed press's page action") { instead == 1 }
+        } finally {
+            ui.player.phoneLink = null
+            scope.cancel()
+        }
+    }
+
     /** P64 closing round, rule A: a press on a player painted from core's summary quotes that
      *  summary's handle, as the surface painted it, to the link. */
     @Test

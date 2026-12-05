@@ -246,6 +246,8 @@ private fun UpNextList(aim: PlayerAim, remote: Steered?) {
     val colors = Theme.colors
     val own = (aim as? PlayerAim.Here)?.queue
     val queue = own ?: remote?.queue ?: UpNext()
+    // A row's jump is aimed at what was painted when its finger went down (rule A).
+    val pressed = rememberPaintedAt(aim)
     BasicText(
         stringResource(if (queue.songs.isEmpty()) R.string.nothing_queued_after else R.string.up_next),
         Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() },
@@ -257,10 +259,11 @@ private fun UpNextList(aim: PlayerAim, remote: Steered?) {
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
+                .aimAtFingerDown(pressed)
                 .clickable(role = Role.Button) {
                     if (own == null) {
                         ui.player.linkedControl(org.medianexus.music.nexus.PhoneLink.press("jump",
-                            kotlinx.serialization.json.JsonPrimitive(index)), aim)
+                            kotlinx.serialization.json.JsonPrimitive(index)), pressed.forPress())
                     } else uid?.let { ui.player.jump(it, own) }
                 }
                 .padding(horizontal = 16.dp),

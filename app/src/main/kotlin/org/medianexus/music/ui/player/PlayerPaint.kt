@@ -20,7 +20,8 @@ internal fun paintedPlayer(queue: UpNext, host: HostUi?, snapshot: PhoneLink.Sna
         if (host?.another == true) return PlayerAim.Host(host.transportDevice, remote?.handle,
             summary = snapshot?.summaryHandle?.takeIf { remote == null })
     } else if (snapshot != null && (snapshot.controlsRemote || snapshot.steering != null)) {
-        return PlayerAim.Steered(snapshot.selectedRow, remote?.handle)
+        return PlayerAim.Steered(snapshot.selectedRow, remote?.handle,
+            summary = snapshot.summaryHandle?.takeIf { remote == null && snapshot.previewSong != null })
     }
     return PlayerAim.Here(queue)
 }
@@ -56,7 +57,7 @@ internal fun paintedListPlayback(): ListPlayback {
 internal fun remoteListPlayback(aim: PlayerAim, snapshot: PhoneLink.Snapshot?): ListPlayback {
     val list = snapshot?.remoteList ?: return ListPlayback(aim, PlayingFrom(), false)
     val remote = snapshot.remote?.takeUnless { snapshot.previewSong != null }
-    val playing = snapshot.remotePlayWanted ?: remote?.playButtonShowsPause
+    val playing = snapshot.shownPlaying ?: snapshot.remotePlayWanted ?: remote?.playButtonShowsPause
         ?: (snapshot.previewSong != null && snapshot.previewPlaying)
     val aimed = when (aim) {
         is PlayerAim.Host -> aim.copy(list = list)

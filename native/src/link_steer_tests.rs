@@ -1697,3 +1697,107 @@ fn a_waiting_press_is_settled_across_the_service_going_and_coming_back() {
         .filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _)))).count();
     assert_eq!(pauses, 0, "the press was sent again");
 }
+
+// ---- P64 second closing round: a steered press keeps its summary; one decision per entry ----
+
+/// B's own Playing report (a sound notice), ahead of any Full of B.
+fn harbour_playing(rig: &Rig, mask: u64) -> Payload {
+    let mut applied = harbour_facts(true);
+    applied["mask"] = mask.into();
+    applied["sound"] = "playing".into();
+    applied["position_ms"] = 2_000.into();
+    measured(&harbour(rig), applied)
+}
+
+/// What every surface must say about B once B is painted while a Pause pressed on A still waits:
+/// B as reported (playing), the press's projection nowhere, and the row the same as the players.
+fn b_drawn_as_reported(snapshot: &Value, about: &Value) {
+    assert_eq!(snapshot["remote_preview"]["title"], "Harbour Road", "{snapshot}");
+    assert_eq!(snapshot["remote"]["view"]["pending"], true, "the Pause still waits on A: {}", snapshot["remote"]);
+    assert_eq!(about, "Playing Harbour Road", "the row draws B as reported: {snapshot}");
+    assert_eq!(snapshot["shown"]["playing"], true, "the players draw B as reported: {snapshot}");
+    assert_eq!(snapshot["shown"]["waiting"], false, "no press was made on B: {snapshot}");
+}
+
+/// Rule C (second closing round): a projection belongs to the song the press was made on.
+/// Pause pressed on A waits; Den starts B and B's Playing report arrives before a Full for B.
+/// B is drawn from what was reported about it: the players' one decision (`shown`) and the
+/// Devices row (steer) or the host's row (one-host) both say B is playing, never "Paused on B".
+#[test]
+fn a_waiting_pause_on_one_song_is_never_drawn_on_the_next() {
+    // Steer mode.
+    let (mut rig, row, before) = steered_den(facts(1, "buffering", "al-north"));
+    let view = before.snapshot["remote"]["handle"].as_u64().unwrap();
+    let pause = serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let paused = rig.turn(1_100, pause, stopped(), &no_command, &|| None);
+    assert_eq!(selected_row(&paused, row)["row"]["about"], "Paused on North Arcade");
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, harbour_playing(&rig, 119));
+    let moved = rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None);
+    b_drawn_as_reported(&moved.snapshot, &selected_row(&moved, row)["row"]["about"]);
+    // While A was painted, its Pause was projected and waiting (the same one decision).
+    assert_eq!(paused.snapshot["shown"], json!({"playing": false, "waiting": true}), "{}", paused.snapshot);
+}
+
+/// Rule C, one-host mode: the same sequence, with the host's row.
+#[test]
+fn a_waiting_pause_on_one_song_is_never_drawn_on_the_next_one_host() {
+    let mut applied = facts(1, "buffering", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    let pause = serde_json::from_value::<Event>(json!({"host_control": {
+        "device": rig.den.device.get(), "view": out.snapshot["remote"]["handle"], "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let paused = rig.turn(250, pause, stopped(), &no_command, &|| None);
+    assert_eq!(paused.snapshot["host"]["playing_on"]["about"], "Paused on North Arcade");
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, harbour_playing(&rig, 102));
+    let moved = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    b_drawn_as_reported(&moved.snapshot, &moved.snapshot["host"]["playing_on"]["about"]);
+    assert_eq!(paused.snapshot["shown"], json!({"playing": false, "waiting": true}), "{}", paused.snapshot);
+}
+
+/// Rule A in steer mode (second closing round): a Next begun on core's summary of B carries
+/// that summary. With no Full of B it is refused in words and nothing is sent: it is never a
+/// bare row the steer path would aim at whatever is current. Once B's own Full is in, the same
+/// press goes, guarded by that Full.
+#[test]
+fn a_steered_press_begun_on_a_summary_carries_it_and_is_never_a_bare_row() {
+    let (mut rig, row, before) = steered_den(facts(1, "playing", "al-north"));
+    // A Pause on A is out when Den moves to B (its answer will owe the Full that brings B's).
+    let view = before.snapshot["remote"]["handle"].as_u64().unwrap();
+    let pause = serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let paused = rig.turn(1_100, pause, stopped(), &no_command, &|| None);
+    let ask = sends(&paused).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))))
+        .expect("the Pause is sent");
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([64; 16]), None, harbour_playing(&rig, 119));
+    let painted = rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(painted.snapshot["remote_preview"]["title"], "Harbour Road", "{}", painted.snapshot);
+    let on_b = painted.snapshot["remote_summary"]["handle"].as_u64().expect("B's summary");
+    let next = |summary: u64| serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "action": {"transport": "next"}, "summary": summary,
+    }})).unwrap();
+    let early = rig.turn(1_250, next(on_b), stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&early]), 0, "a bare Next went: {:?}", early.effects);
+    assert!(said(&early).iter().any(|w| w == words::STEERING_VIEW_CHANGED), "{:?}", early.effects);
+    // The Pause's answer owes a Full; B's comes. The press quoting B now goes, against B.
+    rig.dispatch(PeerKind::Answer, ask.nonce, ask.number, LiveAnswer::Changed.payload().unwrap());
+    let answered = rig.turn(1_300, Event::Ingress, stopped(), &no_command, &|| None);
+    let look = sends(&answered).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("the owed Full: {:?}", answered.effects));
+    let mut b = harbour(&rig);
+    b.full = Some(Full {
+        now: Some(Entry { id: "song-201".into(), title: "Harbour Road".into(), duration: 200, ..Default::default() }),
+        volume: 0.8, ..Default::default()
+    });
+    let mut facts_b = harbour_facts(false);
+    facts_b["sound"] = "playing".into();
+    rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&b, facts_b));
+    let full_in = rig.turn(1_350, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(full_in.snapshot["remote"]["view"]["player"]["full"]["now"]["title"], "Harbour Road", "{}", full_in.snapshot["remote"]);
+    let sent = rig.turn(1_400, next(on_b), stopped(), &no_command, &|| None);
+    let tick = rig.turn(1_450, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&sent, &tick]), 1, "{:?} {:?}", sent.effects, tick.effects);
+}

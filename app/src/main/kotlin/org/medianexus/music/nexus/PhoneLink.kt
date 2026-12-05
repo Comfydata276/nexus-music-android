@@ -98,7 +98,14 @@ internal class PhoneLink(
         private val summaryPlaying get() = wire.obj("remote_summary")?.takeIf { live }?.get("playing")?.jsonPrimitive?.booleanOrNull
         /** The play button while [previewSong] is painted: what the player means to do, from its
          *  sound for that very version, else core's summary. */
-        val previewPlaying get() = remotePlayWanted ?: summaryPlaying ?: false
+        val previewPlaying get() = shownPlaying ?: remotePlayWanted ?: summaryPlaying ?: false
+        /** The bridge's one decision about the painted entry (P64 second closing round, rule
+         *  C): whether it plays, and whether a press made on that entry waits. A waiting press's
+         *  projection counts only while its own entry is painted. The Devices row says the same,
+         *  so every player reads these rather than deciding for itself. */
+        private val shown get() = wire.obj("shown")?.takeIf { live }
+        val shownPlaying get() = shown?.get("playing")?.jsonPrimitive?.booleanOrNull
+        private val shownWaiting get() = shown?.get("waiting")?.jsonPrimitive?.booleanOrNull
         /** The handle of core's summary painted as [previewSong]: a press on that painting
          *  quotes it (rule A). */
         val summaryHandle: Long? get() = wire.obj("remote_summary")?.takeIf { live }?.get("handle")?.jsonPrimitive?.longOrNull
@@ -125,7 +132,8 @@ internal class PhoneLink(
 
         val awaitingFull get() = previewSong != null || controlsRemote && remote == null
         val playHereWaiting get() = controlsRemote && wire["play_here_waiting"] == JsonPrimitive(true)
-        val transportWaiting get() = controlsRemote && (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true))
+        val transportWaiting get() = controlsRemote &&
+            (shownWaiting ?: (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true)))
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
         /** One-host mode: core's `HostView` with each row's handle, and the activation now. */
@@ -567,6 +575,9 @@ internal class PhoneLink(
      *  shown as the host, every press here, the line left (X6 fault 3); off, the line's next
      *  Ready brings following back. */
     fun wantedChanged() {
+        // Offline switched on (this phone's counterpart of "Link my devices" off) is a choice
+        // about where sound should be: here only (rule D).
+        if (!wanted()) org.medianexus.music.playback.Choices.chooseWhere()
         if (!oneHost) {
             // Steer mode: Offline switched on while this phone steers another device lets go
             // of it at once, as Stop steering does (W28, P40 item 2). Read from the choice this
@@ -660,6 +671,7 @@ internal class PhoneLink(
                 is PlayerAim.Steered -> effect("steer_control") {
                     aim.row?.let { put("row", it) }
                     aim.view?.let { put("view", it) }
+                    aim.summary?.let { put("summary", it) }
                     aim.list?.let { put("list", it) }
                     put("action", action())
                 }
@@ -669,22 +681,18 @@ internal class PhoneLink(
         return true
     }
 
-    /** Each press or device chosen that goes to the link, in order (rule D, with the app's
-     *  order of choices). */
-    private val decisions = AtomicLong()
-
     private fun aimedTurn(
         deferred: Boolean = false, queueLookup: (() -> Unit)? = null, takingHere: Boolean = false,
         lapsed: (() -> Unit)? = null, event: () -> JsonElement,
     ) {
-        // Rule D: a lapsed press's page action acts only if the person has chosen nothing of
-        // any kind since the press: no later press or device chosen here (this order), and no
-        // song, list, pause or stop taking a place in the app's one order of choices. The press
-        // itself takes no place there (a held or refused press must not overtake a lookup).
-        val decision = decisions.incrementAndGet()
-        val choice = org.medianexus.music.playback.Choices.latest
+        // Rule D: the press is a choice about where sound should be, and advances that one
+        // order. Its page action, if it falls back later, acts only if nothing has advanced the
+        // order since: no later press, device chosen, Stop steering, sign-out, song or list
+        // started, pause or stop (see `Choices`). The press takes no place in the order of
+        // music choices (a held or refused press must not overtake a lookup).
+        val decision = org.medianexus.music.playback.Choices.chooseWhere()
         val lapsed = lapsed?.let { instead -> {
-            if (decisions.get() == decision && org.medianexus.music.playback.Choices.stands(choice)) instead()
+            if (org.medianexus.music.playback.Choices.whereStands(decision)) instead()
         } }
         val current = door?.takeIf { wanted() }
         if (current == null) {
@@ -925,10 +933,20 @@ internal class PhoneLink(
     }
 
     fun post(event: JsonElement) {
-        // A device chosen (Connect, either mode) is the person's newer decision too.
-        if ((event as? JsonObject)?.containsKey("choose") == true) decisions.incrementAndGet()
+        // A device chosen, or a device's row paused (Connect, either mode), is a choice about
+        // where sound should be (rule D).
+        if ((event as? JsonObject)?.let { "choose" in it || "pause_row" in it } == true) {
+            org.medianexus.music.playback.Choices.chooseWhere()
+        }
         val current = door ?: return
         if (ready() || event == LEAVE) enqueue(Turn(event, door = current))
+    }
+
+    /** Connect's "Stop steering": a choice about where sound should be (rule D), then the
+     *  steered player let go as [detachLocal] does. */
+    fun stopSteering() {
+        org.medianexus.music.playback.Choices.chooseWhere()
+        detachLocal()
     }
 
     /** Called by already permitted local inputs. All subsequent controls see the

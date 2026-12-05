@@ -292,10 +292,11 @@ private fun ColumnScope.Controls(
     val colors = Theme.colors
     val liked by player.liked.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
+    // Another player: the bridge's one decision for the painted entry (rule C, second closing round).
     val playing = when {
         aim is PlayerAim.Here -> localPlaying
-        remote != null -> remote.playButtonShowsPause
-        else -> snapshot?.previewSong != null && snapshot.previewPlaying
+        else -> snapshot?.shownPlaying ?: if (remote != null) remote.playButtonShowsPause
+            else snapshot?.previewSong != null && snapshot.previewPlaying
     }
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
@@ -406,27 +407,29 @@ private fun TransportControls(
     val colors = Theme.colors
     val held = host?.dim == true
     val reconnecting = host?.reconnecting == true
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+    // Each press is aimed at what was painted when its finger went down (rule A).
+    val pressed = rememberPaintedAt(aim)
+    Row(Modifier.fillMaxWidth().aimAtFingerDown(pressed), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         IconButton(
             R.drawable.ic_shuffle,
             stringResource(if (shuffle) R.string.shuffle_off else R.string.shuffle),
-            { player.setShuffle(!shuffle, aim) },
+            { player.setShuffle(!shuffle, pressed.forPress()) },
             active = shuffle,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
         )
         IconButton(
-            R.drawable.ic_prev_fill, stringResource(R.string.previous), { player.previous(aim) },
+            R.drawable.ic_prev_fill, stringResource(R.string.previous), { player.previous(pressed.forPress()) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || (canPrevious && !held), dimmed = held,
         )
         BigPlay(
             playing, enabled = reconnecting || (!waiting && !held),
-            dimmed = held, onClick = { player.playPause(aim, wasPlaying = playing) },
+            dimmed = held, onClick = { player.playPause(pressed.forPress(), wasPlaying = playing) },
         )
         IconButton(
-            R.drawable.ic_next_fill, stringResource(R.string.next), { player.next(aim) },
+            R.drawable.ic_next_fill, stringResource(R.string.next), { player.next(pressed.forPress()) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || !held, dimmed = held,
         )
@@ -439,7 +442,7 @@ private fun TransportControls(
                     else -> R.string.repeat_off
                 },
             ),
-            { player.cycleRepeat(aim, wasRepeat = repeat) },
+            { player.cycleRepeat(pressed.forPress(), wasRepeat = repeat) },
             active = repeat != Repeat.OFF,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,

@@ -503,6 +503,8 @@ class Graph(
     /** Sign out was tapped (both modes): nothing of the account is sent from now, its music
      *  stops at once if the player is running, and nothing starts until it has gone. */
     fun signOutPressed() {
+        // Signing out is a choice about where sound should be: nowhere (rule D).
+        org.medianexus.music.playback.Choices.chooseWhere()
         signOutTapped = android.os.SystemClock.elapsedRealtime() to session.state.value
         session.fenceMusicForSignOut()
         stopForSignOut?.invoke()

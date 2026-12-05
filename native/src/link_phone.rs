@@ -234,7 +234,8 @@ enum Event {
     /// (rule A); a press with neither a view nor a summary aims at nothing painted.
     HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String>,
         #[serde(default)] summary: Option<u64> },
-    SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String> },
+    SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String>,
+        #[serde(default)] summary: Option<u64> },
     HardwareVolume { row: u64, direction: i8, intervals: u32, repeat: bool, key: String },
     #[cfg(test)]
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
@@ -384,6 +385,12 @@ struct Output {
 
 fn is_zero(count: &u64) -> bool {
     *count == 0
+}
+
+/// An entry of a player as core orders it (its generation and queue number): what a press
+/// was made on, and what a surface paints.
+fn entry_order(against: Against) -> (u64, u64) {
+    (against.at.generation, against.queue_number)
 }
 
 /// A press's name in its words, as Windows' `host_press_name`.
@@ -749,6 +756,9 @@ pub(crate) struct Phone {
     presses: VecDeque<(Nonce, &'static str, Option<String>)>,
     /// The press this call made (its own plain notice already says what became of it).
     calling_press: Option<Nonce>,
+    /// Summary-bound presses still waiting, with the entry (generation, queue number) of the
+    /// summary each quoted: a waiting look belongs to that entry only (rule C, second closing round).
+    summary_presses: Vec<(Nonce, (u64, u64))>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
     rows: Slots<LivePeer>,
@@ -831,6 +841,7 @@ impl Phone {
             summaries: Slots { next: 0, values: BTreeMap::new() },
             presses: VecDeque::new(),
             calling_press: None,
+            summary_presses: Vec::new(),
             continuing: None,
             continue_result: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
@@ -1173,6 +1184,8 @@ impl Phone {
                 _ => {}
             }
         }
+        let presses = &self.presses;
+        self.summary_presses.retain(|(nonce, _)| presses.iter().any(|(noted, _, _)| noted == nonce));
         said
     }
 
@@ -1573,7 +1586,8 @@ impl Phone {
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let play_here_waiting = controls_remote && self.device.play_here_pending();
         let transport_waiting = controls_remote && self.device.transport_waiting_for_full();
-        let action_waiting = play_here_waiting || transport_waiting || view.as_ref().is_some_and(|view| view.pending);
+        let press_waiting = view.as_ref().is_some_and(|view| view.pending);
+        let action_waiting = play_here_waiting || transport_waiting || press_waiting;
         // Core's display of the shown player when it is ahead of the Full (a sound notice, or a
         // command answer's Brief): the players paint that song at once (P64 read round, ruling 2).
         self.shown_summary = self.shown_summary(view.as_ref(), selected, controls_remote, now_ms, &authorized);
@@ -1586,23 +1600,42 @@ impl Phone {
             .unwrap_or_default();
         // What the person just asked for is shown until its answer: while a press waits, its
         // projection and its waiting look win on every surface over sound measured before it
-        // (ruling 3). This one decision is read by the players, the Devices row and Connect.
-        let pressing = action_waiting;
+        // (ruling 3). But a projection belongs to the entry the press was made on (rule C,
+        // second closing round): it is drawn only while that entry is the one painted. Once
+        // the painted entry is another (core's summary of a newer song ahead of the Full the
+        // press waits on), that entry is drawn from what was reported about it, and the press
+        // goes on to its own outcome. This one decision, made here, is what the players read
+        // (`shown`), what the Devices row and the one-host row say, and Connect's status.
+        let painted_entry = painted.map(|(peer, against)| (peer, entry_order(against)));
+        let projected = view.as_ref().filter(|view| view.pending
+            && painted_entry == Some((view.peer, entry_order(view.against))));
+        let summary_waiting = transport_waiting && (self.summary_presses.is_empty()
+            || self.summary_presses.iter().any(|(_, entry)| painted_entry.is_some_and(|(_, painted)| painted == *entry)));
+        let pressing = play_here_waiting || summary_waiting || projected.is_some();
         let sound = facts.sound.filter(|_| !pressing);
         let sound_words = sound.and_then(|sound| sound.status.words()).unwrap_or_default();
         let legacy_playing = self.shown_summary.as_ref().map_or_else(
             || view.as_ref().is_some_and(|view| !view.stale && view.player.playing), |summary| summary.playing);
+        let shown_playing = projected.map(|view| view.player.playing)
+            .or_else(|| sound.map(|sound| sound.status.play_wanted(legacy_playing)))
+            .unwrap_or(legacy_playing);
         let painted_title = self.shown_summary.as_ref().map(|summary| summary.title.clone())
             .or_else(|| self.preview.as_ref().and_then(|preview| preview.song.get("title").and_then(Value::as_str).map(str::to_owned)))
             .or_else(|| view.as_ref().and_then(|view| view.player.full.now.as_ref().map(|entry| entry.title.clone())))
             .unwrap_or_default();
         // The selected row says what that player is doing, as Windows' summary does.
         let painted_row = painted.map(|(peer, _)| self.rows.remember(peer));
-        // Core's row says the sound it measured; while a press waits, the row says the press's
-        // projection in core's own summary words instead (ruling 3).
-        let waiting_about = painted.filter(|_| pressing).zip(view.as_ref()).map(|((peer, against), view)| SteeringSummary {
-            peer, against, title: painted_title.clone(), artist: String::new(), playing: view.player.playing,
-        }.about());
+        // Core's row says the sound it measured; while any press waits, the row says the same
+        // decision the players draw, in core's own summary words (rulings 3 and C): the press's
+        // projection on its own entry, else what was reported about the entry painted.
+        let waiting_about = painted.filter(|_| action_waiting).map(|(peer, against)| {
+            match sound.filter(|sound| sound.status.words().is_some()) {
+                Some(sound) => sound.status.about(&painted_title),
+                None => SteeringSummary {
+                    peer, against, title: painted_title.clone(), artist: String::new(), playing: shown_playing,
+                }.about(),
+            }
+        });
         let rows: Vec<Value> = rows.into_iter().map(|mut row| {
             if painted_row.is_some_and(|handle| row["handle"] == handle) {
                 if let Some(about) = &waiting_about {
@@ -1671,9 +1704,11 @@ impl Phone {
             "route_actions": route_actions, "stale_route_actions": stale_route_actions,
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
             "play_here_waiting": play_here_waiting, "transport_waiting": transport_waiting,
+            // The painted entry as every player draws it, and whether a press made on it waits.
+            "shown": painted.map(|_| json!({"playing": shown_playing, "waiting": pressing})),
             // A staged press awaiting its answer first, then the player's sound, then an owed
             // Full or other steering status (contract, "Android integration").
-            "steering_status": if action_waiting { "" } else if !sound_words.is_empty() { sound_words } else { steering_words.status },
+            "steering_status": if pressing { "" } else if !sound_words.is_empty() { sound_words } else { steering_words.status },
             "remote_facts": painted.map(|_| json!({
                 "song": facts.song, "sound": sound.map(|sound| sound.status), "words": sound_words,
                 "list": facts.list.as_ref().map(SourceList::route_key), "muted": facts.muted,
@@ -2223,6 +2258,7 @@ impl Phone {
                         .filter(|summary| summary.peer.device == device)
                 {
                     let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
+                    self.summary_presses.push((nonce, entry_order(summary.against)));
                     return self.device.press_on_host_player(None, Some(&summary), *press, nonce, turn);
                 }
                 let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
@@ -2295,7 +2331,7 @@ impl Phone {
             }),
             Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.pause_row(peer, nonce, turn)),
-            Event::SteerControl { row, view, action, .. } => {
+            Event::SteerControl { row, view, action, summary, .. } => {
                 let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
                 let Some(peer) = row.and_then(|row| self.rows.get(row)).copied() else { return changed() };
                 if Some(peer) != self.device.selected_peer() || !(turn.authorized)(peer, turn.now_ms) {
@@ -2305,8 +2341,24 @@ impl Phone {
                 if view.is_some() && captured.is_none_or(|capture| capture.peer != peer) {
                     return changed();
                 }
+                // Rule A in steer mode (second closing round): a transport press begun on core's
+                // summary acts only through a Full of that very entry. It is never sent as a
+                // bare row, which the steer path would aim at whatever song is current by then.
+                let fresh = match (view, summary, &action) {
+                    (None, Some(handle), ScreenAction::Transport(_)) => {
+                        let Some(painted) = self.summaries.get(handle).filter(|summary| summary.peer == peer).cloned() else {
+                            return changed();
+                        };
+                        let Some(fresh) = self.device.view(turn.now_ms, turn.authorized).filter(|fresh| fresh.peer == peer
+                            && !fresh.stale && entry_order(fresh.against) == entry_order(painted.against)) else {
+                            return changed();
+                        };
+                        Some(fresh)
+                    }
+                    _ => None,
+                };
                 let Some(nonce) = nonce else { return changed() };
-                Self::screen_action(&mut self.device, action, captured, nonce, turn)
+                Self::screen_action(&mut self.device, action, fresh.as_ref().or(captured), nonce, turn)
             }
             Event::Press { view: Some(handle), origin: PhoneOrigin::App, input: PhoneInput::Control(press @ Press::Move(..)) } => {
                 match (self.views.get(handle), nonce) {

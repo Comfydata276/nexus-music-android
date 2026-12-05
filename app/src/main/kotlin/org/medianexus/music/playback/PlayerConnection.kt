@@ -71,7 +71,9 @@ internal sealed interface PlayerAim {
     /** `summary`: the handle of core's summary the surface painted (no view), quoted by the
      *  press as it was when the gesture began (P64 closing round, rule A). */
     data class Host(val device: JsonPrimitive?, val view: Long?, val list: String? = null, val summary: Long? = null) : PlayerAim
-    data class Steered(val row: Long?, val view: Long?, val list: String? = null) : PlayerAim
+    /** `summary`: as for [Host]; in steer mode the press acts only through a Full of that
+     *  summary's entry, never as a bare row (P64 second closing round, rule A). */
+    data class Steered(val row: Long?, val view: Long?, val list: String? = null, val summary: Long? = null) : PlayerAim
 }
 
 /**

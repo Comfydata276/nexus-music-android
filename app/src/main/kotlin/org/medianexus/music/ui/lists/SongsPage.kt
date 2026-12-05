@@ -49,7 +49,9 @@ import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.FastScroll
 import org.medianexus.music.ui.parts.initialOf
 import org.medianexus.music.ui.parts.songCount
+import org.medianexus.music.ui.player.aimAtFingerDown
 import org.medianexus.music.ui.player.paintedListPlayback
+import org.medianexus.music.ui.player.rememberPaintedAt
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.SongMenu
 import org.medianexus.music.ui.shell.likedSongs
@@ -94,6 +96,8 @@ fun SongsContent() {
     val likedSet = likedSongs()
     val player = ui.player
     val playback = paintedListPlayback()
+    // The header's presses are aimed at what was painted when their finger went down (rule A).
+    val pressed = rememberPaintedAt(playback)
     val from = playback.from
     val shuffle = if (from.isList(key)) playback.shuffle else settings.lists[key]?.shuffle ?: false
     val list = rememberLazyListState()
@@ -151,9 +155,13 @@ fun SongsContent() {
                         title = context,
                         canPlay = now?.order?.isNotEmpty() == true,
                         playing = from.isList(key) && !from.paused,
-                        onPlay = { if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) { play(0, any = true) } else play(0, any = true) },
+                        onPlay = {
+                            val at = pressed.forPress()
+                            if (at.from.isList(key)) player.playPause(at.aim, wasPlaying = !at.from.paused) { play(0, any = true) } else play(0, any = true)
+                        },
                         shuffle = shuffle,
-                        onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
+                        onShuffle = { ui.toggleListShuffle(key, pressed.forPress(), shuffle) },
+                        modifier = Modifier.aimAtFingerDown(pressed),
                         inline = inline,
                     )
                 }

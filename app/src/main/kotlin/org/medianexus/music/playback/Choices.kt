@@ -15,8 +15,29 @@ import java.util.concurrent.atomic.AtomicLong
 object Choices {
     private val last = AtomicLong()
 
-    /** A choice takes its place: its number. */
-    fun take(): Long = last.incrementAndGet()
+    /** A choice takes its place: its number. It is a choice about where sound should be too. */
+    fun take(): Long = last.incrementAndGet().also { where.incrementAndGet() }
+
+    /**
+     * The order of the person's choices about where sound should be (P64 second closing round,
+     * rule D): one order, and every such choice advances it. Each choice [take] places does,
+     * and so does each of these, which take no place in [take]'s order: an aimed control on
+     * another device, Play here and "Play on this phone", choosing another device, Pause on a
+     * device's row, Stop steering and signing out. A press waiting on the link whose page action
+     * falls back later acts only if nothing has advanced this order since its own press. (A
+     * link press takes no place in [take]'s order because a held or refused press must not
+     * overtake a lookup made before it.) Every site is listed in the P64 report.
+     */
+    private val where = AtomicLong()
+
+    /** A choice about where sound should be: its place in that order. */
+    fun chooseWhere(): Long = where.incrementAndGet()
+
+    /** Whether no choice about where sound should be came after `place`. */
+    fun whereStands(place: Long): Boolean = where.get() == place
+
+    /** The newest place in that order. */
+    val latestWhere: Long get() = where.get()
 
     /** The place of the newest choice. */
     val latest: Long get() = last.get()
