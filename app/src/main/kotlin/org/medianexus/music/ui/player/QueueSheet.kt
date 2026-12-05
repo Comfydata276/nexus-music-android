@@ -88,6 +88,7 @@ import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.LinkText
+import org.medianexus.music.ui.parts.LinkToastHost
 import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.theme.Theme
@@ -122,7 +123,10 @@ fun QueueSheet(onClose: () -> Unit) {
         contentColor = colors.text,
         dragHandle = { BottomSheetDefaults.DragHandle(color = colors.faint) },
     ) {
-        Box(Modifier.height(height)) { QueueList() }
+        Box(Modifier.height(height)) {
+            QueueList()
+            LinkToastHost(Modifier.align(Alignment.BottomCenter))
+        }
     }
 }
 

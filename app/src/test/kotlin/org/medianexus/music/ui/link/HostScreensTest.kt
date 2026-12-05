@@ -43,6 +43,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.android.controller.ActivityController
 
 /**
  * The one-host screens (design D2 3.1) as TalkBack and a finger meet them: what the device
@@ -64,16 +65,18 @@ class HostScreensTest {
 
     private fun nodes(view: View) = roots(view).flatMap { all(it.semanticsOwner.rootSemanticsNode) }
 
-    private fun show(content: @Composable () -> Unit): ComponentActivity {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
+    private fun show(content: @Composable () -> Unit): ComponentActivity = openWindow(content).get()
+
+    private fun openWindow(content: @Composable () -> Unit): ActivityController<ComponentActivity> {
+        val window = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        window.get().setContent {
             // Inspection mode: a spinner is drawn still (see HostDeviceRow).
             androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalInspectionMode provides true) {
                 NexusTheme(THEMES[0]) { content() }
             }
         }
         frames()
-        return activity
+        return window
     }
 
     private val SemanticsNode.said get() = config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() + config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
@@ -102,12 +105,30 @@ class HostScreensTest {
     }
 
     @Test
-    fun aHeldDeviceLineCannotBePressed() {
-        val activity = show { PlayerDeviceLine(F.held, {}) }
-        val line = nodes(activity.window.decorView).saying("Reconnecting to STUDY-LAPTOP")
-        assertNotNull("the device line explains the hold", line)
-        assertTrue(line!!.config.contains(SemanticsProperties.Disabled))
-        assertFalse(line.clickable)
+    fun theHeldDeviceLineOpensTheSameDevicesPane() {
+        val link = FakeLink(F.held)
+        val open = mutableStateOf(false)
+        val window = openWindow {
+            if (open.value) HostDevicesPane(link, "Wren (wren@example.org)") {}
+            else PlayerDeviceLine(F.held, { open.value = true })
+        }
+        try {
+            val activity = window.get()
+            val line = nodes(activity.window.decorView).saying("Reconnecting to STUDY-LAPTOP")!!
+            assertTrue("the held device line still opens Devices", line.clickable)
+            line.click()
+            frames()
+            val sheet = nodes(activity.window.decorView)
+            assertNotNull(sheet.saying("Signed in as wren@example.org"))
+            assertNotNull(sheet.saying("Reconnecting to STUDY-LAPTOP"))
+            assertNotNull(sheet.saying("Play on"))
+            assertEquals(emptyList<Long>(), link.chosen)
+            sheet.starting("This phone")!!.click()
+            assertEquals(listOf(HostUi.HERE), link.chosen)
+        } finally {
+            window.pause().stop().destroy()
+            frames()
+        }
     }
 
     @Test

@@ -74,8 +74,8 @@ fun DevicesButton(host: HostUi?, onOpen: () -> Unit, modifier: Modifier = Modifi
 
 /**
  * The player's device line, bottom left under the controls: the host's name in the accent
- * while another device is the host, else the plain devices icon. Dimmed and not pressable
- * while the view is held.
+ * while another device is the host, else the plain devices icon. The held line still
+ * opens the list while the player controls wait.
  */
 @Composable
 fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modifier) {
@@ -93,7 +93,7 @@ fun PlayerDeviceLine(host: HostUi, onOpen: () -> Unit, modifier: Modifier = Modi
             .heightIn(min = Theme.dimens.touch)
             .alpha(if (host.dim && !host.reconnecting) DIMMED else 1f)
             .clip(RoundedCornerShape(Theme.dimens.radius))
-            .clickable(enabled = !host.dim, role = Role.Button, onClickLabel = choose, onClick = onOpen)
+            .clickable(enabled = !host.dim || host.reconnecting, role = Role.Button, onClickLabel = choose, onClick = onOpen)
             .padding(horizontal = 8.dp)
             .clearAndSetSemantics { contentDescription = words },
         verticalAlignment = Alignment.CenterVertically,

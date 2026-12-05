@@ -1,5 +1,6 @@
 package org.medianexus.music
 
+import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -45,6 +46,19 @@ class Toasts {
 
     private val said = MutableSharedFlow<Toast>(extraBufferCapacity = 8)
     val all: SharedFlow<Toast> = said.asSharedFlow()
+    private val linkSheets = mutableListOf<SendChannel<Toast>>()
+
+    internal fun showLink(text: String) {
+        synchronized(linkSheets) {
+            if (linkSheets.lastOrNull()?.trySend(Toast(text))?.isSuccess != true) show(text)
+        }
+    }
+
+    /** The last open sheet has its own window over the activity's toast host. */
+    internal fun showLinkIn(sheet: SendChannel<Toast>): () -> Unit {
+        synchronized(linkSheets) { linkSheets.add(sheet) }
+        return { synchronized(linkSheets) { linkSheets.remove(sheet) } }
+    }
 
     /** The words of each toast, as they are shown. */
     val shown: kotlinx.coroutines.flow.Flow<String> = kotlinx.coroutines.flow.flow { said.collect { emit(it.text) } }

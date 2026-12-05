@@ -29,6 +29,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -49,7 +50,11 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
+import org.medianexus.music.Toasts
+import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.R
 import org.medianexus.music.ui.theme.Theme
 
@@ -152,6 +157,22 @@ fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modif
     }
 }
 
+@Composable
+internal fun LinkToastHost(modifier: Modifier = Modifier) {
+    val ui = LocalUi.current
+    val toasts = ui.graph.toasts
+    val account = ui.account
+    val sheet = remember(toasts, account) { Channel<Toasts.Toast>(Channel.CONFLATED) }
+    DisposableEffect(toasts, sheet) {
+        val removed = toasts.showLinkIn(sheet)
+        onDispose {
+            removed()
+            sheet.close()
+        }
+    }
+    ToastHost(remember(sheet) { sheet.receiveAsFlow() }, modifier, account)
+}
+
 /**
  * The toast: a few words at the foot of the screen for three seconds, as the Windows app's
  * (a pill in the text colour with the words in the background's). The newest replaces any
@@ -167,7 +188,7 @@ fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modif
  * in 0.5.1 a note that came then could spend its time unseen).
  */
 @Composable
-fun ToastHost(toasts: SharedFlow<org.medianexus.music.Toasts.Toast>, modifier: Modifier = Modifier, account: Any? = null) {
+fun ToastHost(toasts: Flow<Toasts.Toast>, modifier: Modifier = Modifier, account: Any? = null) {
     var toast by remember { mutableStateOf(org.medianexus.music.Toasts.Toast("")) }
     var shown by remember { mutableStateOf(false) }
     var said by remember { mutableIntStateOf(0) }

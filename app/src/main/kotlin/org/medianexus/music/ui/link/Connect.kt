@@ -24,9 +24,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.serialization.json.*
 import org.medianexus.music.R
+import org.medianexus.music.nexus.ConnectShows
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.IconButton
+import org.medianexus.music.ui.parts.LinkToastHost
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.theme.Theme
@@ -82,9 +84,16 @@ private fun steeringLabel(name: String, status: String): String {
     return if (status.isEmpty()) heading else "$heading · $status"
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ConnectSheet(onClose: () -> Unit) {
+    val nexus = LocalUi.current.graph.nexus ?: return
+    val shows by nexus.connectShows.collectAsStateWithLifecycle()
+    ConnectSheet(shows, onClose)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
     val graph = LocalUi.current.graph
     val link = graph.phoneLink ?: return
     val nexus = graph.nexus ?: return
@@ -94,7 +103,6 @@ internal fun ConnectSheet(onClose: () -> Unit) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = Theme.colors
-    val shows by nexus.connectShows.collectAsStateWithLifecycle()
     val canShow = settings.linkMyDevices && shows?.hidden == false
     val linking = shows?.linking == true
     LaunchedEffect(nexus, canShow, linking) {
@@ -132,7 +140,7 @@ internal fun ConnectSheet(onClose: () -> Unit) {
     } else localName
     val steering = snapshot?.steering
     val selected = snapshot?.selected?.text("device")
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
+    val contents: @Composable () -> Unit = {
         LazyColumn(
             Modifier.fillMaxWidth().heightIn(max = 620.dp), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
         ) {
@@ -221,6 +229,12 @@ internal fun ConnectSheet(onClose: () -> Unit) {
                 )
             }
             }
+        }
+    }
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
+        Box {
+            contents()
+            LinkToastHost(Modifier.align(Alignment.BottomCenter))
         }
     }
 }

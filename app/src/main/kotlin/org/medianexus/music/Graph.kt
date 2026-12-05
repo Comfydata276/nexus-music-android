@@ -239,6 +239,7 @@ class Graph(
             wanted = { (BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices) && !settings.value.offline },
             oneHost = BuildConfig.NEXUS_ONE_HOST,
             speak = { words -> toasts.show(words) },
+            speakInSheet = { words -> toasts.showLink(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
