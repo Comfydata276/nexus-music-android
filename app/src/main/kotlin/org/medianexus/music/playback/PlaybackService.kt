@@ -3470,7 +3470,9 @@ class PlaybackService : MediaLibraryService() {
         private fun screenControl(args: Bundle, control: AppCommands.Control): SessionResult {
             val play = control == AppCommands.Control.PLAY
             if (!screenAimsHere() || !AppCommands.matchesAim(player.queue, args, unboundPlay = play)) return screenChanged()
-            if (play && exo.playWhenReady) return SessionResult(SessionResult.RESULT_SUCCESS)
+            // Already playing, or on its way. (Idle is not: a failed entry Media3 still means to
+            // play shows Play, and its Play tries the entry again.)
+            if (play && exo.playWhenReady && exo.playbackState != Player.STATE_IDLE) return SessionResult(SessionResult.RESULT_SUCCESS)
             fun commit() {
                 if (BuildConfig.NEXUS_ONE_HOST) Choices.take()
                 claimQueue(PlaybackPress(PlaybackPress.Kind.Transport(control.command), PlaybackPress.Origin.APP))
