@@ -171,12 +171,14 @@ class HostScreensTest {
             val host = F.there.copy(hostName = name, sound = "Playback stalled")
             var laidName: androidx.compose.ui.text.TextLayoutResult? = null
             var laidWords: androidx.compose.ui.text.TextLayoutResult? = null
+            val position = mutableStateOf(0L)
+            val duration = mutableStateOf(200_000L)
             val activity = show {
                 androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.width(360.dp)) {
                     MiniPlayerFace(
                         cover = "", title = "North Arcade", artist = "Fable", host = host, status = null,
                         statusIsError = false, liked = null, onLike = {}, playing = true, playEnabled = true,
-                        onPlayPause = {}, onDevices = {}, position = mutableStateOf(0L), duration = mutableStateOf(200_000L),
+                        onPlayPause = {}, onDevices = {}, position = position, duration = duration,
                         onOpen = {}, onNext = {}, onPrevious = {},
                         hostTextLaidOut = { isName, laid -> if (isName) laidName = laid else laidWords = laid },
                     )
