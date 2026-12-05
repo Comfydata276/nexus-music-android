@@ -407,13 +407,17 @@ internal class LinkSide(
     var steeredStartLine: JsonObject? = null
         private set
 
-    private fun canApply(what: String?, expected: Long, captured: Capture?): Boolean {
+    private fun canApply(who: String, what: String?, expected: Long, captured: Capture?): Boolean {
         if (!ready()) return false
+        // Incoming adoptions carry the giver's choice but still require a handover reading.
+        val peerPress = who == "elsewhere" && what != "adopt"
         // A volume step is relative to the live level, without a captured player.
-        if (what == "volume_step") return !oneHost && choosing?.let(player::stands) != true
+        if (peerPress && what == "volume_step") return !oneHost && choosing?.let(player::stands) != true
         val now = gate()
-        // Handoff operations still require the exact sound evidence sampled for the move.
-        if (what == "moved" || what == "adopt" || captured?.revision != expected) {
+        // Steering keeps its report as before. Check permission before continuing play,
+        // including when Android has entered call mode ahead of Media3's focus callback.
+        if (peerPress && !oneHost && now.playing && what in CONTINUING_TRANSPORT && !canStart()) return false
+        if (!peerPress || captured?.revision != expected) {
             return expected == gateNumber && now == gate
         }
         // First sound changes reports. The press still belongs to the same loaded entry.
@@ -423,7 +427,7 @@ internal class LinkSide(
     /** Compare on the player turn immediately before invoking any player operation. */
     fun apply(command: PlayerCommand, expected: Long, songs: Map<String, Song>, captured: Capture? = null): Int {
         val what = command.command["do"]?.jsonPrimitive?.contentOrNull
-        if (!canApply(what, expected, captured)) return REFUSED
+        if (!canApply(command.who, what, expected, captured)) return REFUSED
         applying = true
         applyingFromHere = command.who == "here"
         applyingAdmittedStart = oneHost && command.command["do"]?.jsonPrimitive?.contentOrNull == "adopt"
@@ -706,6 +710,7 @@ internal class LinkSide(
         const val ANSWERED_MOST_MS = 30_000L
 
         private val numbers = AtomicLong()
+        private val CONTINUING_TRANSPORT = setOf("play", "next", "previous", "seek")
         const val REFUSED = 0
         const val CHANGED = 1
         const val ALREADY = 2

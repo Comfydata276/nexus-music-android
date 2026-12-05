@@ -143,6 +143,21 @@ class SoundEvidenceTest {
     @Test fun explicitPlayAnswersAlreadySoAfterFirstSound() = actsAfterSound("play")
 
     @Test
+    fun firstSoundRefusesTheTimedOutTakesPauseButAllowsAPeerPause() {
+        afterCapture(oneHost = false) { side, _, running, polled ->
+            val peerPause = press("pause", polled)
+            // A take's deadline poll sees no sound and issues the same word as a peer,
+            // but with Nobody as the chooser. First sound arrives before the apply.
+            val timeoutPause = peerPause.copy(who = "nobody")
+            assertTrue(side.latestSteered()!!.gate.sounds)
+            assertEquals(LinkSide.REFUSED, side.apply(timeoutPause, polled.revision, emptyMap(), polled))
+            assertTrue(running.playWhenReady)
+            assertEquals(LinkSide.CHANGED, side.apply(peerPause, polled.revision, emptyMap(), polled))
+            assertFalse(running.playWhenReady)
+        }
+    }
+
+    @Test
     fun capturedPressesStillRejectRealPlayerChanges() {
         for (oneHost in listOf(false, true)) {
             for (change in listOf("queue edit", "auto-advance", "local press")) {
@@ -183,6 +198,20 @@ class SoundEvidenceTest {
             for (kind in peerPresses) assertEquals(
                 kind, LinkSide.REFUSED, side.apply(press(kind, admitted), admitted.revision, emptyMap(), admitted),
             )
+        }
+        var ringing = false
+        afterCapture(oneHost = false, canStart = {
+            canStartLinkedPlayback(inCall = ringing, visible = true, foregroundPlayback = true, heldPeerPause = false)
+        }) { side, _, running, admitted ->
+            // Android changes the call mode before Media3 reports lost focus.
+            ringing = true
+            assertTrue(running.isPlaying)
+            for (kind in listOf("previous", "next", "seek", "jump", "play")) assertEquals(
+                "steer $kind while ringing", LinkSide.REFUSED,
+                side.apply(press(kind, admitted), admitted.revision, emptyMap(), admitted),
+            )
+            assertEquals(LinkSide.CHANGED, side.apply(press("pause", admitted), admitted.revision, emptyMap(), admitted))
+            assertFalse(running.playWhenReady)
         }
     }
 
