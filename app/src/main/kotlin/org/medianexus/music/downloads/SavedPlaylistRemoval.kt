@@ -2,6 +2,8 @@ package org.medianexus.music.downloads
 
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.medianexus.music.store.syncDirOrFail
@@ -25,20 +27,22 @@ internal data class SavedPlaylistRemoval(
 
     fun record(dir: File) {
         if (!belongsTo(account)) throw IOException("Invalid saved playlist selection")
-        writeAtomically(File(dir, NAME), Json.encodeToString(serializer(), this).toByteArray(), durable = true)
+        writeAtomically(File(dir, NAME), json.encodeToString(serializer(), this).toByteArray(), durable = true)
     }
 
     companion object {
         const val NAME = "playlist-removal.json"
+        private val json = Json { ignoreUnknownKeys = true }
 
         fun read(dir: File, key: String): SavedPlaylistRemoval? {
-            val file = File(dir, NAME)
-            if (!file.exists()) return null
+            val text = try {
+                Files.newBufferedReader(File(dir, NAME).toPath()).use { it.readText() }
+            } catch (_: NoSuchFileException) {
+                return null
+            }
             val removal = try {
-                Json.decodeFromString(serializer(), file.readText())
+                json.decodeFromString(serializer(), text)
             } catch (_: IllegalArgumentException) {
-                null
-            } catch (_: IOException) {
                 null
             }
             if (removal?.belongsTo(key) == true) return removal
@@ -46,10 +50,9 @@ internal data class SavedPlaylistRemoval(
             return null
         }
 
-        fun finish(dir: File) {
-            val file = File(dir, NAME)
-            if (!file.delete() && file.exists()) throw IOException("The playlist removal record could not be removed")
-            syncDirOrFail(dir)
+        fun finish(dir: File, durable: Boolean = false) {
+            val removed = Files.deleteIfExists(File(dir, NAME).toPath())
+            if (removed && durable) syncDirOrFail(dir)
         }
     }
 }

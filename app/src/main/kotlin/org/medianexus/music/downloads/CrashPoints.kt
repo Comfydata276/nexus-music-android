@@ -21,8 +21,10 @@ package org.medianexus.music.downloads
  *
  * For a saved playlist's removal, `compact-written` precedes the recovery record.
  * `playlist-removal-recorded` follows its sync, `playlist-catalogue-kept` follows
- * compaction, `playlist-index-removed` follows Media3's commit, and
- * `playlist-removal-finishing` is the last point before deleting the record.
+ * compaction, `playlist-first-audio-removed` follows the first unlink, and
+ * `playlist-index-removed` follows Media3's commit. `playlist-files-removed`
+ * follows parts and lyrics, `playlist-wish-removed` follows the durable wish
+ * update, and `playlist-removal-finishing` precedes dropping the record.
  *
  * The Cancel tests use `cancel-checked` after finding pending songs and before recording
  * the withdrawal of their wishes, while holding the catalogue lock.

@@ -82,9 +82,10 @@ internal fun Ui.changeGroupDownloads(context: Context, key: String, shown: List<
         return
     }
     val members = downloads.membersOf(key, shown)
+    val impact = downloads.groupRemovalImpact(key, members)
     askDownloads(
         DownloadAction.REMOVE,
-        downloads.groupRemovalImpact(key, members),
+        impact,
         key,
         nothingChanged = {
             val copies = downloads.selectionImpact(members.toSet(), files = true)
@@ -92,7 +93,8 @@ internal fun Ui.changeGroupDownloads(context: Context, key: String, shown: List<
         },
     ) {
         owner.scope.launch(Dispatchers.Main.immediate) {
-            DownloadPages.removeGroup(context, owner, key, members, membersCaptured = true)?.let(::toast)
+            DownloadPages.removeGroup(context, owner, key, members, membersCaptured = true,
+                registeredAtConfirmation = key in impact.collections)?.let(::toast)
         }
     }
 }
