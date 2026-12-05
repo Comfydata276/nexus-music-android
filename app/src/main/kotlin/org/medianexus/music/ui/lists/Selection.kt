@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +36,7 @@ import org.medianexus.music.ui.menu.Rule
 import org.medianexus.music.ui.menu.Title
 import org.medianexus.music.ui.menu.pickPlaylist
 import org.medianexus.music.ui.menu.removeFromPlaylist
+import org.medianexus.music.ui.parts.LocalContentInteractive
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Sheet
@@ -84,19 +86,39 @@ private class Identity(val of: Any?) {
  * `inPlaylist` the playlist they are rows of, where the account may change it.
  */
 @Composable
-fun SelectionBar(selection: Selection, songs: () -> List<Song>, inPlaylist: Playlist? = null, top: Boolean = true) {
+fun SelectionBar(
+    selection: Selection,
+    songs: () -> List<Song>,
+    inPlaylist: Playlist? = null,
+    top: Boolean = true,
+    current: () -> Boolean = { true },
+) {
     val ui = LocalUi.current
     val res = LocalResources.current
     val colors = Theme.colors
-    BackHandler(enabled = selection.active) { selection.clear() }
-    val count = selection.places.size
-    val liked = org.medianexus.music.ui.shell.likedSongs()
+    val interactive = LocalContentInteractive.current.value
+    val clear = { if (current()) selection.clear() }
+    BackHandler(enabled = interactive && selection.active, onBack = clear)
+    var previousCount by remember(selection) { mutableStateOf(0) }
+    val count = if (interactive) {
+        val liveCount = selection.places.size
+        SideEffect { previousCount = liveCount }
+        liveCount
+    } else previousCount
+    var previousLiked by remember(selection) { mutableStateOf(false) }
+    val allLiked = if (interactive) {
+        val liked = org.medianexus.music.ui.shell.likedSongs()
+        val all = songs()
+        val marked = all.isNotEmpty() && all.all { it.id in liked }
+        SideEffect { previousLiked = marked }
+        marked
+    } else previousLiked
     Row(
         Modifier.fillMaxWidth().background(colors.raised).then(if (top) Modifier.statusBarsPadding() else Modifier).height(Theme.dimens.touch + 8.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        IconButton(R.drawable.ic_x, stringResource(R.string.leave_selection), selection::clear)
+        IconButton(R.drawable.ic_x, stringResource(R.string.leave_selection), clear)
         BasicText(
             if (count == 1) res.getString(R.string.selected_count_one) else res.getString(R.string.selected_count, count),
             Modifier.weight(1f).semantics {
@@ -108,16 +130,18 @@ fun SelectionBar(selection: Selection, songs: () -> List<Song>, inPlaylist: Play
             overflow = TextOverflow.Ellipsis,
         )
         IconButton(R.drawable.ic_list_plus, stringResource(R.string.add_to_playlist), {
-            ui.pickPlaylist(songs())
-            selection.clear()
+            if (current()) {
+                ui.pickPlaylist(songs())
+                selection.clear()
+            }
         })
-        val all = songs()
-        val allLiked = all.isNotEmpty() && all.all { it.id in liked }
         IconButton(if (allLiked) R.drawable.ic_heart_fill else R.drawable.ic_heart, stringResource(if (allLiked) R.string.remove_from_liked else R.string.add_to_liked), {
-            ui.likeAll(songs(), !allLiked)
-            selection.clear()
+            if (current()) {
+                ui.likeAll(songs(), !allLiked)
+                selection.clear()
+            }
         }, tint = if (allLiked) colors.warm else colors.muted)
-        IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more), { ui.openSelectionMenu(selection, songs(), inPlaylist) })
+        IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more), { if (current()) ui.openSelectionMenu(selection, songs(), inPlaylist) })
     }
 }
 

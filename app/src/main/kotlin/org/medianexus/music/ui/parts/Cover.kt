@@ -74,8 +74,16 @@ fun Cover(
         modifier.then(measure).clip(shapeOf(shape)).background(Theme.colors.raised),
         contentAlignment = Alignment.Center,
     ) {
-        // Removing the painters also releases Coil's calls and the retry subscription.
-        if (!LocalContentShown.current.value) return@Box
+        var lastPainter by remember(cover) { mutableStateOf<Painter?>(null) }
+        val interaction = LocalContentInteractive.current
+        val retainForSearch = interaction !== interactiveContent
+        if (!interaction.value) {
+            // Keep the last successful art, while disposing Coil and its retry subscription.
+            val painter = lastPainter
+            if (painter != null) Image(painter, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+            else Icon(placeholder, Modifier.glyphSize(), tint = Theme.colors.faint)
+            return@Box
+        }
         val displayedPixels = if (useCellSize) cellPixels else 0
         val requestedSize = when {
             !useCellSize -> CoverStore.SIZE
@@ -83,7 +91,6 @@ fun Cover(
             else -> CoverStore.sizeFor(displayedPixels, round = shape == CoverShape.ROUND)
         }
         var shown by remember(cover) { mutableStateOf(false) }
-        var lastPainter by remember(cover) { mutableStateOf<Painter?>(null) }
         // Now Playing's large copy, once it has drawn: the usual one was only standing in
         // for it, and leaves, so the two aren't both decoded and held for one place.
         var largeShown by remember(cover) { mutableStateOf(false) }
@@ -98,7 +105,13 @@ fun Cover(
             if (!shown) Icon(placeholder, Modifier.glyphSize(), tint = Theme.colors.faint)
             if (cover.isNotEmpty()) {
                 val art = remember(cover) { WebCover(cover) }
-                AsyncImage(art, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop, onSuccess = { shown = true })
+                AsyncImage(
+                    art, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop,
+                    onSuccess = {
+                        if (retainForSearch) lastPainter = it.painter
+                        shown = true
+                    },
+                )
             }
             return@Box
         }
@@ -153,7 +166,7 @@ fun Cover(
                         modifier = Modifier.matchParentSize(),
                         contentScale = ContentScale.Crop,
                         onSuccess = {
-                            if (useCellSize) lastPainter = it.painter
+                            if (useCellSize || retainForSearch) lastPainter = it.painter
                             ready = true
                             shown = true
                             failed = false
@@ -170,6 +183,7 @@ fun Cover(
                     modifier = Modifier.matchParentSize(),
                     contentScale = ContentScale.Crop,
                     onSuccess = {
+                        if (retainForSearch) lastPainter = it.painter
                         shown = true
                         largeShown = true
                         largeFailed = false

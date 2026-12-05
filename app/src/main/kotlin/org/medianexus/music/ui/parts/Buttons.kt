@@ -75,7 +75,7 @@ fun IconButton(
             .size(Theme.dimens.touch)
             .alpha(if (enabled && !dimmed) 1f else 0.35f)
             .clip(CircleShape)
-            .whenContentShown { clickable(enabled = enabled, role = Role.Button, onClickLabel = null, onClick = onClick) }
+            .whenContentInteractive { clickable(enabled = enabled, role = Role.Button, onClickLabel = null, onClick = onClick) }
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -96,7 +96,7 @@ fun PlayButton(
     adds: Boolean = false,
 ) {
     val source = remember { MutableInteractionSource() }
-    val fill = if (LocalContentShown.current.value) {
+    val fill = if (LocalContentInteractive.current.value) {
         val pressed by source.collectIsPressedAsState()
         animateColorAsState(if (pressed) Theme.colors.accent else Theme.colors.accentBright, tween(120), label = "play").value
     } else Theme.colors.accentBright
@@ -106,7 +106,7 @@ fun PlayButton(
             .size(size)
             .clip(CircleShape)
             .background(fill)
-            .whenContentShown { clickable(source, indication = null, role = Role.Button, onClick = onClick) }
+            .whenContentInteractive { clickable(source, indication = null, role = Role.Button, onClick = onClick) }
             .semantics { contentDescription = name },
         contentAlignment = Alignment.Center,
     ) {
@@ -185,7 +185,7 @@ fun LinkText(
             .heightIn(min = Theme.dimens.touch)
             .widthIn(min = Theme.dimens.touch)
             .clip(CircleShape)
-            .whenContentShown { clickable(role = Role.Button, onClick = onClick) }
+            .whenContentInteractive { clickable(role = Role.Button, onClick = onClick) }
             .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {

@@ -1,6 +1,8 @@
 package org.medianexus.music.ui.parts
 
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -22,6 +24,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -55,11 +58,15 @@ fun Shelf(
     state: LazyListState = rememberLazyListState(),
     playable: (CardData) -> Boolean = { true },
 ) {
+    val interactive = LocalContentInteractive.current.value
+    if (!interactive && state.isScrollInProgress) LaunchedEffect(state) {
+        state.stopScroll(MutatePriority.PreventUserInput)
+    }
     Column(modifier.fillMaxWidth()) {
         SectionTitle(title, onShowAll = onShowAll)
         LazyRow(
             state = state,
-            userScrollEnabled = LocalContentShown.current.value,
+            userScrollEnabled = interactive,
             contentPadding = PaddingValues(horizontal = Theme.dimens.pagePad),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {

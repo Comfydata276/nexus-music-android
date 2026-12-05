@@ -82,7 +82,7 @@ fun MediaCard(
                 .clip(shape)
                 .background(colors.raised)
                 .border(1.dp, colors.line, shape)
-                .whenContentShown { combinedClickable(onLongClick = onLongClick, onClick = onClick) }
+                .whenContentInteractive { combinedClickable(onLongClick = onLongClick, onClick = onClick) }
                 .semantics(mergeDescendants = true) { role = Role.Button }
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
@@ -102,7 +102,7 @@ fun MediaCard(
     Column(
         modifier
             .clip(shape)
-            .whenContentShown { combinedClickable(onLongClick = onLongClick, onClick = onClick) }
+            .whenContentInteractive { combinedClickable(onLongClick = onLongClick, onClick = onClick) }
             .semantics(mergeDescendants = true) { role = Role.Button }
             .padding(bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),

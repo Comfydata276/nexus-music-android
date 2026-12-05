@@ -17,12 +17,12 @@ import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
 import org.medianexus.music.library.SearchRank
 
-/** What was found, and the words it was found for: the two go together everywhere (what is
- *  shown, and what tapping a song plays), so results are never shown under other words. */
-data class Results(val query: String, val found: Found) {
-    /** A saveable key for horizontal positions belonging to this displayed answer. */
-    internal val shelfKey: String = java.util.UUID.randomUUID().toString()
-}
+/** One reply, with a saveable identity shared by the replies to the same submission. */
+class Results(
+    val query: String,
+    val found: Found,
+    internal val submissionKey: String = java.util.UUID.randomUUID().toString(),
+)
 
 /** A search that failed, and the words it was for. */
 data class Failure(val query: String, val error: ApiError)
@@ -43,14 +43,12 @@ data class SearchState(
     val error: ApiError? get() = failed?.takeIf { it.query == query }?.error
 
     /** What was found, only if it was found for `typed`, the words in the box as they are this
-     *  moment: until the search has caught up with the box (a keystroke ago), the rows of
-     *  the words before are not shown, nor tappable. */
+     *  moment. The page can still paint its retained reply while it waits. */
     fun resultsFor(typed: String): Results? = results?.takeIf { it.query == query && it.query == typed.trim() }
 
-    /** A gesture can finish after the list was hidden or a replacement answer arrived.
-     * An identical refresh may be conflated by Compose. Its rows still name the same answer. */
+    /** A gesture can finish after the answer was held or replaced. */
     internal fun accepts(drawn: Results?, typed: CharSequence): Boolean =
-        drawn != null && resultsFor(typed.toString()) == drawn
+        drawn != null && resultsFor(typed.toString()) === drawn
 }
 
 /**
@@ -75,8 +73,9 @@ class SearchModel(
     /** A submitted search's observation, given its count when the request finishes. */
     private val observe: (String) -> ((Int) -> Unit)? = { null },
 ) {
-    /** Automatic replacements keep the submission and its single observation. */
+    /** Automatic replacements keep the scroll positions and single observation of a submission. */
     private class Submission {
+        val key: String by lazy { java.util.UUID.randomUUID().toString() }
         private var began = false
         private var observation: ((Int) -> Unit)? = null
 
@@ -132,9 +131,9 @@ class SearchModel(
         if (query == typed.value.query) return
         typedAt = System.nanoTime()
         typed.value = Ask(query, ++serials)
-        // Whatever was found for other words stops being shown at once, not when the next
-        // search answers.
-        now.update { it.copy(query = query, searching = query.isNotBlank(), failed = null) }
+        // A reply stops taking actions as soon as another query is submitted. A later
+        // request for the old words gets its own reply; only the page controls retention.
+        now.value = SearchState(query, searching = query.isNotBlank())
     }
 
     /** Asks again for the words shown, after a failure. */
@@ -171,7 +170,7 @@ class SearchModel(
             return
         }
         done = ask.serial
-        if (typed.value.serial == ask.serial) now.value = SearchState(query, Results(query, found))
+        if (typed.value.serial == ask.serial) now.value = SearchState(query, Results(query, found, ask.submission.key))
         finish(ask, found.songs.size + found.albums.size + found.artists.size)
     }
 

@@ -402,6 +402,7 @@
     <string name="unreachable_detail">Only what\'s on this phone plays until it answers again, and likes, ratings and plays are kept until then. It\'s asked again every 15 seconds.</string>
     <string name="offline_named">%1$s. Shows what you can do about it</string>
     <string name="search_nothing_phone">Nothing on this phone matches “%1$s”. Offline, only songs that are downloaded, or kept whole as they played, can be found.</string>
+    <string name="searching">Searching</string>
     <string name="searching_phone">Offline: searching only what\'s on this phone</string>
     <string name="your_downloads">Your downloads</string>
     <string name="home_offline_empty">Nothing on this phone to play yet. Download albums and playlists while your server can be reached, and they play here with no signal.</string>
