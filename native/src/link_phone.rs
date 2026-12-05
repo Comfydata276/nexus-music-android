@@ -823,7 +823,7 @@ impl Phone {
                 break;
             }
             match effect {
-                LiveEffect::Send { line, peer } if *line == key.peer.line && peer.to == key.peer.place
+                LiveEffect::Send { line, peer, .. } if *line == key.peer.line && peer.to == key.peer.place
                     && peer.nonce == key.nonce && peer.kind == PeerKind::Ask => key.status = VolumeStatus::Sent,
                 LiveEffect::Answered { id, answer: Some(answer) } if matches_key(id) => {
                     key.status = match answer {
@@ -2264,10 +2264,17 @@ impl Phone {
                 );
                 json!({"undo_mark": {"handle": handle, "previous": compare.flatten()}})
             }
-            LiveEffect::Send { line, peer } => {
-                // Client::call_json takes the complete checked frame as body text.
+            LiveEffect::Send { line, peer, until_ms } => {
+                // Client::call_json takes the complete checked frame as body text. An Ask's
+                // local deadline (C49, the request's own, on the turn's monotonic clock) goes
+                // with it to the line's `peer` event, unchanged: the account turn hands the
+                // writer `write_by_ms` beside the Ask's text.
                 let frame = ClientFrame::Peer(peer).encode().ok()?;
-                json!({"send": {"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?}})
+                let mut send = json!({"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?});
+                if let Some(until_ms) = until_ms {
+                    send["until_ms"] = until_ms.into();
+                }
+                json!({"send": send})
             }
             // C36: core's record of this notice, taken in the turn it was said; a refusal's one
             // line goes to the app for the account's own record (P43 item 3).
@@ -3309,11 +3316,31 @@ mod tests {
             number: None,
             payload: Payload::read(br#"{"playing":false}"#).unwrap(),
         };
-        let effect = Phone::new(None).effect(LiveEffect::Send { line, peer }).unwrap();
+        let effect = Phone::new(None).effect(LiveEffect::Send { line, peer, until_ms: None }).unwrap();
         let send = &effect["send"];
         assert_eq!(send["line"]["line_generation"], 4);
         let frame = send["frame"].as_str().unwrap();
         assert!(matches!(ClientFrame::read(frame.as_bytes()), Ok(ClientFrame::Peer(_))));
+        assert!(send.get("until_ms").is_none(), "a state has no deadline of its own: {send}");
+    }
+
+    /// C49: an Ask's local deadline travels with its frame to the line's `peer` event, and the
+    /// account turn gives the writer that deadline as `write_by_ms` beside the unchanged text.
+    #[test]
+    fn an_asks_deadline_goes_with_its_frame_and_comes_back_as_its_write_by() {
+        let line = LineId { account_generation: 2, line_generation: 4 };
+        let ask = || ToPeer {
+            to: PlaceId::from_hex("02020202020202020202020202020202").unwrap(),
+            nonce: Nonce::from_hex("03030303030303030303030303030303").unwrap(),
+            kind: PeerKind::Ask,
+            number: nexus_core::nexus::account::RequestId::new(7),
+            payload: Payload::read(br#"{"read":{}}"#).unwrap(),
+        };
+        let effect = Phone::new(None).effect(LiveEffect::Send { line, peer: ask(), until_ms: Some(41_500) }).unwrap();
+        let send = &effect["send"];
+        assert_eq!(send["until_ms"], 41_500);
+        let expected = ClientFrame::Peer(ask()).encode().unwrap();
+        assert_eq!(send["frame"].as_str().unwrap().as_bytes(), expected.bytes(), "the frame goes unchanged");
     }
 
     /// One-host mode (the app's switch on): a phone and a PC on one judged line.

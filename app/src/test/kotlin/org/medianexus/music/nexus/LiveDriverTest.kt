@@ -1138,6 +1138,55 @@ class LiveDriverTest {
         }
     }
 
+    /** C49, the deadline hand-off: an Ask granted with `write_by_ms` before that deadline is
+     *  written as granted, and the line stays. */
+    @Test
+    fun anAskGrantedBeforeItsDeadlineIsWrittenUnchanged() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.writeByMs = rig.now + 1_000
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertNull(rig.closed.poll(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    /** An Ask whose deadline passes between its grant and the write (the writer stalled) is
+     *  dropped, never written late; nothing of it reached the socket, so the line stays and the
+     *  next frame is written alone. */
+    @Test
+    fun anAskWhoseDeadlinePassesBeforeTheWriteStartsIsDroppedNotSentLate() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.writeByMs = rig.now + 50
+            rig.granted = { rig.now += 100 }
+            rig.sendReply()
+            assertNull("an expired Ask was written", rig.heard.poll(1, TimeUnit.SECONDS))
+            assertNull(rig.closed.poll(100, TimeUnit.MILLISECONDS))
+            rig.writeByMs = null
+            rig.granted = {}
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertNull("the dropped Ask came later", rig.heard.poll(500, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    /** An Ask whose write has started but is not finished by its deadline retires the partly
+     *  written frame with the line. */
+    @Test
+    fun anAskStillBeingWrittenAtItsDeadlineRetiresTheLine() {
+        val blocked = OneHostRecoveryTest.BlockedWire()
+        ReplyWire(backend, wire = blocked::wrap).use { rig ->
+            rig.open()
+            blocked.arm.set(true)
+            rig.writeByMs = rig.now + 300
+            rig.sendReply()
+            assertTrue("the Ask did not reach the socket", blocked.entered.await(5, TimeUnit.SECONDS))
+            assertEquals(rig.line, rig.closed.poll(5, TimeUnit.SECONDS))
+            assertNull(rig.heard.poll(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
     @Test
     fun thePeerPauseNeedsEveryConditionOfItsOwnLine() {
         for (bits in 0 until 128) {
@@ -1415,7 +1464,10 @@ class LiveDriverTest {
         return line
     }
 
-    internal class ReplyWire(private val backend: BackendStandIn, private val oneHost: Boolean = false) : AutoCloseable {
+    internal class ReplyWire(
+        private val backend: BackendStandIn, private val oneHost: Boolean = false,
+        wire: ((okio.Socket) -> okio.Socket)? = null,
+    ) : AutoCloseable {
         private val uses = AtomicReference(LiveUse(foreground = false, playing = true, steering = true, oneHost = oneHost))
         private val worker = Executors.newSingleThreadScheduledExecutor()
         private val upgraded = LinkedBlockingQueue<JsonObject>()
@@ -1425,6 +1477,10 @@ class LiveDriverTest {
         val serviceChecks = LinkedBlockingQueue<Boolean>()
         val answer = """{"peer":{"to":"${"01".repeat(16)}","nonce":"${"02".repeat(16)}","kind":"answer","number":7,"payload":{"changed":true}}}"""
         @Volatile var now = 100_000L
+        /** C49: the grant is an Ask's, with this write deadline beside its text. */
+        @Volatile var writeByMs: Long? = null
+        /** Runs on the writer once the grant is given, before the socket write. */
+        @Volatile var granted: () -> Unit = {}
         var line = id(1)
             private set
         private val origin = backend.address.toHttpUrl()
@@ -1449,9 +1505,13 @@ class LiveDriverTest {
             grant = { permit ->
                 if (permit["serial"] == JsonPrimitive(1)) Json.parseToJsonElement(
                     """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]${if (oneHost) """,["X-Nexus-Host","1"]""" else ""}]}}""",
-                ).jsonObject else buildJsonObject { put("text", answer) }
+                ).jsonObject else buildJsonObject {
+                    put("text", answer)
+                    writeByMs?.let { put("write_by_ms", it) }
+                }.also { granted() }
             },
             oneHost = oneHost,
+            wireForTests = wire,
             pausedServiceExited = {
                 configureHere(1)
                 serviceChecks.add(true)

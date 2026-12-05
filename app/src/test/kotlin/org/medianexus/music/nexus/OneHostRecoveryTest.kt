@@ -275,7 +275,7 @@ class OneHostRecoveryTest {
         }
     }
 
-    private class BlockedWire {
+    internal class BlockedWire {
         val arm = java.util.concurrent.atomic.AtomicBoolean()
         val entered = CountDownLatch(1)
         private val cancelled = CountDownLatch(1)

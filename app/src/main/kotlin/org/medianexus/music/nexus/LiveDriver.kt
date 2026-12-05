@@ -536,26 +536,38 @@ internal class LiveDriver(
         }
     }
 
-    /** On the writer. A text frame as before; in one-host mode a report grant is written by its
-     * deadline or handed back unwritten. Every successful report write returns that grant's
-     * permit. A write not finished by its deadline closes the line. */
+    /** On the writer. A text frame as before; an Ask forwarded with its request's deadline
+     * (C49: `write_by_ms` beside its text) is written by then or not at all, never late; in
+     * one-host mode a report grant is written by its deadline or handed back unwritten. Every
+     * successful report write returns that grant's permit. A write not finished by its
+     * deadline closes the line, retiring the partly written frame with it. */
     private fun write(attempt: Attempt, permit: JsonObject) {
         var report: JsonObject? = null
         var deadline: ScheduledFuture<*>? = null
+        fun writtenBy(by: Long): Boolean {
+            val left = by - now()
+            if (left <= 0) return false
+            deadline = try {
+                worker.schedule({ attempt.line.cancel() }, left, MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+                return false
+            }
+            return true
+        }
         val sent = attempt.line.send {
             val grant = checked(attempt, permit) ?: return@send null
-            val granted = grant.obj("report") ?: return@send grant.text("text")
+            val granted = grant.obj("report")
+            if (granted == null) {
+                val text = grant.text("text") ?: return@send null
+                if ("write_by_ms" !in grant) return@send text
+                val by = grant.long("write_by_ms") ?: return@send null
+                return@send text.takeIf { writtenBy(by) }
+            }
             if (!oneHost) return@send null
             report = granted
             val write = granted.obj("write") ?: return@send null
             val by = write.long("write_by_ms") ?: return@send null
-            val left = by - now()
-            if (left <= 0) return@send null
-            deadline = try {
-                worker.schedule({ attempt.line.cancel() }, left, MILLISECONDS)
-            } catch (_: RejectedExecutionException) {
-                return@send null
-            }
+            if (!writtenBy(by)) return@send null
             granted.text("body")
         }
         deadline?.cancel(false)
