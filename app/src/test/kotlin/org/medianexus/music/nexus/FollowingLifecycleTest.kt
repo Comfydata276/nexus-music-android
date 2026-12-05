@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -47,6 +48,60 @@ class FollowingLifecycleTest {
 
     @Test fun steeringShowsTheLatestSongAfterALongStop() =
         resumes(oneHost = false, stoppedForMs = 70_000, songChanges = true)
+
+    @Test fun aCommandOnTheOldFollowingPortCannotReachTheReplacement() = oldPortRefuses(oneHost = true)
+
+    @Test fun aCommandOnTheOldSteeringPortCannotReachTheReplacement() = oldPortRefuses(oneHost = false)
+
+    private fun oldPortRefuses(oneHost: Boolean) = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val first = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
+        val replacement = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
+        try {
+            var appliedByFirst = 0
+            var appliedByReplacement = 0
+            val firstSide = side(first, oneHost) { appliedByFirst++ }
+            val nextSide = side(replacement, oneHost) { appliedByReplacement++ }
+            firstSide.publishSteered()
+            nextSide.publishSteered()
+            var applyCaptured: (() -> JsonElement)? = null
+            val link = PhoneLink(
+                backgroundScope, { true }, {}, { emptyMap() },
+                clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+                oneHost = oneHost,
+                nativeTurn = { input, port ->
+                    input.getValue("player").jsonObject["revision"]?.let { revision ->
+                        val request = """{"command":{"do":"shuffle","with":{"on":true}},
+                            "ready":null,"who":"here","revision":$revision,"claim":false}""".encodeToByteArray()
+                        val apply = port.javaClass.getMethod("applyLinkCommand", ByteArray::class.java)
+                        applyCaptured = {
+                            val answer = apply.invoke(port, request) as ByteArray
+                            json(answer.decodeToString()).getValue("changed")
+                        }
+                    }
+                    bridgeView("Den's song", oneHost)
+                },
+            )
+            link.open(1, {}, {})
+            link.ingress(ready())
+            link.attach(firstSide)
+            runCurrent()
+            val oldCommand = checkNotNull(applyCaptured)
+
+            link.detach(firstSide)
+            link.attach(nextSide)
+            runCurrent()
+            assertEquals(JsonPrimitive(LinkSide.REFUSED), oldCommand())
+            assertEquals(0, appliedByFirst)
+            assertEquals(0, appliedByReplacement)
+            assertEquals(JsonPrimitive(LinkSide.CHANGED), checkNotNull(applyCaptured)())
+            assertEquals(1, appliedByReplacement)
+        } finally {
+            replacement.release()
+            first.release()
+            Dispatchers.resetMain()
+        }
+    }
 
     private fun resumes(oneHost: Boolean, stoppedForMs: Long, songChanges: Boolean) = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -115,12 +170,12 @@ class FollowingLifecycleTest {
         }
     }
 
-    private fun side(exo: ExoPlayer, oneHost: Boolean): LinkSide {
+    private fun side(exo: ExoPlayer, oneHost: Boolean, applying: () -> Unit = {}): LinkSide {
         val player = QueuePlayer(exo, Queue(), { MediaMetadata.EMPTY }, changed = {})
         return LinkSide(
             player, exo, revision = { 0 }, ready = { true }, canStart = { true },
             canSetVolume = { false }, volume = { 1.0 }, setVolume = { false }, changed = {},
-            markQueue = { _, _ -> null }, acceptedMark = {}, choice = { _, run -> run() },
+            markQueue = { _, _ -> null }, acceptedMark = {}, choice = { _, run -> applying(); run() },
             oneHost = oneHost,
         )
     }
