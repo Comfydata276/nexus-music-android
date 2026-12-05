@@ -19,7 +19,10 @@ import org.medianexus.music.library.SearchRank
 
 /** What was found, and the words it was found for: the two go together everywhere (what is
  *  shown, and what tapping a song plays), so results are never shown under other words. */
-data class Results(val query: String, val found: Found)
+data class Results(val query: String, val found: Found) {
+    /** A saveable key for horizontal positions belonging to this displayed answer. */
+    internal val shelfKey: String = java.util.UUID.randomUUID().toString()
+}
 
 /** A search that failed, and the words it was for. */
 data class Failure(val query: String, val error: ApiError)

@@ -18,6 +18,7 @@ import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
@@ -62,10 +63,19 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.R
+import org.medianexus.music.Reach
+import org.medianexus.music.core.ArtistOffer
 import org.medianexus.music.core.Offer
 import org.medianexus.music.core.Outside
+import org.medianexus.music.core.SongOffer
+import org.medianexus.music.downloads.Active
+import org.medianexus.music.downloads.DownloadsState
+import org.medianexus.music.downloads.SongState
+import org.medianexus.music.net.Album
+import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Found
 import org.medianexus.music.net.Song
+import org.medianexus.music.ui.downloads.DownloadMarks
 import org.medianexus.music.ui.parts.CoverArt
 import org.medianexus.music.ui.requests.OutsideSearch
 import org.medianexus.music.ui.shell.LocalUi
@@ -204,18 +214,83 @@ class SearchPageTest {
         assertTrue("B inherited A's horizontal position", window.visible("Album b 1"))
     }
 
-    private fun look(query: String) = OutsideSearch.State(query, Outside(albums = (1..12).map {
-        Offer("album-$query-$it", "artist", "Album $query $it", "Performer")
-    }), done = true)
+    @Test
+    fun anOffscreenShelfCannotRestoreItsPositionIntoTheNextAnswer() = screen(
+        outside = true, firstAnswer = filled("a"),
+    ) { window ->
+        window.outside.value = look("a", padded = true)
+        window.find("a library song 1")
+        window.scrollVertically(2400f)
+        window.find("Album a 1")
+        window.scrollShelf("Album a 2")
+        window.until("A's shelf has scrolled past its first card") { !window.visible("Album a 1") }
+
+        window.scrollVertically(-2400f)
+        window.until("A's outside shelf has left composition") {
+            window.visible("a library song 1") &&
+                window.nodes().none { node -> (1..12).any { node.has("Album a $it") } }
+        }
+        window.edit("b")
+        window.until("B is held while its shelf is offscreen") { window.waitingForB.isCompleted }
+        window.outside.value = look("b", padded = true)
+        window.release.complete(filled("b"))
+        window.find("b library song 1")
+        window.scrollVertically(2400f)
+        window.until("B's outside shelf is visible") { (1..12).any { window.visible("Album b $it") } }
+        assertTrue("B's shelf restored the scrolled-off shelf from A", window.visible("Album b 1"))
+    }
+
+    @Test
+    fun progressDoesNotReachAHiddenRowAndTheRevealedRowReadsItsOwnMark() = screen(
+        withDownloadMarks = true,
+    ) { window ->
+        window.publishProgress(0.2f, 0.3f)
+        window.until("the visible A row has its download progress") { window.progress(oldSong.title) == 0.2f }
+        assertTrue("the mark probe observes the visible result", window.markReads > 0)
+        window.edit("b")
+        window.until("B is held and A is hidden") { window.waitingForB.isCompleted && !window.accessible(oldSong.title) }
+        repeat(3) { window.frame(16) }
+        window.publishProgress(0.5f, 0.8f)
+        repeat(8) { window.frame(16) }
+        val hiddenReads = window.markReads
+
+        window.release.complete(Found(songs = listOf(newSong)))
+        window.until("B's first visible frame has its latest download mark") {
+            if (!window.visible(newSong.title)) false else {
+                assertEquals(0.8f, window.progress(newSong.title) ?: -1f, 0f)
+                true
+            }
+        }
+        assertEquals("A read download progress while hidden", 0, hiddenReads)
+    }
+
+    private fun filled(query: String) = Found(
+        songs = (1..4).map { Song(id = "$query-library-song-$it", title = "$query library song $it") },
+        albums = (1..6).map { Album(id = "$query-library-album-$it", name = "$query library album $it") },
+        artists = (1..6).map { Artist(id = "$query-library-artist-$it", name = "$query library artist $it") },
+        artistFirst = false,
+    )
+
+    private fun look(query: String, padded: Boolean = false) = OutsideSearch.State(
+        query,
+        Outside(
+            albums = (1..12).map { Offer("album-$query-$it", "artist", "Album $query $it", "Performer") },
+            artists = if (padded) (1..6).map { ArtistOffer("outside-$query-$it", "Outside artist $query $it") } else emptyList(),
+            songs = if (padded) (1..4).map { SongOffer(title = "Outside song $query $it") to false } else emptyList(),
+        ),
+        done = true,
+    )
 
     private fun screen(
         song: Song? = oldSong,
         outside: Boolean = false,
         keepFirstWaiting: Boolean = false,
+        firstAnswer: Found? = null,
+        withDownloadMarks: Boolean = false,
         check: (Window) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        val window = Window(controller.get(), song, outside, keepFirstWaiting)
+        val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks)
         try {
             window.frame(150)
             check(window)
@@ -230,6 +305,7 @@ class SearchPageTest {
 
     private inner class Window(
         val activity: ComponentActivity, song: Song?, hasOutside: Boolean, keepFirstWaiting: Boolean,
+        firstAnswer: Found?, withDownloadMarks: Boolean,
     ) {
         val ui = Ui(app.graph, Navigator.fresh())
         val played = arrayListOf<String>()
@@ -246,9 +322,26 @@ class SearchPageTest {
                 release.await()
             } else {
                 firstMayAnswer.await()
-                Found(songs = if (hasOutside) emptyList() else listOfNotNull(song))
+                firstAnswer ?: Found(songs = if (hasOutside) emptyList() else listOfNotNull(song))
             }
         }, waitMillis = 0)
+        private val downloads = mutableStateOf(DownloadsState(), neverEqualPolicy())
+        private val downloadMarks = if (withDownloadMarks) DownloadMarks(downloads, mutableStateOf(Reach())) { true } else null
+        var markReads = 0
+            private set
+
+        fun publishProgress(a: Float, b: Float) {
+            downloads.value = DownloadsState(active = object : AbstractList<Active>() {
+                private val rows = listOf(Active(oldSong, SongState.Fetching(a)), Active(newSong, SongState.Fetching(b)))
+                override val size get() = rows.size
+                override fun get(index: Int): Active {
+                    markReads++
+                    return rows[index]
+                }
+            })
+            markReads = 0
+        }
+
         private lateinit var focus: FocusManager
         private val mode = mutableStateOf(InputMode.Touch)
         private val inputMode = object : InputModeManager {
@@ -300,7 +393,7 @@ class SearchPageTest {
                 CompositionLocalProvider(LocalUi provides ui, LocalHapticFeedback provides haptic, LocalInputModeManager provides inputMode) {
                     NexusTheme(THEMES[0]) {
                         Box(Modifier.fillMaxSize().background(Color.Black)) {
-                            SearchPage(model, field, outside.takeIf { hasOutside }) { _, picked -> played += picked.id }
+                            SearchPage(model, field, outside.takeIf { hasOutside }, downloadMarks) { _, picked -> played += picked.id }
                         }
                     }
                 }
@@ -372,6 +465,30 @@ class SearchPageTest {
         fun move(down: Long, at: Offset) = touch(MotionEvent.ACTION_MOVE, down, at)
         fun up(down: Long, at: Offset) = touch(MotionEvent.ACTION_UP, down, at)
         fun tap(at: Offset) = up(down(at), at)
+        fun scrollShelf(card: String) {
+            fun contains(node: SemanticsNode): Boolean = node.has(card) || node.children.any(::contains)
+            val shelf = nodes().first {
+                it.config.contains(SemanticsProperties.HorizontalScrollAxisRange) && contains(it)
+            }
+            scroll(shelf, 500f, 0f)
+        }
+
+        fun scrollVertically(by: Float) {
+            val list = nodes().first { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+            scroll(list, 0f, by)
+        }
+
+        private fun scroll(node: SemanticsNode, x: Float, y: Float) {
+            assertTrue(checkNotNull(node.config.getOrNull(SemanticsActions.ScrollBy)?.action)(x, y))
+            repeat(30) { frame(16) }
+        }
+
+        fun progress(title: String): Float? = nodes().firstOrNull {
+            it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().contains(
+                app.getString(R.string.downloading_named, title),
+            )
+        }?.config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)?.current
+
         fun chooseChip(label: String) {
             find(label)
             val chip = nodes().first { it.has(label) && it.config.contains(SemanticsProperties.Selected) }

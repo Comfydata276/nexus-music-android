@@ -24,6 +24,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,7 +82,11 @@ import org.medianexus.music.ui.shell.likedSongs
 import org.medianexus.music.ui.shell.open
 import org.medianexus.music.ui.shell.rememberPageFeed
 import org.medianexus.music.ui.theme.Theme
+import org.medianexus.music.ui.downloads.DownloadMarks
+import org.medianexus.music.ui.downloads.RowMark
+import org.medianexus.music.ui.downloads.rememberDownloadMarks
 import org.medianexus.music.ui.downloads.rowMark
+import org.medianexus.music.ui.requests.Asker
 import org.medianexus.music.ui.requests.notInYourLibrary
 
 /**
@@ -91,13 +96,14 @@ import org.medianexus.music.ui.requests.notInYourLibrary
  * searches only the songs on the phone (`LocalSearch`, as the car does), and says so.
  */
 @Composable
-fun SearchPage() = SearchPage(null, rememberTextFieldState(), null, Ui::startRadio)
+fun SearchPage() = SearchPage(null, rememberTextFieldState(), null, playSong = Ui::startRadio)
 
 @Composable
 internal fun SearchPage(
     search: SearchModel?,
     box: TextFieldState,
     outsideAnswer: StateFlow<org.medianexus.music.ui.requests.OutsideSearch.State>?,
+    downloadMarks: DownloadMarks? = null,
     playSong: (Ui, Song) -> Unit,
 ) {
     val ui = LocalUi.current
@@ -121,7 +127,7 @@ internal fun SearchPage(
             }
         })
     }
-    val marks = org.medianexus.music.ui.downloads.rememberDownloadMarks()
+    val marks = downloadMarks ?: rememberDownloadMarks()
     val offline by remember(marks) { androidx.compose.runtime.derivedStateOf { marks.offline } }
     // Offline, or back: the words in the box are looked for again, in the other place. And
     // when the phone's whole copy of the library arrives (or a newer one), or what is liked
@@ -198,20 +204,24 @@ internal fun SearchPage(
             }
         }
         // Offline, the playlists are those downloaded whole.
-        val downloadedLists by remember(marks) { androidx.compose.runtime.derivedStateOf { marks.now.collections.mapTo(HashSet()) { it.key } } }
-        val shownPlaylists = remember(playlists, offline, downloadedLists) { if (offline) playlists.filter { "playlist:${it.id}" in downloadedLists } else playlists }
-        val settings by graph.settings.state.collectAsStateWithLifecycle()
-        val pinned = settings.pinnedPlaylists
+        val downloadedLists = remember(marks) { derivedStateOf { marks.now.collections.mapTo(HashSet()) { it.key } } }
+        val settings = graph.settings.state.collectAsStateWithLifecycle()
         // Several of the songs found chosen together (a long press starts it): for the words
         // that found them, by their place among the songs found.
         val selection = org.medianexus.music.ui.lists.rememberSelection(results)
         val chip = SearchKind.entries[kind]
         val projection = results?.let { answer ->
+            val shownPlaylists = if (offline) {
+                val kept = downloadedLists.value
+                remember(playlists, kept) { playlists.filter { "playlist:${it.id}" in kept } }
+            } else playlists
+            val pinned = settings.value.pinnedPlaylists
             val view = remember(answer, shownPlaylists, chip, pinned) {
                 SearchView.of(answer.query, answer.found, shownPlaylists, chip, pinned)
             }
             val beyond = look.takeIf { (outside != null || outsideAnswer != null) && it.query == answer.query && it.shownUnder(chip) }
-            remember(view, chip, beyond) { SearchProjection(view, chip, beyond) }
+            val beyondAsker = asker.takeIf { beyond != null }
+            remember(answer, view, chip, beyond, beyondAsker) { SearchProjection(answer, view, chip, beyond, beyondAsker) }
         }
         // A chip, playlist or outside reply can change while we wait. Keep the last
         // rendered projection intact until there is an answer for the new words.
@@ -223,8 +233,10 @@ internal fun SearchPage(
         val drawnAnswer = rememberUpdatedState(results)
         val drawnView = rememberUpdatedState(view)
         val currentSelection = rememberUpdatedState(selection)
+        val outsideLookup = rememberUpdatedState(outside)
+        val liked = rememberUpdatedState(likedNow)
         val canChoose = remember(model, box) { { model.state.value.accepts(drawnAnswer.value, box.text) } }
-        if (selection.active && results != null) {
+        if (results != null && selection.active) {
             org.medianexus.music.ui.lists.SelectionBar(
                 selection, songs = {
                     if (canChoose()) selection.places.sorted().mapNotNull { results.found.songs.getOrNull(it) } else emptyList()
@@ -240,11 +252,10 @@ internal fun SearchPage(
         val openCard: (CardData) -> Unit = { card ->
             if (canChooseCard(card)) ui.open(card)
         }
-        val cardMenu = LocalCardMenu.current
+        val cardMenu = if (showing.value) LocalCardMenu.current else null
         val openCardMenu = remember(cardMenu, canChooseCard) {
             cardMenu?.let { menu -> { card: CardData -> if (canChooseCard(card)) menu(card) } }
         }
-        val liked = likedSongs()
         val error = state.error?.takeIf { state.query == typed.trim() && !(offline && it is org.medianexus.music.net.ApiError.Network) }
         val beyond = drawn?.beyond
         // Typing can change the playlist shelf without changing the visible songs or albums.
@@ -265,6 +276,7 @@ internal fun SearchPage(
             )
             else -> SearchResultsList(showing, openCardMenu) {
                 val width = maxWidthOfPage
+                val shelfKey = drawn.answer.shelfKey
                 if (error != null) item(key = "failed") {
                     FailedStrip(error.message.orEmpty(), onRetry = { if (canChoose()) model.retry() })
                 }
@@ -275,7 +287,7 @@ internal fun SearchPage(
                             remember(artistsFound) { artistsFound.map { CardData(CardKind.ARTIST, it.id, it.name, albumCount(res, it.albumCount), it.coverArt) } },
                             onOpen = openCard,
                             cardWidth = 128.dp,
-                            state = rememberSearchScroll(showing),
+                            state = rememberShelfScroll(shelfKey),
                         )
                     }
                 }
@@ -287,16 +299,19 @@ internal fun SearchPage(
                         SectionTitle(stringResource(R.string.songs), onShowAll = if (view.moreSongs) ({ if (canChoose()) kind = SearchKind.SONGS.ordinal }) else null)
                     }
                     itemsIndexed(songs, key = { index, song -> "song/$index/${song.id}" }, contentType = { _, _ -> "song" }) { index, song ->
-                        val chosenForSelection by remember(index) {
-                            derivedStateOf { index in currentSelection.value.places }
-                        }
-                        val selecting by remember {
-                            derivedStateOf { currentSelection.value.active }
-                        }
+                        // Keep the geometry of the drawn row without reading its live inputs.
+                        val last = remember(song) { RetainedRowAppearance() }
+                        val appearance = if (LocalContentShown.current.value) {
+                            val selected by remember(index) { derivedStateOf { index in currentSelection.value.places } }
+                            val selecting by remember { derivedStateOf { currentSelection.value.active } }
+                            val current = RowAppearance(marks.rowMark(song), song.id in liked.value, selected, selecting)
+                            SideEffect { last.value = current }
+                            current
+                        } else last.value
                         val stillCurrent = remember(index, song, canChooseSong) { { canChooseSong(index, song) } }
                         TrackRow(
                             remember(song) { TrackRowData(song.id, song.title, song.artistLabel + if (song.album.isNotEmpty()) " • ${song.album}" else "", song.coverArt, duration = clock(song.duration)) }
-                                .copy(liked = song.id in liked, selected = chosenForSelection),
+                                .copy(liked = appearance.liked, selected = appearance.selected),
                             onLongClick = { if (stillCurrent()) currentSelection.value.toggle(index) },
                             // As on Windows: a song chosen from search starts its radio (that song,
                             // then others like it), rather than playing the results.
@@ -305,10 +320,12 @@ internal fun SearchPage(
                                     if (currentSelection.value.active) currentSelection.value.toggle(index) else playSong(ui, song)
                                 }
                             },
-                            queueSong = song.takeUnless { selecting },
+                            // TrackRow retires the aim and gesture at the same gate while
+                            // keeping the layout of the ordinary row in place.
+                            queueSong = song.takeUnless { appearance.selecting },
                             onMore = { if (stillCurrent()) ui.menu = SongMenu(song) },
                             canQueue = { stillCurrent() && !currentSelection.value.active },
-                            mark = marks.rowMark(song),
+                            mark = appearance.mark,
                         )
                     }
                 }
@@ -328,7 +345,7 @@ internal fun SearchPage(
                                 stringResource(R.string.albums),
                                 remember(albums) { albums.map { it.card() } },
                                 onOpen = openCard,
-                                state = rememberSearchScroll(showing),
+                                state = rememberShelfScroll(shelfKey),
                             )
                         }
                     }
@@ -339,7 +356,7 @@ internal fun SearchPage(
                         gridLines("playlists", cards, columns, onOpen = openCard)
                     } else {
                         item(key = "playlists", contentType = "shelf") {
-                            Shelf(stringResource(R.string.playlists), cards, onOpen = openCard, state = rememberSearchScroll(showing))
+                            Shelf(stringResource(R.string.playlists), cards, onOpen = openCard, state = rememberShelfScroll(shelfKey))
                         }
                     }
                 }
@@ -347,17 +364,17 @@ internal fun SearchPage(
                     // (Nothing of the library's matched: said, as on Windows, above what is beyond it.)
                     if (view.isEmpty && chosen == SearchKind.ALL) item(key = "nothing-here", contentType = "empty") {
                         androidx.compose.foundation.text.BasicText(
-                            res.getString(R.string.search_nothing, state.query),
+                            res.getString(R.string.search_nothing, drawn.answer.query),
                             Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 12.dp),
                             style = Theme.type.body.copy(color = Theme.colors.muted),
                         )
                     }
                     notInYourLibrary(
-                        beyond, chosen, columns, ruled = !view.isEmpty, asker = asker,
+                        beyond, chosen, columns, ruled = !view.isEmpty, asker = drawn.asker,
                         onShowAllSongs = { kind = SearchKind.SONGS.ordinal },
-                        onTryAgain = { ui.waitingForServer(); outside?.again(tryAgain = true) },
+                        onTryAgain = { ui.waitingForServer(); outsideLookup.value?.again(tryAgain = true) },
                         current = { canChoose() && box.text.toString().trim() == beyond.query },
-                        shelfState = { rememberSearchScroll(showing) },
+                        shelfState = { rememberShelfScroll(shelfKey) },
                     )
                 }
             }
@@ -365,10 +382,21 @@ internal fun SearchPage(
     }
 }
 
+private data class RowAppearance(
+    val mark: RowMark = RowMark.NONE,
+    val liked: Boolean = false,
+    val selected: Boolean = false,
+    val selecting: Boolean = false,
+)
+
+private class RetainedRowAppearance(var value: RowAppearance = RowAppearance())
+
 private data class SearchProjection(
+    val answer: Results,
     val view: SearchView,
     val kind: SearchKind,
     val beyond: org.medianexus.music.ui.requests.OutsideSearch.State?,
+    val asker: Asker?,
 )
 
 /** The result layout stays placed. Its descendants read the same eligibility used here. */
@@ -380,7 +408,7 @@ private fun SearchResultsList(
 ) {
     val visible = showing.value
     Box(Modifier.fillMaxSize()) {
-        val list = rememberSearchScroll(showing)
+        val list = rememberResultsScroll(showing)
         val hidden = if (visible) Modifier else Modifier
             .focusProperties { canFocus = false }
             .clearAndSetSemantics { hideFromAccessibility() }
@@ -402,8 +430,12 @@ private fun SearchResultsList(
     }
 }
 
+/** A shelf can keep its composition across answers, but cannot restore another answer's scroll. */
 @Composable
-private fun rememberSearchScroll(showing: State<Boolean>): LazyListState {
+private fun rememberShelfScroll(answer: String): LazyListState = key(answer) { rememberLazyListState() }
+
+@Composable
+private fun rememberResultsScroll(showing: State<Boolean>): LazyListState {
     val list = rememberLazyListState()
     if (!showing.value) LaunchedEffect(list) {
         if (list.firstVisibleItemIndex != 0 || list.firstVisibleItemScrollOffset != 0) {
