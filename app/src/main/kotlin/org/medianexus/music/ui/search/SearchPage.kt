@@ -469,7 +469,9 @@ private fun HeldSearchProgress(modifier: Modifier) {
         val label = stringResource(R.string.searching)
         LinearProgressIndicator(
             modifier.fillMaxWidth().height(2.dp).semantics { contentDescription = label },
-            color = Theme.colors.accentBright, trackColor = Theme.colors.raised,
+            color = Theme.colors.accentBright,
+            // The resting track still says that we are waiting when animations are off.
+            trackColor = Theme.colors.accent.copy(alpha = 0.45f),
         )
     }
 }
