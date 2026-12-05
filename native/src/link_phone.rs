@@ -11,10 +11,10 @@ use jni::{JNIEnv, JavaVM, objects::{GlobalRef, JByteArray, JClass, JObject, JVal
 use nexus_core::{
     link::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
-        command::Command,
+        command::{Command, SourceList},
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready},
         host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
-        message::{Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want},
+        message::{Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
         rule::Waiting,
@@ -35,6 +35,8 @@ mod volume_keys;
 use volume_keys::{HardwareKey, LegacyKeys, PendingKeys};
 
 const UNAVAILABLE: &str = "The phone's link turn could not be completed.";
+/// Core's spacing of sound notices to one peer (one a rolling second), and a little after.
+const SOUND_NOTICE_WAKE_MS: u64 = 1_010;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -57,6 +59,16 @@ struct PlayerState {
     queued: usize,
     revision: u64,
     choosing: Option<u64>,
+    /// C48: the current entry's library ID (none for a station, or with nothing loaded).
+    song: Option<String>,
+    /// C48: core's sound tracker's sample for that entry, taken on the player's own looper
+    /// (`link_sound.rs`, fed by `playback/LinkSound.kt`).
+    sound: Option<crate::link_sound::SoundOut>,
+    /// C48: the route key of the list the queue was started from ("album:<id>", "songs"…),
+    /// or one a peer's start named and the phone found in this account's library.
+    list: String,
+    /// C48: the platform music stream's mute flag (not the player's own volume).
+    muted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +127,22 @@ impl LivePlayer for Player<'_> {
     fn full(&self) -> Full {
         let f = &self.state.full;
         Full::fitted(f.position, f.now.clone(), f.queue.iter().cloned(), self.to_come(), &f.context, f.shuffle, f.repeat, f.volume)
+    }
+
+    fn applied_song(&self) -> Option<String> {
+        self.state.song.clone().filter(|_| self.has_song())
+    }
+
+    fn applied_sound(&self) -> Option<SoundSample> {
+        self.state.sound.filter(|_| self.has_song()).map(crate::link_sound::SoundOut::sample)
+    }
+
+    fn applied_list(&self) -> Option<SourceList> {
+        self.has_song().then(|| SourceList::from_route_key(&self.state.list)).flatten()
+    }
+
+    fn applied_muted(&self) -> Option<bool> {
+        self.state.muted
     }
 
     fn applied_volume(&self) -> Option<f64> {
@@ -659,6 +687,8 @@ pub(crate) struct Phone {
     route_peer: Option<LivePeer>,
     took_over_at_fallback: bool,
     settled_mark: Option<u64>,
+    /// C48: the sound status last seen on a turn, and since when (`sound_wake`).
+    sound_seen: Option<(Option<SoundStatus>, u64)>,
     /// One-host mode (the app's switch on); None is today's steer device.
     host: Option<HostSide>,
     /// One-host mode: the offer just taken, for the app to play.
@@ -683,6 +713,12 @@ impl Phone {
         if one_host.is_none() {
             device.enable_volume_steps();
         }
+        // C48: the player facts, served for this phone's player and offered for the one it
+        // shows. Core keeps released peers' bytes as they were.
+        device.enable_applied_song();
+        device.enable_applied_sound();
+        device.enable_applied_list();
+        device.enable_applied_mute();
         Self {
             device,
             host: one_host.map(|_| HostSide::default()),
@@ -729,6 +765,7 @@ impl Phone {
             route_peer: None,
             took_over_at_fallback: false,
             settled_mark: None,
+            sound_seen: None,
         }
     }
 
@@ -1309,6 +1346,13 @@ impl Phone {
             let notice = self.announce_with_audio(&rows, nonce, &mut turn, steer_audio);
             effects.extend(self.press_effects(notice.into_iter().collect()));
         }
+        // C48: after ordinary state, a change of sound for the peers that asked to hear it,
+        // unless an ordinary notice of this state is still to go to them and can carry it.
+        let sound_wake = if ingress_fault { None } else {
+            let pending = self.ordinary_pending(&rows, &turn, steer_audio);
+            effects.extend(self.device.publish_sound(|| nonces.next(), &pending, &mut turn));
+            self.sound_wake(turn.player.applied_sound().map(|sample| sample.status), now_ms)
+        };
         for effect in &effects {
             if !steer && let LiveEffect::Send { peer, .. } = effect
                 && peer.kind == PeerKind::Ask
@@ -1345,7 +1389,7 @@ impl Phone {
                 }.map(|at| at.max(now_ms.saturating_add(250)))
             });
             let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
-            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms)],
+            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake],
                 [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
         presentation.set(false);
@@ -1689,6 +1733,27 @@ impl Phone {
         self.telling.pop_front().and_then(|peer| self.device.publish(peer, nonce, Want::Brief, turn))
     }
 
+    /// The peers an ordinary notice of this state is still owed to (queued, or held back by
+    /// its spacing): that notice carries the sound itself (core's `publish_sound`).
+    fn ordinary_pending(&self, rows: &[LiveRow], turn: &LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Vec<LivePeer> {
+        if !self.telling.is_empty() {
+            return self.telling.iter().copied().collect();
+        }
+        match self.news_stamp(turn, steer_audio) {
+            Some(stamp) if self.news.pending(stamp, rows.len()) => rows.iter().map(|row| row.peer).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// C48: core sends at most one sound notice a second to each peer and keeps no deadline
+    /// for one it held back; a change of sound wakes the phone once that second has passed.
+    fn sound_wake(&mut self, status: Option<SoundStatus>, now_ms: u64) -> Option<u64> {
+        if self.sound_seen.is_none_or(|(seen, _)| seen != status) {
+            self.sound_seen = Some((status, now_ms));
+        }
+        self.sound_seen.map(|(_, since)| since.saturating_add(SOUND_NOTICE_WAKE_MS)).filter(|at| *at > now_ms)
+    }
+
     fn news_stamp(&self, turn: &LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Option<u64> {
         let facts = turn.player.facts();
         let sounding = facts.sounding_queue == Some(facts.queue_number);
@@ -2030,7 +2095,12 @@ impl Phone {
         Some(match effect {
             LiveEffect::Work { id, command } => {
                 let handle = self.work.remember(id);
-                json!({"work": {"handle": handle, "command": command}})
+                // C48: a start's list (`with.list`, from a peer that confirmed it), for the
+                // app to check against this account's library while it looks the songs up.
+                match start_list(&command) {
+                    Some(list) => json!({"work": {"handle": handle, "command": command, "list": list}}),
+                    None => json!({"work": {"handle": handle, "command": command}}),
+                }
             }
             LiveEffect::LoadPull { id, queue } => {
                 let handle = self.pulls.remember(id);
@@ -2123,11 +2193,29 @@ fn read_steered_player(vm: &JavaVM, port: &GlobalRef) -> Option<PlayerState> {
     serde_json::from_slice(&outcome.ok()??).ok()
 }
 
-fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_peer: Option<LivePeer>) -> Option<ApplyResult> {
-    let input = serde_json::to_vec(&json!({
+/// C48: the list a start named (`with.list`), by its route key; never a give's, a pull's or an
+/// add's (core strips it from those, and from a peer that did not confirm it).
+fn start_list(command: &Command) -> Option<String> {
+    match command {
+        Command::Adopt(adopt) | Command::PlayThis(adopt) => adopt.list.as_ref().map(SourceList::route_key),
+        _ => None,
+    }
+}
+
+/// What the app's player is handed to carry out (`LinkSide.PlayerCommand`).
+fn apply_input(command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_peer: Option<LivePeer>) -> Value {
+    let mut input = json!({
         "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing,
         "reply_line": reply_peer.map(|peer| peer.line), "reply_peer": reply_peer,
-    })).ok()?;
+    });
+    if let Some(list) = start_list(command) {
+        input["list"] = list.into();
+    }
+    input
+}
+
+fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_peer: Option<LivePeer>) -> Option<ApplyResult> {
+    let input = serde_json::to_vec(&apply_input(command, ready, who, revision, claim, continuing, reply_peer)).ok()?;
     let mut env = vm.get_env().ok()?;
     let outcome = env.with_local_frame(8, |env| {
         let input = JObject::from(env.byte_array_from_slice(&input)?);

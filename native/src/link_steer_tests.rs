@@ -987,3 +987,150 @@ fn the_collection_lookup_can_start_while_the_same_hosts_full_is_refreshing() {
     assert!(sends(&add).any(|frame| matches!(LiveAsk::read(&frame.payload),
         Some((LiveAsk::Do { command: Command::Add { ids, next: false }, .. }, _)) if ids.as_slice() == ["willow"])));
 }
+
+// ---- C48: the phone as the player shown (P64 Part A) ---------------------------------------
+
+/// A playing album entry with the C48 facts the adapter reports.
+fn with_facts(mut player: PlayerState, sound: &str, position_ms: Option<u32>) -> PlayerState {
+    player.song = Some(SONG.into());
+    player.sound = Some(serde_json::from_value(json!({"status": sound, "position_ms": position_ms})).unwrap());
+    player.list = "album:al-north".into();
+    player.muted = Some(true);
+    player
+}
+
+/// A numbered Full look as a C48 controller sends its first one (the page's probes).
+fn offered_look(rig: &Rig, id: u8, offer: u64) -> Nonce {
+    let speaks = rig.phone.device.mode().speaks();
+    let nonce = Nonce::from_bytes([id; 16]);
+    let payload = Payload::read(json!({"applied_v1": offer, "speaks": speaks, "t": "look", "want": "full"}).to_string().as_bytes()).unwrap();
+    rig.dispatch(PeerKind::Ask, nonce, RequestId::new(id.into()), payload);
+    nonce
+}
+
+fn applied(payload: &Payload) -> Value {
+    let value: Value = serde_json::from_slice(payload.bytes()).unwrap();
+    value.get("state").unwrap_or(&value).get("applied").cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn a_c48_controllers_first_full_carries_the_phones_song_sound_list_and_mute() {
+    for (one_host, offer) in [(None, 119), (Some(7), 102)] {
+        let mut rig = Rig::new(one_host);
+        let playing = || with_facts(state(LOADED, 12.0, true, true, true), "playing", Some(12_000));
+        let nonce = offered_look(&rig, 1, offer);
+        let out = rig.turn(1_000, Event::Ingress, playing(), &no_command, &|| Some(playing()));
+        let extra = applied(&answer(&out, nonce).expect("the Full is answered"));
+        assert_eq!(extra["mask"].as_u64().unwrap() & 102, 102, "{one_host:?}: {extra}");
+        assert_eq!(extra["song"], SONG, "{one_host:?}");
+        assert_eq!(extra["sound"], "playing", "{one_host:?}");
+        assert_eq!(extra["position_ms"], 12_000, "{one_host:?}");
+        assert_eq!(extra["list"], json!({"kind": "album", "id": "al-north"}), "{one_host:?}");
+        assert_eq!(extra["muted"], true, "{one_host:?}");
+        assert!(extra["state_sample"].as_u64().is_some(), "{one_host:?}");
+    }
+}
+
+#[test]
+fn a_released_controllers_full_is_answered_without_any_of_the_new_facts() {
+    for one_host in [None, Some(7)] {
+        let mut rig = Rig::new(one_host);
+        let nonce = rig.ask(1, LiveAsk::Look(Want::Full));
+        let player = || with_facts(state(LOADED, 12.0, true, true, true), "playing", Some(12_000));
+        let out = rig.turn(1_000, Event::Ingress, player(), &no_command, &|| Some(player()));
+        let payload = answer(&out, nonce).expect("the Full is answered");
+        let text = std::str::from_utf8(payload.bytes()).unwrap();
+        for member in ["state_sample", "\"song\"", "\"sound\"", "\"list\"", "\"muted\"", "sound_notice"] {
+            assert!(!text.contains(member), "{one_host:?}: {member} in {text}");
+        }
+    }
+}
+
+#[test]
+fn a_change_of_sound_is_told_once_to_a_confirmed_peer_and_never_to_a_released_one() {
+    for (one_host, offer) in [(None, 119), (Some(7), 102)] {
+        let mut rig = Rig::new(one_host);
+        let at = |sound: &str| with_facts(state(LOADED, 0.0, true, false, true), sound, None);
+        offered_look(&rig, 1, offer);
+        rig.turn(1_000, Event::Ingress, at("starting"), &no_command, &|| Some(at("starting")));
+        let out = rig.turn(1_400, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+        let notices: Vec<_> = sends(&out).filter(|peer| peer.kind == PeerKind::State).map(|peer| applied(&peer.payload)).collect();
+        assert_eq!(notices.len(), 1, "{one_host:?}: {notices:?}");
+        assert_eq!(notices[0]["sound_notice"], true);
+        assert_eq!(notices[0]["sound"], "buffering");
+        // The same status again is no news.
+        let out = rig.turn(2_600, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+        assert!(sends(&out).all(|peer| applied(&peer.payload).get("sound_notice").is_none()), "{one_host:?}");
+
+        // A peer that never offered the bit hears nothing of it.
+        let mut released = Rig::new(one_host);
+        released.ask(1, LiveAsk::Look(Want::Full));
+        released.turn(1_000, Event::Ingress, at("starting"), &no_command, &|| Some(at("starting")));
+        let out = released.turn(1_400, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+        assert!(sends(&out).all(|peer| applied(&peer.payload).get("sound_notice").is_none()), "{one_host:?}");
+    }
+}
+
+#[test]
+fn a_held_back_sound_notice_wakes_the_phone_when_it_may_go() {
+    let mut rig = Rig::new(None);
+    let at = |sound: &str| with_facts(state(LOADED, 0.0, true, false, true), sound, None);
+    offered_look(&rig, 1, 119);
+    rig.turn(1_000, Event::Ingress, at("starting"), &no_command, &|| Some(at("starting")));
+    let out = rig.turn(1_100, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+    assert_eq!(sends(&out).filter(|peer| applied(&peer.payload).get("sound_notice").is_some()).count(), 1);
+    // Within the second: held back, and the phone is woken for it.
+    let out = rig.turn(1_300, Event::Tick, at("stalled"), &no_command, &|| Some(at("stalled")));
+    assert!(sends(&out).all(|peer| applied(&peer.payload).get("sound_notice").is_none()));
+    let wake = out.next_ms.expect("a wake");
+    assert!(wake <= 2_310, "{wake}");
+    let out = rig.turn(wake.max(2_100), Event::Tick, at("stalled"), &no_command, &|| Some(at("stalled")));
+    let notices: Vec<_> = sends(&out).map(|peer| applied(&peer.payload)).filter(|extra| extra.get("sound_notice").is_some()).collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["sound"], "stalled");
+}
+
+#[test]
+fn a_peers_start_hands_its_list_to_the_lookup_and_the_player_but_a_give_never_does() {
+    let list = Some(SourceList::Playlist { id: "pl-evening".into() });
+    let start = Adopt { songs: vec![SONG.into()], index: 0, queued: 0, position: 0.0, context: String::new(), list: list.clone() };
+    for command in [Command::Adopt(start.clone()), Command::PlayThis(start.clone())] {
+        assert_eq!(start_list(&command).as_deref(), Some("playlist:pl-evening"));
+        let input = apply_input(&command, &Ready::Nothing, Who::Elsewhere, 3, false, false, None);
+        assert_eq!(input["list"], "playlist:pl-evening");
+        // The command itself crosses as it always has.
+        assert!(input["command"]["with"].get("list").is_none(), "{input}");
+    }
+    let plain = Adopt { list: None, ..start.clone() };
+    assert!(apply_input(&Command::Adopt(plain), &Ready::Nothing, Who::Elsewhere, 3, false, false, None).get("list").is_none());
+    assert!(start_list(&Command::AdoptPaused(start)).is_none());
+}
+
+#[test]
+fn a_confirmed_peers_start_with_a_list_reaches_the_lookup_with_it() {
+    let mut rig = Rig::new(None);
+    let at = || with_facts(stopped(), "paused", None);
+    offered_look(&rig, 1, 119);
+    let out = rig.turn(1_000, Event::Ingress, at(), &no_command, &|| Some(at()));
+    assert!(out.effects.iter().all(|effect| effect.get("work").is_none()));
+    let against = LiveState::read(&answer(&out, Nonce::from_bytes([1; 16])).unwrap()).unwrap().against;
+    let nonce = Nonce::from_bytes([2; 16]);
+    let ask = json!({"t": "do", "do": "adopt", "speaks": SPEAKS, "at": [against.at.generation, against.at.minute],
+        "queue_number": against.queue_number,
+        "with": {"songs": [SONG], "index": 0, "queued": 0, "position": 0.0, "context": "Evening", "list": {"kind": "album", "id": "al-north"}}});
+    rig.dispatch(PeerKind::Ask, nonce, RequestId::new(2), Payload::read(ask.to_string().as_bytes()).unwrap());
+    let out = rig.turn(1_050, Event::Ingress, at(), &no_command, &|| Some(at()));
+    let work = out.effects.iter().find_map(|effect| effect.get("work")).expect("a lookup");
+    assert_eq!(work["list"], "album:al-north", "{work}");
+
+    // From a peer that never confirmed it, the same start carries none.
+    let mut released = Rig::new(None);
+    let against = released.brief(1_000).against;
+    let ask = json!({"t": "do", "do": "adopt", "speaks": SPEAKS, "at": [against.at.generation, against.at.minute],
+        "queue_number": against.queue_number,
+        "with": {"songs": [SONG], "index": 0, "queued": 0, "position": 0.0, "context": "Evening", "list": {"kind": "album", "id": "al-north"}}});
+    released.dispatch(PeerKind::Ask, nonce, RequestId::new(2), Payload::read(ask.to_string().as_bytes()).unwrap());
+    let out = released.turn(1_050, Event::Ingress, stopped(), &no_command, &|| Some(stopped()));
+    let work = out.effects.iter().find_map(|effect| effect.get("work")).expect("a lookup");
+    assert!(work.get("list").is_none(), "{work}");
+}

@@ -50,6 +50,12 @@ class Queue internal constructor(order: MutableList<Int>) {
     /** The page the queue was started from (its route key), and for each entry of `songs`
      *  its position in that page's song list. */
     var source = ""
+    /** C48: the list a peer's start named, found in this account's library ("album:<id>"…),
+     *  for a queue moved here that has no page of its own. Never saved: after the queue is
+     *  put back from disk it is unknown, as Windows has it. */
+    var linkSource: String? = null
+    /** The list what's playing came from, as the screens and linked devices are told. */
+    val playingSource: String get() = linkSource ?: source
     var origins: MutableList<Int?> = PlaceList()
         private set
     /** The ids of every song in that page's list, as last seen. */
@@ -123,6 +129,7 @@ class Queue internal constructor(order: MutableList<Int>) {
         cursor = other.cursor
         context = other.context
         source = other.source
+        linkSource = other.linkSource
         shuffle = other.shuffle
     }
 
@@ -160,6 +167,7 @@ class Queue internal constructor(order: MutableList<Int>) {
         this.sourceList.addAll(sourceList)
         this.context = context
         this.source = source
+        linkSource = null
         this.shuffle = shuffle
         cursor = if (songs.isEmpty()) 0 else if (shuffle && anyStart) random.nextInt(songs.size) else start.coerceIn(0, songs.size - 1)
         if (shuffle) shuffleOrder(random)
@@ -176,6 +184,7 @@ class Queue internal constructor(order: MutableList<Int>) {
         cursor = saved.cursor
         context = saved.context
         source = saved.source
+        linkSource = null
         origins.clear()
         origins.addAll(saved.origins)
         while (origins.size < songs.size) origins += null
@@ -195,6 +204,7 @@ class Queue internal constructor(order: MutableList<Int>) {
         cursor = 0
         context = ""
         source = ""
+        linkSource = null
         filter = ""
     }
 

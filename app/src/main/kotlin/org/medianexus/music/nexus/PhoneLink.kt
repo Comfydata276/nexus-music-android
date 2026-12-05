@@ -41,6 +41,8 @@ internal class PhoneLink(
     private val wanted: () -> Boolean,
     private val speak: (String) -> Unit,
     private val find: suspend (List<String>) -> Map<String, Song>,
+    /** C48: whether this account has the playlist with this ID (its kept list of playlists). */
+    private val knowsPlaylist: suspend (String) -> Boolean = { false },
     private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
@@ -130,6 +132,9 @@ internal class PhoneLink(
         val volumeKey: String? = null,
         val appTransport: Boolean = false,
         val queueLookup: (() -> Unit)? = null,
+        /** C48: the list a peer's start named, found in this account's library by the lookup
+         *  of that start's songs (`finish`); only then is it installed with the queue. */
+        val list: String? = null,
         val takeHint: Moving? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
@@ -934,7 +939,7 @@ internal class PhoneLink(
         } else null
         val sampledAt = if (oneHost) 0L else clock()
         val snapshot = capture?.wire(sampledAt) ?: JsonObject(emptyMap())
-        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, continuing.get())
+        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, continuing.get(), turn.list)
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
             effect("takeover") {
@@ -1113,7 +1118,9 @@ internal class PhoneLink(
                 val args = command.obj("with")
                 val ask = command.text("do")
                 val ids = (args?.get(if (ask == "add") "ids" else "songs") as? JsonArray).orEmpty().map { it.jsonPrimitive.content }
-                finish(door, "finish_work", work, ids)
+                val start = (args?.get("index") as? JsonPrimitive)?.intOrNull?.let(ids::getOrNull)
+                // (The bridge names a list only for a start that installs a queue: `start_list`.)
+                finish(door, "finish_work", work, ids, work.text("list"), start)
             }
             effect.obj("load_pull")?.let { work ->
                 val ids = (work.obj("queue")?.get("songs") as? JsonArray).orEmpty().map { it.jsonPrimitive.content }
@@ -1243,7 +1250,7 @@ internal class PhoneLink(
         }
     }
 
-    private fun finish(door: Door, kind: String, work: JsonObject, ids: List<String>) {
+    private fun finish(door: Door, kind: String, work: JsonObject, ids: List<String>, list: String? = null, start: String? = null) {
         val handle = work.text("handle")?.toLongOrNull() ?: return
         if (ids.isEmpty()) {
             post(effect(kind) { put("work", handle); put("found", JsonArray(emptyList())) })
@@ -1262,10 +1269,19 @@ internal class PhoneLink(
             } catch (_: Exception) {
                 emptyMap()
             }
+            val known = list?.takeIf { key ->
+                try {
+                    LinkLists.known(key, start?.let(songs::get), knowsPlaylist)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+            }
             mailbox.send(Turn(effect(kind) {
                 put("work", handle)
                 put("found", buildJsonArray { songs.keys.forEach { add(JsonPrimitive(it)) } })
-            }, songs, door, lookupFinished = true))
+            }, songs, door, lookupFinished = true, list = known))
         }
     }
 
@@ -1276,6 +1292,7 @@ internal class PhoneLink(
         private val songs: Map<String, Song>,
         private val original: JsonObject,
         private val continuing: ContinuePress?,
+        private val knownList: String? = null,
     ) {
         var appliedChoice: LinkSide.ChoiceState? = null
             private set
@@ -1330,7 +1347,9 @@ internal class PhoneLink(
                         if (side == null || side !== player || source !== door || !wanted()) return@carryOut null
                         if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
                         if (sender != null && !Core.nexusLinkPeerAllowed(source.machine, sender, clock())) return@carryOut null
-                        val result = side.apply(request, request.revision, songs)
+                        // C48: the list goes in only as this turn's lookup found it.
+                        val checked = request.copy(list = request.list?.takeIf { it == knownList })
+                        val result = side.apply(checked, request.revision, songs)
                         if (result == LinkSide.REFUSED) null else result to side.capture()
                     }
                 }

@@ -240,6 +240,7 @@ class Graph(
             oneHost = BuildConfig.NEXUS_ONE_HOST,
             speak = { words -> toasts.show(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
+            knowsPlaylist = { id -> accounts.state.value?.knowsPlaylist(id) == true },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
             // (The account whose turn made it, by its folder: written there whoever is signed in.)

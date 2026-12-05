@@ -430,6 +430,10 @@ class PlaybackService : MediaLibraryService() {
                 handOn = ::handOnLinkQueue,
                 answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
                 peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground, ::inCall) },
+                // C48: held for the server (a try put off, a renewal awaited, a failure being
+                // retried), and the music stream's own mute.
+                serverWait = { waitingFor != null || heldForRenewal != null || exo.playerError != null },
+                muted = volume::muted,
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)
@@ -881,6 +885,7 @@ class PlaybackService : MediaLibraryService() {
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "playing could not be started: $why")
         cantStart = true
         player.refuseStart()
+        linkSide?.soundFailed()
     }
 
     /**
@@ -1005,6 +1010,8 @@ class PlaybackService : MediaLibraryService() {
         val filter = IntentFilter().apply {
             addAction("android.media.VOLUME_CHANGED_ACTION")
             addAction("android.media.STREAM_DEVICES_CHANGED_ACTION")
+            // C48: muting the stream is its own broadcast on some versions.
+            addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
         }
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -1023,6 +1030,7 @@ class PlaybackService : MediaLibraryService() {
         if (::graph.isInitialized) graph.nexus?.forgetSteeredPause(serviceEnding = true)
         linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }
+        linkSide?.release()
         releaseColdPlay()
         for (token in playsAsked.values) playGate.playSettled(token)
         playsAsked.clear()
@@ -1625,7 +1633,7 @@ class PlaybackService : MediaLibraryService() {
             putInt(EXTRA_QUEUED_AHEAD, queue.queuedAhead())
             putInt(EXTRA_AHEAD, player.ahead)
             putLong(EXTRA_QUEUE_REVISION, queue.revision)
-            putString(EXTRA_SOURCE, queue.source)
+            putString(EXTRA_SOURCE, queue.playingSource)
             putInt(EXTRA_ORIGIN, queue.currentOrigin() ?: -1)
             putBoolean(EXTRA_CONVERTED, queue.current()?.id?.let { id -> era?.needsConverting?.let { id in it } } == true)
             // The copy the song playing is being read from: what the format line says.
@@ -2150,6 +2158,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             org.medianexus.music.nexus.LinkTrace.stamp("player playing=$isPlaying")
+            linkSide?.soundTurn()
             if (isPlaying) {
                 if (BuildConfig.NEXUS_ONE_HOST) graph.phoneLink?.wake() else linkSide?.publishSteered()
             } else linkSide?.interrupted()
@@ -2203,6 +2212,9 @@ class PlaybackService : MediaLibraryService() {
             // ending: what a save of the queue would carry has changed (within the same
             // second of the same song too, which the queue's time can't show).
             if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) queueRevision++
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                linkSide?.soundSeeked(uidOfItem(oldPosition.mediaItem), uidOfItem(newPosition.mediaItem), oldPosition.positionMs)
+            }
             linkSide?.publishSteered()
             val from = oldPosition.positionMs / 1000.0
             val oldEntry = entryOf(oldPosition.mediaItem)
@@ -2252,6 +2264,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            linkSide?.soundIntent()
             linkSide?.publishSteered()
         }
 
@@ -2260,6 +2273,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            linkSide?.soundState(playbackState)
             publishSounding()
             linkSide?.publishSteered()
             // The end of the queue. The same song started again from the top is a new play.
@@ -2270,6 +2284,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            linkSide?.soundIntent()
             linkSide?.publishSteered()
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
@@ -2585,6 +2600,7 @@ class PlaybackService : MediaLibraryService() {
         graph.diagnostics.note("the server was out of reach for ten minutes: paused")
         if (BuildConfig.DEBUG) android.util.Log.d(TAG, "the server was out of reach for ten minutes: paused")
         exo.pause()
+        linkSide?.soundFailed()
         // The words change: no longer "Reconnecting…".
         player.refresh()
     }
@@ -2614,6 +2630,7 @@ class PlaybackService : MediaLibraryService() {
             graph.diagnostics.note("a song chosen with the server out of reach is not on the phone, and nor is anything after it: stopped")
             exo.pause()
             exo.stop()
+            linkSide?.soundFailed()
             say(getString(R.string.cant_play_offline))
             return true
         }
@@ -2693,7 +2710,11 @@ class PlaybackService : MediaLibraryService() {
     private fun finishWithError() {
         listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.ERROR,
             journalFault ?: DiagnosticFault(DiagnosticPlace.PLAYBACK, DiagnosticShape.UNAVAILABLE))
+        // C48: the player has given up on this entry; linked devices see it stalled.
+        linkSide?.soundFailed()
     }
+
+    private fun uidOfItem(item: MediaItem?): Long? = (item?.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid
 
     private fun undecodable(error: PlaybackException) = error.errorCode in listOf(
         PlaybackException.ERROR_CODE_DECODING_FAILED,

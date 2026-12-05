@@ -1,0 +1,97 @@
+package org.medianexus.music.playback
+
+import android.os.Looper
+import androidx.media3.common.MediaMetadata
+import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.net.Song
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+
+/** C48 (P64 Part A): what the phone's player tells the bridge for the facts a peer may be
+ *  told: the playing entry's library ID, the list it came from, the sound and the mute. */
+@RunWith(RobolectricTestRunner::class)
+class LinkSideFactsTest {
+    private val exo = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
+    private val songs = List(3) { Song(id = "give$it", title = "Give $it", albumId = "al-north") }
+    private var muted: Boolean? = true
+
+    @After
+    fun release() = exo.release()
+
+    private fun side(oneHost: Boolean): Pair<LinkSide, QueuePlayer> {
+        val player = QueuePlayer(exo, Queue(), { MediaMetadata.EMPTY }, changed = {}, mayPlay = { true })
+        val side = LinkSide(
+            player, exo, revision = { 0 }, ready = { true }, canStart = { true }, canSetVolume = { false },
+            volume = { 1.0 }, setVolume = { false }, changed = {}, markQueue = { _, _ -> null }, acceptedMark = {},
+            choice = { _, run -> run() }, muted = { muted }, oneHost = oneHost,
+        )
+        return side to player
+    }
+
+    private fun give(list: String?) = LinkSide.PlayerCommand(
+        command = Json.parseToJsonElement(
+            """{"do":"adopt","with":{"songs":["give0","give1","give2"],"index":1,"queued":0,"position":0.0,"context":"Fixture list","paused":true}}""",
+        ).jsonObject,
+        ready = Json.parseToJsonElement("""{"queue":[[["give0",false],["give1",false],["give2",false]],1]}"""),
+        who = "elsewhere", revision = 0, claim = false, list = list,
+    )
+
+    private fun LinkSide.wire() = capture().wire()
+
+    @Test
+    fun aQueueStartedFromAnAlbumPageTellsItsSongItsListItsSoundAndTheMute() {
+        for (oneHost in listOf(true, false)) {
+            val (side, player) = side(oneHost)
+            player.play(songs, 1, "North", source = "album:al-north", playNow = false)
+            shadowOf(Looper.getMainLooper()).idle()
+            val wire = side.wire()
+            assertEquals("give1", wire["song"]?.jsonPrimitive?.content)
+            assertEquals("album:al-north", wire["list"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(true), wire["muted"])
+            assertEquals("paused", wire["sound"]?.jsonObject?.get("status")?.jsonPrimitive?.content)
+            side.release()
+        }
+    }
+
+    @Test
+    fun withoutAStreamToReadTheMuteIsNotTold() {
+        muted = null
+        val (side, player) = side(oneHost = true)
+        player.play(songs, 0, "North", source = "album:al-north", playNow = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(side.wire()["muted"])
+    }
+
+    @Test
+    fun aStartFromAPeerInstallsItsCheckedListWithItsQueueAndALocalStartReplacesIt() {
+        val (side, player) = side(oneHost = true)
+        assertEquals(LinkSide.CHANGED, side.apply(give("album:al-north"), side.capture().revision, songs.associateBy { it.id }))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("album:al-north", side.wire()["list"]?.jsonPrimitive?.content)
+        assertEquals("give1", side.wire()["song"]?.jsonPrimitive?.content)
+        // The queue chosen here next is the page's, not the list the peer named.
+        player.play(songs, 0, "Everything", source = "", playNow = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("", side.wire()["list"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun aStartFromAPeerWithoutAListLeavesTheMovedQueueWithoutOne() {
+        val (side, player) = side(oneHost = true)
+        player.play(songs, 0, "North", source = "album:al-north", playNow = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(LinkSide.CHANGED, side.apply(give(null), side.capture().revision, songs.associateBy { it.id }))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("", side.wire()["list"]?.jsonPrimitive?.content)
+    }
+}
