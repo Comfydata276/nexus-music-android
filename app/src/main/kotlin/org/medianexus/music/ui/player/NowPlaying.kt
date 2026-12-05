@@ -292,7 +292,11 @@ private fun ColumnScope.Controls(
     val colors = Theme.colors
     val liked by player.liked.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
-    val playing = if (aim is PlayerAim.Here) localPlaying else remote?.playButtonShowsPause == true
+    val playing = when {
+        aim is PlayerAim.Here -> localPlaying
+        remote != null -> remote.playButtonShowsPause
+        else -> snapshot?.previewSong != null && snapshot.previewPlaying
+    }
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
     // The service words it for the car ("When it's safe, open Nexus Music…"); on the phone

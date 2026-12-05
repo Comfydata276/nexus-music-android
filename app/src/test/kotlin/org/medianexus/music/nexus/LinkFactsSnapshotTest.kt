@@ -74,4 +74,40 @@ class LinkFactsSnapshotTest {
         assertTrue(legacy.playButtonShowsPause)
         assertTrue(legacy.playing)
     }
+
+    /** P64 read round, ruling 2: with Full A still the view, core's summary for B (the bridge's
+     *  `remote_preview` and `remote_summary`) is what the players paint: B, its cover from the
+     *  song the facts name, its Starting words, and its play button; the actions that need a
+     *  Full wait (`awaitingFull`). */
+    @Test
+    fun coresSummaryOfTheNextSongIsPaintedOverTheOldFull() {
+        val snapshot = PhoneLink.Snapshot(wire("""{"remote": ${remote()}, "controls_remote": true, "steering": "Den",
+            "remote_preview": {"title": "Harbour Road", "artist": "Fable"}, "remote_summary": {"playing": true},
+            "remote_facts": {"song": "song-201", "sound": "starting", "words": "Starting\u2026", "list": null, "muted": false, "play_wanted": true}}"""))
+        val painted = checkNotNull(snapshot.previewSong)
+        assertEquals("Harbour Road", painted.title)
+        assertEquals("song-201", painted.coverArt)
+        assertEquals("Starting\u2026", snapshot.remoteWords)
+        assertTrue(snapshot.previewPlaying)
+        assertTrue(snapshot.awaitingFull)
+        // Its sound unknown, core's summary says whether it plays.
+        val quiet = PhoneLink.Snapshot(wire("""{"remote": ${remote()}, "controls_remote": true,
+            "remote_preview": {"title": "Harbour Road", "artist": "Fable"}, "remote_summary": {"playing": false},
+            "remote_facts": {"song": null, "sound": null, "words": "", "list": null, "muted": null, "play_wanted": null}}"""))
+        assertFalse(quiet.previewPlaying)
+    }
+
+    /** Ruling 3: while a press waits, the bridge leaves out the sound measured before it, so the
+     *  play button is the press's projection and no old words are read. */
+    @Test
+    fun aWaitingPressShowsItsProjectionNotTheOldSound() {
+        val pending = remote().replace("\"pending\": false", "\"pending\": true").replace("\"playing\": true, \"full\"", "\"playing\": false, \"full\"")
+        val snapshot = PhoneLink.Snapshot(wire("""{"remote": $pending, "controls_remote": true, "steering_status": "",
+            "remote_facts": {"song": "song-184", "sound": null, "words": "", "list": null, "muted": false, "play_wanted": null}}"""))
+        val shown = checkNotNull(snapshot.remote)
+        assertFalse("the Pause's projection", shown.playButtonShowsPause)
+        assertTrue(snapshot.transportWaiting)
+        assertNull(snapshot.remoteWords)
+        assertEquals("", snapshot.steeringStatus)
+    }
 }

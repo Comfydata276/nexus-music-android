@@ -625,9 +625,9 @@ class PlayerConnection(
         }
     }
 
-    internal fun setShuffle(on: Boolean, aim: PlayerAim) {
+    internal fun setShuffle(on: Boolean, aim: PlayerAim, lapsed: (() -> Unit)? = null) {
         if (aim !is PlayerAim.Here) {
-            phoneLink?.control(JsonPrimitive("shuffle"), aim)
+            phoneLink?.control(JsonPrimitive("shuffle"), aim, lapsed)
         } else if (phoneLink?.oneHost == true) {
             controlHere(AppCommands.Control.SHUFFLE, aim) { putBoolean("shuffle", on) }
         } else withController { it.shuffleModeEnabled = on }

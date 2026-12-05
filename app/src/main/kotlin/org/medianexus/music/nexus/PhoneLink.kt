@@ -93,6 +93,12 @@ internal class PhoneLink(
             val id = remoteSong
             if (song.id.isEmpty() && id != null) song.copy(id = id, coverArt = id) else song
         }
+        /** Core's display of the shown player while its Full catches up (P64 read round,
+         *  ruling 2): whether it is playing. The painted song is [previewSong]. */
+        private val summaryPlaying get() = wire.obj("remote_summary")?.takeIf { live }?.get("playing")?.jsonPrimitive?.booleanOrNull
+        /** The play button while [previewSong] is painted: what the player means to do, from its
+         *  sound for that very version, else core's summary. */
+        val previewPlaying get() = remotePlayWanted ?: summaryPlaying ?: false
         val steering get() = wire.text("steering")
         val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
         val route = LinkRouting.read(wire, live, remote?.handle)
@@ -659,10 +665,16 @@ internal class PhoneLink(
         return true
     }
 
+    /** Each press or choice of the person's that goes to the link, in order: a lapsed press's
+     *  page action never takes the place of a later one (P64 read round). */
+    private val decisions = AtomicLong()
+
     private fun aimedTurn(
         deferred: Boolean = false, queueLookup: (() -> Unit)? = null, takingHere: Boolean = false,
         lapsed: (() -> Unit)? = null, event: () -> JsonElement,
     ) {
+        val decision = decisions.incrementAndGet()
+        val lapsed = lapsed?.let { instead -> { if (decisions.get() == decision) instead() } }
         val current = door?.takeIf { wanted() }
         if (current == null) {
             speak(heldTransportWords(null))
@@ -902,6 +914,8 @@ internal class PhoneLink(
     }
 
     fun post(event: JsonElement) {
+        // A device chosen (Connect, either mode) is the person's newer decision too.
+        if ((event as? JsonObject)?.containsKey("choose") == true) decisions.incrementAndGet()
         val current = door ?: return
         if (ready() || event == LEAVE) enqueue(Turn(event, door = current))
     }
@@ -1242,7 +1256,9 @@ internal class PhoneLink(
                 }
                 transportResult?.text("app_transport") == "queue_lookup" -> turn.queueLookup?.invoke()
                 transportResult?.text("app_transport") == "list_lapsed" -> turn.lapsed?.let { instead ->
-                    if (turn.allowed()) scope.launch(Dispatchers.Main) { instead() }
+                    // Checked again where it runs: a sign-out, another session or a later press
+                    // may have come between this turn and the hand-off to Main.
+                    if (turn.allowed()) scope.launch(Dispatchers.Main) { if (turn.allowed()) instead() }
                 }
             }
         }

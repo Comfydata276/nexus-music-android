@@ -121,11 +121,17 @@ class Ui(val graph: Graph, val navigator: Navigator) {
     }
 
     /** The shuffle button on a list's page: sets whether that list plays shuffled, without
-     *  starting it; if it's the list playing, the queue follows. */
+     *  starting it; if it's the list playing, the queue follows. A tap aimed at the list
+     *  another device plays, which that device no longer plays when the tap is taken (P64 read
+     *  round, ruling 4), settles once as the button does for a list not playing: the list's
+     *  own remembered option changes, and the other device's list is not touched. */
     internal fun toggleListShuffle(key: String, playback: ListPlayback, shown: Boolean) {
         if (key.isEmpty()) return
-        if (playback.from.isList(key)) player.setShuffle(!shown, playback.aim)
-        else graph.choose(org.medianexus.music.sync.Chosen.Did.Shuffle(key, !shown))
+        val remember = { on: Boolean -> graph.choose(org.medianexus.music.sync.Chosen.Did.Shuffle(key, on)) }
+        if (playback.from.isList(key)) player.setShuffle(!shown, playback.aim) {
+            remember(!(graph.settings.state.value.lists[key]?.shuffle ?: false))
+        }
+        else remember(!shown)
     }
 }
 

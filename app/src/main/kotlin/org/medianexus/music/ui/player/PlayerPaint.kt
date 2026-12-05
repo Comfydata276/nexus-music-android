@@ -44,18 +44,24 @@ internal fun paintedListPlayback(): ListPlayback {
         val list = aim.copy(source = from.source.takeIf(String::isNotEmpty), song = from.songId.takeIf(String::isNotEmpty))
         ListPlayback(list, from, player.shuffle.collectAsStateWithLifecycle().value)
     } else {
-        // C48: the player shown says which list it plays from (core's facts for that peer and
-        // version): that page offers Pause, and the press is aimed at that list.
-        val snapshot = linkSnapshot()
-        val list = snapshot?.remoteList
-        if (list == null) return ListPlayback(aim, PlayingFrom(), false)
-        val remote = snapshot.remote?.takeUnless { snapshot.previewSong != null }
-        val playing = snapshot.remotePlayWanted ?: remote?.playButtonShowsPause ?: false
-        val aimed = when (aim) {
-            is PlayerAim.Host -> aim.copy(list = list)
-            is PlayerAim.Steered -> aim.copy(list = list)
-            is PlayerAim.Here -> aim
-        }
-        ListPlayback(aimed, PlayingFrom(source = list, songId = snapshot.remoteSong ?: list, paused = !playing), false)
+        remoteListPlayback(aim, linkSnapshot())
     }
+}
+
+/** C48: the player shown says which list it plays from (core's facts for that peer and
+ *  version): that page offers Pause, the press is aimed at that list, and the page shows the
+ *  host's shuffle as it is (P64 read round, ruling 4). */
+internal fun remoteListPlayback(aim: PlayerAim, snapshot: PhoneLink.Snapshot?): ListPlayback {
+    val list = snapshot?.remoteList ?: return ListPlayback(aim, PlayingFrom(), false)
+    val remote = snapshot.remote?.takeUnless { snapshot.previewSong != null }
+    val playing = snapshot.remotePlayWanted ?: remote?.playButtonShowsPause
+        ?: (snapshot.previewSong != null && snapshot.previewPlaying)
+    val aimed = when (aim) {
+        is PlayerAim.Host -> aim.copy(list = list)
+        is PlayerAim.Steered -> aim.copy(list = list)
+        is PlayerAim.Here -> aim
+    }
+    // The host's shuffle is its Full's, for the version painted (none while only core's
+    // summary is painted ahead of it).
+    return ListPlayback(aimed, PlayingFrom(source = list, songId = snapshot.remoteSong ?: list, paused = !playing), remote?.shuffle == true)
 }

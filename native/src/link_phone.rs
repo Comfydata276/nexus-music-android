@@ -12,7 +12,7 @@ use nexus_core::{
     link::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
         command::{Command, SourceList},
-        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready},
+        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready, SteeringSummary},
         host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
         message::{Against, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
@@ -698,6 +698,9 @@ pub(crate) struct Phone {
     volume_expired: usize,
     volume_expiry_shown: bool,
     preview: Option<RemotePreview>,
+    /// Core's display of the shown player while its Full catches up (a notice or a command
+    /// answer's Brief moved it on), as last painted: presses on that painting quote it.
+    shown_summary: Option<SteeringSummary>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
     rows: Slots<LivePeer>,
@@ -776,6 +779,7 @@ impl Phone {
             #[cfg(test)]
             test_mutation: None,
             preview: None,
+            shown_summary: None,
             continuing: None,
             continue_result: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
@@ -1455,24 +1459,42 @@ impl Phone {
         let play_here_waiting = controls_remote && self.device.play_here_pending();
         let transport_waiting = controls_remote && self.device.transport_waiting_for_full();
         let action_waiting = play_here_waiting || transport_waiting || view.as_ref().is_some_and(|view| view.pending);
+        // Core's display of the shown player when it is ahead of the Full (a sound notice, or a
+        // command answer's Brief): the players paint that song at once (P64 read round, ruling 2).
+        self.shown_summary = self.shown_summary(view.as_ref(), selected, controls_remote, now_ms, &authorized);
         // C48: the selected (steer) or followed (one-host) peer's player facts, for the version
-        // painted: the push preview's, else the current view's, never a stale one; none while a
-        // one-host view is held, whose reason comes first (contract, "Android integration").
+        // painted: core's summary's, else the push preview's, else the current view's, never a
+        // stale one; none while a one-host view is held, whose reason comes first (contract,
+        // "Android integration").
         let painted = self.painted_version(view.as_ref(), selected, controls_remote, now_ms, &authorized);
         let facts = painted.map(|(peer, version)| self.device.remote_player_facts(peer, version, now_ms, &authorized))
             .unwrap_or_default();
-        let sound_words = facts.sound.and_then(|sound| sound.status.words()).unwrap_or_default();
-        let legacy_playing = view.as_ref().is_some_and(|view| !view.stale && view.player.playing);
-        let painted_title = self.preview.as_ref().and_then(|preview| preview.song.get("title").and_then(Value::as_str).map(str::to_owned))
+        // What the person just asked for is shown until its answer: while a press waits, its
+        // projection and its waiting look win on every surface over sound measured before it
+        // (ruling 3). This one decision is read by the players, the Devices row and Connect.
+        let pressing = action_waiting;
+        let sound = facts.sound.filter(|_| !pressing);
+        let sound_words = sound.and_then(|sound| sound.status.words()).unwrap_or_default();
+        let legacy_playing = self.shown_summary.as_ref().map_or_else(
+            || view.as_ref().is_some_and(|view| !view.stale && view.player.playing), |summary| summary.playing);
+        let painted_title = self.shown_summary.as_ref().map(|summary| summary.title.clone())
+            .or_else(|| self.preview.as_ref().and_then(|preview| preview.song.get("title").and_then(Value::as_str).map(str::to_owned)))
             .or_else(|| view.as_ref().and_then(|view| view.player.full.now.as_ref().map(|entry| entry.title.clone())))
             .unwrap_or_default();
         // The selected row says what that player is doing, as Windows' summary does.
         let painted_row = painted.map(|(peer, _)| self.rows.remember(peer));
+        // Core's row says the sound it measured; while a press waits, the row says the press's
+        // projection in core's own summary words instead (ruling 3).
+        let waiting_about = painted.filter(|_| pressing).zip(view.as_ref()).map(|((peer, against), view)| SteeringSummary {
+            peer, against, title: painted_title.clone(), artist: String::new(), playing: view.player.playing,
+        }.about());
         let rows: Vec<Value> = rows.into_iter().map(|mut row| {
-            if let (Some(sound), Some(handle)) = (facts.sound, painted_row)
-                && sound.status.words().is_some() && row["handle"] == handle
-            {
-                row["row"]["about"] = sound.status.about(&painted_title).into();
+            if painted_row.is_some_and(|handle| row["handle"] == handle) {
+                if let Some(about) = &waiting_about {
+                    row["row"]["about"] = about.clone().into();
+                } else if let Some(sound) = sound.filter(|sound| sound.status.words().is_some()) {
+                    row["row"]["about"] = sound.status.about(&painted_title).into();
+                }
             }
             row
         }).collect();
@@ -1485,7 +1507,7 @@ impl Phone {
             let mut envelope = json!({"handle": handle, "view": view, "position_ms": position_ms});
             // With a sound status for this very version: the clock runs only while Playing,
             // and the play button says what the player means to do (Windows' `play_wanted`).
-            if let Some(sample) = facts.sound.filter(|_| painted == Some((view.peer, view.against))) {
+            if let Some(sample) = sound.filter(|_| painted == Some((view.peer, view.against))) {
                 let duration = view.player.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration));
                 let position = nexus_core::link::sound::position(sample, view.player.position(facts.heard_ms), duration, facts.heard_ms, now_ms);
                 envelope["position_ms"] = ((position.max(0.0) * 1000.0) as u64).into();
@@ -1518,8 +1540,14 @@ impl Phone {
         } else {
             next_ms
         };
+        // The painted song while the Full catches up: core's summary's (its cover from the song
+        // the facts name), else the bridge's push preview.
+        let remote_preview = self.shown_summary.as_ref().filter(|summary| !summary.title.is_empty())
+            .map(|summary| json!({"title": summary.title, "artist": summary.artist}))
+            .or_else(|| self.preview.as_ref().map(|preview| preview.song.clone()));
         let snapshot = json!({
-            "rows": rows, "remote": view, "remote_preview": self.preview.as_ref().map(|preview| &preview.song),
+            "rows": rows, "remote": view, "remote_preview": remote_preview,
+            "remote_summary": self.shown_summary.as_ref().map(|summary| json!({"playing": summary.playing})),
             "routing": routing, "steering": self.device.steering(),
             "route_handle": routing_handle, "route_target": route_target,
             "route_actions": route_actions, "stale_route_actions": stale_route_actions,
@@ -1529,9 +1557,9 @@ impl Phone {
             // Full or other steering status (contract, "Android integration").
             "steering_status": if action_waiting { "" } else if !sound_words.is_empty() { sound_words } else { steering_words.status },
             "remote_facts": painted.map(|_| json!({
-                "song": facts.song, "sound": facts.sound.map(|sound| sound.status), "words": sound_words,
+                "song": facts.song, "sound": sound.map(|sound| sound.status), "words": sound_words,
                 "list": facts.list.as_ref().map(SourceList::route_key), "muted": facts.muted,
-                "play_wanted": facts.sound.map(|sound| sound.status.play_wanted(legacy_playing)),
+                "play_wanted": sound.map(|sound| sound.status.play_wanted(legacy_playing)),
             })),
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE,
@@ -1756,6 +1784,34 @@ impl Phone {
     /// The peer and player version whose C48 facts the screens may paint: the selected peer
     /// while it is steered (steer) or followed as the host (one-host, not held or dimmed), at
     /// the version shown: the push preview's, else the current view's; never a stale view.
+    /// Core's display of the selected (steer) or followed (one-host, shown there and not held)
+    /// player when it is ahead of that player's Full: Windows' `steering_presentation` and
+    /// `followed_summary`. A followed host's last summary stands, as not playing, until a
+    /// fresh Full covers it.
+    fn shown_summary(&self, view: Option<&RemoteView>, selected: Option<LivePeer>, controls_remote: bool,
+        now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<SteeringSummary>
+    {
+        let selected = selected.filter(|peer| authorized(*peer, now_ms))?;
+        let summary = if self.host.is_some() {
+            let host = self.device.host_view(now_ms, authorized)?;
+            if host.dim || !matches!(host.shown, nexus_core::link::host::Shown::There { device, .. } if device == selected.device) {
+                return None;
+            }
+            let fresh_full = view.is_some_and(|view| view.peer == selected && !view.stale);
+            match self.device.host_summary(now_ms, authorized) {
+                Some(current) => Some(current),
+                None if fresh_full => None,
+                None => self.shown_summary.clone().filter(|prior| prior.peer == selected)
+                    .map(|prior| SteeringSummary { playing: false, ..prior }),
+            }
+        } else if controls_remote {
+            self.device.steering_presentation(view, now_ms, authorized).0
+        } else {
+            None
+        };
+        summary.filter(|summary| summary.peer == selected)
+    }
+
     fn painted_version(&self, view: Option<&RemoteView>, selected: Option<LivePeer>, controls_remote: bool,
         now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<(LivePeer, Against)>
     {
@@ -1769,7 +1825,8 @@ impl Phone {
         if !shown {
             return None;
         }
-        self.preview.as_ref().map(|preview| (preview.peer, preview.against))
+        self.shown_summary.as_ref().map(|summary| (summary.peer, summary.against))
+            .or_else(|| self.preview.as_ref().map(|preview| (preview.peer, preview.against)))
             .or_else(|| view.filter(|view| !view.stale).map(|view| (view.peer, view.against)))
             .filter(|(peer, _)| Some(*peer) == selected)
     }
@@ -2030,6 +2087,15 @@ impl Phone {
                     } else {
                         changed()
                     };
+                }
+                // Painted from core's summary while the Full catches up: transport goes through
+                // core's summary-bound entry (S39: an early Pause to a phone host), with no view.
+                if capture.is_none()
+                    && let ScreenAction::Transport(press @ (Press::Next | Press::Play(_) | Press::Toggle)) = &action
+                    && let Some(summary) = self.shown_summary.clone().filter(|summary| summary.peer.device == device)
+                {
+                    let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
+                    return self.device.press_on_host_player(None, Some(&summary), *press, nonce, turn);
                 }
                 let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
                     return changed();

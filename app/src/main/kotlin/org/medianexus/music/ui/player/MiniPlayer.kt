@@ -97,7 +97,8 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
     val ownQueue by player.queue.collectAsStateWithLifecycle()
     val aim = paintedPlayer(ownQueue, null, snapshot, remote)
     val painted by rememberUpdatedState(aim)
-    val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
+    val playing = if (preview != null && snapshot.steering != null) snapshot.previewPlaying
+        else !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
