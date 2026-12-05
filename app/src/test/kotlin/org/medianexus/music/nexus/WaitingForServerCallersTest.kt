@@ -76,7 +76,8 @@ class WaitingForServerCallersTest {
         "ui/requests/OutsidePages.kt" to 5,
         "ui/requests/RequestsPage.kt" to 3,
         "ui/requests/Suggestions.kt" to 1,
-        "ui/search/SearchPage.kt" to 7,
+        // Search result cards share a guarded press handler. Genre tiles have their own.
+        "ui/search/SearchPage.kt" to 2,
         // `fun backPressed` itself.
         "ui/shell/Navigator.kt" to 1,
         "ui/shell/Sheets.kt" to 1,

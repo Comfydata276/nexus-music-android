@@ -213,8 +213,8 @@ fun SearchPage() {
         val canChooseCard = remember(canChoose) {
             { card: CardData -> canChoose() && drawnView.value?.contains(card) == true }
         }
-        val openCard = remember(ui, canChooseCard) {
-            { card: CardData -> if (canChooseCard(card)) ui.open(card) }
+        val openCard: (CardData) -> Unit = { card ->
+            if (canChooseCard(card)) ui.open(card)
         }
         val cardMenu = LocalCardMenu.current
         val openCardMenu = remember(cardMenu, canChooseCard) {
