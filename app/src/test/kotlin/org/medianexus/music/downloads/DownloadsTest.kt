@@ -2821,6 +2821,112 @@ class DownloadsTest {
     }
 
     @Test
+    fun aCutBeforeTheWishCommitRecoversSmallPlaylistsAlbumsAndLikedSongs() {
+        reach.value = Reach(manual = true)
+        for ((key, registered) in listOf(
+            "playlist:short" to true, "liked" to true, "album:al-1" to true, "album:al-1" to false,
+        )) {
+            catalogue = Catalogue(folder.newFolder())
+            val selected = savedForRemoval("selected-1", "selected-cover")
+            val retained = savedForRemoval("retained-2", "other-cover")
+            val onlySingles = if (registered) emptySet() else setOf(selected.id)
+            val group = DownloadedList(key, songs = listOf(selected.id, retained.id))
+            val other = DownloadedList("playlist:other", songs = listOf(retained.id))
+            assertTrue(catalogue.keep(other))
+            if (registered) assertTrue(catalogue.keep(group))
+            else assertTrue(catalogue.single(onlySingles.toList()))
+            val dir = catalogue.dir
+            val index = DefaultDownloadIndex(database, "acct")
+            for (song in listOf(selected, retained)) index.putDownload(indexed(song, Download.STATE_COMPLETED))
+            val retainedFile = checkNotNull(catalogue.fileOf(retained.id))
+            retainedFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+            val lyric = folder.newFile().apply { writeText("cached lyrics") }
+            val cut = object : Error("Killed between removal of files and the group's wish") {}
+            var stopped = false
+            val engine = downloads(removeSelectedLyrics = { ids ->
+                assertEquals(setOf(selected.id), ids)
+                assertFalse("audio must already have gone at the kill point", File(dir, "selected-1.flac").exists())
+                stopped = true
+                throw cut
+            })
+            run { engine.download(emptyList()) }
+            try {
+                assertTrue(runCatching { run { engine.removeGroup(key, group.songs) } }.exceptionOrNull() === cut)
+                assertTrue(stopped)
+            } finally {
+                engine.release()
+                idle()
+            }
+            catalogue = Catalogue(dir)
+            val restarted = downloads(removeSelectedLyrics = { ids ->
+                assertEquals(setOf(selected.id), ids)
+                lyric.delete() || !lyric.exists()
+            })
+            run { restarted.download(emptyList()) }
+            assertNull("the cut left $key desired", catalogue.collection(key))
+            assertFalse("the cut left a single desired for $key", selected.id in catalogue.state.value.singles)
+            assertEquals(other, catalogue.collection(other.key))
+            assertArrayEquals(byteArrayOf(1, 2, 3, 4), retainedFile.readBytes())
+            assertEquals(setOf(retained.id), catalogue.state.value.ids)
+            assertNull(index.getDownload(selected.id))
+            assertNotNull(index.getDownload(retained.id))
+            assertFalse("the cut left offline lyrics for $key", lyric.exists())
+            assertTrue(restarted.state.value.active.isEmpty())
+            assertTrue(run { restarted.removeAll() })
+            restarted.release()
+            idle()
+        }
+    }
+
+    @Test
+    fun recoveryStopsOnlyTheRecordedPendingSongs() {
+        reach.value = Reach(manual = true)
+        for (point in listOf("playlist-removal-recorded", "playlist-index-removed",
+            "playlist-files-removed", "playlist-wish-removed", "playlist-removal-finishing")) {
+            catalogue = Catalogue(folder.newFolder())
+            val removed = song("pending-1")
+            val kept = song("pending-2")
+            val index = DefaultDownloadIndex(database, "acct")
+            for (song in listOf(removed, kept)) index.putDownload(indexed(song, Download.STATE_QUEUED))
+            val target = DownloadedList("liked", songs = listOf(removed.id, kept.id))
+            val other = DownloadedList("playlist:shared", songs = listOf(kept.id))
+            assertTrue(catalogue.keep(target))
+            assertTrue(catalogue.keep(other))
+            val dir = catalogue.dir
+            val engine = downloads()
+            run { engine.download(emptyList()) }
+            val parts = listOf(removed, kept).associateWith {
+                File(dir, SongFetch.partName("${it.id}.flac")).apply { writeText(it.id) }
+            }
+            assertEquals(setOf(removed.id, kept.id), engine.state.value.active.map { it.song.id }.toSet())
+            val death = object : Error("Killed at $point") {}
+            CrashPoints.at = { if (it == point) throw death }
+            try {
+                assertTrue("$point was reached", runCatching { run { engine.removeGroup(target.key, target.songs) } }
+                    .exceptionOrNull() === death)
+            } finally {
+                CrashPoints.at = null
+                engine.release()
+                idle()
+            }
+            catalogue = Catalogue(dir)
+            val restarted = downloads()
+            run { restarted.download(emptyList()) }
+            assertNull("$point left the Liked wish", catalogue.collection(target.key))
+            assertEquals(other, catalogue.collection(other.key))
+            assertEquals(listOf(kept.id), restarted.state.value.active.map { it.song.id })
+            assertNull(index.getDownload(removed.id))
+            assertNotNull(index.getDownload(kept.id))
+            assertFalse(parts.getValue(removed).exists())
+            assertEquals(kept.id, parts.getValue(kept).readText())
+            assertFalse(File(dir, SavedPlaylistRemoval.NAME).exists())
+            assertTrue(run { restarted.removeAll() })
+            restarted.release()
+            idle()
+        }
+    }
+
+    @Test
     fun aFullDiskDuringStartupRecoveryAllowsAnotherTry() {
         reach.value = Reach(manual = true)
         val pending = savedForRemoval("s1")

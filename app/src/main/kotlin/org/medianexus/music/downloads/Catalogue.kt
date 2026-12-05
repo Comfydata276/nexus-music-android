@@ -527,6 +527,20 @@ class Catalogue(
                 else if (kept != own.songs) next[SINGLES] = own.copy(songs = kept)
             }
         }
+        stageWishes(next)
+    }
+
+    private fun prepareSinglesRemoval(ids: Set<String>): SelectedWishes? {
+        val next = LinkedHashMap(lists)
+        next[SINGLES]?.let { own ->
+            val kept = own.songs.filterNot(ids::contains)
+            if (kept.isEmpty()) next.remove(SINGLES)
+            else if (kept != own.songs) next[SINGLES] = own.copy(songs = kept)
+        }
+        return stageWishes(next)
+    }
+
+    private fun stageWishes(next: LinkedHashMap<String, DownloadedList>): SelectedWishes? =
         try {
             val prepared = if (next == lists) null else org.medianexus.music.store.stageAtomicWrite(File(dir, LISTS_FILE)) {
                 it.write(wishBytes(next))
@@ -536,7 +550,6 @@ class Catalogue(
             note("downloads: what is wanted downloaded couldn't be changed on the phone (${e.javaClass.simpleName}): nothing was removed")
             null
         }
-    }
 
     /** A prepared wish is placed only after the selected files and offline lyrics are gone. */
     internal fun removeSelected(
@@ -564,27 +577,56 @@ class Catalogue(
         SelectedResult.DONE
     }
 
+    /** Work still owned by this removal, even if a previous run already unmarked a song. */
+    internal fun selectedBy(removal: SavedPlaylistRemoval): Set<String> = synchronized(lock) {
+        val kept = wantedBesides(removal.playlist.takeIf { removal.registered }, removal.singles)
+        removal.ids.filterTo(LinkedHashSet()) { id ->
+            id !in kept && (songs[id] == null || songs[id]?.file == removal.files[id])
+        }
+    }
+
+    /** Snapshot and fence writers under the same hold as their final mark. */
+    internal fun prepareGroup(
+        account: String, key: String, ids: Set<String>, members: Set<String>,
+        registered: Boolean, compact: Boolean, record: (SavedPlaylistRemoval) -> Unit,
+    ): Pair<SavedPlaylistRemoval, SelectedWishes>? = synchronized(lock) {
+        val files = ids.mapNotNull(songs::get)
+        val cover = lists[key]?.coverArt.orEmpty()
+        val singles = if (registered) emptySet() else members.intersect(lists[SINGLES]?.songs.orEmpty().toSet())
+        val removal = SavedPlaylistRemoval(account, key, files.associate { it.song.id to it.file },
+            files.mapTo(HashSet()) { it.song.coverArt } + cover, ids, singles, registered, compact)
+        val wishes = prepareGroupWishes(removal) ?: return@synchronized null
+        try {
+            record(removal)
+        } catch (failure: Throwable) {
+            wishes.discard()
+            throw failure
+        }
+        removal to wishes
+    }
+
+    private fun prepareGroupWishes(removal: SavedPlaylistRemoval): SelectedWishes? =
+        if (removal.registered) prepareSelected(removal.playlist, emptySet()) else prepareSinglesRemoval(removal.singles)
+
     /** Resume the same selection even if the song marks or the list wish have already
      *  been written. Other wishes are checked again before touching any of its files. */
     internal fun removeSavedPlaylist(
         removal: SavedPlaylistRemoval,
-        busy: Set<String>,
         begin: (() -> Unit)?,
+        prepared: SelectedWishes?,
         removeIndex: (Set<String>) -> Unit,
         removeLyrics: (Set<String>) -> Boolean,
         removeCovers: () -> Boolean,
     ): SelectedResult = synchronized(lock) {
-        val kept = wantedBesides(removal.playlist) + busy
-        val files = removal.files.filter { (id, file) ->
-            id !in kept && songs[id]?.file?.let { it == file } != false
-        }
-        val wishes = prepareSelected(removal.playlist, emptySet()) ?: return@synchronized SelectedResult.WISH_UNCHANGED
+        val ids = selectedBy(removal)
+        val files = ids.mapNotNull(removal.files::get)
+        val wishes = prepared ?: prepareGroupWishes(removal) ?: return@synchronized SelectedResult.WISH_UNCHANGED
         val before = now.value
         try {
-            if (!removeMany(files.keys, files.values, begin)) throw IOException("The selected files could not all be removed")
-            removeIndex(files.keys)
+            if (!removeMany(ids, files, begin, compactMarks = removal.compact)) throw IOException("The selected files could not all be removed")
+            removeIndex(ids)
             CrashPoints.reached("playlist-index-removed")
-            if (!removeParts(files.keys) || !removeLyrics(files.keys)) throw IOException("The selected files could not all be removed")
+            if (!removeParts(ids) || !removeLyrics(ids)) throw IOException("The selected files could not all be removed")
             CrashPoints.reached("playlist-files-removed")
             wishes.replacement?.install(durable = true)
             if (wishes.replacement != null) replaceWishes(wishes.next)
@@ -622,6 +664,7 @@ class Catalogue(
         ids: Set<String>,
         recordedFiles: Collection<String>? = null,
         begin: (() -> Unit)? = null,
+        compactMarks: Boolean = true,
     ): Boolean = synchronized(lock) {
         val entries = ids.mapNotNull(songs::get)
         if (entries.isNotEmpty()) {
@@ -629,7 +672,8 @@ class Catalogue(
             for (id in ids) editSong(id, songs.remove(id))
             var placed = false
             try {
-                compact(beforeReplacing = { begin?.invoke() }, onPlaced = { placed = true })
+                if (compactMarks) compact(beforeReplacing = { begin?.invoke() }, onPlaced = { placed = true })
+                else append(entries.map { Change(remove = it.song.id) })
                 if (recordedFiles != null) CrashPoints.reached("playlist-catalogue-kept")
             } catch (_: IOException) {
                 songs = was
@@ -853,7 +897,9 @@ class Catalogue(
      * the list is written whole and the log emptied.
      */
     @Throws(IOException::class)
-    private fun append(change: Change) {
+    private fun append(change: Change) = append(listOf(change))
+
+    private fun append(changes: List<Change>) {
         val file = File(dir, LOG_FILE)
         if (!file.exists()) {
             // A log that has only just come to be: its name must reach the disk before
@@ -873,14 +919,16 @@ class Catalogue(
             val whole = wholeLength(log)
             log.seek(whole)
             try {
-                val line = (json.encodeToString(Change.serializer(), change) + "\n").toByteArray()
-                if (CrashPoints.at != null) {
-                    // (The rig's kill tests: the line in two halves, to be stopped between.)
-                    log.write(line, 0, line.size / 2)
-                    CrashPoints.reached("append-half")
-                    log.write(line, line.size / 2, line.size - line.size / 2)
-                } else {
-                    log.write(line)
+                for (change in changes) {
+                    val line = (json.encodeToString(Change.serializer(), change) + "\n").toByteArray()
+                    if (CrashPoints.at != null) {
+                        // (The rig's kill tests: the line in two halves, to be stopped between.)
+                        log.write(line, 0, line.size / 2)
+                        CrashPoints.reached("append-half")
+                        log.write(line, line.size / 2, line.size - line.size / 2)
+                    } else {
+                        log.write(line)
+                    }
                 }
                 log.fd.sync()
                 CrashPoints.reached("appended")
@@ -893,7 +941,7 @@ class Catalogue(
                 throw e
             }
         }
-        logged++
+        logged += changes.size
     }
 
     /** Once what is held in memory includes every change logged (never between the two: the

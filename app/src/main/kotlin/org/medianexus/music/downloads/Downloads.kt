@@ -553,8 +553,7 @@ class Downloads(
     private suspend fun readyToChange(): Boolean {
         awaitReady()
         if (!savedRemovalPending) return true
-        val busy = manager.currentDownloads.mapTo(HashSet()) { it.request.id } + asks.keys
-        return onDisk { recoverSavedPlaylist(busy) }
+        return recoverSavedPlaylist()
     }
 
     /** A write to the catalogue from the main thread's side: done on [disk], in order. */
@@ -810,7 +809,7 @@ class Downloads(
             if (!kept && !key.startsWith("album:")) return Toggled.HeldElsewhere
             val members = ids.toSet()
             val going = groupFiles(snapshot, key, members, kept)
-            return when (drop(going, key, members)) {
+            return when (removeGroupFiles(key, members, going, kept)) {
                 Catalogue.SelectedResult.DONE -> if (going.isEmpty()) Toggled.HeldElsewhere else Toggled.Removed
                 Catalogue.SelectedResult.WISH_UNCHANGED -> Toggled.Failed
                 Catalogue.SelectedResult.FILES_INCOMPLETE -> Toggled.RemoveIncomplete
@@ -994,9 +993,15 @@ class Downloads(
 
     // Only selected live rows go through Media3. Bounded batches leave room for unrelated
     // transfers and keep the copied callback lists from accumulating in its application queue.
-    private class SelectedRows(ids: List<String>) {
+    private class SelectedRows(ids: List<String>, val waitForFinish: Boolean) {
         val waiting = ids.toMutableSet()
         val finished = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        fun heard(id: String): Boolean {
+            if (!waiting.remove(id)) return false
+            if (waiting.isEmpty()) finished.complete(Unit)
+            return true
+        }
     }
 
     private var selectedRows: SelectedRows? = null
@@ -1005,52 +1010,24 @@ class Downloads(
     @Volatile private var savedRemovalPending = false
     private val selectedParts: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    private suspend fun drop(ids: Set<String>, key: String? = null, members: Set<String> = ids): Catalogue.SelectedResult {
+    private suspend fun drop(ids: Set<String>): Catalogue.SelectedResult {
         val large = ids.size >= LARGE_REMOVAL
-        if (large && key?.startsWith("playlist:") == true && ids.none(asks::containsKey) &&
-            manager.currentDownloads.none { it.request.id in ids }) {
-            val snapshot = catalogue.state.value
-            val playlist = snapshot.collections.firstOrNull { it.key == key }
-            val saved = ids.mapNotNull(snapshot.songs::get)
-            if (playlist != null && saved.size == ids.size && saved.none { it.stale }) {
-                val removal = SavedPlaylistRemoval(accountKey, key, saved.associate { it.song.id to it.file },
-                    saved.mapTo(HashSet()) { it.song.coverArt } + playlist.coverArt)
-                return removeSavedPlaylist(removal)
-            }
-        }
-        val wishes = onDisk { catalogue.prepareSelected(key, members) } ?: return Catalogue.SelectedResult.WISH_UNCHANGED
-        val current = manager.currentDownloads
-        val waiting = current.mapNotNullTo(LinkedHashSet()) { it.request.id.takeIf(ids::contains) }
-        asks.keys.filterTo(waiting, ids::contains)
+        val wishes = onDisk { catalogue.prepareSelected(null, ids) } ?: return Catalogue.SelectedResult.WISH_UNCHANGED
+        val waiting = selectedLiveRows(ids)
         calledOff += ids
-        if (large) selectedParts += waiting
         try {
-            // Small removals can fence an interrupted writer at the catalogue before it
-            // unwinds, just as Cancel can. Its Media3 removal will clean its own partials.
-            if (!large) {
+            if (large) {
+                if (!stopSelected(waiting)) return Catalogue.SelectedResult.FILES_INCOMPLETE
+            } else {
+                // Cancel only these writers. Media3 removes their partials.
                 waiting.forEach(manager::removeDownload)
                 waiting.forEach(asks::remove)
-            }
-            for (chunk in if (large) waiting.chunked(SELECTED_QUEUE_CHUNK) else emptyList()) {
-                val removing = SelectedRows(chunk)
-                selectedRows = removing
-                chunk.forEach(manager::removeDownload)
-                val finished = kotlinx.coroutines.withTimeoutOrNull(LET_GO_MILLIS) {
-                    removing.finished.await()
-                    true
-                } == true
-                requireOpen()
-                if (!finished) {
-                    note("downloads: selected downloads were not removed because a writer had not stopped")
-                    return Catalogue.SelectedResult.FILES_INCOMPLETE
-                }
             }
             val result = try {
                 onDisk {
                     val snapshot = catalogue.state.value
-                    val pins = snapshot.collections.filter { list ->
-                        if (key != null) list.key == key else list.songs.any(ids::contains)
-                    }.map { it.coverArt } + ids.mapNotNull { snapshot.songs[it]?.song?.coverArt }
+                    val pins = snapshot.collections.filter { list -> list.songs.any(ids::contains) }
+                        .map { it.coverArt } + ids.mapNotNull { snapshot.songs[it]?.song?.coverArt }
                     val done = catalogue.removeSelected(
                         wishes, ids, compact = large,
                         removeIndex = {
@@ -1069,44 +1046,102 @@ class Downloads(
             if (result == Catalogue.SelectedResult.DONE) batch.removeAll(ids)
             return result
         } finally {
-            selectedRows = null
-            if (large) selectedParts.removeAll(waiting)
             if (wishes.replacement != null) withContext(kotlinx.coroutines.NonCancellable + disk) { wishes.discard() }
             publish()
             measure()
         }
     }
 
-    private suspend fun removeSavedPlaylist(removal: SavedPlaylistRemoval): Catalogue.SelectedResult {
-        val done = try {
-            onDisk {
-                InFlight.enter(catalogue.dir)
-                try {
-                    finishSavedPlaylist(removal, emptySet()) {
-                        try {
-                            removal.record(catalogue.dir)
-                        } finally {
-                            savedRemovalPending = savedRemovalRecord.exists()
-                        }
-                        CrashPoints.reached("playlist-removal-recorded")
+    private suspend fun removeGroupFiles(
+        key: String, members: Set<String>, ids: Set<String>, registered: Boolean,
+    ): Catalogue.SelectedResult {
+        val large = ids.size >= LARGE_REMOVAL
+        val busy = manager.currentDownloads.mapTo(HashSet()) { it.request.id } + asks.keys
+        val entries = catalogue.state.value.songs
+        // The all-saved fast path stages compaction before creating the record. It
+        // can drop the intent if the new snapshot cannot be placed.
+        val deferRecord = large && ids.none(busy::contains) && ids.all { entries[it]?.stale == false }
+        InFlight.enter(catalogue.dir)
+        try {
+            val (removal, wishes) = try {
+                onDisk {
+                    catalogue.prepareGroup(accountKey, key, ids, members, registered, large) {
+                        if (!deferRecord) recordGroup(it)
                     }
-                } finally {
-                    InFlight.leave(catalogue.dir)
-                }
+                } ?: return Catalogue.SelectedResult.WISH_UNCHANGED
+            } catch (_: IOException) {
+                note("downloads: the group's removal could not be recorded")
+                return if (savedRemovalPending) Catalogue.SelectedResult.FILES_INCOMPLETE
+                    else Catalogue.SelectedResult.WISH_UNCHANGED
+            }
+            try {
+                val waiting = if (deferRecord) emptySet() else selectedLiveRows(removal.ids)
+                if (!stopSelected(waiting, waitForFinish = large)) return Catalogue.SelectedResult.FILES_INCOMPLETE
+                val begin: (() -> Unit)? = if (deferRecord) { { recordGroup(removal) } } else null
+                // A small removal fences the writer, then waits only until Media3 has
+                // entered removal. Delete its index row afterwards so a restart cannot
+                // resume that request. Media3 also sweeps any part its writer leaves.
+                val done = onDisk { finishSavedPlaylist(removal, begin, wishes) }
+                if (done == Catalogue.SelectedResult.DONE) batch.removeAll(removal.ids)
+                return done
+            } finally {
+                if (wishes.replacement != null) withContext(kotlinx.coroutines.NonCancellable + disk) { wishes.discard() }
             }
         } finally {
+            InFlight.leave(catalogue.dir)
             measure()
         }
-        if (done == Catalogue.SelectedResult.DONE) batch.removeAll(removal.files.keys)
-        return done
+    }
+
+    private fun recordGroup(removal: SavedPlaylistRemoval) {
+        try {
+            removal.record(catalogue.dir)
+        } finally {
+            savedRemovalPending = savedRemovalRecord.exists()
+        }
+        calledOff += removal.ids
+        CrashPoints.reached("playlist-removal-recorded")
+    }
+
+    private fun selectedLiveRows(ids: Set<String>): Set<String> {
+        val waiting = manager.currentDownloads.mapNotNullTo(LinkedHashSet()) { it.request.id.takeIf(ids::contains) }
+        return asks.keys.filterTo(waiting, ids::contains)
+    }
+
+    private suspend fun stopSelected(waiting: Set<String>, waitForFinish: Boolean = true): Boolean {
+        if (waiting.isEmpty()) return true
+        val alreadyRemoving = if (waitForFinish) emptySet() else manager.currentDownloads
+            .filter { it.state == Download.STATE_REMOVING }.mapTo(HashSet()) { it.request.id }
+        if (waitForFinish) selectedParts += waiting
+        try {
+            for (chunk in (waiting - alreadyRemoving).chunked(SELECTED_QUEUE_CHUNK)) {
+                val removing = SelectedRows(chunk, waitForFinish)
+                selectedRows = removing
+                chunk.forEach(manager::removeDownload)
+                val finished = kotlinx.coroutines.withTimeoutOrNull(LET_GO_MILLIS) {
+                    removing.finished.await()
+                    true
+                } == true
+                requireOpen()
+                if (!finished) {
+                    note(if (waitForFinish) "downloads: a selected writer had not stopped"
+                         else "downloads: Media3 did not acknowledge the selected removal")
+                    return false
+                }
+            }
+            return true
+        } finally {
+            selectedRows = null
+            if (waitForFinish) selectedParts.removeAll(waiting)
+        }
     }
 
     private fun finishSavedPlaylist(
         removal: SavedPlaylistRemoval,
-        busy: Set<String>,
         begin: (() -> Unit)? = null,
+        wishes: Catalogue.SelectedWishes? = null,
     ): Catalogue.SelectedResult = try {
-        catalogue.removeSavedPlaylist(removal, busy, begin,
+        catalogue.removeSavedPlaylist(removal, begin, wishes,
             removeIndex = { ids ->
                 calledOff += ids
                 if (ids.isNotEmpty()) try {
@@ -1123,15 +1158,25 @@ class Downloads(
     }
 
     /** A failed replay stays available on the next request, including after startup. */
-    private fun recoverSavedPlaylist(busy: Set<String>): Boolean = try {
-        val removal = SavedPlaylistRemoval.read(catalogue.dir, accountKey)
-        removal == null || (finishSavedPlaylist(removal, busy) == Catalogue.SelectedResult.DONE && !savedRemovalPending)
+    private suspend fun recoverSavedPlaylist(): Boolean = try {
+        val removal = onDisk {
+            try {
+                SavedPlaylistRemoval.read(catalogue.dir, accountKey)
+            } finally {
+                savedRemovalPending = savedRemovalRecord.exists()
+            }
+        }
+        if (removal == null) true else {
+            val ids = onDisk { catalogue.selectedBy(removal).also { calledOff += it } }
+            val stopped = withContext(Dispatchers.Main.immediate) { stopSelected(selectedLiveRows(ids)) }
+            stopped && onDisk {
+                finishSavedPlaylist(removal) == Catalogue.SelectedResult.DONE && !savedRemovalPending
+            }
+        }
     } catch (e: Exception) {
         if (e is CancellationException) throw e
-        note("downloads: the saved playlist's removal could not be recovered (${e.javaClass.simpleName})")
+        note("downloads: the saved group removal could not be recovered (${e.javaClass.simpleName})")
         false
-    } finally {
-        savedRemovalPending = savedRemovalRecord.exists()
     }
 
     private fun deleteIndexIds(ids: Collection<String>) = editIndexForRemoval { db -> deleteIndexIds(db, ids) }
@@ -1634,9 +1679,6 @@ class Downloads(
                 return
             }
             if (batch.isEmpty()) batch.addAll(asks.keys)
-            // Every download Media3 still holds, whatever was readable of it: the sweep must
-            // leave their files alone.
-            val busy = downloadManager.currentDownloads.mapTo(HashSet()) { it.request.id } + asks.keys
             initialized = true
             gate()
             // What a download cut short left in the folder is cleared away, once, now: before
@@ -1653,7 +1695,10 @@ class Downloads(
                         catalogue.opened
                     }
                     savedRemovalPending = savedRemovalRecord.exists()
-                    if (savedRemovalPending && protectSince == null) recoverSavedPlaylist(busy)
+                    if (savedRemovalPending && protectSince == null) recoverSavedPlaylist()
+                    val busy = withContext(Dispatchers.Main.immediate) {
+                        downloadManager.currentDownloads.mapTo(HashSet()) { it.request.id } + asks.keys
+                    }
                     catalogue.sweep(busy, began = protectSince)
                     val lyricsRemoved = removeLyricsExcept(catalogue.state.value.ids)
                     withContext(Dispatchers.Main.immediate) { lyricsRemovalIncomplete = !lyricsRemoved }
@@ -1722,7 +1767,10 @@ class Downloads(
                         note("downloads: one failed (${if (failure?.network == true) "the server out of reach" else "see the Downloads list"})")
                     }
                 }
-                Download.STATE_REMOVING -> asks.remove(id)
+                Download.STATE_REMOVING -> {
+                    asks.remove(id)
+                    selectedRows?.takeUnless { it.waitForFinish }?.heard(id)
+                }
                 else -> if (currentAsk != null && id !in asks) asks[id] = currentAsk
             }
             if (!clearing && id !in selectedParts) publish(urgent = false)
@@ -1733,12 +1781,7 @@ class Downloads(
             onPublicationRow?.invoke()
             queue.remove(id)
             asks.remove(id)
-            selectedRows?.let { selected ->
-                if (selected.waiting.remove(id)) {
-                    if (selected.waiting.isEmpty()) selected.finished.complete(Unit)
-                    return
-                }
-            }
+            if (selectedRows?.heard(id) == true) return
             if (!clearing) publish()
             // (What had arrived of it has gone with it.)
             measure()
