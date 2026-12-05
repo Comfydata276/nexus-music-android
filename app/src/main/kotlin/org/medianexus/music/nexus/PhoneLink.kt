@@ -1363,13 +1363,16 @@ internal class PhoneLink(
      * P64 audit, MUST 4: the capture's wire for the signed-in account only, stamped with that
      * account's generation (the number its lines carry), so the bridge uses it only on that
      * account's line; null when the queue captured is another person's. A capture of nobody's
-     * queue (nothing loaded for an account) is told as it is.
+     * queue (nothing loaded for an account) is told as it is. Before the bridge has an account
+     * session (no line can be that account's yet), an account's queue is told stamped with a
+     * generation no line carries: the device's own rules read it, no line is told it.
      */
     private fun forAccount(capture: LinkSide.Capture, now: Long): JsonObject? {
         val scope = refusalScope
-        if (capture.person != null && capture.person != scope?.person) return null
+        if (scope != null && capture.person != null && capture.person != scope.person) return null
         val wire = capture.wire(now)
-        val generation = (scope?.wire?.get("generation") as? JsonPrimitive)?.longOrNull ?: return wire
+        val generation = (scope?.wire?.get("generation") as? JsonPrimitive)?.longOrNull
+            ?: if (scope == null && capture.person != null) NO_LINE_YET else return wire
         return JsonObject(wire + ("account" to JsonPrimitive(generation)))
     }
 
@@ -1389,6 +1392,8 @@ internal class PhoneLink(
         private const val TAP_SHOWN_MS = 1_500L
         /** A row handle that is no row: a start for a host whose place has gone. */
         private const val NO_ROW = -2L
+        /** The account stamp of a queue captured before the bridge has an account session. */
+        private const val NO_LINE_YET = -1L
         private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."
         private const val HEX = "0123456789abcdef"
         /** Diagnostics' own note when the link clock's backstop held a wake back (P44). */

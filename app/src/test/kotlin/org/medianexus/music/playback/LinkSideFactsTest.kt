@@ -112,6 +112,8 @@ class LinkSideFactsTest {
         val (side, player) = side(oneHost = false)
         player.play(songs, 0, "North", source = "album:al-north", playNow = false)
         shadowOf(Looper.getMainLooper()).idle()
+        // (The tracker has read the entry before it fails, as it has in the app.)
+        side.soundTurn()
         side.soundFailed()
         assertEquals("stalled", side.sound.latest?.status)
         assertEquals(LinkSide.ALREADY, side.apply(pause, side.capture().revision, emptyMap()))

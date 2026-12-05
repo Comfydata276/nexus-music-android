@@ -110,7 +110,7 @@ class StartingTest {
         val slot = ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType!!, entry)
         // This is the point where the audio sink has already confirmed the first item.
         ReflectionHelpers.callInstanceMethod<Unit>(service, "observeSounding", slot)
-        ReflectionHelpers.setField(service, "journalOutputPositionUs", 6_000_000L)
+        ReflectionHelpers.getField<SinkClock>(service, "sinkClock").positioned(6_000_000L)
         inside.watcher.onPositionDiscontinuity(
             Player.PositionInfo(null, 0, first, null, 0, 6_000, 6_000, C.INDEX_UNSET, C.INDEX_UNSET),
             Player.PositionInfo(null, 1, second, null, 1, 0, 0, C.INDEX_UNSET, C.INDEX_UNSET),

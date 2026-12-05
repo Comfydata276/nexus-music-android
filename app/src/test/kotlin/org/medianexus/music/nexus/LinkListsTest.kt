@@ -44,7 +44,7 @@ class LinkListsTest {
      * and "unknown" when it is not, where reading the kept copy would wait for the disk.
      */
     @Test
-    fun aNamedPlaylistNeverWaitsForThePageCachesDisk() = runBlocking {
+    fun aNamedPlaylistNeverWaitsForThePageCachesDisk() = runBlocking<Unit> {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val spec = PageSpec("playlists", ListSerializer(String.serializer())) { listOf("pl-ours") }
         val warm = PageCache(folder.root, scope, Dispatchers.IO, clock = { 0L })

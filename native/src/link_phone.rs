@@ -70,8 +70,10 @@ struct PlayerState {
     /// C48: the platform music stream's mute flag (not the player's own volume).
     muted: Option<bool>,
     /// The account generation the app captured this under (the number its lines carry):
-    /// the player is told only on that account's line (P64 audit, MUST 4). Absent: as before.
-    account: Option<u64>,
+    /// the player is told only on that account's line (P64 audit, MUST 4). Negative: an
+    /// account's queue whose lines the app has not yet seen (told on no line). Absent: nobody's
+    /// queue, told as before.
+    account: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1137,7 +1139,7 @@ impl Phone {
         // account's lines (a sign-out and a sign-in while the app's turn waited: the next
         // account's Ready and asks arrive in this turn); on any other line it is not told.
         let account = player.account;
-        let foreign = |line: LineId| account.is_some_and(|account| line.account_generation != account);
+        let foreign = |line: LineId| account.is_some_and(|account| u64::try_from(account).ok() != Some(line.account_generation));
         let withheld = Cell::new(self.place_kinds.as_ref().is_some_and(|(line, _)| foreign(*line)));
         let mut player = Player::new(player, &apply).presenting(&presentation).withholding(&withheld);
         let authorized = |peer, at| link_authorized(machine, peer, at);
@@ -1198,7 +1200,7 @@ impl Phone {
                         }
                         if look {
                             // (A fresh reading is told only on its own account's line too.)
-                            read().filter(|current| !withheld.get() && current.account.is_none_or(|account| account == line.account_generation))
+                            read().filter(|current| !withheld.get() && current.account.is_none_or(|account| u64::try_from(account).ok() == Some(line.account_generation)))
                                 .map_or_else(Vec::new, |current| self.receive_steered_look(marked, current, &turn))
                         } else {
                             full = volume;
