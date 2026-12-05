@@ -323,14 +323,16 @@ class DownloadsTest {
     private fun downloads(
         pinned: File? = null,
         removeLyricsExcept: suspend (Set<String>) -> Boolean = { true },
+        removeSelectedLyrics: (Set<String>) -> Boolean = { true },
         storageIo: CoroutineDispatcher = Dispatchers.IO,
+        provider: androidx.media3.database.DatabaseProvider = database,
     ): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
         val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") }, pinned = pinned)
-        return Downloads(context, catalogue, api, OkHttpClient(), database, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
+        return Downloads(context, catalogue, api, OkHttpClient(), provider, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
             // The songs here are not audio (what is and isn't a song is WholeDownloadTest's).
             check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes,
-            removeLyricsExcept = removeLyricsExcept, storageIo = storageIo)
+            removeLyricsExcept = removeLyricsExcept, removeSelectedLyrics = removeSelectedLyrics, storageIo = storageIo)
             .also { made += it }
             .also { idle() }
     }
@@ -2555,6 +2557,375 @@ class DownloadsTest {
         gate.letThrough()
         until("the unrelated song finished on its original request") { catalogue.has(other.id) }
         assertEquals(1, via(other.id).size)
+    }
+
+    @Test
+    fun aCutDuringSavedPlaylistRemovalLeavesEitherTheWholePlaylistOrTheExactSurvivors() {
+        val points = listOf("compact-written", "playlist-removal-recorded", "compact-aside", "compact-placed",
+            "compact-emptied", "playlist-catalogue-kept", "playlist-first-audio-removed", "playlist-index-removed",
+            "playlist-files-removed", "playlist-wish-removed", "playlist-removal-finishing")
+        for (point in points) {
+            reach.value = Reach(manual = true)
+            catalogue = Catalogue(folder.newFolder(), compactAfter = 7)
+            val index = DefaultDownloadIndex(database, "acct")
+            val selection = (100..165).map {
+                savedForRemoval("selected-$it", if (it < 102) "shared-cover" else "selected-cover")
+            }
+            val other = savedForRemoval("unrelated-9", "other-cover")
+            val shared = selection[0]
+            val single = selection[1]
+            val keep = setOf(other.id, shared.id, single.id)
+            val all = selection + other
+            val playlist = DownloadedList("playlist:selection", coverArt = "list-cover", songs = selection.map { it.id })
+            val unrelated = DownloadedList("playlist:other", songs = listOf(other.id, shared.id))
+            assertTrue(catalogue.keep(playlist))
+            assertTrue(catalogue.keep(unrelated))
+            assertTrue(catalogue.single(listOf(single.id)))
+            val covers = File(catalogue.dir, "covers").apply { mkdirs() }
+            for (cover in listOf("list-cover", "selected-cover", "shared-cover", "other-cover")) {
+                File(covers, "$cover.640").writeText("cover")
+            }
+            val lyrics = folder.newFolder()
+            for (song in all) {
+                index.putDownload(indexed(song, Download.STATE_COMPLETED))
+                File(lyrics, "${song.id}.json").writeText("null")
+            }
+            val removeLyrics: (Set<String>) -> Boolean = { ids -> ids.all { id ->
+                val file = File(lyrics, "$id.json")
+                file.delete() || !file.exists()
+            } }
+            val survivorFiles = keep.associateWith { checkNotNull(catalogue.fileOf(it)).readBytes().toList() }
+
+            val engine = downloads(pinned = covers, removeSelectedLyrics = removeLyrics)
+            run { engine.download(emptyList()) }
+            val partial = File(catalogue.dir, SongFetch.partName("selected-102.flac")).apply { writeText("leftover") }
+            val death = object : Error("Process stopped at $point") {}
+            CrashPoints.at = { if (it == point) throw death }
+            try {
+                assertTrue("$point was reached", runCatching { run { engine.removeGroup(playlist.key, playlist.songs) } }.exceptionOrNull() === death)
+            } finally {
+                CrashPoints.at = null
+            }
+
+            engine.release()
+            idle()
+            catalogue = Catalogue(catalogue.dir)
+            val restarted = downloads(pinned = covers, removeSelectedLyrics = removeLyrics)
+            run { restarted.download(emptyList()) }
+            if (point == "compact-written") {
+                assertEquals("Before a removal is recorded, keep the playlist", playlist, catalogue.collection(playlist.key))
+                assertEquals(all.mapTo(HashSet()) { it.id }, catalogue.state.value.ids)
+                for (song in all) assertNotNull("$point lost the Media3 row for ${song.id}", index.getDownload(song.id))
+                val browseRevision = catalogue.state.value.browseRevision
+                assertEquals(Downloads.Toggled.Removed, run { restarted.removeGroup(playlist.key, playlist.songs) })
+                assertEquals("the car is told once for this removal", browseRevision + 1, catalogue.state.value.browseRevision)
+            }
+            assertNull("$point left the playlist wish", catalogue.collection(playlist.key))
+            assertEquals(unrelated, catalogue.collection(unrelated.key))
+            assertEquals(setOf(single.id), catalogue.state.value.singles)
+            assertEquals(keep, catalogue.state.value.ids)
+            assertEquals(survivorFiles, keep.associateWith { checkNotNull(catalogue.fileOf(it)).readBytes().toList() })
+            assertEquals(keep.size, catalogue.dir.listFiles().orEmpty().count { it.extension == "flac" })
+            assertEquals(setOf("other-cover.640", "shared-cover.640"), covers.list().orEmpty().toSet())
+            assertEquals(keep.map { "$it.json" }.toSet(), lyrics.list().orEmpty().toSet())
+            assertFalse("the partial remained after $point", partial.exists())
+            assertFalse("the record remained after $point", File(catalogue.dir, SavedPlaylistRemoval.NAME).exists())
+            reach.value = Reach()
+            run { restarted.follow(playlist, selection) }
+            assertEquals(0, restarted.state.value.active.size)
+            index.getDownloads().use { cursor ->
+                val completed = buildSet { while (cursor.moveToNext()) add(cursor.download.request.id) }
+                assertEquals("$point left the wrong Media3 rows", keep, completed)
+            }
+            restarted.release()
+            idle()
+        }
+    }
+
+    @Test
+    fun startupDiscardsUnreadableOrForeignSavedPlaylistRemovalRecords() {
+        reach.value = Reach(manual = true)
+        val song = savedForRemoval("s1")
+        val index = DefaultDownloadIndex(database, "acct")
+        index.putDownload(indexed(song, Download.STATE_COMPLETED))
+        val playlist = DownloadedList("playlist:morning", songs = listOf(song.id))
+        assertTrue(catalogue.keep(playlist))
+        val record = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+        repeat(2) { test ->
+            if (test == 0) record.writeText("{")
+            else SavedPlaylistRemoval("another-account", playlist.key, mapOf(song.id to "s1.flac"), emptySet()).record(catalogue.dir)
+            val engine = downloads()
+            run { engine.download(emptyList()) }
+            assertFalse(record.exists())
+            assertEquals(playlist, catalogue.collection(playlist.key))
+            assertEquals(4L, checkNotNull(catalogue.wholeFileOf(song.id)).length())
+            assertNotNull(index.getDownload(song.id))
+            engine.release()
+            idle()
+        }
+    }
+
+    @Test
+    fun aStartupRecoveryFailureAnswersRequestsAndLeavesRemoveAllAvailable() {
+        reach.value = Reach()
+        val pending = savedForRemoval("s1")
+        val other = savedForRemoval("s2")
+        val failure = song("s3")
+        val playlist = DownloadedList("playlist:morning", songs = listOf(pending.id))
+        assertTrue(catalogue.keep(playlist))
+        catalogue.failed(Failed(failure, "Fixture failure"))
+        val record = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+        SavedPlaylistRemoval("acct", playlist.key, mapOf(pending.id to "s1.flac"), emptySet()).record(catalogue.dir)
+        val actualSync = org.medianexus.music.store.folderSync
+        org.medianexus.music.store.folderSync = { if (it == catalogue.dir) false else actualSync(it) }
+        val engine = try {
+            val started = downloads()
+            val download = runCatching { run { started.download(listOf(other), own = true) } }
+            val retry = runCatching { run { started.retryFailed() } }
+            val removeAll = runCatching { run { started.removeAll() } }
+            assertEquals("Download must answer: ${download.exceptionOrNull()}", Asked.RemovalPending, download.getOrNull())
+            assertEquals("Retry failed must answer: ${retry.exceptionOrNull()}", Asked.RemovalPending, retry.getOrNull())
+            assertEquals(context.getString(org.medianexus.music.R.string.download_removal_pending), DownloadPages.said(context, Asked.RemovalPending))
+            assertEquals("Remove all must answer even when disk writes fail", false, removeAll.getOrNull())
+            until("the failed recovery did not stop storage measurement") { started.state.value.occupied >= 0 }
+            val manager = Downloads::class.java.getDeclaredField("manager").apply { isAccessible = true }.get(started) as DownloadManager
+            assertFalse("the engine did not leave Media3 paused after startup", manager.downloadsPaused)
+            assertTrue(record.isFile)
+            started
+        } finally {
+            org.medianexus.music.store.folderSync = actualSync
+        }
+        assertTrue(run { engine.removeAll() })
+        assertFalse(record.exists())
+        assertTrue(catalogue.state.value.songs.isEmpty())
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(emptyList()) })
+    }
+
+    @Test
+    fun retryingAPlaylistRemovalDoesNotDeleteItsIndividuallyDownloadedSongs() {
+        reach.value = Reach(manual = true)
+        val selection = (100..164).map { savedForRemoval("selected-$it") }
+        val single = selection.first()
+        val playlist = DownloadedList("playlist:morning", songs = selection.map { it.id })
+        val index = DefaultDownloadIndex(database, "acct")
+        for (track in selection) index.putDownload(indexed(track, Download.STATE_COMPLETED))
+        assertTrue(catalogue.keep(playlist))
+        assertTrue(catalogue.single(listOf(single.id)))
+        val audio = checkNotNull(catalogue.fileOf(single.id))
+        var attempts = 0
+        val engine = downloads(removeSelectedLyrics = { ++attempts > 1 })
+        run { engine.download(emptyList()) }
+        assertEquals(Downloads.Toggled.RemoveIncomplete, run { engine.removeGroup(playlist.key, playlist.songs, membersCaptured = true) })
+        assertEquals(setOf(single.id), catalogue.state.value.ids)
+        assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(playlist.key, playlist.songs, membersCaptured = true) })
+        assertNull(catalogue.collection(playlist.key))
+        assertEquals(setOf(single.id), catalogue.state.value.ids)
+        assertEquals(setOf(single.id), catalogue.state.value.singles)
+        for (key in listOf(playlist.key, "liked")) {
+            assertEquals(Downloads.Toggled.HeldElsewhere, run { engine.removeGroup(key, listOf(single.id), membersCaptured = true) })
+        }
+        assertEquals(4L, audio.length())
+        assertNotNull(index.getDownload(single.id))
+    }
+
+    @Test
+    fun removingDownloadsStillWorksAfterTheDatabaseWasDeleted() {
+        reach.value = Reach(manual = true)
+        for (mode in listOf("all", "small playlist", "large playlist")) {
+            catalogue = Catalogue(folder.newFolder())
+            val tracks = (100..if (mode == "large playlist") 163 else 101).map { savedForRemoval("gone-$it") }
+            val playlist = DownloadedList("playlist:morning", songs = tracks.map { it.id })
+            assertTrue(catalogue.keep(playlist))
+            val index = DefaultDownloadIndex(database, "acct")
+            for (track in tracks) index.putDownload(indexed(track, Download.STATE_COMPLETED))
+            val engine = downloads()
+            run { engine.download(emptyList()) }
+            database.close()
+            assertTrue("$mode deleted its live database", context.deleteDatabase(database.databaseName))
+            if (mode == "all") assertTrue(run { engine.removeAll() })
+            else assertEquals(mode, Downloads.Toggled.Removed, run { engine.removeGroup(playlist.key, playlist.songs) })
+            assertTrue("$mode cleared the saved catalogue", catalogue.state.value.ids.isEmpty())
+            assertFalse("$mode has audio left", catalogue.dir.listFiles().orEmpty().any { it.extension == "flac" })
+
+            fun hasTable(): Boolean = database.readableDatabase.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE name = 'ExoPlayerDownloadsacct'", null,
+            ).use { it.moveToFirst() }
+            assertFalse("$mode unexpectedly recreated the table in the same engine", hasTable())
+            val fresh = song("fresh-1")
+            assertEquals(Asked.Offline, run { engine.download(listOf(fresh)) })
+            until("the new request was listed in memory") { engine.state.value.active.any { it.song.id == fresh.id } }
+            assertFalse("$mode persisted a new queue without an index table", hasTable())
+            engine.release()
+            idle()
+
+            val restarted = downloads()
+            run { restarted.download(emptyList()) }
+            assertTrue("a new engine recreated the index", hasTable())
+            assertTrue("the unrecorded request did not survive the engine", restarted.state.value.active.isEmpty())
+            restarted.release()
+            idle()
+        }
+    }
+
+    @Test
+    fun aFullDiskDuringStartupRecoveryAllowsAnotherTry() {
+        reach.value = Reach(manual = true)
+        val pending = savedForRemoval("s1")
+        val survivor = savedForRemoval("s2")
+        catalogue.failed(Failed(song("s3"), "Fixture failure"))
+        val playlist = DownloadedList("playlist:morning", songs = listOf(pending.id))
+        assertTrue(catalogue.keep(playlist))
+        val record = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+        SavedPlaylistRemoval("acct", playlist.key, mapOf(pending.id to "s1.flac"), emptySet()).record(catalogue.dir)
+        CrashPoints.at = { if (it == "compact-written") throw java.io.IOException("No space left on device") }
+        val engine = try {
+            val started = downloads()
+            assertEquals(Asked.RemovalPending, run { started.download(listOf(survivor)) })
+            assertEquals(Asked.RemovalPending, run { started.retryFailed() })
+            assertFalse(run { started.removeAll() })
+            assertTrue(record.isFile)
+            started
+        } finally {
+            CrashPoints.at = null
+        }
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(survivor), own = true) })
+        assertNull(catalogue.collection(playlist.key))
+        assertFalse(record.exists())
+        assertEquals(setOf(survivor.id), catalogue.state.value.ids)
+    }
+
+    @Test
+    fun aFailedPlacementDoesNotReplayWhenAnOverlappingPlaylistIsDownloaded() {
+        reach.value = Reach(manual = true)
+        catalogue = Catalogue(catalogue.dir, compactAfter = 2)
+        val tracks = (100..163).map { savedForRemoval("old-$it") }
+        val shared = tracks.first()
+        val original = DownloadedList("playlist:original", songs = tracks.map { it.id })
+        val overlap = DownloadedList("playlist:overlap", songs = listOf(shared.id))
+        assertTrue(catalogue.keep(original))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        assertTrue(File(catalogue.dir, Catalogue.SONGS_FILE).isFile)
+        CrashPoints.at = { if (it == "compact-aside") throw java.io.IOException("The new snapshot could not be placed") }
+        try {
+            assertEquals(Downloads.Toggled.RemoveIncomplete, run { engine.removeGroup(original.key, original.songs) })
+        } finally {
+            CrashPoints.at = null
+        }
+        assertFalse(File(catalogue.dir, SavedPlaylistRemoval.NAME).exists())
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(shared), overlap) })
+        assertEquals(original, catalogue.collection(original.key))
+        assertEquals(tracks.size, Catalogue(catalogue.dir).state.value.ids.size)
+        assertNotNull(catalogue.collection(overlap.key))
+        assertEquals(4L, checkNotNull(catalogue.wholeFileOf(shared.id)).length())
+        assertTrue(engine.state.value.active.isEmpty())
+    }
+
+    @Test
+    fun recordReadErrorsAreRetriedAndRemoveAllCanClearThem() {
+        reach.value = Reach(manual = true)
+        val survivor = savedForRemoval("s1")
+        val record = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+        assertTrue(record.mkdir())
+        File(record, "keep").writeText("A directory cannot be read as a record")
+        val engine = downloads()
+        assertEquals(Asked.RemovalPending, run { engine.download(listOf(survivor)) })
+        assertTrue(record.isDirectory)
+        assertEquals(Asked.RemovalPending, run { engine.retryFailed() })
+        assertTrue(run { engine.removeAll() })
+        assertFalse(record.exists())
+        assertTrue(catalogue.state.value.ids.isEmpty())
+    }
+
+    @Test
+    fun aThrowingDatabaseProviderDuringStartupReplayLeavesTheRecordForAnotherTry() {
+        reach.value = Reach(manual = true)
+        val song = savedForRemoval("s1")
+        val playlist = DownloadedList("playlist:morning", songs = listOf(song.id))
+        assertTrue(catalogue.keep(playlist))
+        val record = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+        SavedPlaylistRemoval("acct", playlist.key, mapOf(song.id to "s1.flac"), emptySet()).record(catalogue.dir)
+        val fail = java.util.concurrent.atomic.AtomicBoolean()
+        val provider = object : androidx.media3.database.DatabaseProvider {
+            override fun getReadableDatabase(): android.database.sqlite.SQLiteDatabase {
+                if (fail.get()) error("Fixture provider refused the read")
+                return database.readableDatabase
+            }
+            override fun getWritableDatabase(): android.database.sqlite.SQLiteDatabase = database.writableDatabase
+        }
+        holding = true
+        val engine = try {
+            val opening = downloads(provider = provider)
+            until("startup recovery waiting on the disk dispatcher") { held.isNotEmpty() }
+            fail.set(true)
+            opening
+        } finally {
+            holding = false
+            while (true) serial.execute(held.poll() ?: break)
+        }
+        try {
+            assertEquals(Asked.RemovalPending, run { engine.download(emptyList()) })
+            assertTrue(record.isFile)
+            until("storage enumeration survived the provider exception") { engine.state.value.occupied >= 0 }
+        } finally {
+            fail.set(false)
+        }
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(emptyList()) })
+        assertFalse(record.exists())
+        assertTrue(catalogue.state.value.ids.isEmpty())
+        assertNull(catalogue.collection(playlist.key))
+    }
+
+    @Test
+    fun leftoverCoverDoesNotTurnACompletedRemovalIntoTryAgain() {
+        reach.value = Reach(manual = true)
+        val tracks = (100..163).map { savedForRemoval("with-cover-$it") }
+        val playlist = DownloadedList("playlist:morning", coverArt = "old-cover", songs = tracks.map { it.id })
+        assertTrue(catalogue.keep(playlist))
+        val covers = File(catalogue.dir, "covers").apply { mkdirs() }
+        val engine = downloads(pinned = covers)
+        run { engine.download(emptyList()) }
+        val refused = File(covers, "old-cover.640").apply { mkdirs() }
+        File(refused, "held").writeText("This pin will not unlink as a file")
+        assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(playlist.key, playlist.songs) })
+        assertNull(catalogue.collection(playlist.key))
+        assertTrue(refused.exists())
+        assertFalse(File(catalogue.dir, SavedPlaylistRemoval.NAME).exists())
+        engine.release()
+        idle()
+        catalogue = Catalogue(catalogue.dir)
+        val restarted = downloads(pinned = covers)
+        run { restarted.download(emptyList()) }
+        assertFalse(refused.exists())
+    }
+
+    @Test
+    fun aPlaylistFollowReadBeforeRecoveryCannotQueueTheRemovedSongs() {
+        val song = savedForRemoval("s1")
+        val playlist = DownloadedList("playlist:morning", songs = listOf(song.id))
+        assertTrue(catalogue.keep(playlist))
+        val record = File(catalogue.dir, SavedPlaylistRemoval.NAME)
+        SavedPlaylistRemoval("acct", playlist.key, mapOf(song.id to "s1.flac"), emptySet()).record(catalogue.dir)
+        record.writeText(record.readText().removeSuffix("}") + ""","future":{"note":true}}""")
+        holding = true
+        val engine: Downloads
+        val following: kotlinx.coroutines.Deferred<Unit>
+        try {
+            engine = downloads()
+            until("the startup replay was waiting on disk") { held.isNotEmpty() }
+            following = scope.async { engine.follow(playlist, listOf(song)) }
+            until("follow saw the old wish and joined the disk queue") { held.size > 1 }
+            assertEquals(playlist, catalogue.collection(playlist.key))
+            assertTrue(record.isFile)
+        } finally {
+            holding = false
+            while (true) serial.execute(held.poll() ?: break)
+        }
+        run { following.await() }
+        assertNull(catalogue.collection(playlist.key))
+        assertFalse(record.exists())
+        assertTrue(engine.state.value.active.isEmpty())
+        assertTrue(via(song.id).isEmpty())
     }
 
     @Test

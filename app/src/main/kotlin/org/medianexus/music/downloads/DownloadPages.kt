@@ -59,9 +59,12 @@ object DownloadPages {
         shown: List<String>,
         cancelOnly: Boolean = false,
         membersCaptured: Boolean = false,
+        registeredAtConfirmation: Boolean = false,
     ): String? {
         val downloads = account.downloads ?: return null
-        val done = withContext(Dispatchers.Main.immediate) { downloads.removeGroup(key, shown, cancelOnly, membersCaptured) }
+        val done = withContext(Dispatchers.Main.immediate) {
+            downloads.removeGroup(key, shown, cancelOnly, membersCaptured, registeredAtConfirmation)
+        }
         return said(context, done, cancelOnly)
     }
 
@@ -86,6 +89,7 @@ object DownloadPages {
         is Asked.Started -> if (asked.count == 1) context.getString(R.string.downloading_song, asked.first.title) else context.resources.getQuantityString(R.plurals.downloading_songs, asked.count, asked.count)
         Asked.AlreadyDownloaded -> context.getString(R.string.already_downloaded)
         Asked.ListNotSaved -> context.getString(R.string.download_list_not_saved)
+        Asked.RemovalPending -> context.getString(R.string.download_removal_pending)
         is Asked.NoRoom -> context.getString(R.string.no_room, Downloads.sizeLabel(asked.needed), Downloads.sizeLabel(asked.free))
         Asked.Offline -> context.getString(R.string.downloads_wait_offline)
     }
