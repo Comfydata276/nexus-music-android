@@ -13,6 +13,21 @@ use nexus_core::{
     },
 };
 
+/// A state as a peer sends it. Core keeps one member to itself (the C48 facts), so a test
+/// starts from a read blank state and sets the members it speaks of.
+macro_rules! live_state {
+    ($($field:ident: $value:expr),* $(,)?) => {{
+        let mut state = blank_live_state();
+        $(state.$field = $value;)*
+        state
+    }};
+}
+
+fn blank_live_state() -> LiveState {
+    let blank = br#"{"speaks":2,"at":[0,0],"queue_number":0,"can_set_volume":false,"busy":false,"playing":false,"title":"","artist":"","steering":""}"#;
+    LiveState::read(&Payload::read(blank).unwrap()).unwrap()
+}
+
 const LINE: LineId = LineId { account_generation: 1, line_generation: 1 };
 const SONG: &str = "north";
 const LOADED: u64 = 7;
@@ -143,9 +158,9 @@ fn steer_changed_pause_and_play_retry_once_but_next_only_refreshes() {
         rig.ask(1, LiveAsk::Look(Want::Brief));
         let out = rig.turn(1_000, Event::Tick, player(), &no_command, &|| None);
         let brief = sends(&out).find(|frame| frame.kind == PeerKind::Ask).unwrap();
-        let mut den = LiveState {
+        let mut den = live_state! {
             speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
-            busy: false, playing, title: "North Arcade".into(), artist: "Fable".into(),
+            busy: false, playing: playing, title: "North Arcade".into(), artist: "Fable".into(),
             steering: String::new(), can_set_volume: true, full: None, queue: None,
             can_start: None, intends: None, applied: None,
         };
@@ -308,7 +323,7 @@ fn steer_adopt_waits_for_real_sound_before_answering_changed() {
         let mut rig = Rig::new(None);
         let against = rig.brief(1_000).against;
         let command = Command::Adopt(Adopt {
-            songs: vec![SONG.into()], index: 0, queued: 0, position: 0.0, context: String::new(),
+            songs: vec![SONG.into()], index: 0, queued: 0, position: 0.0, context: String::new(), list: None,
         });
         let nonce = rig.ask(2, LiveAsk::Do { command, against });
         let out = rig.turn(1_050, Event::Ingress, stopped(), &no_command, &|| None);
@@ -350,7 +365,7 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
         let ask = sends(&out).find(|peer| {
             matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Queue), _)))
         }).unwrap();
-        let queue = LiveState {
+        let queue = live_state! {
             speaks: SPEAKS, against: Against { at: At { generation: 1, minute: 0 }, queue_number: 23 },
             busy: false, playing: true, title: "North Arcade".into(), artist: String::new(),
             steering: String::new(), can_set_volume: false, full: None,
@@ -387,7 +402,7 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
 fn refused_step_gets_due_read_and_the_batch_ends_each_waiting_key() {
     let mut rig = Rig::new(None);
     let at = |queue_number, generation| Against { at: At { generation, minute: 1 }, queue_number };
-    let mut den = LiveState {
+    let mut den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: at(9, 1), busy: false, playing: true,
         title: "North Arcade".into(), artist: "Fable".into(), steering: String::new(), can_set_volume: true,
         full: None, queue: None, can_start: None, intends: None, applied: None,
@@ -535,7 +550,7 @@ fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
 
     let mut rig = Rig::new(Some(7));
     rig.ask(1, LiveAsk::Look(Want::Brief));
-    let mut den = LiveState {
+    let mut den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
         busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
         steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full), queue: None,
@@ -583,7 +598,7 @@ fn volume_rig() -> (Rig, u64, LiveState, ToPeer) {
     rig.ask(1, LiveAsk::Look(Want::Brief));
     let opened = rig.turn(1_000, Event::Tick, stopped(), &no_command, &|| None);
     let brief = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Brief), _)))).unwrap();
-    let mut den = LiveState {
+    let mut den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
         busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
         steering: String::new(), can_set_volume: true, full: None, queue: None,
@@ -849,7 +864,7 @@ fn painted_den() -> (Rig, LiveState, Output) {
     let mut rig = Rig::new(Some(7));
     let opened = den_hosts(&mut rig, 200);
     let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
-    let den = LiveState {
+    let den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
         busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
         steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full),

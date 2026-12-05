@@ -2063,6 +2063,8 @@ impl Phone {
                 let said = self.device.said(&words);
                 say_effect(&words, &said)
             }
+            // (Core says these only on a PC; the record travels with the words.)
+            LiveEffect::PressNotice(said) => say_effect(&said.words, &said),
             LiveEffect::ScopedRefusal(refusal) => {
                 let mut notice = say_effect(&refusal.said.words, &refusal.said);
                 notice["generation"] = refusal.account_generation.into();
