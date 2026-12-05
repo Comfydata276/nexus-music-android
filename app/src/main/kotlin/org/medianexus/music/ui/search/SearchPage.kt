@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -190,10 +191,15 @@ fun SearchPage() {
         // a chip only if there is something of that kind (or it is still being looked for).
         val chosen = SearchKind.entries[kind]
         val beyond = look.takeIf { outside != null && it.query == typed.trim() && it.shownUnder(chosen) }
+        val list = rememberLazyListState()
+        LaunchedEffect(view == null) {
+            if (view == null && (list.firstVisibleItemIndex != 0 || list.firstVisibleItemScrollOffset != 0)) {
+                list.scrollToItem(0)
+            }
+        }
         when {
             view == null && error != null -> PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
-            view == null -> SkeletonRows()
-            view.isEmpty && beyond == null -> PageStatus(
+            view?.isEmpty == true && beyond == null -> PageStatus(
                 PageState.Empty(
                     when {
                         offline -> res.getString(R.string.search_nothing_phone, state.query)
@@ -202,7 +208,17 @@ fun SearchPage() {
                     },
                 ),
             )
-            else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            else -> LazyColumn(
+                Modifier.fillMaxSize(),
+                state = list,
+                contentPadding = PaddingValues(bottom = if (view == null) 0.dp else 24.dp),
+                userScrollEnabled = view != null,
+            ) {
+                if (view == null) {
+                    // Let the same lazy layout reuse its row nodes when the next query answers.
+                    item(key = "search-loading", contentType = "loading") { SkeletonRows() }
+                    return@LazyColumn
+                }
                 val width = maxWidthOfPage
                 if (error != null) item(key = "failed") { FailedStrip(error.message.orEmpty(), model::retry) }
                 val artists = @Composable {

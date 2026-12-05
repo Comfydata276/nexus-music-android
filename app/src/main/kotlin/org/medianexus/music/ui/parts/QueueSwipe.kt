@@ -27,7 +27,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -84,19 +85,21 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
     val edge = maxOf(WindowInsets.systemGestures.getLeft(density, direction).toFloat(), with(density) { 24.dp.toPx() })
     val trigger = with(density) { 112.dp.toPx() }
     val colors = Theme.colors
-    var left by remember { mutableFloatStateOf(0f) }
+    val placement = remember { SwipePlacement() }
     var shift by remember { mutableFloatStateOf(0f) }
 
     val moving = shift > 0f
     Box(
         modifier.fillMaxWidth().then(if (moving) Modifier.clipToBounds() else Modifier)
-            .onGloballyPositioned { left = it.positionInWindow().x }
+            .onPlaced { placement.coordinates = it }
             .pointerInput(edge, trigger, haptics) {
                 var returning: Job? = null
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val aimed = onAdd
-                    val gesture = QueueSwipeGesture(left + down.position.x, edge, viewConfiguration.touchSlop, minOf(trigger, size.width * .4f))
+                    val row = placement.coordinates?.takeIf { it.isAttached } ?: return@awaitEachGesture
+                    val start = row.positionInWindow().x + down.position.x
+                    val gesture = QueueSwipeGesture(start, edge, viewConfiguration.touchSlop, minOf(trigger, size.width * .4f))
                     if (gesture.state == QueueSwipeGesture.State.IGNORED) return@awaitEachGesture
                     var buzzed = false
                     try {
@@ -156,3 +159,5 @@ internal fun QueueSwipeRow(modifier: Modifier, add: (() -> Unit)?, content: @Com
         content(if (moving) Modifier.graphicsLayer { translationX = shift } else Modifier)
     }
 }
+
+private class SwipePlacement(var coordinates: LayoutCoordinates? = null)
