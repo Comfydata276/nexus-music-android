@@ -284,11 +284,8 @@ internal fun SearchPage(
                 { model.state.value.accepts(answer, box.text) }
             }
             val showAllSongs = remember { { kind = SearchKind.SONGS.ordinal } }
-            val tryOutsideAgain: () -> Unit = remember(outside, ui) {
-                {
-                    ui.waitingForServer()
-                    outside?.again(tryAgain = true)
-                }
+            val tryOutsideAgain: () -> Unit = remember(outside) {
+                { outside?.again(tryAgain = true) }
             }
             Box(Modifier.fillMaxSize()) {
                 SearchAnswer(
@@ -448,7 +445,10 @@ private fun SearchAnswer(
                     notInYourLibrary(
                         beyond, chosen, columns, ruled = !view.isEmpty, asker = drawn.asker,
                         onShowAllSongs = showAllSongs,
-                        onTryAgain = tryOutsideAgain,
+                        onTryAgain = {
+                            ui.waitingForServer()
+                            tryOutsideAgain()
+                        },
                         current = canChoose,
                         shelfState = { rememberShelfScroll(shelfKey) },
                     )
