@@ -73,6 +73,7 @@ object DownloadPages {
         Downloads.Toggled.NothingToCancel -> context.getString(R.string.nothing_left_to_cancel)
         Downloads.Toggled.Removed -> context.getString(R.string.removed_from_downloads)
         Downloads.Toggled.RemoveIncomplete -> context.getString(R.string.download_remove_incomplete)
+        Downloads.Toggled.RemovalPending -> context.getString(R.string.download_removal_pending)
         Downloads.Toggled.HeldElsewhere -> context.getString(R.string.still_downloaded_elsewhere)
         Downloads.Toggled.Failed -> context.getString(if (cancelOnly) R.string.couldnt_cancel_downloads else R.string.couldnt_change_downloads)
         is Downloads.Toggled.Asked -> said(context, done.asked)

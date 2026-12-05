@@ -27,8 +27,9 @@ internal data class SavedPlaylistRemoval(
             (playlist == "liked" || playlist.startsWith("playlist:") && playlist.length > "playlist:".length ||
                 playlist.startsWith("album:") && playlist.length > "album:".length) &&
             (registered && singles.isEmpty() || !registered && playlist.startsWith("album:")) &&
-            ids.all { SongFetch.stem(it).isNotEmpty() } && files.all { (id, name) ->
-                id in ids && name.startsWith("${SongFetch.stem(id)}.") && File(name).name == name
+            files.all { (id, name) ->
+                val stem = SongFetch.stem(id)
+                id in ids && stem.isNotEmpty() && name.startsWith("$stem.") && File(name).name == name
             }
 
     fun record(dir: File) {

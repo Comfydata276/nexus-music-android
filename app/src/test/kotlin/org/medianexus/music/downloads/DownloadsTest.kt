@@ -1,6 +1,7 @@
 package org.medianexus.music.downloads
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
@@ -16,6 +17,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.media3.database.DatabaseProvider
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.exoplayer.offline.DefaultDownloadIndex
 import androidx.media3.exoplayer.offline.Download
@@ -26,6 +28,7 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -325,7 +328,7 @@ class DownloadsTest {
         removeLyricsExcept: suspend (Set<String>) -> Boolean = { true },
         removeSelectedLyrics: (Set<String>) -> Boolean = { true },
         storageIo: CoroutineDispatcher = Dispatchers.IO,
-        provider: androidx.media3.database.DatabaseProvider = database,
+        provider: DatabaseProvider = database,
     ): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
         val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") }, pinned = pinned)
@@ -2771,23 +2774,64 @@ class DownloadsTest {
     @Test
     fun recreatingTheMissingDownloadTablePreservesAnOlderWaitingRequest() {
         reach.value = Reach(manual = true)
+        checkParkedQueueReopens(Held.OFFLINE)
+    }
+
+    @Test
+    fun recreatingTheMissingDownloadTableDoesNotStartAQueueHeldForWifi() {
+        settings.value = Settings(downloadWifiOnly = true)
+        network.value = mobileData
+        routes = FakeRoutes()
+        checkParkedQueueReopens(Held.WIFI)
+    }
+
+    private fun checkParkedQueueReopens(heldFor: Held) {
         val index = DefaultDownloadIndex(database, "acct")
         val older = song("waiting-1")
         index.putDownload(indexed(older, Download.STATE_QUEUED))
-        val engine = downloads()
+        val checkingNewIndex = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val provider = object : DatabaseProvider by database {
+            override fun getReadableDatabase(): SQLiteDatabase {
+                if (Thread.currentThread().stackTrace.any {
+                    it.className == Downloads::class.java.name && it.methodName == "indexIsReadable"
+                }) {
+                    checkingNewIndex.countDown()
+                    throughUninterrupted(release)
+                }
+                return database.readableDatabase
+            }
+        }
+        val engine = downloads(provider = provider)
         run { engine.download(emptyList()) }
         assertEquals(setOf(older.id), engine.state.value.active.map { it.song.id }.toSet())
+        assertEquals(heldFor, engine.state.value.held)
+        val manager = Downloads::class.java.getDeclaredField("manager").apply { isAccessible = true }
+        val first = manager.get(engine) as DownloadManager
 
         // Leave Media3's version marker in place to reproduce a missing table with an
         // already initialized manager and a real request in memory.
         val db = database.writableDatabase
         db.execSQL("DROP TABLE ExoPlayerDownloadsacct")
-        assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(older), own = true) })
+        val request = scope.async { engine.download(listOf(older), own = true) }
+        try {
+            until("the reopened index is being verified before gate") { checkingNewIndex.count == 0L }
+            val reopened = manager.get(engine) as DownloadManager
+            assertTrue(reopened !== first)
+            assertTrue("the replacement is paused before gate", reopened.downloadsPaused)
+            assertTrue("the parked song made no connection before gate", via(older.id).isEmpty())
+        } finally {
+            release.countDown()
+        }
+        assertEquals(Asked.AlreadyDownloaded, run { request.await() })
         assertTrue("acceptance of a waiting song requires a recreated table", db.rawQuery(
             "SELECT 1 FROM sqlite_master WHERE name = 'ExoPlayerDownloadsacct'", null,
         ).use { it.moveToFirst() })
         val later = song("waiting-2")
-        assertEquals(Asked.Offline, run { engine.download(listOf(later), own = true) })
+        val expected = if (heldFor == Held.OFFLINE) Asked.Offline else Asked.Started(1, later)
+        assertEquals(expected, run { engine.download(listOf(later), own = true) })
+        assertEquals(heldFor, engine.state.value.held)
+        assertTrue(via(older.id).isEmpty() && via(later.id).isEmpty())
         val restored = DefaultDownloadIndex(database, "acct")
         until("both waiting requests reached the new index") {
             restored.getDownload(older.id) != null && restored.getDownload(later.id) != null
@@ -2821,61 +2865,233 @@ class DownloadsTest {
     }
 
     @Test
-    fun aCutBeforeTheWishCommitRecoversSmallPlaylistsAlbumsAndLikedSongs() {
+    fun aFailedSmallUnmarkDoesNotCostTheNextPlaylistItsCopies() {
         reach.value = Reach(manual = true)
-        for ((key, registered) in listOf(
-            "playlist:short" to true, "liked" to true, "album:al-1" to true, "album:al-1" to false,
-        )) {
-            catalogue = Catalogue(folder.newFolder())
-            val selected = savedForRemoval("selected-1", "selected-cover")
-            val retained = savedForRemoval("retained-2", "other-cover")
-            val onlySingles = if (registered) emptySet() else setOf(selected.id)
-            val group = DownloadedList(key, songs = listOf(selected.id, retained.id))
-            val other = DownloadedList("playlist:other", songs = listOf(retained.id))
-            assertTrue(catalogue.keep(other))
-            if (registered) assertTrue(catalogue.keep(group))
-            else assertTrue(catalogue.single(onlySingles.toList()))
-            val dir = catalogue.dir
-            val index = DefaultDownloadIndex(database, "acct")
-            for (song in listOf(selected, retained)) index.putDownload(indexed(song, Download.STATE_COMPLETED))
-            val retainedFile = checkNotNull(catalogue.fileOf(retained.id))
-            retainedFile.writeBytes(byteArrayOf(1, 2, 3, 4))
-            val lyric = folder.newFile().apply { writeText("cached lyrics") }
-            val cut = object : Error("Killed between removal of files and the group's wish") {}
-            var stopped = false
-            val engine = downloads(removeSelectedLyrics = { ids ->
-                assertEquals(setOf(selected.id), ids)
-                assertFalse("audio must already have gone at the kill point", File(dir, "selected-1.flac").exists())
-                stopped = true
-                throw cut
-            })
-            run { engine.download(emptyList()) }
-            try {
-                assertTrue(runCatching { run { engine.removeGroup(key, group.songs) } }.exceptionOrNull() === cut)
-                assertTrue(stopped)
-            } finally {
-                engine.release()
+        val songs = (1..8).map { savedForRemoval("short-$it") }
+        val overlap = songs.takeLast(3)
+        val original = DownloadedList("playlist:old", songs = songs.map { it.id })
+        val later = DownloadedList("playlist:new", songs = overlap.map { it.id })
+        assertTrue(catalogue.keep(original))
+        val index = DefaultDownloadIndex(database, "acct")
+        songs.forEach { index.putDownload(indexed(it, Download.STATE_COMPLETED)) }
+        val files = overlap.associate { it.id to checkNotNull(catalogue.fileOf(it.id)) }
+        val oldBytes = files.mapValues { (_, file) -> file.readBytes().toList() }
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+
+        CrashPoints.at = { if (it == "append-half") throw java.io.IOException("Batched unmark refused") }
+        try {
+            assertEquals(Downloads.Toggled.RemoveIncomplete, run { engine.removeGroup(original.key, original.songs) })
+        } finally {
+            CrashPoints.at = null
+        }
+        assertEquals(original, catalogue.collection(original.key))
+        assertFalse(File(catalogue.dir, SavedPlaylistRemoval.NAME).exists())
+        assertTrue(files.values.all(File::isFile))
+
+        // One already-saved member is named only in the list's wish.
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(overlap.dropLast(1), later) })
+        for ((id, file) in files) {
+            assertEquals(oldBytes[id], file.readBytes().toList())
+            assertNotNull(catalogue.fileOf(id))
+            assertEquals(Download.STATE_COMPLETED, index.getDownload(id)?.state)
+            assertTrue(via(id).isEmpty())
+        }
+        assertTrue(engine.state.value.active.isEmpty())
+    }
+
+    @Test
+    fun aTimedOutLargeRemovalKeepsTheNextAlbumsOverlappingCopies() {
+        val songs = (100..163).map { savedForRemoval("old-$it") }
+        val overlap = songs.take(3)
+        val pending = song("last-9")
+        val original = DownloadedList("liked", songs = songs.map { it.id } + pending.id)
+        val later = DownloadedList("album:al-1", songs = overlap.map { it.id })
+        val index = DefaultDownloadIndex(database, "acct")
+        songs.forEach { index.putDownload(indexed(it, Download.STATE_COMPLETED)) }
+        val files = overlap.associate { it.id to checkNotNull(catalogue.fileOf(it.id)) }
+        val oldBytes = files.mapValues { (_, file) -> file.readBytes().toList() }
+        val placed = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        CrashPoints.at = { point ->
+            if (point == "placed") {
+                placed.countDown()
+                throughUninterrupted(release)
+            }
+        }
+        try {
+            run { engine.download(listOf(pending), original) }
+            until("the selected writer has placed its file") { placed.count == 0L }
+            val removing = scope.async { engine.removeGroup(original.key, original.songs) }
+            until("Media3 is retiring the selected writer") { pending.id !in engine.pendingIds() }
+            shadowOf(Looper.getMainLooper()).idleFor(10_001, TimeUnit.MILLISECONDS)
+            assertEquals(Downloads.Toggled.RemoveIncomplete, run { removing.await() })
+            assertTrue(File(catalogue.dir, SavedPlaylistRemoval.NAME).isFile)
+            assertEquals(original.songs, catalogue.collection(original.key)?.songs)
+        } finally {
+            CrashPoints.at = null
+            release.countDown()
+        }
+        until("Media3 removed the released writer") { index.getDownload(pending.id) == null }
+
+        assertEquals(Asked.AlreadyDownloaded, run { engine.download(overlap.dropLast(1), later) })
+        assertNull(catalogue.collection(original.key))
+        for ((id, file) in files) {
+            assertEquals(oldBytes[id], file.readBytes().toList())
+            assertNotNull(catalogue.fileOf(id))
+            assertEquals(Download.STATE_COMPLETED, index.getDownload(id)?.state)
+            assertTrue(via(id).isEmpty())
+        }
+        assertTrue(engine.state.value.active.isEmpty())
+    }
+
+    @Test
+    fun aPlaylistWithAnUnplayableMemberCanBeRemoved() {
+        val saved = savedForRemoval("song-1")
+        val list = DownloadedList("playlist:two", songs = listOf(saved.id, "♪"))
+        assertTrue(catalogue.keep(list))
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+
+        assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(list.key, list.songs) })
+        assertNull(catalogue.collection(list.key))
+        assertNull(catalogue.fileOf(saved.id))
+    }
+
+    @Test
+    fun smallGroupRecoveryKeepsOtherDownloadsAtEveryCut() {
+        reach.value = Reach(manual = true)
+        val points = listOf("appended", "append-half", "playlist-catalogue-kept", "playlist-first-audio-removed",
+            "playlist-index-removed", "playlist-removal-recorded", "playlist-wish-removed", "lyrics")
+        for (point in points) {
+            for ((key, registered) in listOf(
+                "playlist:short" to true, "liked" to true, "album:al-1" to true, "album:al-1" to false,
+            )) {
+                catalogue = Catalogue(folder.newFolder())
+                val selected = savedForRemoval("selected-1", "selected-cover")
+                val retained = savedForRemoval("retained-2", "other-cover")
+                val onlySingles = if (registered) emptySet() else setOf(selected.id)
+                val group = DownloadedList(key, songs = listOf(selected.id, retained.id))
+                val other = DownloadedList("playlist:other", songs = listOf(retained.id))
+                assertTrue(catalogue.keep(other))
+                if (registered) assertTrue(catalogue.keep(group))
+                else assertTrue(catalogue.single(onlySingles.toList()))
+                val dir = catalogue.dir
+                val index = DefaultDownloadIndex(database, "acct")
+                for (song in listOf(selected, retained)) index.putDownload(indexed(song, Download.STATE_COMPLETED))
+                val retainedFile = checkNotNull(catalogue.fileOf(retained.id))
+                retainedFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+                val lyric = folder.newFile().apply { writeText("cached lyrics") }
+                val cut = object : Error("Killed at $point for $key ($registered)") {}
+                val engine = downloads(removeSelectedLyrics = { ids ->
+                    assertEquals(setOf(selected.id), ids)
+                    assertFalse("audio must already have gone at the kill point", File(dir, "selected-1.flac").exists())
+                    if (point == "lyrics") throw cut
+                    lyric.delete() || !lyric.exists()
+                })
+                run { engine.download(emptyList()) }
+                CrashPoints.at = { if (it == point) throw cut }
+                try {
+                    val killed = runCatching { run { engine.removeGroup(key, group.songs) } }
+                    assertTrue("cut at $point for $key ($registered): $killed", killed.exceptionOrNull() === cut)
+                } finally {
+                    CrashPoints.at = null
+                    engine.release()
+                    idle()
+                }
+                catalogue = Catalogue(dir)
+                val restarted = downloads(removeSelectedLyrics = { ids ->
+                    assertEquals(setOf(selected.id), ids)
+                    lyric.delete() || !lyric.exists()
+                })
+                run { restarted.download(emptyList()) }
+                assertNull("the cut left $key desired", catalogue.collection(key))
+                assertFalse("the cut left a single desired for $key", selected.id in catalogue.state.value.singles)
+                assertEquals(other, catalogue.collection(other.key))
+                assertArrayEquals(byteArrayOf(1, 2, 3, 4), retainedFile.readBytes())
+                assertEquals(setOf(retained.id), catalogue.state.value.ids)
+                assertNull(index.getDownload(selected.id))
+                assertNotNull(index.getDownload(retained.id))
+                assertFalse("the cut left offline lyrics for $key", lyric.exists())
+                assertTrue(restarted.state.value.active.isEmpty())
+                assertFalse(File(dir, SavedPlaylistRemoval.NAME).exists())
+                assertTrue(via(selected.id).isEmpty())
+                assertTrue(run { restarted.removeAll() })
+                restarted.release()
                 idle()
             }
-            catalogue = Catalogue(dir)
-            val restarted = downloads(removeSelectedLyrics = { ids ->
-                assertEquals(setOf(selected.id), ids)
-                lyric.delete() || !lyric.exists()
-            })
-            run { restarted.download(emptyList()) }
-            assertNull("the cut left $key desired", catalogue.collection(key))
-            assertFalse("the cut left a single desired for $key", selected.id in catalogue.state.value.singles)
-            assertEquals(other, catalogue.collection(other.key))
-            assertArrayEquals(byteArrayOf(1, 2, 3, 4), retainedFile.readBytes())
-            assertEquals(setOf(retained.id), catalogue.state.value.ids)
-            assertNull(index.getDownload(selected.id))
-            assertNotNull(index.getDownload(retained.id))
-            assertFalse("the cut left offline lyrics for $key", lyric.exists())
-            assertTrue(restarted.state.value.active.isEmpty())
-            assertTrue(run { restarted.removeAll() })
-            restarted.release()
+        }
+    }
+
+    @Test
+    fun startupAnswersWhileMedia3IsStillWithdrawingARecordedQueue() {
+        reach.value = Reach(manual = true)
+        val saved = (100..163).map { savedForRemoval("old-$it") }
+        val pending = song("pending-1")
+        val retained = savedForRemoval("retained-2")
+        val group = list("playlist:removed", saved + pending + retained)
+        val other = list("playlist:other", listOf(retained))
+        assertTrue(catalogue.keep(group))
+        assertTrue(catalogue.keep(other))
+        val index = DefaultDownloadIndex(database, "acct")
+        for (song in saved + retained) index.putDownload(indexed(song, Download.STATE_COMPLETED))
+        index.putDownload(indexed(pending, Download.STATE_QUEUED))
+        val dir = catalogue.dir
+        val old = downloads()
+        run { old.download(emptyList()) }
+        val cut = object : Error("Process killed after recording a live removal") {}
+        CrashPoints.at = { if (it == "playlist-removal-recorded") throw cut }
+        try {
+            assertTrue(runCatching { run { old.removeGroup(group.key, group.songs) } }.exceptionOrNull() === cut)
+        } finally {
+            CrashPoints.at = null
+            old.release()
             idle()
         }
+
+        catalogue = Catalogue(dir)
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val provider = object : DatabaseProvider by database {
+            override fun getWritableDatabase(): SQLiteDatabase {
+                if (Thread.currentThread().stackTrace.any {
+                    it.className == DefaultDownloadIndex::class.java.name && it.methodName == "removeDownload"
+                }) {
+                    blocked.countDown()
+                    throughUninterrupted(release)
+                }
+                return database.writableDatabase
+            }
+        }
+        val start = System.nanoTime()
+        val engine = downloads(provider = provider)
+        try {
+            until("Media3 reached the held withdrawal") { blocked.count == 0L }
+            val ready = Downloads::class.java.getDeclaredField("ready").apply { isAccessible = true }
+                .get(engine) as CompletableDeferred<*>
+            assertTrue("startup must finish before Media3 answers", ready.isCompleted)
+            val readyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            assertNull(catalogue.collection(group.key))
+            assertEquals(setOf(retained.id), catalogue.state.value.ids)
+            val atTap = System.nanoTime()
+            val request = scope.async { engine.download(listOf(pending), own = true) }
+            assertTrue("Download answers without waiting on Media3", request.isCompleted)
+            assertEquals(Asked.RemovalPending, run { request.await() })
+            val tapMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - atTap)
+            assertEquals(Downloads.Toggled.RemovalPending, run { engine.toggle(group, listOf(pending), Downloads.ListIntent.CANCEL) })
+            assertEquals(Downloads.Toggled.RemovalPending, run { engine.removeGroup(group.key, group.songs) })
+            until("storage measured while the Media3 withdrawal is still held") { engine.state.value.occupied >= 0 }
+            println("Recorded queue startup: ready observed in ${readyMs} ms, first tap answered in ${tapMs} ms")
+        } finally {
+            release.countDown()
+        }
+        until("the postponed withdrawal finished") { !File(dir, SavedPlaylistRemoval.NAME).exists() }
+        assertNull(index.getDownload(pending.id))
+        assertNotNull(index.getDownload(retained.id))
+        assertEquals(4L, checkNotNull(catalogue.fileOf(retained.id)).length())
+        assertTrue(via(pending.id).isEmpty())
     }
 
     @Test
@@ -2912,6 +3128,7 @@ class DownloadsTest {
             catalogue = Catalogue(dir)
             val restarted = downloads()
             run { restarted.download(emptyList()) }
+            until("$point finished the postponed withdrawal") { !File(dir, SavedPlaylistRemoval.NAME).exists() }
             assertNull("$point left the Liked wish", catalogue.collection(target.key))
             assertEquals(other, catalogue.collection(other.key))
             assertEquals(listOf(kept.id), restarted.state.value.active.map { it.song.id })

@@ -578,10 +578,10 @@ class Catalogue(
     }
 
     /** Work still owned by this removal, even if a previous run already unmarked a song. */
-    internal fun selectedBy(removal: SavedPlaylistRemoval): Set<String> = synchronized(lock) {
+    internal fun selectedBy(removal: SavedPlaylistRemoval, keep: Set<String> = emptySet()): Set<String> = synchronized(lock) {
         val kept = wantedBesides(removal.playlist.takeIf { removal.registered }, removal.singles)
         removal.ids.filterTo(LinkedHashSet()) { id ->
-            id !in kept && (songs[id] == null || songs[id]?.file == removal.files[id])
+            id !in kept && id !in keep && (songs[id] == null || songs[id]?.file == removal.files[id])
         }
     }
 
@@ -614,19 +614,25 @@ class Catalogue(
         removal: SavedPlaylistRemoval,
         begin: (() -> Unit)?,
         prepared: SelectedWishes?,
+        keep: Set<String>,
+        discardUnstarted: Boolean,
+        deferredRows: Set<String>,
         removeIndex: (Set<String>) -> Unit,
         removeLyrics: (Set<String>) -> Boolean,
         removeCovers: () -> Boolean,
     ): SelectedResult = synchronized(lock) {
-        val ids = selectedBy(removal)
+        val ids = selectedBy(removal, keep)
         val files = ids.mapNotNull(removal.files::get)
         val wishes = prepared ?: prepareGroupWishes(removal) ?: return@synchronized SelectedResult.WISH_UNCHANGED
         val before = now.value
         try {
-            if (!removeMany(ids, files, begin, compactMarks = removal.compact)) throw IOException("The selected files could not all be removed")
-            removeIndex(ids)
+            if (!removeMany(ids, files, begin, compactMarks = removal.compact, discardUnstarted = discardUnstarted)) {
+                throw IOException("The selected files could not all be removed")
+            }
+            val retired = ids - deferredRows
+            removeIndex(retired)
             CrashPoints.reached("playlist-index-removed")
-            if (!removeParts(ids) || !removeLyrics(ids)) throw IOException("The selected files could not all be removed")
+            if (!removeParts(retired) || !removeLyrics(ids)) throw IOException("The selected files could not all be removed")
             CrashPoints.reached("playlist-files-removed")
             wishes.replacement?.install(durable = true)
             if (wishes.replacement != null) replaceWishes(wishes.next)
@@ -649,6 +655,7 @@ class Catalogue(
             if (e is CancellationException) throw e
             note("downloads: leftover playlist covers will be swept at startup")
         }
+        if (deferredRows.isNotEmpty()) return@synchronized SelectedResult.DONE
         CrashPoints.reached("playlist-removal-finishing")
         try {
             SavedPlaylistRemoval.finish(dir)
@@ -665,6 +672,7 @@ class Catalogue(
         recordedFiles: Collection<String>? = null,
         begin: (() -> Unit)? = null,
         compactMarks: Boolean = true,
+        discardUnstarted: Boolean = false,
     ): Boolean = synchronized(lock) {
         val entries = ids.mapNotNull(songs::get)
         if (entries.isNotEmpty()) {
@@ -673,14 +681,14 @@ class Catalogue(
             var placed = false
             try {
                 if (compactMarks) compact(beforeReplacing = { begin?.invoke() }, onPlaced = { placed = true })
-                else append(entries.map { Change(remove = it.song.id) })
+                else append(entries.map { Change(remove = it.song.id) }) { placed = it }
                 if (recordedFiles != null) CrashPoints.reached("playlist-catalogue-kept")
             } catch (_: IOException) {
                 songs = was
                 editedSongs.clear()
-                if (begin != null && !placed) {
-                    // This attempt could not place its snapshot. The backup and log still
-                    // name every file. Withdraw the uncommitted intent before admitting work.
+                if (discardUnstarted && !placed) {
+                    // No Media3 withdrawal was issued, and the snapshot or log still
+                    // names every file. Withdraw the intent before admitting work.
                     SavedPlaylistRemoval.finish(dir, durable = true)
                 }
                 note("downloads: the group's removal could not be written")
@@ -704,7 +712,7 @@ class Catalogue(
 
     private fun removeParts(ids: Set<String>): Boolean = synchronized(lock) {
         if (ids.isEmpty()) return@synchronized true
-        val stems = ids.mapTo(HashSet(), SongFetch::stem)
+        val stems = ids.mapTo(HashSet(), SongFetch::stem).apply { remove("") }
         val files = dir.listFiles() ?: return@synchronized false
         var gone = true
         for (file in files) {
@@ -899,7 +907,7 @@ class Catalogue(
     @Throws(IOException::class)
     private fun append(change: Change) = append(listOf(change))
 
-    private fun append(changes: List<Change>) {
+    private fun append(changes: List<Change>, mayHaveWritten: (Boolean) -> Unit = {}) {
         val file = File(dir, LOG_FILE)
         if (!file.exists()) {
             // A log that has only just come to be: its name must reach the disk before
@@ -918,6 +926,7 @@ class Catalogue(
             // the log is read; one left by a write that failed in this run, here).
             val whole = wholeLength(log)
             log.seek(whole)
+            mayHaveWritten(true)
             try {
                 for (change in changes) {
                     val line = (json.encodeToString(Change.serializer(), change) + "\n").toByteArray()
@@ -937,7 +946,7 @@ class Catalogue(
                 runCatching {
                     log.setLength(whole)
                     log.fd.sync()
-                }
+                }.onSuccess { mayHaveWritten(false) }
                 throw e
             }
         }

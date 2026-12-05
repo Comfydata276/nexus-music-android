@@ -21,8 +21,10 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -302,6 +304,11 @@ class Downloads(
      *  into the same folder have unwound, and the folder has been swept. Nothing runs before. */
     private var opening = true
 
+    /** Startup has committed the catalogue and still owes Media3 some withdrawals. */
+    @Volatile private var startupWithdrawing = false
+    @Volatile private var obsoleteStartupRows = emptySet<String>()
+    private var startupCleanup: Job? = null
+
     /** The client transfers go out on: the app's own, or one bound to the network Android's
      *  job was given (see [useNetwork]). */
     @Volatile private var route: OkHttpClient = http
@@ -360,7 +367,7 @@ class Downloads(
         if (!::manager.isInitialized || closing || reopening != null) return
         val route = if (settings.value.downloadWifiOnly) unmetered.now.value else null
         if (route !== askedOn) askOn(route)
-        if (opening || clearing || holdsFor() != Held.NOTHING) manager.pauseDownloads() else manager.resumeDownloads()
+        if (opening || startupWithdrawing || clearing || holdsFor() != Held.NOTHING) manager.pauseDownloads() else manager.resumeDownloads()
         if (!clearing) publish()
     }
 
@@ -550,10 +557,17 @@ class Downloads(
     }
 
     /** Called with the request lock. Remove all can clear the pending work itself. */
-    private suspend fun readyToChange(): Boolean {
+    private suspend fun readyToChange(keep: (SavedPlaylistRemoval) -> Set<String> = { emptySet() }): Boolean {
         awaitReady()
+        if (startupWithdrawing) return false
         if (!savedRemovalPending) return true
-        return recoverSavedPlaylist()
+        return recoverSavedPlaylist(keep)
+    }
+
+    /** Commands can answer from the committed catalogue while startup clears its queue. */
+    private suspend fun startupWithdrawalUnderway(): Boolean {
+        awaitReady()
+        return startupWithdrawing
     }
 
     /** A write to the catalogue from the main thread's side: done on [disk], in order. */
@@ -575,7 +589,7 @@ class Downloads(
      * files whatever becomes of any list they are in.
      */
     suspend fun download(wanted: List<Song>, list: DownloadedList? = null, own: Boolean = false): Asked {
-        requireOpen()
+        if (startupWithdrawalUnderway()) return Asked.RemovalPending
         while (true) {
             val wait = asking.withLock {
                 val removal = reasked
@@ -611,7 +625,10 @@ class Downloads(
         byHand: Boolean = false,
         stillCurrent: () -> Boolean = { true },
     ): Asked {
-        if (!readyToChange()) return Asked.RemovalPending
+        if (!stillCurrent()) return Asked.ListNotSaved
+        if (!readyToChange { wanted.mapTo(HashSet()) { it.id }.apply { addAll(list?.songs.orEmpty()) } }) {
+            return Asked.RemovalPending
+        }
         // (Whatever was being written to the catalogue has been, before it is read.)
         onDisk {}
         val quality = settings.value.downloadQuality
@@ -699,10 +716,13 @@ class Downloads(
         val ids = songs.map { it.id }
         return when (intent) {
             ListIntent.DOWNLOAD -> Toggled.Asked(download(songs, list.copy(songs = ids)))
-            ListIntent.CANCEL -> asking.withLock {
-                if (!readyToChange()) return@withLock Toggled.Failed
-                if (onDisk { catalogue.collection(list.key) } == null) Toggled.NothingToCancel
-                else withdrawGroup(list.key, ids, cancelOnly = true)
+            ListIntent.CANCEL -> {
+                if (startupWithdrawalUnderway()) return Toggled.RemovalPending
+                asking.withLock {
+                    if (!readyToChange()) return@withLock Toggled.Failed
+                    if (onDisk { catalogue.collection(list.key) } == null) Toggled.NothingToCancel
+                    else withdrawGroup(list.key, ids, cancelOnly = true)
+                }
             }
             ListIntent.REMOVE -> removeGroup(list.key, ids)
         }
@@ -729,8 +749,9 @@ class Downloads(
         membersCaptured: Boolean = false,
         registeredAtConfirmation: Boolean = false,
     ): Toggled {
-        if (cancelOnly) return changeGroup(key, shown, true, membersCaptured)
         val wasRegistered = registeredAtConfirmation || catalogue.state.value.collections.any { it.key == key }
+        if (startupWithdrawalUnderway()) return Toggled.RemovalPending
+        if (cancelOnly) return changeGroup(key, shown, true, membersCaptured)
         return removals.withLock {
             requireOpen()
             removingGroup = key
@@ -841,6 +862,7 @@ class Downloads(
         data object NothingToCancel : Toggled
         data object Removed : Toggled
         data object RemoveIncomplete : Toggled
+        data object RemovalPending : Toggled
 
         /** Asked to be removed, and all of its songs stay: other downloads hold them. */
         data object HeldElsewhere : Toggled
@@ -868,7 +890,7 @@ class Downloads(
         // (The wish first, on the disk: only then are they stopped. See [withdraw]. In its
         // turn with every other asking, so that what is asked next finds it done.)
         scope.launch(Dispatchers.Main.immediate) {
-            val done = asking.withLock {
+            val done = !startupWithdrawalUnderway() && asking.withLock {
                 if (!readyToChange()) return@withLock false
                 val candidates = asked.filter { it in asks }
                 val waiting = onDisk {
@@ -959,12 +981,14 @@ class Downloads(
             val snapshot = catalogue.state.value
             val songs = (snapshot.failed.values.map { it.song } +
                 snapshot.songs.values.filter { it.stale }.map { it.song }).distinctBy { it.id }
+            if (startupWithdrawalUnderway()) return Asked.RemovalPending
             return if (songs.isNotEmpty()) download(songs) else afterRemoval {
                 if (readyToChange()) null else Asked.RemovalPending
             }
         }
         return afterRemoval {
             if (!readyToChange()) return@afterRemoval Asked.RemovalPending
+            // Reconnect retries only the failures that survived the removal.
             onDisk {}
             val songs = catalogue.state.value.failed.values.filter { it.network }.map { it.song }
             if (songs.isEmpty()) null else ask(songs, null, own = false)
@@ -982,7 +1006,7 @@ class Downloads(
         if (closing) return@onMain
         val asked = ids.toSet()
         scope.launch(Dispatchers.Main.immediate) {
-            val done = removals.withLock {
+            val done = !startupWithdrawalUnderway() && removals.withLock {
                 asking.withLock {
                     readyToChange() && drop(asked) == Catalogue.SelectedResult.DONE
                 }
@@ -1081,7 +1105,7 @@ class Downloads(
                 // A small removal fences the writer, then waits only until Media3 has
                 // entered removal. Delete its index row afterwards so a restart cannot
                 // resume that request. Media3 also sweeps any part its writer leaves.
-                val done = onDisk { finishSavedPlaylist(removal, begin, wishes) }
+                val done = onDisk { finishSavedPlaylist(removal, begin, wishes, discardUnstarted = waiting.isEmpty()) }
                 if (done == Catalogue.SelectedResult.DONE) batch.removeAll(removal.ids)
                 return done
             } finally {
@@ -1140,8 +1164,11 @@ class Downloads(
         removal: SavedPlaylistRemoval,
         begin: (() -> Unit)? = null,
         wishes: Catalogue.SelectedWishes? = null,
+        keep: Set<String> = emptySet(),
+        discardUnstarted: Boolean = false,
+        deferredRows: Set<String> = emptySet(),
     ): Catalogue.SelectedResult = try {
-        catalogue.removeSavedPlaylist(removal, begin, wishes,
+        catalogue.removeSavedPlaylist(removal, begin, wishes, keep, discardUnstarted, deferredRows,
             removeIndex = { ids ->
                 calledOff += ids
                 if (ids.isNotEmpty()) try {
@@ -1155,10 +1182,14 @@ class Downloads(
         )
     } finally {
         savedRemovalPending = savedRemovalRecord.exists()
+        if (!savedRemovalPending) obsoleteStartupRows = emptySet()
     }
 
     /** A failed replay stays available on the next request, including after startup. */
-    private suspend fun recoverSavedPlaylist(): Boolean = try {
+    private suspend fun recoverSavedPlaylist(
+        keep: (SavedPlaylistRemoval) -> Set<String> = { emptySet() },
+        startupRows: Set<String> = emptySet(),
+    ): Boolean = try {
         val removal = onDisk {
             try {
                 SavedPlaylistRemoval.read(catalogue.dir, accountKey)
@@ -1167,10 +1198,18 @@ class Downloads(
             }
         }
         if (removal == null) true else {
-            val ids = onDisk { catalogue.selectedBy(removal).also { calledOff += it } }
-            val stopped = withContext(Dispatchers.Main.immediate) { stopSelected(selectedLiveRows(ids)) }
-            stopped && onDisk {
-                finishSavedPlaylist(removal) == Catalogue.SelectedResult.DONE && !savedRemovalPending
+            val preserved = keep(removal)
+            val ids = onDisk { catalogue.selectedBy(removal, preserved).also { calledOff += it } }
+            val deferred = ids.intersect(startupRows)
+            if (deferred.isNotEmpty()) {
+                startupWithdrawing = true
+                obsoleteStartupRows = deferred
+                onDisk { finishSavedPlaylist(removal, keep = preserved, deferredRows = deferred) == Catalogue.SelectedResult.DONE }
+            } else {
+                val stopped = withContext(Dispatchers.Main.immediate) { stopSelected(selectedLiveRows(ids)) }
+                stopped && onDisk {
+                    finishSavedPlaylist(removal, keep = preserved) == Catalogue.SelectedResult.DONE && !savedRemovalPending
+                }
             }
         }
     } catch (e: Exception) {
@@ -1317,6 +1356,8 @@ class Downloads(
      * request can keep its copy and its wish. The commit takes its turn with other requests.
      */
     suspend fun removeAll(): Boolean = removals.withLock remove@{
+        awaitReady()
+        startupCleanup?.cancelAndJoin()
         val later = RemovalWishes()
         asking.withLock {
             awaitReady()
@@ -1334,6 +1375,7 @@ class Downloads(
                             catalogue.clear(later.ids, later.lists.keys, later.singles, pending) { later.catalogueCleared = true }
                         } finally {
                             savedRemovalPending = savedRemovalRecord.exists()
+                            if (!savedRemovalPending) obsoleteStartupRows = emptySet()
                         }
                     }
                 }
@@ -1519,7 +1561,12 @@ class Downloads(
             if (generation != allRemovals && (rekeptDuringRemoval == null || allRemovals != generation + 1)) return@afterRemoval
             val latestRekeep = lastRekeptAt[list.key]
             if (latestRekeep != null && beganAtNanos <= latestRekeep) return@afterRemoval
-            if (!readyToChange()) return@afterRemoval
+            if (!stillCurrent()) return@afterRemoval
+            if (!readyToChange { removal ->
+                    // A refresh of the group being removed cannot put back its own wish.
+                    if (removal.playlist == list.key) emptySet()
+                    else songs.mapTo(HashSet()) { it.id }.apply { addAll(list.songs) }
+                }) return@afterRemoval
             val kept = onDisk {
                 val was = catalogue.collection(list.key)
                 if (was !== wish || !stillCurrent()) return@onDisk false
@@ -1664,6 +1711,28 @@ class Downloads(
 
     // ---- What Media3 says -------------------------------------------------------------------
 
+    private fun finishOpening() {
+        if (closing) return
+        if (startupWithdrawing) {
+            startupCleanup = scope.launch(Dispatchers.Main.immediate, CoroutineStart.LAZY) {
+                asking.withLock { recoverSavedPlaylist() }
+            }.also { cleanup ->
+                cleanup.invokeOnCompletion {
+                    onMain {
+                        startupWithdrawing = false
+                        gate()
+                        measure()
+                    }
+                }
+            }
+        }
+        opening = false
+        gate()
+        measure()
+        ready.complete(Unit)
+        startupCleanup?.start()
+    }
+
     private inner class Listener(private val reopened: kotlinx.coroutines.CompletableDeferred<Unit>?) : DownloadManager.Listener {
         override fun onInitialized(downloadManager: DownloadManager) {
             if (closing) return
@@ -1695,20 +1764,15 @@ class Downloads(
                         catalogue.opened
                     }
                     savedRemovalPending = savedRemovalRecord.exists()
-                    if (savedRemovalPending && protectSince == null) recoverSavedPlaylist()
                     val busy = withContext(Dispatchers.Main.immediate) {
                         downloadManager.currentDownloads.mapTo(HashSet()) { it.request.id } + asks.keys
                     }
+                    if (savedRemovalPending && protectSince == null) recoverSavedPlaylist(startupRows = busy)
                     catalogue.sweep(busy, began = protectSince)
                     val lyricsRemoved = removeLyricsExcept(catalogue.state.value.ids)
                     withContext(Dispatchers.Main.immediate) { lyricsRemovalIncomplete = !lyricsRemoved }
                 } finally {
-                    ready.complete(Unit)
-                    main.post {
-                        opening = false
-                        gate()
-                        measure()
-                    }
+                    main.post(::finishOpening)
                 }
             }
             coverBackfill = scope.launch(Dispatchers.Main.immediate) { backfillCovers() }
@@ -1725,6 +1789,8 @@ class Downloads(
             if (again.isNotEmpty() || stale.isNotEmpty()) {
                 val generation = allRemovals
                 scope.launch(Dispatchers.Main.immediate) {
+                    awaitReady()
+                    startupCleanup?.join()
                     afterRemoval {
                         if (!readyToChange()) return@afterRemoval
                         val missing = if (generation == allRemovals) again.filterNot { it.id in calledOff } else emptyList()
@@ -2014,6 +2080,7 @@ class Downloads(
             askingThere?.cancel()
             stopPinning()
             measuring?.cancel()
+            startupCleanup?.cancel()
             stopEverything()
             unmetered.want(false)
             ticking?.cancel()
@@ -2043,6 +2110,9 @@ class Downloads(
         private val cancelled get() = called.count == 0L
 
         override fun download(progressListener: Downloader.ProgressListener?) {
+            // A timed-out startup withdrawal can still have untouched queue rows.
+            // They no longer own a wish and must not reach the server.
+            if (id in obsoleteStartupRows) return
             val ask = ask ?: throw IllegalStateException("A download with nothing to say what it is")
             val form = SavedForm(ask.bitrate, ask.suffix)
             InFlight.enter(catalogue.dir)
@@ -2312,6 +2382,7 @@ class Downloads(
 
     private fun openManager(reopened: kotlinx.coroutines.CompletableDeferred<Unit>? = null) {
         manager = DownloadManager(context, index, Factory()).apply {
+            pauseDownloads()
             maxParallelDownloads = AT_ONCE
             minRetryCount = RETRIES
             // The engine's gate decides whether its network is usable, including servers
