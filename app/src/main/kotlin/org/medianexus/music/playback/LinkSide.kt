@@ -577,7 +577,11 @@ internal class LinkSide(
         return when (command.getValue("do").jsonPrimitive.content) {
             "play" -> when {
                 current == null -> REFUSED
-                exo.playWhenReady && exo.playbackState in setOf(Player.STATE_BUFFERING, Player.STATE_READY) -> ALREADY
+                exo.playWhenReady && exo.playbackState in setOf(Player.STATE_BUFFERING, Player.STATE_READY) -> {
+                    // A Play already so is still a person's press, as a Pause already so is.
+                    soundPressed(true)
+                    ALREADY
+                }
                 !canStart() -> REFUSED
                 else -> {
                     Util.handlePlayButtonAction(player)

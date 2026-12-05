@@ -122,6 +122,31 @@ class LinkSideFactsTest {
         side.release()
     }
 
+    /** Ruling 3 of the round-2 witness: a peer's Play answered AlreadySo goes through the same
+     *  press hook as its Pause: on an entry the player gave up on while still meaning to play,
+     *  the failure is cleared and the entry is Starting. */
+    @Test
+    fun aPeersPlayOnAFailedEntryStillMeantToPlayIsAPressAndReadsStarting() {
+        for (oneHost in listOf(false, true)) {
+            val (side, player) = side(oneHost)
+            player.play(songs, 0, "North", source = "album:al-north", playNow = false)
+            shadowOf(Looper.getMainLooper()).idle()
+            exo.playWhenReady = true
+            exo.prepare()
+            assertEquals(androidx.media3.common.Player.STATE_BUFFERING, exo.playbackState)
+            side.soundTurn()
+            side.soundFailed()
+            assertEquals("stalled", side.sound.latest?.status)
+            val play = pause.copy(command = Json.parseToJsonElement("""{"do":"play"}""").jsonObject)
+            assertEquals(LinkSide.ALREADY, side.apply(play, side.capture().revision, emptyMap()))
+            assertEquals("$oneHost", "starting", side.wire()["sound"]?.jsonObject?.get("status")?.jsonPrimitive?.content)
+            side.release()
+            exo.stop()
+            exo.clearMediaItems()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
     @Test
     fun aStartFromAPeerWithoutAListLeavesTheMovedQueueWithoutOne() {
         val (side, player) = side(oneHost = true)

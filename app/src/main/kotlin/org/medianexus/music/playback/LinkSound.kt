@@ -67,10 +67,16 @@ internal class LinkSound(
      *  contract keeps a failure Stalled until a person's Play or Pause). */
     private var failing = false
     /** A press told by [pressed] whose change of intent, if it makes one, is still to come from
-     *  Media3: that change is the same press, not another. Until the next sample. */
+     *  Media3: that change is the same press, not another. Until Media3's intent next changes. */
     private var pressedTo: Boolean? = null
+    /** The intent a press sets, read in its place until the player has acted on it (the end of
+     *  the looper turn it was pressed in, or Media3's change of intent): Media3 can call back
+     *  in between (a retry prepares the entry before it sets the intent), and no reading
+     *  after a press reports the intent from before it. */
+    private var pressing: Boolean? = null
 
-    /** Should 8 of the P64 audit: one native call per looper turn for one reading. */
+    /** Should 8 of the P64 audit: the same reading again in the same looper turn, nothing told
+     *  meanwhile, is not asked of the tracker again. Distinct readings are each asked. */
     private var lastRead: Read? = null
     private var lastSample: Sample? = null
     private var turnOpen = false
@@ -94,8 +100,10 @@ internal class LinkSound(
         if (intent == now.intent) return
         val first = intent == null
         intent = now.intent
-        if (pressedTo == now.intent) {
-            pressedTo = null
+        val pressed = pressedTo
+        pressedTo = null
+        pressing = null
+        if (pressed == now.intent) {
             failing = false
             return
         }
@@ -122,6 +130,8 @@ internal class LinkSound(
         val now = read()
         failing = false
         pressedTo = playing
+        pressing = playing
+        afterTurn?.invoke(Runnable { if (pressing == playing) pressing = null })
         events += buildJsonObject {
             put("press", buildJsonObject {
                 put("playing", playing)
@@ -176,7 +186,7 @@ internal class LinkSound(
                 put("read", buildJsonObject {
                     put("now_ms", now.now)
                     put("has_entry", entry != null)
-                    put("playing", now.intent)
+                    put("playing", pressing ?: now.intent)
                     put("current", current)
                     put("next", next)
                     put("decoder_finished", now.decoderFinished)
@@ -196,7 +206,6 @@ internal class LinkSound(
             return null.also { latest = null; lastRead = null }
         }
         events.clear()
-        pressedTo = null
         tracker = (answer["tracker"] as? JsonPrimitive)?.longOrNull ?: 0L
         val sample = answer["sample"] as? JsonObject
         val status = (sample?.get("status") as? JsonPrimitive)?.contentOrNull
