@@ -116,10 +116,26 @@ class WaitingCueLayoutTest {
         }
     }
 
-    private fun bounds(screen: ComponentActivity, label: String): Rect? = nodes(screen.window.decorView).firstOrNull {
+    /** Compose lays out again when the window draws, and Robolectric never draws: measure and
+     *  lay out here (as Compose's own test rule does) before reading where anything is. */
+    private fun laidOut(view: View): View {
+        when (view) {
+            is ViewRootForTest -> view.measureAndLayoutForTest()
+            is ViewGroup -> (0 until view.childCount).forEach { laidOut(view.getChildAt(it)) }
+        }
+        return view
+    }
+
+    private fun bounds(screen: ComponentActivity, label: String): Rect? = nodes(laidOut(screen.window.decorView)).firstOrNull {
         label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() ||
             it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { text -> text.text == label }
     }?.boundsInWindow
+
+    private fun texts(screen: ComponentActivity) = nodes(laidOut(screen.window.decorView)).mapNotNull { node ->
+        val text = node.config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }
+            ?: node.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString()
+        text?.let { "$it @${node.boundsInWindow}" }
+    }.joinToString(" | ")
 
     /** Paints the words before the cue, then the cue, then the words again; the bounds of
      *  `marks` must not change. With `twoLines`, the words before are first checked to take
@@ -156,7 +172,8 @@ class WaitingCueLayoutTest {
             val withShort = where()
             paintWords(long, false)
             val before = where()
-            if (twoLines) assertNotEquals("$size: the long words take two lines (else this test proves nothing)", withShort, before)
+            if (twoLines) assertNotEquals("$size: the long words take two lines (else this test proves nothing): " +
+                texts(screen), withShort, before)
             paintWords(cue, true)
             assertEquals("$size: ${marks.joinToString()} with the cue", before, where())
             paintWords(long, false)
