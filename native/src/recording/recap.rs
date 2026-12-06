@@ -472,25 +472,29 @@ struct Writer {
     /// Claims this process made whose rows are not all written yet: a retry
     /// of the same press writes them.
     claiming: HashSet<EventId>,
-    /// Other accounts' lanes this process could not sweep (ruling: never this account's
-    /// recording). Reported with each activation.
-    sweep_faults: u64,
+    /// Other accounts' lanes (or folders) this process could not sweep (ruling: never this
+    /// account's recording). Each is counted once, as a loss, in the activation's answer.
+    swept_bad: HashSet<String>,
 }
 
 impl Writer {
     fn open(legacy: PathBuf) -> io::Result<Self> {
         let root = legacy.with_file_name(recap::JOURNAL_DIRECTORY);
-        // A reservation that cannot be read is rebuilt from the rows on disk.
+        // The second copy of the reservation, rewritten at every raise: the highest wins.
+        let copy = load::<u64>(&root.join(COPY), 32).ok().flatten().unwrap_or(0);
+        // A reservation that cannot be read is rebuilt, never below a number this phone used:
+        // the rows left, the copy, and the shipped reservation every recap number came from.
         let reserved = match load(&root.join("sequence.json"), 32) {
-            Ok(reserved) => reserved.unwrap_or(0),
+            Ok(reserved) => reserved.unwrap_or(0).max(copy),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                let high = high_sequence(&root)?;
+                let high = high_sequence(&root)?.max(copy).max(journal::reserved(&legacy)?);
+                keep(&root.join(COPY), &high)?;
                 keep(&root.join("sequence.json"), &high)?;
                 high
             }
             Err(error) => return Err(error),
         };
-        Ok(Self { root, legacy, sequence: reserved, reserved, lane: None, recovered: HashSet::new(), claiming: HashSet::new(), sweep_faults: 0 })
+        Ok(Self { root, legacy, sequence: reserved, reserved, lane: None, recovered: HashSet::new(), claiming: HashSet::new(), swept_bad: HashSet::new() })
     }
 
     /// The shipped journal reserves every number, as on Windows: an older app put back
@@ -499,6 +503,7 @@ impl Writer {
         let sequence = journal::take_sequence(&self.legacy, self.sequence)?;
         if sequence > self.reserved {
             let reserved = sequence.saturating_add(63);
+            keep(&self.root.join(COPY), &reserved)?;
             keep(&self.root.join("sequence.json"), &reserved)?;
             self.reserved = reserved;
         }
@@ -601,16 +606,20 @@ impl Writer {
     /// time, or the cap). The writer's current lane is untouched. Another account's files can
     /// never stop this account's recording: each failure is counted and the sweep goes on.
     fn sweep(&mut self, active: &Scope, now: u64) -> u64 {
+        let mut folders = 0;
         let mut faults = 0;
-        for scope in other_lanes(&self.root, &active.account, &mut faults) {
+        for scope in other_lanes(&self.root, &active.account, &mut folders) {
             let swept = (|| {
                 self.retire(&scope.account, scope.life)?;
                 if !scope.folder(&self.root)?.exists() { return Ok(()); }
                 let mut lane = Lane::scan(&self.legacy, scope.folder(&self.root)?, scope.clone())?;
                 lane.retain(&self.legacy, now, false)
             })();
-            if swept.is_err() { faults += 1; }
+            if swept.is_err() && self.swept_bad.insert(format!("{}/{}", scope.account.key().unwrap_or_default(), scope.life)) {
+                faults += 1;
+            }
         }
+        if folders > 0 && self.swept_bad.insert("folders".to_owned()) { faults += folders; }
         faults
     }
 
@@ -632,8 +641,7 @@ impl Writer {
         self.finish_intents(scope)?;
         self.retain(scope, now, true)?;
         let faults = self.sweep(scope, now);
-        self.sweep_faults = self.sweep_faults.saturating_add(faults);
-        Ok(json!({"switched": true, "waiting": self.lane(scope, false)?.waiting(), "sweep_faults": self.sweep_faults}))
+        Ok(json!({"switched": true, "waiting": self.lane(scope, false)?.waiting(), "sweep_faults": faults}))
     }
 
     fn observe(&mut self, captured: Capture) -> io::Result<()> {
@@ -784,11 +792,16 @@ fn other_lanes(root: &Path, active: &Account, faults: &mut u64) -> Vec<Scope> {
 /// own reservation: its `sequence.json`, or, when that cannot be read, its highest row.
 /// Best effort: what cannot be read here is raised again at the next recap number.
 pub(super) fn reserved_on_disk(root: &Path) -> u64 {
-    match load::<u64>(&root.join("sequence.json"), 32) {
+    let copy = load::<u64>(&root.join(COPY), 32).ok().flatten().unwrap_or(0);
+    let kept = match load::<u64>(&root.join("sequence.json"), 32) {
         Ok(Some(reserved)) => reserved,
         _ => high_sequence(root).unwrap_or(0),
-    }
+    };
+    kept.max(copy)
 }
+
+/// The second copy of the recap reservation, beside `sequence.json`.
+const COPY: &str = "reserved.json";
 
 /// The newest life this account has recorded under. A `life.json` that cannot
 /// be read is rebuilt from the life folders present: the newest folder is the

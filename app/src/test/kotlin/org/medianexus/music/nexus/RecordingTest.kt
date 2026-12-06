@@ -162,6 +162,29 @@ class RecordingTest {
         assertNull(withTimeout(8_000) { recorder.continuation(scope, "one") })
     }
 
+    /** Another account's files that cannot be swept are a loss the Settings line shows, counted
+     *  once a process (P69 closing round, the audit's SHOULD). */
+    @Test fun anotherAccountsUnsweepableFilesAreCountedOnceAsALoss() = runBlocking {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true)
+        val other = publish(recorder, 2)
+        recorder.recapStatus(RecapStatus(other, true, null, false, false), events::add)
+        withTimeout(8_000) { while (!recorder.recaps(other)) kotlinx.coroutines.delay(10) }
+        // Its shipped file names another life in its header: the shipped writer refuses to read it.
+        val lane = File(folder.root, "nexus-listening/$backend/2/1").apply { mkdirs() }
+        File(lane, "10.events").writeText("{\"format\":1,\"life\":5}\n")
+        assertEquals(0uL, recorder.losses().line)
+        val scope = publish(recorder, 1)
+        recorder.recapStatus(RecapStatus(scope, true, null, false, false), events::add)
+        withTimeout(8_000) { while (!recorder.recaps(scope)) kotlinx.coroutines.delay(10) }
+        withTimeout(8_000) { while (recorder.losses().line != 1uL) kotlinx.coroutines.delay(10) }
+        // Publishing the same account again, in the same process, counts nothing more.
+        recorder.publish(null, RecordingConsent.NONE, events::add)
+        assertEquals(scope, publish(recorder, 1))
+        withTimeout(8_000) { while (!recorder.recaps(scope)) kotlinx.coroutines.delay(10) }
+        kotlinx.coroutines.delay(300)
+        assertEquals(1uL, recorder.losses().line)
+    }
+
     @Test fun privateListeningTextIsAbsentFromEveryIntakeDebugString() {
         val title = "private song title"
         val artist = "private artist"

@@ -687,6 +687,10 @@ internal class ListeningJournal(
                 }) as JsonObject
                 recapScope = scope.takeIf { (result["switched"] as? JsonPrimitive)?.booleanOrNull == true }
                 recapWaiting = result["waiting"] as? JsonObject
+                // Another account's files this activation could not sweep, each counted once a
+                // process: a loss, kept and shown as the other recording losses are.
+                val faults = (result["sweep_faults"] as? JsonPrimitive)?.content?.toLongOrNull() ?: 0L
+                if (faults > 0) lost.addAndGet(faults)
             } else recapScope = null
             formKnown = true
             val legacy = if (recapScope == scope) "legacy_after_recap" else "activate"

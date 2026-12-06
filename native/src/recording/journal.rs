@@ -202,6 +202,23 @@ fn load(root: &Path) -> io::Result<State> {
     }
 }
 
+/// The second copy of the shipped reservation, beside `state.json` (an older app ignores it).
+const COPY: &str = "reserved.json";
+
+/// The copy: `Ok(None)` when there is none, an error when it cannot be read.
+fn load_copy(root: &Path) -> io::Result<Option<u64>> {
+    match read(&root.join(COPY), 32) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(invalid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The shipped reservation, for the recap writer's own rebuild.
+pub(super) fn reserved(root: &Path) -> io::Result<u64> {
+    with_writer(root, |writer| Ok(writer.state.reserved))
+}
+
 /// A state for files whose `state.json` cannot be read: the reservation is the highest
 /// number in the shipped files (the recap journal's is added by the caller), and each
 /// account's life is its newest folder. Settlements and loss counts are not known: the
@@ -280,22 +297,42 @@ struct Writer {
     unwritten: u64,
     /// Lives whose retention the recap writer plans, over both journals at once.
     recap_owned: HashSet<Scope>,
+    /// What `reserved.json`, the second copy of the reservation, holds on disk (0: none).
+    copy: u64,
 }
 
 impl Writer {
     fn open(root: PathBuf) -> io::Result<Self> {
         private_directory(&root)?;
         let recap_root = root.with_file_name(events::recap::JOURNAL_DIRECTORY);
-        // A state that cannot be read is rebuilt, as the recap `sequence.json` is: an
-        // unreadable file must never stop recording in either form. If it cannot be rebuilt,
-        // this fails and every write fails aloud: the phone counts each one as a loss.
-        let (state, rebuilt) = match load(&root) {
-            Ok(state) => (state, false),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => (rebuild(&root)?, true),
-            Err(error) => return Err(error),
+        // The second copy of the reservation, rewritten at every raise. An older app put back
+        // over these files raises only `state.json`, so a readable state always wins over it.
+        let copy = load_copy(&root);
+        // A state that cannot be read (or is gone while its copy is not) is rebuilt, never
+        // below a number this phone used: the copy, the files left in both journals and the
+        // recap reservation, the highest. With no readable copy there is no such bound: this
+        // fails, every write fails aloud, and the phone counts each one as a loss.
+        let copied = copy.as_ref().ok().copied().flatten();
+        let read = root.join("state.json").exists().then(|| load(&root));
+        let (state, rebuilt) = match (read, &copy) {
+            (Some(Ok(state)), _) => (state, false),
+            (Some(Err(error)), _) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
+            // No state and no copy: a fresh start, not an unreadable one. Files left without
+            // their state (none on a fresh start) still bound the numbers.
+            (None, Ok(None)) => {
+                let state = rebuild(&root)?;
+                let found = state.reserved > 0 || !state.accounts.is_empty();
+                (state, found)
+            }
+            (_, Ok(Some(copy))) => {
+                let mut state = rebuild(&root)?;
+                state.reserved = state.reserved.max(*copy);
+                (state, true)
+            }
+            _ => return Err(invalid(())),
         };
         let through = state.reserved;
-        let mut writer = Self { root, state, through, catalogs: HashMap::new(), uncertain: HashSet::new(), recovered: HashSet::new(), unwritten: 0, recap_owned: HashSet::new() };
+        let mut writer = Self { root, state, through, catalogs: HashMap::new(), uncertain: HashSet::new(), recovered: HashSet::new(), unwritten: 0, recap_owned: HashSet::new(), copy: copied.unwrap_or(0) };
         // The reservation covers the recap journal's from the start, so an older app put back
         // over this data can never reuse a recap number, even when nothing is recorded first.
         let recap = super::recap::reserved_on_disk(&recap_root);
@@ -305,8 +342,18 @@ impl Writer {
             writer.commit(state)?;
             writer.through = writer.state.reserved;
         }
+        // A copy missing, unreadable, or behind the state (after an older app) is brought up
+        // to it: written even at 0, so a state damaged later always has its bound.
+        if copied.is_none() || writer.copy < writer.state.reserved { writer.keep_copy(writer.state.reserved)?; }
         writer.repair()?;
         Ok(writer)
+    }
+
+    /// The copy is written before the state it covers, so it is never behind a raise.
+    fn keep_copy(&mut self, reserved: u64) -> io::Result<()> {
+        replace(&self.root.join(COPY), &serde_json::to_vec(&reserved).map_err(invalid)?)?;
+        self.copy = reserved;
+        Ok(())
     }
 
     fn commit(&mut self, state: State) -> io::Result<()> {
@@ -314,6 +361,7 @@ impl Writer {
         if bytes.len() > STATE_BYTES {
             return Err(invalid(()));
         }
+        if state.reserved > self.copy { self.keep_copy(state.reserved)?; }
         replace(&self.root.join("state.json"), &bytes)?;
         self.state = state;
         Ok(())

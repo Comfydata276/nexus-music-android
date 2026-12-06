@@ -317,7 +317,10 @@ fn another_accounts_damaged_files_never_stop_this_accounts_recording() {
     assert_eq!(first["switched"], true);
     assert_eq!(first["sweep_faults"], 1, "the other account's failure is counted");
     fresh(|| {
-        assert_eq!(activate(&root, 1, 1, false, NOW + DAY)["switched"], true);
+        let again = activate(&root, 1, 1, false, NOW + DAY);
+        assert_eq!(again["switched"], true);
+        assert_eq!(again["sweep_faults"], 1, "counted once a process: this is a new one");
+        assert_eq!(activate(&root, 1, 1, false, NOW + DAY)["sweep_faults"], 0, "and not again in it");
         recap_call(&root, json!({"recap_append": {"scope": scope(1, 1), "records": [{
             "scope": scope(1, 1), "id": format!("{:032x}", 77), "at": NOW + DAY,
             "local": {"offset_min": 600, "zone": "Australia/Brisbane"},
@@ -395,4 +398,104 @@ fn the_shipped_reservation_covers_the_recap_one_at_open() {
     fresh(|| activate(&root, 1, 1, false, NOW));
     assert!(state(&root)["reserved"].as_u64().unwrap() >= highest, "opened without raising its reservation");
     assert!(legacy_sequences(&root).is_empty());
+}
+
+fn settle_shipped(root: &TestRoot, ids: &[String]) {
+    legacy_call(root, json!({"change": {"active": scope(1, 1), "now": NOW, "effect": {"taken": {
+        "account": {"backend_id": BACKEND, "account": 1}, "life": 1, "ids": ids, "at_ms": NOW}}}}));
+}
+
+fn shipped_call(root: &TestRoot, body: Value) -> std::io::Result<Value> {
+    let mut object = body.as_object().unwrap().clone();
+    object.insert("root".to_owned(), json!(root.0.join("nexus-listening")));
+    journal::call(serde_json::from_value(Value::Object(object)).map_err(invalid)?)
+}
+
+/// MUST 1: on the old form, with every file sent and pruned, an unreadable `state.json` is
+/// rebuilt from the copy of its reservation: the next number is above every one used.
+#[test]
+fn a_rebuilt_shipped_state_is_never_below_a_number_already_used() {
+    let root = TestRoot::new();
+    let ids: Vec<String> = (1..=70u64).map(|n| format!("{n:032x}")).collect();
+    fresh(|| {
+        legacy_call(&root, json!({"activate": {"scope": scope(1, 1), "now": NOW}}));
+        let records: Vec<Value> = (1..=70u64).map(|n| search(n, NOW)).collect();
+        legacy_call(&root, json!({"append": {"active": scope(1, 1), "records": records, "lost": 0, "now": NOW}}));
+        settle_shipped(&root, &ids);
+    });
+    let highest = *legacy_sequences(&root).iter().max().unwrap();
+    assert_eq!(legacy_sequences(&root).len(), 70);
+    fresh(|| legacy_call(&root, json!({"activate": {"scope": scope(1, 1), "now": NOW + 9 * DAY}})));
+    assert!(legacy_sequences(&root).is_empty(), "every settled file went at 9 days");
+    fs::write(root.0.join("nexus-listening").join("state.json"), b"{\"reserved\":").unwrap();
+    fresh(|| {
+        legacy_call(&root, json!({"activate": {"scope": scope(1, 1), "now": NOW + 9 * DAY}}));
+        legacy_call(&root, json!({"append": {"active": scope(1, 1), "records": [search(999, NOW + 9 * DAY)], "lost": 0, "now": NOW + 9 * DAY}}));
+    });
+    let after = legacy_sequences(&root);
+    assert_eq!(after.len(), 1);
+    assert!(after[0] > highest, "{} is not above {highest}, a number already used", after[0]);
+}
+
+/// MUST 1: a switched life whose uploaded files were pruned, with both `state.json` and the
+/// recap `sequence.json` unreadable: the next recap number is above every one used.
+#[test]
+fn a_rebuilt_recap_reservation_is_never_below_a_number_already_used() {
+    let root = TestRoot::new();
+    fresh(|| {
+        activate(&root, 1, 1, true, NOW);
+        for n in 0..70 { offline(&root, 1, 1, 100 + n, n % 2 == 0); }
+    });
+    let rows = recap_rows(&recap_dir(&root, 1, 1));
+    let highest = rows.iter().map(|row| row.sequence()).max().unwrap();
+    let ids: Vec<EventId> = rows.iter().map(|row| row.id()).collect();
+    fresh(|| {
+        recap_call(&root, json!({"recap_change": {"active": scope(1, 1), "now": NOW, "effect": {"taken": {
+            "account": {"backend_id": BACKEND, "account": 1}, "life": 1, "ids": hex(&ids), "at_ms": NOW}}}})).unwrap();
+        // Another account in use nine days on: the first one's lane is planned with nothing
+        // appended to it, and its uploaded files go.
+        activate(&root, 2, 1, true, NOW + 9 * DAY);
+    });
+    assert!(files(&recap_dir(&root, 1, 1)).is_empty(), "the uploaded files went");
+    fs::write(root.0.join("nexus-listening").join("state.json"), b"?").unwrap();
+    fs::write(root.0.join("listening-recap").join("sequence.json"), b"?").unwrap();
+    fresh(|| {
+        assert_eq!(activate(&root, 2, 1, false, NOW + 9 * DAY)["switched"], true);
+        offline(&root, 2, 1, 999, true);
+    });
+    let next = recap_rows(&recap_dir(&root, 2, 1)).last().unwrap().sequence();
+    assert!(next > highest, "{next} is not above {highest}, a number already used");
+}
+
+/// MUST 1: with `state.json` and its copy both unreadable there is no bound, so recording
+/// fails aloud (the phone counts every write it cannot make). A copy behind a readable state,
+/// as after the released 0.9.9 raised only its own, is never trusted over it, and is brought up.
+#[test]
+fn with_no_readable_copy_the_shipped_journal_fails_aloud_and_a_copy_behind_is_not_trusted() {
+    let root = TestRoot::new();
+    let folder = root.0.join("nexus-listening");
+    fresh(|| {
+        legacy_call(&root, json!({"activate": {"scope": scope(1, 1), "now": NOW}}));
+        legacy_call(&root, json!({"append": {"active": scope(1, 1), "records": [search(1, NOW)], "lost": 0, "now": NOW}}));
+    });
+    let reserved = state(&root)["reserved"].as_u64().unwrap();
+    fs::write(folder.join("reserved.json"), b"0").unwrap();
+    fresh(|| legacy_call(&root, json!({"append": {"active": scope(1, 1), "records": [search(2, NOW)], "lost": 0, "now": NOW}})));
+    assert_eq!(legacy_sequences(&root).len(), 2);
+    let copy: u64 = serde_json::from_slice(&fs::read(folder.join("reserved.json")).unwrap()).unwrap();
+    assert!(copy >= reserved, "the copy behind was brought up to the state");
+    fs::write(folder.join("state.json"), b"?").unwrap();
+    fs::write(folder.join("reserved.json"), b"?").unwrap();
+    fresh(|| {
+        assert!(shipped_call(&root, json!({"activate": {"scope": scope(1, 1), "now": NOW}})).is_err());
+        assert!(shipped_call(&root, json!({"append": {"active": scope(1, 1), "records": [search(3, NOW)], "lost": 0, "now": NOW}})).is_err());
+    });
+    assert_eq!(legacy_sequences(&root).len(), 2, "nothing written under a guessed number");
+    // And a phone with nothing at all on disk starts normally.
+    let fresh_root = TestRoot::new();
+    fresh(|| {
+        legacy_call(&fresh_root, json!({"activate": {"scope": scope(1, 1), "now": NOW}}));
+        legacy_call(&fresh_root, json!({"append": {"active": scope(1, 1), "records": [search(4, NOW)], "lost": 0, "now": NOW}}));
+    });
+    assert_eq!(legacy_sequences(&fresh_root), vec![1]);
 }
