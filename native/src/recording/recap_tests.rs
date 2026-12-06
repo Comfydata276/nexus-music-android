@@ -1,4 +1,5 @@
 use super::{TestRoot, invalid, journal, recap};
+use nexus_core::nexus::events::{self, Kind};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
@@ -226,6 +227,23 @@ fn torn_journal_segments_do_not_block_recap_in_either_activation_order() {
             let state: Value = serde_json::from_slice(&fs::read(root.0.join("nexus-listening").join("state.json")).unwrap()).unwrap();
             assert_eq!(state["loss"]["line_full"], 1);
         }
+        // The readable shipped Start written before the torn file survives, and the
+        // recovery closes it once, in one journal or the other.
+        let mut shipped_starts = 0;
+        let mut shipped_stops = 0;
+        for first in journal::segment_numbers(&folder, "events").unwrap() {
+            let file = events::read_file(&fs::read(folder.join(format!("{first}.events"))).unwrap()).unwrap();
+            for event in &file.events {
+                match event.record().kind() {
+                    Kind::Start { .. } if event.record().id().to_hex() == START => shipped_starts += 1,
+                    Kind::Stop { start, .. } if start.to_hex() == START => shipped_stops += 1,
+                    _ => {}
+                }
+            }
+        }
+        let recap_stops = rows(&root).iter().filter(|row| row["event"]["kind"] == "stop" && row["event"]["start"] == START).count();
+        assert_eq!(shipped_starts, 1, "legacy first: {legacy_first}");
+        assert_eq!(shipped_stops + recap_stops, 1, "legacy first: {legacy_first}");
         let recap_torn = directory(&root, 1).join("501.events");
         fs::write(&recap_torn, b"{\"format\":").unwrap();
         form(&root, 1, false, true);

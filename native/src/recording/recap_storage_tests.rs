@@ -285,3 +285,114 @@ fn unreadable_life_settled_and_sequence_files_do_not_stop_recording() {
     assert_eq!(fs::read(account.join("life.json")).unwrap(), b"2");
     assert!(!recap_dir(&root, 1, 1).exists());
 }
+
+fn legacy_sequences(root: &TestRoot) -> Vec<u64> {
+    let base = root.0.join("nexus-listening").join(BACKEND);
+    let mut found = Vec::new();
+    let Ok(accounts) = fs::read_dir(&base) else { return found };
+    for account in accounts {
+        for life in fs::read_dir(account.unwrap().path()).unwrap() {
+            let life = life.unwrap().path();
+            if !life.is_dir() { continue; }
+            for first in files(&life) {
+                let file = events::read_file(&fs::read(life.join(format!("{first}.events"))).unwrap()).unwrap();
+                found.extend(file.events.iter().map(|event| event.sequence()));
+            }
+        }
+    }
+    found
+}
+
+/// Ruling 1: another account's files never stop this account's recording. Its shipped
+/// file names another life in its header, which the shipped writer refuses to read.
+#[test]
+fn another_accounts_damaged_files_never_stop_this_accounts_recording() {
+    let root = TestRoot::new();
+    fresh(|| {
+        activate(&root, 2, 1, true, NOW);
+        offline(&root, 2, 1, 1, true);
+    });
+    legacy_file(&legacy_dir(&root, 2, 1), 5, 10, NOW);
+    let first = fresh(|| activate(&root, 1, 1, true, NOW + DAY));
+    assert_eq!(first["switched"], true);
+    assert_eq!(first["sweep_faults"], 1, "the other account's failure is counted");
+    fresh(|| {
+        assert_eq!(activate(&root, 1, 1, false, NOW + DAY)["switched"], true);
+        recap_call(&root, json!({"recap_append": {"scope": scope(1, 1), "records": [{
+            "scope": scope(1, 1), "id": format!("{:032x}", 77), "at": NOW + DAY,
+            "local": {"offset_min": 600, "zone": "Australia/Brisbane"},
+            "facts": {"from_downloads": false, "offline_mode": false, "shuffle": false, "repeat": "off",
+                "track_length_ms": 61_000, "artists": [{"id": "artist-one", "name": "Pale Ferry"}]},
+            "data": {"start": {"song_id": "track-one", "title": "First", "artist": "Pale Ferry",
+                "album": "Paper Tracks", "from": {"kind": "queue"}, "began": "pressed_here",
+                "sound": "unknown", "position_ms": 0}}}]}})).unwrap();
+    });
+    let rows = recap_rows(&recap_dir(&root, 1, 1));
+    assert_eq!(rows.len(), 1, "the play is recorded");
+    assert_eq!(rows[0].id(), EventId::from_hex(&format!("{:032x}", 77)).unwrap());
+}
+
+/// Ruling 2: an unreadable shipped `state.json` is rebuilt from the highest number in both
+/// journals, so recording carries on in both forms, above every number either has used.
+#[test]
+fn an_unreadable_shipped_state_is_rebuilt_above_both_journals() {
+    let root = TestRoot::new();
+    fresh(|| {
+        activate(&root, 1, 1, true, NOW);
+        for n in 0..3 { offline(&root, 1, 1, 10 + n, true); }
+    });
+    // Another account's older shipped rows numbered above all of them.
+    let (next, _) = legacy_file(&legacy_dir(&root, 2, 1), 1, 5_000, NOW);
+    fs::write(root.0.join("nexus-listening").join("state.json"), b"{\"reserved\":").unwrap();
+    fresh(|| {
+        assert_eq!(activate(&root, 1, 1, false, NOW)["switched"], true);
+        offline(&root, 1, 1, 20, false);
+        // An account on the old form records too.
+        assert_eq!(activate(&root, 3, 1, false, NOW)["switched"], false);
+        legacy_call(&root, json!({"append": {"active": scope(3, 1), "records": [{
+            "scope": scope(3, 1), "id": format!("{:032x}", 9), "at": NOW + 1,
+            "data": {"search": {"words": "a fictional search", "found": 3, "requests": false}}}], "lost": 0, "now": NOW}}));
+    });
+    let rows = recap_rows(&recap_dir(&root, 1, 1));
+    assert_eq!(rows.len(), 4);
+    assert!(rows[3].sequence() >= next, "{} is not above the shipped {}", rows[3].sequence(), next - 1);
+    let shipped = files(&legacy_dir(&root, 3, 1));
+    assert_eq!(shipped.len(), 1);
+    assert!(shipped[0] > rows[3].sequence());
+    assert!(state(&root)["reserved"].as_u64().unwrap() >= shipped[0]);
+    assert_eq!(state(&root)["accounts"][format!("{BACKEND}/2")]["life"], 1, "lives are rebuilt from the folders");
+}
+
+/// Ruling 2: when it cannot be rebuilt, recording does not stop silently. The call fails,
+/// and the phone counts what it could not write in the loss the Settings line shows.
+#[test]
+fn a_shipped_state_that_cannot_be_rebuilt_fails_aloud() {
+    let root = TestRoot::new();
+    fresh(|| activate(&root, 1, 1, true, NOW));
+    let folder = root.0.join("nexus-listening");
+    fs::write(folder.join("state.json"), b"?").unwrap();
+    fs::create_dir(folder.join("state.next")).unwrap();
+    fresh(|| assert!(recap_call(&root, json!({"recap_activate": {"scope": scope(1, 1), "confirmed": false,
+        "now": NOW, "local": {}}})).is_err()));
+    fs::remove_dir(folder.join("state.next")).unwrap();
+    assert_eq!(fresh(|| activate(&root, 1, 1, false, NOW))["switched"], true);
+}
+
+/// Ruling 3: at open the shipped reservation is at least the recap one, so an older app
+/// put back over this data can never reuse a recap number, even when nothing new was
+/// recorded in between (a build that took recap numbers without reserving them).
+#[test]
+fn the_shipped_reservation_covers_the_recap_one_at_open() {
+    let root = TestRoot::new();
+    fresh(|| {
+        activate(&root, 1, 1, true, NOW);
+        for n in 0..5 { offline(&root, 1, 1, 30 + n, true); }
+    });
+    let highest = recap_rows(&recap_dir(&root, 1, 1)).iter().map(|row| row.sequence()).max().unwrap();
+    let mut shipped = state(&root);
+    shipped["reserved"] = json!(0);
+    fs::write(root.0.join("nexus-listening").join("state.json"), serde_json::to_vec(&shipped).unwrap()).unwrap();
+    fresh(|| activate(&root, 1, 1, false, NOW));
+    assert!(state(&root)["reserved"].as_u64().unwrap() >= highest, "opened without raising its reservation");
+    assert!(legacy_sequences(&root).is_empty());
+}

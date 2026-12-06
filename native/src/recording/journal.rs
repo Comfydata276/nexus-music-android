@@ -202,6 +202,42 @@ fn load(root: &Path) -> io::Result<State> {
     }
 }
 
+/// A state for files whose `state.json` cannot be read: the reservation is the highest
+/// number in the shipped files (the recap journal's is added by the caller), and each
+/// account's life is its newest folder. Settlements and loss counts are not known: the
+/// rows are sent again, and the server keeps each id once.
+fn rebuild(root: &Path) -> io::Result<State> {
+    let mut state = State::default();
+    for backend in fs::read_dir(root)? {
+        let backend = backend?;
+        if !backend.file_type()?.is_dir() { continue; }
+        let Some(backend_id) = backend.file_name().to_str().map(str::to_owned) else { continue };
+        for account in fs::read_dir(backend.path())? {
+            let account = account?;
+            let Some(number) = account.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok()) else { continue };
+            let Ok(key) = (Account { backend_id: backend_id.clone(), account: number }).key() else { continue };
+            if !account.file_type()?.is_dir() { continue; }
+            let mut newest = None;
+            for life in fs::read_dir(account.path())? {
+                let life = life?;
+                let Some(number) = life.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok()) else { continue };
+                if !life.file_type()?.is_dir() { continue; }
+                newest = newest.max(Some(number));
+                for first in segment_numbers(&life.path(), "events")? {
+                    state.reserved = state.reserved.max(first);
+                    if let Ok((file, _)) = event_file(&life.path().join(format!("{first}.events"))) {
+                        state.reserved = state.reserved.max(file.events.iter().map(Placed::sequence).max().unwrap_or(0));
+                    }
+                }
+            }
+            if let Some(life) = newest {
+                state.accounts.insert(key, AccountState { life, ..AccountState::default() });
+            }
+        }
+    }
+    Ok(state)
+}
+
 pub(super) fn segment_numbers(folder: &Path, extension: &str) -> io::Result<Vec<u64>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -249,9 +285,26 @@ struct Writer {
 impl Writer {
     fn open(root: PathBuf) -> io::Result<Self> {
         private_directory(&root)?;
-        let state = load(&root)?;
+        let recap_root = root.with_file_name(events::recap::JOURNAL_DIRECTORY);
+        // A state that cannot be read is rebuilt, as the recap `sequence.json` is: an
+        // unreadable file must never stop recording in either form. If it cannot be rebuilt,
+        // this fails and every write fails aloud: the phone counts each one as a loss.
+        let (state, rebuilt) = match load(&root) {
+            Ok(state) => (state, false),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => (rebuild(&root)?, true),
+            Err(error) => return Err(error),
+        };
         let through = state.reserved;
         let mut writer = Self { root, state, through, catalogs: HashMap::new(), uncertain: HashSet::new(), recovered: HashSet::new(), unwritten: 0, recap_owned: HashSet::new() };
+        // The reservation covers the recap journal's from the start, so an older app put back
+        // over this data can never reuse a recap number, even when nothing is recorded first.
+        let recap = super::recap::reserved_on_disk(&recap_root);
+        if rebuilt || recap > writer.state.reserved {
+            let mut state = writer.state.clone();
+            state.reserved = state.reserved.max(recap);
+            writer.commit(state)?;
+            writer.through = writer.state.reserved;
+        }
         writer.repair()?;
         Ok(writer)
     }
