@@ -1,0 +1,7 @@
+# Test classes that measure wall-clock time against a budget, and so can fail on a busy machine
+# without anything being wrong. scripts/gate runs such a class once more by itself, in the same
+# switch position, when it fails in a full run; it is a failure only if it fails alone too, and
+# the verdict says when a class passed only alone. Simple class names, one per line.
+#
+# Add a class here only when its failing assertion is a time budget, never to quiet a fault.
+NeverWaitsTest
