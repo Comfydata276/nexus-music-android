@@ -22,7 +22,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,8 +95,13 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
     val ownQueue by player.queue.collectAsStateWithLifecycle()
     val aim = paintedPlayer(ownQueue, null, snapshot, remote)
-    val painted by rememberUpdatedState(aim)
-    val playing = !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
+    // Each press (button, swipe, accessibility action) is aimed at what was painted when its
+    // finger went down, or at that moment for an accessibility action (rule A).
+    val pressed = rememberPaintedAt(aim)
+    // Steering: the bridge's one decision for the painted entry (rule C, second closing round).
+    val playing = snapshot?.shownPlaying?.takeIf { snapshot.steering != null }
+        ?: if (preview != null && snapshot.steering != null) snapshot.previewPlaying
+        else !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
     val liked by player.liked.collectAsStateWithLifecycle()
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
@@ -124,6 +128,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
             .height(Theme.dimens.miniPlayer)
+            .aimAtFingerDown(pressed)
             .clip(shape)
             .background(colors.overlay)
             .progressLine(
@@ -134,15 +139,14 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .pointerInput(Unit) {
                 var dx = 0f
                 var dy = 0f
-                var aimed = painted
                 detectDragGestures(
-                    onDragStart = { dx = 0f; dy = 0f; aimed = painted },
+                    onDragStart = { dx = 0f; dy = 0f },
                     onDragEnd = {
                         val wide = size.width * 0.25f
                         when {
                             dy < -48.dp.toPx() && abs(dy) > abs(dx) -> ui.nowPlaying = true
-                            dx < -wide -> player.next(aimed)
-                            dx > wide -> player.previous(aimed)
+                            dx < -wide -> player.next(pressed.forPress())
+                            dx > wide -> player.previous(pressed.forPress())
                         }
                         scope.launch { slide.animateTo(0f, tween(180)) }
                     },
@@ -158,8 +162,8 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .semantics(mergeDescendants = true) {
                 onClick(openLabel) { ui.nowPlaying = true; true }
                 customActions = listOf(
-                    CustomAccessibilityAction(nextLabel) { player.next(aim); true },
-                    CustomAccessibilityAction(previousLabel) { player.previous(aim); true },
+                    CustomAccessibilityAction(nextLabel) { player.next(pressed.forPress()); true },
+                    CustomAccessibilityAction(previousLabel) { player.previous(pressed.forPress()); true },
                 )
             },
     ) {
@@ -176,7 +180,8 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
                 BasicText(now?.title ?: stringResource(R.string.nothing_playing), style = Theme.type.rowTitle.copy(color = colors.text, fontSize = Theme.type.cardTitle.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val status = when {
                     awaitingFull && now == null -> stringResource(R.string.link_steering, snapshot?.steering.orEmpty())
-                    snapshot?.steering != null -> null
+                    // C48: the steered player's own words (Starting…, Buffering…, Playback stalled).
+                    snapshot?.steering != null -> snapshot.remoteWords
                     error != null -> error
                     buffering -> stringResource(R.string.buffering)
                     else -> null
@@ -202,7 +207,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
                 if (playing) R.drawable.ic_pause_fill else R.drawable.ic_play_fill,
                 stringResource(if (playing) R.string.pause else R.string.play),
                 {
-                    player.playPause(aim, wasPlaying = playing)
+                    player.playPause(pressed.forPress(), wasPlaying = playing)
                 },
                 tint = colors.text,
                 iconSize = 24.dp,

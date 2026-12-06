@@ -28,7 +28,6 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.util.EventLogger
 import androidx.media3.session.CommandButton
@@ -409,6 +408,7 @@ class PlaybackService : MediaLibraryService() {
             carried = { ticket -> if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else linkSide?.startLoaded(ticket) },
         )
         player.observeTransport = ::observeTransport
+        player.pressed = { playing -> linkSide?.soundPressed(playing) }
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
             followVolumeKeys(link)
@@ -430,6 +430,12 @@ class PlaybackService : MediaLibraryService() {
                 handOn = ::handOnLinkQueue,
                 answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
                 peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground, ::inCall) },
+                // C48: held for the server (a try put off, a renewal awaited, a failure being
+                // retried), and the music stream's own mute.
+                serverWait = ::waitsForServer,
+                muted = volume::muted,
+                sinkClock = sinkClock,
+                person = { era?.account?.account?.nexusPerson },
             ).also { side ->
                 side.publishSteered()
                 link.attach(side)
@@ -884,6 +890,7 @@ class PlaybackService : MediaLibraryService() {
         if (BuildConfig.DEBUG) android.util.Log.w(TAG, "playing could not be started: $why")
         cantStart = true
         player.refuseStart()
+        linkSide?.soundFailed()
     }
 
     /**
@@ -1008,6 +1015,8 @@ class PlaybackService : MediaLibraryService() {
         val filter = IntentFilter().apply {
             addAction("android.media.VOLUME_CHANGED_ACTION")
             addAction("android.media.STREAM_DEVICES_CHANGED_ACTION")
+            // C48: muting the stream is its own broadcast on some versions.
+            addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
         }
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -1026,6 +1035,7 @@ class PlaybackService : MediaLibraryService() {
         if (::graph.isInitialized) graph.nexus?.forgetSteeredPause(serviceEnding = true)
         linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }
+        linkSide?.release()
         releaseColdPlay()
         for (token in playsAsked.values) playGate.playSettled(token)
         playsAsked.clear()
@@ -1107,7 +1117,7 @@ class PlaybackService : MediaLibraryService() {
             super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback, audioSink, eventHandler, eventListener, out)
             // Media3's renderer, with the trim for MP3 put right (see Mp3Trim).
             val at = out.indexOfFirst { it is androidx.media3.exoplayer.audio.MediaCodecAudioRenderer }
-            if (at >= 0) out[at] = GaplessAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink) { graph.diagnostics.note(it) }
+            if (at >= 0) out[at] = GaplessAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink, clock = sinkClock) { graph.diagnostics.note(it) }
         }
 
         // Media3's sink with the sound processor in it, and after it, in debug builds only, a
@@ -1115,15 +1125,8 @@ class PlaybackService : MediaLibraryService() {
         // release build.
         override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
             val sink = sound.sink(context, enableFloatOutput, enableAudioTrackPlaybackParams, DebugAudio.processors(context))
-            return object : ForwardingAudioSink(sink) {
-                override fun getCurrentPositionUs(sourceEnded: Boolean): Long =
-                    super.getCurrentPositionUs(sourceEnded).also { journalOutputPositionUs = it }
-
-                override fun flush() {
-                    journalOutputPositionUs = AudioSink.CURRENT_POSITION_NOT_SET
-                    super.flush()
-                }
-            }
+            // The sink's own clock, for listening history and the link's sound (C48).
+            return ClockedSink(sink, sinkClock)
         }
     }
 
@@ -1628,7 +1631,7 @@ class PlaybackService : MediaLibraryService() {
             putInt(EXTRA_QUEUED_AHEAD, queue.queuedAhead())
             putInt(EXTRA_AHEAD, player.ahead)
             putLong(EXTRA_QUEUE_REVISION, queue.revision)
-            putString(EXTRA_SOURCE, queue.source)
+            putString(EXTRA_SOURCE, queue.playingSource)
             putInt(EXTRA_ORIGIN, queue.currentOrigin() ?: -1)
             putBoolean(EXTRA_CONVERTED, queue.current()?.id?.let { id -> era?.needsConverting?.let { id in it } } == true)
             // The copy the song playing is being read from: what the format line says.
@@ -2064,7 +2067,8 @@ class PlaybackService : MediaLibraryService() {
 
     // Media3 can advance its player clock on a standalone timer. A gapless Start also
     // needs progress in the sink, where the renderer samples the audio output clock.
-    @Volatile private var journalOutputPositionUs = AudioSink.CURRENT_POSITION_NOT_SET
+    private val sinkClock = SinkClock()
+    private val journalOutputPositionUs get() = sinkClock.outputUs
 
     private data class GaplessStart(val entry: Long, val position: Long, val outputPositionUs: Long, val deadline: Long)
     private var journalGapless: GaplessStart? = null
@@ -2153,6 +2157,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             org.medianexus.music.nexus.LinkTrace.stamp("player playing=$isPlaying")
+            linkSide?.soundTurn()
             if (isPlaying) {
                 if (BuildConfig.NEXUS_ONE_HOST) graph.phoneLink?.wake() else linkSide?.publishSteered()
             } else linkSide?.interrupted()
@@ -2206,6 +2211,12 @@ class PlaybackService : MediaLibraryService() {
             // ending: what a save of the queue would carry has changed (within the same
             // second of the same song too, which the queue's time can't show).
             if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) queueRevision++
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                linkSide?.soundSeeked(
+                    uidOfItem(oldPosition.mediaItem), uidOfItem(newPosition.mediaItem), oldPosition.positionMs,
+                    adjusted = reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT,
+                )
+            }
             linkSide?.publishSteered()
             val from = oldPosition.positionMs / 1000.0
             val oldEntry = entryOf(oldPosition.mediaItem)
@@ -2255,6 +2266,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            linkSide?.soundIntent()
             linkSide?.publishSteered()
         }
 
@@ -2263,6 +2275,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            linkSide?.soundState(playbackState)
             publishSounding()
             linkSide?.publishSteered()
             // The end of the queue. The same song started again from the top is a new play.
@@ -2273,6 +2286,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            linkSide?.soundIntent()
             linkSide?.publishSteered()
             // Something is playing, or meant to be: a reason to know whether the server is
             // back, and to ask now if it is out of reach (see ServerWatch).
@@ -2489,6 +2503,16 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    /** C48: the player is held waiting for the music server for the entry at the cursor, in
+     *  this account's turn: a try put off or a renewal awaited, with the same boundary as the
+     *  try itself (an old entry's wait is not this one's), or this entry's own failure. */
+    private fun waitsForServer(): Boolean {
+        val generation = era?.number
+        val uid = player.queue.currentUid()
+        val failed = failedNow()
+        return Recovery.waitsForServer(waitingFor, heldForRenewal, generation, uid, failed)
+    }
+
     /** Whether the player has failed and is waiting to be asked again: ExoPlayer's word,
      *  stood in for by the one test that is about what a try does, not how a stream fails. */
     internal var failedNow: () -> Boolean = { exo.playerError != null }
@@ -2588,6 +2612,7 @@ class PlaybackService : MediaLibraryService() {
         graph.diagnostics.note("the server was out of reach for ten minutes: paused")
         if (BuildConfig.DEBUG) android.util.Log.d(TAG, "the server was out of reach for ten minutes: paused")
         exo.pause()
+        linkSide?.soundFailed()
         // The words change: no longer "Reconnecting…".
         player.refresh()
     }
@@ -2617,6 +2642,7 @@ class PlaybackService : MediaLibraryService() {
             graph.diagnostics.note("a song chosen with the server out of reach is not on the phone, and nor is anything after it: stopped")
             exo.pause()
             exo.stop()
+            linkSide?.soundFailed()
             say(getString(R.string.cant_play_offline))
             return true
         }
@@ -2696,7 +2722,11 @@ class PlaybackService : MediaLibraryService() {
     private fun finishWithError() {
         listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.ERROR,
             journalFault ?: DiagnosticFault(DiagnosticPlace.PLAYBACK, DiagnosticShape.UNAVAILABLE))
+        // C48: the player has given up on this entry; linked devices see it stalled.
+        linkSide?.soundFailed()
     }
+
+    private fun uidOfItem(item: MediaItem?): Long? = (item?.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid
 
     private fun undecodable(error: PlaybackException) = error.errorCode in listOf(
         PlaybackException.ERROR_CODE_DECODING_FAILED,
@@ -3443,7 +3473,9 @@ class PlaybackService : MediaLibraryService() {
         private fun screenControl(args: Bundle, control: AppCommands.Control): SessionResult {
             val play = control == AppCommands.Control.PLAY
             if (!screenAimsHere() || !AppCommands.matchesAim(player.queue, args, unboundPlay = play)) return screenChanged()
-            if (play && exo.playWhenReady) return SessionResult(SessionResult.RESULT_SUCCESS)
+            // Already playing, or on its way. (Idle is not: a failed entry Media3 still means to
+            // play shows Play, and its Play tries the entry again.)
+            if (play && exo.playWhenReady && exo.playbackState != Player.STATE_IDLE) return SessionResult(SessionResult.RESULT_SUCCESS)
             fun commit() {
                 if (BuildConfig.NEXUS_ONE_HOST) Choices.take()
                 claimQueue(PlaybackPress(PlaybackPress.Kind.Transport(control.command), PlaybackPress.Origin.APP))

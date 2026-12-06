@@ -194,7 +194,7 @@ internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
                                 enabled = !waiting,
                             )
                         }
-                        TextButton(stringResource(R.string.link_stop_steering), onClick = link::detachLocal)
+                        TextButton(stringResource(R.string.link_stop_steering), onClick = link::stopSteering)
                     }
                 }
             }

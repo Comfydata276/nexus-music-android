@@ -135,6 +135,15 @@ object Recovery {
     }
 
     /**
+     * C48: whether the player is held waiting for the server for the entry at the cursor
+     * (`uid`, in the account's turn `generation`): a try put off or a renewal awaited that
+     * still stands for it, by the boundary the try itself checks ([Retry.stillStands]), or the
+     * entry's own failure (`failed`). A wait kept for another entry is not this one's.
+     */
+    fun waitsForServer(waiting: Retry?, held: Retry?, generation: Long?, uid: Long?, failed: Boolean): Boolean =
+        failed || waiting?.stillStands(generation, uid, true) == true || held?.stillStands(generation, uid, true) == true
+
+    /**
      * How long the server has been out of reach, for one account's turn at the player and one
      * entry of its queue.
      *

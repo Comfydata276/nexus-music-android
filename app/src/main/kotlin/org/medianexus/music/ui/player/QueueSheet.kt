@@ -72,6 +72,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import org.medianexus.music.R
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.playback.Steered
 import org.medianexus.music.ui.link.ConnectSheet
 import org.medianexus.music.ui.link.SteeringLine
@@ -166,6 +167,10 @@ internal fun QueueList() {
     val shownQueue = drag.shownQueue
     val aim = paintedPlayer(shownQueue, host, snapshot, shownRemote)
     val nowAim = paintedPlayer(localQueue, host, snapshot, remote)
+    // The playing row's press is aimed at what was painted when its finger went down (rule A).
+    val pressedNow = rememberPaintedAt(nowAim)
+    // The rows' presses likewise: the aim and the view their places were read from (rule A).
+    val pressedRows = rememberPaintedAt(aim to shownRemote)
 
     fun send(move: EntryMove?, view: Steered? = shownRemote, local: UpNext = shownQueue) {
         if (move == null) return
@@ -185,22 +190,26 @@ internal fun QueueList() {
         player.linkedControl(press, paintedPlayer(local, host, snapshot, view))
     }
 
-    fun remoteRowControl(action: String, row: QueueRow.Entry) {
-        val view = shownRemote
+    // A row's press names the aim and the view its place was read from, as its caller took
+    // them: a tap at its finger down (`forPress`), a swipe at its finger down (SwipeAway keeps
+    // the removal it saw then), a menu when it opened, an accessibility action at its moment.
+    fun remoteRowControl(action: String, row: QueueRow.Entry, painted: Pair<PlayerAim, Steered?>) {
+        val (at, view) = painted
         val index = view?.queue?.uids?.indexOf(row.uid) ?: -1
-        if (view != null && index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), aim)
+        if (view != null && index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), at)
         else if (oneHost) ui.graph.phoneLink?.appTransportChanged()
     }
 
-    fun removeRow(row: QueueRow.Entry) {
-        if (steering) remoteRowControl("remove", row) else {
+    fun removeRow(row: QueueRow.Entry, painted: Pair<PlayerAim, Steered?> = aim to shownRemote) {
+        if (steering) remoteRowControl("remove", row, painted) else {
             drag.removeNow(row.key)
             player.remove(row.uid, shownQueue)
         }
     }
 
     fun clear(queued: Boolean) {
-        val captured = if (steering) shownRemote ?: return else null
+        val (at, shown) = pressedRows.forPress()
+        val captured = if (steering) shown ?: return else null
         val expected = captured?.queue ?: if (oneHost) shownQueue else upNext
         val manual = expected.totalQueuedAhead
         val count = manual?.let { if (queued) it else expected.total - it }
@@ -220,7 +229,7 @@ internal fun QueueList() {
                 when {
                     view == null -> ui.toast(ConfirmWords.deviceUnavailable(device))
                     !oneHost && !captured.sameQueueAs(view) -> ui.toast(ConfirmWords.queueChanged())
-                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), aim)
+                    else -> player.linkedControl(PhoneLink.press("clear", JsonPrimitive(queued)), at)
                 }
             }
         }
@@ -257,7 +266,7 @@ internal fun QueueList() {
     val moveDown = stringResource(R.string.move_down)
     val removeWord = stringResource(R.string.remove_from_queue)
     val playNextWord = stringResource(R.string.play_next)
-    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
+    LazyColumn(Modifier.fillMaxSize().aimAtFingerDown(pressedRows), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "title", contentType = "title") {
             androidx.compose.foundation.layout.Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 BasicText(
@@ -293,7 +302,9 @@ internal fun QueueList() {
         }
         item(key = "now-heading", contentType = "heading") { Heading(stringResource(R.string.now_playing)) }
         item(key = "now", contentType = "song") {
-            SongLine(now, current = true, playing = playing, onClick = { player.playPause(nowAim, wasPlaying = playing) }, onMenu = { ui.menu = ui.playerSongMenu(now, nowAim) })
+            Box(Modifier.aimAtFingerDown(pressedNow)) {
+                SongLine(now, current = true, playing = playing, onClick = { player.playPause(pressedNow.forPress(), wasPlaying = playing) }, onMenu = { ui.menu = ui.playerSongMenu(now, nowAim) })
+            }
         }
         item(key = "next-heading", contentType = "heading") {
             // As the rows show it, edits not yet answered included.
@@ -328,7 +339,7 @@ internal fun QueueList() {
                             playing = false,
                             lifted = lifted,
                             onClick = {
-                                if (steering) remoteRowControl("jump", row) else player.jump(row.uid, shownQueue)
+                                if (steering) remoteRowControl("jump", row, pressedRows.forPress()) else player.jump(row.uid, shownQueue)
                             },
                             onMenu = { ui.menu = ui.playerSongMenu(row.song, aim) { removeRow(row) } },
                             handle = Modifier.pointerInput(row.key, drag, shownRemote?.handle) {

@@ -16,9 +16,12 @@ import org.medianexus.music.ui.shell.LocalUi
 
 internal fun paintedPlayer(queue: UpNext, host: HostUi?, snapshot: PhoneLink.Snapshot?, remote: Steered?): PlayerAim {
     if (oneHost) {
-        if (host?.another == true) return PlayerAim.Host(host.transportDevice, remote?.handle)
+        // Painted from core's summary (no Full shown): the press quotes that summary.
+        if (host?.another == true) return PlayerAim.Host(host.transportDevice, remote?.handle,
+            summary = snapshot?.summaryHandle?.takeIf { remote == null })
     } else if (snapshot != null && (snapshot.controlsRemote || snapshot.steering != null)) {
-        return PlayerAim.Steered(snapshot.selectedRow, remote?.handle)
+        return PlayerAim.Steered(snapshot.selectedRow, remote?.handle,
+            summary = snapshot.summaryHandle?.takeIf { remote == null && snapshot.previewSong != null })
     }
     return PlayerAim.Here(queue)
 }
@@ -44,6 +47,24 @@ internal fun paintedListPlayback(): ListPlayback {
         val list = aim.copy(source = from.source.takeIf(String::isNotEmpty), song = from.songId.takeIf(String::isNotEmpty))
         ListPlayback(list, from, player.shuffle.collectAsStateWithLifecycle().value)
     } else {
-        ListPlayback(aim, PlayingFrom(), false)
+        remoteListPlayback(aim, linkSnapshot())
     }
+}
+
+/** C48: the player shown says which list it plays from (core's facts for that peer and
+ *  version): that page offers Pause, the press is aimed at that list, and the page shows the
+ *  host's shuffle as it is (P64 read round, ruling 4). */
+internal fun remoteListPlayback(aim: PlayerAim, snapshot: PhoneLink.Snapshot?): ListPlayback {
+    val list = snapshot?.remoteList ?: return ListPlayback(aim, PlayingFrom(), false)
+    val remote = snapshot.remote?.takeUnless { snapshot.previewSong != null }
+    val playing = snapshot.shownPlaying ?: snapshot.remotePlayWanted ?: remote?.playButtonShowsPause
+        ?: (snapshot.previewSong != null && snapshot.previewPlaying)
+    val aimed = when (aim) {
+        is PlayerAim.Host -> aim.copy(list = list)
+        is PlayerAim.Steered -> aim.copy(list = list)
+        is PlayerAim.Here -> aim
+    }
+    // The host's shuffle is its Full's, for the version painted (none while only core's
+    // summary is painted ahead of it).
+    return ListPlayback(aimed, PlayingFrom(source = list, songId = snapshot.remoteSong ?: list, paused = !playing), remote?.shuffle == true)
 }

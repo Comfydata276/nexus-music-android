@@ -13,6 +13,21 @@ use nexus_core::{
     },
 };
 
+/// A state as a peer sends it. Core keeps one member to itself (the C48 facts), so a test
+/// starts from a read blank state and sets the members it speaks of.
+macro_rules! live_state {
+    ($($field:ident: $value:expr),* $(,)?) => {{
+        let mut state = blank_live_state();
+        $(state.$field = $value;)*
+        state
+    }};
+}
+
+fn blank_live_state() -> LiveState {
+    let blank = br#"{"speaks":2,"at":[0,0],"queue_number":0,"can_set_volume":false,"busy":false,"playing":false,"title":"","artist":"","steering":""}"#;
+    LiveState::read(&Payload::read(blank).unwrap()).unwrap()
+}
+
 const LINE: LineId = LineId { account_generation: 1, line_generation: 1 };
 const SONG: &str = "north";
 const LOADED: u64 = 7;
@@ -143,9 +158,9 @@ fn steer_changed_pause_and_play_retry_once_but_next_only_refreshes() {
         rig.ask(1, LiveAsk::Look(Want::Brief));
         let out = rig.turn(1_000, Event::Tick, player(), &no_command, &|| None);
         let brief = sends(&out).find(|frame| frame.kind == PeerKind::Ask).unwrap();
-        let mut den = LiveState {
+        let mut den = live_state! {
             speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
-            busy: false, playing, title: "North Arcade".into(), artist: "Fable".into(),
+            busy: false, playing: playing, title: "North Arcade".into(), artist: "Fable".into(),
             steering: String::new(), can_set_volume: true, full: None, queue: None,
             can_start: None, intends: None, applied: None,
         };
@@ -310,7 +325,7 @@ fn steer_adopt_waits_for_real_sound_before_answering_changed() {
         let mut rig = Rig::new(None);
         let against = rig.brief(1_000).against;
         let command = Command::Adopt(Adopt {
-            songs: vec![SONG.into()], index: 0, queued: 0, position: 0.0, context: String::new(),
+            songs: vec![SONG.into()], index: 0, queued: 0, position: 0.0, context: String::new(), list: None,
         });
         let nonce = rig.ask(2, LiveAsk::Do { command, against });
         let out = rig.turn(1_050, Event::Ingress, stopped(), &no_command, &|| None);
@@ -354,7 +369,7 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
         let ask = sends(&out).find(|peer| {
             matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Queue), _)))
         }).unwrap();
-        let queue = LiveState {
+        let queue = live_state! {
             speaks: SPEAKS, against: Against { at: At { generation: 1, minute: 0 }, queue_number: 23 },
             busy: false, playing: true, title: "North Arcade".into(), artist: String::new(),
             steering: String::new(), can_set_volume: false, full: None,
@@ -398,7 +413,7 @@ fn steer_pull_waits_for_real_sound_before_sending_moved() {
 fn refused_step_gets_due_read_and_the_batch_ends_each_waiting_key() {
     let mut rig = Rig::new(None);
     let at = |queue_number, generation| Against { at: At { generation, minute: 1 }, queue_number };
-    let mut den = LiveState {
+    let mut den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: at(9, 1), busy: false, playing: true,
         title: "North Arcade".into(), artist: "Fable".into(), steering: String::new(), can_set_volume: true,
         full: None, queue: None, can_start: None, intends: None, applied: None,
@@ -515,7 +530,7 @@ fn an_app_transport_press_advances_the_held_deadline_before_routing() {
     assert_eq!(held.snapshot["host"]["shown"]["held"]["device"], rig.den.device.get());
 
     let device = rig.den.device.get();
-    let queued = rig.turn(10_298, Event::HostControl {
+    let queued = rig.turn(10_298, Event::HostControl { list: None, summary: None,
         view: None, device: Some(device),
         action: ScreenAction::QueueSongs { songs: vec!["east".into(), "west".into()], next: false },
     }, stopped(), &no_command, &|| None);
@@ -523,19 +538,19 @@ fn an_app_transport_press_advances_the_held_deadline_before_routing() {
     let lookup = serde_json::from_value(json!({"host_control": {"device": device, "action": {"check_queue": {"here": false}}}})).unwrap();
     let held_lookup = rig.turn(10_298, lookup, stopped(), &no_command, &|| None);
     assert!(held_lookup.effects.iter().any(|effect| effect["app_transport"] == "held"));
-    let local_lookup = rig.turn(10_298, Event::HostControl {
+    let local_lookup = rig.turn(10_298, Event::HostControl { list: None, summary: None,
         device: None, view: None, action: ScreenAction::CheckQueue { here: true },
     }, stopped(), &no_command, &|| None);
     assert!(local_lookup.effects.iter().any(|effect| effect["app_transport"] == "held"));
     assert!(sends(&queued).all(|frame| !matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
-    let press = || Event::HostControl { view: None, device: Some(device), action: ScreenAction::Transport(Press::Toggle) };
+    let press = || Event::HostControl { list: None, summary: None, view: None, device: Some(device), action: ScreenAction::Transport(Press::Toggle) };
     let before_expiry = rig.turn(10_299, press(), stopped(), &no_command, &|| None);
     let at_expiry = rig.turn(10_300, press(), stopped(), &no_command, &|| None);
     assert!(at_expiry.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED),
         "the old host's press is refused at the original deadline");
     assert!(before_expiry.effects.iter().any(|e| e["app_transport"] == "held"));
     assert!(!sends(&at_expiry).any(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
-    let local_after_expiry = rig.turn(10_300, Event::HostControl {
+    let local_after_expiry = rig.turn(10_300, Event::HostControl { list: None, summary: None,
         device: None, view: None, action: ScreenAction::CheckQueue { here: true },
     }, stopped(), &no_command, &|| None);
     assert!(local_after_expiry.effects.iter().any(|effect| effect["app_transport"] == "queue_lookup"));
@@ -547,7 +562,7 @@ fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
 
     let mut rig = Rig::new(Some(7));
     rig.ask(1, LiveAsk::Look(Want::Brief));
-    let mut den = LiveState {
+    let mut den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
         busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
         steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full), queue: None,
@@ -575,7 +590,7 @@ fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
     rig.dispatch(PeerKind::Answer, second.nonce, second.number, den.payload().unwrap());
 
     let device = Some(rig.den.device.get());
-    let stale = rig.turn(5_325, Event::HostControl { view: Some(old), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
+    let stale = rig.turn(5_325, Event::HostControl { list: None, summary: None, view: Some(old), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
         stopped(), &no_command, &|| None);
     assert!(stale.effects.iter().any(|e| e["say"] == words::STEERING_VIEW_CHANGED));
     assert!(sends(&stale).all(|f| !matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { .. }, _)))));
@@ -584,7 +599,7 @@ fn a_host_seek_uses_only_the_song_on_the_captured_rail() {
     let permitted = rig.turn(5_340, lookup, stopped(), &no_command, &|| None);
     assert!(permitted.effects.iter().any(|effect| effect["app_transport"] == "queue_lookup"));
     assert!(sends(&permitted).all(|f| !matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { .. }, _)))));
-    let seek = rig.turn(5_350, Event::HostControl { view: Some(current), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
+    let seek = rig.turn(5_350, Event::HostControl { list: None, summary: None, view: Some(current), device, action: ScreenAction::Transport(Press::Seek(45.0)) },
         stopped(), &no_command, &|| None);
     assert!(sends(&seek).any(|f| matches!(LiveAsk::read(&f.payload),
         Some((LiveAsk::Do { command: Command::Seek { to: 45.0 }, .. }, _)))));
@@ -595,7 +610,7 @@ fn volume_rig() -> (Rig, u64, LiveState, ToPeer) {
     rig.ask(1, LiveAsk::Look(Want::Brief));
     let opened = rig.turn(1_000, Event::Tick, stopped(), &no_command, &|| None);
     let brief = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Brief), _)))).unwrap();
-    let mut den = LiveState {
+    let mut den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
         busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
         steering: String::new(), can_set_volume: true, full: None, queue: None,
@@ -861,7 +876,7 @@ fn painted_den() -> (Rig, LiveState, Output) {
     let mut rig = Rig::new(Some(7));
     let opened = den_hosts(&mut rig, 200);
     let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
-    let den = LiveState {
+    let den = live_state! {
         speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
         busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
         steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full),
@@ -878,7 +893,7 @@ fn taking_a_replaced_offer_cannot_start_the_new_offers_music() {
     let row = painted.snapshot["selected_row"].as_u64().unwrap();
 
     let play = |rig: &mut Rig, at, song: &str| {
-        let out = rig.turn(at, Event::Play { row, songs: vec![song.into()], start: 0, context: "Library".into() },
+        let out = rig.turn(at, Event::Play { list: None, row, songs: vec![song.into()], start: 0, context: "Library".into() },
             stopped(), &no_command, &|| None);
         let sent = sends(&out).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::PlayThis(_), .. }, _))))
             .unwrap_or_else(|| panic!("expected the remote Play for {song}: {:?}", out.effects));
@@ -925,14 +940,14 @@ fn taking_music_here_cannot_ask_a_host_named_after_the_paint() {
         line: LINE,
         word: line::Word { n: 2, device: Some(annex), act: Act::new(78), away: false, car: false, seen: 0 },
     }));
-    let taken = rig.turn(250, Event::HostControl {
+    let taken = rig.turn(250, Event::HostControl { list: None, summary: None,
         device: Some(rig.den.device.get()), view: None, action: ScreenAction::TakeHere,
     }, stopped(), &no_command, &|| None);
     assert_eq!(taken.snapshot["host"]["shown"]["there"]["device"], annex.get());
     assert!(!rig.phone.device.play_here_pending(), "no pull may queue against Annex");
     assert!(taken.effects.iter().any(|effect| effect["say"] == words::STEERING_VIEW_CHANGED));
 
-    rig.turn(275, Event::HostControl { device: Some(annex.get()), view: None, action: ScreenAction::TakeHere },
+    rig.turn(275, Event::HostControl { list: None, summary: None, device: Some(annex.get()), view: None, action: ScreenAction::TakeHere },
         stopped(), &no_command, &|| None);
     assert!(rig.phone.device.play_here_pending(), "an aimed take still queues for its host");
 }
@@ -962,7 +977,7 @@ fn the_collection_lookup_can_start_while_the_same_hosts_full_is_refreshing() {
     let row = painted.snapshot["selected_row"].as_u64().unwrap();
     let view = painted.snapshot["remote"]["handle"].as_u64().unwrap();
     let device = Some(rig.den.device.get());
-    let command = rig.turn(600, Event::Play { row, songs: vec!["aster".into()], start: 0, context: "Library".into() },
+    let command = rig.turn(600, Event::Play { list: None, row, songs: vec!["aster".into()], start: 0, context: "Library".into() },
         stopped(), &no_command, &|| None);
     let play = sends(&command).find(|frame| matches!(LiveAsk::read(&frame.payload),
         Some((LiveAsk::Do { command: Command::PlayThis(_), .. }, _)))).unwrap();
@@ -971,16 +986,818 @@ fn the_collection_lookup_can_start_while_the_same_hosts_full_is_refreshing() {
     let refresh = sends(&refused).find(|frame| matches!(LiveAsk::read(&frame.payload),
         Some((LiveAsk::Look(Want::Full), _)))).unwrap();
 
-    let check = rig.turn(700, Event::HostControl { device, view: Some(view), action: ScreenAction::CheckQueue { here: false } },
+    let check = rig.turn(700, Event::HostControl { list: None, summary: None, device, view: Some(view), action: ScreenAction::CheckQueue { here: false } },
         stopped(), &no_command, &|| None);
     assert!(check.effects.iter().any(|effect| effect["app_transport"] == "queue_lookup"),
         "the same host can be checked without fresh playback evidence: {:?}", check.effects);
     assert!(sends(&check).all(|frame| !matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
 
     rig.dispatch(PeerKind::Answer, refresh.nonce, refresh.number, den.payload().unwrap());
-    let add = rig.turn(750, Event::HostControl {
+    let add = rig.turn(750, Event::HostControl { list: None, summary: None,
         device, view: Some(view), action: ScreenAction::QueueSongs { songs: vec!["willow".into()], next: false },
     }, stopped(), &no_command, &|| None);
     assert!(sends(&add).any(|frame| matches!(LiveAsk::read(&frame.payload),
         Some((LiveAsk::Do { command: Command::Add { ids, next: false }, .. }, _)) if ids.as_slice() == ["willow"])));
+}
+
+// ---- C48: the phone as the player shown (P64 Part A) ---------------------------------------
+
+/// A playing album entry with the C48 facts the adapter reports.
+fn with_facts(mut player: PlayerState, sound: &str, position_ms: Option<u32>) -> PlayerState {
+    player.song = Some(SONG.into());
+    player.sound = Some(serde_json::from_value(json!({"status": sound, "position_ms": position_ms})).unwrap());
+    player.list = "album:al-north".into();
+    player.muted = Some(true);
+    player
+}
+
+/// A numbered Full look as a C48 controller sends its first one (the page's probes).
+fn offered_look(rig: &Rig, id: u8, offer: u64) -> Nonce {
+    let speaks = rig.phone.device.mode().speaks();
+    let nonce = Nonce::from_bytes([id; 16]);
+    let payload = Payload::read(json!({"applied_v1": offer, "speaks": speaks, "t": "look", "want": "full"}).to_string().as_bytes()).unwrap();
+    rig.dispatch(PeerKind::Ask, nonce, RequestId::new(id.into()), payload);
+    nonce
+}
+
+fn applied(payload: &Payload) -> Value {
+    let value: Value = serde_json::from_slice(payload.bytes()).unwrap();
+    value.get("state").unwrap_or(&value).get("applied").cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn a_c48_controllers_first_full_carries_the_phones_song_sound_list_and_mute() {
+    for (one_host, offer) in [(None, 119), (Some(7), 102)] {
+        let mut rig = Rig::new(one_host);
+        let playing = || with_facts(state(LOADED, 12.0, true, true, true), "playing", Some(12_000));
+        let nonce = offered_look(&rig, 1, offer);
+        let out = rig.turn(1_000, Event::Ingress, playing(), &no_command, &|| Some(playing()));
+        let extra = applied(&answer(&out, nonce).expect("the Full is answered"));
+        assert_eq!(extra["mask"].as_u64().unwrap() & 102, 102, "{one_host:?}: {extra}");
+        assert_eq!(extra["song"], SONG, "{one_host:?}");
+        assert_eq!(extra["sound"], "playing", "{one_host:?}");
+        assert_eq!(extra["position_ms"], 12_000, "{one_host:?}");
+        assert_eq!(extra["list"], json!({"kind": "album", "id": "al-north"}), "{one_host:?}");
+        assert_eq!(extra["muted"], true, "{one_host:?}");
+        assert!(extra["state_sample"].as_u64().is_some(), "{one_host:?}");
+    }
+}
+
+#[test]
+fn a_released_controllers_full_is_answered_without_any_of_the_new_facts() {
+    for one_host in [None, Some(7)] {
+        let mut rig = Rig::new(one_host);
+        let nonce = rig.ask(1, LiveAsk::Look(Want::Full));
+        let player = || with_facts(state(LOADED, 12.0, true, true, true), "playing", Some(12_000));
+        let out = rig.turn(1_000, Event::Ingress, player(), &no_command, &|| Some(player()));
+        let payload = answer(&out, nonce).expect("the Full is answered");
+        let text = std::str::from_utf8(payload.bytes()).unwrap();
+        for member in ["state_sample", "\"song\"", "\"sound\"", "\"list\"", "\"muted\"", "sound_notice"] {
+            assert!(!text.contains(member), "{one_host:?}: {member} in {text}");
+        }
+    }
+}
+
+#[test]
+fn a_change_of_sound_is_told_once_to_a_confirmed_peer_and_never_to_a_released_one() {
+    for (one_host, offer) in [(None, 119), (Some(7), 102)] {
+        let mut rig = Rig::new(one_host);
+        let at = |sound: &str| with_facts(state(LOADED, 0.0, true, false, true), sound, None);
+        offered_look(&rig, 1, offer);
+        rig.turn(1_000, Event::Ingress, at("starting"), &no_command, &|| Some(at("starting")));
+        let out = rig.turn(1_400, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+        let notices: Vec<_> = sends(&out).filter(|peer| peer.kind == PeerKind::State).map(|peer| applied(&peer.payload)).collect();
+        assert_eq!(notices.len(), 1, "{one_host:?}: {notices:?}");
+        assert_eq!(notices[0]["sound_notice"], true);
+        assert_eq!(notices[0]["sound"], "buffering");
+        // The same status again is no news.
+        let out = rig.turn(2_600, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+        assert!(sends(&out).all(|peer| applied(&peer.payload).get("sound_notice").is_none()), "{one_host:?}");
+
+        // A peer that never offered the bit hears nothing of it.
+        let mut released = Rig::new(one_host);
+        released.ask(1, LiveAsk::Look(Want::Full));
+        released.turn(1_000, Event::Ingress, at("starting"), &no_command, &|| Some(at("starting")));
+        let out = released.turn(1_400, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+        assert!(sends(&out).all(|peer| applied(&peer.payload).get("sound_notice").is_none()), "{one_host:?}");
+    }
+}
+
+#[test]
+fn a_held_back_sound_notice_wakes_the_phone_when_it_may_go() {
+    let mut rig = Rig::new(None);
+    let at = |sound: &str| with_facts(state(LOADED, 0.0, true, false, true), sound, None);
+    offered_look(&rig, 1, 119);
+    rig.turn(1_000, Event::Ingress, at("starting"), &no_command, &|| Some(at("starting")));
+    let out = rig.turn(1_100, Event::Tick, at("buffering"), &no_command, &|| Some(at("buffering")));
+    assert_eq!(sends(&out).filter(|peer| applied(&peer.payload).get("sound_notice").is_some()).count(), 1);
+    // Within the second: held back, and the phone is woken for it.
+    let out = rig.turn(1_300, Event::Tick, at("stalled"), &no_command, &|| Some(at("stalled")));
+    assert!(sends(&out).all(|peer| applied(&peer.payload).get("sound_notice").is_none()));
+    let wake = out.next_ms.expect("a wake");
+    assert!(wake <= 2_310, "{wake}");
+    let out = rig.turn(wake.max(2_100), Event::Tick, at("stalled"), &no_command, &|| Some(at("stalled")));
+    let notices: Vec<_> = sends(&out).map(|peer| applied(&peer.payload)).filter(|extra| extra.get("sound_notice").is_some()).collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["sound"], "stalled");
+}
+
+#[test]
+fn a_peers_start_hands_its_list_to_the_lookup_and_the_player_but_a_give_never_does() {
+    let list = Some(SourceList::Playlist { id: "pl-evening".into() });
+    let start = Adopt { songs: vec![SONG.into()], index: 0, queued: 0, position: 0.0, context: String::new(), list: list.clone() };
+    for command in [Command::Adopt(start.clone()), Command::PlayThis(start.clone())] {
+        assert_eq!(start_list(&command).as_deref(), Some("playlist:pl-evening"));
+        let input = apply_input(&command, &Ready::Nothing, Who::Elsewhere, 3, false, false, None);
+        assert_eq!(input["list"], "playlist:pl-evening");
+        // The command itself crosses as it always has.
+        assert!(input["command"]["with"].get("list").is_none(), "{input}");
+    }
+    let plain = Adopt { list: None, ..start.clone() };
+    assert!(apply_input(&Command::Adopt(plain), &Ready::Nothing, Who::Elsewhere, 3, false, false, None).get("list").is_none());
+    assert!(start_list(&Command::AdoptPaused(start)).is_none());
+}
+
+#[test]
+fn a_confirmed_peers_start_with_a_list_reaches_the_lookup_with_it() {
+    let mut rig = Rig::new(None);
+    let at = || with_facts(stopped(), "paused", None);
+    offered_look(&rig, 1, 119);
+    let out = rig.turn(1_000, Event::Ingress, at(), &no_command, &|| Some(at()));
+    assert!(out.effects.iter().all(|effect| effect.get("work").is_none()));
+    let against = LiveState::read(&answer(&out, Nonce::from_bytes([1; 16])).unwrap()).unwrap().against;
+    let nonce = Nonce::from_bytes([2; 16]);
+    let ask = json!({"t": "do", "do": "adopt", "speaks": SPEAKS, "at": [against.at.generation, against.at.minute],
+        "queue_number": against.queue_number,
+        "with": {"songs": [SONG], "index": 0, "queued": 0, "position": 0.0, "context": "Evening", "list": {"kind": "album", "id": "al-north"}}});
+    rig.dispatch(PeerKind::Ask, nonce, RequestId::new(2), Payload::read(ask.to_string().as_bytes()).unwrap());
+    let out = rig.turn(1_050, Event::Ingress, at(), &no_command, &|| Some(at()));
+    let work = out.effects.iter().find_map(|effect| effect.get("work")).expect("a lookup");
+    assert_eq!(work["list"], "album:al-north", "{work}");
+
+    // From a peer that never confirmed it, the same start carries none.
+    let mut released = Rig::new(None);
+    let against = released.brief(1_000).against;
+    let ask = json!({"t": "do", "do": "adopt", "speaks": SPEAKS, "at": [against.at.generation, against.at.minute],
+        "queue_number": against.queue_number,
+        "with": {"songs": [SONG], "index": 0, "queued": 0, "position": 0.0, "context": "Evening", "list": {"kind": "album", "id": "al-north"}}});
+    released.dispatch(PeerKind::Ask, nonce, RequestId::new(2), Payload::read(ask.to_string().as_bytes()).unwrap());
+    let out = released.turn(1_050, Event::Ingress, stopped(), &no_command, &|| Some(stopped()));
+    let work = out.effects.iter().find_map(|effect| effect.get("work")).expect("a lookup");
+    assert!(work.get("list").is_none(), "{work}");
+}
+
+// ---- P64 audit round ---------------------------------------------------------------------------
+
+/// MUST 1: the preview of a pushed state comes only from a push core takes as ordinary. A
+/// sound notice for a newer song, from a player that confirmed no song bit, is dropped by
+/// core, so it must not be painted ahead either.
+#[test]
+fn a_sound_notice_core_drops_is_never_painted_as_a_preview() {
+    for notice in [true, false] {
+        let (mut rig, _row, den, offer) = volume_rig();
+        confirm_volume(&mut rig, &den, &offer);
+        let before = rig.turn(1_100, Event::Tick, stopped(), &no_command, &|| None);
+        assert!(before.snapshot["remote_preview"].is_null());
+        let mut push = den.clone();
+        push.full = None;
+        push.against.at.generation += 1;
+        push.title = "South Pier".into();
+        let mut applied = json!({"state_sample": 2, "song": "song-200", "sound": "playing", "position_ms": 0});
+        if notice {
+            applied["sound_notice"] = true.into();
+        }
+        rig.dispatch(PeerKind::State, Nonce::from_bytes([9; 16]), None, measured(&push, applied));
+        let after = rig.turn(1_125, Event::Ingress, stopped(), &no_command, &|| None);
+        if notice {
+            assert!(after.snapshot["remote_preview"].is_null(), "{}", after.snapshot["remote_preview"]);
+            assert_eq!(after.snapshot["remote"]["view"], before.snapshot["remote"]["view"]);
+            assert_eq!(after.snapshot["remote"]["handle"], before.snapshot["remote"]["handle"]);
+        } else {
+            assert_eq!(after.snapshot["remote_preview"]["title"], "South Pier", "the control: an ordinary push previews");
+        }
+    }
+}
+
+/// MUST 4: a player captured under one account is told only on that account's line. The
+/// app took the player for account 1; before the turn ran, account 2 signed in on the same
+/// machine and its Ready and a C48 peer's Full arrived. That Full gets no song, list or title
+/// of account 1's queue. The control: a player captured under account 2 is told.
+#[test]
+fn a_player_captured_under_one_account_is_never_told_on_the_next_accounts_line() {
+    for (one_host, offer) in [(Some(7), 102), (None, 119)] {
+        for captured in [1, 2] {
+            let mut rig = Rig::new(one_host);
+            let player = || {
+                let mut player = with_facts(state(LOADED, 12.0, true, true, true), "playing", Some(12_000));
+                player.account = Some(1);
+                player
+            };
+            rig.turn(500, Event::Ingress, player(), &no_command, &|| Some(player()));
+            let next = LineId { account_generation: 2, line_generation: 1 };
+            let place = |id, name, kind| line::Place {
+                place: PlaceId::from_bytes([id; 16]), device: DeviceId::new(u64::from(id)).unwrap(),
+                name: Name::new(name).unwrap(), kind, speaks: Speaks::new(1, 1).unwrap(),
+            };
+            test_push_ingress(rig.machine, Ingress::Ready { line: next, ready: line::Ready {
+                place: PlaceId::from_bytes([1; 16]),
+                places: PlaceList::new(vec![place(1, "Phone", DeviceKind::Phone), rig.den.clone()]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            } });
+            let speaks = rig.phone.device.mode().speaks();
+            let nonce = Nonce::from_bytes([3; 16]);
+            let payload = Payload::read(json!({"applied_v1": offer, "speaks": speaks, "t": "look", "want": "full"}).to_string().as_bytes()).unwrap();
+            test_dispatch(rig.machine, LivePeer { line: next, place: rig.den.place, device: rig.den.device }, &FromPeer {
+                from: rig.den.place, device: rig.den.device, kind: PeerKind::Ask, nonce, number: RequestId::new(3), payload,
+            });
+            let stamped = || {
+                let mut player = player();
+                player.account = Some(captured);
+                player
+            };
+            let out = rig.turn(1_000, Event::Ingress, stamped(), &no_command, &|| Some(stamped()));
+            let Some(payload) = answer(&out, nonce) else {
+                assert_eq!(captured, 1, "{one_host:?}: the next account's own player is answered");
+                continue;
+            };
+            let text = std::str::from_utf8(payload.bytes()).unwrap();
+            if captured == 1 {
+                for member in [SONG, "al-north", "North Arcade"] {
+                    assert!(!text.contains(member), "{one_host:?}: {member} told on the next account's line: {text}");
+                }
+            } else {
+                assert_eq!(applied(&payload)["song"], SONG, "{one_host:?}: {text}");
+            }
+        }
+    }
+}
+
+// ---- C48: the phone showing another player (P64 Part B) --------------------------------------
+
+/// The applied members a C48 Windows copy sends with its state.
+fn facts(sample: u64, sound: &str, list: &str) -> Value {
+    json!({"mask": 119, "sample": sample, "state_sample": sample, "song": "song-184", "sound": sound,
+        "position_ms": 1_000, "list": {"kind": "album", "id": list}, "muted": true})
+}
+
+fn body(payload: &Payload) -> Value {
+    serde_json::from_slice(payload.bytes()).unwrap()
+}
+
+/// Den steered, its first Full answered with these applied members.
+fn steered_den(applied: Value) -> (Rig, u64, Output) {
+    let (mut rig, row, den, offer) = volume_rig();
+    assert_eq!(body(&offer.payload)["applied_v1"], 119);
+    rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, measured(&den, applied));
+    let out = rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
+    (rig, row, out)
+}
+
+fn selected_row(out: &Output, row: u64) -> Value {
+    out.snapshot["rows"].as_array().unwrap().iter().find(|r| r["handle"] == row).cloned().unwrap()
+}
+
+#[test]
+fn a_steered_players_sound_and_list_are_painted_and_its_clock_stands_while_buffering() {
+    let (mut rig, row, out) = steered_den(facts(1, "buffering", "al-north"));
+    let snapshot = &out.snapshot;
+    assert_eq!(snapshot["remote_facts"]["words"], "Buffering…", "{snapshot}");
+    assert_eq!(snapshot["remote_facts"]["sound"], "buffering");
+    assert_eq!(snapshot["remote_facts"]["list"], "album:al-north");
+    assert_eq!(snapshot["remote_facts"]["song"], "song-184");
+    assert_eq!(snapshot["remote_facts"]["muted"], true);
+    assert_eq!(snapshot["remote_facts"]["play_wanted"], true);
+    // The words come before an owed Full or other steering status.
+    assert_eq!(snapshot["steering_status"], "Buffering…");
+    assert_eq!(snapshot["remote"]["play_wanted"], true);
+    assert_eq!(snapshot["remote"]["sounding"], false);
+    assert_eq!(selected_row(&out, row)["row"]["about"], "Buffering… · North Arcade");
+    let later = rig.turn(4_075, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(later.snapshot["remote"]["position_ms"], snapshot["remote"]["position_ms"], "the clock stands still");
+    assert_eq!(snapshot["remote"]["position_ms"], 1_000);
+}
+
+#[test]
+fn a_playing_steered_player_says_nothing_extra_and_its_clock_runs() {
+    let (mut rig, row, out) = steered_den(facts(1, "playing", "al-north"));
+    assert_eq!(out.snapshot["remote_facts"]["words"], "");
+    assert_eq!(out.snapshot["remote"]["sounding"], true);
+    assert!(!selected_row(&out, row)["row"]["about"].as_str().unwrap_or_default().contains('…'));
+    let first = out.snapshot["remote"]["position_ms"].as_u64().unwrap();
+    let later = rig.turn(3_075, Event::Tick, stopped(), &no_command, &|| None);
+    assert!(later.snapshot["remote"]["position_ms"].as_u64().unwrap() >= first + 1_900, "{first} {}", later.snapshot["remote"]);
+}
+
+#[test]
+fn a_released_steered_player_paints_no_facts_even_with_members_it_was_not_asked_for() {
+    let mut applied = facts(1, "stalled", "al-north");
+    applied["mask"] = 17.into();
+    let (_rig, row, out) = steered_den(applied);
+    let snapshot = &out.snapshot;
+    assert!(snapshot["remote_facts"]["sound"].is_null(), "{snapshot}");
+    assert!(snapshot["remote_facts"]["list"].is_null(), "{snapshot}");
+    assert!(snapshot["remote_facts"]["muted"].is_null(), "{snapshot}");
+    assert_eq!(snapshot["remote_facts"]["words"], "");
+    assert_ne!(snapshot["steering_status"], "Playback stalled");
+    assert!(snapshot["remote"].get("play_wanted").is_none(), "{}", snapshot["remote"]);
+    assert!(!selected_row(&out, row)["row"]["about"].as_str().unwrap_or_default().contains("stalled"));
+}
+
+#[test]
+fn a_page_pause_for_the_list_playing_there_is_sent_and_a_lapsed_one_comes_back_to_the_page() {
+    let (mut rig, row, out) = steered_den(facts(1, "playing", "al-north"));
+    let view = out.snapshot["remote"]["handle"].as_u64().unwrap();
+    let press = |list: &str| serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "view": view, "action": {"transport": {"play": false}}, "list": list,
+    }})).unwrap();
+    let asks = |out: &Output| sends(out).map(|frame| body(&frame.payload)).filter(|ask| ask["t"] == "do").count();
+    let lapsed = rig.turn(1_100, press("album:al-south"), stopped(), &no_command, &|| None);
+    assert!(lapsed.effects.iter().any(|effect| effect["app_transport"] == "list_lapsed"), "{:?}", lapsed.effects);
+    assert_eq!(asks(&lapsed), 0);
+    let sent = rig.turn(1_125, press("album:al-north"), stopped(), &no_command, &|| None);
+    assert!(sent.effects.iter().all(|effect| effect["app_transport"] != "list_lapsed"));
+    assert_eq!(asks(&sent), 1);
+}
+
+#[test]
+fn a_start_from_a_page_carries_its_list_only_to_a_player_that_confirmed_it() {
+    for (mask, carried) in [(119, true), (17, false)] {
+        let mut applied = facts(1, "paused", "al-north");
+        applied["mask"] = mask.into();
+        let (mut rig, row, _) = steered_den(applied);
+        let play = serde_json::from_value::<Event>(json!({"play": {
+            "row": row, "songs": [SONG], "start": 0, "context": "North", "list": "album:al-north",
+        }})).unwrap();
+        let out = rig.turn(1_100, play, stopped(), &no_command, &|| None);
+        let ask = sends(&out).map(|frame| body(&frame.payload)).find(|ask| ask["t"] == "do").expect("a start");
+        assert_eq!(ask["with"].get("list").is_some(), carried, "{mask}: {ask}");
+        if carried {
+            assert_eq!(ask["with"]["list"], json!({"kind": "album", "id": "al-north"}));
+        }
+    }
+}
+
+fn followed_den(applied: Value) -> (Rig, Output) {
+    let mut rig = Rig::new(Some(7));
+    let opened = den_hosts(&mut rig, 200);
+    let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    assert_eq!(body(&full.payload)["applied_v1"], 102);
+    let den = live_state! {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+        busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
+        steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full),
+        queue: None, can_start: None, intends: None, applied: None,
+    };
+    rig.dispatch(PeerKind::Answer, full.nonce, full.number, measured(&den, applied));
+    let painted = rig.turn(225, Event::Ingress, stopped(), &no_command, &|| None);
+    (rig, painted)
+}
+
+#[test]
+fn a_followed_hosts_sound_is_said_with_its_name_and_a_held_host_keeps_its_own_words() {
+    let mut applied = facts(1, "starting", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    let host = &out.snapshot["host"];
+    assert_eq!(host["sound_words"], "Starting…", "{host}");
+    assert_eq!(host["line"], "Den \u{b7} Starting…");
+    assert_eq!(host["playing_on"]["about"], "Starting…");
+    assert_eq!(out.snapshot["remote_facts"]["list"], "album:al-north");
+    // A page's Pause painted for another device has lapsed; painted for the host, it goes.
+    let view = out.snapshot["remote"]["handle"].as_u64();
+    let press = |device: u64| serde_json::from_value::<Event>(json!({"host_control": {
+        "device": device, "view": view, "action": {"transport": {"play": false}}, "list": "album:al-north",
+    }})).unwrap();
+    let elsewhere = rig.turn(250, press(3), stopped(), &no_command, &|| None);
+    assert!(elsewhere.effects.iter().any(|effect| effect["app_transport"] == "list_lapsed"), "{:?}", elsewhere.effects);
+    let here = rig.turn(260, press(rig.den.device.get()), stopped(), &no_command, &|| None);
+    assert!(here.effects.iter().all(|effect| effect["app_transport"] != "list_lapsed"), "{:?}", here.effects);
+
+    assert!(crate::client::link_socket_lost(rig.machine, LINE, 300));
+    test_push_ingress(rig.machine, Ingress::Cancel { line: LINE });
+    let held = rig.turn(800, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(held.snapshot["host"]["shown"]["held"]["device"], rig.den.device.get());
+    assert_eq!(held.snapshot["host"]["sound_words"], "");
+    assert!(!held.snapshot["host"]["line"].as_str().unwrap_or_default().contains("Starting"));
+    assert!(held.snapshot["remote_facts"].is_null(), "{}", held.snapshot["remote_facts"]);
+}
+
+#[test]
+fn a_one_host_start_from_a_page_carries_its_list_as_play_this() {
+    let mut applied = facts(1, "playing", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    let row = out.snapshot["selected_row"].as_u64().expect("the followed host's row");
+    let play = serde_json::from_value::<Event>(json!({"play": {
+        "row": row, "songs": [SONG], "start": 0, "context": "North", "list": "album:al-north",
+    }})).unwrap();
+    let started = rig.turn(400, play, stopped(), &no_command, &|| None);
+    let sent = sends(&started).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::PlayThis(_), .. }, _))))
+        .unwrap_or_else(|| panic!("expected play_this: {:?}", started.effects));
+    assert_eq!(body(&sent.payload)["with"]["list"], json!({"kind": "album", "id": "al-north"}), "{}", body(&sent.payload));
+}
+
+// ---- P64 read round: what core says is current, and a waiting press, are what is painted ----
+
+/// Den's state for its next song B ("Harbour Road"), a newer player version than Full A's.
+fn harbour(rig: &Rig) -> LiveState {
+    live_state! {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 2, minute: 1 }, queue_number: 10 },
+        busy: false, playing: true, title: "Harbour Road".into(), artist: "Fable".into(),
+        steering: String::new(), can_set_volume: true, full: None, queue: None,
+        can_start: None, intends: None, applied: None,
+    }
+}
+
+fn harbour_facts(notice: bool) -> Value {
+    let mut applied = json!({"mask": 119, "sample": 2, "state_sample": 2, "song": "song-201", "sound": "starting",
+        "position_ms": 0, "list": {"kind": "album", "id": "al-harbour"}, "muted": false});
+    if notice {
+        applied["sound_notice"] = true.into();
+    }
+    applied
+}
+
+/// Ruling 2, transition first (core's own order in `player_facts_tests`): with Full A still in
+/// place, a sound notice for B, or an ordinary Brief for B, moves core's display on. The players
+/// paint B, its cover's song and Starting at once, with the actions that need a Full fenced.
+#[test]
+fn a_notice_or_brief_for_the_next_song_is_painted_before_its_full() {
+    for notice in [true, false] {
+        let (mut rig, row, before) = steered_den(facts(1, "playing", "al-north"));
+        assert_eq!(before.snapshot["remote"]["view"]["player"]["full"]["now"]["title"], "North Arcade");
+        assert!(before.snapshot["remote_preview"].is_null());
+        let b = harbour(&rig);
+        rig.dispatch(PeerKind::State, Nonce::from_bytes([61; 16]), None, measured(&b, harbour_facts(notice)));
+        let out = rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None);
+        let snapshot = &out.snapshot;
+        assert_eq!(snapshot["remote_preview"]["title"], "Harbour Road", "notice {notice}: {snapshot}");
+        assert_eq!(snapshot["remote_preview"]["artist"], "Fable");
+        assert_eq!(snapshot["remote_facts"]["song"], "song-201", "notice {notice}: the cover is B's");
+        assert_eq!(snapshot["remote_facts"]["words"], "Starting…", "notice {notice}");
+        assert_eq!(snapshot["remote_summary"]["playing"], true);
+        assert_eq!(selected_row(&out, row)["row"]["about"], "Starting… · Harbour Road");
+        // B's Full has not come: nothing of B is drawn from a Full, so the row and queue actions
+        // that need one stay fenced (a notice leaves A's Full in place; a Brief leaves none).
+        let full = &snapshot["remote"]["view"]["player"]["full"]["now"]["title"];
+        assert!(full.is_null() || full == "North Arcade", "notice {notice}: {}", snapshot["remote"]);
+    }
+}
+
+/// The same in one-host mode, and a Pause pressed on that painting goes to core's
+/// summary-bound entry rather than being refused for want of a Full.
+#[test]
+fn a_followed_hosts_next_song_is_painted_before_its_full_and_its_pause_is_taken() {
+    let mut applied = facts(1, "playing", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, before) = followed_den(applied);
+    assert_eq!(before.snapshot["remote_preview"]["title"], "North Arcade", "core's summary of A");
+    let b = harbour(&rig);
+    let mut notice = harbour_facts(true);
+    notice["mask"] = 102.into();
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([62; 16]), None, measured(&b, notice));
+    let out = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(out.snapshot["remote_preview"]["title"], "Harbour Road", "{}", out.snapshot);
+    assert_eq!(out.snapshot["host"]["sound_words"], "Starting…");
+    let pause = serde_json::from_value::<Event>(json!({"host_control": {
+        "device": rig.den.device.get(), "action": {"transport": {"play": false}},
+        "summary": out.snapshot["remote_summary"]["handle"],
+    }})).unwrap();
+    let pressed = rig.turn(320, pause, stopped(), &no_command, &|| None);
+    assert!(pressed.effects.iter().all(|effect| effect["say"] != words::STEERING_VIEW_CHANGED), "{:?}", pressed.effects);
+}
+
+/// Ruling 3: while a press waits for its answer, its projection and waiting look win over
+/// sound words measured before it, on the players, the Devices row and Connect; after the
+/// answer, newer readings are painted again. A press staged behind it is the same.
+#[test]
+fn a_waiting_press_is_shown_over_sound_measured_before_it_until_its_answer() {
+    let (mut rig, row, before) = steered_den(facts(1, "buffering", "al-north"));
+    assert_eq!(before.snapshot["remote_facts"]["words"], "Buffering…");
+    let view = before.snapshot["remote"]["handle"].as_u64().unwrap();
+    let press = |play: bool| serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "view": view, "action": {"transport": {"play": play}},
+    }})).unwrap();
+    let waiting = |out: &Output, playing: bool| {
+        let snapshot = &out.snapshot;
+        assert_eq!(snapshot["remote"]["view"]["pending"], true, "{snapshot}");
+        assert_eq!(snapshot["remote"]["view"]["player"]["playing"], playing, "the projection");
+        assert!(snapshot["remote"].get("play_wanted").is_none(), "{}", snapshot["remote"]);
+        assert!(snapshot["remote_facts"]["play_wanted"].is_null());
+        assert_eq!(snapshot["remote_facts"]["words"], "");
+        assert_eq!(snapshot["steering_status"], "");
+        let about = selected_row(out, row)["row"]["about"].clone();
+        assert_eq!(about, if playing { "Playing North Arcade" } else { "Paused on North Arcade" }, "the row says the press");
+    };
+    let paused = rig.turn(1_100, press(false), stopped(), &no_command, &|| None);
+    let ask = sends(&paused).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))))
+        .expect("the Pause is sent");
+    waiting(&paused, false);
+    waiting(&rig.turn(1_400, Event::Tick, stopped(), &no_command, &|| None), false);
+    // A Play pressed behind it is staged; its own projection is shown, still over the words.
+    let played = rig.turn(1_450, press(true), stopped(), &no_command, &|| None);
+    waiting(&played, true);
+    rig.dispatch(PeerKind::Answer, ask.nonce, ask.number, LiveAnswer::Changed.payload().unwrap());
+    // The Pause's answer owes a Full; the staged Play goes once it is in, and is answered too.
+    let answered = rig.turn(1_600, Event::Ingress, stopped(), &no_command, &|| None);
+    let look = sends(&answered).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("the owed Full: {:?}", answered.effects));
+    let mut den = harbour(&rig);
+    den.against = Against { at: At { generation: 1, minute: 2 }, queue_number: 9 };
+    (den.title, den.playing) = ("North Arcade".into(), false);
+    den.full = Some(Full { volume: 0.8, ..state(9, 1.0, false, false, false).full });
+    rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&den, facts(2, "paused", "al-north")));
+    let full_in = rig.turn(1_650, Event::Ingress, stopped(), &no_command, &|| None);
+    let after = rig.turn(1_700, Event::Tick, stopped(), &no_command, &|| None);
+    let staged: Vec<_> = sends(&played).chain(sends(&answered)).chain(sends(&full_in)).chain(sends(&after))
+        .filter(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { command: Command::Play, .. }, _)))).collect();
+    assert_eq!(staged.len(), 1, "{:?} {:?}", full_in.effects, after.effects);
+    rig.dispatch(PeerKind::Answer, staged[0].nonce, staged[0].number, LiveAnswer::Changed.payload().unwrap());
+    let play_answered = rig.turn(1_750, Event::Ingress, stopped(), &no_command, &|| None);
+    // Both answered, a newer reading of the player (the Full the Play's answer owes) is painted.
+    den.against = Against { at: At { generation: 1, minute: 3 }, queue_number: 9 };
+    den.playing = true;
+    den.full = Some(Full { volume: 0.8, ..state(9, 1.0, true, true, true).full });
+    let look = sends(&play_answered).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("the Full the Play's answer owes: {:?}", play_answered.effects));
+    rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&den, facts(3, "stalled", "al-north")));
+    let settled = rig.turn(1_900, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(settled.snapshot["remote"]["view"]["pending"], false, "{}", settled.snapshot["remote"]);
+    assert_eq!(settled.snapshot["remote_facts"]["words"], "Playback stalled", "{}", settled.snapshot);
+    assert_eq!(selected_row(&settled, row)["row"]["about"], "Playback stalled \u{b7} North Arcade");
+}
+
+// ---- P64 closing round: what a press quotes, how it ends, and one projection ----
+
+/// Den's state for a song after B ("Cedar Lane"), same queue, a newer generation.
+fn cedar(rig: &Rig, full: bool) -> LiveState {
+    let mut state = harbour(rig);
+    state.against = Against { at: At { generation: 3, minute: 1 }, queue_number: 10 };
+    state.title = "Cedar Lane".into();
+    if full {
+        state.full = Some(Full {
+            now: Some(Entry { id: "song-301".into(), title: "Cedar Lane".into(), duration: 200, ..Default::default() }),
+            volume: 0.8, ..Default::default()
+        });
+    }
+    state
+}
+
+fn cedar_facts(sample: u64) -> Value {
+    json!({"mask": 102, "sample": sample, "state_sample": sample, "song": "song-301", "sound": "starting",
+        "position_ms": 0, "list": {"kind": "album", "id": "al-harbour"}, "muted": false, "sound_notice": true})
+}
+
+/// The followed host painted from core's summary of B ("Harbour Road"); its summary's handle.
+fn followed_on_harbour() -> (Rig, Output, u64) {
+    let mut applied = facts(1, "playing", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, _) = followed_den(applied);
+    let b = harbour(&rig);
+    let mut notice = harbour_facts(true);
+    notice["mask"] = 102.into();
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([62; 16]), None, measured(&b, notice));
+    let out = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(out.snapshot["remote_preview"]["title"], "Harbour Road", "{}", out.snapshot);
+    let handle = out.snapshot["remote_summary"]["handle"].as_u64().expect("the painted summary's handle");
+    (rig, out, handle)
+}
+
+fn host_next(device: u64, summary: Option<u64>) -> Event {
+    serde_json::from_value(json!({"host_control": {"device": device, "action": {"transport": "next"}, "summary": summary}})).unwrap()
+}
+
+fn said(out: &Output) -> Vec<String> {
+    out.effects.iter().filter_map(|effect| effect["say"].as_str().map(str::to_owned)).collect()
+}
+
+fn nexts<'a>(outs: impl IntoIterator<Item = &'a Output>) -> usize {
+    outs.into_iter().flat_map(sends)
+        .filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Next, .. }, _)))).count()
+}
+
+/// Rule A: a Next begun on B and taken after the summary became C is guarded by B, the song
+/// that surface painted, not by the bridge's latest summary. When C's Full arrives the press
+/// is refused in words and nothing is skipped.
+#[test]
+fn a_press_quotes_the_summary_painted_when_its_gesture_began() {
+    let (mut rig, _, on_b) = followed_on_harbour();
+    let c = cedar(&rig, false);
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([64; 16]), None, measured(&c, cedar_facts(3)));
+    let moved = rig.turn(400, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(moved.snapshot["remote_preview"]["title"], "Cedar Lane", "{}", moved.snapshot);
+    assert_ne!(moved.snapshot["remote_summary"]["handle"].as_u64(), Some(on_b));
+    let den = rig.den.device.get();
+    let pressed = rig.turn(450, host_next(den, Some(on_b)), stopped(), &no_command, &|| None);
+    let tick = rig.turn(500, Event::Tick, stopped(), &no_command, &|| None);
+    let look = sends(&pressed).chain(sends(&tick))
+        .find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("the Full the press waits for: {:?} {:?}", pressed.effects, tick.effects));
+    rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&cedar(&rig, true), cedar_facts(4)));
+    let answered = rig.turn(600, Event::Ingress, stopped(), &no_command, &|| None);
+    let after = rig.turn(700, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&pressed, &tick, &answered, &after]), 0, "C was skipped: {:?}", answered.effects);
+    let words: Vec<String> = [&pressed, &tick, &answered, &after].into_iter().flat_map(said).collect();
+    assert!(words.iter().any(|w| w.contains("Den") && (w.contains("which song") || w.contains("changed"))), "{words:?}");
+    // A press that quotes nothing painted aims at nothing: it is refused, not filled in.
+    let bare = rig.turn(800, host_next(den, None), stopped(), &no_command, &|| None);
+    assert!(said(&bare).iter().any(|w| w == words::STEERING_VIEW_CHANGED), "{:?}", bare.effects);
+    assert_eq!(nexts([&bare]), 0);
+}
+
+/// Rule B: a summary-bound Next whose Full never comes expires in core unannounced; the phone
+/// says so in words, once. (Answered in time, it says nothing of the kind.)
+#[test]
+fn a_summary_bound_press_that_expires_unannounced_ends_in_words() {
+    let (mut rig, _, on_b) = followed_on_harbour();
+    let den = rig.den.device.get();
+    let mut outs = vec![rig.turn(450, host_next(den, Some(on_b)), stopped(), &no_command, &|| None)];
+    for at in [1_000, 6_000, 12_600, 20_000, 31_000, 44_000] {
+        outs.push(rig.turn(at, Event::Tick, stopped(), &no_command, &|| None));
+    }
+    assert_eq!(nexts(&outs), 0);
+    let words: Vec<String> = outs.iter().flat_map(said).collect();
+    let ended: Vec<_> = words.iter().filter(|w| w.starts_with("Next wasn\u{2019}t sent")).collect();
+    assert_eq!(ended.len(), 1, "{words:?}");
+    assert!(ended[0].contains("timed out"), "{ended:?}");
+}
+
+/// Rule C: one projection for every surface, one-host too. A Pause waiting on a slow answer
+/// is what the host's Devices row says, not the Buffering measured before it.
+#[test]
+fn a_followed_hosts_row_says_the_waiting_press_not_the_old_sound() {
+    let mut applied = facts(1, "buffering", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    assert_eq!(out.snapshot["host"]["sound_words"], "Buffering…", "{}", out.snapshot["host"]);
+    assert!(out.snapshot["host"]["playing_on"]["about"].as_str().unwrap_or_default().contains("Buffering"));
+    let view = out.snapshot["remote"]["handle"].as_u64();
+    let pause = serde_json::from_value::<Event>(json!({"host_control": {
+        "device": rig.den.device.get(), "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    for (at, event) in [(250, pause), (600, Event::Tick)] {
+        let waiting = rig.turn(at, event, stopped(), &no_command, &|| None);
+        let host = &waiting.snapshot["host"];
+        assert_eq!(waiting.snapshot["remote"]["view"]["pending"], true, "{}", waiting.snapshot["remote"]);
+        assert_eq!(waiting.snapshot["remote"]["view"]["player"]["playing"], false);
+        assert_eq!(host["sound_words"], "", "{host}");
+        assert_eq!(host["playing_on"]["about"], "Paused on North Arcade", "{host}");
+        assert!(!host["line"].as_str().unwrap_or_default().contains("Buffering"), "{host}");
+        assert_eq!(waiting.snapshot["remote_facts"]["words"], "");
+    }
+}
+
+/// P68 across a press: a real waiting Pause is held while the playback service is gone (the
+/// turns hand the bridge no player), its answer and the Full it owes arrive meanwhile, and a
+/// new service attaches. The press is settled once, nothing is applied to either port, and the
+/// resumed surface paints the answered player with its own words, not the old ones.
+#[test]
+fn a_waiting_press_is_settled_across_the_service_going_and_coming_back() {
+    let mut applied = facts(1, "buffering", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    let view = out.snapshot["remote"]["handle"].as_u64();
+    let den = rig.den.device.get();
+    let pause = serde_json::from_value::<Event>(json!({"host_control": {
+        "device": den, "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let pressed = rig.turn(250, pause, stopped(), &no_command, &|| None);
+    let ask = sends(&pressed).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))))
+        .expect("the Pause is sent");
+    // The service stops: no player is handed over (PhoneLink's empty player).
+    let gone = rig.turn(400, Event::Ingress, PlayerState::default(), &no_command, &|| None);
+    assert_eq!(gone.snapshot["remote"]["view"]["pending"], true, "the press is held: {}", gone.snapshot["remote"]);
+    rig.dispatch(PeerKind::Answer, ask.nonce, ask.number, LiveAnswer::Changed.payload().unwrap());
+    let answered = rig.turn(500, Event::Ingress, PlayerState::default(), &no_command, &|| None);
+    let mut outs = vec![answered];
+    let owed = sends(&outs[0]).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))));
+    if let Some(look) = owed {
+        let paused = live_state! {
+            speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 2 }, queue_number: 9 },
+            busy: false, playing: false, title: "North Arcade".into(), artist: "Fable".into(),
+            steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, false, false, false).full),
+            queue: None, can_start: None, intends: None, applied: None,
+        };
+        let mut facts = facts(2, "paused", "al-north");
+        facts["mask"] = 102.into();
+        rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&paused, facts));
+        outs.push(rig.turn(600, Event::Ingress, PlayerState::default(), &no_command, &|| None));
+    }
+    // A new service attaches with its own (stopped) player.
+    let resumed = rig.turn(900, Event::Ingress, stopped(), &no_command, &|| None);
+    let snapshot = &resumed.snapshot;
+    assert_eq!(snapshot["remote"]["view"]["pending"], false, "{}", snapshot["remote"]);
+    assert_eq!(snapshot["remote"]["view"]["player"]["playing"], false, "{}", snapshot["remote"]);
+    assert_eq!(snapshot["host"]["sound_words"], "", "{}", snapshot["host"]);
+    assert!(!snapshot["host"]["playing_on"]["about"].as_str().unwrap_or_default().contains("Buffering"), "{}", snapshot["host"]);
+    assert_ne!(snapshot["remote_summary"]["playing"], true, "{}", snapshot);
+    assert_eq!(snapshot["remote_facts"]["play_wanted"], false, "{}", snapshot["remote_facts"]);
+    outs.push(resumed);
+    let pauses = outs.iter().flat_map(sends)
+        .filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _)))).count();
+    assert_eq!(pauses, 0, "the press was sent again");
+}
+
+// ---- P64 second closing round: a steered press keeps its summary; one decision per entry ----
+
+/// B's own Playing report (a sound notice), ahead of any Full of B.
+fn harbour_playing(rig: &Rig, mask: u64) -> Payload {
+    let mut applied = harbour_facts(true);
+    applied["mask"] = mask.into();
+    applied["sound"] = "playing".into();
+    applied["position_ms"] = 2_000.into();
+    measured(&harbour(rig), applied)
+}
+
+/// What every surface must say about B once B is painted while a Pause pressed on A still waits:
+/// B as reported (playing), the press's projection nowhere, and the row the same as the players.
+fn b_drawn_as_reported(snapshot: &Value, about: &Value) {
+    assert_eq!(snapshot["remote_preview"]["title"], "Harbour Road", "{snapshot}");
+    assert_eq!(snapshot["remote"]["view"]["pending"], true, "the Pause still waits on A: {}", snapshot["remote"]);
+    assert_eq!(about, "Playing Harbour Road", "the row draws B as reported: {snapshot}");
+    assert_eq!(snapshot["shown"]["playing"], true, "the players draw B as reported: {snapshot}");
+    assert_eq!(snapshot["shown"]["waiting"], false, "no press was made on B: {snapshot}");
+}
+
+/// Rule C (second closing round): a projection belongs to the song the press was made on.
+/// Pause pressed on A waits; Den starts B and B's Playing report arrives before a Full for B.
+/// B is drawn from what was reported about it: the players' one decision (`shown`) and the
+/// Devices row (steer) or the host's row (one-host) both say B is playing, never "Paused on B".
+#[test]
+fn a_waiting_pause_on_one_song_is_never_drawn_on_the_next() {
+    // Steer mode.
+    let (mut rig, row, before) = steered_den(facts(1, "buffering", "al-north"));
+    let view = before.snapshot["remote"]["handle"].as_u64().unwrap();
+    let pause = serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let paused = rig.turn(1_100, pause, stopped(), &no_command, &|| None);
+    assert_eq!(selected_row(&paused, row)["row"]["about"], "Paused on North Arcade");
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, harbour_playing(&rig, 119));
+    let moved = rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None);
+    b_drawn_as_reported(&moved.snapshot, &selected_row(&moved, row)["row"]["about"]);
+    // While A was painted, its Pause was projected and waiting (the same one decision).
+    assert_eq!(paused.snapshot["shown"], json!({"playing": false, "waiting": true}), "{}", paused.snapshot);
+}
+
+/// Rule C, one-host mode: the same sequence, with the host's row.
+#[test]
+fn a_waiting_pause_on_one_song_is_never_drawn_on_the_next_one_host() {
+    let mut applied = facts(1, "buffering", "al-north");
+    applied["mask"] = 102.into();
+    let (mut rig, out) = followed_den(applied);
+    let pause = serde_json::from_value::<Event>(json!({"host_control": {
+        "device": rig.den.device.get(), "view": out.snapshot["remote"]["handle"], "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let paused = rig.turn(250, pause, stopped(), &no_command, &|| None);
+    assert_eq!(paused.snapshot["host"]["playing_on"]["about"], "Paused on North Arcade");
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, harbour_playing(&rig, 102));
+    let moved = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    b_drawn_as_reported(&moved.snapshot, &moved.snapshot["host"]["playing_on"]["about"]);
+    assert_eq!(paused.snapshot["shown"], json!({"playing": false, "waiting": true}), "{}", paused.snapshot);
+}
+
+/// Rule A in steer mode (second closing round): a Next begun on core's summary of B carries
+/// that summary. With no Full of B it is refused in words and nothing is sent: it is never a
+/// bare row the steer path would aim at whatever is current. Once B's own Full is in, the same
+/// press goes, guarded by that Full.
+#[test]
+fn a_steered_press_begun_on_a_summary_carries_it_and_is_never_a_bare_row() {
+    let (mut rig, row, before) = steered_den(facts(1, "playing", "al-north"));
+    // A Pause on A is out when Den moves to B (its answer will owe the Full that brings B's).
+    let view = before.snapshot["remote"]["handle"].as_u64().unwrap();
+    let pause = serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "view": view, "action": {"transport": {"play": false}},
+    }})).unwrap();
+    let paused = rig.turn(1_100, pause, stopped(), &no_command, &|| None);
+    let ask = sends(&paused).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))))
+        .expect("the Pause is sent");
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([64; 16]), None, harbour_playing(&rig, 119));
+    let painted = rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(painted.snapshot["remote_preview"]["title"], "Harbour Road", "{}", painted.snapshot);
+    let on_b = painted.snapshot["remote_summary"]["handle"].as_u64().expect("B's summary");
+    let next = |summary: u64| serde_json::from_value::<Event>(json!({"steer_control": {
+        "row": row, "action": {"transport": "next"}, "summary": summary,
+    }})).unwrap();
+    let early = rig.turn(1_250, next(on_b), stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&early]), 0, "a bare Next went: {:?}", early.effects);
+    assert!(said(&early).iter().any(|w| w == words::STEERING_VIEW_CHANGED), "{:?}", early.effects);
+    // The Pause's answer owes a Full; B's comes. The press quoting B now goes, against B.
+    rig.dispatch(PeerKind::Answer, ask.nonce, ask.number, LiveAnswer::Changed.payload().unwrap());
+    let answered = rig.turn(1_300, Event::Ingress, stopped(), &no_command, &|| None);
+    let look = sends(&answered).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("the owed Full: {:?}", answered.effects));
+    let mut b = harbour(&rig);
+    b.full = Some(Full {
+        now: Some(Entry { id: "song-201".into(), title: "Harbour Road".into(), duration: 200, ..Default::default() }),
+        volume: 0.8, ..Default::default()
+    });
+    let mut facts_b = harbour_facts(false);
+    facts_b["sound"] = "playing".into();
+    rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&b, facts_b));
+    let full_in = rig.turn(1_350, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(full_in.snapshot["remote"]["view"]["player"]["full"]["now"]["title"], "Harbour Road", "{}", full_in.snapshot["remote"]);
+    let sent = rig.turn(1_400, next(on_b), stopped(), &no_command, &|| None);
+    let tick = rig.turn(1_450, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&sent, &tick]), 1, "{:?} {:?}", sent.effects, tick.effects);
 }

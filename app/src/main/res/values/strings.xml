@@ -844,6 +844,7 @@
     <string name="link_pc_number">PC %1$s</string>
     <string name="link_volume">Volume</string>
     <string name="link_volume_level">Volume %1$d%%</string>
+    <string name="link_volume_muted">Volume muted</string>
     <string name="link_volume_permission">Let other devices change volume</string>
     <string name="link_volume_permission_detail">Allow your linked devices to change the volume on this phone.</string>
     <!-- One-host linking (design D2 3.1). -->

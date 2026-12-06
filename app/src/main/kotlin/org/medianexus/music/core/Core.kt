@@ -513,6 +513,11 @@ object Core {
     fun nexusPortContract(input: JsonObject): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusPortContract)
 
+    /** C48: one reading of the player for core's sound tracker (`link_sound.rs`):
+     *  `{"tracker", "events", "read"}` in, `{"tracker", "sample"}` out. */
+    fun linkSound(input: JsonObject): JsonObject =
+        across(input, JsonObject.serializer(), JsonObject.serializer(), ::linkSound)
+
     fun nexusCarriesOver(beforeAddress: String, beforeUser: String, music: JsonObject): Boolean =
         acrossPrivately(JsonObject(mapOf("before_address" to kotlinx.serialization.json.JsonPrimitive(beforeAddress), "before_user" to kotlinx.serialization.json.JsonPrimitive(beforeUser), "music" to music)), JsonObject.serializer(), Boolean.serializer(), ::nexusCarriesOver)
 
@@ -976,5 +981,6 @@ object Core {
     @JvmStatic private external fun nexusStandIn(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCarriesOver(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusPortContract(input: ByteArray): ByteArray?
+    @JvmStatic private external fun linkSound(input: ByteArray): ByteArray?
     @JvmStatic private external fun stop(input: ByteArray): ByteArray?
 }

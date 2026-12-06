@@ -286,6 +286,11 @@ class AccountGraph(
      *  as Windows asks. */
     private suspend fun songsById(ids: List<String>): Map<String, org.medianexus.music.net.Song> = sharingSongs(ids, true, includeDownloads = false)
 
+    /** C48: the account's list of playlists, as held in memory now, has this one (a list a
+     *  peer's start named). Never read from disk and never waited for: with no list in memory
+     *  the list is unknown, and the start goes on without it (P64 audit, MUST 5). */
+    internal fun knowsPlaylist(id: String): Boolean = pages.held(library.playlists())?.any { it.id == id } == true
+
     internal suspend fun linkedSongs(ids: List<String>): Map<String, org.medianexus.music.net.Song> =
         sharingSongs(ids, online = !reach.value.offline).filterValues { it.radioUrl.isEmpty() }
 

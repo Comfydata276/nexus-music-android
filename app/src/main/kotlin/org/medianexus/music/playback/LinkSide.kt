@@ -36,6 +36,14 @@ internal class LinkSide(
     /** A command steered here from another device is about to act (the line keeps answering). */
     private val answerSteered: (JsonObject, () -> Int) -> Int = { _, apply -> apply() },
     private val peerPaused: (JsonObject) -> Unit = {},
+    /** C48: the player is held waiting for the music server (a try put off, a renewal). */
+    private val serverWait: () -> Boolean = { false },
+    /** C48: the platform music stream's mute flag; null where there is none to read. */
+    private val muted: () -> Boolean? = { null },
+    /** C48: what the audio sink says of its output (written by the sink on Media3's thread). */
+    sinkClock: SinkClock = SinkClock(),
+    /** Whose queue the player holds (the signed-in Nexus person, as the service knows it). */
+    private val person: () -> String? = { null },
     /** The app's one switch (design D2 5.6). */
     private val oneHost: Boolean = org.medianexus.music.BuildConfig.NEXUS_ONE_HOST,
 ) {
@@ -55,6 +63,17 @@ internal class LinkSide(
     private var heardAt = Long.MIN_VALUE
     private var soundNotBefore = 0L
     private var press: ObservedPress? = null
+
+    /** C48: what the audio is doing, by core's sound tracker (see [LinkSound]). Read on the
+     *  player's looper: at each capture, on the player's callbacks, and every
+     *  [SOUND_EVERY_MS] while the player means to play or its status can move by itself. */
+    private val looper = android.os.Handler(android.os.Looper.myLooper() ?: android.os.Looper.getMainLooper())
+    private val output = LinkOutput(sinkClock, trace = if (org.medianexus.music.BuildConfig.DEBUG) { line ->
+        android.util.Log.i("NexusLinkTrace", "$line media3Ms=${exo.currentPosition} media3Entry=${exo.currentMediaItemIndex}")
+    } else null)
+    val sound = LinkSound(::soundRead, afterTurn = { looper.post(it) })
+    private var soundShown: String? = null
+    private val soundTick = Runnable { soundTurn() }
 
     // One-host mode (P34 round 3): what happens here, reported to the bridge as it happened,
     // with times; which press a start belongs to is the bridge's rule, not decided here.
@@ -141,11 +160,14 @@ internal class LinkSide(
         ) return
         val item = event.timeline.getWindow(event.windowIndex, Timeline.Window()).mediaItem
         val uid = (item.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid ?: return
+        // C48: the entry whose audio the sink now plays, whatever the cursor says.
+        output.advancing(uid)
         // One-host mode: a start in a song's last moment is first heard as the next song,
         // before the place has moved; Media3 says so once per start (X6 fault 1).
         if (uid != uidAt(slot()) && !(oneHost && uid == queue.following()?.let(::uidAt))) return
         heardQueue = player.whole
         heardAt = event.realtimeMs
+        soundTurn(notify = false)
         if (oneHost) changed() else {
             if (exo.isPlaying) audioStart++
             publishSteered()
@@ -155,7 +177,86 @@ internal class LinkSide(
     fun interrupted() {
         soundNotBefore = android.os.SystemClock.elapsedRealtime()
         heardQueue = null
+        soundTurn(notify = false)
         if (oneHost) changed() else publishSteered()
+    }
+
+    private fun soundRead(): LinkSound.Read {
+        val current = exo.currentMediaItem?.let { (it.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid }
+            ?: uidAt(slot()).takeIf { !queue.isEmpty }
+        val nextIndex = exo.nextMediaItemIndex
+        val next = if (nextIndex == androidx.media3.common.C.INDEX_UNSET || nextIndex >= exo.mediaItemCount) null
+            else (exo.getMediaItemAt(nextIndex).localConfiguration?.tag as? QueuePlayer.SongTag)?.uid
+        val entry = current.takeIf { !queue.isEmpty }
+        // What the phone's own controls show: Play, and nothing (a call) holding the sound.
+        val intent = exo.playWhenReady && !queue.isEmpty &&
+            exo.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        val seen = output.read(entry, next, intent)
+        return LinkSound.Read(
+            now = android.os.SystemClock.elapsedRealtime(),
+            entry = entry,
+            next = next,
+            intent = intent,
+            positionMs = exo.currentPosition,
+            output = seen.output,
+            decoderFinished = seen.decoderFinished,
+            serverWait = serverWait(),
+        )
+    }
+
+    /** C48: reads the sound now; a new status is news for the link (`notify`). Keeps reading
+     *  every [SOUND_EVERY_MS] while it can move without a player callback. */
+    fun soundTurn(notify: Boolean = true) {
+        looper.removeCallbacks(soundTick)
+        val sample = sound.sample()
+        if (sample?.status != soundShown) {
+            soundShown = sample?.status
+            if (notify) { if (oneHost) changed() else publishSteered() }
+        }
+        if (going() || LinkSound.moving(sample?.status)) looper.postDelayed(soundTick, SOUND_EVERY_MS)
+    }
+
+    /** A person's Play or Pause, taken by the player (see [LinkSound.pressed]), told before
+     *  the player acts on it; read once the player has (after this looper turn). */
+    fun soundPressed(playing: Boolean) {
+        sound.pressed(playing)
+        looper.post(soundTick)
+    }
+
+    /** Media3's intent changed (Play, Pause, a call taking or giving back the sound). */
+    fun soundIntent() {
+        sound.intentChanged()
+        soundTurn()
+    }
+
+    /** A seek (`DISCONTINUITY_REASON_SEEK`, or its adjustment), told in Media3's callback,
+     *  where its cursor already has the place sought: the output is not the seek's until it
+     *  has been flushed or is there (any entry). The tracker is told of one within the same
+     *  entry. */
+    fun soundSeeked(entry: Long?, newEntry: Long?, beforeMs: Long, adjusted: Boolean = false) {
+        if (!adjusted) output.seeked(exo.currentPosition, beforeMs)
+        if (entry == null || entry != newEntry) return
+        sound.seeked(entry, beforeMs)
+        soundTurn()
+    }
+
+    /** Media3's state: idle, then prepared again at the same entry, is its stream reopened. */
+    fun soundState(state: Int) {
+        val entry = exo.currentMediaItem?.let { (it.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid }
+        if (state == Player.STATE_IDLE) sound.idle(entry) else sound.preparing(entry).also { sound.idle(null) }
+        soundTurn()
+    }
+
+    /** The player gave up on its entry. */
+    fun soundFailed() {
+        sound.failed()
+        soundTurn()
+    }
+
+    /** The service is going: the tracker is let go. */
+    fun release() {
+        looper.removeCallbacks(soundTick)
+        sound.close()
     }
 
     /** Publish before doing other work in a player callback. Only the application looper
@@ -165,11 +266,14 @@ internal class LinkSide(
         val before = steered
         val next = capture()
         if (before?.gate != next.gate || before?.steer?.state != next.steer?.state ||
-            before?.steer?.audioStart != next.steer?.audioStart
+            before?.steer?.audioStart != next.steer?.audioStart || before?.sound?.status != next.sound?.status ||
+            before?.muted != next.muted
         ) changed()
     }
 
-    fun latestSteered(): Capture? = steered
+    /** The last callback's capture, with the sound as last read (at most [SOUND_EVERY_MS]
+     *  old while it can move; the clock a peer runs from its position is no older). */
+    fun latestSteered(): Capture? = steered?.let { it.copy(sound = sound.latest?.takeIf { heard -> heard.entry == it.gate.current }) }
 
     /** A start asked for here that is looked up before it plays: its ticket, and the time of
      *  the tap that asked for it (`at`: an in-app PLAY carries its tap, made before its
@@ -387,9 +491,18 @@ internal class LinkSide(
                 now, exo.playbackParameters.speed, exo.duration.takeIf { it >= 0 }?.div(1000.0), audioStart,
             )
         }
+        val playing = queue.order.getOrNull(cursor)?.let(queue.songs::getOrNull)
+        val heard = sound.sample().also { soundShown = it?.status }
         return Capture(
             gateNumber, queueNumber, current, exo.currentPosition.coerceAtLeast(0) / 1000.0,
             queue.context, list, sample, pressGateNumber,
+            song = playing?.takeIf { it.radioUrl.isEmpty() && it.id.isNotEmpty() }?.id,
+            source = queue.playingSource,
+            sound = heard?.takeIf { it.entry == current.current },
+            // (Told, never compared before a command: a mute is no reason to refuse one.)
+            muted = muted(),
+            person = person(),
+            holds = !queue.isEmpty || queue.context.isNotEmpty() || queue.playingSource.isNotEmpty(),
         ).holdExpiredPosition(steered).also { if (!oneHost) steered = it }
     }
 
@@ -467,7 +580,11 @@ internal class LinkSide(
         return when (command.getValue("do").jsonPrimitive.content) {
             "play" -> when {
                 current == null -> REFUSED
-                exo.playWhenReady && exo.playbackState in setOf(Player.STATE_BUFFERING, Player.STATE_READY) -> ALREADY
+                exo.playWhenReady && exo.playbackState in setOf(Player.STATE_BUFFERING, Player.STATE_READY) -> {
+                    // A Play already so is still a person's press, as a Pause already so is.
+                    soundPressed(true)
+                    ALREADY
+                }
                 !canStart() -> REFUSED
                 else -> {
                     Util.handlePlayButtonAction(player)
@@ -475,6 +592,9 @@ internal class LinkSide(
                 }
             }
             "pause", "moved" -> {
+                // A Pause already so is still a person's press (a failed entry the player
+                // stopped itself becomes Paused); the player's own press hook takes the others.
+                if (!exo.playWhenReady && command.getValue("do").jsonPrimitive.content == "pause") soundPressed(false)
                 val result = if (!exo.playWhenReady) ALREADY else {
                     player.pause()
                     if (!exo.playWhenReady) CHANGED else REFUSED
@@ -544,13 +664,13 @@ internal class LinkSide(
             }
             "adopt" -> {
                 val given = (request.ready as? JsonObject)?.get("queue")?.jsonArray ?: return REFUSED
-                adopt(given, with, songs, request.who)
+                adopt(given, with, songs, request.who, request.list)
             }
             else -> REFUSED
         }
     }
 
-    private fun adopt(given: JsonArray, args: JsonObject, found: Map<String, Song>, who: String): Int {
+    private fun adopt(given: JsonArray, args: JsonObject, found: Map<String, Song>, who: String, list: String? = null): Int {
         val begin = given[1].jsonPrimitive.int
         val entries = given[0].jsonArray.map { row ->
             val pair = row.jsonArray
@@ -568,6 +688,8 @@ internal class LinkSide(
         if (!paused && !canStart()) return REFUSED
         val next = player.prepare(plain, begin, context = args.getValue("context").jsonPrimitive.content, shuffle = false)
         next.queueUp(manual, playNext = false)
+        // C48: the list the start named, installed with the queue it installs.
+        next.linkSource = list
         val origin = if (who == "here") PlaybackPress.Origin.HANDOFF else PlaybackPress.Origin.STEERED
         val press = PlaybackPress(PlaybackPress.Kind.Start, origin)
         val ticket = player.beginStart(press)
@@ -608,6 +730,18 @@ internal class LinkSide(
         val list: CapturedQueue,
         val steer: SteeredSample? = null,
         val pressGateRevision: Long = revision,
+        /** C48: the playing entry's library ID, the list the queue came from, the sound. */
+        val song: String? = null,
+        val source: String = "",
+        val sound: LinkSound.Sample? = null,
+        /** C48: the platform music stream's mute flag (outside [Gate]: never compared). */
+        val muted: Boolean? = null,
+        /** Whose queue this is (the Nexus person the service played it for; null: nobody's). */
+        val person: String? = null,
+        /** Ruling 4 (round 2): the player holds a queue (an entry, rows, a list or its name).
+         *  One held with nobody's name on it (the account retired, its queue not yet cleared)
+         *  is never told under any account. */
+        val holds: Boolean = true,
     ) {
         fun holdExpiredPosition(previous: Capture?): Capture {
             val sample = steer ?: return this
@@ -644,6 +778,11 @@ internal class LinkSide(
             gate.appliedVolume?.let { put("applied_volume", it) }
             put("accepts_control", gate.control)
             gate.mayStart?.let { put("can_start", it) }
+            // C48 (`link_phone.rs`, PlayerState): the facts a peer that asked is told.
+            song?.let { put("song", it) }
+            sound?.let { put("sound", it.wire()) }
+            put("list", source)
+            muted?.let { put("muted", it) }
             put("choosing", gate.choosing?.let(::JsonPrimitive) ?: JsonNull)
             put("ahead", rows.ahead)
             put("movable", rows.move)
@@ -697,6 +836,9 @@ internal class LinkSide(
         val continuing: Boolean = false,
         @kotlinx.serialization.SerialName("reply_line") val replyLine: JsonObject? = null,
         @kotlinx.serialization.SerialName("reply_peer") val replyPeer: JsonObject? = null,
+        /** C48: the list a peer's start named, checked against this account's library by the
+         *  lookup (`PhoneLink`); null when it named none, or one this account does not have. */
+        val list: String? = null,
     )
 
     /** A ticket open here: `answeredAt`, when its request was answered (its queue is to be
@@ -714,6 +856,8 @@ internal class LinkSide(
         const val REFUSED = 0
         const val CHANGED = 1
         const val ALREADY = 2
+        /** C48: how often the sound is read while it can change by itself. */
+        const val SOUND_EVERY_MS = 250L
 
         private fun entryOf(song: Song) = buildJsonObject {
             put("id", song.id)

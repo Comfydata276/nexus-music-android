@@ -9,6 +9,7 @@ import android.content.pm.Signature
 import android.content.pm.SigningInfo
 import android.os.Bundle
 import android.os.Looper
+import android.os.Process
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -110,13 +111,39 @@ class StartingTest {
         val slot = ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType!!, entry)
         // This is the point where the audio sink has already confirmed the first item.
         ReflectionHelpers.callInstanceMethod<Unit>(service, "observeSounding", slot)
-        ReflectionHelpers.setField(service, "journalOutputPositionUs", 6_000_000L)
+        ReflectionHelpers.getField<SinkClock>(service, "sinkClock").positioned(6_000_000L)
         inside.watcher.onPositionDiscontinuity(
             Player.PositionInfo(null, 0, first, null, 0, 6_000, 6_000, C.INDEX_UNSET, C.INDEX_UNSET),
             Player.PositionInfo(null, 1, second, null, 1, 0, 0, C.INDEX_UNSET, C.INDEX_UNSET),
             Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
         )
         assertTrue(ReflectionHelpers.getField<Any?>(service, "journalGapless") != null)
+    }
+
+    /** P64 round-2 witness, for later: one-host, the phone's screen shows Play for an entry
+     *  the player gave up on and left idle while Media3 still means to play it; that Play
+     *  tries the entry again rather than answering success with nothing done. */
+    @Test
+    fun aScreenPlayOnAnIdleFailedEntryStillMeantToPlayTriesItAgain() {
+        org.junit.Assume.assumeTrue(org.medianexus.music.BuildConfig.NEXUS_ONE_HOST)
+        inside.player.play(songs(2), 0, "An album", playNow = false)
+        settle()
+        inside.exo.playWhenReady = true
+        inside.exo.stop()
+        settle()
+        assertEquals(Player.STATE_IDLE, inside.exo.playbackState)
+        assertTrue(inside.exo.playWhenReady)
+        val screens = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            app.packageName, Process.myPid(), Process.myUid(), androidx.media3.common.MediaLibraryInfo.VERSION_INT, 0, false, Bundle.EMPTY, true,
+        )
+        val queue = inside.player.queue
+        val args = Bundle().apply {
+            putString("control", AppCommands.Control.PLAY.name)
+            AppCommands.aim(this, UpNext(revision = queue.revision, currentEntry = queue.currentUid() ?: AppCommands.NONE))
+        }
+        val answer = inside.callback.onCustomCommand(inside.session, screens, AppCommands.CONTROL_HERE, args)
+        assertEquals(androidx.media3.session.SessionResult.RESULT_SUCCESS, answer.get().resultCode)
+        assertNotEquals("the Play tried the entry again", Player.STATE_IDLE, inside.exo.playbackState)
     }
 
     @Test

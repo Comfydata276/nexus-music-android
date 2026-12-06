@@ -288,10 +288,16 @@ private fun ColumnScope.Controls(
     val ui = LocalUi.current
     val res = androidx.compose.ui.platform.LocalResources.current
     val player = ui.player
+    val snapshot = linkSnapshot()
     val colors = Theme.colors
     val liked by player.liked.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
-    val playing = if (aim is PlayerAim.Here) localPlaying else remote?.playButtonShowsPause == true
+    // Another player: the bridge's one decision for the painted entry (rule C, second closing round).
+    val playing = when {
+        aim is PlayerAim.Here -> localPlaying
+        else -> snapshot?.shownPlaying ?: if (remote != null) remote.playButtonShowsPause
+            else snapshot?.previewSong != null && snapshot.previewPlaying
+    }
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
     // The service words it for the car ("When it's safe, open Nexus Music…"); on the phone
@@ -352,8 +358,13 @@ private fun ColumnScope.Controls(
         )
     }
     // What the player is waiting on, in words, where the format line goes; else the format.
+    // C48 (one-host): the host's sound words, here where there is a whole line for them; the
+    // device line below keeps the host's name.
+    val hostWords = host?.takeIf { it.another && !it.reconnecting }?.sound?.ifEmpty { null }
     val waiting = when {
-        remote != null || awaitingFull -> null
+        oneHost && hostWords != null -> hostWords
+        // C48 (steer): the steered player's sound words.
+        remote != null || awaitingFull -> snapshot?.remoteWords?.takeIf { !oneHost }
         error != null -> error
         buffering -> stringResource(R.string.buffering)
         else -> null
@@ -379,7 +390,7 @@ private fun ColumnScope.Controls(
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         // One-host mode: the device line, bottom left (design D2 3.1).
-        if (host != null) Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { PlayerDeviceLine(host, onDevices) }
+        if (host != null) Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { PlayerDeviceLine(host, onDevices, sound = false) }
         SleepButton()
         IconButton(R.drawable.ic_mic_vocal, stringResource(if (lyrics) R.string.hide_lyrics else R.string.lyrics), onLyrics, active = lyrics)
         if (host == null) Spacer(Modifier.weight(1f))
@@ -396,27 +407,29 @@ private fun TransportControls(
     val colors = Theme.colors
     val held = host?.dim == true
     val reconnecting = host?.reconnecting == true
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+    // Each press is aimed at what was painted when its finger went down (rule A).
+    val pressed = rememberPaintedAt(aim)
+    Row(Modifier.fillMaxWidth().aimAtFingerDown(pressed), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         IconButton(
             R.drawable.ic_shuffle,
             stringResource(if (shuffle) R.string.shuffle_off else R.string.shuffle),
-            { player.setShuffle(!shuffle, aim) },
+            { player.setShuffle(!shuffle, pressed.forPress()) },
             active = shuffle,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
         )
         IconButton(
-            R.drawable.ic_prev_fill, stringResource(R.string.previous), { player.previous(aim) },
+            R.drawable.ic_prev_fill, stringResource(R.string.previous), { player.previous(pressed.forPress()) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || (canPrevious && !held), dimmed = held,
         )
         BigPlay(
             playing, enabled = reconnecting || (!waiting && !held),
-            dimmed = held, onClick = { player.playPause(aim, wasPlaying = playing) },
+            dimmed = held, onClick = { player.playPause(pressed.forPress(), wasPlaying = playing) },
         )
         IconButton(
-            R.drawable.ic_next_fill, stringResource(R.string.next), { player.next(aim) },
+            R.drawable.ic_next_fill, stringResource(R.string.next), { player.next(pressed.forPress()) },
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || !held, dimmed = held,
         )
@@ -429,7 +442,7 @@ private fun TransportControls(
                     else -> R.string.repeat_off
                 },
             ),
-            { player.cycleRepeat(aim, wasRepeat = repeat) },
+            { player.cycleRepeat(pressed.forPress(), wasRepeat = repeat) },
             active = repeat != Repeat.OFF,
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,

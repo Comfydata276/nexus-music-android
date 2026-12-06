@@ -41,6 +41,8 @@ internal class PhoneLink(
     private val wanted: () -> Boolean,
     private val speak: (String) -> Unit,
     private val find: suspend (List<String>) -> Map<String, Song>,
+    /** C48: whether this account has the playlist with this ID (its kept list of playlists). */
+    private val knowsPlaylist: (String) -> Boolean = { false },
     private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val nativeTurn: (JsonObject, Any) -> JsonObject = Core::nexusLink,
@@ -77,7 +79,36 @@ internal class PhoneLink(
                 else -> it
             }
         }
-        val previewSong = wire.obj("remote_preview")?.takeIf { live }?.let(Steered::songOf)
+        /** C48: the shown player's facts, as core gives them for the peer and the player version
+         *  painted (`remote_facts`): its sound's words, the list it plays from, its song, its
+         *  mute. Absent unless that player is steered or followed and reports them. */
+        private val facts get() = wire.obj("remote_facts")?.takeIf { live }
+        val remoteWords get() = facts?.text("words")?.takeIf(String::isNotEmpty)
+        val remoteList get() = facts?.text("list")?.takeIf(String::isNotEmpty)
+        val remoteSong get() = facts?.text("song")?.takeIf(String::isNotEmpty)
+        val remotePlayWanted get() = facts?.get("play_wanted")?.jsonPrimitive?.booleanOrNull
+        val remoteMuted get() = facts?.get("muted")?.jsonPrimitive?.booleanOrNull == true
+        // A push names no song: with the song's ID among the facts, its cover is the song's.
+        val previewSong = wire.obj("remote_preview")?.takeIf { live }?.let(Steered::songOf)?.let { song ->
+            val id = remoteSong
+            if (song.id.isEmpty() && id != null) song.copy(id = id, coverArt = id) else song
+        }
+        /** Core's display of the shown player while its Full catches up (P64 read round,
+         *  ruling 2): whether it is playing. The painted song is [previewSong]. */
+        private val summaryPlaying get() = wire.obj("remote_summary")?.takeIf { live }?.get("playing")?.jsonPrimitive?.booleanOrNull
+        /** The play button while [previewSong] is painted: what the player means to do, from its
+         *  sound for that very version, else core's summary. */
+        val previewPlaying get() = shownPlaying ?: remotePlayWanted ?: summaryPlaying ?: false
+        /** The bridge's one decision about the painted entry (P64 second closing round, rule
+         *  C): whether it plays, and whether a press made on that entry waits. A waiting press's
+         *  projection counts only while its own entry is painted. The Devices row says the same,
+         *  so every player reads these rather than deciding for itself. */
+        private val shown get() = wire.obj("shown")?.takeIf { live }
+        val shownPlaying get() = shown?.get("playing")?.jsonPrimitive?.booleanOrNull
+        private val shownWaiting get() = shown?.get("waiting")?.jsonPrimitive?.booleanOrNull
+        /** The handle of core's summary painted as [previewSong]: a press on that painting
+         *  quotes it (rule A). */
+        val summaryHandle: Long? get() = wire.obj("remote_summary")?.takeIf { live }?.get("handle")?.jsonPrimitive?.longOrNull
         val steering get() = wire.text("steering")
         val controlsRemote get() = live && wire["controls_remote"]?.jsonPrimitive?.booleanOrNull == true
         val route = LinkRouting.read(wire, live, remote?.handle)
@@ -101,7 +132,8 @@ internal class PhoneLink(
 
         val awaitingFull get() = previewSong != null || controlsRemote && remote == null
         val playHereWaiting get() = controlsRemote && wire["play_here_waiting"] == JsonPrimitive(true)
-        val transportWaiting get() = controlsRemote && (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true))
+        val transportWaiting get() = controlsRemote &&
+            (shownWaiting ?: (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true)))
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
         /** One-host mode: core's `HostView` with each row's handle, and the activation now. */
@@ -130,6 +162,12 @@ internal class PhoneLink(
         val volumeKey: String? = null,
         val appTransport: Boolean = false,
         val queueLookup: (() -> Unit)? = null,
+        /** A press painted for a list that the player shown no longer plays from: what the
+         *  page does instead (P57: a lapsed aim is never dropped). */
+        val lapsed: (() -> Unit)? = null,
+        /** C48: the list a peer's start named, found in this account's library by the lookup
+         *  of that start's songs (`finish`); only then is it installed with the queue. */
+        val list: String? = null,
         val takeHint: Moving? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
@@ -537,6 +575,9 @@ internal class PhoneLink(
      *  shown as the host, every press here, the line left (X6 fault 3); off, the line's next
      *  Ready brings following back. */
     fun wantedChanged() {
+        // Offline switched on (this phone's counterpart of "Link my devices" off) is a choice
+        // about where sound should be: here only (rule D).
+        if (!wanted()) org.medianexus.music.playback.Choices.chooseWhere()
         if (!oneHost) {
             // Steer mode: Offline switched on while this phone steers another device lets go
             // of it at once, as Stop steering does (W28, P40 item 2). Read from the choice this
@@ -590,8 +631,8 @@ internal class PhoneLink(
     }
 
     /** Only a press aimed at another device belongs to the link worker. */
-    internal fun control(press: JsonElement, aim: PlayerAim): Boolean =
-        screenPress(aim, deferred = false) { buildJsonObject { put("transport", press) } }
+    internal fun control(press: JsonElement, aim: PlayerAim, lapsed: (() -> Unit)? = null): Boolean =
+        screenPress(aim, deferred = false, lapsed) { buildJsonObject { put("transport", press) } }
 
     internal fun queueSongs(songs: List<Song>, next: Boolean, aim: PlayerAim) {
         screenPress(aim, deferred = true) {
@@ -616,18 +657,22 @@ internal class PhoneLink(
         }
     }
 
-    private fun screenPress(aim: PlayerAim, deferred: Boolean, action: () -> JsonObject): Boolean {
+    private fun screenPress(aim: PlayerAim, deferred: Boolean, lapsed: (() -> Unit)? = null, action: () -> JsonObject): Boolean {
         if (aim is PlayerAim.Here) return false
-        aimedTurn(deferred) {
+        aimedTurn(deferred, lapsed = lapsed) {
             when (aim) {
                 is PlayerAim.Host -> effect("host_control") {
                     aim.view?.let { put("view", it) }
+                    aim.summary?.let { put("summary", it) }
                     aim.device?.let { put("device", it) }
+                    aim.list?.let { put("list", it) }
                     put("action", action())
                 }
                 is PlayerAim.Steered -> effect("steer_control") {
                     aim.row?.let { put("row", it) }
                     aim.view?.let { put("view", it) }
+                    aim.summary?.let { put("summary", it) }
+                    aim.list?.let { put("list", it) }
                     put("action", action())
                 }
                 is PlayerAim.Here -> error("A local press cannot go to the link worker")
@@ -638,8 +683,17 @@ internal class PhoneLink(
 
     private fun aimedTurn(
         deferred: Boolean = false, queueLookup: (() -> Unit)? = null, takingHere: Boolean = false,
-        event: () -> JsonElement,
+        lapsed: (() -> Unit)? = null, event: () -> JsonElement,
     ) {
+        // Rule D: the press is a choice about where sound should be, and advances that one
+        // order. Its page action, if it falls back later, acts only if nothing has advanced the
+        // order since: no later press, device chosen, Stop steering, sign-out, song or list
+        // started, pause or stop (see `Choices`). The press takes no place in the order of
+        // music choices (a held or refused press must not overtake a lookup).
+        val decision = org.medianexus.music.playback.Choices.chooseWhere()
+        val lapsed = lapsed?.let { instead -> {
+            if (org.medianexus.music.playback.Choices.whereStands(decision)) instead()
+        } }
         val current = door?.takeIf { wanted() }
         if (current == null) {
             speak(heldTransportWords(null))
@@ -652,7 +706,7 @@ internal class PhoneLink(
         val submit = {
             val hint = if (takingHere) showMoving(HostUi.HERE) else null
             val turn = Turn(event(), door = current, allowed = allowed, appTransport = true,
-                queueLookup = queueLookup, takeHint = hint)
+                queueLookup = queueLookup, takeHint = hint, lapsed = lapsed)
             if (!enqueue(turn)) {
                 hint?.let(::clearTakeHint)
                 speak(heldTransportWords(null))
@@ -660,6 +714,11 @@ internal class PhoneLink(
         }
         if (deferred) scope.launch { submit() } else submit()
     }
+
+    /** C48: the player the volume notice is for says its own mute is on (not merely zero). */
+    fun displayedMuted(feedback: VolumeFeedback, captured: Snapshot?): Boolean =
+        door?.machine == feedback.machine && captured != null && target(captured) == feedback.row &&
+            captured.controlsRemote && captured.remoteMuted
 
     fun displayedVolume(feedback: VolumeFeedback, captured: Snapshot?): Int? {
         if (door?.machine != feedback.machine || target(captured) != feedback.row || captured == null) return null
@@ -813,6 +872,7 @@ internal class PhoneLink(
             hostName = view.text("host_name").orEmpty(),
             hostPhone = view.text("host_kind") == "phone",
             line = view.text("line").orEmpty(),
+            sound = view.text("sound_words").orEmpty(),
             dim = view["dim"] == JsonPrimitive(true),
             playingOn = playingOn,
             nothingPlaying = view.text("nothing_playing").orEmpty(),
@@ -873,8 +933,20 @@ internal class PhoneLink(
     }
 
     fun post(event: JsonElement) {
+        // A device chosen, or a device's row paused (Connect, either mode), is a choice about
+        // where sound should be (rule D).
+        if ((event as? JsonObject)?.let { "choose" in it || "pause_row" in it } == true) {
+            org.medianexus.music.playback.Choices.chooseWhere()
+        }
         val current = door ?: return
         if (ready() || event == LEAVE) enqueue(Turn(event, door = current))
+    }
+
+    /** Connect's "Stop steering": a choice about where sound should be (rule D), then the
+     *  steered player let go as [detachLocal] does. */
+    fun stopSteering() {
+        org.medianexus.music.playback.Choices.chooseWhere()
+        detachLocal()
     }
 
     /** Called by already permitted local inputs. All subsequent controls see the
@@ -907,7 +979,7 @@ internal class PhoneLink(
         val oldSide = player
         val before = shown.value
         val oldFence = playerCommandFence()
-        val capture = if (!oneHost) {
+        val taken = if (!oneHost) {
             oldSide?.takeIf { it === player && playerTurns() }?.let { side ->
                 side.takeBroken()?.let { clause -> error("port contract broken: $clause") }
                 side.latestSteered()
@@ -925,8 +997,13 @@ internal class PhoneLink(
             }
         } else null
         val sampledAt = if (oneHost) 0L else clock()
-        val snapshot = capture?.wire(sampledAt) ?: JsonObject(emptyMap())
-        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, capture, continuing.get())
+        // A queue captured for someone other than whoever is signed in now (a sign-out and a
+        // sign-in while this turn waited) is not this account's to tell: the turn goes on
+        // without it (P64 audit, MUST 4).
+        val owned = taken?.let { forAccount(it, sampledAt) }
+        val capture = taken?.takeIf { owned != null }
+        val snapshot = owned ?: JsonObject(emptyMap())
+        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, capture, continuing.get(), turn.list)
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
             effect("takeover") {
@@ -1102,7 +1179,9 @@ internal class PhoneLink(
                 val args = command.obj("with")
                 val ask = command.text("do")
                 val ids = (args?.get(if (ask == "add") "ids" else "songs") as? JsonArray).orEmpty().map { it.jsonPrimitive.content }
-                finish(door, "finish_work", work, ids)
+                val start = (args?.get("index") as? JsonPrimitive)?.intOrNull?.let(ids::getOrNull)
+                // (The bridge names a list only for a start that installs a queue: `start_list`.)
+                finish(door, "finish_work", work, ids, work.text("list"), start)
             }
             effect.obj("load_pull")?.let { work ->
                 val ids = (work.obj("queue")?.get("songs") as? JsonArray).orEmpty().map { it.jsonPrimitive.content }
@@ -1205,6 +1284,11 @@ internal class PhoneLink(
                     speak(heldTransportWords(name.orEmpty()))
                 }
                 transportResult?.text("app_transport") == "queue_lookup" -> turn.queueLookup?.invoke()
+                transportResult?.text("app_transport") == "list_lapsed" -> turn.lapsed?.let { instead ->
+                    // Checked again where it runs: a sign-out, another session or a later press
+                    // may have come between this turn and the hand-off to Main.
+                    if (turn.allowed()) scope.launch(Dispatchers.Main) { if (turn.allowed()) instead() }
+                }
             }
         }
         val linkWake = out["next_ms"]?.jsonPrimitive?.longOrNull
@@ -1232,7 +1316,7 @@ internal class PhoneLink(
         }
     }
 
-    private fun finish(door: Door, kind: String, work: JsonObject, ids: List<String>) {
+    private fun finish(door: Door, kind: String, work: JsonObject, ids: List<String>, list: String? = null, start: String? = null) {
         val handle = work.text("handle")?.toLongOrNull() ?: return
         if (ids.isEmpty()) {
             post(effect(kind) { put("work", handle); put("found", JsonArray(emptyList())) })
@@ -1251,10 +1335,19 @@ internal class PhoneLink(
             } catch (_: Exception) {
                 emptyMap()
             }
+            val known = list?.takeIf { key ->
+                try {
+                    LinkLists.known(key, start?.let(songs::get), knowsPlaylist)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+            }
             mailbox.send(Turn(effect(kind) {
                 put("work", handle)
                 put("found", buildJsonArray { songs.keys.forEach { add(JsonPrimitive(it)) } })
-            }, songs, door, lookupFinished = true))
+            }, songs, door, lookupFinished = true, list = known))
         }
     }
 
@@ -1266,6 +1359,7 @@ internal class PhoneLink(
         private val original: JsonObject,
         private var captured: LinkSide.Capture?,
         private val continuing: ContinuePress?,
+        private val knownList: String? = null,
     ) {
         var appliedChoice: LinkSide.ChoiceState? = null
             private set
@@ -1277,7 +1371,7 @@ internal class PhoneLink(
         @Keep
         fun readSteeredPlayer(): ByteArray? {
             val latest = side?.takeIf { it === player && fence.get() == expectedFence && wanted() }?.latestSteered()
-            return latest?.wire(clock())?.toString()?.encodeToByteArray()
+            return latest?.let { forAccount(it, clock()) }?.toString()?.encodeToByteArray()
         }
 
         /** One-host mode, on the link's turn and before the player is stopped: the writer's fence. */
@@ -1320,7 +1414,9 @@ internal class PhoneLink(
                         if (side == null || side !== player || source !== door || !wanted()) return@carryOut null
                         if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
                         if (sender != null && !Core.nexusLinkPeerAllowed(source.machine, sender, clock())) return@carryOut null
-                        val result = side.apply(request, request.revision, songs, captured)
+                        // C48: the list goes in only as this turn's lookup found it.
+                        val checked = request.copy(list = request.list?.takeIf { it == knownList })
+                        val result = side.apply(checked, request.revision, songs, captured)
                         if (result == LinkSide.REFUSED) null else result to side.capture()
                     }
                 }
@@ -1330,9 +1426,30 @@ internal class PhoneLink(
             appliedChoice = updated?.gate?.choice()
             return buildJsonObject {
                 put("changed", applied?.first ?: LinkSide.REFUSED)
-                put("player", updated?.wire(if (oneHost) 0L else clock()) ?: original)
+                put("player", updated?.let { forAccount(it, if (oneHost) 0L else clock()) } ?: original)
             }.toString().encodeToByteArray()
         }
+    }
+
+    /**
+     * P64 audit, MUST 4: the capture's wire for the signed-in account only, stamped with that
+     * account's generation (the number its lines carry), so the bridge uses it only on that
+     * account's line; null when the queue captured is another person's. Only an empty player
+     * is nobody's: it is told as it is, stamped for the account signed in (a blank player for
+     * its lines until its own queue is captured). A queue with nobody's name on it (an account
+     * retired, its queue not yet cleared: ruling 4 of the round-2 witness) is null, never
+     * given another account's number. Before the bridge has an account session (no line can
+     * be that account's yet), an account's queue is told stamped with a generation no line
+     * carries: the device's own rules read it, no line is told it.
+     */
+    private fun forAccount(capture: LinkSide.Capture, now: Long): JsonObject? {
+        if (capture.person == null && capture.holds) return null
+        val scope = refusalScope
+        if (scope != null && capture.person != null && capture.person != scope.person) return null
+        val wire = capture.wire(now)
+        val generation = (scope?.wire?.get("generation") as? JsonPrimitive)?.longOrNull
+            ?: if (scope == null && capture.person != null) NO_LINE_YET else return wire
+        return JsonObject(wire + ("account" to JsonPrimitive(generation)))
     }
 
     private fun nonce(): String = ByteArray(16).also(random::nextBytes).joinToString("") {
@@ -1351,6 +1468,8 @@ internal class PhoneLink(
         private const val TAP_SHOWN_MS = 1_500L
         /** A row handle that is no row: a start for a host whose place has gone. */
         private const val NO_ROW = -2L
+        /** The account stamp of a queue captured before the bridge has an account session. */
+        private const val NO_LINE_YET = -1L
         private const val CONTINUE_DECLINED = "Couldn't move the music. Try again."
         private const val HEX = "0123456789abcdef"
         /** Diagnostics' own note when the link clock's backstop held a wake back (P44). */

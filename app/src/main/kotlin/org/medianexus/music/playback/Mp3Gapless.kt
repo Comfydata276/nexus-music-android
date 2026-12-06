@@ -202,7 +202,7 @@ class Mp3HeaderReader(private val mp3: androidx.media3.extractor.Extractor) : an
  * [Mp3Trim]). Everything else is Media3's.
  */
 @OptIn(UnstableApi::class)
-class GaplessAudioRenderer(
+internal class GaplessAudioRenderer(
     context: Context,
     codecs: MediaCodecAdapter.Factory,
     selector: MediaCodecSelector,
@@ -210,10 +210,26 @@ class GaplessAudioRenderer(
     handler: Handler?,
     listener: AudioRendererEventListener?,
     sink: AudioSink,
+    /** C48: where the output's streams begin and what has been read (see [SinkClock]). */
+    private val clock: SinkClock? = null,
     /** Told, once for each decoder met, which one plays MP3 and what is trimmed for it. */
     private val note: (String) -> Unit = {},
 ) : MediaCodecAudioRenderer(context, codecs, selector, decoderFallback, handler, listener, sink) {
     private var said: String? = null
+
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        super.render(positionUs, elapsedRealtimeUs)
+        // The flag is of the stream being read, which is a successor's once the renderer
+        // reads ahead: told with where that stream begins.
+        clock?.read(hasReadStreamToEnd(), streamOffsetUs)
+    }
+
+    override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
+        // Media3's own takes the newest stream as the output's, without telling the sink, and
+        // flushes the sink. (A stream moved on to otherwise is told through the sink.)
+        super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame)
+        clock?.positionReset(outputStreamOffsetUs)
+    }
 
     override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
         var given = format

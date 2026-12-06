@@ -7,6 +7,7 @@ import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
@@ -101,6 +102,11 @@ internal class LiveDriver(
     private val wakeTimer = WakeTimer(worker, now, heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
+    /** A write's deadline is kept by its own timer, never by the account worker, whose
+     *  durable saves must not postpone it (P64 read round, ruling 1). */
+    private val deadlines = ScheduledThreadPoolExecutor(1, namedNexusThread("nexus-live-deadline")).apply {
+        removeOnCancelPolicy = true
+    }
     private data class Policy(
         val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean, val replyUntil: Long?,
     )
@@ -536,29 +542,51 @@ internal class LiveDriver(
         }
     }
 
-    /** On the writer. A text frame as before; in one-host mode a report grant is written by its
-     * deadline or handed back unwritten. Every successful report write returns that grant's
-     * permit. A write not finished by its deadline closes the line. */
+    /** On the writer. A text frame as before; an Ask forwarded with its request's deadline
+     * (C49: `write_by_ms` beside its text) is written by then or not at all, never late; in
+     * one-host mode a report grant is written by its deadline or handed back unwritten. Every
+     * successful report write returns that grant's permit. A write not finished by its
+     * deadline closes the line, retiring the partly written frame with it: the writer's own
+     * timer cancels the socket at the deadline, and a write that returns after it anyway is
+     * the same cancelled attempt, never Written. */
     private fun write(attempt: Attempt, permit: JsonObject) {
         var report: JsonObject? = null
         var deadline: ScheduledFuture<*>? = null
+        var writeBy: Long? = null
+        fun writtenBy(by: Long): Boolean {
+            val left = by - now()
+            if (left <= 0) return false
+            deadline = try {
+                deadlines.schedule({ attempt.line.cancel() }, left, MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+                return false
+            }
+            writeBy = by
+            return true
+        }
         val sent = attempt.line.send {
             val grant = checked(attempt, permit) ?: return@send null
-            val granted = grant.obj("report") ?: return@send grant.text("text")
+            val granted = grant.obj("report")
+            if (granted == null) {
+                val text = grant.text("text") ?: return@send null
+                if ("write_by_ms" !in grant) return@send text
+                val by = grant.long("write_by_ms") ?: return@send null
+                return@send text.takeIf { writtenBy(by) }
+            }
             if (!oneHost) return@send null
             report = granted
             val write = granted.obj("write") ?: return@send null
             val by = write.long("write_by_ms") ?: return@send null
-            val left = by - now()
-            if (left <= 0) return@send null
-            deadline = try {
-                worker.schedule({ attempt.line.cancel() }, left, MILLISECONDS)
-            } catch (_: RejectedExecutionException) {
-                return@send null
-            }
+            if (!writtenBy(by)) return@send null
             granted.text("body")
+        }.let { sent ->
+            deadline?.cancel(false)
+            val by = writeBy
+            if (sent == LiveLine.Sent.WRITTEN && by != null && now() >= by) {
+                attempt.line.cancel()
+                LiveLine.Sent.FAILED
+            } else sent
         }
-        deadline?.cancel(false)
         LinkTrace.stamp("line wrote $sent")
         val write = report?.obj("write") ?: return
         val reportPermit = write.obj("permit") ?: return
@@ -781,6 +809,7 @@ internal class LiveDriver(
         status.value = null
         reader.shutdownNow()
         writer.shutdownNow()
+        deadlines.shutdownNow()
     }
 
     private fun effects(line: JsonObject) = (line["effects"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()

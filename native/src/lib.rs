@@ -25,6 +25,7 @@ mod client;
 mod link_ingress;
 mod link_contract;
 mod link_phone;
+mod link_sound;
 mod sharing;
 mod listening;
 mod nexus_requests;

@@ -62,13 +62,15 @@ class MainActivity : ComponentActivity() {
         window.isNavigationBarContrastEnforced = false
         val graph = graph
         setContent {
+            var muted = false
             val level = volumeFeedback?.let { feedback ->
                 graph.phoneLink?.let { link ->
                     val snapshot by link.state.collectAsStateWithLifecycle()
+                    muted = link.displayedMuted(feedback, snapshot)
                     link.displayedVolume(feedback, snapshot)
                 }
             }
-            CompositionLocalProvider(LocalToasts provides graph.toasts) { Root(graph, level) }
+            CompositionLocalProvider(LocalToasts provides graph.toasts) { Root(graph, level, muted) }
         }
         // The screens talk to the player only while they can be seen, and only once someone
         // is signed in: before that there's nothing it could play, and binding to it would
@@ -185,7 +187,7 @@ internal class FollowedVolumeInput {
 }
 
 @Composable
-private fun Root(graph: Graph, volumeLevel: Int?) {
+private fun Root(graph: Graph, volumeLevel: Int?, volumeMuted: Boolean = false) {
     val settings by graph.settings.state.collectAsStateWithLifecycle()
     val colors = remember(settings.theme) { themeNamed(settings.theme) }
     NexusTheme(colors) {
@@ -238,7 +240,8 @@ private fun Root(graph: Graph, volumeLevel: Int?) {
                     color = Theme.colors.panel,
                     contentColor = Theme.colors.text,
                 ) {
-                    Text(stringResource(R.string.link_volume_level, volumeLevel), Modifier.padding(12.dp))
+                    // C48: muted is said apart from a level of zero.
+                    Text(if (volumeMuted) stringResource(R.string.link_volume_muted) else stringResource(R.string.link_volume_level, volumeLevel), Modifier.padding(12.dp))
                 }
             }
         }

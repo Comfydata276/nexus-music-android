@@ -38,7 +38,9 @@ import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.parts.TrackRow
 import org.medianexus.music.ui.parts.TrackRowData
 import org.medianexus.music.ui.parts.clock
+import org.medianexus.music.ui.player.aimAtFingerDown
 import org.medianexus.music.ui.player.paintedListPlayback
+import org.medianexus.music.ui.player.rememberPaintedAt
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.PageFeed
 import org.medianexus.music.ui.shell.SongMenu
@@ -118,6 +120,8 @@ fun SongListPage(
     val offline by remember(marks) { derivedStateOf { marks.offline } }
     val player = ui.player
     val playback = paintedListPlayback()
+    // The header's presses are aimed at what was painted when their finger went down (rule A).
+    val pressed = rememberPaintedAt(playback)
     val from = playback.from
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     val likedSet = likedSongs()
@@ -195,14 +199,22 @@ fun SongListPage(
                     canPlay = (!songs.isNullOrEmpty() && shown?.isNotEmpty() != false) || playOverride != null,
                     playing = playingHere,
                     onPlay = {
+                        val at = pressed.forPress()
                         when {
-                            from.isList(key) -> player.playPause(playback.aim, wasPlaying = !from.paused)
+                            at.from.isList(key) -> player.playPause(at.aim, wasPlaying = !at.from.paused) {
+                                // The list stopped playing there meanwhile: what the button does then.
+                                when {
+                                    playOverride != null -> playOverride()
+                                    !songs.isNullOrEmpty() -> shown?.firstOrNull()?.let { play(it, anyStart = true) }
+                                }
+                            }
                             playOverride != null -> playOverride()
                             !songs.isNullOrEmpty() -> shown?.firstOrNull()?.let { play(it, anyStart = true) }
                         }
                     },
                     shuffle = shuffle,
-                    onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
+                    onShuffle = { ui.toggleListShuffle(key, pressed.forPress(), shuffle) },
+                    modifier = Modifier.aimAtFingerDown(pressed),
                     liked = liked,
                     onLike = onLike,
                     inline = inline,

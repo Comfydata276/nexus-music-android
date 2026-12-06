@@ -175,6 +175,15 @@ class PageCache(
         return now
     }
 
+    /** The page's value if it is held in memory now; null otherwise. It never reads the disk
+     *  and never waits for a write or a clear (C48: an optional check made while a start is
+     *  carried out must not hold it up). */
+    fun <T> held(spec: PageSpec<T>): T? = synchronized(state) {
+        val slot = slots[spec.key] ?: return@synchronized null
+        @Suppress("UNCHECKED_CAST")
+        heldValue(spec.key, slot)?.value as T?
+    }
+
     /** The kept copy of a page, from memory or disk; null if there isn't one (or it can no
      *  longer be read, as when the app has changed how pages are written). */
     suspend fun <T> kept(spec: PageSpec<T>): T? {

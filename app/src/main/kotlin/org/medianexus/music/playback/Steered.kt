@@ -43,6 +43,10 @@ internal data class Steered(
             val stale = view.value("stale")?.booleanOrNull == true
             val projected = !stale && player.value("playing")?.booleanOrNull == true
             val pending = view.value("pending")?.booleanOrNull == true
+            // C48: with the player's sound status for this version, core says whether it means
+            // to play and whether it is sounding (the bridge's envelope).
+            val wanted = envelope.value("play_wanted")?.booleanOrNull?.takeIf { !stale }
+            val sounding = envelope.value("sounding")?.booleanOrNull?.takeIf { !stale }
             return Steered(
                 handle = handle,
                 queueNumber = against.value("queue_number")?.longOrNull ?: return null,
@@ -59,8 +63,8 @@ internal data class Steered(
                 ),
                 positionMs = envelope.value("position_ms")?.longOrNull ?: 0,
                 durationMs = now?.duration?.times(1_000L) ?: 0,
-                playing = !stale && (view.value("confirmed_playing")?.booleanOrNull ?: projected),
-                playButtonShowsPause = projected,
+                playing = !stale && (sounding ?: view.value("confirmed_playing")?.booleanOrNull ?: projected),
+                playButtonShowsPause = wanted ?: projected,
                 stale = stale,
                 pending = pending,
                 shuffle = full.value("shuffle")?.booleanOrNull == true,

@@ -240,6 +240,7 @@ class Graph(
             oneHost = BuildConfig.NEXUS_ONE_HOST,
             speak = { words -> toasts.show(words) },
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
+            knowsPlaylist = { id -> accounts.state.value?.knowsPlaylist(id) == true },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
             // (The account whose turn made it, by its folder: written there whoever is signed in.)
@@ -502,6 +503,8 @@ class Graph(
     /** Sign out was tapped (both modes): nothing of the account is sent from now, its music
      *  stops at once if the player is running, and nothing starts until it has gone. */
     fun signOutPressed() {
+        // Signing out is a choice about where sound should be: nowhere (rule D).
+        org.medianexus.music.playback.Choices.chooseWhere()
         signOutTapped = android.os.SystemClock.elapsedRealtime() to session.state.value
         session.fenceMusicForSignOut()
         stopForSignOut?.invoke()

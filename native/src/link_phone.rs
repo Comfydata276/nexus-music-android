@@ -11,10 +11,10 @@ use jni::{JNIEnv, JavaVM, objects::{GlobalRef, JByteArray, JClass, JObject, JVal
 use nexus_core::{
     link::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
-        command::Command,
-        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready},
+        command::{Command, SourceList},
+        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready, SteeringSummary},
         host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
-        message::{Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want},
+        message::{Against, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
         rule::Waiting,
@@ -35,6 +35,8 @@ mod volume_keys;
 use volume_keys::{HardwareKey, LegacyKeys, PendingKeys};
 
 const UNAVAILABLE: &str = "The phone's link turn could not be completed.";
+/// Core's spacing of sound notices to one peer (one a rolling second), and a little after.
+const SOUND_NOTICE_WAKE_MS: u64 = 1_010;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -57,6 +59,21 @@ struct PlayerState {
     queued: usize,
     revision: u64,
     choosing: Option<u64>,
+    /// C48: the current entry's library ID (none for a station, or with nothing loaded).
+    song: Option<String>,
+    /// C48: core's sound tracker's sample for that entry, taken on the player's own looper
+    /// (`link_sound.rs`, fed by `playback/LinkSound.kt`).
+    sound: Option<crate::link_sound::SoundOut>,
+    /// C48: the route key of the list the queue was started from ("album:<id>", "songs"…),
+    /// or one a peer's start named and the phone found in this account's library.
+    list: String,
+    /// C48: the platform music stream's mute flag (not the player's own volume).
+    muted: Option<bool>,
+    /// The account generation the app captured this under (the number its lines carry):
+    /// the player is told only on that account's line (P64 audit, MUST 4). Negative: an
+    /// account's queue whose lines the app has not yet seen (told on no line). Absent: nobody's
+    /// queue, told as before.
+    account: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -71,16 +88,34 @@ struct Player<'a> {
     state: PlayerState,
     apply: &'a Apply<'a>,
     presentation: Option<&'a Cell<bool>>,
+    /// Set once this turn meets a line of an account other than the one the player was
+    /// captured under: from then on the turn tells no player at all (P64 audit, MUST 4).
+    withheld: Option<&'a Cell<bool>>,
+    blank: PlayerState,
 }
 
 impl<'a> Player<'a> {
     fn new(state: PlayerState, apply: &'a Apply<'a>) -> Self {
-        Self { state, apply, presentation: None }
+        Self { state, apply, presentation: None, withheld: None, blank: PlayerState::default() }
     }
 
     fn presenting(mut self, flag: &'a Cell<bool>) -> Self {
         self.presentation = Some(flag);
         self
+    }
+
+    fn withholding(mut self, flag: &'a Cell<bool>) -> Self {
+        self.withheld = Some(flag);
+        self
+    }
+
+    fn held_back(&self) -> bool {
+        self.withheld.is_some_and(Cell::get)
+    }
+
+    /// The player as this turn may tell it: nothing once it is held back.
+    fn s(&self) -> &PlayerState {
+        if self.held_back() { &self.blank } else { &self.state }
     }
 }
 
@@ -92,7 +127,7 @@ impl LivePlayer for Player<'_> {
     }
 
     fn facts(&self) -> LiveFacts {
-        let s = &self.state;
+        let s = self.s();
         let shown = s.steer_playing.filter(|_| self.presentation.is_some_and(Cell::get));
         LiveFacts {
             queue_number: s.queue_number,
@@ -104,21 +139,37 @@ impl LivePlayer for Player<'_> {
     }
 
     fn brief(&self) -> Brief {
-        let now = self.state.full.now.as_ref();
+        let now = self.s().full.now.as_ref();
         Brief {
-            playing: self.state.playing,
+            playing: self.s().playing,
             title: now.map_or_else(String::new, |entry| entry.title.clone()),
             artist: now.map_or_else(String::new, |entry| entry.artist.clone()),
         }
     }
 
     fn full(&self) -> Full {
-        let f = &self.state.full;
+        let f = &self.s().full;
         Full::fitted(f.position, f.now.clone(), f.queue.iter().cloned(), self.to_come(), &f.context, f.shuffle, f.repeat, f.volume)
     }
 
+    fn applied_song(&self) -> Option<String> {
+        self.s().song.clone().filter(|_| self.has_song())
+    }
+
+    fn applied_sound(&self) -> Option<SoundSample> {
+        self.s().sound.filter(|_| self.has_song()).map(crate::link_sound::SoundOut::sample)
+    }
+
+    fn applied_list(&self) -> Option<SourceList> {
+        self.has_song().then(|| SourceList::from_route_key(&self.s().list)).flatten()
+    }
+
+    fn applied_muted(&self) -> Option<bool> {
+        self.s().muted
+    }
+
     fn applied_volume(&self) -> Option<f64> {
-        self.state.applied_volume.filter(|level| level.is_finite() && (0.0..=1.0).contains(level))
+        self.s().applied_volume.filter(|level| level.is_finite() && (0.0..=1.0).contains(level))
     }
 
     fn apply_volume_step(&mut self, count: i8) -> Carried {
@@ -127,17 +178,20 @@ impl LivePlayer for Player<'_> {
     }
 
     fn handed(&self) -> Handed {
-        let s = &self.state;
+        let s = self.s();
         Handed::fitted(&s.movable, s.queued, s.full.position, &s.full.context)
     }
 
-    fn has_song(&self) -> bool { self.state.full.now.is_some() }
-    fn can_start(&self) -> bool { self.state.can_start.unwrap_or(self.state.accepts_control) }
-    fn entry_at(&self, at: usize) -> Option<String> { self.state.ahead.get(at).cloned() }
-    fn ahead(&self) -> Vec<String> { self.state.ahead.clone() }
-    fn to_come(&self) -> usize { self.state.ahead.len() }
+    fn has_song(&self) -> bool { self.s().full.now.is_some() }
+    fn can_start(&self) -> bool { self.s().can_start.unwrap_or(self.s().accepts_control) }
+    fn entry_at(&self, at: usize) -> Option<String> { self.s().ahead.get(at).cloned() }
+    fn ahead(&self) -> Vec<String> { self.s().ahead.clone() }
+    fn to_come(&self) -> usize { self.s().ahead.len() }
 
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried {
+        if self.held_back() {
+            return Carried::Refused;
+        }
         let mut ways = Ways::default();
         ways.begin(who, true);
         let owed = ways.touch(who, command.touches());
@@ -174,13 +228,20 @@ enum Event {
     Choose { row: u64 },
     PauseRow { row: u64 },
     Press { view: Option<u64>, origin: PhoneOrigin, input: PhoneInput },
-    HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction },
-    SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction },
+    /// C48: `list` is the source list a collection page painted as playing on that player
+    /// (its route key): the press is for that list, and lapses with it (P57).
+    /// `summary`: the handle of core's summary the surface painted when the gesture began
+    /// (rule A); a press with neither a view nor a summary aims at nothing painted.
+    HostControl { view: Option<u64>, device: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String>,
+        #[serde(default)] summary: Option<u64> },
+    SteerControl { row: Option<u64>, view: Option<u64>, action: ScreenAction, #[serde(default)] list: Option<String>,
+        #[serde(default)] summary: Option<u64> },
     HardwareVolume { row: u64, direction: i8, intervals: u32, repeat: bool, key: String },
     #[cfg(test)]
     VolumeKey { row: u64, to: f64, key: String, depends_on: Option<String> },
     Takeover { routing: u64, stale: bool, origin: usize, input: usize },
-    Play { row: u64, songs: Vec<String>, start: usize, context: String },
+    /// C48: `list` is the route key of the list the songs were started from, if known.
+    Play { row: u64, songs: Vec<String>, start: usize, context: String, #[serde(default)] list: Option<String> },
     PlayHere { peer: Option<PaintedPeer> },
     ContinueHere { press: u64, device: u64 },
     CancelContinue { press: u64 },
@@ -326,6 +387,49 @@ fn is_zero(count: &u64) -> bool {
     *count == 0
 }
 
+/// An entry of a player as core orders it (its generation and queue number): what a press
+/// was made on, and what a surface paints.
+fn entry_order(against: Against) -> (u64, u64) {
+    (against.at.generation, against.queue_number)
+}
+
+/// A press's name in its words, as Windows' `host_press_name`.
+fn press_name(action: &ScreenAction) -> Option<&'static str> {
+    Some(match action {
+        ScreenAction::Transport(press) => match press {
+            Press::Toggle => "Play/Pause",
+            Press::Play(true) => "Play",
+            Press::Play(false) => "Pause",
+            Press::Next => "Next",
+            Press::Previous => "Previous",
+            Press::Seek(_) => "Seek",
+            // A volume press has its own outcome (the volume steps' notices).
+            Press::Volume(_) => return None,
+            Press::Remove(_) => "Remove from queue",
+            Press::Jump(_) => "Play queue entry",
+            Press::Move(..) => "Move queue entry",
+            Press::Clear(_) => "Clear queue",
+            Press::Shuffle => "Shuffle",
+            Press::Repeat => "Repeat",
+        },
+        ScreenAction::QueueSongs { .. } => "Add to queue",
+        // A queue lookup is not a press; a take here has its own outcome (the offer's).
+        ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere => return None,
+    })
+}
+
+/// The words for a press that ended unannounced (Windows' `HostPresses::settle`).
+fn press_not_sent(name: &str, target: Option<&str>, reason: PressRefusalReason) -> String {
+    let why = match reason {
+        PressRefusalReason::SelectionChanged => "The host or its connection changed. ",
+        PressRefusalReason::Expired => "The request timed out. ",
+        PressRefusalReason::ViewUnavailable => "The player information wasn\u{2019}t available. ",
+        _ => "",
+    };
+    let to = target.map_or_else(String::new, |target| format!(" to {target}"));
+    format!("{name} wasn\u{2019}t sent{to}. {why}Check Connect and try again.")
+}
+
 #[derive(Default)]
 struct Slots<T> {
     next: u64,
@@ -426,6 +530,8 @@ fn host_actions(device: &LiveDevice, stale: bool, offer: bool) -> [[u8; INPUTS.l
 
 struct RemotePreview {
     peer: LivePeer,
+    /// The player version the push was for: the version its player facts are painted for.
+    against: Against,
     order: (u64, u64, u64),
     until_ms: u64,
     song: Value,
@@ -454,7 +560,7 @@ impl RemotePreview {
             || json!({"title": state.title, "artist": state.artist}),
             |entry| json!(entry),
         );
-        Some(Self { peer, order, until_ms: now_ms.saturating_add(5_000), song })
+        Some(Self { peer, against: state.against, order, until_ms: now_ms.saturating_add(5_000), song })
     }
 }
 
@@ -639,6 +745,20 @@ pub(crate) struct Phone {
     volume_expired: usize,
     volume_expiry_shown: bool,
     preview: Option<RemotePreview>,
+    /// Core's display of the shown player while its Full catches up (a notice or a command
+    /// answer's Brief moved it on), as last painted: presses on that painting quote it.
+    shown_summary: Option<SteeringSummary>,
+    /// The summaries painted, by handle: a press quotes the one its surface showed when the
+    /// gesture began, never the bridge's latest (P64 closing round, rule A).
+    summaries: Slots<SteeringSummary>,
+    /// Each press of the person's still owed an outcome, with its name and where it went: a
+    /// refusal core does not announce is given words here, as Windows' `HostPresses` (rule B).
+    presses: VecDeque<(Nonce, &'static str, Option<String>)>,
+    /// The press this call made (its own plain notice already says what became of it).
+    calling_press: Option<Nonce>,
+    /// Summary-bound presses still waiting, with the entry (generation, queue number) of the
+    /// summary each quoted: a waiting look belongs to that entry only (rule C, second closing round).
+    summary_presses: Vec<(Nonce, (u64, u64))>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
     rows: Slots<LivePeer>,
@@ -659,6 +779,8 @@ pub(crate) struct Phone {
     route_peer: Option<LivePeer>,
     took_over_at_fallback: bool,
     settled_mark: Option<u64>,
+    /// C48: the sound status last seen on a turn, and since when (`sound_wake`).
+    sound_seen: Option<(Option<SoundStatus>, u64)>,
     /// One-host mode (the app's switch on); None is today's steer device.
     host: Option<HostSide>,
     /// One-host mode: the offer just taken, for the app to play.
@@ -683,6 +805,12 @@ impl Phone {
         if one_host.is_none() {
             device.enable_volume_steps();
         }
+        // C48: the player facts, served for this phone's player and offered for the one it
+        // shows. Core keeps released peers' bytes as they were.
+        device.enable_applied_song();
+        device.enable_applied_sound();
+        device.enable_applied_list();
+        device.enable_applied_mute();
         Self {
             device,
             host: one_host.map(|_| HostSide::default()),
@@ -709,6 +837,11 @@ impl Phone {
             #[cfg(test)]
             test_mutation: None,
             preview: None,
+            shown_summary: None,
+            summaries: Slots { next: 0, values: BTreeMap::new() },
+            presses: VecDeque::new(),
+            calling_press: None,
+            summary_presses: Vec::new(),
             continuing: None,
             continue_result: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
@@ -729,6 +862,7 @@ impl Phone {
             route_peer: None,
             took_over_at_fallback: false,
             settled_mark: None,
+            sound_seen: None,
         }
     }
 
@@ -755,7 +889,7 @@ impl Phone {
                 break;
             }
             match effect {
-                LiveEffect::Send { line, peer } if *line == key.peer.line && peer.to == key.peer.place
+                LiveEffect::Send { line, peer, .. } if *line == key.peer.line && peer.to == key.peer.place
                     && peer.nonce == key.nonce && peer.kind == PeerKind::Ask => key.status = VolumeStatus::Sent,
                 LiveEffect::Answered { id, answer: Some(answer) } if matches_key(id) => {
                     key.status = match answer {
@@ -964,6 +1098,9 @@ impl Phone {
 
     fn press_effects_for(&mut self, effects: Vec<LiveEffect>, volume_press: Option<(Nonce, bool)>) -> Vec<LiveEffect> {
         let outcomes = self.device.take_press_outcomes();
+        let mut effects = effects;
+        let said = self.settle_presses(&effects, &outcomes);
+        effects.extend(said);
         self.volume_effects(&effects);
         self.volume_effects(&outcomes);
         let plain_notice = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty()));
@@ -1002,6 +1139,54 @@ impl Phone {
             }
         }
         effects
+    }
+
+    /// Note a press of the person's as it is made: its name, and the player it went to.
+    fn note_press(&mut self, name: Option<&'static str>, nonce: Option<Nonce>) {
+        self.calling_press = None;
+        let (Some(name), Some(nonce)) = (name, nonce) else { return };
+        self.calling_press = Some(nonce);
+        let target = self.device.steering().map(str::to_owned);
+        self.presses.push_back((nonce, name, target));
+        while self.presses.len() > 64 {
+            self.presses.pop_front();
+        }
+    }
+
+    /// Rule B, as Windows' `HostPresses::settle`: every press ends in one outcome the person
+    /// can see. An outcome core announced, an answer, or a press routed here ends it as it is;
+    /// a refusal core marks as not announced is given words here, unless the person's own
+    /// newer press replaced it (S39) or this very call already said why.
+    fn settle_presses(&mut self, effects: &[LiveEffect], outcomes: &[LiveEffect]) -> Vec<LiveEffect> {
+        let plain_notice = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty())
+            || matches!(effect, LiveEffect::ScopedRefusal(refusal) if !refusal.said.words.is_empty()));
+        let mut said = Vec::new();
+        let mut take = |presses: &mut VecDeque<(Nonce, &'static str, Option<String>)>, nonce: &Nonce| {
+            presses.iter().position(|(noted, _, _)| noted == nonce).and_then(|at| presses.remove(at))
+        };
+        for effect in effects.iter().chain(outcomes) {
+            match effect {
+                LiveEffect::PressRefused { nonce, reason, announced, .. } => {
+                    let Some((_, name, target)) = take(&mut self.presses, nonce) else { continue };
+                    let own_notice = plain_notice && self.calling_press == Some(*nonce);
+                    if *announced || own_notice || *reason == PressRefusalReason::Superseded {
+                        continue;
+                    }
+                    said.push(LiveEffect::Say(press_not_sent(name, target.as_deref(), *reason)));
+                }
+                LiveEffect::Answered { id, .. } | LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => {
+                    take(&mut self.presses, &id.nonce);
+                }
+                LiveEffect::PressRoutedHere { nonce } => {
+                    take(&mut self.presses, nonce);
+                }
+                LiveEffect::PressOutcomesLost => self.presses.clear(),
+                _ => {}
+            }
+        }
+        let presses = &self.presses;
+        self.summary_presses.retain(|(nonce, _)| presses.iter().any(|(noted, _, _)| noted == nonce));
+        said
     }
 
     fn drain_press_outcomes(&mut self) {
@@ -1072,7 +1257,13 @@ impl Phone {
         };
         let presentation = Cell::new(false);
         let audio_start = player.audio_start;
-        let mut player = Player::new(player, &apply).presenting(&presentation);
+        // P64 audit, MUST 4: a player captured under one account is told only on that
+        // account's lines (a sign-out and a sign-in while the app's turn waited: the next
+        // account's Ready and asks arrive in this turn); on any other line it is not told.
+        let account = player.account;
+        let foreign = |line: LineId| account.is_some_and(|account| u64::try_from(account).ok() != Some(line.account_generation));
+        let withheld = Cell::new(self.place_kinds.as_ref().is_some_and(|(line, _)| foreign(*line)));
+        let mut player = Player::new(player, &apply).presenting(&presentation).withholding(&withheld);
         let authorized = |peer, at| link_authorized(machine, peer, at);
         let mut nonces = nonces.iter().filter_map(|text| Nonce::from_hex(text));
         let mut ways = Ways::default();
@@ -1098,6 +1289,11 @@ impl Phone {
         let mut ingress_fault = false;
         match take_link_ingress(machine) {
             Ok(inputs) => for input in inputs {
+                // (Judged by the line each input came over: a player of account 1 is not told
+                // on account 2's line, and is told again on its own.)
+                if let Some(line) = input.line() {
+                    withheld.set(foreign(line));
+                }
                 let mut full = None;
                 let was_volume = self.device.steering_volume(now_ms, &authorized).map(|(level, _)| level);
                 let received = match input {
@@ -1115,7 +1311,7 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch { marked, preview, look, volume } => {
+                    Ingress::Dispatch { line, marked, preview, look, volume } => {
                         if let Some((peer, state)) = preview
                             && self.device.selected_peer() == Some(peer) && authorized(peer, now_ms)
                             && let Some(before) = self.views.values.values().rev().find(|view| view.peer == peer)
@@ -1125,7 +1321,9 @@ impl Phone {
                             self.preview = Some(next);
                         }
                         if look {
-                            read().map_or_else(Vec::new, |current| self.receive_steered_look(marked, current, &turn))
+                            // (A fresh reading is told only on its own account's line too.)
+                            read().filter(|current| !withheld.get() && current.account.is_none_or(|account| u64::try_from(account).ok() == Some(line.account_generation)))
+                                .map_or_else(Vec::new, |current| self.receive_steered_look(marked, current, &turn))
                         } else {
                             full = volume;
                             self.device.receive(marked, &mut turn)
@@ -1169,6 +1367,8 @@ impl Phone {
                 effects.extend(self.press_effects(Vec::new()));
             }
         }
+        // The rest of the turn speaks on the current line.
+        withheld.set(self.place_kinds.as_ref().is_some_and(|(line, _)| foreign(*line)));
         let mut staged = Vec::new();
         if !ingress_fault {
             if let Some(pending) = self.legacy_keys.retain_peer(self.device.selected_peer()) {
@@ -1208,9 +1408,28 @@ impl Phone {
                         offer_press = Some(press);
                         Vec::new()
                     }
-                    Event::HostControl { view, device, action } if !steer =>
-                        self.app_host_transport(action, view, device.and_then(DeviceId::new), nonces.next(), &mut turn, &mut staged),
-                    other => self.act(other, nonces.next(), &mut turn),
+                    Event::HostControl { view, device, action, list, summary } if !steer => {
+                        let nonce = nonces.next();
+                        self.note_press(press_name(&action), nonce);
+                        self.app_host_transport(action, view, summary, device.and_then(DeviceId::new), list.as_deref(), nonce, &mut turn, &mut staged)
+                    }
+                    Event::SteerControl { row, ref list, .. } if steer && self.list_lapsed(list.as_deref(),
+                        row.and_then(|row| self.rows.get(row)).map(|peer| peer.device), now_ms, turn.authorized) => {
+                        staged.push(json!({"app_transport": "list_lapsed"}));
+                        Vec::new()
+                    }
+                    other => {
+                        let nonce = nonces.next();
+                        let name = match &other {
+                            Event::SteerControl { action, .. } => press_name(action),
+                            Event::Play { .. } => Some("Play"),
+                            Event::PauseRow { .. } => Some("Pause"),
+                            Event::Press { input: PhoneInput::Control(press), .. } => press_name(&ScreenAction::Transport(*press)),
+                            _ => None,
+                        };
+                        self.note_press(name, nonce);
+                        self.act(other, nonce, &mut turn)
+                    }
                 };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
@@ -1223,6 +1442,7 @@ impl Phone {
                     self.incoming_mark = Some((key, peer));
                 }
                 effects.extend(self.press_effects(acted));
+                self.calling_press = None;
                 presentation.set(false);
                 reply_peer.set(None);
             }
@@ -1309,6 +1529,13 @@ impl Phone {
             let notice = self.announce_with_audio(&rows, nonce, &mut turn, steer_audio);
             effects.extend(self.press_effects(notice.into_iter().collect()));
         }
+        // C48: after ordinary state, a change of sound for the peers that asked to hear it,
+        // unless an ordinary notice of this state is still to go to them and can carry it.
+        let sound_wake = if ingress_fault { None } else {
+            let pending = self.ordinary_pending(&rows, &turn, steer_audio);
+            effects.extend(self.device.publish_sound(|| nonces.next(), &pending, &mut turn));
+            self.sound_wake(turn.player.applied_sound().map(|sample| sample.status), now_ms)
+        };
         for effect in &effects {
             if !steer && let LiveEffect::Send { peer, .. } = effect
                 && peer.kind == PeerKind::Ask
@@ -1345,7 +1572,7 @@ impl Phone {
                 }.map(|at| at.max(now_ms.saturating_add(250)))
             });
             let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
-            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms)],
+            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake],
                 [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
         presentation.set(false);
@@ -1359,14 +1586,83 @@ impl Phone {
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let play_here_waiting = controls_remote && self.device.play_here_pending();
         let transport_waiting = controls_remote && self.device.transport_waiting_for_full();
-        let action_waiting = play_here_waiting || transport_waiting || view.as_ref().is_some_and(|view| view.pending);
+        let press_waiting = view.as_ref().is_some_and(|view| view.pending);
+        let action_waiting = play_here_waiting || transport_waiting || press_waiting;
+        // Core's display of the shown player when it is ahead of the Full (a sound notice, or a
+        // command answer's Brief): the players paint that song at once (P64 read round, ruling 2).
+        self.shown_summary = self.shown_summary(view.as_ref(), selected, controls_remote, now_ms, &authorized);
+        // C48: the selected (steer) or followed (one-host) peer's player facts, for the version
+        // painted: core's summary's, else the push preview's, else the current view's, never a
+        // stale one; none while a one-host view is held, whose reason comes first (contract,
+        // "Android integration").
+        let painted = self.painted_version(view.as_ref(), selected, controls_remote, now_ms, &authorized);
+        let facts = painted.map(|(peer, version)| self.device.remote_player_facts(peer, version, now_ms, &authorized))
+            .unwrap_or_default();
+        // What the person just asked for is shown until its answer: while a press waits, its
+        // projection and its waiting look win on every surface over sound measured before it
+        // (ruling 3). But a projection belongs to the entry the press was made on (rule C,
+        // second closing round): it is drawn only while that entry is the one painted. Once
+        // the painted entry is another (core's summary of a newer song ahead of the Full the
+        // press waits on), that entry is drawn from what was reported about it, and the press
+        // goes on to its own outcome. This one decision, made here, is what the players read
+        // (`shown`), what the Devices row and the one-host row say, and Connect's status.
+        let painted_entry = painted.map(|(peer, against)| (peer, entry_order(against)));
+        let projected = view.as_ref().filter(|view| view.pending
+            && painted_entry == Some((view.peer, entry_order(view.against))));
+        let summary_waiting = transport_waiting && (self.summary_presses.is_empty()
+            || self.summary_presses.iter().any(|(_, entry)| painted_entry.is_some_and(|(_, painted)| painted == *entry)));
+        let pressing = play_here_waiting || summary_waiting || projected.is_some();
+        let sound = facts.sound.filter(|_| !pressing);
+        let sound_words = sound.and_then(|sound| sound.status.words()).unwrap_or_default();
+        let legacy_playing = self.shown_summary.as_ref().map_or_else(
+            || view.as_ref().is_some_and(|view| !view.stale && view.player.playing), |summary| summary.playing);
+        let shown_playing = projected.map(|view| view.player.playing)
+            .or_else(|| sound.map(|sound| sound.status.play_wanted(legacy_playing)))
+            .unwrap_or(legacy_playing);
+        let painted_title = self.shown_summary.as_ref().map(|summary| summary.title.clone())
+            .or_else(|| self.preview.as_ref().and_then(|preview| preview.song.get("title").and_then(Value::as_str).map(str::to_owned)))
+            .or_else(|| view.as_ref().and_then(|view| view.player.full.now.as_ref().map(|entry| entry.title.clone())))
+            .unwrap_or_default();
+        // The selected row says what that player is doing, as Windows' summary does.
+        let painted_row = painted.map(|(peer, _)| self.rows.remember(peer));
+        // Core's row says the sound it measured; while any press waits, the row says the same
+        // decision the players draw, in core's own summary words (rulings 3 and C): the press's
+        // projection on its own entry, else what was reported about the entry painted.
+        let waiting_about = painted.filter(|_| action_waiting).map(|(peer, against)| {
+            match sound.filter(|sound| sound.status.words().is_some()) {
+                Some(sound) => sound.status.about(&painted_title),
+                None => SteeringSummary {
+                    peer, against, title: painted_title.clone(), artist: String::new(), playing: shown_playing,
+                }.about(),
+            }
+        });
+        let rows: Vec<Value> = rows.into_iter().map(|mut row| {
+            if painted_row.is_some_and(|handle| row["handle"] == handle) {
+                if let Some(about) = &waiting_about {
+                    row["row"]["about"] = about.clone().into();
+                } else if let Some(sound) = sound.filter(|sound| sound.status.words().is_some()) {
+                    row["row"]["about"] = sound.status.about(&painted_title).into();
+                }
+            }
+            row
+        }).collect();
         // One-host mode: while the view is held, the screens show the host's last player.
         let view = view.or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized)
             .and_then(|host| host.host_player)).flatten());
         let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
             let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
-            json!({"handle": handle, "view": view, "position_ms": position_ms})
+            let mut envelope = json!({"handle": handle, "view": view, "position_ms": position_ms});
+            // With a sound status for this very version: the clock runs only while Playing,
+            // and the play button says what the player means to do (Windows' `play_wanted`).
+            if let Some(sample) = sound.filter(|_| painted == Some((view.peer, view.against))) {
+                let duration = view.player.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration));
+                let position = nexus_core::link::sound::position(sample, view.player.position(facts.heard_ms), duration, facts.heard_ms, now_ms);
+                envelope["position_ms"] = ((position.max(0.0) * 1000.0) as u64).into();
+                envelope["play_wanted"] = sample.status.play_wanted(view.player.playing).into();
+                envelope["sounding"] = (sample.status == SoundStatus::Playing).into();
+            }
+            envelope
         });
         let selected_row = selected.map(|peer| self.rows.remember(peer));
         self.route_peer = routing.steering().then(|| selected.or(self.route_peer)).flatten();
@@ -1384,7 +1680,7 @@ impl Phone {
         self.quiet_in_car();
         self.drain_press_outcomes();
         let brief = turn.player.brief();
-        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief));
+        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words, waiting_about.as_deref()));
         let next_ms = if self.host.is_some() {
             // (Core schedules a declined stop's retry in `next_deadline_ms`; a stop still under
             // way finishes on the turn the player's change wakes.)
@@ -1392,14 +1688,32 @@ impl Phone {
         } else {
             next_ms
         };
+        // The painted song while the Full catches up: core's summary's (its cover from the song
+        // the facts name), else the bridge's push preview.
+        let remote_preview = self.shown_summary.as_ref().filter(|summary| !summary.title.is_empty())
+            .map(|summary| json!({"title": summary.title, "artist": summary.artist}))
+            .or_else(|| self.preview.as_ref().map(|preview| preview.song.clone()));
         let snapshot = json!({
-            "rows": rows, "remote": view, "remote_preview": self.preview.as_ref().map(|preview| &preview.song),
+            "rows": rows, "remote": view, "remote_preview": remote_preview,
+            "remote_summary": self.shown_summary.clone().map(|summary| {
+                let playing = summary.playing;
+                json!({"handle": self.summaries.remember(summary), "playing": playing})
+            }),
             "routing": routing, "steering": self.device.steering(),
             "route_handle": routing_handle, "route_target": route_target,
             "route_actions": route_actions, "stale_route_actions": stale_route_actions,
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
             "play_here_waiting": play_here_waiting, "transport_waiting": transport_waiting,
-            "steering_status": if action_waiting { "" } else { steering_words.status },
+            // The painted entry as every player draws it, and whether a press made on it waits.
+            "shown": painted.map(|_| json!({"playing": shown_playing, "waiting": pressing})),
+            // A staged press awaiting its answer first, then the player's sound, then an owed
+            // Full or other steering status (contract, "Android integration").
+            "steering_status": if pressing { "" } else if !sound_words.is_empty() { sound_words } else { steering_words.status },
+            "remote_facts": painted.map(|_| json!({
+                "song": facts.song, "sound": sound.map(|sound| sound.status), "words": sound_words,
+                "list": facts.list.as_ref().map(SourceList::route_key), "muted": facts.muted,
+                "play_wanted": sound.map(|sound| sound.status.play_wanted(legacy_playing)),
+            })),
             "player_version": self.device.player_version(turn.player.facts().queue_number),
             "away": words::NOT_HERE,
         });
@@ -1620,7 +1934,74 @@ impl Phone {
 
     /// What the screens read in one-host mode: core's `HostView`, with each row's handle for
     /// a tap, and the activation the writer's fence is asked about.
-    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief) -> Value {
+    /// The peer and player version whose C48 facts the screens may paint: the selected peer
+    /// while it is steered (steer) or followed as the host (one-host, not held or dimmed), at
+    /// the version shown: the push preview's, else the current view's; never a stale view.
+    /// Core's display of the selected (steer) or followed (one-host, shown there and not held)
+    /// player when it is ahead of that player's Full: Windows' `steering_presentation` and
+    /// `followed_summary`. A followed host's last summary stands, as not playing, until a
+    /// fresh Full covers it.
+    fn shown_summary(&self, view: Option<&RemoteView>, selected: Option<LivePeer>, controls_remote: bool,
+        now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<SteeringSummary>
+    {
+        let selected = selected.filter(|peer| authorized(*peer, now_ms))?;
+        let summary = if self.host.is_some() {
+            let host = self.device.host_view(now_ms, authorized)?;
+            if host.dim || !matches!(host.shown, nexus_core::link::host::Shown::There { device, .. } if device == selected.device) {
+                return None;
+            }
+            let fresh_full = view.is_some_and(|view| view.peer == selected && !view.stale);
+            match self.device.host_summary(now_ms, authorized) {
+                Some(current) => Some(current),
+                None if fresh_full => None,
+                None => self.shown_summary.clone().filter(|prior| prior.peer == selected)
+                    .map(|prior| SteeringSummary { playing: false, ..prior }),
+            }
+        } else if controls_remote {
+            self.device.steering_presentation(view, now_ms, authorized).0
+        } else {
+            None
+        };
+        summary.filter(|summary| summary.peer == selected)
+    }
+
+    fn painted_version(&self, view: Option<&RemoteView>, selected: Option<LivePeer>, controls_remote: bool,
+        now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<(LivePeer, Against)>
+    {
+        let shown = if self.host.is_some() {
+            self.device.host_view(now_ms, authorized).is_some_and(|host|
+                !host.dim && matches!(host.shown, nexus_core::link::host::Shown::There { .. }))
+                && selected.is_some_and(|peer| authorized(peer, now_ms))
+        } else {
+            controls_remote
+        };
+        if !shown {
+            return None;
+        }
+        self.shown_summary.as_ref().map(|summary| (summary.peer, summary.against))
+            .or_else(|| self.preview.as_ref().map(|preview| (preview.peer, preview.against)))
+            .or_else(|| view.filter(|view| !view.stale).map(|view| (view.peer, view.against)))
+            .filter(|(peer, _)| Some(*peer) == selected)
+    }
+
+    /// A press painted for a list (a collection page's Pause) is for that list on that player
+    /// (`aimed`: the device it was painted for). It has lapsed unless the player shown now is
+    /// that one and still plays from that list (P57, and Windows' `controls_shown_list`: the
+    /// page then does what it does with nothing playing from it, and the press is not dropped).
+    fn list_lapsed(&self, list: Option<&str>, aimed: Option<DeviceId>, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> bool {
+        let Some(list) = list else { return false };
+        let selected = self.device.selected_peer();
+        let controls = selected.is_some_and(|peer| authorized(peer, now_ms));
+        let view = self.device.view(now_ms, authorized);
+        let Some((peer, version)) = self.painted_version(view.as_ref(), selected, controls, now_ms, authorized) else { return true };
+        if aimed != Some(peer.device) {
+            return true;
+        }
+        self.device.remote_player_facts(peer, version, now_ms, authorized).list.map(|known| known.route_key()).as_deref() != Some(list)
+    }
+
+    fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief, sound_words: &str,
+        waiting_about: Option<&str>) -> Value {
         let Some(view) = self.device.host_view(now_ms, authorized) else { return Value::Null };
         let mut wire = serde_json::to_value(&view).unwrap_or(Value::Null);
         let rows = std::iter::once(&view.playing_on).flatten().chain(&view.play_on).chain(&view.not_here);
@@ -1652,6 +2033,22 @@ impl Phone {
         // The press the trouble words belong to (for the offer), and a take under way here.
         wire["trouble_press"] = self.device.host_trouble_press().map_or(Value::Null, |press| press.to_hex().into());
         wire["take_under_way"] = self.device.take_under_way().into();
+        // C48: the followed host's sound, with its name (Windows' device line). (Empty while
+        // held: no facts are painted then, and the held reason stands.)
+        wire["sound_words"] = sound_words.into();
+        if !sound_words.is_empty() && let Some(name) = view.host_name.as_deref() {
+            wire["line"] = format!("{name} \u{b7} {sound_words}").into();
+            if let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
+                row["about"] = sound_words.into();
+            }
+        }
+        // The one projection of a waiting press (built with the snapshot, rule C): core's row
+        // says the sound it measured, so while a press waits the host's row says the press.
+        if let Some(about) = waiting_about
+            && let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object())
+        {
+            row["about"] = about.into();
+        }
         // (The held host's player goes to the screens as the remote view instead.)
         if let Some(object) = wire.as_object_mut() {
             object.remove("host_player");
@@ -1687,6 +2084,27 @@ impl Phone {
             self.telling.extend(rows.iter().map(|row| row.peer));
         }
         self.telling.pop_front().and_then(|peer| self.device.publish(peer, nonce, Want::Brief, turn))
+    }
+
+    /// The peers an ordinary notice of this state is still owed to (queued, or held back by
+    /// its spacing): that notice carries the sound itself (core's `publish_sound`).
+    fn ordinary_pending(&self, rows: &[LiveRow], turn: &LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Vec<LivePeer> {
+        if !self.telling.is_empty() {
+            return self.telling.iter().copied().collect();
+        }
+        match self.news_stamp(turn, steer_audio) {
+            Some(stamp) if self.news.pending(stamp, rows.len()) => rows.iter().map(|row| row.peer).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// C48: core sends at most one sound notice a second to each peer and keeps no deadline
+    /// for one it held back; a change of sound wakes the phone once that second has passed.
+    fn sound_wake(&mut self, status: Option<SoundStatus>, now_ms: u64) -> Option<u64> {
+        if self.sound_seen.is_none_or(|(seen, _)| seen != status) {
+            self.sound_seen = Some((status, now_ms));
+        }
+        self.sound_seen.map(|(_, since)| since.saturating_add(SOUND_NOTICE_WAKE_MS)).filter(|at| *at > now_ms)
     }
 
     fn news_stamp(&self, turn: &LiveTurn<'_>, steer_audio: Option<(u64, bool)>) -> Option<u64> {
@@ -1784,8 +2202,8 @@ impl Phone {
         self.device.close(line, at_ms)
     }
 
-    fn app_host_transport(&mut self, action: ScreenAction, view: Option<u64>, device: Option<DeviceId>,
-        nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
+    fn app_host_transport(&mut self, action: ScreenAction, view: Option<u64>, summary: Option<u64>, device: Option<DeviceId>,
+        list: Option<&str>, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>, staged: &mut Vec<Value>,
     ) -> Vec<LiveEffect> {
         use nexus_core::link::host::Shown;
 
@@ -1802,6 +2220,10 @@ impl Phone {
         {
             let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
             staged.push(json!({"app_transport": "held", "host_name": name}));
+            return Vec::new();
+        }
+        if self.list_lapsed(list, aimed_at, turn.now_ms, turn.authorized) {
+            staged.push(json!({"app_transport": "list_lapsed"}));
             return Vec::new();
         }
         if let ScreenAction::CheckQueue { here } = action {
@@ -1826,6 +2248,18 @@ impl Phone {
                     } else {
                         changed()
                     };
+                }
+                // Painted from core's summary while the Full catches up: transport goes through
+                // core's summary-bound entry (S39: an early Pause to a phone host), with no view,
+                // guarded by the summary that surface painted, never the latest (rule A).
+                if capture.is_none()
+                    && let ScreenAction::Transport(press @ (Press::Next | Press::Play(_) | Press::Toggle)) = &action
+                    && let Some(summary) = summary.and_then(|handle| self.summaries.get(handle)).cloned()
+                        .filter(|summary| summary.peer.device == device)
+                {
+                    let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
+                    self.summary_presses.push((nonce, entry_order(summary.against)));
+                    return self.device.press_on_host_player(None, Some(&summary), *press, nonce, turn);
                 }
                 let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
                     return changed();
@@ -1897,7 +2331,7 @@ impl Phone {
             }),
             Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.pause_row(peer, nonce, turn)),
-            Event::SteerControl { row, view, action } => {
+            Event::SteerControl { row, view, action, summary, .. } => {
                 let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
                 let Some(peer) = row.and_then(|row| self.rows.get(row)).copied() else { return changed() };
                 if Some(peer) != self.device.selected_peer() || !(turn.authorized)(peer, turn.now_ms) {
@@ -1907,8 +2341,24 @@ impl Phone {
                 if view.is_some() && captured.is_none_or(|capture| capture.peer != peer) {
                     return changed();
                 }
+                // Rule A in steer mode (second closing round): a transport press begun on core's
+                // summary acts only through a Full of that very entry. It is never sent as a
+                // bare row, which the steer path would aim at whatever song is current by then.
+                let fresh = match (view, summary, &action) {
+                    (None, Some(handle), ScreenAction::Transport(_)) => {
+                        let Some(painted) = self.summaries.get(handle).filter(|summary| summary.peer == peer).cloned() else {
+                            return changed();
+                        };
+                        let Some(fresh) = self.device.view(turn.now_ms, turn.authorized).filter(|fresh| fresh.peer == peer
+                            && !fresh.stale && entry_order(fresh.against) == entry_order(painted.against)) else {
+                            return changed();
+                        };
+                        Some(fresh)
+                    }
+                    _ => None,
+                };
                 let Some(nonce) = nonce else { return changed() };
-                Self::screen_action(&mut self.device, action, captured, nonce, turn)
+                Self::screen_action(&mut self.device, action, fresh.as_ref().or(captured), nonce, turn)
             }
             Event::Press { view: Some(handle), origin: PhoneOrigin::App, input: PhoneInput::Control(press @ Press::Move(..)) } => {
                 match (self.views.get(handle), nonce) {
@@ -1962,9 +2412,12 @@ impl Phone {
                 });
                 if may_send { self.device.press_on_player(None, Press::Volume(to), nonce, turn) } else { Vec::new() }
             }
-            Event::Play { row, songs, start, context } => {
+            Event::Play { row, songs, start, context, list } => {
                 if self.rows.get(row).copied().zip(self.device.selected_peer()).is_some_and(|(seen, now)| seen == now) {
-                    nonce.and_then(|nonce| self.device.play(&songs, start, &context, nonce, turn)).unwrap_or_default()
+                    // C48: the start's list goes with it (core keeps it only for a peer that
+                    // confirmed list identity, and drops it to fit).
+                    let list = list.as_deref().and_then(SourceList::from_route_key);
+                    nonce.and_then(|nonce| self.device.play_from(&songs, start, &context, list, nonce, turn)).unwrap_or_default()
                 } else {
                     vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
                 }
@@ -2030,7 +2483,12 @@ impl Phone {
         Some(match effect {
             LiveEffect::Work { id, command } => {
                 let handle = self.work.remember(id);
-                json!({"work": {"handle": handle, "command": command}})
+                // C48: a start's list (`with.list`, from a peer that confirmed it), for the
+                // app to check against this account's library while it looks the songs up.
+                match start_list(&command) {
+                    Some(list) => json!({"work": {"handle": handle, "command": command, "list": list}}),
+                    None => json!({"work": {"handle": handle, "command": command}}),
+                }
             }
             LiveEffect::LoadPull { id, queue } => {
                 let handle = self.pulls.remember(id);
@@ -2052,10 +2510,17 @@ impl Phone {
                 );
                 json!({"undo_mark": {"handle": handle, "previous": compare.flatten()}})
             }
-            LiveEffect::Send { line, peer } => {
-                // Client::call_json takes the complete checked frame as body text.
+            LiveEffect::Send { line, peer, until_ms } => {
+                // Client::call_json takes the complete checked frame as body text. An Ask's
+                // local deadline (C49, the request's own, on the turn's monotonic clock) goes
+                // with it to the line's `peer` event, unchanged: the account turn hands the
+                // writer `write_by_ms` beside the Ask's text.
                 let frame = ClientFrame::Peer(peer).encode().ok()?;
-                json!({"send": {"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?}})
+                let mut send = json!({"line": line, "frame": std::str::from_utf8(frame.bytes()).ok()?});
+                if let Some(until_ms) = until_ms {
+                    send["until_ms"] = until_ms.into();
+                }
+                json!({"send": send})
             }
             // C36: core's record of this notice, taken in the turn it was said; a refusal's one
             // line goes to the app for the account's own record (P43 item 3).
@@ -2063,6 +2528,8 @@ impl Phone {
                 let said = self.device.said(&words);
                 say_effect(&words, &said)
             }
+            // (Core says these only on a PC; the record travels with the words.)
+            LiveEffect::PressNotice(said) => say_effect(&said.words, &said),
             LiveEffect::ScopedRefusal(refusal) => {
                 let mut notice = say_effect(&refusal.said.words, &refusal.said);
                 notice["generation"] = refusal.account_generation.into();
@@ -2121,11 +2588,29 @@ fn read_steered_player(vm: &JavaVM, port: &GlobalRef) -> Option<PlayerState> {
     serde_json::from_slice(&outcome.ok()??).ok()
 }
 
-fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_peer: Option<LivePeer>) -> Option<ApplyResult> {
-    let input = serde_json::to_vec(&json!({
+/// C48: the list a start named (`with.list`), by its route key; never a give's, a pull's or an
+/// add's (core strips it from those, and from a peer that did not confirm it).
+fn start_list(command: &Command) -> Option<String> {
+    match command {
+        Command::Adopt(adopt) | Command::PlayThis(adopt) => adopt.list.as_ref().map(SourceList::route_key),
+        _ => None,
+    }
+}
+
+/// What the app's player is handed to carry out (`LinkSide.PlayerCommand`).
+fn apply_input(command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_peer: Option<LivePeer>) -> Value {
+    let mut input = json!({
         "command": command, "ready": ready, "who": who, "revision": revision, "claim": claim, "continuing": continuing,
         "reply_line": reply_peer.map(|peer| peer.line), "reply_peer": reply_peer,
-    })).ok()?;
+    });
+    if let Some(list) = start_list(command) {
+        input["list"] = list.into();
+    }
+    input
+}
+
+fn apply_player(vm: &JavaVM, port: &GlobalRef, command: &Command, ready: &Ready, who: Who, revision: u64, claim: bool, continuing: bool, reply_peer: Option<LivePeer>) -> Option<ApplyResult> {
+    let input = serde_json::to_vec(&apply_input(command, ready, who, revision, claim, continuing, reply_peer)).ok()?;
     let mut env = vm.get_env().ok()?;
     let outcome = env.with_local_frame(8, |env| {
         let input = JObject::from(env.byte_array_from_slice(&input)?);
@@ -2332,7 +2817,9 @@ mod tests {
     #[test]
     fn phone_offers_steps_and_sends_a_notch_after_confirmation() {
         let mut link = WaitingPhone::new();
-        assert_eq!(link.first_full_offer, Some(17));
+        // The steer offer: volume and steps, and since C48 the four player facts (119). A peer
+        // that confirms only the volume bits (17) still gets the notch.
+        assert_eq!(link.first_full_offer, Some(119));
         let mut full: Value = serde_json::from_slice(link.full.payload.bytes()).unwrap();
         full["applied"] = json!({"mask": 17, "sample": 1});
         full["full"]["volume"] = json!(0.8);
@@ -3075,11 +3562,31 @@ mod tests {
             number: None,
             payload: Payload::read(br#"{"playing":false}"#).unwrap(),
         };
-        let effect = Phone::new(None).effect(LiveEffect::Send { line, peer }).unwrap();
+        let effect = Phone::new(None).effect(LiveEffect::Send { line, peer, until_ms: None }).unwrap();
         let send = &effect["send"];
         assert_eq!(send["line"]["line_generation"], 4);
         let frame = send["frame"].as_str().unwrap();
         assert!(matches!(ClientFrame::read(frame.as_bytes()), Ok(ClientFrame::Peer(_))));
+        assert!(send.get("until_ms").is_none(), "a state has no deadline of its own: {send}");
+    }
+
+    /// C49: an Ask's local deadline travels with its frame to the line's `peer` event, and the
+    /// account turn gives the writer that deadline as `write_by_ms` beside the unchanged text.
+    #[test]
+    fn an_asks_deadline_goes_with_its_frame_and_comes_back_as_its_write_by() {
+        let line = LineId { account_generation: 2, line_generation: 4 };
+        let ask = || ToPeer {
+            to: PlaceId::from_hex("02020202020202020202020202020202").unwrap(),
+            nonce: Nonce::from_hex("03030303030303030303030303030303").unwrap(),
+            kind: PeerKind::Ask,
+            number: nexus_core::nexus::account::RequestId::new(7),
+            payload: Payload::read(br#"{"read":{}}"#).unwrap(),
+        };
+        let effect = Phone::new(None).effect(LiveEffect::Send { line, peer: ask(), until_ms: Some(41_500) }).unwrap();
+        let send = &effect["send"];
+        assert_eq!(send["until_ms"], 41_500);
+        let expected = ClientFrame::Peer(ask()).encode().unwrap();
+        assert_eq!(send["frame"].as_str().unwrap().as_bytes(), expected.bytes(), "the frame goes unchanged");
     }
 
     /// One-host mode (the app's switch on): a phone and a PC on one judged line.
@@ -3931,7 +4438,7 @@ mod tests {
             phone.quiet_in_car();
             assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
             assert_eq!(host_actions(&phone.device, true, false)[0][0], 0, "nothing disabled in the car");
-            let view = phone.host_snapshot(300, &|_, _| true, &brief);
+            let view = phone.host_snapshot(300, &|_, _| true, &brief, "", None);
             assert_eq!(view["shown"], "nobody");
             assert_eq!(view["line"], "");
             assert_eq!(view["dim"], false);
@@ -4001,7 +4508,7 @@ mod tests {
             let mut phone = phone();
             phone.place_kinds = Some((LINE, [(DeviceId::new(2).unwrap(), DeviceKind::Pc)].into_iter().collect()));
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() });
+            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() }, "", None);
             assert_eq!(view["host_name"], "Den");
             assert_eq!(view["line"], words::playing_on("Den"));
             let row = &view["playing_on"];

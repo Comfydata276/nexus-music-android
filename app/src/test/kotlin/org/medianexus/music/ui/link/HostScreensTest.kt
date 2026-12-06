@@ -8,6 +8,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -128,6 +130,73 @@ class HostScreensTest {
         } finally {
             window.pause().stop().destroy()
             frames()
+        }
+    }
+
+    /** C48, P64 Part B walk at 360 dp: the host's name stays whole when its sound words do not
+     *  fit beside it, on the device line and on the mini player's line; the words give way. */
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE) // (real text widths)
+    fun theHostsNameKeepsItsRoomWhenItsWordsDoNotFit() {
+        val stalled = F.there.copy(hostName = "Cedar", sound = "Playback stalled")
+        var line: androidx.compose.ui.text.TextLayoutResult? = null
+        var mini: androidx.compose.ui.text.TextLayoutResult? = null
+        show {
+            androidx.compose.foundation.layout.Column {
+                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(120.dp)) {
+                    PlayerDeviceLine(stalled, {}, nameLaidOut = { line = it })
+                }
+                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(110.dp)) {
+                    MiniHostLine(stalled, nameLaidOut = { mini = it })
+                }
+            }
+        }
+        for ((where, laid) in listOf("device line" to line, "mini player" to mini)) {
+            assertNotNull("$where: the name was laid out", laid)
+            assertEquals("$where: the whole name", "Cedar", laid!!.layoutInput.text.text)
+            assertFalse("$where: the name is cut short", laid.isLineEllipsized(0) || laid.hasVisualOverflow)
+        }
+    }
+
+    /** P64 read round, ruling 5: in the one-host mini player at 360 dp and font scale 1.3, with
+     *  the devices button and Play both there, the host's sound words keep a readable width
+     *  whatever its name (up to its 128 bytes), and the name is never squeezed to nothing. Each
+     *  case is captured to `build/p64-captures`. */
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE) // (real text widths)
+    @Config(qualifiers = "w360dp-h640dp-xhdpi", fontScale = 1.3f)
+    fun theMiniPlayersHostNameAndWordsBothHaveRoomAt360dpAndLargeText() {
+        val names = listOf("WORKSTATION NORTH ROOM MEDIA PLAYBACK", "Cedar", "W".repeat(128))
+        for ((index, name) in names.withIndex()) {
+            val host = F.there.copy(hostName = name, sound = "Playback stalled")
+            var laidName: androidx.compose.ui.text.TextLayoutResult? = null
+            var laidWords: androidx.compose.ui.text.TextLayoutResult? = null
+            val position = mutableStateOf(0L)
+            val duration = mutableStateOf(200_000L)
+            val activity = show {
+                androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.width(360.dp)) {
+                    MiniPlayerFace(
+                        cover = "", title = "North Arcade", artist = "Fable", host = host, status = null,
+                        statusIsError = false, liked = null, onLike = {}, playing = true, playEnabled = true,
+                        onPlayPause = {}, onDevices = {}, position = position, duration = duration,
+                        onOpen = {}, onNext = {}, onPrevious = {},
+                        hostTextLaidOut = { isName, laid -> if (isName) laidName = laid else laidWords = laid },
+                    )
+                }
+            }
+            val words = checkNotNull(laidWords) { "$name: the words were not laid out" }
+            assertTrue("$name: the words", words.layoutInput.text.text.endsWith("Playback stalled"))
+            assertFalse("$name: the words are cut short", words.isLineEllipsized(0) || words.hasVisualOverflow)
+            val laid = checkNotNull(laidName) { "$name: the name was not laid out" }
+            val shown = laid.getLineEnd(0, visibleEnd = true)
+            assertTrue("$name: the name is squeezed to $shown characters", shown >= minOf(name.length, 4))
+            val view = activity.window.decorView
+            val picture = android.graphics.Bitmap.createBitmap(view.width, view.height / 4, android.graphics.Bitmap.Config.ARGB_8888)
+            view.draw(android.graphics.Canvas(picture))
+            val out = java.io.File("build/p64-captures").apply { mkdirs() }
+            java.io.File(out, "mini-host-${index + 1}-360dp-1.3.png").outputStream().use {
+                picture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
         }
     }
 

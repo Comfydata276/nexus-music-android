@@ -25,6 +25,10 @@ internal class LinkVolume(private val audio: AudioManager?, private val allowed:
         return (manager.getStreamVolume(STREAM_MUSIC) - min).toDouble().div(max - min).coerceIn(0.0, 1.0)
     }
 
+    /** C48: the music stream's own mute (what the volume keys and the phone's mute do), not
+     *  the player's volume at zero. */
+    fun muted(): Boolean? = audio?.isStreamMute(STREAM_MUSIC)
+
     fun step(count: Int): Int {
         val manager = audio ?: return LinkSide.REFUSED
         if (!available() || count == 0 || count !in -16..16) return LinkSide.REFUSED

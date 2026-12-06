@@ -69,7 +69,7 @@ object AppCommands {
         if (unboundPlay && entry == NONE && !args.containsKey(AIM_SONG) && !args.containsKey(AIM_SOURCE)) return true
         return args.getLong(AIM_QUEUE) == queue.revision && entry == (queue.currentUid() ?: NONE) &&
             args.getString(AIM_SONG)?.let { it == queue.current()?.id } != false &&
-            args.getString(AIM_SOURCE)?.let { it == queue.source } != false
+            args.getString(AIM_SOURCE)?.let { it == queue.playingSource } != false
     }
 
     /** The segment the screen described still belongs to this queue and playing occurrence. */

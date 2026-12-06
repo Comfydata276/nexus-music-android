@@ -1138,6 +1138,130 @@ class LiveDriverTest {
         }
     }
 
+    /** C49, the deadline hand-off: an Ask granted with `write_by_ms` before that deadline is
+     *  written as granted, and the line stays. */
+    @Test
+    fun anAskGrantedBeforeItsDeadlineIsWrittenUnchanged() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.writeByMs = rig.now + 1_000
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertNull(rig.closed.poll(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    /** An Ask whose deadline passes between its grant and the write (the writer stalled) is
+     *  dropped, never written late; nothing of it reached the socket, so the line stays and the
+     *  next frame is written alone. */
+    @Test
+    fun anAskWhoseDeadlinePassesBeforeTheWriteStartsIsDroppedNotSentLate() {
+        ReplyWire(backend).use { rig ->
+            rig.open()
+            rig.writeByMs = rig.now + 50
+            rig.granted = { rig.now += 100 }
+            rig.sendReply()
+            assertNull("an expired Ask was written", rig.heard.poll(1, TimeUnit.SECONDS))
+            assertNull(rig.closed.poll(100, TimeUnit.MILLISECONDS))
+            rig.writeByMs = null
+            rig.granted = {}
+            rig.sendReply()
+            assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+            assertNull("the dropped Ask came later", rig.heard.poll(500, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    /** An Ask whose write has started but is not finished by its deadline retires the partly
+     *  written frame with the line. */
+    @Test
+    fun anAskStillBeingWrittenAtItsDeadlineRetiresTheLine() {
+        val blocked = OneHostRecoveryTest.BlockedWire()
+        ReplyWire(backend, wire = blocked::wrap).use { rig ->
+            rig.open()
+            blocked.arm.set(true)
+            rig.writeByMs = rig.now + 300
+            rig.sendReply()
+            assertTrue("the Ask did not reach the socket", blocked.entered.await(5, TimeUnit.SECONDS))
+            assertEquals(rig.line, rig.closed.poll(5, TimeUnit.SECONDS))
+            assertNull(rig.heard.poll(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    /** P64 read round, ruling 1: the account worker parked on a durable save cannot postpone
+     *  an Ask's deadline. The socket is held past the deadline while the worker stays parked;
+     *  the writer's own timer cancels the socket at the deadline, so when the socket is let go
+     *  nothing of the late Ask reaches the relay, and the line is retired. */
+    @Test
+    fun anAccountWorkerParkedOnASaveCannotPostponeAnAsksDeadline() {
+        val late = LateWire()
+        ReplyWire(backend, wire = late::wrap).use { rig ->
+            rig.open()
+            late.arm.set(true)
+            rig.writeByMs = rig.now + 1_500
+            rig.sendReply()
+            // The worker is parked only once the Ask is in the socket: its grant is checked on
+            // the worker first, so parking sooner could hold the Ask back before any write
+            // (a race the gates once lost). Its deadline is armed by then and falls inside the park.
+            assertTrue("the Ask did not reach the socket", late.entered.await(5, TimeUnit.SECONDS))
+            val save = rig.parkWorker()
+            try {
+                assertTrue("the deadline waited for the parked account worker",
+                    late.cancelled.await(5, TimeUnit.SECONDS))
+                late.release.countDown()
+                assertNull("a late Ask reached the relay", rig.heard.poll(500, TimeUnit.MILLISECONDS))
+            } finally {
+                save.countDown()
+            }
+            assertEquals(rig.line, rig.closed.poll(5, TimeUnit.SECONDS))
+            assertNull(rig.heard.poll(300, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    /** A write that comes back from the socket after its deadline (the timer had not yet run)
+     *  is the cancelled attempt, never Written: the line is retired. */
+    @Test
+    fun anAskWhoseWriteReturnsAfterItsDeadlineIsNotTakenAsWritten() {
+        val late = LateWire()
+        ReplyWire(backend, wire = late::wrap).use { rig ->
+            rig.open()
+            late.arm.set(true)
+            val by = rig.now + 60_000
+            rig.writeByMs = by
+            rig.sendReply()
+            assertTrue("the Ask did not reach the socket", late.entered.await(5, TimeUnit.SECONDS))
+            rig.now = by + 1
+            late.release.countDown()
+            assertEquals("a write past its deadline was taken as written", rig.line, rig.closed.poll(5, TimeUnit.SECONDS))
+        }
+    }
+
+    /** A socket whose next armed write waits until it is let go, or fails if it is cancelled first. */
+    internal class LateWire {
+        val arm = java.util.concurrent.atomic.AtomicBoolean()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+
+        fun wrap(real: okio.Socket): okio.Socket = object : okio.Socket by real {
+            override val sink = object : okio.ForwardingSink(real.sink) {
+                override fun write(source: okio.Buffer, byteCount: Long) {
+                    if (arm.compareAndSet(true, false)) {
+                        entered.countDown()
+                        while (!release.await(10, TimeUnit.MILLISECONDS)) {
+                            if (cancelled.count == 0L) throw java.io.IOException("cancelled while held")
+                        }
+                        if (cancelled.count == 0L) throw java.io.IOException("cancelled while held")
+                    }
+                    super.write(source, byteCount)
+                }
+            }
+
+            override fun cancel() {
+                try { real.cancel() } finally { cancelled.countDown() }
+            }
+        }
+    }
+
     @Test
     fun thePeerPauseNeedsEveryConditionOfItsOwnLine() {
         for (bits in 0 until 128) {
@@ -1415,7 +1539,10 @@ class LiveDriverTest {
         return line
     }
 
-    internal class ReplyWire(private val backend: BackendStandIn, private val oneHost: Boolean = false) : AutoCloseable {
+    internal class ReplyWire(
+        private val backend: BackendStandIn, private val oneHost: Boolean = false,
+        wire: ((okio.Socket) -> okio.Socket)? = null,
+    ) : AutoCloseable {
         private val uses = AtomicReference(LiveUse(foreground = false, playing = true, steering = true, oneHost = oneHost))
         private val worker = Executors.newSingleThreadScheduledExecutor()
         private val upgraded = LinkedBlockingQueue<JsonObject>()
@@ -1425,6 +1552,10 @@ class LiveDriverTest {
         val serviceChecks = LinkedBlockingQueue<Boolean>()
         val answer = """{"peer":{"to":"${"01".repeat(16)}","nonce":"${"02".repeat(16)}","kind":"answer","number":7,"payload":{"changed":true}}}"""
         @Volatile var now = 100_000L
+        /** C49: the grant is an Ask's, with this write deadline beside its text. */
+        @Volatile var writeByMs: Long? = null
+        /** Runs on the writer once the grant is given, before the socket write. */
+        @Volatile var granted: () -> Unit = {}
         var line = id(1)
             private set
         private val origin = backend.address.toHttpUrl()
@@ -1449,9 +1580,13 @@ class LiveDriverTest {
             grant = { permit ->
                 if (permit["serial"] == JsonPrimitive(1)) Json.parseToJsonElement(
                     """{"upgrade":{"method":"GET","url":"wss://${origin.host}:${origin.port}/nexus/api/live","authorization":"Bearer ${"ab".repeat(32)}","headers":[["X-Nexus-Speaks","1,1"],["X-Nexus-Restore","0"]${if (oneHost) """,["X-Nexus-Host","1"]""" else ""}]}}""",
-                ).jsonObject else buildJsonObject { put("text", answer) }
+                ).jsonObject else buildJsonObject {
+                    put("text", answer)
+                    writeByMs?.let { put("write_by_ms", it) }
+                }.also { granted() }
             },
             oneHost = oneHost,
+            wireForTests = wire,
             pausedServiceExited = {
                 configureHere(1)
                 serviceChecks.add(true)
@@ -1492,6 +1627,15 @@ class LiveDriverTest {
 
         fun sendReply() {
             worker.submit { live.apply(live.receive(effect("send", 2))) }.get(5, TimeUnit.SECONDS)
+        }
+
+        /** The account worker busy (a durable save) until the latch is let go. */
+        fun parkWorker(): CountDownLatch {
+            val save = CountDownLatch(1)
+            val parked = CountDownLatch(1)
+            worker.execute { parked.countDown(); save.await(10, TimeUnit.SECONDS) }
+            check(parked.await(5, TimeUnit.SECONDS))
+            return save
         }
 
         fun playing(playing: Boolean) {

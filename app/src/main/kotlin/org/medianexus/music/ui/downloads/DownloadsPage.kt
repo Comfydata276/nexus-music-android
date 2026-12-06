@@ -63,7 +63,9 @@ import org.medianexus.music.ui.parts.TrackRow
 import org.medianexus.music.ui.parts.TrackRowData
 import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.parts.songCount
+import org.medianexus.music.ui.player.aimAtFingerDown
 import org.medianexus.music.ui.player.paintedListPlayback
+import org.medianexus.music.ui.player.rememberPaintedAt
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.SongMenu
@@ -134,6 +136,8 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
     val allFailed = allFailedState.value
     val player = ui.player
     val playback = paintedListPlayback()
+    // The header's presses are aimed at what was painted when their finger went down (rule A).
+    val pressed = rememberPaintedAt(playback)
     val from = playback.from
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     val key = DownloadedViews.SOURCE
@@ -151,10 +155,13 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                 canPlay = view.songs.isNotEmpty(),
                 playing = from.isList(key) && !from.paused,
                 onPlay = {
-                    if (from.isList(key)) player.playPause(playback.aim, wasPlaying = !from.paused) else ui.play(view.songs, 0, title, key, anyStart = true)
+                    val at = pressed.forPress()
+                    if (at.from.isList(key)) player.playPause(at.aim, wasPlaying = !at.from.paused) { ui.play(view.songs, 0, title, key, anyStart = true) }
+                    else ui.play(view.songs, 0, title, key, anyStart = true)
                 },
                 shuffle = shuffle,
-                onShuffle = { ui.toggleListShuffle(key, playback, shuffle) },
+                onShuffle = { ui.toggleListShuffle(key, pressed.forPress(), shuffle) },
+                modifier = Modifier.aimAtFingerDown(pressed),
                 inline = inline,
                 // While anything is on its way, the batch, and the button cancels it all (as
                 // Windows' button does on its Downloads page).

@@ -67,8 +67,13 @@ data class UpNext(
 @Immutable
 internal sealed interface PlayerAim {
     data class Here(val queue: UpNext, val source: String? = null, val song: String? = null) : PlayerAim
-    data class Host(val device: JsonPrimitive?, val view: Long?) : PlayerAim
-    data class Steered(val row: Long?, val view: Long?) : PlayerAim
+    /** `list`: the source list a collection page painted as playing on that player (C48). */
+    /** `summary`: the handle of core's summary the surface painted (no view), quoted by the
+     *  press as it was when the gesture began (P64 closing round, rule A). */
+    data class Host(val device: JsonPrimitive?, val view: Long?, val list: String? = null, val summary: Long? = null) : PlayerAim
+    /** `summary`: as for [Host]; in steer mode the press acts only through a Full of that
+     *  summary's entry, never as a bare row (P64 second closing round, rule A). */
+    data class Steered(val row: Long?, val view: Long?, val list: String? = null, val summary: Long? = null) : PlayerAim
 }
 
 /**
@@ -404,6 +409,9 @@ class PlayerConnection(
                 if (!Choices.stands(asked) || accounts.state.value !== account) return@launch
                 link.post(PhoneLink.effect("play") {
                     put("row", target)
+                    // C48: the list these songs are, by its route key (core keeps it only for a
+                    // player that confirmed list identity).
+                    args.getString("source")?.takeIf(String::isNotEmpty)?.let { put("list", it) }
                     put("start", start.coerceAtLeast(0))
                     put("context", args.getString("context").orEmpty())
                     put("songs", buildJsonArray {
@@ -548,9 +556,9 @@ class PlayerConnection(
         return true
     }
 
-    internal fun playPause(aim: PlayerAim, wasPlaying: Boolean) {
+    internal fun playPause(aim: PlayerAim, wasPlaying: Boolean, lapsed: (() -> Unit)? = null) {
         if (aim !is PlayerAim.Here) {
-            phoneLink?.control(PhoneLink.press("play", JsonPrimitive(!wasPlaying)), aim)
+            phoneLink?.control(PhoneLink.press("play", JsonPrimitive(!wasPlaying)), aim, lapsed)
             return
         }
         if (phoneLink?.oneHost == true) {
@@ -621,9 +629,9 @@ class PlayerConnection(
         }
     }
 
-    internal fun setShuffle(on: Boolean, aim: PlayerAim) {
+    internal fun setShuffle(on: Boolean, aim: PlayerAim, lapsed: (() -> Unit)? = null) {
         if (aim !is PlayerAim.Here) {
-            phoneLink?.control(JsonPrimitive("shuffle"), aim)
+            phoneLink?.control(JsonPrimitive("shuffle"), aim, lapsed)
         } else if (phoneLink?.oneHost == true) {
             controlHere(AppCommands.Control.SHUFFLE, aim) { putBoolean("shuffle", on) }
         } else withController { it.shuffleModeEnabled = on }

@@ -297,6 +297,10 @@ class QueuePlayer(
     // resolved the requested operation, including a toggle on the local player.
     internal var routePlayPause: (Boolean) -> Boolean = { true }
 
+    /** C48: a Play or Pause taken here, told before the player acts on it, whether or not its
+     *  intent changes (the link's sound counts a person's press, see LinkSound.pressed). */
+    internal var pressed: (Boolean) -> Unit = {}
+
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         // A Pause is the person saying "not now", whatever the player was doing: it takes its
         // one place even when already paused, so a start still being looked up gives way to it
@@ -324,6 +328,7 @@ class QueuePlayer(
         try {
             if (play && !allowed()) return null
             commit()
+            pressed(play)
             if (play && (refused || prepare)) {
                 refused = false
                 if (exo.playbackState == STATE_IDLE || prepare && exo.playerError != null) exo.prepare()

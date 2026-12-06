@@ -23,13 +23,24 @@ pub(crate) struct FullVolume {
 pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
-    Dispatch { marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume> },
+    Dispatch { line: LineId, marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
     /// The phone's socket closed before the account worker could mark its Cancel.
     SocketLost { line: LineId, at_ms: u64 },
     /// One-host mode only: what the line hands up for the rule (C21's `HostLineEffect`).
     Host(Heard),
+}
+
+impl Ingress {
+    /// The line this came over (none for the host rule's own word).
+    pub(crate) fn line(&self) -> Option<LineId> {
+        match self {
+            Self::Ready { line, .. } | Self::Places { line, .. } | Self::Dispatch { line, .. }
+            | Self::Delivery { line, .. } | Self::Cancel { line } | Self::SocketLost { line, .. } => Some(*line),
+            Self::Host(_) => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -127,7 +138,11 @@ impl WireEffect<'_> {
                             level: state.can_set_volume.then_some(full.volume),
                         })
                     });
-                    Ingress::Dispatch { marked: MarkedPeer::at_ingress(line, peer), preview, look, volume }
+                    let marked = MarkedPeer::at_ingress(line, peer);
+                    // Paint ahead only from a push core takes as an ordinary state: a sound
+                    // notice, or one core cannot read, is never shown here before core decides.
+                    let preview = preview.filter(|_| marked.carries_ordinary_state_notice());
+                    Ingress::Dispatch { line, marked, preview, look, volume }
                 },
                 _ => return Err(()),
             },
