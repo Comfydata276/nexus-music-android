@@ -53,6 +53,10 @@ class RecapLikesTest {
         val changes = Channel<String>(Channel.UNLIMITED)
         @Volatile var refuse = false
 
+        /** What the server has liked, as its Liked songs answers it: the account reads it
+         *  again after a change is taken or refused. */
+        val starred: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+
         override fun dispatch(request: RecordedRequest): MockResponse {
             val endpoint = request.url.encodedPath.substringAfterLast('/').removeSuffix(".view")
             val id = request.url.queryParameter("id").orEmpty()
@@ -60,6 +64,11 @@ class RecapLikesTest {
                 asked += "$endpoint $id"
                 changes.trySend("$endpoint $id")
                 if (refuse) return json(""""status":"failed","version":"1.16.1","error":{"code":50,"message":"Not allowed"}""")
+                if (endpoint == "star") starred += id else starred -= id
+            }
+            if (endpoint == "getStarred2") {
+                val songs = synchronized(starred) { starred.joinToString(",") { """{"id":"$it","title":"One"}""" } }
+                return json(""""status":"ok","version":"1.16.1","starred2":{"song":[$songs]}""")
             }
             return json(""""status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.58.0"""")
         }
@@ -144,7 +153,10 @@ class RecapLikesTest {
     @Test
     fun aLikeTheServerRefusedRecordsNothing() = runBlocking<Unit> {
         account.pages.put(account.library.liked(), Found(songs = listOf(song)))
+        server.starred += song.id
         online()
+        // Shown as liked first: an unlike of a song not shown as liked is no change at all.
+        account.likes.liked.first { song.id in it }
         server.refuse = true
         account.likes.set(song, false)
         assertEquals("unstar s1", server.changes.receive())
