@@ -71,7 +71,7 @@ class PressesInARowTest {
             if (event != null && ("host_control" in event || "steer_control" in event)) presses.add(event)
             buildJsonObject {
                 put("snapshot", Json.parseToJsonElement(if (oneHost) """{
-                    "host": {"shown": {"there": {"device": 8}}, "host_name": "Den"},
+                    "host": {"shown": {"there": {"device": 8}}, "host_name": "Den"}, "controls_remote": true,
                     "remote_preview": {"title": "Bridge Street", "artist": "Fable"},
                     "remote_summary": {"handle": 5, "playing": true}, "shown": $shown
                 }""" else """{
