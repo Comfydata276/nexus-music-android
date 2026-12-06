@@ -155,7 +155,22 @@ internal fun SearchPage(
     // It searches only while the app is in front, as the pages' feeds fetch.
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
-    LaunchedEffect(model) { snapshotFlow { box.text.toString() }.collect { model.type(it) } }
+    // The navigation entry saves these with the field, chip and scroll.
+    var submittedWords by rememberSaveable { mutableStateOf("") }
+    var submittedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(model, box) {
+        snapshotFlow { box.text.toString().trim() }.collect { words ->
+            model.type(words, restoredKey = submittedKey.takeIf { words == submittedWords })
+            submittedWords = words
+            submittedKey = model.submissionKey
+        }
+    }
+    val tryAgain: () -> Unit = remember(model) {
+        {
+            model.retry()
+            submittedKey = model.submissionKey
+        }
+    }
     val state = model.state.collectAsStateWithLifecycle()
     // Results only need to hear that the display changed. More keystrokes during
     // one hold still go to the field and the search effects, without invalidating it.
@@ -170,6 +185,8 @@ internal fun SearchPage(
         }
     }
     var kind by rememberSaveable { mutableIntStateOf(0) }
+    val list = rememberLazyListState()
+    var listSubmission by rememberSaveable { mutableStateOf<String?>(null) }
     // Offline: the playlists on the phone (every one downloaded whole, kept list or no; and
     // none that has nothing to play), as Library lists them.
     val listed = rememberPageFeed("playlists") { it.playlists() }.value
@@ -259,7 +276,7 @@ internal fun SearchPage(
         val display = when {
             results == null && error != null -> {
                 SideEffect { retained = null }
-                PageStatus(PageState.Error(error.message.orEmpty()), onRetry = model::retry)
+                PageStatus(PageState.Error(error.message.orEmpty()), onRetry = tryAgain)
                 null
             }
             projection?.emptyMessage != null -> {
@@ -280,6 +297,15 @@ internal fun SearchPage(
         if (display != null) {
             val liked = rememberUpdatedState(likedNow)
             val answer = display.drawn.answer
+            if (display.interactive) SideEffect {
+                val rendered = listSubmission
+                if (answer.submissionKey != rendered) {
+                    // Reset before measuring the new rows, even at zero: the old
+                    // first item could have moved below a shelf in the new answer.
+                    if (rendered != null) list.requestScrollToItem(0)
+                    listSubmission = answer.submissionKey
+                }
+            }
             val canChoose = remember(model, box, answer) {
                 { model.state.value.accepts(answer, box.text) }
             }
@@ -289,8 +315,8 @@ internal fun SearchPage(
             }
             Box(Modifier.fillMaxSize()) {
                 SearchAnswer(
-                    display, maxWidthOfPage, liked, marks, canChoose, showAllSongs,
-                    model::retry, tryOutsideAgain, playSong, onResultsComposed,
+                    display, list, maxWidthOfPage, liked, marks, canChoose, showAllSongs,
+                    tryAgain, tryOutsideAgain, playSong, onResultsComposed,
                 )
                 if (!display.interactive) HeldSearchProgress(Modifier.align(Alignment.TopCenter))
             }
@@ -301,6 +327,7 @@ internal fun SearchPage(
 @Composable
 private fun SearchAnswer(
     display: SearchDisplay,
+    list: LazyListState,
     maxWidthOfPage: Dp,
     liked: State<Set<String>>,
     marks: DownloadMarks,
@@ -333,9 +360,12 @@ private fun SearchAnswer(
     }
     val canChooseCard = remember(canChoose, view) { { card: CardData -> canChoose() && view.contains(card) } }
     val openCard: (CardData) -> Unit = { card -> if (canChooseCard(card)) ui.open(card) }
-    val cardMenu = if (display.interactive) LocalCardMenu.current else null
-    val openCardMenu = remember(cardMenu, canChooseCard) {
-        cardMenu?.let { menu -> { card: CardData -> if (canChooseCard(card)) menu(card) } }
+    val cardMenu = LocalCardMenu.current
+    val currentCard = rememberUpdatedState(canChooseCard)
+    // This composition local is static. Keep the provider stable while the
+    // answer changes so it does not invalidate rows that do not read it.
+    val openCardMenu = remember(cardMenu) {
+        cardMenu?.let { menu -> { card: CardData -> if (currentCard.value(card)) menu(card) } }
     }
     val songs = remember(view.songs) { view.songs }
     val artistsFound = remember(view.artists) { view.artists }
@@ -351,7 +381,7 @@ private fun SearchAnswer(
                     top = false, current = canChoose,
                 )
             }
-            SearchResultsList(submissionKey, display.interactive) {
+            SearchResultsList(list, display.interactive) {
                 val width = maxWidthOfPage
                 val shelfKey = submissionKey
                 drawn.refreshFailure?.let { failure ->
@@ -507,14 +537,12 @@ private data class SearchInput(
 
 private data class SearchDisplay(val drawn: SearchProjection, val interactive: Boolean)
 
-/** The scroll state belongs to the submission. Row compositions can be reused across replies. */
 @Composable
 private fun SearchResultsList(
-    submissionKey: String,
+    list: LazyListState,
     interactive: Boolean,
     content: LazyListScope.() -> Unit,
 ) {
-    val list = key(submissionKey) { rememberLazyListState() }
     if (!interactive && list.isScrollInProgress) LaunchedEffect(list) {
         list.stopScroll(MutatePriority.PreventUserInput)
     }
