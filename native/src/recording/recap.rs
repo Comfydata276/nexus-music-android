@@ -310,6 +310,10 @@ impl Lane {
                 // Written whole by replacement: one that cannot be read held nothing usable.
                 let intent = read(&path, STATE_BYTES).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
                 intents.push((path, intent));
+            } else if path.extension().is_some_and(|ext| ext == "next") {
+                // A replacement cut before its rename: the intent was never kept, and its
+                // action never recorded (absent, not wrong). Only the leftover goes.
+                intents.push((path, None));
             }
         }
         intents.sort_by(|a, b| a.0.cmp(&b.0));

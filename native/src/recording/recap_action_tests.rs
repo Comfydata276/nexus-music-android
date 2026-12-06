@@ -185,6 +185,23 @@ fn a_many_song_add_cut_part_way_is_finished_whole_and_once() {
 }
 
 #[test]
+fn an_intent_cut_before_it_was_kept_records_nothing_and_its_leftover_goes() {
+    let root = TestRoot::new();
+    std::thread::scope(|worker| {
+        worker.spawn(|| activate(&root, 1, true)).join().unwrap();
+    });
+    // The process stopped while the intent of an add was being written, before its rename.
+    let actions = directory(&root, 1).join("actions");
+    fs::create_dir_all(&actions).unwrap();
+    fs::write(actions.join("c850f0efac3194ebd555641ac357464f.next"), b"{\"at\":1700000000000,\"rows\":[").unwrap();
+    std::thread::scope(|worker| {
+        worker.spawn(|| activate(&root, 1, false)).join().unwrap();
+    });
+    assert!(rows(&root, 1).is_empty());
+    assert!(fs::read_dir(&actions).unwrap().next().is_none(), "the cut write's leftover is removed");
+}
+
+#[test]
 fn a_retried_add_in_the_same_process_adds_only_its_missing_parts() {
     let root = TestRoot::new();
     activate(&root, 1, true);
