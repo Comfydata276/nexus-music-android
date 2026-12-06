@@ -36,6 +36,16 @@ class Phone:
         self.port = int(port or os.environ.get("NEXUS_EMU_PORT", "5566"))
         self.container = f"nexus-emu-{self.slice}-phone"
         self.steps = []
+        # The kit's faults (walks/run --break): asked before every press, hook(kind, what)
+        # returns None (press it), "drop" (a press that never arrives) or, for typing, other
+        # text. Each press it touches is written in the steps, so the evidence says so.
+        self.hook = None
+
+    def hooked(self, kind, what):
+        said = self.hook(kind, what) if self.hook else None
+        if said is not None:
+            self.note(f"(fault) {kind} {what!r}: " + ("dropped" if said == "drop" else f"typed as {said!r}"))
+        return said
 
     # -- adb ------------------------------------------------------------------------------
     def adb(self, *args, data=None, timeout=60, check=True):
@@ -138,6 +148,8 @@ class Phone:
         self.tap_xy(*self.point(node), what=label)
 
     def tap_xy(self, x, y, what=""):
+        if self.hooked("tap", what) == "drop":
+            return
         self.note(f"tap {x},{y} {what}")
         self.sh(f"input tap {x} {y}")
 
@@ -254,6 +266,8 @@ class Phone:
         return spacing
 
     def key(self, name):
+        if self.hooked("key", name) == "drop":
+            return
         self.note(f"key {name}")
         self.sh(f"input keyevent {name}")
 
@@ -261,7 +275,11 @@ class Phone:
         self.key("KEYCODE_BACK")
         time.sleep(.6)
 
-    def type(self, text):
+    def type(self, text, secret=False):
+        said = self.hooked("type", "(a fixture password)" if secret else text)
+        if said == "drop":
+            return
+        text = text if said is None else said
         self.sh("input text " + "'" + text.replace("'", "'\\''").replace(" ", "%s") + "'")
 
     def shot(self, path):
@@ -295,7 +313,7 @@ class Phone:
             time.sleep(.8)
             self.sh("input keycombination 113 29")   # Ctrl+A
             self.sh("input keyevent KEYCODE_DEL")
-            self.type(value)
+            self.type(value, secret=index == 2)
             time.sleep(.3)
             self.key("KEYCODE_BACK")   # closes the keyboard
             time.sleep(.5)
@@ -377,6 +395,8 @@ class Phone:
             elif "Close Now Playing" in screen:
                 self.tap("Close Now Playing")
                 time.sleep(.8)
+            elif "Settings" in screen and "Appearance" in screen and "Back" in screen:
+                self.back()          # a pushed page of its own: Settings
             else:
                 return screen
         return self.labels()
@@ -394,8 +414,10 @@ class Phone:
         if not buttons:
             return []
         row = max(self.point(n)[1] for n in buttons)
-        return [(n, n.get("text")) for n in nodes if n.get("text") and n.get("bounds")
-                and abs(self.point(n)[1] - row) <= 75]
+        # Words and descriptions both: following, "Playing on Porch" is a description (the
+        # written word beside the device icon is only "Porch").
+        return [(n, label) for n in nodes if n.get("bounds") and abs(self.point(n)[1] - row) <= 75
+                for label in (n.get("text"), n.get("content-desc")) if label]
 
     def mini(self):
         """(title, button, device line) of the mini player; Nones if there is none."""
@@ -480,6 +502,13 @@ class Phone:
         self.home()
         self.tap("Search")
         field = self.find("Artists, albums or songs", 8)
+        for _ in range(3):
+            # The Search tab can come back on a page opened from it earlier (an album):
+            # Back to the field, as a person would.
+            if field is not None:
+                break
+            self.key("KEYCODE_BACK")
+            field = self.find("Artists, albums or songs", 4)
         if field is None:
             raise PhoneError("no search field")
         self.tap_xy(*self.point(field), what="the search field")
@@ -513,6 +542,88 @@ class Phone:
         """A song's menu (on the screen shown), then one of its items."""
         self.tap("More options for " + title)
         self.tap(item, 6)
+
+    # -- more of the app, for the linking checks -------------------------------------------
+    def session(self):
+        """The phone's own player as Android's media session reports it: title, state
+        ("playing", "paused", ...) and position in seconds. Read even with the screen off."""
+        dump = self.sh("dumpsys media_session")
+        mine = dump[dump.find(f"package={APP}"):] if f"package={APP}" in dump else ""
+        state = re.search(r"state=PlaybackState \{state=([A-Z_]+)\(\d+\), position=(-?\d+)", mine)
+        meta = re.search(r"metadata: size=\d+, description=([^,\n]*)", mine)
+        return dict(title=meta.group(1).strip() if meta else None,
+                    state=state.group(1).lower() if state else None,
+                    position=int(state.group(2)) / 1000 if state else None)
+
+    def seek(self, fraction):
+        """Taps Now Playing's seek bar at `fraction` of its length."""
+        self.open_now_playing()
+        bar = self.find("Seek", 4)
+        if bar is None:
+            raise PhoneError("no seek bar on Now Playing")
+        left, top, right, bottom = map(int, re.findall(r"\d+", bar.get("bounds")))
+        self.tap_xy(int(left + (right - left) * fraction), (top + bottom) // 2, what=f"Seek {fraction:.0%}")
+
+    def library_tab(self, tab):
+        """Library, then one of its tabs (Songs, Albums, Artists...)."""
+        self.home()
+        self.tap("Library")
+        self.tap(tab, 6)
+        time.sleep(1)
+
+    def tap_row(self, title, seconds=8):
+        """Taps a list row by its title (below the top bar), scrolling down to find it."""
+        end = time.monotonic() + seconds
+        while True:
+            node = next((n for n in self.nodes() if (n.get("text") or "") == title and 300 < self.point(n)[1] < 1800), None)
+            if node is not None:
+                self.tap_xy(*self.point(node), what=f"row {title}")
+                return
+            if time.monotonic() > end:
+                raise PhoneError(f"no row {title!r}: {self.labels()[:20]}")
+            self.sh("input swipe 540 1500 540 900 300")
+            time.sleep(.6)
+
+    def settings_tab(self, tab):
+        self.home()
+        self.tap("Home")
+        self.tap("Settings", 6)
+        self.tap(tab, 6)
+        time.sleep(1)
+
+    def set_offline(self, on):
+        """Settings, Storage, Offline mode switched to `on` (left as it is if it already is)."""
+        self.settings_tab("Storage")
+        nodes = self.nodes()
+        label = self.find("Offline mode", 0, nodes=nodes)
+        switches = [n for n in nodes if n.get("checkable") == "true" and n.get("bounds")]
+        if label is None or not switches:
+            raise PhoneError("no Offline mode switch")
+        # The switch has no words of its own: the one level with its title, or just below.
+        node = min(switches, key=lambda n: abs(self.point(n)[1] - self.point(label)[1] - 60))
+        if (node.get("checked") == "true") != on:
+            self.tap_xy(*self.point(node), what=f"Offline mode {'on' if on else 'off'}")
+        time.sleep(1)
+        self.home()
+
+    def sign_out(self):
+        """Settings, Account, Sign out, and its confirmation ("Sign out of this phone?")."""
+        self.settings_tab("Account")
+        self.tap("Sign out", 6)
+        if self.find("Sign out of this phone?", 6) is None:
+            raise PhoneError("no confirmation after Sign out: " + " | ".join(self.labels()[:8]))
+        buttons = [n for n in self.nodes() if (n.get("text") or "") == "Sign out"]
+        self.tap_xy(*self.point(buttons[-1]), what="Sign out (confirm)")
+        if self.find("Sign in to Nexus Music", 15) is None:
+            raise PhoneError("signing out did not lead to the sign-in screen")
+
+    def screen_off(self):
+        self.note("screen off")
+        self.sh("input keyevent KEYCODE_SLEEP")
+
+    def screen_on(self):
+        self.note("screen on")
+        self.wake()
 
     def open_stats(self):
         self.home()

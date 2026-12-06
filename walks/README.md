@@ -18,5 +18,9 @@ tied to this app's internals.
   player is started (`dumpsys audio`). Knows the mini player (anchored on its Play/Pause
   button), Now Playing (its device button sits at the left of the row that holds Queue), the
   Devices sheet, search, album pages and stats. Made from X15's `phone.py` and `x6.py`'s Phone.
+  Also the Library tabs and Songs rows, seeking on Now Playing, Settings tabs (Offline mode,
+  Sign out), the screen off and on, and the media session (`dumpsys media_session`: title,
+  state, position, read even with the screen off). Its `hook` lets the Windows kit's
+  `--break` faults drop or change a tap, key or typing.
 
 If a screen's labels change in the app, `phone.py` is where the walks need the change.
