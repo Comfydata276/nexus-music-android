@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
@@ -108,10 +109,12 @@ class RecapLikesTest {
 
     private val heldFile get() = File(account.account.dirs.data, "held.json")
 
+    /** Offline mode off, and every check of the server answered from now on (a refusal makes
+     *  the account look again). */
     private suspend fun online() {
         switch.on = false
+        watching.launch { for (check in checks) check.complete(Unit) }
         watch.manual(false)
-        checks.receive().complete(Unit)
         watch.state.first { !it.offline }
     }
 
