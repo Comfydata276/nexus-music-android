@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -197,6 +198,68 @@ class HostScreensTest {
             java.io.File(out, "mini-host-${index + 1}-360dp-1.3.png").outputStream().use {
                 picture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
             }
+        }
+    }
+
+    /** P70 (C50) item 1: core's "Waiting for the device…" takes one line in the one-host mini
+     *  player, where the host's words already are, and nothing moves when it comes or goes: not
+     *  the bar's height, the title or the Play button. With no words before it (the cue beside
+     *  the name, cut to the room left) and with words on a line of their own before it (the cue
+     *  on that line). At 360 dp with font scale 1.3 here, and at the usual size below. */
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE) // (real text widths)
+    @Config(qualifiers = "w360dp-h640dp-xhdpi", fontScale = 1.3f)
+    fun theWaitingCueTakesOneLineAndMovesNothingAt360dpAndLargeText() = theWaitingCueMovesNothing("360dp-1.3")
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w360dp-h640dp-xhdpi")
+    fun theWaitingCueTakesOneLineAndMovesNothingAtTheUsualSize() = theWaitingCueMovesNothing("360dp-1.0")
+
+    private fun theWaitingCueMovesNothing(size: String) {
+        val cue = "Waiting for the device\u2026"
+        for ((case, before) in listOf("no-words" to "", "words" to "Playback stalled on the second line")) {
+            val ordinary = F.there.copy(hostName = "WORKSTATION NORTH", sound = before)
+            val host = mutableStateOf(ordinary)
+            var laidWords: androidx.compose.ui.text.TextLayoutResult? = null
+            var height = 0
+            val position = mutableStateOf(0L)
+            val duration = mutableStateOf(200_000L)
+            val activity = show {
+                androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.width(360.dp)
+                    .then(androidx.compose.ui.Modifier.onGloballyPositioned { height = it.size.height })) {
+                    MiniPlayerFace(
+                        cover = "", title = "North Arcade", artist = "Fable", host = host.value, status = null,
+                        statusIsError = false, liked = null, onLike = {}, playing = false, playEnabled = true,
+                        onPlayPause = {}, onDevices = {}, position = position, duration = duration,
+                        onOpen = {}, onNext = {}, onPrevious = {},
+                        hostTextLaidOut = { isName, laid -> if (!isName) laidWords = laid },
+                    )
+                }
+            }
+            fun where(): Triple<Int, Any?, Any?> {
+                val all = nodes(activity.window.decorView)
+                val title = all.firstOrNull { node -> node.said.any { "North Arcade" in it } }?.boundsInWindow
+                return Triple(height, title, all.saying("Play")?.boundsInWindow)
+            }
+            frames()
+            val first = where()
+            host.value = ordinary.copy(sound = cue, cue = true)
+            frames()
+            assertEquals("$size $case: the bar, the title and Play with the cue", first, where())
+            val words = checkNotNull(laidWords) { "$size $case: the cue was not laid out" }
+            assertTrue("$size $case: the cue", words.layoutInput.text.text.contains("Waiting"))
+            assertEquals("$size $case: the cue takes one line", 1, words.lineCount)
+            val view = activity.window.decorView
+            val picture = android.graphics.Bitmap.createBitmap(view.width, view.height / 4, android.graphics.Bitmap.Config.ARGB_8888)
+            view.draw(android.graphics.Canvas(picture))
+            val out = java.io.File("build/p70-captures").apply { mkdirs() }
+            java.io.File(out, "mini-host-cue-$case-$size.png").outputStream().use {
+                picture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+            host.value = ordinary
+            frames()
+            assertEquals("$size $case: the bar, the title and Play after the cue", first, where())
         }
     }
 

@@ -106,6 +106,9 @@ internal class PhoneLink(
         private val shown get() = wire.obj("shown")?.takeIf { live }
         val shownPlaying get() = shown?.get("playing")?.jsonPrimitive?.booleanOrNull
         private val shownWaiting get() = shown?.get("waiting")?.jsonPrimitive?.booleanOrNull
+        /** C50: core's "Waiting for the device…" for a press still owed its outcome (after 300 ms,
+         *  never for volume); it is also what the sound words say then (`remoteWords`). */
+        val shownWords get() = (shown?.get("words") as? JsonPrimitive)?.content.orEmpty()
         /** The handle of core's summary painted as [previewSong]: a press on that painting
          *  quotes it (rule A). */
         val summaryHandle: Long? get() = wire.obj("remote_summary")?.takeIf { live }?.get("handle")?.jsonPrimitive?.longOrNull
@@ -873,6 +876,7 @@ internal class PhoneLink(
             hostPhone = view.text("host_kind") == "phone",
             line = view.text("line").orEmpty(),
             sound = view.text("sound_words").orEmpty(),
+            cue = view["cue"] == JsonPrimitive(true),
             dim = view["dim"] == JsonPrimitive(true),
             playingOn = playingOn,
             nothingPlaying = view.text("nothing_playing").orEmpty(),

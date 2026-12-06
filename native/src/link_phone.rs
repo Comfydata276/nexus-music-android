@@ -12,7 +12,7 @@ use nexus_core::{
     link::{
         LOOK_EVERY_MS, LOOK_IDLE_MS,
         command::{Command, SourceList},
-        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, Ready, SteeringSummary},
+        device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressFailure, PressRefusalReason, PressResult, PressWaiting, Ready, SteeringSummary},
         host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
         message::{Against, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
@@ -387,12 +387,6 @@ fn is_zero(count: &u64) -> bool {
     *count == 0
 }
 
-/// An entry of a player as core orders it (its generation and queue number): what a press
-/// was made on, and what a surface paints.
-fn entry_order(against: Against) -> (u64, u64) {
-    (against.at.generation, against.queue_number)
-}
-
 /// A press's name in its words, as Windows' `host_press_name`.
 fn press_name(action: &ScreenAction) -> Option<&'static str> {
     Some(match action {
@@ -756,9 +750,6 @@ pub(crate) struct Phone {
     presses: VecDeque<(Nonce, &'static str, Option<String>)>,
     /// The press this call made (its own plain notice already says what became of it).
     calling_press: Option<Nonce>,
-    /// Summary-bound presses still waiting, with the entry (generation, queue number) of the
-    /// summary each quoted: a waiting look belongs to that entry only (rule C, second closing round).
-    summary_presses: Vec<(Nonce, (u64, u64))>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
     rows: Slots<LivePeer>,
@@ -841,7 +832,6 @@ impl Phone {
             summaries: Slots { next: 0, values: BTreeMap::new() },
             presses: VecDeque::new(),
             calling_press: None,
-            summary_presses: Vec::new(),
             continuing: None,
             continue_result: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
@@ -1153,39 +1143,40 @@ impl Phone {
         }
     }
 
-    /// Rule B, as Windows' `HostPresses::settle`: every press ends in one outcome the person
-    /// can see. An outcome core announced, an answer, or a press routed here ends it as it is;
-    /// a refusal core marks as not announced is given words here, unless the person's own
-    /// newer press replaced it (S39) or this very call already said why.
+    /// Rule B on C50's typed outcome (Windows' `HostPresses`): every press the person made ends
+    /// in one outcome, read from core's `PressResult` and nowhere else. Core speaks for every
+    /// outcome it announces: an answer or a remote refusal, a press not delivered or not
+    /// answered (`words::outcome`), and a chain that stops (one message for all of it). The
+    /// bridge words only a refusal core marks as not announced, unless it is the person's own
+    /// doing (letting go of the device: `LetGo`; a newer press of theirs: `Replaced`), or this
+    /// very call already said why.
     fn settle_presses(&mut self, effects: &[LiveEffect], outcomes: &[LiveEffect]) -> Vec<LiveEffect> {
         let plain_notice = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty())
             || matches!(effect, LiveEffect::ScopedRefusal(refusal) if !refusal.said.words.is_empty()));
         let mut said = Vec::new();
-        let mut take = |presses: &mut VecDeque<(Nonce, &'static str, Option<String>)>, nonce: &Nonce| {
+        let take = |presses: &mut VecDeque<(Nonce, &'static str, Option<String>)>, nonce: &Nonce| {
             presses.iter().position(|(noted, _, _)| noted == nonce).and_then(|at| presses.remove(at))
         };
-        for effect in effects.iter().chain(outcomes) {
-            match effect {
-                LiveEffect::PressRefused { nonce, reason, announced, .. } => {
-                    let Some((_, name, target)) = take(&mut self.presses, nonce) else { continue };
-                    let own_notice = plain_notice && self.calling_press == Some(*nonce);
-                    if *announced || own_notice || *reason == PressRefusalReason::Superseded {
+        for result in effects.iter().chain(outcomes).filter_map(PressResult::from_effect) {
+            match result {
+                PressResult::Refused { nonce, reason: PressFailure::BeforeSend(reason), announced, .. } => {
+                    let Some((_, name, target)) = take(&mut self.presses, &nonce) else { continue };
+                    let own_notice = plain_notice && self.calling_press == Some(nonce);
+                    if announced || own_notice || reason == PressRefusalReason::LetGo {
                         continue;
                     }
-                    said.push(LiveEffect::Say(press_not_sent(name, target.as_deref(), *reason)));
+                    said.push(LiveEffect::Say(press_not_sent(name, target.as_deref(), reason)));
                 }
-                LiveEffect::Answered { id, .. } | LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => {
+                PressResult::Refused { nonce, .. } | PressResult::Replaced { nonce } | PressResult::RoutedHere { nonce } => {
+                    take(&mut self.presses, &nonce);
+                }
+                PressResult::CarriedOut { id, .. } | PressResult::ReadAnswered { id }
+                | PressResult::NotDelivered { id } | PressResult::Unknown { id } => {
                     take(&mut self.presses, &id.nonce);
                 }
-                LiveEffect::PressRoutedHere { nonce } => {
-                    take(&mut self.presses, nonce);
-                }
-                LiveEffect::PressOutcomesLost => self.presses.clear(),
-                _ => {}
+                PressResult::OutcomesLost => self.presses.clear(),
             }
         }
-        let presses = &self.presses;
-        self.summary_presses.retain(|(nonce, _)| presses.iter().any(|(noted, _, _)| noted == nonce));
         said
     }
 
@@ -1586,8 +1577,6 @@ impl Phone {
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let play_here_waiting = controls_remote && self.device.play_here_pending();
         let transport_waiting = controls_remote && self.device.transport_waiting_for_full();
-        let press_waiting = view.as_ref().is_some_and(|view| view.pending);
-        let action_waiting = play_here_waiting || transport_waiting || press_waiting;
         // Core's display of the shown player when it is ahead of the Full (a sound notice, or a
         // command answer's Brief): the players paint that song at once (P64 read round, ruling 2).
         self.shown_summary = self.shown_summary(view.as_ref(), selected, controls_remote, now_ms, &authorized);
@@ -1598,25 +1587,23 @@ impl Phone {
         let painted = self.painted_version(view.as_ref(), selected, controls_remote, now_ms, &authorized);
         let facts = painted.map(|(peer, version)| self.device.remote_player_facts(peer, version, now_ms, &authorized))
             .unwrap_or_default();
-        // What the person just asked for is shown until its answer: while a press waits, its
-        // projection and its waiting look win on every surface over sound measured before it
-        // (ruling 3). But a projection belongs to the entry the press was made on (rule C,
-        // second closing round): it is drawn only while that entry is the one painted. Once
-        // the painted entry is another (core's summary of a newer song ahead of the Full the
-        // press waits on), that entry is drawn from what was reported about it, and the press
-        // goes on to its own outcome. This one decision, made here, is what the players read
-        // (`shown`), what the Devices row and the one-host row say, and Connect's status.
-        let painted_entry = painted.map(|(peer, against)| (peer, entry_order(against)));
-        let projected = view.as_ref().filter(|view| view.pending
-            && painted_entry == Some((view.peer, entry_order(view.against))));
-        let summary_waiting = transport_waiting && (self.summary_presses.is_empty()
-            || self.summary_presses.iter().any(|(_, entry)| painted_entry.is_some_and(|(_, painted)| painted == *entry)));
-        let pressing = play_here_waiting || summary_waiting || projected.is_some();
-        let sound = facts.sound.filter(|_| !pressing);
-        let sound_words = sound.and_then(|sound| sound.status.words()).unwrap_or_default();
+        // C50: what core says about the presses waiting on the painted player, one decision
+        // that every player, the Devices row, the one-host row and Connect's status read
+        // (`shown`). Core projects a waiting Play or Pause only onto the player version it was
+        // pressed on (rule C, second closing round), says "Waiting for the device…" only once
+        // a non-volume press has waited 300 ms, and keeps a press pending until its outcome.
+        // What the person just asked for wins over sound measured before it (ruling 3): a
+        // projection over the sound's play state, the waiting words over its words.
+        let waiting = painted.filter(|_| !ingress_fault)
+            .map_or_else(PressWaiting::default, |(peer, _)| self.device.press_waiting(peer, now_ms, &authorized));
+        let pressing = play_here_waiting || waiting.pending;
+        let sound = facts.sound.filter(|_| waiting.playing.is_none() && !waiting.show_words);
+        let sound_words = if waiting.show_words { waiting.words() } else {
+            sound.and_then(|sound| sound.status.words()).unwrap_or_default()
+        };
         let legacy_playing = self.shown_summary.as_ref().map_or_else(
             || view.as_ref().is_some_and(|view| !view.stale && view.player.playing), |summary| summary.playing);
-        let shown_playing = projected.map(|view| view.player.playing)
+        let shown_playing = waiting.playing
             .or_else(|| sound.map(|sound| sound.status.play_wanted(legacy_playing)))
             .unwrap_or(legacy_playing);
         let painted_title = self.shown_summary.as_ref().map(|summary| summary.title.clone())
@@ -1625,16 +1612,16 @@ impl Phone {
             .unwrap_or_default();
         // The selected row says what that player is doing, as Windows' summary does.
         let painted_row = painted.map(|(peer, _)| self.rows.remember(peer));
-        // Core's row says the sound it measured; while any press waits, the row says the same
-        // decision the players draw, in core's own summary words (rulings 3 and C): the press's
-        // projection on its own entry, else what was reported about the entry painted.
-        let waiting_about = painted.filter(|_| action_waiting).map(|(peer, against)| {
-            match sound.filter(|sound| sound.status.words().is_some()) {
-                Some(sound) => sound.status.about(&painted_title),
-                None => SteeringSummary {
-                    peer, against, title: painted_title.clone(), artist: String::new(), playing: shown_playing, entry: None,
-                }.about(),
-            }
+        // The painted row says the same decision the players draw: core's waiting words, else a
+        // waiting press's projection in core's own summary words, else the sound measured.
+        let waiting_about = painted.and_then(|(peer, against)| if waiting.show_words {
+            Some(waiting.words().to_owned())
+        } else if waiting.playing.is_some() {
+            Some(SteeringSummary {
+                peer, against, title: painted_title.clone(), artist: String::new(), playing: shown_playing, entry: None,
+            }.about())
+        } else {
+            None
         });
         let rows: Vec<Value> = rows.into_iter().map(|mut row| {
             if painted_row.is_some_and(|handle| row["handle"] == handle) {
@@ -1684,7 +1671,9 @@ impl Phone {
         let next_ms = if self.host.is_some() {
             // (Core schedules a declined stop's retry in `next_deadline_ms`; a stop still under
             // way finishes on the turn the player's change wakes.)
-            wake_at(std::iter::empty(), [next_ms, self.device.host_deadline(), self.device.next_deadline_ms()], now_ms)
+            // A waiting press's cue is due 300 ms after it was made (C50): core says when.
+            wake_at(std::iter::empty(), [next_ms, self.device.host_deadline(), self.device.next_deadline_ms(),
+                self.device.press_waiting_deadline_ms(now_ms)], now_ms)
         } else {
             next_ms
         };
@@ -1705,10 +1694,12 @@ impl Phone {
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
             "play_here_waiting": play_here_waiting, "transport_waiting": transport_waiting,
             // The painted entry as every player draws it, and whether a press made on it waits.
-            "shown": painted.map(|_| json!({"playing": shown_playing, "waiting": pressing})),
-            // A staged press awaiting its answer first, then the player's sound, then an owed
-            // Full or other steering status (contract, "Android integration").
-            "steering_status": if pressing { "" } else if !sound_words.is_empty() { sound_words } else { steering_words.status },
+            // `words` is core's waiting cue, on the line the sound words take.
+            "shown": painted.map(|_| json!({"playing": shown_playing, "waiting": pressing, "words": waiting.words()})),
+            // Core's waiting cue or the player's sound (one line, `sound_words`); nothing else
+            // while a press waits; then an owed Full or other steering status (contract,
+            // "Android integration").
+            "steering_status": if !sound_words.is_empty() { sound_words } else if pressing { "" } else { steering_words.status },
             "remote_facts": painted.map(|_| json!({
                 "song": facts.song, "sound": sound.map(|sound| sound.status), "words": sound_words,
                 "list": facts.list.as_ref().map(SourceList::route_key), "muted": facts.muted,
@@ -1738,6 +1729,10 @@ impl Phone {
         }
         if let Some(host) = host {
             snapshot["host"] = host;
+            // C50: the host's sound words are core's waiting cue (they take the words' place).
+            if snapshot["host"].is_object() {
+                snapshot["host"]["cue"] = waiting.show_words.into();
+            }
             // One-host mode: the player's guard against starts that would take over from a
             // steered device stands only while core sends this phone's starts to the host. In a
             // held view a tapped song starts here (design D2 4.6).
@@ -2253,12 +2248,11 @@ impl Phone {
                 // core's summary-bound entry (S39: an early Pause to a phone host), with no view,
                 // guarded by the summary that surface painted, never the latest (rule A).
                 if capture.is_none()
-                    && let ScreenAction::Transport(press @ (Press::Next | Press::Play(_) | Press::Toggle)) = &action
+                    && let ScreenAction::Transport(press @ (Press::Next | Press::Previous | Press::Play(_) | Press::Toggle)) = &action
                     && let Some(summary) = summary.and_then(|handle| self.summaries.get(handle)).cloned()
                         .filter(|summary| summary.peer.device == device)
                 {
                     let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
-                    self.summary_presses.push((nonce, entry_order(summary.against)));
                     return self.device.press_on_host_player(None, Some(&summary.aim()), *press, nonce, turn);
                 }
                 let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
@@ -2341,24 +2335,23 @@ impl Phone {
                 if view.is_some() && captured.is_none_or(|capture| capture.peer != peer) {
                     return changed();
                 }
-                // Rule A in steer mode (second closing round): a transport press begun on core's
-                // summary acts only through a Full of that very entry. It is never sent as a
-                // bare row, which the steer path would aim at whatever song is current by then.
-                let fresh = match (view, summary, &action) {
-                    (None, Some(handle), ScreenAction::Transport(_)) => {
-                        let Some(painted) = self.summaries.get(handle).filter(|summary| summary.peer == peer).cloned() else {
-                            return changed();
-                        };
-                        let Some(fresh) = self.device.view(turn.now_ms, turn.authorized).filter(|fresh| fresh.peer == peer
-                            && !fresh.stale && entry_order(fresh.against) == entry_order(painted.against)) else {
-                            return changed();
-                        };
-                        Some(fresh)
-                    }
-                    _ => None,
-                };
+                // Rule A in steer mode (second closing round), on C50: a transport press begun
+                // on core's summary goes through core's summary-bound entry with the aim that
+                // surface painted (its version and song), never as a bare row aimed at whatever
+                // is current by then. Core checks that aim, or links the press to the one before
+                // it (presses in a row), and says why when it cannot.
+                if view.is_none()
+                    && let Some(handle) = summary
+                    && let ScreenAction::Transport(press @ (Press::Next | Press::Previous | Press::Play(_) | Press::Toggle)) = &action
+                {
+                    let Some(painted) = self.summaries.get(handle).filter(|summary| summary.peer == peer).cloned() else {
+                        return changed();
+                    };
+                    let Some(nonce) = nonce else { return changed() };
+                    return self.device.press_on_summary(&painted.aim(), *press, nonce, turn);
+                }
                 let Some(nonce) = nonce else { return changed() };
-                Self::screen_action(&mut self.device, action, fresh.as_ref().or(captured), nonce, turn)
+                Self::screen_action(&mut self.device, action, captured, nonce, turn)
             }
             Event::Press { view: Some(handle), origin: PhoneOrigin::App, input: PhoneInput::Control(press @ Press::Move(..)) } => {
                 match (self.views.get(handle), nonce) {

@@ -109,7 +109,6 @@ fun NowPlaying(onClose: () -> Unit) {
     val preview = snapshot?.previewSong?.takeIf { follows }
     val remote = snapshot?.remote.takeUnless { preview != null }?.takeIf { follows }
     val host = hostState?.copy(transportView = remote?.handle)
-    val transportWaiting = follows && snapshot?.transportWaiting == true
     val awaitingFull = follows && snapshot?.awaitingFull == true
     val localSong by player.song.collectAsStateWithLifecycle()
     val localQueue by player.queue.collectAsStateWithLifecycle()
@@ -229,7 +228,7 @@ fun NowPlaying(onClose: () -> Unit) {
                         Column(Modifier.width(360.dp).padding(horizontal = 24.dp)) {
                             TransportControls(
                                 playing = false, shuffle = false, repeat = Repeat.OFF, canPrevious = true,
-                                waiting = transportWaiting, modesEnabled = false, host = host, aim = aim,
+                                modesEnabled = false, host = host, aim = aim,
                             )
                             if (host?.reconnecting == true) PlayerDeviceLine(host, onOpen = { connectOpen = true })
                             else host?.trouble?.let { HostTroubleLine(it, hostLink::takeOffer) }
@@ -249,7 +248,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
                         if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, transportWaiting, awaitingFull, aim = aim, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, awaitingFull, aim = aim, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -262,7 +261,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     ) {
                         Spacer(Modifier.height(8.dp))
                         if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, transportWaiting, awaitingFull, aim = aim, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, awaitingFull, aim = aim, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 }
             }
@@ -281,7 +280,7 @@ private fun Art(cover: String, side: Dp) {
 
 @Composable
 private fun ColumnScope.Controls(
-    now: org.medianexus.music.net.Song, remote: Steered?, transportWaiting: Boolean, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
+    now: org.medianexus.music.net.Song, remote: Steered?, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
     queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {},
     host: HostUi? = null, onDevices: () -> Unit = {}, onTakeOffer: (String) -> Unit = {},
 ) {
@@ -361,6 +360,8 @@ private fun ColumnScope.Controls(
     // C48 (one-host): the host's sound words, here where there is a whole line for them; the
     // device line below keeps the host's name.
     val hostWords = host?.takeIf { it.another && !it.reconnecting }?.sound?.ifEmpty { null }
+    // C50: core's waiting cue is one of these words; it keeps to one line, so nothing moves.
+    val cue = if (oneHost) host?.cue == true else snapshot?.shownWords?.isNotEmpty() == true
     val waiting = when {
         oneHost && hostWords != null -> hostWords
         // C48 (steer): the steered player's sound words.
@@ -380,12 +381,12 @@ private fun ColumnScope.Controls(
                 else -> colors.muted
             },
         ),
-        maxLines = 2,
+        maxLines = if (cue && waiting != null) 1 else 2,
         overflow = TextOverflow.Ellipsis,
     )
     val held = host?.dim == true
     if (!awaitingFull) SeekBar(remote, aim, held)
-    TransportControls(playing, shuffle, repeat, canPrevious, waiting = transportWaiting, modesEnabled = !awaitingFull, host = host, aim = aim)
+    TransportControls(playing, shuffle, repeat, canPrevious, modesEnabled = !awaitingFull, host = host, aim = aim)
     if (host?.reconnecting != true) host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -400,7 +401,7 @@ private fun ColumnScope.Controls(
 
 @Composable
 private fun TransportControls(
-    playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean, waiting: Boolean, modesEnabled: Boolean,
+    playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean, modesEnabled: Boolean,
     host: HostUi?, aim: PlayerAim,
 ) {
     val player = LocalUi.current.player
@@ -424,8 +425,9 @@ private fun TransportControls(
             modifier = Modifier.size(56.dp), tint = colors.text, iconSize = 30.dp,
             enabled = reconnecting || (canPrevious && !held), dimmed = held,
         )
+        // Pressable while an earlier press waits (C50: presses in a row are core's to chain).
         BigPlay(
-            playing, enabled = reconnecting || (!waiting && !held),
+            playing, enabled = reconnecting || !held,
             dimmed = held, onClick = { player.playPause(pressed.forPress(), wasPlaying = playing) },
         )
         IconButton(

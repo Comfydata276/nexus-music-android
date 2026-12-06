@@ -28,6 +28,9 @@ data class HostUi(
     /** C48: the followed host's sound in words (Starting…, Buffering…, Playback stalled), shown
      *  after its name; empty when playing, paused, held or unknown. */
     val sound: String = "",
+    /** C50: [sound] is core's "Waiting for the device…" for a press still owed its outcome; it
+     *  takes one line where the words already are, so nothing moves when it comes or goes. */
+    val cue: Boolean = false,
     /** Transport and device line dimmed and not pressable (the host away, or this phone's line down). */
     val dim: Boolean = false,
     /** "Playing on": the host's row when another device is the host. */
