@@ -27,6 +27,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.medianexus.music.ServerWatch
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.core.Note
@@ -614,8 +615,53 @@ class CarListStartTest {
         assertEquals("nothing asked over a turn of the watch", 0, pingsOver(17_000))
     }
 
+    /**
+     * P74 item 4a. The app started by the car: the car's first request comes while the first
+     * ask after the sign-in is still out (unanswered, not yet given up). The car is shown what
+     * the phone has of Home (at once from kept pages; with none, once that ask is given up at
+     * four seconds), and its Home becomes the server's lists once the server is heard from,
+     * with no screen, no playback, nothing held.
+     *
+     * Measured: a car arriving beside the ask cannot hurry it (one ask at a time), so when
+     * that ask is given up at four seconds the next is the watch's own turn, fifteen seconds
+     * on: from the car's first request to the server heard from is about 19 s (printed).
+     */
+    @Test
+    fun theCarsFirstRequestWhileTheFirstAskIsOutGetsTheServersLists() {
+        until("the first ask after the sign-in is out") { pings() == 2 && !app.graph.watch.state.value.sure }
+        val asked = System.nanoTime()
+        val changes = mutableSetOf<String>()
+        val car = browser(changes)
+        answer(car.subscribe("home", null))
+        val meanwhile = children(car, "home").map { it.mediaId }
+        val shownAfter = (System.nanoTime() - asked) / 1_000_000
+        // (With nothing of it kept on the phone, Home waits for the first ask's verdict, a few
+        // seconds at most, as `CarTree.first` has it: the ask's four seconds, never longer.)
+        assertTrue("the car is answered within the first ask's own seconds: $shownAfter ms",
+            shownAfter < ServerWatch.STALE_ASK_MILLIS + 2_000)
+        // (What the car is shown first is what the phone has of Home: kept pages from the
+        // sign-in if they were kept in time, with Liked songs among them; else the phone's own.)
+        val kept = "liked" in meanwhile
+        assertTrue("not yet heard from when the car is first answered", app.graph.watch.state.value.let { !it.sure || it.offline })
+        changes.clear()
+        val limit = System.nanoTime() + 45_000_000_000L
+        while (!app.graph.watch.state.value.let { it.sure && !it.offline }) {
+            settle()
+            check(System.nanoTime() < limit) { "the server never heard from with only the car browsing (45 s); ${pings()} pings" }
+            Thread.sleep(20)
+        }
+        val heardAfter = (System.nanoTime() - asked) / 1_000_000
+        if (!kept) until("the car was not told Home changed once the server was heard from") { "home" in changes }
+        assertNotNull(likedRow(browser = car, read = "after the server answered"))
+        println("P74 4a: the car's first request to the server heard from: $heardAfter ms; first Home in $shownAfter ms, " +
+            "kept pages ${if (kept) "shown" else "none"} (the watch's turn ${ServerWatch.AGAIN_MILLIS} ms)")
+        assertTrue("within the first ask's seconds and one turn of the watch: $heardAfter ms",
+            heardAfter < ServerWatch.STALE_ASK_MILLIS + ServerWatch.AGAIN_MILLIS + 5_000)
+    }
+
     private companion object {
         val FIRST_ASK_GIVEN_UP = setOf(
+            "theCarsFirstRequestWhileTheFirstAskIsOutGetsTheServersLists",
             "theFirstAskGivenUpWithOnlyTheCarBrowsingIsAskedAgainAndTheCarGetsTheServersLists",
             "aCarThatHasGoneStopsTheAsking",
             "nothingIsAskedWhenNothingWantsToKnow",
