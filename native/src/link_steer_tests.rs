@@ -1850,13 +1850,19 @@ fn a_steered_press_begun_on_a_summary_carries_it_and_is_never_a_bare_row() {
 
 // ---- P70: a press on another device, from tap to outcome (core's C50) ----
 
-const P70_SONGS: [(&str, &str); 3] = [("song-184", "North Arcade"), ("song-201", "Harbour Road"), ("song-301", "Cedar Lane")];
+const P70_SONGS: [(&str, &str); 4] = [("song-184", "North Arcade"), ("song-201", "Harbour Road"),
+    ("song-301", "Cedar Lane"), ("song-401", "Delta Pier")];
 
-/// Den as it is after `generation` changes from A, on the song at `at` (queue 9 throughout).
+/// Den as it is at `generation` of queue 9, on the song at `at`.
 fn den_at(rig: &Rig, generation: u64, at: usize, playing: bool, full: bool) -> LiveState {
+    den_in(rig, (generation, 9), at, playing, full)
+}
+
+/// Den at a version (generation, queue number), on the song at `at`; with `full`, its Full.
+fn den_in(rig: &Rig, (generation, queue): (u64, u64), at: usize, playing: bool, full: bool) -> LiveState {
     let (id, title) = P70_SONGS[at];
     live_state! {
-        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation, minute: 1 }, queue_number: 9 },
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation, minute: 1 }, queue_number: queue },
         busy: false, playing: playing, title: title.into(), artist: "Fable".into(), steering: String::new(), can_set_volume: true,
         full: full.then(|| Full {
             position: 1.0, volume: 0.8,
@@ -1879,7 +1885,7 @@ fn exact_reply(state: &LiveState) -> Payload {
 /// answered as `answer` says), moving on as a PC does: one generation per change.
 fn presses_in_a_row(presses: &[Value], refuse_first: bool) -> (Vec<(Command, Against)>, Vec<String>, LiveState) {
     let (mut rig, row, _, offer) = volume_rig();
-    let mut den = den_at(&rig, 1, 0, true, true);
+    let den = den_at(&rig, 1, 0, true, true);
     rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, measured(&den, facts(1, "playing", "al-north")));
     let out = rig.turn(1_075, Event::Ingress, stopped(), &no_command, &|| None);
     let view = out.snapshot["remote"]["handle"].as_u64().expect("A's Full is painted");
@@ -1890,10 +1896,17 @@ fn presses_in_a_row(presses: &[Value], refuse_first: bool) -> (Vec<(Command, Aga
     }
     let doing = |out: &Output| sends(out).filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { .. }, _)))).count();
     assert_eq!(outs.iter().map(doing).sum::<usize>(), 1, "only the first press is in flight: {:?}", outs.iter().map(|o| &o.effects).collect::<Vec<_>>());
+    answer_as_den(&mut rig, &outs, (1, 9), 0, den, 1_200, refuse_first)
+}
+
+/// Den answering what the phone sends, from `outs` on: a look with its Full, each command
+/// carried out with an exact reply (one generation per change), or the first refused.
+fn answer_as_den(rig: &mut Rig, outs: &[Output], (mut generation, queue_number): (u64, u64), mut song: usize,
+    mut den: LiveState, mut at: u64, refuse_first: bool) -> (Vec<(Command, Against)>, Vec<String>, LiveState)
+{
     let mut queue: VecDeque<ToPeer> = outs.iter().flat_map(sends).collect();
     let mut words: Vec<String> = outs.iter().flat_map(said).collect();
     let mut done = Vec::new();
-    let (mut at, mut generation, mut song) = (1_200, 1, 0);
     for _ in 0..12 {
         let Some(frame) = queue.pop_front() else {
             let out = rig.turn(at, Event::Tick, stopped(), &no_command, &|| None);
@@ -1917,12 +1930,12 @@ fn presses_in_a_row(presses: &[Value], refuse_first: bool) -> (Vec<(Command, Aga
                         Command::Jump { id, .. } => { song = P70_SONGS.iter().position(|(song, _)| song == id).unwrap(); true }
                         other => panic!("{other:?}"),
                     };
-                    den = den_at(&rig, generation, song, playing, false);
+                    den = den_in(rig, (generation, queue_number), song, playing, false);
                     rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, exact_reply(&den));
                 }
             }
             Some((LiveAsk::Look(_), _)) => {
-                let full = den_at(&rig, generation, song, den.playing, true);
+                let full = den_in(rig, (generation, queue_number), song, den.playing, true);
                 rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, full.payload().unwrap());
             }
             _ => continue,
@@ -1944,6 +1957,38 @@ fn two_nexts_in_a_row_skip_two_songs() {
     assert_eq!(done, vec![(Command::Next, at(1)), (Command::Next, at(2))], "{words:?}");
     assert_eq!(den.title, "Cedar Lane");
     assert!(words.is_empty(), "{words:?}");
+}
+
+/// Item 3, begun on core's summary (steer and one-host): B painted from a report, no Full of B.
+/// Next, Next pressed on that paint skip two songs, the second against the version the first
+/// reached (core chains it), and nothing is said. Before C50 the steered press was refused for
+/// want of B's Full, and the second one-host Next was refused as an older view.
+#[test]
+fn two_nexts_in_a_row_on_a_summary_skip_two_songs() {
+    let at = |generation| Against { at: At { generation, minute: 1 }, queue_number: 10 };
+    // Steer.
+    let (mut rig, row, _) = steered_den(facts(1, "playing", "al-north"));
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([64; 16]), None, harbour_playing(&rig, 119));
+    let painted = rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None);
+    let on_b = painted.snapshot["remote_summary"]["handle"].as_u64().expect("B's summary");
+    let next = || serde_json::from_value::<Event>(json!({"steer_control": {"row": row, "action": {"transport": "next"}, "summary": on_b}})).unwrap();
+    let outs = [rig.turn(1_250, next(), stopped(), &no_command, &|| None), rig.turn(1_260, next(), stopped(), &no_command, &|| None)];
+    let den = den_in(&rig, (2, 10), 1, true, false);
+    let (done, words, den) = answer_as_den(&mut rig, &outs, (2, 10), 1, den, 1_300, false);
+    assert_eq!(done, vec![(Command::Next, at(2)), (Command::Next, at(3))], "steer: {words:?}");
+    assert_eq!(den.title, "Delta Pier");
+    assert!(words.is_empty(), "steer: {words:?}");
+    // One-host.
+    let (mut rig, _, on_b) = followed_on_harbour();
+    let device = rig.den.device.get();
+    let outs = [rig.turn(450, host_next(device, Some(on_b)), stopped(), &no_command, &|| None),
+        rig.turn(460, host_next(device, Some(on_b)), stopped(), &no_command, &|| None)];
+    let den = den_in(&rig, (2, 10), 1, true, false);
+    let (done, words, den) = answer_as_den(&mut rig, &outs, (2, 10), 1, den, 500, false);
+    assert_eq!(done.iter().map(|(command, _)| command.clone()).collect::<Vec<_>>(), vec![Command::Next, Command::Next], "one-host: {words:?}");
+    assert_eq!(done[1].1, at(3), "one-host: the second Next goes against what the first reached");
+    assert_eq!(den.title, "Delta Pier");
+    assert!(words.is_empty(), "one-host: {words:?}");
 }
 
 /// Item 3: Next then Pause pauses the next song.
