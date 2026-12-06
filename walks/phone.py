@@ -20,6 +20,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 import zlib
+from pathlib import Path
 
 APP = "org.medianexus.music"
 DATA = f"/data/user/0/{APP}"
@@ -100,18 +101,20 @@ class Phone:
         self.sh(f"am force-stop --user current {APP}")
 
     # -- the screen -----------------------------------------------------------------------
-    def tree(self):
+    def tree(self, windows=False):
+        """The screen's accessibility tree; with `windows`, every window's (a sheet opening over
+        the app has been missed by the plain dump for many seconds)."""
         for attempt in range(4):
             try:
-                self.sh("uiautomator dump /sdcard/walk-screen.xml", timeout=30, check=True)
+                self.sh(f"uiautomator dump {'--windows ' if windows else ''}/sdcard/walk-screen.xml", timeout=30, check=True)
                 return ET.fromstring(self.adb("exec-out", "cat", "/sdcard/walk-screen.xml"))
             except (PhoneError, ET.ParseError, subprocess.TimeoutExpired):
                 if attempt == 3:
                     raise
                 time.sleep(.5)
 
-    def nodes(self):
-        return list(self.tree().iter("node"))
+    def nodes(self, windows=False):
+        return list(self.tree(windows).iter("node"))
 
     def labels(self, nodes=None):
         return [label for node in (nodes if nodes is not None else self.nodes())
@@ -151,6 +154,118 @@ class Phone:
             return
         self.note(f"tap {x},{y} {what}")
         self.sh(f"input tap {x} {y}")
+
+    # -- touches with set spacing (P70: presses in a row) --------------------------------
+    def _touchscreen(self):
+        """(device, x scale, y scale) of the emulator's main touchscreen: its ABS_MT range
+        against the screen's pixels, read once. The emulator lists a multi-touch device for
+        each of its possible displays; the main screen's is `virtio_input_multi_touch_1` (or
+        the only one, unnumbered)."""
+        if getattr(self, "_touch", None):
+            return self._touch
+        screens, device, name = {}, None, ""
+        for line in self.sh("getevent -pl").splitlines():
+            added = re.match(r"add device \d+: (\S+)", line)
+            if added:
+                device, name = added[1], ""
+            named = re.match(r'\s*name:\s*"(.*)"', line)
+            if named:
+                name = named[1]
+            axis = re.search(r"(ABS_MT_POSITION_[XY])\s*:.*max (\d+)", line)
+            if axis and device:
+                screens.setdefault(device, {"name": name})[axis[1]] = int(axis[2])
+        screens = {d: r for d, r in screens.items() if "ABS_MT_POSITION_X" in r and "ABS_MT_POSITION_Y" in r}
+        if not screens:
+            raise PhoneError("no multi-touch screen among the input devices")
+        main = [d for d, r in screens.items() if re.fullmatch(r"virtio_input_multi_touch(_1)?", r["name"])]
+        device = main[0] if main else sorted(screens)[0]
+        ranges = screens[device]
+        size = re.findall(r"(\d+)x(\d+)", self.sh("wm size"))[-1]
+        width, height = int(size[0]), int(size[1])
+        self._touch = (device, (ranges["ABS_MT_POSITION_X"] + 1) / width, (ranges["ABS_MT_POSITION_Y"] + 1) / height)
+        return self._touch
+
+    # A tap holds its finger down this long (a finger's shortest tap is longer; this keeps two
+    # taps 60 ms apart possible).
+    TAP_HOLD_MS = 20
+
+    def _tapper(self):
+        """The walks' tapper (walks/tapper/tapper.c) built with the NDK for the emulator, once
+        per source, and put on the phone. Returns its path there."""
+        if getattr(self, "_tapper_at", None):
+            return self._tapper_at
+        import glob
+        import hashlib
+        source = Path(__file__).resolve().parent / "tapper" / "tapper.c"
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+        built = Path(os.environ.get("NEXUS_ANDROID_CACHE", Path.home() / ".cache/nexus-music-android")) / "walks/bin" / f"tapper-{digest}"
+        if not built.exists():
+            sdk = os.environ.get("ANDROID_HOME") or str(Path.home() / ".cache/nexus-music-android/sdk")
+            compilers = sorted(glob.glob(f"{sdk}/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android3*-clang"))
+            if not compilers:
+                raise PhoneError(f"no NDK under {sdk} to build the tapper with")
+            built.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([compilers[-1], "-O2", "-static", "-s", "-o", str(built) + ".part", str(source)], check=True)
+            os.replace(str(built) + ".part", built)
+        there = "/data/local/tmp/nexus-tapper"
+        self.adb("shell", f"cat > {there} && chmod 755 {there}", data=built.read_bytes())
+        self._tapper_at = there
+        return there
+
+    def touches(self, presses):
+        """Touches written straight to the phone's input device by the walks' tapper, one
+        process keeping the waits (a shell forks for every step, ~20 ms each here): each
+        finger going down or up is one prepared run of input events written at once.
+        `presses` is a list of steps: ("down", x, y) puts a finger down, ("up",) lifts it,
+        ("tap", x, y) is a down and an up `TAP_HOLD_MS` later, ("wait", ms) waits before the
+        next. Returns {"down1": ms, "down2": ms, ...}: the device's clock as each finger's
+        events were written."""
+        import struct
+        device, sx, sy = self._touchscreen()
+        tapper = self._tapper()
+
+        def events(*triples):
+            # struct input_event on a 64-bit device: the time (ignored on writing), type, code, value.
+            return b"".join(struct.pack("<qqHHi", 0, 0, t, c, v) for t, c, v in triples)
+
+        ids = getattr(self, "_touch_ids", 0)
+        runs, downs, wait = [], {}, 0.0   # runs: (ms to wait before it, events)
+        for step in presses:
+            if step[0] in ("down", "tap"):
+                ids += 1
+                runs.append((wait, events((3, 47, 0), (3, 57, ids % 65535), (3, 53, int(step[1] * sx)),
+                                          (3, 54, int(step[2] * sy)), (3, 58, 64), (1, 330, 1), (0, 0, 0))))
+                downs[f"down{len(downs) + 1}"] = len(runs)
+                wait = float(self.TAP_HOLD_MS) if step[0] == "tap" else 0.0
+            if step[0] in ("up", "tap"):
+                runs.append((wait, events((3, 47, 0), (3, 58, 0), (3, 57, -1), (1, 330, 0), (0, 0, 0))))
+                wait = 0.0
+            elif step[0] == "wait":
+                wait += float(step[1])
+        self._touch_ids = ids
+        args = [tapper, device]
+        for index, (before, blob) in enumerate(runs, 1):
+            self.adb("shell", f"cat > /data/local/tmp/nexus-touch-{index}", data=blob)
+            if index > 1:
+                args.append(f"{before:.3f}")
+            args.append(f"/data/local/tmp/nexus-touch-{index}")
+        self.note(f"touches {presses}")
+        said = self.sh(" ".join(args), timeout=120)
+        written = {}
+        for line in said.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                written[int(parts[0])] = int(parts[1]) / 1e6
+        if len(written) != len(runs):
+            raise PhoneError(f"the tapper wrote {len(written)} of {len(runs)} runs: {said.strip()[-200:]}")
+        return {name: written[index] for name, index in downs.items()}
+
+    def taps_apart(self, first, second, gap_ms):
+        """Two taps whose fingers go down `gap_ms` apart (measured on the device): each a
+        (x, y). Returns the spacing measured between the two downs, in ms."""
+        marks = self.touches([("tap", *first), ("wait", gap_ms - self.TAP_HOLD_MS), ("tap", *second)])
+        spacing = marks["down2"] - marks["down1"]
+        return spacing
 
     def key(self, name):
         if self.hooked("key", name) == "drop":

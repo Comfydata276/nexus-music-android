@@ -127,6 +127,10 @@ fun MiniHostLine(
     val color = if (host.reconnecting) colors.muted else colors.accentBright
     val sound = host.sound.takeIf { !host.reconnecting && it.isNotEmpty() }
     val wordsStyle = Theme.type.rowDetail.copy(color = colors.muted)
+    // Where the ordinary words went last (C50): core's waiting cue takes that same place, on one
+    // line, so the mini player keeps its height when the cue comes and goes.
+    val ownLine = remember { BooleanArray(1) }
+    val cue = host.cue && sound != null
     // Both must be read (P64 read round, ruling 5): the words go beside the name when both fit
     // whole; otherwise they take a line of their own, so neither is ever squeezed to nothing.
     Layout(
@@ -145,6 +149,7 @@ fun MiniHostLine(
         val loose = constraints.copy(minWidth = 0, minHeight = 0)
         val nameRow = measurables[0]
         if (measurables.size == 1) {
+            ownLine[0] = false
             val placed = nameRow.measure(loose)
             return@Layout layout(placed.width, placed.height) { placed.place(0, 0) }
         }
@@ -152,7 +157,18 @@ fun MiniHostLine(
         val beside = measurables[1]
         val nameWidth = nameRow.maxIntrinsicWidth(constraints.maxHeight)
         val besideWidth = beside.maxIntrinsicWidth(constraints.maxHeight)
-        if (nameWidth + gap + besideWidth <= constraints.maxWidth) {
+        val fits = nameWidth + gap + besideWidth <= constraints.maxWidth
+        if (!cue) ownLine[0] = !fits
+        if (cue && !ownLine[0]) {
+            // The cue beside the name, cut to the room left on that one line.
+            val first = nameRow.measure(loose.copy(maxWidth = minOf(nameWidth, constraints.maxWidth / 2)))
+            val second = beside.measure(loose.copy(maxWidth = (constraints.maxWidth - first.width - gap).coerceAtLeast(0)))
+            val height = maxOf(first.height, second.height)
+            layout(first.width + gap + second.width, height) {
+                first.place(0, (height - first.height) / 2)
+                second.place(first.width + gap, (height - second.height) / 2)
+            }
+        } else if (!cue && fits) {
             val first = nameRow.measure(loose.copy(maxWidth = nameWidth))
             val second = beside.measure(loose.copy(maxWidth = besideWidth))
             val height = maxOf(first.height, second.height)

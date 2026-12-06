@@ -72,7 +72,6 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val preview = snapshot?.previewSong?.takeIf { follows }
     val remote = snapshot?.remote?.takeIf { follows && preview == null }
     val awaitingFull = follows && snapshot?.awaitingFull == true
-    val waiting = follows && snapshot?.transportWaiting == true
     val song by player.song.collectAsStateWithLifecycle()
     val now = if (follows) preview ?: remote?.song else song
     var openDevices by rememberSaveable { mutableStateOf(false) }
@@ -112,8 +111,9 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
             now?.let(player::toggleLike)
             ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
         },
+        // Pressable while an earlier press waits (C50: presses in a row are core's to chain).
         playing = playing,
-        playEnabled = !waiting,
+        playEnabled = true,
         onPlayPause = { player.playPause(pressed.forPress(), wasPlaying = playing) },
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
         position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),

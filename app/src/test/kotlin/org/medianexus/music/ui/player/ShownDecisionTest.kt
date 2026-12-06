@@ -3,7 +3,6 @@ package org.medianexus.music.ui.player
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.medianexus.music.nexus.PhoneLink
@@ -14,8 +13,8 @@ import org.medianexus.music.nexus.PhoneLink
  * B. The bridge makes one decision for the painted entry (`shown`: B plays, and no press made on
  * B waits), and the Devices row's words come from that same decision (the native test
  * `a_waiting_pause_on_one_song_is_never_drawn_on_the_next` checks the two together in one
- * snapshot). Here: every player reads that decision (`previewPlaying`, `transportWaiting`), so none offers Play for B, or holds B's
- * button as waiting, because of A's press.
+ * snapshot). Here: every player reads that decision (`previewPlaying`, `shownWords`), so none offers Play for B, or shows B as
+ * waiting, because of A's press. (P70: no control is ever held while a press waits.)
  */
 class ShownDecisionTest {
     /** A's Full, its Pause waiting (pending, its sound projected paused), with B painted from
@@ -27,7 +26,6 @@ class ShownDecisionTest {
         "remote_facts": {"song": "song-a", "list": "album:al-a", "words": "", "play_wanted": false},
         "remote_preview": {"title": "Harbour Road", "artist": "Fable"},
         "remote_summary": {"handle": 17, "playing": true},
-        "transport_waiting": true,
         "controls_remote": true, "steering": "Den", "selected_row": 1,
         $shown
     }""").jsonObject)
@@ -39,7 +37,7 @@ class ShownDecisionTest {
         // The mini players, Now Playing and the page's header all draw B as reported: playing,
         // and its button not held for a press that was made on A.
         assertTrue("B is drawn playing", snapshot.previewPlaying)
-        assertFalse("B's button is held for A's press", snapshot.transportWaiting)
+        assertEquals("no waiting words on B for A's press", "", snapshot.shownWords)
     }
 
     @Test
@@ -49,10 +47,9 @@ class ShownDecisionTest {
             "remote": {"handle": 11, "position_ms": 1000, "view": {"against": {"queue_number": 9, "at": {"generation": 1, "minute": 1}},
                 "pending": true, "stale": false, "player": {"playing": false, "full": {"shuffle": false,
                 "now": {"id": "song-a", "title": "Anchor Way", "artist": "Fable", "duration": 200}}}}},
-            "transport_waiting": true, "controls_remote": true, "steering": "Den", "selected_row": 1,
+            "controls_remote": true, "steering": "Den", "selected_row": 1,
             "shown": {"playing": false, "waiting": true}
         }""").jsonObject)
-        assertTrue(snapshot.transportWaiting)
         assertEquals(false, snapshot.remote?.playButtonShowsPause)
     }
 }
