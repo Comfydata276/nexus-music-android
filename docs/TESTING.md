@@ -2516,7 +2516,7 @@ from the pinned commit), 25 November 2026. The evidence is in
 `phone36`, 25 November 2026; the evidence is in `shots/a1-evidence/` in the cache, with its
 `INDEX.md`). The tree at `e0ec18c` with the one line `InStepBuild.EXISTS = true`, built as
 a release in a scratch copy (never committed), signed with the debug key. A Navidrome of
-the run's own, **reached through `scripts/gate`**: a small proxy that passes every request
+the run's own, **reached through `scripts/hold-gate`** (then called `scripts/gate`): a small proxy that passes every request
 on unchanged with the server's own headers, and can be told to hold requests of one kind
 unsent, or to send them and never answer (a write the server takes and the app never hears
 of). Two PCs on 0.40.6's code (`tools/instep pc` from the Windows checkout).

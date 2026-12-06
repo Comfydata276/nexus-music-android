@@ -16,10 +16,17 @@
 # Commit and push this branch first: the beta is built in its own checkout of the pushed commit
 # (build/release-beta-checkout, kept between runs), never from files that may be edited. It is
 # built with the project's signing key (NEXUS_SIGN=1, which hands the key to the build: this
-# script never reads it), through the build queue (build-turn), and must be signed by the same
+# script never reads it), through the build queue (build-turn: one turn for all of its Gradle
+# runs), and must be signed by the same
 # certificate as the last build delivered (RELEASE_SIGNER_REFERENCE, by default
 # ~/.cache/nexus-music-android/deliver/NexusMusic-Android-0.8.0-test10.apk), or no phone could
 # take it as an update. The build must match the requested one-host linking setting.
+#
+# The debug unit tests are not run again when scripts/gate's full gate passed on exactly this
+# commit, both switch positions: its receipt, ~/.cache/nexus-music-android/gates/receipts/
+# <full commit>.off+on.full, says so (commit, mode=full, positions=off+on, verdict=PASS). Any
+# other receipt, or none, and the suite runs as before. The release build's own tests, lint and
+# every check on what is built are run either way.
 #
 # For testing this script without GitHub (the rig's stand-in, P41): RELEASE_STAND_IN=<the
 # stand-in's admin address> and RELEASE_REMOTE=<a local git remote>. The releases are then
@@ -144,25 +151,47 @@ reference="${RELEASE_SIGNER_REFERENCE:-$HOME/.cache/nexus-music-android/deliver/
 checkout="$root/build/release-beta-checkout"
 out="$checkout/build/release-beta"
 title="Nexus Music $version (beta)"
-gradle=(env NEXUS_SIGN=1 "$HOME/.cache/nexus-music-android/bin/build-turn" scripts/dx ./gradlew --no-daemon)
+turn="$HOME/.cache/nexus-music-android/bin/build-turn"
+gradle=(scripts/dx ./gradlew --no-daemon)
 beta=("-PversionName=$version" -PnexusChannel=beta)
+# The full gate's receipt for exactly this commit (scripts/gate): the debug suite has passed in
+# both switch positions on these very files, and is not run again.
+receipt="$HOME/.cache/nexus-music-android/gates/receipts/$commit.off+on.full"
+suite_passed=""
+if [ ! -f "$receipt" ]; then
+  suite_said="No receipt of a full gate on $commit ($receipt): the debug suite runs."
+elif grep -qx "commit=$commit" "$receipt" && grep -qx "mode=full" "$receipt" \
+    && grep -qx "positions=off+on" "$receipt" && grep -qx "verdict=PASS" "$receipt"; then
+  suite_passed=1
+  suite_said="The full gate passed on exactly $commit, switch off and on ($receipt): the debug suite is not run again."
+else
+  suite_said="The receipt $receipt does not show a passed full gate on exactly $commit: the debug suite runs."
+fi
 debug_tests=(:app:testDebugUnitTest)
+[ -z "$suite_passed" ] || debug_tests=()
 debug_build=()
 one_host_flags=()
 if [ "$one_host" = true ]; then
   # The debug suite checks that linking defaults to off. Run it before the opted-in build.
-  debug_build=("${gradle[@]}" "${debug_tests[@]}" "${beta[@]}" -PnexusOneHost=false)
+  [ -n "$suite_passed" ] || debug_build=("${gradle[@]}" "${debug_tests[@]}" "${beta[@]}" -PnexusOneHost=false)
   debug_tests=()
   one_host_flags=(-PnexusOneHost=true)
 fi
 build=("${gradle[@]}" "${debug_tests[@]}" :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
   "${beta[@]}" "${one_host_flags[@]}")
+# Both Gradle runs in ONE build turn (the queue once, not twice): 91 is the debug tests failing,
+# 92 the build, its tests or lint; 75 is build-turn's own (no turn in 40 minutes).
+in_turn=""
+if [ "${#debug_build[@]}" -gt 0 ]; then in_turn="$(printf '%q ' "${debug_build[@]}")|| exit 91"$'\n'; fi
+in_turn+="$(printf '%q ' "${build[@]}")|| exit 92"
+whole=(env NEXUS_SIGN=1 "$turn" bash -c "$in_turn")
 claim=(git push --porcelain "$remote" "$commit:refs/tags/$tag" "--force-with-lease=refs/tags/$tag:")
 publish=(gh release create "$tag" "$out/$apk_name" --repo "$repo" --verify-tag --prerelease --latest=false
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
   echo "All checks passed for $version (versionCode $code) at $commit on $branch (highest published: ${highest:-none})."
-  echo "Would now, in $checkout at $commit, run:"
+  echo "$suite_said"
+  echo "Would now, in $checkout at $commit, run in one build turn (NEXUS_SIGN=1 $turn):"
   if [ "${#debug_build[@]}" -gt 0 ]; then
     printf ' %q' "${debug_build[@]}"; echo
   fi
@@ -190,10 +219,15 @@ built_from() {
 built_from || fail "The build's checkout isn't $commit as committed. Nothing was published."
 
 # Nothing is published that doesn't build cleanly and pass its tests and lint.
-if [ "${#debug_build[@]}" -gt 0 ]; then
-  (cd "$checkout" && "${debug_build[@]}") || fail "The debug tests failed (above). Nothing was published."
-fi
-(cd "$checkout" && "${build[@]}") || fail "The build, its tests or lint failed (above). Nothing was published."
+echo "$suite_said"
+rc=0
+(cd "$checkout" && "${whole[@]}") || rc=$?
+case "$rc" in
+  0) ;;
+  91) fail "The debug tests failed (above). Nothing was published." ;;
+  75) fail "No build turn was had in 40 minutes (above). Nothing was built or published." ;;
+  *) fail "The build, its tests or lint failed (above). Nothing was published." ;;
+esac
 built_from || fail "The source changed while the beta was being built. Nothing was published."
 config="$checkout/app/build/generated/source/buildConfig/release/org/medianexus/music/BuildConfig.java"
 [ -f "$config" ] || fail "The build left no BuildConfig for release. Nothing was published."
