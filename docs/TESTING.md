@@ -91,8 +91,21 @@ scripts/gate --wait <commit>                       # come back to a gate (after 
   a test states is on the driver's clock (`elapsed()`, `pause`, `onTheWall`); a limit that only
   stops a hung test is on the wall.
 - `NeverWaitsTest` times each step as the wall's time less what the main thread spent waiting
-  for a processor (Linux's `/proc/thread-self/schedstat`, `Times.Stopwatch`): a busy machine is
-  taken out and every real wait is counted. `TimesTest` checks both halves of that.
+  for a processor (Linux's `/proc/thread-self/schedstat`, `Times.Stopwatch`) and less the test
+  process's stops for the garbage collector (`Times.pausedMillis`, PL4): a busy machine is
+  taken out and every real wait is counted. `TimesTest` checks each part. A step that runs
+  400 ms past its released median prints what the process's threads were doing
+  (`Times.Lookout`), so a miss names what was in the way.
+- **The JVM tests' own files are on a RAM disk in the gate** (PL4): `scripts/gate` sets
+  `NEXUS_TEST_TMP_SIZE` (2g; `NEXUS_GATE_TEST_TMP` to change it), `scripts/dx` mounts a tmpfs of
+  that size at `/test-tmp`, and `app/build.gradle.kts` makes it the tests' `java.io.tmpdir`
+  (where Robolectric and `TemporaryFolder` write). On the shared disk every file the app syncs
+  waited for the rest of the machine's writing: NeverWaitsTest steps of about 100 ms took one
+  to three seconds with none of it waiting for a processor and the awaited threads in `fsync`.
+  The whole suite holds about 240 MB there at most. Set `NEXUS_TEST_TMP_SIZE` for an ordinary
+  `scripts/dx` run to have the same; without it the tests write to the container's disk as
+  before. A test must not lean on a disk being slow: two did (file ages within one tick of the
+  file clock; a count taken after a look may already have read), both fixed.
 
 ### The shared compile cache
 

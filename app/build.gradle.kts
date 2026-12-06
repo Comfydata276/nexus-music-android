@@ -221,6 +221,13 @@ tasks.withType<Test>().configureEach {
     // with the switch on: 1 process 13 to 15 min, 2 8m35s, 3 9m46s, 4 7m24s, all 2,230 tests
     // passed, the container's peak 4.4 GiB at most. -PnexusTestForks=1 runs them one after another.
     maxParallelForks = providers.gradleProperty("nexusTestForks").map { it.toInt() }.orElse(4).get()
+    // The tests' own files on a RAM disk, where the container has one (scripts/dx makes it when
+    // NEXUS_TEST_TMP_SIZE is set; the gate sets it): everything Robolectric and TemporaryFolder
+    // write goes under java.io.tmpdir. On the machine's shared disk every file the app syncs
+    // waits for whatever else the machine is writing, and a step of NeverWaitsTest that does
+    // 100 ms of work took over a second, 0 ms of it waiting for a processor, the threads it
+    // waited on all in fsync (PL4). About 240 MB at most for the whole suite.
+    providers.environmentVariable("NEXUS_TEST_TMP").orNull?.let { systemProperty("java.io.tmpdir", it) }
     dependsOn(netGuardJar, robolectricJars)
     systemProperty("robolectric.offline", "true")
     systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric-jars").get().asFile.path)

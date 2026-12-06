@@ -70,8 +70,15 @@ class CoverStoreTest {
         covers.trim()
         for (id in songsKept + listOf("a", "b")) assertNotNull(id, covers.kept(id))
         // The browsing covers over their own budget: the oldest of them go, and no kept one.
+        // (Their ages set, not left to the clock: files written within one tick of the file
+        // system's coarse clock have the same time, and which of them is "oldest" is then the
+        // folder's order. Once, in a full run with the tests' files on a RAM disk, where nothing
+        // waits for a disk, "d" went (PL4; not made to happen on demand).)
         folder.root.resolve("a.640").setLastModified(1_000)
+        folder.root.resolve("b.640").setLastModified(2_000)
         for (id in listOf("c", "d")) covers.file(id)
+        folder.root.resolve("c.640").setLastModified(3_000)
+        folder.root.resolve("d.640").setLastModified(4_000)
         covers.trim()
         assertNull("the oldest browsing cover went", covers.kept("a"))
         for (id in songsKept + listOf("c", "d")) assertNotNull(id, covers.kept(id))

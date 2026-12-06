@@ -239,8 +239,13 @@ class ContinueHereTest {
     @Test
     fun aLookThatWasPreparingWhenSharingWentOffAndOnAgainAppliesNothing() {
         val held = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val step = anotherAccountWithItsQueueStillBeingPutBack(held)
+        // Counted before the account signs in: its own look at the server's queue, made at the
+        // sign-in, may read the server before this test's look begins, and then holds the turn
+        // (waiting for the queue to be put back), so this test's look asks nothing until it is
+        // let go. Either look having read is what is waited for (PL4: counted after the sign-in,
+        // the count could never grow, once in a full run with the tests' files on a RAM disk).
         val asked = server.asked.count { it.startsWith("getPlayQueue") }
+        val step = anotherAccountWithItsQueueStillBeingPutBack(held)
         val look = scope.async { step.check() }
         turnUntil("the look has read the server") { server.asked.count { it.startsWith("getPlayQueue") } > asked }
         repeat(20) { settle(); Thread.sleep(5) }

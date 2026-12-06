@@ -70,8 +70,15 @@ if [ "${NEXUS_SCCACHE:-}" = 1 ] && command -v sccache >/dev/null && [ -w /sccach
   export RUSTC_WRAPPER=sccache
 fi
 exec "$@"'
+# The JVM tests' own files on a RAM disk of this size (NEXUS_TEST_TMP_SIZE, e.g. 2g; the gate sets
+# it): app/build.gradle.kts points the tests' java.io.tmpdir at it (PL4). It counts against the
+# container's memory as it fills (about 240 MB for the whole suite).
+test_tmp=()
+if [ -n "${NEXUS_TEST_TMP_SIZE:-}" ]; then
+  test_tmp=(--tmpfs "/test-tmp:rw,exec,size=$NEXUS_TEST_TMP_SIZE" -e NEXUS_TEST_TMP=/test-tmp)
+fi
 # shellcheck disable=SC2086
-exec "${turn[@]}" docker run --rm "${named[@]}" "${memory[@]}" ${DX_DOCKER_ARGS:-} "${kvm[@]}" \
+exec "${turn[@]}" docker run --rm "${named[@]}" "${memory[@]}" ${DX_DOCKER_ARGS:-} "${kvm[@]}" "${test_tmp[@]}" \
   -u "$(id -u):$(id -g)" --network host \
   -e HOME=/home/dev -e GRADLE_USER_HOME=/home/dev/.gradle \
   -v "$root":/work -v "$cache/home":/home/dev -v "$cache/sdk":/sdk "${sign[@]}" "${local_core[@]}" "${sccache[@]}" \

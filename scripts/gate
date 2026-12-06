@@ -125,6 +125,9 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   # The suite runs in parallel test processes (app/build.gradle.kts, nexusTestForks): the
   # container is sized for them (PL1's measurements, docs/TESTING.md "The gate").
   export NEXUS_MEMORY="${NEXUS_GATE_MEMORY:-8g}"
+  # The JVM tests' own files on a RAM disk (scripts/dx): a step that syncs a file no longer waits
+  # for the rest of the machine's writing (PL4).
+  export NEXUS_TEST_TMP_SIZE="${NEXUS_GATE_TEST_TMP:-2g}"
   steps="$run/steps.tsv"; : > "$steps"
   tree_as_asked() { [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(git status --porcelain)" ]; }
   if ! tree_as_asked; then
