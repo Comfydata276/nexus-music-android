@@ -1,0 +1,22 @@
+# Walk kit: the phone half
+
+The phone side of the walk kit. The command, the stand-in servers, the Windows driver and the
+checks live in the Windows repository's `walks/` (see its README); this folder holds what is
+tied to this app's internals.
+
+- `emulator up <cert> <port>...` / `down` / `status`: starts the emulator from `scripts/emu`
+  (Google APIs image, rooted), installs the walk's front certificate as a user CA, maps the walk
+  names (`music.example.org`, `nexus.example.org`, `api.github.com`) to 127.0.0.1, reverses the
+  given ports from the host, and refuses every other address (iptables; port 443 to the last
+  port given, the GitHub refusal). Refuses with exit 3 when two `nexus-emu*` containers are
+  already up on the machine. Environment: `NEXUS_SLICE` (the container is
+  `nexus-emu-<slice>-phone`), `NEXUS_ANDROID_CACHE`, `NEXUS_EMU_PORT` (default 5566).
+  Made from X15's `boot-local-gpu.sh`.
+- `phone.py`: the driver. Installs the APK (checked by hash), signs in, presses by
+  uiautomator labels, and reads three things the screen cannot fake: the library copy
+  (`copy.bin` header and CRC, no `fetching/` folder), the settings, and whether the phone's
+  player is started (`dumpsys audio`). Knows the mini player (anchored on its Play/Pause
+  button), Now Playing (its device button sits at the left of the row that holds Queue), the
+  Devices sheet, search, album pages and stats. Made from X15's `phone.py` and `x6.py`'s Phone.
+
+If a screen's labels change in the app, `phone.py` is where the walks need the change.

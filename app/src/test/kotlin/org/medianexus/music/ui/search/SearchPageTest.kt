@@ -17,6 +17,9 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.snapshots.Snapshot
@@ -219,6 +222,31 @@ class SearchPageTest {
             window.awaitReplacement(before)
             assertEquals("going offline kept the list's place", position, window.scrollPosition(), 0.001f)
             assertTrue("same rows kept the selection", window.visible(app.getString(R.string.selected_count_one)))
+        }
+    }
+
+    @Test
+    fun switchingOfflineInSettingsRestoresTheScrolledSearchEntry() =
+        returningToScrolledSearch(turnOffline = true)
+
+    @Test
+    fun switchingTabsRestoresTheScrolledSearchEntry() =
+        returningToScrolledSearch(turnOffline = false)
+
+    private fun returningToScrolledSearch(turnOffline: Boolean) {
+        val found = tracks("a")
+        screen(firstAnswer = found, withDownloadMarks = true) { window ->
+            window.scrollBeyondFirstResults()
+            val position = window.scrollPosition()
+            val firstModel = window.model
+            window.showSearch(false)
+            if (turnOffline) window.setOffline(true)
+            window.showSearch(true)
+            window.until("a recreated Search asks for the saved words") {
+                window.model !== firstModel && window.model.state.value.found == found
+            }
+            window.frame()
+            assertEquals("the restored Search entry kept its place", position, window.scrollPosition(), 0.001f)
         }
     }
 
@@ -819,17 +847,22 @@ class SearchPageTest {
         val waitingForB = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Found>()
         val outside = MutableStateFlow(if (hasOutside) look("a") else OutsideSearch.State())
-        val model = SearchModel(null, search = {
-            if (networkSearch != null) {
-                networkSearch.find(it, SearchLimits())
-            } else if (it == "b") {
-                waitingForB.complete(Unit)
-                release.await()
-            } else {
-                firstMayAnswer.await()
-                firstAnswer ?: Found(songs = if (hasOutside) emptyList() else listOfNotNull(song))
-            }
-        }, waitMillis = 0)
+        lateinit var model: SearchModel
+            private set
+        private val searchOpen = mutableStateOf(true)
+        private val newModel = {
+            SearchModel(null, search = {
+                if (networkSearch != null) {
+                    networkSearch.find(it, SearchLimits())
+                } else if (it == "b") {
+                    waitingForB.complete(Unit)
+                    release.await()
+                } else {
+                    firstMayAnswer.await()
+                    firstAnswer ?: Found(songs = if (hasOutside) emptyList() else listOfNotNull(song))
+                }
+            }, waitMillis = 0)
+        }
         private val downloads = mutableStateOf(DownloadsState(), neverEqualPolicy())
         private val reach = mutableStateOf(Reach(manual = startsOffline))
         private val downloadMarks = if (withDownloadMarks) DownloadMarks(downloads, reach) { true } else null
@@ -904,7 +937,12 @@ class SearchPageTest {
                 CompositionLocalProvider(LocalUi provides ui, LocalHapticFeedback provides haptic, LocalInputModeManager provides inputMode) {
                     NexusTheme(THEMES[0]) {
                         Box(Modifier.fillMaxSize().background(Color.Black)) {
-                            SearchPage(model, field, outside.takeIf { hasOutside }, downloadMarks, onResultsComposed) { _, picked -> played += picked.id }
+                            val entries = rememberSaveableStateHolder()
+                            if (searchOpen.value) entries.SaveableStateProvider("search") {
+                                val entryModel = remember { newModel() }
+                                SideEffect { model = entryModel }
+                                SearchPage(entryModel, field, outside.takeIf { hasOutside }, downloadMarks, onResultsComposed) { _, picked -> played += picked.id }
+                            }
                         }
                     }
                 }
@@ -1015,6 +1053,11 @@ class SearchPageTest {
         fun awaitReplacement(before: Results) {
             until("the submitted words got an automatic replacement") { model.state.value.results?.let { it !== before } == true }
             repeat(3) { frame(16) }
+        }
+
+        fun showSearch(open: Boolean) {
+            searchOpen.value = open
+            frame()
         }
 
         fun setOffline(offline: Boolean) {
