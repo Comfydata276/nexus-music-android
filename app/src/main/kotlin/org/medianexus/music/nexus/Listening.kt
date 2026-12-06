@@ -8,11 +8,11 @@ import kotlinx.serialization.json.put
 import org.medianexus.music.net.Song
 
 internal enum class PlayBegan(val wire: String) {
-    HERE("pressed_here"), NEXT("next_in_queue"), AUTOMATIC("added_by_itself"), CAR("car"),
+    HERE("pressed_here"), NEXT("next_in_queue"), AUTOMATIC("added_by_itself"), CAR("car"), REMOTE("another_device"),
 }
 
 internal enum class PlaySound(val wire: String) {
-    STREAM("streamed"), KEPT("kept_copy"), DOWNLOAD("download"),
+    STREAM("streamed"), KEPT("kept_copy"), DOWNLOAD("download"), UNKNOWN("unknown"),
 }
 
 internal enum class StopReason(val wire: String) {
@@ -58,10 +58,11 @@ internal sealed interface Listening {
         val position: Long,
         val genreNames: List<String> = emptyList(),
         val legacyGenre: String = "",
+        val facts: RecapStartFacts? = null,
     ) : Listening {
-        constructor(song: Song, origin: PlayOrigin, began: PlayBegan, sound: PlaySound, position: Long) :
+        constructor(song: Song, origin: PlayOrigin, began: PlayBegan, sound: PlaySound, position: Long, facts: RecapStartFacts? = null) :
             this(song.id, song.title, song.artistLabel, song.album, origin, began, sound, position,
-                song.genres.map { it.name }, song.genre)
+                song.genres.map { it.name }, song.genre, facts)
 
         override fun toString() = "Start"
     }
@@ -73,9 +74,9 @@ internal sealed interface Listening {
         override fun toString() = "Search"
     }
     data class Fault(val fault: DiagnosticFault) : Listening
-    data class Position(val start: EventId, val position: Long) : Listening
+    data class Position(val start: EventId, val position: Long, val heard: Long? = null) : Listening
 
-    fun wire() = when (this) {
+    fun wire(recap: Boolean = false) = when (this) {
         is Open -> recordingEvent("open", buildJsonObject { put("version", version) })
         is Start -> recordingEvent("start", buildJsonObject {
             put("song_id", songId)
@@ -84,9 +85,9 @@ internal sealed interface Listening {
             put("album", album.displayPrefix())
             if (genreNames.isNotEmpty()) put("genre_names", JsonArray(genreNames.map(::JsonPrimitive)))
             if (legacyGenre.isNotEmpty()) put("legacy_genre", legacyGenre)
-            put("from", origin.wire())
-            put("began", began.wire)
-            put("sound", sound.wire)
+            put("from", (facts?.origin?.takeIf { recap } ?: origin).wire())
+            put("began", (facts?.began?.takeIf { recap } ?: began).wire)
+            put("sound", (facts?.sound?.takeIf { recap } ?: sound).wire)
             put("position_ms", ms(position))
         })
         is Stop -> recordingEvent("stop", buildJsonObject {
@@ -96,8 +97,8 @@ internal sealed interface Listening {
             put("heard_ms", ms(heard))
             put("why", buildJsonObject {
                 // The pinned core permits an absent duration only with Unknown.
-                put("kind", if (duration == null) "unknown" else reason.wire)
-                if (duration != null) fault?.let { put("fault", it.eventWire()) }
+                put("kind", if (duration == null && !recap) "unknown" else reason.wire)
+                if (duration != null || recap) fault?.let { put("fault", it.eventWire()) }
             })
         })
         is Pause -> positionEvent("pause", start, position)

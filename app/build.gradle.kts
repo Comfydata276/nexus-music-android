@@ -206,6 +206,11 @@ val netGuardJar = tasks.register<Jar>("netGuardJar") {
     archiveFileName.set("netguard.jar")
 }
 tasks.withType<Test>().configureEach {
+    // Test classes run side by side in this many test processes (PL1): most of the suite's time
+    // is tests waiting, not working, and this machine has 12 processors. Measured on afc8ae44
+    // with the switch on: 1 process 13 to 15 min, 2 8m35s, 3 9m46s, 4 7m24s, all 2,230 tests
+    // passed, the container's peak 4.4 GiB at most. -PnexusTestForks=1 runs them one after another.
+    maxParallelForks = providers.gradleProperty("nexusTestForks").map { it.toInt() }.orElse(4).get()
     dependsOn(netGuardJar, robolectricJars)
     systemProperty("robolectric.offline", "true")
     systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric-jars").get().asFile.path)

@@ -503,6 +503,9 @@ object Core {
         acrossPrivately(input, JsonObject.serializer(), JsonElement.serializer(), ::nexusJournal)
 
     /** Closed observations, canonical report text and the core's device switch rule. */
+    internal fun nexusRecapJournal(input: JsonObject): JsonElement =
+        acrossPrivately(input, JsonObject.serializer(), JsonElement.serializer(), ::nexusRecapJournal)
+
     internal fun nexusDiagnostics(input: JsonObject): JsonElement =
         acrossPrivately(input, JsonObject.serializer(), JsonElement.serializer(), ::nexusDiagnostics)
 
@@ -977,6 +980,7 @@ object Core {
     @JvmStatic private external fun nexusListening(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusStats(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusJournal(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusRecapJournal(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusDiagnostics(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusStandIn(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCarriesOver(input: ByteArray): ByteArray?

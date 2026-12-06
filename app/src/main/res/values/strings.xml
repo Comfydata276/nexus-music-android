@@ -817,6 +817,13 @@
     <string name="nexus_batch_send">Request</string>
     <string name="nexus_records_title">What this server records</string>
     <string name="nexus_records_read">Read</string>
+    <string name="nexus_recap_available">New recording notice. Read it when you are ready.</string>
+    <string name="nexus_recap_checking">Checking for a recording notice…</string>
+    <string name="nexus_recap_accepted">Yearly recap recording accepted.</string>
+    <string name="nexus_recap_full">Your listening history on this server is full</string>
+    <string name="nexus_recap_later">Later</string>
+    <string name="nexus_recap_accept">Accept</string>
+    <string name="nexus_recap_accepting">Accepting…</string>
     <string name="nexus_listening_done">Done</string>
     <string name="diagnostics_recording_notice">What your Nexus server records</string>
     <string name="diagnostics_what_sent">What is sent</string>

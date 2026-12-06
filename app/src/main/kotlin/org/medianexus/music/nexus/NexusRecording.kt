@@ -33,8 +33,9 @@ internal class NexusRecording(
     private val version: String = BuildConfig.VERSION_NAME,
     private val wall: () -> Long = System::currentTimeMillis,
     port: (JsonObject) -> JsonElement = Core::nexusJournal,
+    val recapEnabled: Boolean = false,
 ) {
-    private val journal: ListeningJournal = ListeningJournal(File(root, "nexus-listening"), wall, port, ::journalLossChanged)
+    private val journal: ListeningJournal = ListeningJournal(File(root, "nexus-listening"), wall, port, ::journalLossChanged, recapEnabled)
     val diagnostics: CleanDiagnostics = CleanDiagnostics(File(root, "nexus-diagnostics"), version, wall, journal::losses, ::fault)
     private var opened = false
     @Volatile private var genreScope: JournalScope? = null
@@ -54,6 +55,7 @@ internal class NexusRecording(
         diagnostics.attach(emit)
         val next = saved?.takeUnless { consent == RecordingConsent.NONE }?.let(JournalScope::saved)
         genreScope = next?.takeIf { consent == RecordingConsent.LISTENING_WITH_GENRES }
+        // The journal decides the durable form before any queued capture from this life.
         journal.publish(next, emit)
         if (next != null && !opened) {
             opened = true
@@ -86,6 +88,18 @@ internal class NexusRecording(
 
     suspend fun recent(scope: JournalScope): JsonArray? = journal.recent(scope)
 
+    fun recapStatus(status: RecapStatus?, emit: RecordingEvent) {
+        journal.confirmRecap(status?.scope?.takeIf { status.confirmed }, emit)
+    }
+
+    fun recapEffect(thing: JsonObject, emit: RecordingEvent, complete: (Boolean) -> Unit) {
+        journal.recapEffect(thing, emit, complete)
+    }
+
+    fun recapWords(): String? = journal.recapWords()
+
+    fun recaps(scope: JournalScope): Boolean = journal.recapScope == scope
+
     fun scope(): JournalScope? = journal.current
     internal fun losses(): JournalLoss = journal.losses()
 
@@ -101,20 +115,23 @@ internal class NexusRecording(
         val event = if (data is Listening.Start && scope != genreScope) {
             data.copy(genreNames = emptyList(), legacyGenre = "")
         } else data
-        return id.takeIf { journal.offer(Captured(scope, id, at, event)) }
+        return id.takeIf { journal.offer(Captured(scope, id, at, event, recapTime(at))) }
     }
 
     fun search(words: String, person: String, requests: Boolean = false): SearchObservation? {
         val scope = scopeFor(person) ?: return null
         val id = journal.takeId() ?: return null
-        return SearchObservation(scope, id, words, requests, wall())
+        val at = wall()
+        return SearchObservation(scope, id, words, requests, at, recapTime(at))
     }
 
     fun found(search: SearchObservation?, count: Int) {
         if (search != null) {
-            journal.offer(Captured(search.scope, search.id, search.at, Listening.Search(search.words, count, search.requests)))
+            journal.offer(Captured(search.scope, search.id, search.at, Listening.Search(search.words, count, search.requests), search.local))
         }
     }
+
+    private fun recapTime(at: Long) = if (recapEnabled) RecapTime.at(at) else RecapTime.unknown
 
     private fun journalLossChanged() {
         diagnostics.refresh()
@@ -125,7 +142,9 @@ internal class NexusRecording(
     }
 }
 
-internal data class SearchObservation(val scope: JournalScope, val id: EventId, val words: String, val requests: Boolean, val at: Long) {
+internal data class SearchObservation(val scope: JournalScope, val id: EventId, val words: String, val requests: Boolean, val at: Long,
+    val local: RecapTime = RecapTime.unknown,
+) {
     override fun toString() = "Search(${id.wire()})"
 }
 
@@ -172,14 +191,21 @@ internal data class EventId(private val high: Long, private val low: Long) {
     }
 }
 
-internal data class Captured(val scope: JournalScope, val id: EventId, val at: Long, val data: Listening) {
+internal data class Captured(val scope: JournalScope, val id: EventId, val at: Long, val data: Listening,
+    val local: RecapTime = RecapTime.unknown,
+) {
     override fun toString() = "${data.javaClass.simpleName}(${id.wire()})"
 
-    fun wire(): JsonObject = buildJsonObject {
+    fun wire(recap: Boolean = false): JsonObject = buildJsonObject {
         put("scope", scope.wire())
         put("id", id.wire())
         put("at", at)
-        put("data", data.wire())
+        put("data", data.wire(recap))
+        if (recap) {
+            put("local", local.wire())
+            if (data is Listening.Start) data.facts?.let { put("facts", it.wire()) }
+            if (data is Listening.Position) data.heard?.let { put("heard_ms", it.coerceIn(0, 604_800_000)) }
+        }
     }
 }
 
@@ -207,6 +233,7 @@ internal class ListeningJournal(
     private val wall: () -> Long,
     private val port: (JsonObject) -> JsonElement,
     private val lossChanged: () -> Unit,
+    private val recapEnabled: Boolean = false,
 ) {
     internal sealed interface Job {
         data class Event(val captured: Captured) : Job {
@@ -214,6 +241,9 @@ internal class ListeningJournal(
         }
         data class Publish(val scope: JournalScope?, val emit: RecordingEvent) : Job
         data class Change(val effect: JsonObject, val complete: (Boolean) -> Unit) : Job
+        data class RecapRecent(val scope: JournalScope, val reply: CompletableDeferred<JsonArray?>) : Job
+        data class RecapConsent(val confirmed: JournalScope?, val emit: RecordingEvent) : Job
+        data class RecapEffect(val effect: JsonObject, val emit: RecordingEvent, val complete: (Boolean) -> Unit) : Job
         data class ReaderMiss(val scope: JournalScope) : Job
         data class Continuation(val scope: JournalScope, val songId: String, val reply: CompletableDeferred<EventId?>) : Job {
             override fun toString() = "Continuation"
@@ -258,6 +288,13 @@ internal class ListeningJournal(
 
     // Writer's own fields. None is read by the player or the separate reader.
     private var active: JournalScope? = null
+    @Volatile var recapScope: JournalScope? = null
+        private set
+    private var confirmedRecap: JournalScope? = null
+    private var formKnown = true
+    private var recapWaiting: JsonObject? = null
+    private var sentRecapWaiting: JsonObject? = null
+    private var recapReadRetried = false
     @Volatile private var destination: RecordingEvent? = null
     private var emit: RecordingEvent? = null
     private var waiting: JsonObject? = null
@@ -336,6 +373,24 @@ internal class ListeningJournal(
         LockSupport.unpark(writer)
     }
 
+    fun confirmRecap(confirmed: JournalScope?, emit: RecordingEvent) {
+        if (!recapEnabled || confirmed == null) return
+        jobs.offer(Job.RecapConsent(confirmed, emit))
+        LockSupport.unpark(writer)
+    }
+
+    fun recapWords(): String? = safe {
+        (recapCall("recap_words", buildJsonObject {}) as? JsonPrimitive)?.content
+    }
+
+    fun recapEffect(effect: JsonObject, emit: RecordingEvent, complete: (Boolean) -> Unit) {
+        startWriter()
+        val job = Job.RecapEffect(effect, emit, complete)
+        jobs.offer(job)
+        LockSupport.unpark(writer)
+        if (!alive && jobs.remove(job)) complete(false)
+    }
+
     fun change(effect: JsonObject, complete: (Boolean) -> Unit) {
         startWriter()
         val job = Job.Change(effect, complete)
@@ -365,7 +420,16 @@ internal class ListeningJournal(
         }
     }
 
-    suspend fun recent(scope: JournalScope): JsonArray? =
+    suspend fun recent(scope: JournalScope): JsonArray? {
+        if (recapScope != scope) return recentLegacy(scope)
+        val job = Job.RecapRecent(scope, CompletableDeferred())
+        jobs.offer(job)
+        LockSupport.unpark(writer)
+        if (!alive && jobs.remove(job)) job.reply.complete(null)
+        return job.reply.await()
+    }
+
+    private suspend fun recentLegacy(scope: JournalScope): JsonArray? =
         kotlinx.coroutines.suspendCancellableCoroutine { reply ->
             reader.execute {
                 val found = if (current != scope) null else safe {
@@ -388,12 +452,14 @@ internal class ListeningJournal(
     private fun abandon() {
         while (true) when (val job = jobs.poll() ?: return) {
             is Job.Change -> job.complete(false)
+            is Job.RecapEffect -> job.complete(false)
+            is Job.RecapRecent -> job.reply.complete(null)
             is Job.Continuation -> job.reply.complete(null)
             is Job.Event -> {
                 queued.decrementAndGet()
                 if (job.captured.data !is Listening.Position) lost.incrementAndGet()
             }
-            is Job.Publish, is Job.ReaderMiss -> Unit
+            is Job.Publish, is Job.ReaderMiss, is Job.RecapConsent -> Unit
         }
     }
 
@@ -416,8 +482,13 @@ internal class ListeningJournal(
             val retryNow = retryClock()
             when (job) {
                 is Job.Publish -> {
+                    val changed = active != job.scope
                     active = job.scope
                     emit = job.emit
+                    if (changed) confirmedRecap = null
+                    recapWaiting = null
+                    sentRecapWaiting = null
+                    recapReadRetried = false
                     waiting = null
                     retriedRead = null
                     lastSent = null
@@ -428,6 +499,22 @@ internal class ListeningJournal(
                     }
                     activate(now)
                     retryAt = retryNow + LOSS_RETRY_NANOS
+                }
+                is Job.RecapConsent -> {
+                    if (job.confirmed == active && job.confirmed == current && confirmedRecap != job.confirmed) {
+                        confirmedRecap = job.confirmed
+                        activate(now)
+                        retryAt = retryNow + LOSS_RETRY_NANOS
+                    }
+                }
+                is Job.RecapRecent -> {
+                    val rows = if (job.scope == active && job.scope == current) safe {
+                        recapCall("recap_recent", buildJsonObject { put("scope", job.scope.wire()) }) as? JsonArray
+                    } else null
+                    job.reply.complete(rows.takeIf { job.scope == current })
+                }
+                is Job.RecapEffect -> {
+                    job.complete(applyRecap(job, now))
                 }
                 is Job.Continuation -> {
                     val id = try {
@@ -489,6 +576,7 @@ internal class ListeningJournal(
                 }
             }
             publishWaiting()
+            publishRecapWaiting()
             if (job == null && jobs.isEmpty()) {
                 val hasWaiting = waiting != null && waiting != lastSent && active == current
                 val notifyIn = if (hasWaiting) (REPORT_NANOS - (System.nanoTime() - lastSentAt)).coerceAtLeast(1) else Long.MAX_VALUE
@@ -501,24 +589,112 @@ internal class ListeningJournal(
 
     private fun activate(now: Long) {
         val scope = active
-        retryActivation = scope != null && safe {
-            accept(call("activate", buildJsonObject { put("scope", scope.wire()); put("now", now) }))
+        if (scope == null) {
+            recapScope = null
+            retryActivation = false
+            return
+        }
+        formKnown = !recapEnabled
+        retryActivation = safe {
+            if (recapEnabled) {
+                // Like Windows, decide on the writer. If that read cannot establish the
+                // form, retry and count the loss instead of risking a write to the wrong lane.
+                val result = recapCall("recap_activate", buildJsonObject {
+                    put("scope", scope.wire())
+                    put("confirmed", confirmedRecap == scope)
+                    put("now", now)
+                    put("local", RecapTime.at(now).wire())
+                }) as JsonObject
+                recapScope = scope.takeIf { (result["switched"] as? JsonPrimitive)?.booleanOrNull == true }
+                recapWaiting = result["waiting"] as? JsonObject
+            } else recapScope = null
+            formKnown = true
+            val legacy = if (recapScope == scope) "legacy_after_recap" else "activate"
+            accept(call(legacy, buildJsonObject { put("scope", scope.wire()); put("now", now) }))
         } == null
     }
 
+    private fun applyRecap(job: Job.RecapEffect, now: Long): Boolean {
+        val (kind, value) = job.effect.entries.singleOrNull() ?: return false
+        val body = value as? JsonObject ?: return false
+        if (kind == "read") {
+            val scope = JournalScope.read(body)
+            val rows = if (scope != null && scope == current) safe { recapCall("recap_read", body) as? JsonArray } else null
+            if (rows == null && scope != null && scope == current && !recapReadRetried) {
+                recapReadRetried = true
+                sentRecapWaiting = null
+            }
+            job.emit(recordingEvent("recap_read", buildJsonObject {
+                put("read", body["read"] ?: JsonNull)
+                put("account", body["account"] ?: JsonNull)
+                put("life", body["life"] ?: JsonNull)
+                put("rows", rows.takeIf { scope == current } ?: EMPTY)
+            }))
+            return true
+        }
+        return safe {
+            recapWaiting = recapCall("recap_change", buildJsonObject {
+                put("effect", job.effect)
+                put("active", active?.wire() ?: JsonNull)
+                put("now", now)
+            }) as? JsonObject
+            sentRecapWaiting = null
+            true
+        } ?: false
+    }
+
+    private fun readRecapSwitch(scope: JournalScope): Boolean? = safe {
+        (recapCall("recap_switched", buildJsonObject { put("scope", scope.wire()) }) as JsonPrimitive).booleanOrNull
+    }
+
     private fun flush(records: List<Captured>, now: Long) {
+        val legacy = ArrayList<Captured>()
+        var first = 0
+        while (first < records.size) {
+            val scope = records[first].scope
+            var end = first + 1
+            while (end < records.size && records[end].scope == scope) end++
+            val group = records.subList(first, end)
+            first = end
+            val switched = when {
+                !recapEnabled -> false
+                scope == active -> (recapScope == scope).takeIf { formKnown }
+                else -> readRecapSwitch(scope)
+            }
+            when (switched) {
+                false -> legacy.addAll(group)
+                null -> lost.addAndGet(group.count { it.data !is Listening.Position }.toLong())
+                true -> {
+                    val reported = safe {
+                        recapCall("recap_append", buildJsonObject {
+                            put("scope", scope.wire())
+                            put("records", JsonArray(group.map { it.wire(recap = true) }))
+                        }) as JsonObject
+                    }
+                    if (reported == null) {
+                        lost.addAndGet(group.count { it.data !is Listening.Position }.toLong())
+                        if (scope == active) {
+                            retryActivation = true
+                            recapWaiting = null
+                            sentRecapWaiting = null
+                        }
+                    } else if (scope == active) recapWaiting = reported
+                }
+            }
+        }
         val drops = (lost.get() - durableOffers).coerceAtLeast(0)
+        if (records.isNotEmpty() && legacy.isEmpty() && drops == 0L && !retryWrites) return
         val answer = safe {
             call("append", buildJsonObject {
                 put("active", active?.wire() ?: JsonNull)
-                put("records", JsonArray(records.map(Captured::wire)))
+                put("records", JsonArray(legacy.map { it.wire() }))
                 put("lost", drops)
                 put("now", now)
             })
         }
         if (answer == null) {
             retryWrites = true
-            lost.addAndGet(records.count { it.data !is Listening.Position }.toLong())
+            lost.addAndGet(legacy.count { it.data !is Listening.Position }.toLong())
         } else {
             val objectAnswer = answer as JsonObject
             val counted = (objectAnswer["counted"] as? JsonPrimitive)?.content?.toLongOrNull() ?: 0
@@ -547,6 +723,14 @@ internal class ListeningJournal(
         emit?.invoke(recordingEvent("events_waiting", summary))
     }
 
+    private fun publishRecapWaiting() {
+        val summary = recapWaiting ?: return
+        if (active != current || summary == sentRecapWaiting) return
+        if (sentRecapWaiting != null) recapReadRetried = false
+        sentRecapWaiting = summary
+        emit?.invoke(recordingEvent("recap_waiting", summary))
+    }
+
     // Publication queues activation before exposing the scope. Look up the Start
     // on the same worker, so a recovery append or prune cannot race the read.
     suspend fun continuation(scope: JournalScope, songId: String): EventId? {
@@ -559,12 +743,18 @@ internal class ListeningJournal(
     }
 
     private fun readContinuation(scope: JournalScope, songId: String): EventId? = safe {
-        val result = call("continuation", buildJsonObject {
+        val request = buildJsonObject {
             put("scope", scope.wire())
             put("song_id", songId)
-        })
+        }
+        val result = if (recapScope == scope) recapCall("recap_continuation", request) else call("continuation", request)
         (result as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(EventId::fromWire)
     }
+
+    private fun recapCall(name: String, body: JsonObject): JsonElement = Core.nexusRecapJournal(buildJsonObject {
+        put("root", root.path)
+        put(name, body)
+    })
 
     private fun call(name: String, body: JsonObject): JsonElement = port(buildJsonObject {
         put("root", root.path)

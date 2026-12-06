@@ -232,13 +232,15 @@ class NeverWaitsTest(private val broken: Broken) {
      *  (see [Times]); then checks that every hold on the client is still in place. */
     private fun <T> timed(test: String, step: String, accountRetired: Boolean = false, block: () -> T): T {
         holds.beforeStep("$test, $step")
-        val began = System.nanoTime()
+        // (Less what the machine's load took of the main thread: see Times.queuedNanos.)
+        val watch = Times.Stopwatch()
         val result = block()
-        val millis = (System.nanoTime() - began) / 1e6
-        Times.record(test, broken.name, step, millis)
+        val lap = watch.stop()
+        val millis = lap.millis
+        Times.record(test, broken.name, step, lap)
         if (broken != Broken.WARM_UP) {
             Times.heldOneCase(test, step)?.let { limit ->
-                assertTrue("$test, $step: ${"%.0f".format(millis)} ms; one case is held to the released app's median and a second more: ${"%.0f".format(limit)}", millis <= limit)
+                assertTrue("$test, $step: $lap; one case is held to the released app's median and a second more: ${"%.0f".format(limit)}", millis <= limit)
             }
             val run = Times.thisRun(test, step)
             assertTrue(
@@ -500,7 +502,8 @@ class NeverWaitsTest(private val broken: Broken) {
         }
         assertTrue("not in the foreground when the car's choice arrived", android.inIt)
         val foreground = (android.enteredAt - asked) / 1e6
-        Times.record(test, broken.name, "foreground", foreground)
+        // (Held to Android's own limit, which is the wall's: recorded as the wall's time.)
+        Times.record(test, broken.name, "foreground", Times.Lap(foreground, 0.0))
         assertTrue("in the foreground after ${"%.0f".format(foreground)} ms", foreground < ANDROID_FOREGROUND_LIMIT_MILLIS)
         holds.stillStuck("$test, foreground")
         timed(test, "chosen") { assertChosen(answer(chosen)) }
@@ -931,11 +934,12 @@ class NeverWaitsTest(private val broken: Broken) {
         val inside = service.inside()
         until("settled") { settled(service) }
         val slowed = List(3) {
-            val began = System.nanoTime()
+            // (Timed as every step is, less the machine's load: the 400 ms wait is counted.)
+            val watch = Times.Stopwatch()
             answer(inside.callback.onGetLibraryRoot(inside.session, car, null))
             for (id in listOf("root", "home", "playlists", "library", "downloads", "album/al-1")) answer(inside.callback.onGetChildren(inside.session, car, id, 0, Int.MAX_VALUE, null))
             Thread.sleep(400)
-            (System.nanoTime() - began) / 1e6
+            watch.stop().millis
         }
         assertTrue("a step 400 ms slower in every case was not caught: $slowed", Times.overRun("the_car_starts_the_service_cold", "children", slowed))
     }

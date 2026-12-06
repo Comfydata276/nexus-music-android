@@ -178,6 +178,26 @@ class StartCreditTest {
     private val side get() = ReflectionHelpers.getField<LinkSide>(service, "linkSide")
 
     @Test
+    fun aPausedPeerAdoptionCannotClaimThePhonesLaterPlay() {
+        val song = Song(id = "a0", title = "First")
+        val before = side.capture()
+        val command = LinkSide.PlayerCommand(
+            kotlinx.serialization.json.Json.parseToJsonElement(
+                """{"do":"adopt","with":{"position":0,"paused":true,"context":"First"}}""",
+            ) as JsonObject,
+            kotlinx.serialization.json.Json.parseToJsonElement("""{"queue":[[["a0",false]],0]}"""),
+            "elsewhere", before.revision, claim = false,
+        )
+        assertEquals(LinkSide.CHANGED, side.apply(command, before.revision, mapOf(song.id to song), before))
+        assertEquals("a0", inside.player.queue.current()?.id)
+        assertEquals(false, inside.exo.playWhenReady)
+        settle()
+        app.graph.player.playPause(PlayerAim.Here(app.graph.player.queue.value), wasPlaying = false)
+        until("the phone's Play started the adopted song") { inside.exo.playWhenReady }
+        assertEquals(null, ReflectionHelpers.getField<Long?>(service, "journalPeerEntry"))
+    }
+
+    @Test
     fun aCarListHeldThreeSecondsIsTimedFromTheCarsTapAndEndsLoadedNotDropped() {
         // Round 4, MUST 1: the car chooses a list whose songs take three seconds; nothing
         // overtakes it. Its request ends `loaded` when Media3 hands its queue over, never

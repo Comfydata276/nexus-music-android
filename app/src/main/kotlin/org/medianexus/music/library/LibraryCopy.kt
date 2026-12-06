@@ -444,34 +444,101 @@ internal object CopyFile {
     // (2 was a page without the server's counts: read as nothing, and fetched again.)
     private const val PAGE = 4
     private const val BEGAN = 3
+    private const val RECAP_TAGS = 5
 
-    fun write(file: File, copy: LibrarySnapshot) = writeChecked(file, COPY) { out ->
-        writeStamp(out, copy.stamp)
-        copy.songs.write(out)
-        writeAlbums(out, copy.albums)
-        writeArtists(out, copy.artists)
+    private fun tagsFile(file: File) = File(file.parentFile, file.name + ".recap-tags")
+
+    private fun keepTags(file: File, stamp: CopyStamp, songs: SongTable) {
+        val extra = tagsFile(file)
+        val values = songs.recapTags()
+        if (values.isEmpty()) {
+            extra.delete()
+            return
+        }
+        // The old copy stays usable on downgrade. Its separately checked extra
+        // facts are only usable on return against the same copy and song IDs.
+        runCatching {
+            writeChecked(extra, RECAP_TAGS) { out ->
+                writeStamp(out, stamp)
+                out.count(values.size)
+                for ((index, facts) in values) {
+                    out.int(index)
+                    SongTable.writeText(out, songs.id(index))
+                    SongTable.writeText(out, facts.recordingId.orEmpty())
+                    SongTable.writeText(out, facts.albumId.orEmpty())
+                    writeCredits(out, facts.artists)
+                    writeCredits(out, facts.albumArtists)
+                }
+            }
+        }
+    }
+
+    private fun withTags(file: File, stamp: CopyStamp, songs: SongTable): SongTable {
+        val values = readChecked(tagsFile(file), RECAP_TAGS) { input, _ ->
+            if (readStamp(input) != stamp) throw IOException("Tags are for another library copy.")
+            buildMap {
+                repeat(SongTable.count(input)) {
+                    val index = input.int()
+                    if (index !in 0 until songs.size || SongTable.readText(input) != songs.id(index)) {
+                        throw IOException("Tags are for another song.")
+                    }
+                    val recording = SongTable.readText(input).ifEmpty { null }
+                    val album = SongTable.readText(input).ifEmpty { null }
+                    put(index, SongTable.RecapTags(readCredits(input), readCredits(input), recording, album))
+                }
+            }
+        }
+        return values?.let(songs::withRecapTags) ?: songs
+    }
+
+    private fun writeCredits(out: Packer, values: List<org.medianexus.music.net.Credit>) {
+        out.count(values.size)
+        for (credit in values) {
+            SongTable.writeText(out, credit.id)
+            SongTable.writeText(out, credit.name)
+            SongTable.writeText(out, credit.musicBrainzId.orEmpty())
+        }
+    }
+
+    private fun readCredits(input: Unpacker) = List(SongTable.count(input)) {
+        org.medianexus.music.net.Credit(
+            SongTable.readText(input), SongTable.readText(input), SongTable.readText(input).ifEmpty { null },
+        )
+    }
+
+    fun write(file: File, copy: LibrarySnapshot) {
+        writeChecked(file, COPY) { out ->
+            writeStamp(out, copy.stamp)
+            copy.songs.write(out)
+            writeAlbums(out, copy.albums)
+            writeArtists(out, copy.artists)
+        }
+        keepTags(file, copy.stamp, copy.songs)
     }
 
     fun read(file: File): LibrarySnapshot? = readChecked(file, COPY) { input, version ->
         val stamp = readStamp(input)
         val songs = SongTable.read(input, withGenres = version >= 2)
-        LibrarySnapshot(songs, readAlbums(input), readArtists(input), stamp, complete = true)
+        LibrarySnapshot(withTags(file, stamp, songs), readAlbums(input), readArtists(input), stamp, complete = true)
     }
 
-    fun writePage(file: File, stamp: CopyStamp, part: LibraryCopy.Part) = writeChecked(file, PAGE) { out ->
-        writeStamp(out, stamp)
-        out.int(part.page)
-        out.count(part.asked.artists)
-        out.count(part.asked.albums)
-        out.count(part.asked.songs)
-        // How many the server returned, whatever is set aside below: whether there is more.
-        out.count(part.returned.artists)
-        out.count(part.returned.albums)
-        out.count(part.returned.songs)
+    fun writePage(file: File, stamp: CopyStamp, part: LibraryCopy.Part) {
         val songs = SongTable.Builder().apply { part.found.songs.forEach { add(it) } }.build()
-        songs.write(out)
-        writeAlbums(out, part.found.albums)
-        writeArtists(out, part.found.artists)
+        writeChecked(file, PAGE) { out ->
+            writeStamp(out, stamp)
+            out.int(part.page)
+            out.count(part.asked.artists)
+            out.count(part.asked.albums)
+            out.count(part.asked.songs)
+            // How many the server returned, whatever is set aside below: whether there is more.
+            out.count(part.returned.artists)
+            out.count(part.returned.albums)
+            out.count(part.returned.songs)
+            songs.write(out)
+            writeAlbums(out, part.found.albums)
+            writeArtists(out, part.found.artists)
+        }
+        keepTags(file, stamp, songs)
     }
 
     /** A page, with the note of the fetch it was kept under. */
@@ -480,7 +547,7 @@ internal object CopyFile {
         val page = input.int()
         val asked = LibraryCopy.Asked(SongTable.count(input), SongTable.count(input), SongTable.count(input))
         val returned = LibraryCopy.Asked(SongTable.count(input), SongTable.count(input), SongTable.count(input))
-        val table = SongTable.read(input, withGenres = version >= 2)
+        val table = withTags(file, stamp, SongTable.read(input, withGenres = version >= 2))
         val songs = List(table.size) { table.song(it) }
         // In the order written: albums, then artists.
         val albums = readAlbums(input)

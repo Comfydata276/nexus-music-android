@@ -27,6 +27,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.BuildConfig
@@ -91,6 +92,11 @@ class HostScreensTest {
 
     @Test
     fun theSwitchIsOffByDefault() {
+        // About the build made without -PnexusOneHost, the default one. A build asked for with the
+        // switch on is not that build, and this test has nothing to say of it: skipped there, so a
+        // switch-on run that passes ends successful (pipeline review, Q1). scripts/gate checks that
+        // this test ran and passed in its switch-off pass, so it cannot quietly stop running.
+        assumeFalse("built with the one-host switch on, not the default", BuildConfig.NEXUS_ONE_HOST)
         assertFalse(BuildConfig.NEXUS_ONE_HOST)
         assertFalse(oneHost)
     }

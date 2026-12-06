@@ -1,129 +1,278 @@
-#!/usr/bin/env python3
-"""A gate between the app and the test server, for what only a held request can show.
+#!/usr/bin/env bash
+# The gate: every check a piece of phone work must pass, in ONE build turn, with a verdict of
+# about ten lines at the end and a receipt on disk. (Pipeline review of 6 Dec 2026, Q2.)
+#
+#   NEXUS_SLICE=p36 scripts/gate                    the full gate on this commit
+#   NEXUS_SLICE=p36 scripts/gate --round A,B        a round gate: test classes A and B (switch
+#                                                   off), then the full suite with the switch on
+#   scripts/gate --wait [commit]                    wait for that commit's latest gate (this
+#                                                   commit's if none is given) and print its verdict
+#
+# The full gate runs, in order: native/pin-check; the native bridge's tests; the JVM suite with
+# the one-host switch off (the default build: no -PnexusOneHost at all) and then on; lint and
+# the debug build, off and then on. --switch off or --switch on runs the JVM suite and lint in
+# that one position only (the receipt says which).
+#
+# Options, before anything else:
+#   --round A,B,...   round gate (classes by simple name, e.g. NeverWaitsTest, or full name)
+#   --switch off|on|both   full gate only: the positions (both unless told)
+#   --detach          start it and come back at once, saying how to wait for it
+#   --wait [commit]   (alone) wait for a gate and print its verdict
+#
+# It refuses a tree with any change or untracked file, and checks again, inside the build turn,
+# that the tree is still at the commit it was asked for and clean; and once more at the end (a
+# change made during the run voids the verdict). It runs detached from whoever started it (its
+# own systemd unit, or its own session where there is no systemd), so a restart of the agent's
+# host does not end it: `scripts/gate --wait <commit>` comes back to it.
+#
+# What it leaves (in ~/.cache/nexus-music-android/gates, shared by everyone):
+#   runs/<commit12>.<mode>.<positions>.<time>/   every step's full log; the JVM results
+#                                    (jvm-off.tar.gz ...); failed.txt; verdict.txt; steps.tsv
+#   receipts/<full commit>.<positions>.<mode>     key=value lines: the verdict, each step, the
+#                                    test counts. scripts/release-beta reads
+#                                    <commit>.off+on.full. Written only for a run that finished.
+# Run folders older than 7 days are removed by the next gate (only the gate's own folders).
+#
+# A test class that measures time against a budget (listed in scripts/gate.time-budget) and fails in a
+# full run is run once more by itself, in the same position, before it is called a failure; the
+# verdict says so ("passed alone after failing in the full run"), and the receipt too.
+#
+# Exit status: 0 passed; 1 failed; 2 refused (usage, a dirty tree, short of disk); 3 the gate
+# ended without a verdict (see its gate.log); 75 the build turn was not had in 40 minutes.
+#
+# Compatibility: `scripts/gate <listen port> <server port>` (two numbers) is the rig's proxy that
+# holds requests, now scripts/hold-gate.
+set -uo pipefail
+if [ $# -eq 2 ] && [[ "$1" =~ ^[0-9]+$ ]] && [[ "$2" =~ ^[0-9]+$ ]]; then
+  exec "$(dirname "$0")/hold-gate" "$@"
+fi
+# (The detached gate runs from a copy of these scripts in its run folder, so that a checkout
+# made during the run cannot change them under it; NEXUS_GATE_ROOT is then the tree.)
+here="$(cd "$(dirname "$0")" && pwd)"
+root="${NEXUS_GATE_ROOT:-$(cd "$here/.." && pwd)}"
+cd "$root"
+cache="$HOME/.cache/nexus-music-android"
+gates="${NEXUS_GATE_DIR:-$cache/gates}"
+turn="${NEXUS_BUILD_TURN:-$cache/bin/build-turn}"
+me="scripts/gate"
+refuse() { echo "$me: $*" >&2; exit 2; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
-    scripts/gate <listen port> <server port>      e.g. scripts/gate 4556 4546
+mode=full positions=off+on classes="" detach="" wait="" wait_for=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --round) [ $# -ge 2 ] || refuse "--round needs the test classes, e.g. --round NeverWaitsTest,LiveDriverTest"
+      mode=round; positions=on; classes="$2"; shift ;;
+    --round=*) mode=round; positions=on; classes="${1#--round=}" ;;
+    --switch) [ $# -ge 2 ] || refuse "--switch needs off, on or both"; sw="$2"; shift ;;
+    --switch=*) sw="${1#--switch=}" ;;
+    --detach) detach=1 ;;
+    --wait) wait=1; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then wait_for="$2"; shift; fi ;;
+    -h|--help) usage ;;
+    *) refuse "unknown argument '$1' (scripts/gate --help)" ;;
+  esac
+  shift
+done
+if [ -n "${sw:-}" ]; then
+  [ "$mode" = full ] || refuse "--switch is for the full gate; a round gate runs its full suite with the switch on"
+  case "$sw" in off) positions=off ;; on) positions=on ;; both) positions=off+on ;; *) refuse "--switch is off, on or both, not '$sw'" ;; esac
+fi
+# The detached gate and its turn get what was asked from the environment.
+if [ -n "${NEXUS_GATE_STAGE:-}" ]; then mode="$GATE_MODE" positions="$GATE_POSITIONS" classes="$GATE_CLASSES"; fi
+if [ "$mode" = round ]; then
+  [[ "$classes" =~ ^[A-Za-z0-9_.]+(,[A-Za-z0-9_.]+)*$ ]] || refuse "--round takes class names separated by commas, no spaces: '$classes'"
+fi
 
-The app signs in at http://10.0.2.2:<listen port> instead of the server's own port, and
-everything it asks goes through here, unchanged, with the server's own headers (its Date
-too, which the app measures its clock by). The gate can then be told, for requests whose
-method name contains some text ("updatePlaylist", "getPlaylists", "savePlayQueue"):
+# --- printing a run's verdict -----------------------------------------------------------
+latest_run() { # <commit or prefix> -> the newest run folder of that commit
+  local want="$1" d best=""
+  for d in "$gates"/runs/*/; do
+    [ -f "$d/commit" ] || continue
+    case "$(cat "$d/commit")" in "$want"*) best="${d%/}" ;; esac   # names sort by time
+  done
+  printf '%s' "$best"
+}
+attach() { # <run folder>: block until its gate ends (no polling: a lock it holds), then the verdict
+  local run="$1"
+  # The gate takes its lock within a moment of starting: wait for it to say it has.
+  for _ in $(seq 1 300); do [ -e "$run/started" ] && break; sleep 0.1; done
+  [ -e "$run/started" ] || { echo "$me: the gate in $run did not start (see $run/gate.log)" >&2; return 3; }
+  flock -s "$run/lock" true
+  if [ -f "$run/verdict.txt" ]; then
+    cat "$run/verdict.txt"
+    return "$(cat "$run/exit" 2>/dev/null || echo 3)"
+  fi
+  echo "$me: the gate in $run ended without a verdict (it was stopped, or failed itself): see $run/gate.log" >&2
+  tail -5 "$run/gate.log" >&2 2>/dev/null
+  return 3
+}
+if [ -n "$wait" ]; then
+  want="${wait_for:-$(git rev-parse HEAD)}"
+  [[ "$want" =~ ^[0-9a-f]{7,40}$ ]] || want="$(git rev-parse --verify -q "$want^{commit}")" || refuse "no such commit: ${wait_for}"
+  run="$(latest_run "$want")"
+  [ -n "$run" ] || refuse "no gate has run for $want (in $gates/runs)"
+  attach "$run"; exit $?
+fi
 
-    curl -s 127.0.0.1:<listen port>/__gate/hold?m=updatePlaylist      hold them, unsent
-    curl -s 127.0.0.1:<listen port>/__gate/pass?m=updatePlaylist      let them through (and those held)
-    curl -s 127.0.0.1:<listen port>/__gate/swallow?m=updatePlaylist   send them (and those held) to the
-                                                                      server and never answer the app:
-                                                                      the write is made, and the app
-                                                                      does not know
-    curl -s 127.0.0.1:<listen port>/__gate/clear                      no rules (held ones go through)
-    curl -s 127.0.0.1:<listen port>/__gate/log                        what was asked, in order
+# --- the run itself, inside the build turn ----------------------------------------------
+if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
+  run="$NEXUS_GATE_RUN"
+  commit="$(cat "$run/commit")"
+  waited=$(( $(date +%s) - $(cat "$run/asked") ))
+  echo "$waited" > "$run/waited"
+  unset NEXUS_ANDROID_CACHE NEXUS_CORE_LOCAL DX_DOCKER_ARGS NEXUS_SIGN
+  export NEXUS_ROLE=gate
+  # The suite runs in parallel test processes (app/build.gradle.kts, nexusTestForks): the
+  # container is sized for them (PL1's measurements, docs/TESTING.md "The gate").
+  export NEXUS_MEMORY="${NEXUS_GATE_MEMORY:-8g}"
+  steps="$run/steps.tsv"; : > "$steps"
+  tree_as_asked() { [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(git status --porcelain)" ]; }
+  if ! tree_as_asked; then
+    echo "refused	the tree is no longer at $commit and clean (checked inside the build turn)" > "$run/refused"
+    exit 2
+  fi
+  free=$(df -B1 --output=avail / | sed -n 2p)
+  if [ "$free" -lt 20000000000 ]; then
+    echo "refused	$(( free / 1000000000 )) GB free on /, under the 20 GB floor" > "$run/refused"
+    exit 2
+  fi
+  # step <name> <command...>: its whole output to <name>.log; one line in steps.tsv.
+  step() {
+    local name="$1"; shift
+    local t0=$SECONDS rc=0
+    "$@" > "$run/$name.log" 2>&1 || rc=$?
+    printf '%s\t%s\t%s\n' "$name" "$rc" "$(( SECONDS - t0 ))" >> "$steps"
+    return $rc
+  }
+  # A Gradle or cargo run in the gate's container, which writes down its memory peak.
+  in_dx() { # <peak file name> <command...>
+    local peak="$1"; shift
+    rm -f "build/gate-$peak.peak"
+    mkdir -p build
+    scripts/dx bash -c '"$@"; rc=$?; cat /sys/fs/cgroup/memory.peak > "build/gate-$0.peak" 2>/dev/null; exit $rc' "$peak" "$@"
+  }
+  # (scripts/dx takes the Gradle lock itself only for a bare ./gradlew: taken here instead.)
+  gradle() { flock "$cache/gradle.lock" scripts/dx bash -c '"$@"; rc=$?; cat /sys/fs/cgroup/memory.peak > "build/gate-$0.peak" 2>/dev/null; exit $rc' "$1" ./gradlew --no-daemon --offline "${@:2}"; }
+  # The switch: on is -PnexusOneHost=true; off is the default build, no property at all (so
+  # HostScreensTest.theSwitchIsOffByDefault says something; the verdict checks it ran).
+  switch() { sw=(); [ "$1" = on ] && sw=(-PnexusOneHost=true); return 0; }
+  results=app/build/test-results/testDebugUnitTest
+  keep_results() { # <name>: the JVM results of that step, kept and read
+    rm -rf "${run:?}/$1"; mkdir -p "$run/$1"
+    cp "$results"/TEST-*.xml "$run/$1/" 2>/dev/null || true
+    [ -f "build/gate-$1.peak" ] && cp "build/gate-$1.peak" "$run/$1.peak"
+  }
+  budget_classes="$(grep -v '^[[:space:]]*\(#\|$\)' "$here/gate.time-budget" 2>/dev/null | tr '\n' ' ')"
+  jvm() { # <step name> <position> [--tests ...]: one JVM run, its results kept; budget re-runs
+    local name="$1" pos="$2"; shift 2
+    local rc=0
+    rm -rf "$results"; mkdir -p build; rm -f "build/gate-$name.peak"
+    switch "$pos"
+    step "$name" gradle "$name" "${sw[@]}" :app:testDebugUnitTest --rerun "$@" || rc=$?
+    keep_results "$name"
+    [ "$rc" -eq 0 ] && return 0
+    # Failed: each failed class that measures time against a budget, once more by itself.
+    local cls
+    for cls in $(python3 -I "$here/gate_results.py" failed-classes "$run/$name"); do
+      case " $budget_classes " in *" ${cls##*.} "*) ;; *) continue ;; esac
+      rm -rf "$results"
+      step "$name.alone.${cls##*.}" gradle "$name.alone.${cls##*.}" "${sw[@]}" :app:testDebugUnitTest --rerun --tests "$cls" || true
+      keep_results "$name.alone.${cls##*.}"
+    done
+    return $rc
+  }
+  step pin-check native/pin-check native || true
+  if [ "$(tail -1 "$steps" | cut -f2)" = 0 ]; then
+    if [ "$mode" = full ]; then
+      step native in_dx native cargo test --manifest-path native/Cargo.toml --offline --locked --lib || true
+      [ -f build/gate-native.peak ] && cp build/gate-native.peak "$run/native.peak"
+      for pos in ${positions/+/ }; do jvm "jvm-$pos" "$pos" || true; done
+      for pos in ${positions/+/ }; do
+        switch "$pos"
+        step "lint-debug-$pos" gradle "lint-debug-$pos" "${sw[@]}" :app:lintDebug :app:assembleDebug || true
+        [ -f "build/gate-lint-debug-$pos.peak" ] && cp "build/gate-lint-debug-$pos.peak" "$run/lint-debug-$pos.peak"
+        cp app/build/reports/lint-results-debug.txt "$run/lint-debug-$pos.txt" 2>/dev/null || true
+      done
+    else
+      tests=(); IFS=, read -ra named <<<"$classes"
+      for c in "${named[@]}"; do case "$c" in *.*) tests+=(--tests "$c") ;; *) tests+=(--tests "*.$c") ;; esac; done
+      jvm named-off off "${tests[@]}" || true
+      jvm jvm-on on || true
+    fi
+  fi
+  tree_as_asked || echo "the tree changed during the run (now at $(git rev-parse --short=12 HEAD), $(git status --porcelain | wc -l) changed paths)" > "$run/changed"
+  exit 0
+fi
 
-The log has each request's method name and what became of it, with the time: never its
-query (the account's name and password are in it) and never an answer's body.
+# --- the detached gate: takes the turn, then writes the verdict -------------------------
+if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
+  run="$NEXUS_GATE_RUN"
+  exec 8>"$run/lock"
+  flock 8
+  echo $$ > "$run/started"
+  started=$(date +%s)
+  rc=0
+  # (What was asked travels in the environment, GATE_MODE and the rest. The lock is not handed
+  # down: it is held by this shell alone, so it is free the moment the gate is over.)
+  NEXUS_GATE_STAGE=turn "$turn" bash "$here/gate" 8>&- || rc=$?
+  python3 -I "$here/gate_results.py" verdict "$run" "$rc" "$(( $(date +%s) - started ))" "$gates/receipts" > "$run/verdict.txt.new"
+  status=$?
+  mv "$run/verdict.txt.new" "$run/verdict.txt"
+  echo "$status" > "$run/exit"
+  # The JVM results are kept packed: a run's XML is tens of megabytes.
+  for d in "$run"/jvm-* "$run"/named-*; do
+    [ -d "$d" ] || continue
+    tar -C "$run" -czf "$d.tar.gz" "$(basename "$d")" && rm -rf "$d"
+  done
+  exit "$status"
+fi
 
-It listens on this machine only. For the test rig alone: see docs/TESTING.md, "In step with
-other devices".
-"""
-import http.client
-import sys
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
-
-listen, upstream = int(sys.argv[1]), int(sys.argv[2])
-rules = {}  # text -> "hold" | "swallow"
-changed = threading.Condition()
-log = []
-started = time.time()
-
-
-def say(what):
-    with changed:
-        log.append("%8.2f  %s" % (time.time() - started, what))
-
-
-def rule_for(name):
-    for text, mode in rules.items():
-        if text in name:
-            return mode
-    return None
-
-
-class Gate(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *args):
-        pass
-
-    def control(self):
-        parts = urlsplit(self.path)
-        what = parts.path.rsplit("/", 1)[-1]
-        text = parse_qs(parts.query).get("m", [""])[0]
-        with changed:
-            if what in ("hold", "swallow") and text:
-                rules[text] = what
-            elif what == "pass" and text:
-                rules.pop(text, None)
-            elif what == "clear":
-                rules.clear()
-            changed.notify_all()
-            body = "\n".join(log) + "\n" if what == "log" else "rules: %s\n" % rules
-        data = body.encode()
-        self.send_response_only(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def handle_one(self):
-        if self.path.startswith("/__gate/"):
-            return self.control()
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else None
-        name = urlsplit(self.path).path.rsplit("/", 1)[-1]
-        with changed:
-            mode = rule_for(name)
-            if mode == "hold":
-                log.append("%8.2f  %s held" % (time.time() - started, name))
-                while rule_for(name) == "hold":
-                    changed.wait()
-                mode = rule_for(name)
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "proxy-connection", "keep-alive")}
-        there = http.client.HTTPConnection("127.0.0.1", upstream, timeout=120)
-        try:
-            there.request(self.command, self.path, body=body, headers=headers)
-            answer = there.getresponse()
-            data = answer.read()
-        except OSError as error:
-            say("%s: the server could not be asked (%s)" % (name, type(error).__name__))
-            self.close_connection = True
-            return
-        finally:
-            there.close()
-        if mode == "swallow":
-            say("%s taken by the server (%d), and the answer withheld" % (name, answer.status))
-            # The app goes on waiting, as for an answer that is lost on its way.
-            self.close_connection = True
-            time.sleep(3600)
-            return
-        say("%s %d" % (name, answer.status))
-        self.send_response_only(answer.status, answer.reason)
-        for key, value in answer.getheaders():
-            if key.lower() not in ("transfer-encoding", "connection", "content-length", "keep-alive"):
-                self.send_header(key, value)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(data)
-
-    do_GET = do_POST = do_HEAD = handle_one
-
-
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-
-if __name__ == "__main__":
-    print("gate: 127.0.0.1:%d -> 127.0.0.1:%d" % (listen, upstream), flush=True)
-    Server(("127.0.0.1", listen), Gate).serve_forever()
+# --- asked by an engineer: check, start detached, wait ----------------------------------
+[ -n "${NEXUS_SLICE:-}" ] || refuse "NEXUS_SLICE is not set. Say your slice first, e.g.: NEXUS_SLICE=p36 $me"
+[ -x "$turn" ] || refuse "there is no build turn at $turn"
+[ -z "$(git status --porcelain)" ] || refuse "the tree has changes or untracked files; a gate is for a commit. Commit (or stash) them first:
+$(git status --short | head -5)"
+commit="$(git rev-parse HEAD)"
+free=$(df -B1 --output=avail / | sed -n 2p)
+[ "$free" -ge 20000000000 ] || refuse "$(( free / 1000000000 )) GB free on /, under the 20 GB floor: write a line on the bulletin and wait"
+mkdir -p "$gates/runs" "$gates/receipts"
+find "$gates/runs" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+run="$gates/runs/${commit:0:12}.$mode.$positions.$(date +%Y%m%dT%H%M%S)"
+mkdir "$run" || refuse "could not make $run"
+echo "$commit" > "$run/commit"
+date +%s > "$run/asked"
+{
+  echo "mode=$mode"; echo "positions=$positions"; echo "classes=$classes"
+  echo "slice=$NEXUS_SLICE"; echo "tree=$root"; echo "branch=$(git symbolic-ref -q --short HEAD || echo detached)"
+  echo "gate=$(git hash-object "$0")"
+} > "$run/meta"
+: > "$run/lock"
+mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$here/gate.time-budget" "$run/bin/"
+env_for=(NEXUS_GATE_STAGE=detached "NEXUS_GATE_RUN=$run" "NEXUS_GATE_ROOT=$root" "NEXUS_SLICE=$NEXUS_SLICE" "PATH=$PATH" "HOME=$HOME"
+  "GATE_MODE=$mode" "GATE_POSITIONS=$positions" "GATE_CLASSES=$classes")
+[ -n "${NEXUS_GATE_MEMORY:-}" ] && env_for+=("NEXUS_GATE_MEMORY=$NEXUS_GATE_MEMORY")
+[ -n "${DOCKER_HOST:-}" ] && env_for+=("DOCKER_HOST=$DOCKER_HOST")
+[ -n "${NEXUS_BUILD_TURN:-}" ] && env_for+=("NEXUS_BUILD_TURN=$NEXUS_BUILD_TURN")
+[ -n "${NEXUS_GATE_DIR:-}" ] && env_for+=("NEXUS_GATE_DIR=$NEXUS_GATE_DIR")
+unit="nexus-gate-$NEXUS_SLICE-${commit:0:8}-$(date +%H%M%S)"
+started=""
+if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+  setenv=(); for e in "${env_for[@]}"; do setenv+=("--setenv=$e"); done
+  if systemd-run --user --quiet --collect --unit "$unit" --working-directory="$root" \
+      --property=StandardOutput="append:$run/gate.log" --property=StandardError="append:$run/gate.log" \
+      "${setenv[@]}" /usr/bin/env bash "$run/bin/gate" >/dev/null 2>>"$run/gate.log"; then
+    started="systemd unit $unit"
+  fi
+fi
+if [ -z "$started" ]; then
+  env "${env_for[@]}" setsid nohup bash "$run/bin/gate" </dev/null >>"$run/gate.log" 2>&1 &
+  started="its own session (pid $!)"
+fi
+echo "$started" > "$run/how"
+echo "$me: $mode gate for ${commit:0:12} ($positions) started in $started; logs in $run" >&2
+if [ -n "$detach" ]; then
+  echo "$me: wait for it with:  scripts/gate --wait ${commit:0:12}" >&2
+  exit 0
+fi
+attach "$run"
+exit $?

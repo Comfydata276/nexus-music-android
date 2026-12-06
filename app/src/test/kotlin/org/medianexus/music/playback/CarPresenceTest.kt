@@ -11,6 +11,17 @@ class CarPresenceTest {
     private fun seen() = car.state.value
     private val auto = Any()
 
+    @Test fun recapKnowsNeitherProjectionNorItsAbsenceBeforeThereIsEvidence() {
+        val observer = CarPresence { 1L }
+        assertEquals(null, observer.recordedConnection())
+        observer.controller("fixture car", true)
+        assertEquals(true, observer.recordedConnection())
+        observer.answered(CarPresence.NOT_CONNECTED)
+        assertEquals(false, observer.recordedConnection())
+        observer.answered(CarPresence.PROJECTION)
+        assertEquals(true, observer.recordedConnection())
+    }
+
     @Test
     fun androidAutoAnsweringProjectionIsTheCarAtOnceAndNotConnectedIsGone() {
         assertEquals(CarPresence.Seen(false, 0, 0), seen())

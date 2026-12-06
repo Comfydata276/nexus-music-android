@@ -56,15 +56,38 @@ import org.medianexus.music.ui.theme.Theme
 internal fun RecordingSetting(graph: Graph) {
     val nexus = graph.nexus ?: return
     val words by nexus.recordingWords.collectAsStateWithLifecycle()
-    val notice = words ?: return
-    var open by remember { mutableStateOf(false) }
-    SettingRow(stringResource(R.string.nexus_records_title), "") {
-        TextButton(stringResource(R.string.nexus_records_read), onClick = { open = true })
+    val recap by nexus.recapStatus.collectAsStateWithLifecycle()
+    val notice = recap?.notice ?: words ?: return
+    var open by remember(recap?.scope) { mutableStateOf(false) }
+    val status = recap
+    val detail = when {
+        status == null -> ""
+        status.accountFull -> stringResource(R.string.nexus_recap_full)
+        status.confirmed -> stringResource(R.string.nexus_recap_accepted)
+        status.notice != null -> stringResource(R.string.nexus_recap_available)
+        else -> stringResource(R.string.nexus_recap_checking)
+    }
+    SettingRow(stringResource(R.string.nexus_records_title), detail) {
+        TextButton(stringResource(R.string.nexus_records_read), onClick = {
+            open = true
+            status?.let { nexus.refreshRecap(it.scope) }
+        })
     }
     if (open) {
         val close = { open = false }
+        val ask = status?.takeIf { !it.confirmed && it.notice != null }
         ListeningDialogFrame(stringResource(R.string.nexus_records_title), close, actions = {
-            TextButton(stringResource(R.string.nexus_listening_done), onClick = close, primary = true)
+            if (ask == null) {
+                TextButton(stringResource(R.string.nexus_listening_done), onClick = close, primary = true)
+            } else {
+                TextButton(stringResource(R.string.nexus_recap_later), onClick = close, enabled = !ask.accepting)
+                TextButton(
+                    stringResource(if (ask.accepting) R.string.nexus_recap_accepting else R.string.nexus_recap_accept),
+                    enabled = !ask.accepting,
+                    onClick = { nexus.acceptRecap(ask.scope) },
+                    primary = true,
+                )
+            }
         }) {
             notice.substringAfter("\n\n").split("\n\n").forEach { paragraph ->
                 ListeningText(paragraph)

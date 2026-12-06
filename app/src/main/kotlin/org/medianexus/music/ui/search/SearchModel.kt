@@ -74,8 +74,8 @@ class SearchModel(
     private val observe: (String) -> ((Int) -> Unit)? = { null },
 ) {
     /** Automatic replacements keep the scroll positions and single observation of a submission. */
-    private class Submission {
-        val key: String by lazy { java.util.UUID.randomUUID().toString() }
+    private class Submission(restoredKey: String? = null) {
+        val key: String by lazy { restoredKey ?: java.util.UUID.randomUUID().toString() }
         private var began = false
         private var observation: ((Int) -> Unit)? = null
 
@@ -126,11 +126,16 @@ class SearchModel(
         private set
 
     /** The words in the box now. */
-    fun type(text: String) {
+    fun type(text: String) = type(text, restoredKey = null)
+
+    internal val submissionKey: String? get() = typed.value.takeIf { it.query.isNotBlank() }?.submission?.key
+
+    /** Recreating a page may ask again using the identity saved with these words. */
+    internal fun type(text: String, restoredKey: String?) {
         val query = text.trim()
         if (query == typed.value.query) return
         typedAt = System.nanoTime()
-        typed.value = Ask(query, ++serials)
+        typed.value = Ask(query, ++serials, submission = Submission(restoredKey))
         // A reply stops taking actions as soon as another query is submitted. A later
         // request for the old words gets its own reply; only the page controls retention.
         now.value = SearchState(query, searching = query.isNotBlank())

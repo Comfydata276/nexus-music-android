@@ -73,6 +73,9 @@ data class Song(
      *  what's written when false, as on Windows. */
     val queued: Boolean = false,
     @Serializable(with = SongGenres::class) val genres: List<ItemGenre> = emptyList(),
+    val albumArtists: List<Credit> = emptyList(),
+    val musicBrainzId: String? = null,
+    val albumMusicBrainzId: String? = null,
 ) {
     val artistLabel: String get() = displayArtist.ifEmpty { artist }
 }
@@ -95,6 +98,7 @@ internal object SongGenres : JsonTransformingSerializer<List<ItemGenre>>(ListSer
 data class Credit(
     val id: String = "",
     val name: String = "",
+    val musicBrainzId: String? = null,
 )
 
 @Serializable
@@ -114,6 +118,8 @@ data class Album(
     val played: String = "",
     val releaseTypes: List<String> = emptyList(),
     @SerialName("song") val songs: List<Song> = emptyList(),
+    val artists: List<Credit> = emptyList(),
+    val musicBrainzId: String? = null,
 ) {
     val artistLabel: String get() = displayArtist.ifEmpty { artist }
 }
@@ -126,6 +132,7 @@ data class Artist(
     val albumCount: Int = 0,
     val starred: String? = null,
     @SerialName("album") val albums: List<Album> = emptyList(),
+    val musicBrainzId: String? = null,
 )
 
 @Serializable

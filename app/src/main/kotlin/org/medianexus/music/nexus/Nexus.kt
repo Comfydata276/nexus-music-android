@@ -90,6 +90,10 @@ class Nexus internal constructor(
     private val accountCallForTests: ((JsonObject) -> Unit)? = null,
     private val afterHttpPreparedForTests: ((String) -> Unit)? = null,
     private val awake: (() -> Long)? = null,
+    /** Tests only (PL1): wraps each timer thread the machine keeps (its worker, the live line's
+     *  deadlines), with [elapsed], so a test can run the clock faster. Null in the app: the
+     *  timers are the plain executors, as ever. */
+    private val timersForTests: ((ScheduledExecutorService) -> ScheduledExecutorService)? = null,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -136,6 +140,7 @@ class Nexus internal constructor(
     }
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(namedNexusThread("nexus-worker"))
+        .let { timersForTests?.invoke(it) ?: it }
     private val calls: ExecutorService = Executors.newFixedThreadPool(CALLS, namedNexusThread("nexus-calls"))
 
     /** The backend of OkHttp's scheduler for this alone: shut down with it. */
@@ -217,6 +222,7 @@ class Nexus internal constructor(
             peerPauseChanged = peerPauseChanged,
             reportReceipt = ::tellReportReceipt,
             beforeReportReceiptForTests = beforeReportReceiptForTests,
+            timersForTests = timersForTests,
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -371,15 +377,39 @@ class Nexus internal constructor(
             // start** (whatever started the process: the car, a media button, the app).
             publish()
         }
+        if (recording?.recapEnabled == true) tellAccount(recordingEvent("recap_enable", emptyLine))
     }
 
     private val keptRecordingWords = MutableStateFlow<String?>(null)
     internal val recordingWords: StateFlow<String?> = keptRecordingWords
+    private val keptRecapStatus = MutableStateFlow<RecapStatus?>(null)
+    internal val recapStatus: StateFlow<RecapStatus?> = keptRecapStatus
+
+    internal fun refreshRecap(scope: JournalScope) = recapPress(scope, "recap_refresh")
+    internal fun acceptRecap(scope: JournalScope) = recapPress(scope, "recap_accept")
+
+    private fun recapPress(scope: JournalScope, action: String) = onWorker {
+        if (machine != 0L && keptRecapStatus.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {
+            tellAccount(recordingEvent(action, emptyLine))
+        }
+    }
+
+    private fun showRecapStatus(body: JsonObject?) {
+        val state = body?.let(RecapStatus::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
+        val shown = if (state?.confirmed == true && state.notice == null) {
+            state.copy(notice = safe { recording?.recapWords() })
+        } else state
+        if (keptRecapStatus.value == shown) return
+        keptRecapStatus.value = shown
+        recording?.recapStatus(shown, sink)
+    }
+
 
     /** Publish consent only after the account state is durable. */
     private fun publish() {
         val saved = parts.saved
         val notice = saved?.let { safe { Core.nexusRecordingNotice(it) } }
+        if (keptRecapStatus.value?.scope != saved?.let(JournalScope::saved)) keptRecapStatus.value = null
         keptRecordingWords.value = (notice?.get("words") as? JsonPrimitive)?.contentOrNull
         val scope = when ((notice?.get("scope") as? JsonPrimitive)?.contentOrNull) {
             "listening" -> RecordingConsent.LISTENING
@@ -900,7 +930,7 @@ class Nexus internal constructor(
         featureOwner.value = nextApp?.scope
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
         ready.addLast(Effects(
-            does, atStart, signOut, line,
+            if (recording?.recapEnabled == true) withRecapEffects(does, out) else does, atStart, signOut, line,
             (out["sign_in_is_error"] as? JsonPrimitive)?.booleanOrNull == true,
             out["recording_notice_acknowledged"] as? JsonObject,
         ))
@@ -1130,6 +1160,20 @@ class Nexus internal constructor(
                     }
                 }
                 "hand" -> (value as? JsonObject)?.let { hand(it, batch.atStart) }
+                "recap_status" -> showRecapStatus(value as? JsonObject)
+                "recap_journal" -> (value as? JsonObject)?.let { change ->
+                    if ("taken" in change) listening.eventsSent()
+                    val waited = Awaiting(batch.copy(items = does.subList(index + 1, does.size)), thing)
+                    val recorder = recording
+                    if (recorder != null) {
+                        awaiting = waited
+                        val done = safe {
+                            recorder.recapEffect(change, sink) { made -> onWorker { resume(waited, made) } }
+                        }
+                        if (done == null) onWorker { resume(waited, false) }
+                        return
+                    }
+                }
                 "journal" -> (value as? JsonObject)?.let { change ->
                     if ("taken" in change) listening.eventsSent()
                     // A change to the journal: what follows waits for the writer to have made it.
