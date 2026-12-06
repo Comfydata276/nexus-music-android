@@ -32,6 +32,8 @@ internal class ComponentHolds(private val broken: Broken, private val standIn: B
 
     /** A cold WORKERS_HELD start's hold at the machine's start has been acknowledged. */
     private var coldHeld = false
+    /** What the stand-in had had when the app was about to start again ([holdTheLauncherFromItsStart]). */
+    private var coldSince: Int? = null
 
     /** A request held before it is sent ([Broken.WORKERS_HELD]): its state as [held]'s. */
     private val requestHeld = java.util.concurrent.atomic.AtomicInteger()
@@ -69,6 +71,9 @@ internal class ComponentHolds(private val broken: Broken, private val standIn: B
      *  and then **every request it makes is held before it is sent**, until the test ends; its own
      *  thread and its OkHttp scheduler are held after the start ([coldAcknowledged]). */
     fun holdTheLauncherFromItsStart() {
+        // (What the stand-in had had before the app starts again: the start asks by itself, and
+        // its ask may have arrived and been answered before [coldAcknowledged] is reached.)
+        coldSince = standIn.nexusArrived.get()
         if (broken != Broken.WORKERS_HELD) return
         Nexus.beforeAsk = { _ -> requestHeld.set(1); try { holding.await() } catch (_: InterruptedException) {} finally { requestHeld.set(2) } }
     }
@@ -84,7 +89,7 @@ internal class ComponentHolds(private val broken: Broken, private val standIn: B
      * [Broken.WORKERS_HELD] that request held on its own thread before it is sent, the machine's
      * own thread held, and its own OkHttp scheduler.
      */
-    fun stuck(graph: Graph) {
+    fun stuck(graph: Graph, since: Int? = null) {
         inUse(graph)
         until("the Nexus server's part is made and started") { graph.nexus?.started == true }
         val client = graph.nexus!!
@@ -107,7 +112,11 @@ internal class ComponentHolds(private val broken: Broken, private val standIn: B
                 until("the check's answer is half read") { ownAnswerHalfRead(client) }
             }
             else -> {
-                val before = standIn.nexusArrived.get()
+                // (Counted from `since` where the case began before now: a count taken here, after
+                // the start's own ask had already arrived, waited for an ask that never came, as
+                // "network up" again asks nothing new (C31). PL1: under four test processes the
+                // test thread came here late enough for that, once.)
+                val before = since ?: standIn.nexusArrived.get()
                 client.network(true)
                 until("the check has had its answer") { standIn.nexusArrived.get() > before && client.calling.get() == 0 }
             }
@@ -189,7 +198,7 @@ internal class ComponentHolds(private val broken: Broken, private val standIn: B
             holdLock("its OkHttp scheduler", client.runner)
             coldHeld = true
         } else {
-            stuck(graph)
+            stuck(graph, since = coldSince)
         }
     }
 

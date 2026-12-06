@@ -63,6 +63,8 @@ tag="v$version"
 apk_name="NexusMusic-Android-$version.apk"
 build_tools=/sdk/build-tools/37.0.0
 export NEXUS_SLICE="${NEXUS_SLICE:-release}"
+# What ships is compiled without the shared compile cache (scripts/dx), whatever the caller set.
+export NEXUS_SCCACHE=0
 
 # The one repository the phone updates from (the core's project for the phone, update/Rules.kt):
 # every check and the publish go to it, whatever gh's own default or GH_REPO say.
@@ -167,6 +169,7 @@ elif grep -qx "commit=$commit" "$receipt" && grep -qx "mode=full" "$receipt" \
 else
   suite_said="The receipt $receipt does not show a passed full gate on exactly $commit: the debug suite runs."
 fi
+cache_said="The release build does not use the shared compile cache (NEXUS_SCCACHE=0)."
 debug_tests=(:app:testDebugUnitTest)
 [ -z "$suite_passed" ] || debug_tests=()
 debug_build=()
@@ -184,13 +187,14 @@ build=("${gradle[@]}" "${debug_tests[@]}" :app:testReleaseUnitTest :app:lintDebu
 in_turn=""
 if [ "${#debug_build[@]}" -gt 0 ]; then in_turn="$(printf '%q ' "${debug_build[@]}")|| exit 91"$'\n'; fi
 in_turn+="$(printf '%q ' "${build[@]}")|| exit 92"
-whole=(env NEXUS_SIGN=1 "$turn" bash -c "$in_turn")
+whole=(env NEXUS_SIGN=1 NEXUS_SCCACHE=0 "$turn" bash -c "$in_turn")
 claim=(git push --porcelain "$remote" "$commit:refs/tags/$tag" "--force-with-lease=refs/tags/$tag:")
 publish=(gh release create "$tag" "$out/$apk_name" --repo "$repo" --verify-tag --prerelease --latest=false
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
   echo "All checks passed for $version (versionCode $code) at $commit on $branch (highest published: ${highest:-none})."
   echo "$suite_said"
+  echo "$cache_said"
   echo "Would now, in $checkout at $commit, run in one build turn (NEXUS_SIGN=1 $turn):"
   if [ "${#debug_build[@]}" -gt 0 ]; then
     printf ' %q' "${debug_build[@]}"; echo
@@ -220,6 +224,7 @@ built_from || fail "The build's checkout isn't $commit as committed. Nothing was
 
 # Nothing is published that doesn't build cleanly and pass its tests and lint.
 echo "$suite_said"
+echo "$cache_said"
 rc=0
 (cd "$checkout" && "${whole[@]}") || rc=$?
 case "$rc" in
