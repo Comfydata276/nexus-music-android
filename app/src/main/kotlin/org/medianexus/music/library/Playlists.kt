@@ -121,6 +121,9 @@ class Playlists(
     private val added: org.medianexus.music.store.Added? = null,
     private val clock: () -> Long = System::currentTimeMillis,
     private val prepareDates: (suspend () -> Unit)? = null,
+    /** The person's changes for the yearly recap: pressed as the change is made, recorded only
+     *  once the server has said yes (never a refusal, never an answer nobody knows). */
+    private val recap: org.medianexus.music.nexus.ActionRecorder = org.medianexus.music.nexus.ActionRecorder.NONE,
 ) {
     /** Why a change can't be made now. */
     enum class Unavailable {
@@ -159,7 +162,7 @@ class Playlists(
         data class Create(val name: String, val songs: List<Song>) : Change
     }
 
-    private class Flight(val drawn: Playlist?, val change: Change, val undo: Boolean)
+    private class Flight(val drawn: Playlist?, val change: Change, val undo: Boolean, val press: org.medianexus.music.nexus.ActionPress?)
 
     private val lock = Any()
     private var flights = emptyMap<String, Flight>()
@@ -267,7 +270,7 @@ class Playlists(
         if (!reachable()) return Unavailable.OFFLINE
         if (change !is Change.Create && (drawn == null || !canEdit(drawn))) return Unavailable.NOT_YOURS
         if (byPosition(change) && drawn?.hidesSongs == true) return Unavailable.MISSING_SONGS
-        val flight = Flight(drawn, change, undo)
+        val flight = Flight(drawn, change, undo, recap.press())
         synchronized(lock) {
             if (id in flights) return Unavailable.BUSY
             flights = flights + (id to flight)
@@ -323,10 +326,12 @@ class Playlists(
             }
             writing = true
             var appended = emptyList<Song>()
+            var madeId = ""
             when (change) {
                 is Change.Create -> {
                     val songIds = change.songs.map { it.id }
                     val made = server.createPlaylist(change.name, songIds)
+                    madeId = made.id
                     prepareDates?.invoke()
                     if (made.id.isNotEmpty()) added?.create(made.id, songIds, clock() / 1000)
                 }
@@ -352,6 +357,7 @@ class Playlists(
                 is Change.Order -> server.replacePlaylist(id, change.songs.map { it.id })
             }
             writing = false
+            done(id, now, change, appended, madeId, flight.undo).takeIf { it.isNotEmpty() }?.let { recap.record(flight.press, it) }
             // Yes: the page is what was sent, at once (an add's, as read again).
             when (change) {
                 is Change.Create -> {}
@@ -398,6 +404,40 @@ class Playlists(
                 else -> failed(PlaylistRefused.Outcome.UNCONFIRMED, e)
             }
         }
+    }
+
+    /**
+     * What the server has just said yes to, as the person's actions: the playlist made (and the
+     * songs it was made with), renamed, deleted, the songs added or taken out. A move changes no
+     * song; an Undo puts back what it brings back (the songs a removal took out) and takes out
+     * what it takes away.
+     */
+    private fun done(id: String, now: Playlist?, change: Change, appended: List<Song>, madeId: String, undo: Boolean): List<org.medianexus.music.nexus.RecapAction> {
+        val name = now?.name?.takeIf { it.isNotBlank() }
+        return when (change) {
+            is Change.Create -> if (madeId.isEmpty()) emptyList() else listOf(
+                org.medianexus.music.nexus.RecapAction.Playlist(org.medianexus.music.nexus.RecapAction.Playlist.Change.CREATED, madeId, change.name),
+                org.medianexus.music.nexus.RecapAction.PlaylistSongs(true, madeId, change.name, change.songs.map { it.id }),
+            )
+            is Change.Rename -> listOf(org.medianexus.music.nexus.RecapAction.Playlist(org.medianexus.music.nexus.RecapAction.Playlist.Change.RENAMED, id, change.name, name))
+            Change.Delete -> listOf(org.medianexus.music.nexus.RecapAction.Playlist(org.medianexus.music.nexus.RecapAction.Playlist.Change.DELETED, id, name))
+            is Change.Append -> listOf(org.medianexus.music.nexus.RecapAction.PlaylistSongs(true, id, name, appended.map { it.id }))
+            is Change.Remove -> listOf(org.medianexus.music.nexus.RecapAction.PlaylistSongs(false, id, name, change.rows.mapNotNull { now?.songs?.getOrNull(it)?.id }))
+            is Change.Order -> if (!undo || now == null) emptyList() else {
+                val before = now.songs.map { it.id }
+                val after = change.songs.map { it.id }
+                listOf(
+                    org.medianexus.music.nexus.RecapAction.PlaylistSongs(true, id, name, without(after, before)),
+                    org.medianexus.music.nexus.RecapAction.PlaylistSongs(false, id, name, without(before, after)),
+                )
+            }
+        }.filter { it !is org.medianexus.music.nexus.RecapAction.PlaylistSongs || it.songs.isNotEmpty() }
+    }
+
+    /** `a` less `b`, counting repeats: what `a` holds that `b` doesn't, in `a`'s order. */
+    private fun without(a: List<String>, b: List<String>): List<String> {
+        val left = b.groupingBy { it }.eachCount().toMutableMap()
+        return a.filter { song -> (left[song] ?: 0).let { if (it > 0) { left[song] = it - 1; false } else true } }
     }
 
     /** A read of a playlist: one the server says is gone (70) goes from the phone and Library,

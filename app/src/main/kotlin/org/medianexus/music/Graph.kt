@@ -322,6 +322,7 @@ class Graph(
                 requests = requestsRouter,
                 quality = quality,
                 cacheDatabase = database,
+                recap = recording.actions(signedIn.account.nexusPerson),
             ).also { wiring ->
                 nexus?.let { driver ->
                     wiring.sharing = SharingWiring(driver, recording, queueSaver) {
@@ -568,6 +569,29 @@ class Graph(
         }
     }
 
+    /**
+     * The person turns Offline on or off. For the yearly recap the press is taken now, and the
+     * switch recorded once the setting is on the disk (a setting read at start-up, or changed
+     * by the app itself, is no person's switch and does not come this way).
+     */
+    fun switchOffline(on: Boolean) {
+        if (settings.state.value.offline == on) return
+        val press = offlineActions.press()
+        settings.update { it.copy(offline = on) }
+        if (press != null) scope.launch {
+            if (settings.flush() && settings.state.value.offline == on) {
+                offlineActions.record(press, listOf(org.medianexus.music.nexus.RecapAction.OfflineSwitched(on)))
+            }
+        }
+    }
+
+    /** The current account's actions, for a setting of the app's own (a test puts its own). */
+    internal var offlineActions: org.medianexus.music.nexus.ActionRecorder = object : org.medianexus.music.nexus.ActionRecorder {
+        override fun press() = recording.currentPress()
+        override fun record(press: org.medianexus.music.nexus.ActionPress?, actions: List<org.medianexus.music.nexus.RecapAction>, claim: Boolean) =
+            recording.record(press, actions, claim)
+    }
+
     private fun downloadsFor(context: Context, account: AccountGraph) = org.medianexus.music.downloads.Downloads(
         context = context,
         catalogue = account.catalogue,
@@ -589,6 +613,7 @@ class Graph(
         removeSelectedLyrics = account.lyrics::removeDownloaded,
         refreshListAfter = account.pages::refreshAfter,
     ).also { downloads ->
+        downloads.recap = account.recap
         downloads.reachedFailed = { watch.check() }
         account.lyrics.downloadedChanged = downloads::offlineLyricsChanged
     }

@@ -1053,6 +1053,30 @@ class DownloadsTest {
     }
 
     @Test
+    fun theRecapHasThePersonsRemovalsOfWhatWasDownloadedOnly() {
+        val engine = downloads()
+        val recap = org.medianexus.music.nexus.RecordedActions()
+        engine.recap = recap
+        until("ready") { engine.state.value.settled }
+        val first = listOf(song("s1"), song("s2"), song("s3"))
+        run { engine.download(first, DownloadedList("playlist:p1", "Mix", songs = first.map { it.id })) }
+        until("three") { engine.state.value.downloaded.size == 3 }
+        // Downloading is no removal.
+        assertEquals(emptyList<org.medianexus.music.nexus.RecapAction>(), recap.actions())
+        // The person removes one downloaded song and one never downloaded: one removal.
+        var told: Boolean? = null
+        engine.remove(listOf("s1", "s9")) { told = it }
+        until("removed") { told != null }
+        assertEquals(listOf(org.medianexus.music.nexus.RecapAction.Download(false, "s1")), recap.actions())
+        assertEquals("pressed when asked", 1, recap.presses.size)
+        // And Remove all: what was downloaded then.
+        recap.clear()
+        assertTrue(run { engine.removeAll() })
+        assertEquals(listOf("s2", "s3"), recap.actions().map { (it as org.medianexus.music.nexus.RecapAction.Download).songId }.sorted())
+        assertTrue(recap.actions().all { it is org.medianexus.music.nexus.RecapAction.Download && !it.added })
+    }
+
+    @Test
     fun aDownloadedListFollowsItsPage() {
         val engine = downloads()
         until("ready") { engine.state.value.settled }

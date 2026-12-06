@@ -114,7 +114,7 @@ fun SheetHost(sheet: Sheet, onClose: () -> Unit) {
                     androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(stringResource(R.string.downloads), onClick = { choose { ui.open(Route.Downloads) } })
                         if (manual) {
-                            TextButton(stringResource(R.string.turn_off_offline), primary = true, onClick = { choose { ui.graph.settings.update { it.copy(offline = false) } } })
+                            TextButton(stringResource(R.string.turn_off_offline), primary = true, onClick = { choose { ui.graph.switchOffline(false) } })
                         } else {
                             TextButton(stringResource(R.string.try_again), primary = true, onClick = { choose { ui.waitingForServer(); ui.graph.watch.check() } })
                         }

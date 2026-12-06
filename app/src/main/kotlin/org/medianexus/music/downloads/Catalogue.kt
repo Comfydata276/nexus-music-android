@@ -452,13 +452,24 @@ class Catalogue(
         out
     }
 
+    /** A song downloaded for the first time (not a fresh copy of one already here), once its
+     *  mark is on the disk: the yearly recap's "download completed", as Windows records it. */
+    @Volatile var firstAdded: ((String) -> Unit)? = null
+
     /** Adds a whole download. Only to be called once the file is in place (see the class).
      *  Not if `calledOff` says so, asked in the same step as the mark (under the lock every
      *  removal takes): then nothing is marked, and false is returned. */
     @Throws(IOException::class)
     fun add(entry: Downloaded, calledOff: () -> Boolean = { false }): Boolean {
+        val first = addMarked(entry, calledOff) ?: return false
+        if (first) firstAdded?.invoke(entry.song.id)
+        return true
+    }
+
+    /** Null if called off; otherwise whether the song was not downloaded before. */
+    private fun addMarked(entry: Downloaded, calledOff: () -> Boolean): Boolean? {
         synchronized(lock) {
-            if (calledOff()) return false
+            if (calledOff()) return null
             // The mark, on the disk before it is in memory: one line, synced.
             append(Change(add = entry))
             val id = entry.song.id
@@ -470,7 +481,7 @@ class Catalogue(
             // A copy this one replaces (always under another name: see `SongFetch`): gone
             // only now, the new one marked, and shown, in its place.
             if (before != null && before.file != entry.file) File(dir, before.file).delete()
-            return true
+            return before == null
         }
     }
 

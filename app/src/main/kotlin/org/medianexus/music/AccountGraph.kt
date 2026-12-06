@@ -77,6 +77,8 @@ class AccountWiring(
      *  alone (tests). */
     val quality: org.medianexus.music.playback.StreamQuality? = null,
     val cacheDatabase: androidx.media3.database.DatabaseProvider? = null,
+    /** The person's actions for the yearly recap (likes, playlists, downloads). */
+    val recap: org.medianexus.music.nexus.ActionRecorder = org.medianexus.music.nexus.ActionRecorder.NONE,
 ) {
     internal var sharing: SharingWiring? = null
 }
@@ -104,6 +106,8 @@ class AccountGraph(
     private val suspect: () -> Unit = wiring?.suspect ?: {}
     private val inUse: () -> Boolean = wiring?.inUse ?: { true }
     private val pause: suspend (Long) -> Unit = wiring?.pause ?: { kotlinx.coroutines.delay(it) }
+    /** The person's actions for the yearly recap. */
+    internal val recap: org.medianexus.music.nexus.ActionRecorder = wiring?.recap ?: org.medianexus.music.nexus.ActionRecorder.NONE
 
     /** The account's name in its covers' addresses (see [artworkIdOf]). */
     val artwork: String = org.medianexus.music.store.artworkIdOf(account.dirs.data)
@@ -166,6 +170,7 @@ class AccountGraph(
         // A change that had been held has had its answer, however long after it was made:
         // whoever made it is told, as a change sent straight away tells its maker on return.
         answered = { change, refusal ->
+            if (refusal == null) recordLike(change)
             likes.answered(change, refusal == null)
             freshest.settled(change, refusal == null)
             ratings.answered(change, refusal)
@@ -198,9 +203,18 @@ class AccountGraph(
 
     val likes: Likes = Likes(
         pages, library.liked(),
-        send = { target, id, liked, song -> submit(Pending.Star(target.name.lowercase(), id, liked, at = System.currentTimeMillis(), song = song)) },
+        send = { target, id, liked, song, press -> submit(Pending.Star(target.name.lowercase(), id, liked, at = System.currentTimeMillis(), song = song, recap = press)) },
         scope, held = held.queued,
+        press = recap::press,
     )
+
+    /** A like takes effect once the server has it or it is held on the phone for sending; a
+     *  replay of a held one offers the same press again, and the claim keeps it to one row. */
+    private fun recordLike(change: Pending) {
+        if (change !is Pending.Star) return
+        val target = StarTarget.entries.firstOrNull { it.name.equals(change.kind, ignoreCase = true) } ?: return
+        recap.record(change.recap, listOf(org.medianexus.music.nexus.RecapAction.Like(target.param, change.id, change.starred)), claim = true)
+    }
 
     /** When songs were added to playlists, as far as this phone has seen (Windows'
      *  `playlist-added.json`, the name it has there; kept as `added.json` before): "Date
@@ -230,6 +244,7 @@ class AccountGraph(
         reachable = { reach.value.let { !it.offline && it.sure } }, username = account.username, scope = scope,
         added = added,
         prepareDates = sharingProfile?.let { profile -> profile::open },
+        recap = recap,
     )
 
     /** The newest the app has seen of each song's plays and rating (a song's details). */
@@ -641,7 +656,10 @@ class AccountGraph(
     val keptCovers = org.medianexus.music.store.KeptCovers(keptIndex, covers, scope)
 
     /** What is downloaded: the songs, the lists downloaded whole, the failures. */
-    val catalogue = Catalogue(downloadsDir, note = wiring?.note ?: {})
+    val catalogue = Catalogue(downloadsDir, note = wiring?.note ?: {}).also { catalogue ->
+        // The download's own completion: when it took effect, under this account.
+        catalogue.firstAdded = { id -> recap.record(recap.press(), listOf(org.medianexus.music.nexus.RecapAction.Download(true, id))) }
+    }
 
     /** Which songs play with the server gone. */
     /** The songs the playback service has found this phone can't play as they are, in its
@@ -836,6 +854,7 @@ class AccountGraph(
             throw e
         }
         if (outcome == org.medianexus.music.store.HeldChanges.Outcome.TAKEN) freshest.settled(change, taken = true)
+        recordLike(change)
     }
 
     private suspend fun send(change: Pending) = when (change) {

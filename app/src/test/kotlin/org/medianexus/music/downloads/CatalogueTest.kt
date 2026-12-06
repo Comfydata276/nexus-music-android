@@ -215,6 +215,26 @@ class CatalogueTest {
     }
 
     @Test
+    fun onlyASongsFirstDownloadIsADownloadCompletedForTheRecap() {
+        val dir = folder.newFolder()
+        val catalogue = Catalogue(dir)
+        val completed = mutableListOf<String>()
+        catalogue.firstAdded = { completed += it }
+        assertTrue(catalogue.add(entry(dir, "a")))
+        // A fresh copy of a song already here is not a download completed.
+        File(dir, "a.2.flac").writeBytes(ByteArray(4))
+        assertTrue(catalogue.add(Downloaded(Song(id = "a", title = "A"), "a.2.flac", 4, at = 2, suffix = "flac")))
+        // One called off is nothing.
+        assertFalse(catalogue.add(entry(dir, "b")) { true })
+        // Removed and downloaded again: a new download completed.
+        catalogue.remove(listOf("a"))
+        assertTrue(catalogue.add(entry(dir, "a")))
+        assertEquals(listOf("a", "a"), completed)
+        // Told after the mark is on the disk.
+        assertTrue(Catalogue(dir).has("a"))
+    }
+
+    @Test
     fun aMarkCutShortIsNoMark() {
         val dir = folder.newFolder()
         Catalogue(dir).add(entry(dir, "a"))

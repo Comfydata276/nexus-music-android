@@ -179,6 +179,36 @@ class StartCreditTest {
 
     @Test
     fun aPausedPeerAdoptionCannotClaimThePhonesLaterPlay() {
+        // What the service records, read where it hands the Start over: this account records
+        // under a journal scope of its own, and the Starts are kept here instead of written.
+        val recorded = mutableListOf<org.medianexus.music.nexus.Listening>()
+        val journal = ReflectionHelpers.getField<Any>(app.graph.recording, "journal")
+        val journalScope = org.medianexus.music.nexus.JournalScope(
+            JsonPrimitive("02020202020202020202020202020202"), JsonPrimitive(1), JsonPrimitive(1))
+        val accountGraph = checkNotNull(app.graph.accounts.state.value)
+        ReflectionHelpers.setField(accountGraph, "account", accountGraph.account.copy(nexusPerson = journalScope.person))
+        ReflectionHelpers.setField(journal, "current", journalScope)
+        ReflectionHelpers.setField(service, "listening", ListeningPlayback(SystemClock::elapsedRealtime) { event, _ ->
+            synchronized(recorded) { recorded += event }
+            org.medianexus.music.nexus.EventId(1, recorded.size.toLong())
+        })
+        try {
+            playHereAfterAPausedAdoption()
+            // Media3's word that the sound advanced, as the sink gives it (streams are held here).
+            val entry = checkNotNull(ReflectionHelpers.callInstanceMethod<Long?>(service, "entryOf",
+                ClassParameter.from(androidx.media3.common.MediaItem::class.java, inside.exo.currentMediaItem)))
+            ReflectionHelpers.callInstanceMethod<Any?>(service, "observeSounding", ClassParameter.from(java.lang.Long.TYPE, entry))
+            settle()
+            val starts = synchronized(recorded) { recorded.filterIsInstance<org.medianexus.music.nexus.Listening.Start>() }
+            assertEquals(listOf("a0"), starts.map { it.songId })
+            assertEquals(org.medianexus.music.nexus.PlayBegan.HERE, starts.single().began)
+            assertEquals(org.medianexus.music.nexus.PlayBegan.HERE, starts.single().facts?.began)
+        } finally {
+            ReflectionHelpers.setField(journal, "current", null)
+        }
+    }
+
+    private fun playHereAfterAPausedAdoption() {
         val song = Song(id = "a0", title = "First")
         val before = side.capture()
         val command = LinkSide.PlayerCommand(
@@ -194,7 +224,6 @@ class StartCreditTest {
         settle()
         app.graph.player.playPause(PlayerAim.Here(app.graph.player.queue.value), wasPlaying = false)
         until("the phone's Play started the adopted song") { inside.exo.playWhenReady }
-        assertEquals(null, ReflectionHelpers.getField<Long?>(service, "journalPeerEntry"))
     }
 
     @Test

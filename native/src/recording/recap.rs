@@ -5,7 +5,7 @@ use journal::{Account, Observation, Scope};
 use nexus_core::nexus::events::{
     self, EventId, Kind, Outcome, Placed, Record, Stopped,
     continuation::Continuation,
-    recap::{self, Checkpoint, Credit, LocalTime, RecordingForm, Row, StartFacts},
+    recap::{self, ActionRow, Checkpoint, Credit, LocalTime, RecordingForm, Row, StartFacts},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use std::{
 };
 
 const CHECKPOINT_BYTES: usize = 256;
+const CLAIM_BYTES: usize = 8 * 1024 * 1024;
 const STATE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -38,6 +39,70 @@ enum Action {
     RecapRecent { scope: Scope },
     RecapChange { effect: Change, active: Option<Scope>, now: u64 },
     RecapRead { account: Account, life: u64, from_sequence: u64, max_events: usize, max_bytes: usize },
+    RecapAction { scope: Scope, press: Press, actions: Vec<ActionSpec>, claim: bool, now: u64 },
+}
+
+/// The press an action is recorded under: its id, time and local time, taken
+/// when the person pressed, whatever happened since.
+#[derive(Deserialize)]
+struct Press {
+    id: EventId,
+    at: u64,
+    #[serde(default)]
+    local: LocalTime,
+}
+
+/// What took effect. The rows themselves are built by the shared core.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ActionSpec {
+    Like { target: String, target_id: String, liked: bool },
+    Playlist { change: String, playlist_id: String, #[serde(default)] name: Option<String>, #[serde(default)] previous: Option<String> },
+    PlaylistSongs { change: String, playlist_id: String, #[serde(default)] name: Option<String>, songs: Vec<String> },
+    Download { added: bool, song_id: String },
+    OfflineSwitched { on: bool },
+}
+
+fn action_rows(press: EventId, specs: Vec<ActionSpec>) -> io::Result<Vec<ActionRow>> {
+    let mut rows = Vec::new();
+    for spec in specs {
+        match spec {
+            ActionSpec::Like { target, target_id, liked } => {
+                if let Some(target) = recap::LikeTarget::from_subsonic(&target) {
+                    rows.push(recap::like(press, target, &target_id, liked));
+                }
+            }
+            ActionSpec::Playlist { change, playlist_id, name, previous } => {
+                let change = match change.as_str() {
+                    "created" => recap::PlaylistChange::Created,
+                    "renamed" => recap::PlaylistChange::Renamed,
+                    "deleted" => recap::PlaylistChange::Deleted,
+                    _ => return Err(invalid(())),
+                };
+                rows.push(recap::playlist(press, change, &playlist_id, name.as_deref(), previous.as_deref()));
+            }
+            ActionSpec::PlaylistSongs { change, playlist_id, name, songs } => {
+                let change = match change.as_str() {
+                    "added" => recap::SongsChange::Added,
+                    "removed" => recap::SongsChange::Removed,
+                    _ => return Err(invalid(())),
+                };
+                rows.extend(recap::playlist_songs(press, change, &playlist_id, name.as_deref(), songs.iter().map(String::as_str)));
+            }
+            ActionSpec::Download { added, song_id } => rows.push(recap::download(press, added, &song_id)),
+            ActionSpec::OfflineSwitched { on } => rows.push(recap::offline_switched(press, on)),
+        }
+    }
+    Ok(rows)
+}
+
+/// An action of several rows, kept until every row is in the journal, so a
+/// process that ends part-way finishes it at the next activation.
+#[derive(Serialize, Deserialize)]
+struct Intent {
+    at: u64,
+    local: LocalTime,
+    rows: Vec<(EventId, Value)>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +227,7 @@ struct Lane {
     legacy: Vec<Placed>,
     legacy_play: Continuation,
     open: HashMap<EventId, u64>,
+    claims: Option<HashSet<EventId>>,
 }
 
 impl Lane {
@@ -177,7 +243,13 @@ impl Lane {
                 rows: file.rows, bytes: bytes.len(), complete: file.skipped_lines == 0,
             });
         }
-        let mut kept: Kept = load(&folder.join("settled.json"), STATE_BYTES)?.unwrap_or_default();
+        // Settlements that cannot be read are treated as none: those rows are sent again,
+        // and the server keeps each original id once.
+        let mut kept: Kept = match load(&folder.join("settled.json"), STATE_BYTES) {
+            Ok(kept) => kept.unwrap_or_default(),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Kept::default(),
+            Err(error) => return Err(error),
+        };
         for row in files.values().flat_map(|file| &file.rows) {
             observe_continuation(&mut kept.continuation, row);
         }
@@ -188,7 +260,60 @@ impl Lane {
         let pending = files.values().flat_map(|file| &file.rows).map(Row::sequence)
             .filter(|seq| !kept.settled.contains_key(seq)).collect();
         let ids = files.values().flat_map(|file| &file.rows).map(Row::id).collect();
-        Ok(Self { scope, folder, files, kept, pending, ids, legacy, legacy_play, open })
+        Ok(Self { scope, folder, files, kept, pending, ids, legacy, legacy_play, open, claims: None })
+    }
+
+    /// Likes that can be offered again by a replay are claimed once, durably,
+    /// before their row: a later offer of the same press records nothing.
+    fn claimed(&mut self, id: EventId) -> io::Result<bool> {
+        if self.claims.is_none() {
+            let mut claims = HashSet::new();
+            match read(&self.folder.join("claims"), CLAIM_BYTES) {
+                Ok(bytes) => claims.extend(bytes.split(|byte| *byte == b'\n')
+                    .filter_map(|line| std::str::from_utf8(line).ok().and_then(EventId::from_hex))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            self.claims = Some(claims);
+        }
+        Ok(self.claims.as_ref().is_some_and(|claims| claims.contains(&id)))
+    }
+
+    fn claim(&mut self, id: EventId) -> io::Result<()> {
+        private_directory(&self.folder)?;
+        let path = self.folder.join("claims");
+        let new = !path.exists();
+        let mut file = OpenOptions::new().append(true).create(true).open(&path)?;
+        // Each claim on its own line, even after a torn one.
+        file.write_all(format!("\n{}\n", id.to_hex()).as_bytes())?;
+        file.sync_all()?;
+        if new { File::open(&self.folder)?.sync_all()?; }
+        self.claims.get_or_insert_with(HashSet::new).insert(id);
+        Ok(())
+    }
+
+    fn intent(&self, press: EventId) -> PathBuf {
+        self.folder.join("actions").join(format!("{}.json", press.to_hex()))
+    }
+
+    fn intents(&self) -> io::Result<Vec<(PathBuf, Option<Intent>)>> {
+        let folder = self.folder.join("actions");
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut intents = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                // Written whole by replacement: one that cannot be read held nothing usable.
+                let intent = read(&path, STATE_BYTES).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                intents.push((path, intent));
+            }
+        }
+        intents.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(intents)
     }
 
     fn rows(&self) -> impl DoubleEndedIterator<Item = &Row> {
@@ -275,8 +400,11 @@ impl Lane {
         Ok(())
     }
 
-    fn retain(&mut self, now: u64) -> io::Result<()> {
-        let active = self.files.last_key_value().map(|(first, _)| *first);
+    /// One plan over both journals of this life, oldest first, inside the one cap.
+    /// `appending`: this is the lane rows go to now, so its open tail is kept.
+    fn retain(&mut self, legacy_root: &Path, now: u64, appending: bool) -> io::Result<()> {
+        let active = self.files.last_key_value().map(|(first, _)| *first).filter(|_| appending);
+        let (legacy_firsts, legacy) = journal::retention_segments(legacy_root, &self.scope)?;
         let plan: Vec<_> = self.files.iter().map(|(&first, file)| {
             recap::JournalSegment {
                 oldest_at_ms: file.rows.first().map_or(0, Row::at_ms),
@@ -288,7 +416,16 @@ impl Lane {
                 active: Some(first) == active && file.complete && file.bytes < events::FILE_BYTES - recap::EVENT_LIMIT * 2,
             }
         }).collect();
-        let remove = recap::retention(&[], &plan, self.scope.life, now).recap;
+        let planned = recap::retention(&legacy, &plan, self.scope.life, now);
+        if !planned.legacy.is_empty() || planned.dropped != 0 {
+            let firsts: Vec<_> = planned.legacy.iter().map(|&index| legacy_firsts[index]).collect();
+            journal::remove_for_recap(legacy_root, &self.scope, &firsts, planned.dropped)?;
+            // The removed rows leave the basis; the last play's identity stays with the shipped state.
+            let (rows, play) = journal::recap_basis(legacy_root, &self.scope)?;
+            self.legacy = rows;
+            self.legacy_play = play;
+        }
+        let remove = planned.recap;
         if remove.is_empty() { return Ok(()); }
         // A pruned Start is still resumable. Persist its private continuation
         // and the settlement before deleting the files that held them.
@@ -328,18 +465,31 @@ struct Writer {
     reserved: u64,
     lane: Option<Lane>,
     recovered: HashSet<Scope>,
+    /// Claims this process made whose rows are not all written yet: a retry
+    /// of the same press writes them.
+    claiming: HashSet<EventId>,
 }
 
 impl Writer {
     fn open(legacy: PathBuf) -> io::Result<Self> {
         let root = legacy.with_file_name(recap::JOURNAL_DIRECTORY);
-        let reserved = load(&root.join("sequence.json"), 32)?.unwrap_or(0);
-        Ok(Self { root, legacy, sequence: reserved, reserved, lane: None, recovered: HashSet::new() })
+        // A reservation that cannot be read is rebuilt from the rows on disk.
+        let reserved = match load(&root.join("sequence.json"), 32) {
+            Ok(reserved) => reserved.unwrap_or(0),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let high = high_sequence(&root)?;
+                keep(&root.join("sequence.json"), &high)?;
+                high
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self { root, legacy, sequence: reserved, reserved, lane: None, recovered: HashSet::new(), claiming: HashSet::new() })
     }
 
+    /// The shipped journal reserves every number, as on Windows: an older app put back
+    /// over this data continues above them (rule 6).
     fn next_sequence(&mut self) -> io::Result<u64> {
-        let legacy = journal::reserved(&self.legacy)?;
-        let sequence = recap::next_journal_sequence(Some(legacy), Some(self.sequence)).ok_or_else(|| invalid(()))?;
+        let sequence = journal::take_sequence(&self.legacy, self.sequence)?;
         if sequence > self.reserved {
             let reserved = sequence.saturating_add(63);
             keep(&self.root.join("sequence.json"), &reserved)?;
@@ -363,6 +513,14 @@ impl Writer {
     }
 
     fn append_row(&mut self, scope: &Scope, row: Row) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(left) = FAIL_APPENDS_AFTER.get() {
+            if left == 0 {
+                self.lane = None;
+                return Err(io::Error::other("the test stopped this append"));
+            }
+            FAIL_APPENDS_AFTER.set(Some(left - 1));
+        }
         let legacy = self.legacy.clone();
         let result = self.lane(scope, false)?.append(&legacy, row);
         if result.is_err() { self.lane = None; }
@@ -395,12 +553,96 @@ impl Writer {
         journal::remove(&lane.position())
     }
 
+    /// Rows already in the journal keep their place; the rest are placed now
+    /// with the press's time and local time, in order.
+    fn write_rows(&mut self, scope: &Scope, at: u64, local: &LocalTime, rows: impl IntoIterator<Item = (EventId, Value)>) -> io::Result<()> {
+        for (id, event) in rows {
+            if self.lane(scope, false)?.ids.contains(&id) { continue; }
+            let row = recap::action_row(id, self.next_sequence()?, at, local, &event).map_err(invalid)?;
+            self.append_row(scope, row)?;
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, scope: &Scope, press: Press, specs: Vec<ActionSpec>, claim: bool, now: u64) -> io::Result<()> {
+        let rows = action_rows(press.id, specs)?;
+        if rows.is_empty() { return Ok(()); }
+        if claim && !self.claiming.contains(&press.id) {
+            let lane = self.lane(scope, false)?;
+            if lane.claimed(press.id)? { return Ok(()); }
+            lane.claim(press.id)?;
+            self.claiming.insert(press.id);
+        }
+        let several = rows.len() > 1;
+        if several {
+            let intent = Intent { at: press.at, local: press.local.clone(), rows: rows.iter().map(|row| (row.id, row.event.clone())).collect() };
+            keep(&self.lane(scope, false)?.intent(press.id), &intent)?;
+        }
+        self.write_rows(scope, press.at, &press.local, rows.into_iter().map(|row| (row.id, row.event)))?;
+        if several { journal::remove(&self.lane(scope, false)?.intent(press.id))?; }
+        self.claiming.remove(&press.id);
+        self.retain(scope, now, true)
+    }
+
+    fn retain(&mut self, scope: &Scope, now: u64, appending: bool) -> io::Result<()> {
+        let legacy = self.legacy.clone();
+        self.lane(scope, false)?.retain(&legacy, now, appending)
+    }
+
+    /// The lives and lanes of other accounts on this phone: a retired life goes, and a lane
+    /// nothing is appended to is planned with its own shipped files (settled rows past their
+    /// time, or the cap). The writer's current lane is untouched.
+    fn sweep(&mut self, active: &Scope, now: u64) -> io::Result<()> {
+        let backends = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut lanes = Vec::new();
+        for backend in backends {
+            let backend = backend?;
+            if !backend.file_type()?.is_dir() { continue; }
+            let Some(backend_id) = backend.file_name().to_str().map(str::to_owned) else { continue };
+            for account in fs::read_dir(backend.path())? {
+                let account = account?;
+                let Some(number) = account.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok()) else { continue };
+                if !account.file_type()?.is_dir() { continue; }
+                let Ok(owner) = serde_json::from_value::<Account>(json!({"backend_id": backend_id, "account": number})) else { continue };
+                let life = high_water(&account.path())?.max(
+                    fs::read_dir(account.path())?.filter_map(Result::ok)
+                        .filter_map(|dir| dir.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok())).max().unwrap_or(0));
+                lanes.push(Scope { account: owner, life });
+            }
+        }
+        for scope in lanes {
+            if scope.account == active.account { continue; }
+            self.retire(&scope.account, scope.life)?;
+            if scope == *active || !scope.folder(&self.root)?.exists() { continue; }
+            let mut lane = Lane::scan(&self.legacy, scope.folder(&self.root)?, scope.clone())?;
+            lane.retain(&self.legacy, now, false)?;
+        }
+        Ok(())
+    }
+
+    /// Finish actions of several rows that an earlier process left part-way.
+    fn finish_intents(&mut self, scope: &Scope) -> io::Result<()> {
+        for (path, intent) in self.lane(scope, false)?.intents()? {
+            if let Some(intent) = intent {
+                self.write_rows(scope, intent.at, &intent.local, intent.rows)?;
+            }
+            journal::remove(&path)?;
+        }
+        Ok(())
+    }
+
     fn activate(&mut self, scope: &Scope, now: u64, local: LocalTime) -> io::Result<Value> {
+        self.retire(&scope.account, scope.life)?;
         self.lane(scope, true)?;
         self.recover(scope, now, &local)?;
-        let lane = self.lane(scope, false)?;
-        lane.retain(now)?;
-        Ok(json!({"switched": true, "waiting": lane.waiting()}))
+        self.finish_intents(scope)?;
+        self.retain(scope, now, true)?;
+        self.sweep(scope, now)?;
+        Ok(json!({"switched": true, "waiting": self.lane(scope, false)?.waiting()}))
     }
 
     fn observe(&mut self, captured: Capture) -> io::Result<()> {
@@ -436,6 +678,35 @@ impl Writer {
         self.append_row(&scope, row)
     }
 
+    /// Lives before this one were erased on purpose: their rows go, and a late
+    /// row of theirs finds the high-water mark and records nothing.
+    fn retire(&mut self, account: &Account, life: u64) -> io::Result<()> {
+        let folder = self.root.join(account.key()?);
+        if !folder.exists() { return Ok(()); }
+        let high = high_water(&folder)?;
+        if high > life { return Ok(()); }
+        let mut older = false;
+        for dir in fs::read_dir(&folder)? {
+            let dir = dir?;
+            let from = dir.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok());
+            older |= from.is_some_and(|old| old < life) && dir.file_type()?.is_dir();
+        }
+        if high == life && !older { return Ok(()); }
+        keep(&folder.join("life.json"), &life)?;
+        for dir in fs::read_dir(&folder)? {
+            let dir = dir?;
+            let from = dir.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok());
+            if from.is_some_and(|old| old < life) && dir.file_type()?.is_dir() {
+                fs::remove_dir_all(dir.path())?;
+            }
+        }
+        File::open(&folder)?.sync_all()?;
+        if self.lane.as_ref().is_some_and(|lane| lane.scope.account == *account && lane.scope.life < life) {
+            self.lane = None;
+        }
+        Ok(())
+    }
+
     fn change(&mut self, effect: Change, now: u64) -> io::Result<()> {
         match effect {
             Change::Taken { account, life, ids, at_ms } => {
@@ -446,24 +717,7 @@ impl Writer {
                 let scope = Scope { account, life };
                 if self.switch(&scope, false)? { self.lane(&scope, false)?.settle(ids, Outcome::Refused, now)?; }
             }
-            Change::LifeMoved { account, life } => {
-                let folder = self.root.join(account.key()?);
-                if !folder.exists() { return Ok(()); }
-                let high: u64 = load(&folder.join("life.json"), 32)?.unwrap_or(0);
-                if high > life { return Ok(()); }
-                keep(&folder.join("life.json"), &life)?;
-                for dir in fs::read_dir(&folder)? {
-                    let dir = dir?;
-                    let from = dir.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok());
-                    if from.is_some_and(|old| old < life) && dir.file_type()?.is_dir() {
-                        fs::remove_dir_all(dir.path())?;
-                    }
-                }
-                File::open(&folder)?.sync_all()?;
-                if self.lane.as_ref().is_some_and(|lane| lane.scope.account == account && lane.scope.life < life) {
-                    self.lane = None;
-                }
-            }
+            Change::LifeMoved { account, life } => self.retire(&account, life)?,
             Change::ResendAll { backend_id } => {
                 let folder = self.root.join(Account { backend_id, account: 1 }.key()?).parent()
                     .ok_or_else(|| invalid(()))?.to_owned();
@@ -503,13 +757,46 @@ impl Writer {
     }
 }
 
+/// The newest life this account has recorded under. A `life.json` that cannot
+/// be read is rebuilt from the life folders present: the newest folder is the
+/// current life, and older ones are retired.
+fn high_water(account: &Path) -> io::Result<u64> {
+    match load::<u64>(&account.join("life.json"), 32) {
+        Ok(high) => Ok(high.unwrap_or(0)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let mut high = 0;
+            for dir in fs::read_dir(account)? {
+                let dir = dir?;
+                if let Some(life) = dir.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok())
+                    && dir.file_type()?.is_dir()
+                {
+                    high = high.max(life);
+                }
+            }
+            keep(&account.join("life.json"), &high)?;
+            Ok(high)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn choose_form(root: &Path, scope: &Scope, confirmed: bool) -> io::Result<bool> {
     let account = root.join(scope.account.key()?);
-    let high: u64 = load(&account.join("life.json"), 32)?.unwrap_or(0);
+    let high = if account.exists() { high_water(&account)? } else { 0 };
     if high > scope.life { return Ok(false); }
     let folder = scope.folder(root)?;
     let path = folder.join("switch.json");
-    let mut kept = load(&path, 128)?;
+    // Only an accepted notice for this very life writes this file, in this life's own
+    // folder: one present but unreadable still says the switch was made. It is rewritten.
+    let mut kept = match load(&path, 128) {
+        Ok(kept) => kept,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let switch = recap::Switch { life: scope.life };
+            keep(&path, &switch)?;
+            Some(switch)
+        }
+        Err(error) => return Err(error),
+    };
     if kept.is_none() {
         let witness = journal::segment_numbers(&folder, "events")?.into_iter().rev().any(|first| {
             read(&folder.join(format!("{first}.events")), events::FILE_BYTES).ok()
@@ -526,6 +813,30 @@ fn choose_form(root: &Path, scope: &Scope, confirmed: bool) -> io::Result<bool> 
             Ok(true)
         }
     }
+}
+
+/// The highest sequence of any recap row kept on this phone.
+fn high_sequence(root: &Path) -> io::Result<u64> {
+    let mut high = 0;
+    let Ok(backends) = fs::read_dir(root) else { return Ok(0) };
+    for backend in backends.filter_map(Result::ok) {
+        let Ok(accounts) = fs::read_dir(backend.path()) else { continue };
+        for account in accounts.filter_map(Result::ok) {
+            let Ok(lives) = fs::read_dir(account.path()) else { continue };
+            for life in lives.filter_map(Result::ok) {
+                // (Beside the life folders: the account's `life.json`.)
+                if !life.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+                for first in journal::segment_numbers(&life.path(), "events")? {
+                    high = high.max(first);
+                    let Ok(bytes) = read(&life.path().join(format!("{first}.events")), events::FILE_BYTES) else { continue };
+                    if let Ok(file) = recap::read_journal(&bytes) {
+                        high = high.max(file.rows.iter().map(Row::sequence).max().unwrap_or(0));
+                    }
+                }
+            }
+        }
+    }
+    Ok(high)
 }
 
 fn observe_continuation(state: &mut Continuation, row: &Row) {
@@ -550,6 +861,12 @@ fn encode(placed: Placed, local: &LocalTime, why: Option<Stopped>) -> io::Result
 }
 
 thread_local! { static WRITERS: RefCell<HashMap<PathBuf, Writer>> = RefCell::new(HashMap::new()); }
+
+#[cfg(test)]
+thread_local! {
+    /// Appends left before the next one fails, as a full phone or a cut process would.
+    pub(super) static FAIL_APPENDS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 pub(super) fn call(request: Request) -> io::Result<Value> {
     let Request { root, action } = request;
@@ -580,9 +897,8 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
                     changed |= !matches!(record.data, Observation::Position { .. });
                     writer.observe(record)?;
                 }
-                let lane = writer.lane(&scope, false)?;
-                if changed { lane.retain(now)?; }
-                Ok(lane.waiting())
+                if changed { writer.retain(&scope, now, true)?; }
+                Ok(writer.lane(&scope, false)?.waiting())
             }
             Action::RecapContinuation { scope, song_id } => {
                 if !writer.switch(&scope, false)? { return Ok(Value::Null); }
@@ -597,12 +913,17 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
             Action::RecapChange { effect, active, now } => {
                 writer.change(effect, now)?;
                 if let Some(scope) = active.filter(|scope| writer.switch(scope, false).unwrap_or(false)) {
-                    let lane = writer.lane(&scope, false)?;
-                    lane.retain(now)?;
-                    Ok(lane.waiting())
+                    writer.retain(&scope, now, true)?;
+                    Ok(writer.lane(&scope, false)?.waiting())
                 } else {
                     Ok(Value::Null)
                 }
+            }
+            Action::RecapAction { scope, press, actions, claim, now } => {
+                // The switch was decided at the press. A life retired since records nothing.
+                if !writer.switch(&scope, false)? { return Ok(Value::Null); }
+                writer.action(&scope, press, actions, claim, now)?;
+                Ok(writer.lane(&scope, false)?.waiting())
             }
             Action::RecapRead { account, life, from_sequence, max_events, max_bytes } => {
                 let scope = Scope { account, life };

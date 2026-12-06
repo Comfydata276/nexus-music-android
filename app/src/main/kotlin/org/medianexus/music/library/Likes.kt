@@ -58,11 +58,13 @@ class Likes(
     private val spec: PageSpec<Found>,
     /** Sends a like or unlike; `song` is the song liked, as shown (null for an album or an
      *  unlike), kept with the change while it is held. */
-    private val send: suspend (target: StarTarget, id: String, liked: Boolean, song: Song?) -> Unit,
+    private val send: suspend (target: StarTarget, id: String, liked: Boolean, song: Song?, press: org.medianexus.music.nexus.ActionPress?) -> Unit,
     private val scope: CoroutineScope,
     private val clock: () -> Long = System::currentTimeMillis,
     /** The account's changes still waiting to be sent to the server, oldest first. */
     private val held: StateFlow<List<Pending>> = MutableStateFlow(emptyList()),
+    /** The press of a like for the yearly recap, taken on the tap (null where none is kept). */
+    private val press: () -> org.medianexus.music.nexus.ActionPress? = { null },
 ) {
     private data class Item(val target: StarTarget, val id: String)
 
@@ -284,11 +286,13 @@ class Likes(
             publish()
             turns.getOrPut(item) { Mutex() }
         }
+        // The press is the tap's, whenever the change reaches its turn.
+        val pressed = press()
         // Started here and now, so the turns are taken in the order the changes were made.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             turn.withLock {
                 val error = try {
-                    send(item.target, item.id, liked, if (liked) song else null)
+                    send(item.target, item.id, liked, if (liked) song else null, pressed)
                     null
                 } catch (e: ApiError) {
                     e

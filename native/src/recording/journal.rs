@@ -242,6 +242,8 @@ struct Writer {
     uncertain: HashSet<PathBuf>,
     recovered: HashSet<Scope>,
     unwritten: u64,
+    /// Lives whose retention the recap writer plans, over both journals at once.
+    recap_owned: HashSet<Scope>,
 }
 
 impl Writer {
@@ -249,7 +251,7 @@ impl Writer {
         private_directory(&root)?;
         let state = load(&root)?;
         let through = state.reserved;
-        let mut writer = Self { root, state, through, catalogs: HashMap::new(), uncertain: HashSet::new(), recovered: HashSet::new(), unwritten: 0 };
+        let mut writer = Self { root, state, through, catalogs: HashMap::new(), uncertain: HashSet::new(), recovered: HashSet::new(), unwritten: 0, recap_owned: HashSet::new() };
         writer.repair()?;
         Ok(writer)
     }
@@ -505,18 +507,34 @@ impl Writer {
         replace_file(&path, &serde_json::to_vec(&position).map_err(invalid)?)
     }
 
-    fn prune(&mut self, scope: &Scope, now: u64) -> io::Result<()> {
+    fn kept_files(&mut self, scope: &Scope) -> io::Result<Vec<(u64, u64, events::KeptFile)>> {
         self.catalog(scope)?;
         let key = scope.account.key()?;
         let account = &self.state.accounts[&key];
-        let catalog = &self.catalogs[scope];
-        let files: Vec<_> = catalog.segments.values().map(|segment| {
+        Ok(self.catalogs[scope].segments.iter().map(|(&first, segment)| {
             let pending = segment.events.iter().filter(|e| waiting(account, e)).count() as u64;
             let final_at_ms = segment.events.iter().filter_map(|e| account.settled.get(&e.sequence()).map(|s| s.at)).max();
-            events::KeptFile { life: scope.life, bytes: segment.bytes as u64, events: segment.events.len() as u64, pending, final_at_ms }
-        }).collect();
+            let oldest = segment.events.first().map_or(0, |e| e.record().at_ms());
+            (first, oldest, events::KeptFile { life: scope.life, bytes: segment.bytes as u64, events: segment.events.len() as u64, pending, final_at_ms })
+        }).collect())
+    }
+
+    fn prune(&mut self, scope: &Scope, now: u64) -> io::Result<()> {
+        // Once recap records this life, one plan covers both journals (`recap::retention`).
+        if self.recap_owned.contains(scope) { return Ok(()); }
+        let files: Vec<_> = self.kept_files(scope)?.into_iter().map(|(_, _, file)| file).collect();
         let plan = events::remove_files(&files, scope.life, now);
-        if plan.remove.is_empty() { return Ok(()); }
+        self.remove_segments(scope, plan.remove, plan.dropped)
+    }
+
+    /// Removes these segments (indices in order of their first sequence), keeping the
+    /// identity of the last play and counting `dropped` unsent events.
+    fn remove_segments(&mut self, scope: &Scope, remove: Vec<usize>, dropped: u64) -> io::Result<()> {
+        if remove.is_empty() && dropped == 0 { return Ok(()); }
+        self.catalog(scope)?;
+        let key = scope.account.key()?;
+        let catalog = &self.catalogs[scope];
+        let plan = events::RemoveFiles { remove, dropped };
         let mut state = self.state.clone();
         let account = state.accounts.get_mut(&key).unwrap();
         for event in catalog.segments.values().flat_map(|segment| &segment.events) {
@@ -747,12 +765,49 @@ fn with_writer<T>(root: &Path, operation: impl FnOnce(&mut Writer) -> io::Result
     })
 }
 
-pub(super) fn reserved(root: &Path) -> io::Result<u64> {
-    with_writer(root, |writer| Ok(writer.state.reserved))
-}
-
 pub(super) fn recovered(root: &Path, scope: &Scope) -> io::Result<bool> {
     with_writer(root, |writer| Ok(writer.recovered.contains(scope)))
+}
+
+/// Allocate the next number for a recap row from the shipped journal's own
+/// reservation, so an older app put back over this data continues above every
+/// number either journal has used. `recap` is the highest the recap journal has seen.
+pub(super) fn take_sequence(root: &Path, recap: u64) -> io::Result<u64> {
+    with_writer(root, |writer| {
+        let sequence = events::next_sequence(writer.through.max(recap)).ok_or_else(|| invalid(()))?;
+        if sequence > writer.state.reserved {
+            let mut state = writer.state.clone();
+            state.reserved = sequence.saturating_add(63);
+            writer.commit(state)?;
+        }
+        writer.through = sequence;
+        Ok(sequence)
+    })
+}
+
+/// The shipped journal's files of this life, for the one retention plan over
+/// both journals: their first sequences and their summaries, oldest first.
+pub(super) fn retention_segments(root: &Path, scope: &Scope) -> io::Result<(Vec<u64>, Vec<events::recap::JournalSegment>)> {
+    with_writer(root, |writer| {
+        let key = scope.account.key()?;
+        if writer.state.accounts.get(&key).is_none_or(|a| a.life != scope.life) { return Ok((Vec::new(), Vec::new())); }
+        // A life the recap writer owns is never appended to by the shipped writer here.
+        Ok(writer.kept_files(scope)?.into_iter().map(|(first, oldest, file)| {
+            (first, events::recap::JournalSegment { oldest_at_ms: oldest, file, active: false })
+        }).unzip())
+    })
+}
+
+/// Apply the shipped journal's part of that plan.
+pub(super) fn remove_for_recap(root: &Path, scope: &Scope, firsts: &[u64], dropped: u64) -> io::Result<()> {
+    with_writer(root, |writer| {
+        let key = scope.account.key()?;
+        if writer.state.accounts.get(&key).is_none_or(|a| a.life != scope.life) { return Ok(()); }
+        writer.catalog(scope)?;
+        let indices = writer.catalogs[scope].segments.keys().enumerate()
+            .filter(|(_, first)| firsts.contains(first)).map(|(index, _)| index).collect();
+        writer.remove_segments(scope, indices, dropped)
+    })
 }
 
 /// Use only retained, committed legacy rows. Preserve the identity of the
@@ -850,6 +905,7 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
                 // summary without independently recovering a second Stop.
                 if writer.set_life(&scope)? {
                     writer.recovered.insert(scope.clone());
+                    writer.recap_owned.insert(scope.clone());
                 }
                 Ok(writer.summary(Some(scope), 0))
             }

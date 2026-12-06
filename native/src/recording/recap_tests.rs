@@ -170,6 +170,42 @@ fn restart_after_mid_song_acceptance_only_recovers_the_prior_process() {
     assert_eq!(written[1]["event"]["kind"], "start");
 }
 
+/// The shipped writer's recovery pass stands in for the recap one only when it ran in
+/// this process, which happens only for a life not yet switched when this process
+/// reached it. A life with a recap play in it is switched (its rows are the witness), so
+/// an earlier process's recap play is never skipped, with or without its switch file.
+#[test]
+fn an_earlier_process_recap_play_is_never_skipped_by_the_legacy_short_cut() {
+    for switch_kept in [true, false] {
+        let root = TestRoot::new();
+        std::thread::scope(|worker| {
+            worker.spawn(|| {
+                form(&root, 1, true, false);
+                append(&root, vec![start()]);
+            }).join().unwrap();
+        });
+        if !switch_kept { fs::remove_file(directory(&root, 1).join("switch.json")).unwrap(); }
+        // The next process, in the app's order: the recap journal decides first; the shipped
+        // journal is activated after it, or on its own when the life is not switched, and an
+        // Accept then switches it mid-song.
+        std::thread::scope(|worker| {
+            worker.spawn(|| {
+                let switched = form(&root, 1, false, true)["switched"] == true;
+                if switched {
+                    legacy(&root, json!({"legacy_after_recap": {"scope": scope(1)}}));
+                } else {
+                    legacy(&root, json!({"activate": {"scope": scope(1), "now": NOW + 100}}));
+                    form(&root, 1, true, true);
+                }
+            }).join().unwrap();
+        });
+        let written = rows(&root);
+        assert_eq!(written.len(), 2, "switch kept: {switch_kept}");
+        assert_eq!(written[1]["event"]["kind"], "stop", "switch kept: {switch_kept}");
+        assert_eq!(written[1]["event"]["start"], START);
+    }
+}
+
 #[test]
 fn torn_journal_segments_do_not_block_recap_in_either_activation_order() {
     for legacy_first in [false, true] {
@@ -182,7 +218,14 @@ fn torn_journal_segments_do_not_block_recap_in_either_activation_order() {
         fs::write(&torn, b"{\"format\":").unwrap();
         if legacy_first { legacy(&root, json!({"activate": {"scope": scope(1), "now": NOW + 100}})); }
         form(&root, 1, true, true);
-        if !legacy_first { assert!(torn.is_file(), "Recap must leave the repair to the legacy writer"); }
+        if !legacy_first {
+            // Recap's recovery reads around the torn file and never repairs it. The plan over
+            // both journals then reads the shipped files through the shipped writer, whose own
+            // rule repairs it, as its summary after `legacy_after_recap` did before: once.
+            assert!(!torn.is_file());
+            let state: Value = serde_json::from_slice(&fs::read(root.0.join("nexus-listening").join("state.json")).unwrap()).unwrap();
+            assert_eq!(state["loss"]["line_full"], 1);
+        }
         let recap_torn = directory(&root, 1).join("501.events");
         fs::write(&recap_torn, b"{\"format\":").unwrap();
         form(&root, 1, false, true);

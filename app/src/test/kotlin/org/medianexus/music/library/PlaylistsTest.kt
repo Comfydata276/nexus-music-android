@@ -26,6 +26,8 @@ import org.medianexus.music.library.PlaylistRefused.Outcome
 import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.RecapAction
+import org.medianexus.music.nexus.RecordedActions
 import org.medianexus.music.store.PageCache
 import org.medianexus.music.store.PageSpec
 
@@ -147,6 +149,7 @@ class PlaylistsTest {
     @Volatile private var reachable = true
     private lateinit var pages: PageCache
     private lateinit var playlists: Playlists
+    private val recap = RecordedActions()
 
     private fun listSpec() = PageSpec("playlists", ListSerializer(Playlist.serializer())) {
         synchronized(server.lists) { server.lists.map { (id, songs) -> Playlist(id = id, name = server.names[id] ?: "Mix", owner = "tester", songCount = songs.size) } }
@@ -156,7 +159,7 @@ class PlaylistsTest {
     @Before
     fun start() {
         pages = PageCache(folder.newFolder("pages"), scope, Dispatchers.IO)
-        playlists = Playlists(server, pages, ::listSpec, ::spec, reachable = { reachable }, username = "tester", scope = scope)
+        playlists = Playlists(server, pages, ::listSpec, ::spec, reachable = { reachable }, username = "tester", scope = scope, recap = recap)
         server.elsewhere("p1", "a b c d e")
     }
 
@@ -194,6 +197,97 @@ class PlaylistsTest {
 
     /** Every request that changes a playlist, so far. */
     private fun writes() = server.asked.count { !it.startsWith("get ") }
+
+    // ---- P69: the person's changes for the yearly recap -----------------------------------------
+
+    @Test
+    fun eachChangeTheServerTookIsRecordedOnceUnderItsOwnPressAndAMoveIsNot() = runBlocking<Unit> {
+        var page = opened()
+        assertTrue(null != undoable { playlists.remove(page, listOf(1, 3), it) })
+        page = pages.kept(spec("p1"))!!
+        assertTrue(null != undoable { playlists.move(page, 2, 0, it) })
+        page = pages.kept(spec("p1"))!!
+        assertTrue(adding { playlists.add(page, songs("y z"), done = it) } is Adding.Added)
+        page = pages.kept(spec("p1"))!!
+        assertTrue(made { playlists.rename(page, "Road trip", it) })
+        page = pages.kept(spec("p1"))!!
+        assertTrue(made { playlists.delete(page, it) })
+        assertTrue(made { playlists.create("Night", songs("q r q"), it) })
+        val made = server.lists.keys.single()
+        assertEquals(listOf(
+            RecapAction.PlaylistSongs(false, "p1", "Mix", listOf("b", "d")),
+            RecapAction.PlaylistSongs(true, "p1", "Mix", listOf("y", "z")),
+            RecapAction.Playlist(RecapAction.Playlist.Change.RENAMED, "p1", "Road trip", "Mix"),
+            RecapAction.Playlist(RecapAction.Playlist.Change.DELETED, "p1", "Road trip"),
+            RecapAction.Playlist(RecapAction.Playlist.Change.CREATED, made, "Night"),
+            RecapAction.PlaylistSongs(true, made, "Night", listOf("q", "r", "q")),
+        ), recap.actions())
+        // One record per change, each under the press of its own change (the move's went unused).
+        val presses = recap.records.map { it.press!!.id }
+        assertEquals(5, presses.size)
+        assertEquals(presses.distinct(), presses)
+        assertEquals(6, recap.presses.size)
+    }
+
+    @Test
+    fun aChangeRefusedOrWhoseAnswerWasLostRecordsNothing() = runBlocking<Unit> {
+        for (trouble in listOf(Trouble.REFUSE, Trouble.LOSE_ANSWER)) {
+            for (case in listOf("remove", "add", "rename", "delete", "create")) {
+                server.elsewhere("p1", "a b c d e")
+                server.names["p1"] = "Mix"
+                val page = opened()
+                server.trouble[case] = trouble
+                when (case) {
+                    "remove" -> undoable { playlists.remove(page, listOf(0), it) }
+                    "add" -> adding { playlists.add(page, songs("z"), done = it) }
+                    "rename" -> made { playlists.rename(page, "Road trip", it) }
+                    "delete" -> made { playlists.delete(page, it) }
+                    else -> made { playlists.create("Night", songs("q"), it) }
+                }
+                assertEquals("$trouble $case", emptyList<RecapAction>(), recap.actions())
+                server.lists.keys.filter { it != "p1" }.forEach { server.lists.remove(it) }
+            }
+        }
+    }
+
+    @Test
+    fun theChangeIsPressedWhenMadeAndRecordedWhenTheServerSaysYes() = runBlocking<Unit> {
+        val page = opened()
+        val (reached, open) = server.hold("rename")
+        val done = CompletableDeferred<Boolean>()
+        assertNull(playlists.rename(page, "Road trip") { done.complete(it) })
+        assertEquals(1, recap.presses.size)
+        withTimeout(10_000) { reached.await() }
+        assertEquals(emptyList<RecapAction>(), recap.actions())
+        open.complete(Unit)
+        assertTrue(withTimeout(10_000) { done.await() })
+        assertEquals(recap.presses.single(), recap.records.single().press)
+    }
+
+    @Test
+    fun anUndoRecordsWhatItPutsBackAndAnUndoneMoveNothing() = runBlocking<Unit> {
+        var page = opened()
+        val removed = undoable { playlists.remove(page, listOf(1), it) }!!
+        recap.clear()
+        assertTrue(made { playlists.undo(removed, it) })
+        assertEquals("a b c d e", server.now("p1"))
+        assertEquals(listOf(RecapAction.PlaylistSongs(true, "p1", "Mix", listOf("b"))), recap.actions())
+        page = pages.kept(spec("p1"))!!
+        val moved = undoable { playlists.move(page, 0, 3, it) }!!
+        recap.clear()
+        assertTrue(made { playlists.undo(moved, it) })
+        assertEquals("a b c d e", server.now("p1"))
+        assertEquals(emptyList<RecapAction>(), recap.actions())
+    }
+
+    @Test
+    fun beforeTheAccountRecordsTheRecapNothingIsPressedOrRecorded() = runBlocking<Unit> {
+        val off = RecordedActions(recording = false)
+        playlists = Playlists(server, pages, ::listSpec, ::spec, reachable = { reachable }, username = "tester", scope = scope, recap = off)
+        val page = opened()
+        assertTrue(made { playlists.rename(page, "Road trip", it) })
+        assertEquals(emptyList<RecapAction>(), off.actions())
+    }
 
     // ---- A1: on the playlist exactly as it was drawn, or not at all ---------------------------
 

@@ -37,6 +37,9 @@ sealed interface Pending {
         val starred: Boolean,
         val at: Long = 0,
         val song: org.medianexus.music.net.Song? = null,
+        /** The press, for the yearly recap: its replay records nothing new (an older app
+         *  reading the file leaves it be). */
+        val recap: org.medianexus.music.nexus.ActionPress? = null,
     ) : Pending
 
     @Serializable @SerialName("rating")

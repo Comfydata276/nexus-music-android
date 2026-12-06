@@ -752,6 +752,7 @@ class Downloads(
         val wasRegistered = registeredAtConfirmation || catalogue.state.value.collections.any { it.key == key }
         if (startupWithdrawalUnderway()) return Toggled.RemovalPending
         if (cancelOnly) return changeGroup(key, shown, true, membersCaptured)
+        val removal = personRemoval(if (membersCaptured) shown else membersOf(key, shown))
         return removals.withLock {
             requireOpen()
             removingGroup = key
@@ -761,6 +762,7 @@ class Downloads(
             } finally {
                 removingGroup = null
                 publish()
+                removal.done()
             }
         }
     }
@@ -1005,14 +1007,38 @@ class Downloads(
     fun remove(ids: Collection<String>, told: (Boolean) -> Unit = {}) = onMain {
         if (closing) return@onMain
         val asked = ids.toSet()
+        val removal = personRemoval(asked)
         scope.launch(Dispatchers.Main.immediate) {
             val done = !startupWithdrawalUnderway() && removals.withLock {
                 asking.withLock {
                     readyToChange() && drop(asked) == Catalogue.SelectedResult.DONE
                 }
             }
+            removal.done()
             told(done)
         }
+    }
+
+    /** The person's actions for the yearly recap. */
+    @Volatile var recap: org.medianexus.music.nexus.ActionRecorder = org.medianexus.music.nexus.ActionRecorder.NONE
+
+    /**
+     * A removal the person asked for, for the yearly recap: pressed when asked, and recorded
+     * when done, as the songs that were downloaded then and are not now. (A list kept in step
+     * with the server, a fresh copy, or the phone's own tidying is no person's removal and
+     * comes through none of the ways that make one of these.)
+     */
+    private inner class PersonRemoval(private val press: org.medianexus.music.nexus.ActionPress?, private val had: List<String>) {
+        fun done() {
+            if (press == null) return
+            val gone = had.filterNot(catalogue::has)
+            recap.record(press, gone.map { org.medianexus.music.nexus.RecapAction.Download(false, it) })
+        }
+    }
+
+    private fun personRemoval(ids: Collection<String>): PersonRemoval {
+        val press = recap.press()
+        return PersonRemoval(press, if (press == null) emptyList() else ids.filter(catalogue::has))
     }
 
     // Only selected live rows go through Media3. Bounded batches leave room for unrelated
@@ -1355,7 +1381,12 @@ class Downloads(
      * Removes what was kept or queued when pressed. While writers wind down, another
      * request can keep its copy and its wish. The commit takes its turn with other requests.
      */
-    suspend fun removeAll(): Boolean = removals.withLock remove@{
+    suspend fun removeAll(): Boolean {
+        val removal = personRemoval(catalogue.state.value.songs.keys)
+        return try { removeEverything() } finally { removal.done() }
+    }
+
+    private suspend fun removeEverything(): Boolean = removals.withLock remove@{
         awaitReady()
         startupCleanup?.cancelAndJoin()
         val later = RemovalWishes()

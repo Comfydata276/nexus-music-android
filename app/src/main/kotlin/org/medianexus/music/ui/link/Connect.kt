@@ -168,7 +168,7 @@ internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
                     Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                         TextButton(
                             stringResource(R.string.turn_off_offline), primary = true, maxLines = Int.MAX_VALUE,
-                            onClick = { graph.settings.update { it.copy(offline = false) } },
+                            onClick = { graph.switchOffline(false) },
                         )
                     }
                 }

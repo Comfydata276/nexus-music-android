@@ -102,3 +102,7 @@ impl Drop for TestRoot {
 
 #[cfg(test)]
 mod recap_tests;
+#[cfg(test)]
+mod recap_action_tests;
+#[cfg(test)]
+mod recap_storage_tests;

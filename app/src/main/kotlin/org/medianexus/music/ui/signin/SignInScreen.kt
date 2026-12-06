@@ -291,7 +291,7 @@ private fun SignInForm(graph: Graph, shown: NexusShown?, onBack: (() -> Unit)?) 
                 // **Offline mode can be switched off from here** (nothing is asked while it is on).
                 if (settings.offline) {
                     BasicText(stringResource(R.string.offline_mode_on), style = Theme.type.rowDetail.copy(color = colors.warm))
-                    TextButton(stringResource(R.string.switch_off_offline), onClick = { graph.settings.update { it.copy(offline = false) } }, modifier = Modifier.fillMaxWidth())
+                    TextButton(stringResource(R.string.switch_off_offline), onClick = { graph.switchOffline(false) }, modifier = Modifier.fillMaxWidth())
                 }
                 Spacer(Modifier.height(8.dp))
 

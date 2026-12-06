@@ -184,7 +184,7 @@ private fun Storage(graph: Graph) {
     val offlineTitle = stringResource(R.string.offline_mode)
     SettingRow(offlineTitle, stringResource(R.string.offline_mode_detail)) {
         Toggle(settings.offline, { on ->
-            graph.settings.update { it.copy(offline = on) }
+            graph.switchOffline(on)
             if (on) graph.toasts.show(res.getString(R.string.offline_mode_on))
         }, offlineTitle)
     }

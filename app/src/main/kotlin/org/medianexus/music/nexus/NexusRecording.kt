@@ -133,6 +133,34 @@ internal class NexusRecording(
 
     private fun recapTime(at: Long) = if (recapEnabled) RecapTime.at(at) else RecapTime.unknown
 
+    /** The press of an action by this person, if their account records in the recap form now
+     *  (read in memory: Part 1's switch is the only gate). Never touches disk or network. */
+    fun press(person: String): ActionPress? {
+        if (!recapEnabled) return null
+        val scope = scopeFor(person) ?: return null
+        if (journal.recapScope != scope) return null
+        val id = journal.takeId() ?: return null
+        val at = wall()
+        return ActionPress(id.wire(), scope.wire(), at, RecapTime.at(at).wire())
+    }
+
+    /** An action that has taken effect, recorded under its press. */
+    fun record(press: ActionPress?, actions: List<RecapAction>, claim: Boolean = false) {
+        if (press == null || actions.isEmpty()) return
+        val scope = press.journalScope() ?: return
+        journal.offerAction(ListeningJournal.Job.Action(scope, press, actions, claim))
+    }
+
+    /** The person's actions, for their account's own parts (likes, playlists, downloads). */
+    fun actions(person: String): ActionRecorder = object : ActionRecorder {
+        override fun press() = press(person)
+        override fun record(press: ActionPress?, actions: List<RecapAction>, claim: Boolean) =
+            this@NexusRecording.record(press, actions, claim)
+    }
+
+    /** The current account's actions (a setting of the app's own, as Offline). */
+    fun currentPress(): ActionPress? = scope()?.let { press(it.person) }
+
     private fun journalLossChanged() {
         diagnostics.refresh()
     }
@@ -245,6 +273,9 @@ internal class ListeningJournal(
         data class RecapConsent(val confirmed: JournalScope?, val emit: RecordingEvent) : Job
         data class RecapEffect(val effect: JsonObject, val emit: RecordingEvent, val complete: (Boolean) -> Unit) : Job
         data class ReaderMiss(val scope: JournalScope) : Job
+        data class Action(val scope: JournalScope, val press: ActionPress, val actions: List<RecapAction>, val claim: Boolean) : Job {
+            override fun toString() = "Action(${press.id})"
+        }
         data class Continuation(val scope: JournalScope, val songId: String, val reply: CompletableDeferred<EventId?>) : Job {
             override fun toString() = "Continuation"
         }
@@ -254,6 +285,8 @@ internal class ListeningJournal(
         private set
 
     private val queued = AtomicInteger()
+    private val actionsQueued = AtomicInteger()
+    private val actionRetries = ArrayDeque<Job.Action>()
     private val lost = AtomicLong()
     private val jobs = ConcurrentLinkedQueue<Job>()
     private val ids = ConcurrentLinkedQueue<EventId>()
@@ -359,6 +392,38 @@ internal class ListeningJournal(
         return true
     }
 
+    /** Actions wait apart from playback's line, which they never take room from. */
+    fun offerAction(job: Job.Action) {
+        if (!alive || actionsQueued.getAndIncrement() >= ACTION_CAPACITY) {
+            if (alive) actionsQueued.decrementAndGet()
+            lost.incrementAndGet()
+            LockSupport.unpark(writer)
+            return
+        }
+        jobs.offer(job)
+        LockSupport.unpark(writer)
+        if (!alive && jobs.remove(job)) {
+            actionsQueued.decrementAndGet()
+            lost.incrementAndGet()
+        }
+    }
+
+    // Writer only: an action whose write failed is tried again, with the same ids, while
+    // the process lives. One of several rows is finished at the next activation too.
+    private fun writeAction(job: Job.Action, now: Long): Boolean {
+        val result = safe {
+            recapCall("recap_action", buildJsonObject {
+                put("scope", job.scope.wire())
+                put("press", job.press.wire())
+                put("actions", JsonArray(job.actions.map { it.wire() }))
+                put("claim", job.claim)
+                put("now", now)
+            })
+        } ?: return false
+        if (job.scope == active && job.scope == recapScope && result is JsonObject) recapWaiting = result
+        return true
+    }
+
     private fun countLoss(event: Captured) {
         if (event.data !is Listening.Position) lost.incrementAndGet()
     }
@@ -459,6 +524,10 @@ internal class ListeningJournal(
                 queued.decrementAndGet()
                 if (job.captured.data !is Listening.Position) lost.incrementAndGet()
             }
+            is Job.Action -> {
+                actionsQueued.decrementAndGet()
+                lost.incrementAndGet()
+            }
             is Job.Publish, is Job.ReaderMiss, is Job.RecapConsent -> Unit
         }
     }
@@ -556,6 +625,13 @@ internal class ListeningJournal(
                         throw error
                     }
                 }
+                is Job.Action -> {
+                    actionsQueued.decrementAndGet()
+                    if (!writeAction(job, now)) {
+                        if (actionRetries.size < ACTION_CAPACITY) actionRetries.addLast(job) else lost.incrementAndGet()
+                        retryAt = retryNow + LOSS_RETRY_NANOS
+                    }
+                }
                 is Job.Change -> {
                     val done = safe {
                         val answer = call("change", buildJsonObject {
@@ -569,8 +645,12 @@ internal class ListeningJournal(
                     job.complete(done)
                     if (done) lastSent = null
                 }
-                null -> if ((retryWrites || retryActivation || lost.get() != durableOffers) && retryNow - retryAt >= 0) {
+                null -> if ((retryWrites || retryActivation || actionRetries.isNotEmpty() || lost.get() != durableOffers) && retryNow - retryAt >= 0) {
                     if (retryActivation) activate(now)
+                    repeat(actionRetries.size) {
+                        val action = actionRetries.removeFirst()
+                        if (!writeAction(action, now)) actionRetries.addLast(action)
+                    }
                     flush(emptyList(), now)
                     retryAt = retryNow + LOSS_RETRY_NANOS
                 }
@@ -580,7 +660,7 @@ internal class ListeningJournal(
             if (job == null && jobs.isEmpty()) {
                 val hasWaiting = waiting != null && waiting != lastSent && active == current
                 val notifyIn = if (hasWaiting) (REPORT_NANOS - (System.nanoTime() - lastSentAt)).coerceAtLeast(1) else Long.MAX_VALUE
-                val retryIn = if (retryWrites || retryActivation || lost.get() != durableOffers) (retryAt - retryClock()).coerceAtLeast(1) else Long.MAX_VALUE
+                val retryIn = if (retryWrites || retryActivation || actionRetries.isNotEmpty() || lost.get() != durableOffers) (retryAt - retryClock()).coerceAtLeast(1) else Long.MAX_VALUE
                 val wait = minOf(notifyIn, retryIn)
                 if (wait == Long.MAX_VALUE) LockSupport.park() else LockSupport.parkNanos(wait)
             }
@@ -763,6 +843,7 @@ internal class ListeningJournal(
 
     companion object {
         private const val CAPACITY = 256
+        private const val ACTION_CAPACITY = 8192
         private const val FAULT_BATCH_NANOS = 250_000_000L
         private const val REPORT_NANOS = 1_000_000_000L
         private const val LOSS_RETRY_NANOS = 5_000_000_000L
