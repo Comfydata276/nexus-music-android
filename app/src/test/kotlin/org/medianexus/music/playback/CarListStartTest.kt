@@ -143,6 +143,12 @@ class CarListStartTest {
     private fun children(browser: MediaBrowser, id: String): List<MediaItem> =
         checkNotNull(answer(browser.getChildren(id, 0, 250, null)).value) { id }
 
+    /** Home's Liked songs row, or a failure that names which read found none and what Home held. */
+    private fun likedRow(browser: MediaBrowser, read: String): MediaItem {
+        val home = children(browser, "home")
+        return home.firstOrNull { it.mediaId == "liked" } ?: error("$read: Home has no Liked songs row; it held ${home.map { it.mediaId }}")
+    }
+
     private fun sortFirst(sort: Int) {
         app.graph.settings.update { it.copy(lists = it.lists + ("playlist:p1" to ListPrefs(sort = sort, sortChosen = true))) }
         settle()
@@ -193,7 +199,13 @@ class CarListStartTest {
             val file = File(account.catalogue.dir, "${song.id}.flac").apply { writeBytes(byteArrayOf(1)) }
             account.catalogue.add(Downloaded(song, file.name, file.length(), at = 1, suffix = "flac"))
         }
+        // The server likes both, as a real one would. The sign-in's own ask for Liked songs is
+        // made at an unknown moment (Likes.load, on the account's scope); made after the page
+        // below is put, the server's answer rightly replaces it. So it is made here, after the
+        // put, every time: what the server says stands, and it says what the page says.
+        server.answers["getStarred2"] = songs.joinToString(",", "\"starred2\":{\"song\":[", "]}") { """{"id":"${it.id}","title":"${it.title}"}""" }
         kotlinx.coroutines.runBlocking { account.pages.put(account.library.liked(), Found(songs = songs)) }
+        kotlinx.coroutines.runBlocking { account.likes.refresh() }
         app.graph.settings.update { it.copy(offline = true) }
         until("downloads and offline mode") { app.graph.watch.offline && downloads.shown.value.downloaded.size == 2 }
         val changes = mutableSetOf<String>()
@@ -204,13 +216,42 @@ class CarListStartTest {
             answer(browser.subscribe(id, null))
             children(browser, id)
         }
-        assertEquals("2 songs", children(browser, "home").single { it.mediaId == "liked" }.mediaMetadata.subtitle)
+        assertEquals("2 songs", likedRow(browser, "before the removal").mediaMetadata.subtitle)
         changes.clear()
         downloads.remove(listOf("like1"))
         until("Home was not notified") { "home" in changes }
-        assertEquals("1 song", children(browser, "home").single { it.mediaId == "liked" }.mediaMetadata.subtitle)
+        assertEquals("1 song", likedRow(browser, "after the removal").mediaMetadata.subtitle)
         assertEquals(folders, changes.intersect(folders))
         assertEquals(listOf("like2"), children(browser, "liked").mapNotNull { (CarIds.parse(it.mediaId) as? CarNode.Track)?.songId })
+    }
+
+    @Test
+    fun aHomeBuiltOnlineIsAnnouncedChangedWhenOfflineIsSeenAndThenCountsOnlyWhatPlays() {
+        val account = checkNotNull(app.graph.accounts.state.value)
+        val downloads = checkNotNull(account.downloads)
+        val songs = listOf(Song(id = "like1", title = "One"), Song(id = "like2", title = "Two"), Song(id = "like3", title = "Three"))
+        server.answers["getStarred2"] = songs.joinToString(",", "\"starred2\":{\"song\":[", "]}") { """{"id":"${it.id}","title":"${it.title}"}""" }
+        // Two of the three on the phone.
+        for (song in songs.take(2)) {
+            val file = File(account.catalogue.dir, "${song.id}.flac").apply { writeBytes(byteArrayOf(1)) }
+            account.catalogue.add(Downloaded(song, file.name, file.length(), at = 1, suffix = "flac"))
+        }
+        // (A refresh may join the sign-in's own ask, already under way with the empty list it
+        // was asked with: asked again until the page is the server's three.)
+        until("the server's Liked songs") {
+            kotlinx.coroutines.runBlocking { account.likes.refresh(); account.pages.kept(account.library.liked())?.songs?.size == 3 }
+        }
+        until("online, and the downloads") { app.graph.watch.state.value.let { it.sure && !it.offline } && downloads.shown.value.downloaded.size == 2 }
+        val changes = mutableSetOf<String>()
+        val browser = browser(changes)
+        answer(browser.subscribe("home", null))
+        // Built on the online branch: the server's whole list.
+        assertEquals("3 songs", likedRow(browser, "online").mediaMetadata.subtitle)
+        changes.clear()
+        app.graph.settings.update { it.copy(offline = true) }
+        // The car is told to look again, with nothing done in it; Home then counts what plays.
+        until("Home was not announced changed when offline was seen") { "home" in changes }
+        assertEquals("2 songs", likedRow(browser, "offline").mediaMetadata.subtitle)
     }
 
     @Test
