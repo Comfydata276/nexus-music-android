@@ -162,7 +162,12 @@ class SignInTest {
         }
         accountNetworkTurn(driver)
         val offered = status("initial offer") { it.notice != null && !it.accepting }
+        val waitingBefore = driver.waitingTold.get()
         driver.acceptRecap(offered.scope)
+        // The press tells core first that the person waits for the server (C32), so after a cut
+        // call it asks at once instead of at its next routine check (P69 ruling 4).
+        runBlocking { withTimeout(2_000) { while (driver.waitingTold.get() <= waitingBefore) kotlinx.coroutines.delay(20) } }
+        assertEquals(waitingBefore + 1, driver.waitingTold.get())
         try {
             assertFalse(status("accepting") { it.accepting }.confirmed)
             accountNetworkTurn(driver)

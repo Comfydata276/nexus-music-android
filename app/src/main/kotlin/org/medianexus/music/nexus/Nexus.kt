@@ -385,10 +385,22 @@ class Nexus internal constructor(
     private val keptRecapStatus = MutableStateFlow<RecapStatus?>(null)
     internal val recapStatus: StateFlow<RecapStatus?> = keptRecapStatus
 
-    internal fun refreshRecap(scope: JournalScope) = recapPress(scope, "recap_refresh")
-    internal fun acceptRecap(scope: JournalScope) = recapPress(scope, "recap_accept")
+    internal fun refreshRecap(scope: JournalScope) = onWorker { recapPress(scope, "recap_refresh") }
 
-    private fun recapPress(scope: JournalScope, action: String) = onWorker {
+    /**
+     * Accept needs the server's yes, so the person is waiting for the server (core C32): told
+     * first, whatever the dialog's state, so an unverified session is asked about at once (at
+     * most once in 15 s) rather than at the library's next routine check, minutes away after a
+     * cut call. (Core ignores an Accept until it has heard the server: holding it is core's.)
+     */
+    internal fun acceptRecap(scope: JournalScope) = onWorker {
+        if (machine == 0L) return@onWorker
+        waitingTold.incrementAndGet()
+        tell(WAITING_FOR_SERVER)
+        recapPress(scope, "recap_accept")
+    }
+
+    private fun recapPress(scope: JournalScope, action: String) {
         if (machine != 0L && keptRecapStatus.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {
             tellAccount(recordingEvent(action, emptyLine))
         }
