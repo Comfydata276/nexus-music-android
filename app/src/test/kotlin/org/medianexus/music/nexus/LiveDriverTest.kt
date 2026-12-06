@@ -46,131 +46,7 @@ import org.junit.Before
 import org.junit.Test
 import org.medianexus.music.core.Core
 import org.medianexus.music.store.SecretBox
-
-class LiveDriverTest {
-    private val backend = BackendStandIn(BackendStandIn.Broken.ABSENT)
-    private val root = java.nio.file.Files.createTempDirectory("nexus-live-driver").toFile()
-    private val uses = AtomicReference(LiveUse(foreground = true, playing = false, steering = true))
-    private val wire = LinkedBlockingQueue<String>()
-    private val socket = AtomicReference<WebSocket?>()
-    private lateinit var driver: Nexus
-    @Volatile private var refuseOpening = false
-    @Volatile private var advertiseLinking = true
-    @Volatile private var sendReady = true
-    /** The upgrade is accepted, then closed before Ready. */
-    @Volatile private var dropBeforeReady = false
-    /** The whole server out: every call answered 503, the hello too. */
-    @Volatile private var serverDown = false
-    private val failNextHello = java.util.concurrent.atomic.AtomicBoolean()
-    private val splitFailure = java.util.concurrent.atomic.AtomicInteger()
-    private val failedHellos = LinkedBlockingQueue<Long>()
-    private val failKeep = java.util.concurrent.atomic.AtomicBoolean()
-    private val keepFailed = CountDownLatch(1)
-    private val writtenToCore = LinkedBlockingQueue<JsonObject>()
-    private val receiptGate = AtomicReference<ReceiptGate?>()
-    @Volatile private var offlineMode = false
-    private val refusedAt = java.util.concurrent.CopyOnWriteArrayList<Long>()
-    /** One-host stand-in: a first word after Ready, and a word that has seen each report. */
-    @Volatile private var judging = false
-    @Volatile private var manualWords = false
-    private val lineTexts = LinkedBlockingQueue<Pair<String, JsonObject>>()
-    private val frames = LinkedBlockingQueue<Pair<Int, JsonObject>>()
-    private val sockets = java.util.concurrent.atomic.AtomicInteger()
-    private val askChecks = java.util.concurrent.ConcurrentLinkedQueue<JsonObject>()
-    private val accountBoundaries = LinkedBlockingQueue<String>()
-    private val droppedAsks = LinkedBlockingQueue<JsonObject>()
-    private val answeredAsks = LinkedBlockingQueue<Pair<JsonPrimitive, Long>>()
-    private val heldHello = AtomicReference<HeldHello?>()
-    private val preparedPasswordWrite = AtomicReference<CountDownLatch?>()
-    private val continuePasswordWrite = CountDownLatch(1)
-    private val asleep = java.util.concurrent.atomic.AtomicLong()
-    @Volatile private var headerPark: HeaderPark? = null
-    @Volatile private var signOutWriteRelease: CountDownLatch? = null
-    @Volatile private var readyFrame = READY
-    private val started = System.nanoTime()
-    private fun elapsed() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-
-    @Before
-    fun start() {
-        BackendStandIn.trust()
-        backend.answer = { request ->
-            val hello = request.url.encodedPath == "/nexus/api/hello"
-            val split = hello && splitFailure.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0
-            if (split) failedHellos.add(elapsed())
-            if (serverDown || split || (hello && failNextHello.getAndSet(false))) {
-                if (request.url.encodedPath == "/nexus/api/live") wire.add("refused")
-                MockResponse.Builder().code(503).body("{}").build()
-            } else when (request.url.encodedPath) {
-                "/nexus/api/hello" -> {
-                    heldHello.getAndSet(null)?.let { hold ->
-                        hold.authenticated = request.headers["Authorization"] != null
-                        hold.entered.countDown()
-                        check(hold.release.await(9, TimeUnit.SECONDS)) { "test did not release the hello" }
-                    }
-                    val hello = Core.nexusStandIn(buildJsonObject {
-                        put("kind", "hello")
-                        put("backend", BackendStandIn.BACKEND_ID)
-                    })
-                    val json = Json.parseToJsonElement(hello.bytes.decodeToString()).jsonObject
-                    val capable = JsonObject(json + ("has" to buildJsonArray {
-                        add(JsonPrimitive("accounts"))
-                        if (advertiseLinking) add(JsonPrimitive("live"))
-                        if (headerPark != null) add(JsonPrimitive("requests"))
-                    }))
-                    MockResponse.Builder().code(hello.status).body(capable.toString()).build()
-                }
-                "/nexus/api/live" -> if (refuseOpening) {
-                    refusedAt.add(elapsed())
-                    wire.add("refused")
-                    MockResponse.Builder().code(503).body("{}").build()
-                } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
-                    val number = sockets.incrementAndGet()
-                    var words = 0
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        // "Opened" lets the test change the script for the next connection.
-                        val readyForThisSocket = sendReady
-                        val dropThisSocket = dropBeforeReady
-                        socket.set(webSocket)
-                        wire.add("opened")
-                        if (dropThisSocket) {
-                            webSocket.close(1001, "going away")
-                            return
-                        }
-                        if (readyForThisSocket) webSocket.send(readyFrame)
-                        if (judging && request.headers["X-Nexus-Host"] == "1") webSocket.send(word(++words, 0))
-                    }
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        val frame = Json.parseToJsonElement(text).jsonObject
-                        frames.add(number to frame)
-                        val seq = frame["sound"]?.jsonObject?.get("seq")?.toString()?.toLong() ?: return
-                        if (!manualWords) webSocket.send(word(++words, seq))
-                    }
-                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        wire.add("closed")
-                    }
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        wire.add("closed")
-                    }
-                }).build()
-                "/nexus/api/requests" -> backend.feature("requests_ready")
-                else -> backend.there(request)
-            }
-        }
-        backend.start()
-    }
-
-    @After
-    fun stop() {
-        headerPark?.let {
-            it.release.countDown()
-            Nexus.socketsForTests = null
-        }
-        if (::driver.isInitialized) driver.stop()
-        backend.stop()
-        BackendStandIn.untrust()
-        root.deleteRecursively()
-    }
-
+class LiveDriverTest : LiveDriverRig(warp = 1) {
     @Test
     fun theOnlyAskGrantUsesTheActualSendTime() {
         begin(enabled = false)
@@ -361,149 +237,6 @@ class LiveDriverTest {
         }
     }
 
-    private suspend fun signOutDuringFirstWrite(park: HeaderPark) {
-        val releaseTell = CountDownLatch(1)
-        signOutWriteRelease = releaseTell
-        try {
-            assertTrue("the first socket write did not park", park.entered.await(5, TimeUnit.SECONDS))
-            driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
-            withTimeout(4_500) { driver.appSession.first { it == null } }
-            assertEquals("the old writer is still parked", 1L, park.release.count)
-            assertTrue("sign-out left the retired call's socket open for ${park.path}", park.closed.await(3, TimeUnit.SECONDS))
-            park.release.countDown()
-            assertTrue("the parked write did not release", park.writeFinished.await(3, TimeUnit.SECONDS))
-            assertTrue("the old POST reached the server", "POST ${park.path}" !in backend.asked)
-            assertTrue("the separate sign-out tell is still held", "POST /nexus/api/signout" !in backend.asked)
-        } finally {
-            park.release.countDown()
-            releaseTell.countDown()
-        }
-    }
-
-    private fun parkFirstPasswordWrite() = parkFirstWrite("/nexus/api/change-password")
-
-    private fun parkFirstWrite(path: String) = HeaderPark(path).also {
-        headerPark = it
-        Nexus.socketsForTests = it
-    }
-
-    private fun pressPasswordChange() = driver.press(buildJsonObject {
-        put("change_password", buildJsonObject {
-            put("current", "a made-up test password")
-            put("new", "Another made-up password")
-            put("again", "Another made-up password")
-        })
-    })
-
-    private fun askDen(number: Int, payload: JsonObject): String {
-        val nonce = number.toString(16).padStart(2, '0').repeat(16)
-        assertTrue(checkNotNull(socket.get()).send(
-            """{"peer":{"from":"$DEN_PLACE","device":2,"kind":"ask","nonce":"$nonce","number":$number,"payload":$payload}}""",
-        ))
-        return nonce
-    }
-
-    private fun answerFor(nonce: String, withinMs: Long): JsonObject? {
-        val limit = elapsed() + withinMs
-        while (elapsed() < limit) {
-            val frame = frames.poll((limit - elapsed()).coerceAtLeast(0), TimeUnit.MILLISECONDS)?.second ?: return null
-            val peer = frame["peer"] as? JsonObject ?: continue
-            if (peer["nonce"] == JsonPrimitive(nonce) && peer["kind"] == JsonPrimitive("answer")) {
-                return peer["payload"]?.jsonObject
-            }
-        }
-        return null
-    }
-
-    /** The normal live socket and native player turn use a small player in this fixture. */
-    private class NextPlayer {
-        @Volatile var title = "North Arcade"
-            private set
-        val capture: JsonObject
-            get() = buildJsonObject {
-                put("playing", true)
-                put("queue_number", 7)
-                put("sounding_queue", 7)
-                put("accepts_control", true)
-                put("full", buildJsonObject {
-                    put("now", buildJsonObject {
-                        put("id", title.substringBefore(' ').lowercase())
-                        put("title", title)
-                        put("duration", 120)
-                    })
-                })
-            }
-
-        @Suppress("unused") // Native player port.
-        fun readSteeredPlayer(): ByteArray = capture.toString().encodeToByteArray()
-
-        @Suppress("unused") // Native player port.
-        fun applyLinkCommand(input: ByteArray): ByteArray {
-            val request = Json.parseToJsonElement(input.decodeToString()).jsonObject
-            check(request["command"]?.jsonObject?.get("do") == JsonPrimitive("next"))
-            title = "South Arcade"
-            return buildJsonObject {
-                put("changed", 1)
-                put("player", capture)
-            }.toString().encodeToByteArray()
-        }
-    }
-
-    /** Park the actual first socket output after OkHttp has prepared the connected POST. */
-    private class HeaderPark(val path: String) : SocketFactory() {
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val closed = CountDownLatch(1)
-        val writeFinished = CountDownLatch(1)
-        private val armed = ThreadLocal<Boolean>()
-        private val first = java.util.concurrent.atomic.AtomicBoolean(true)
-
-        fun prepared(path: String) {
-            if (path == this.path && first.compareAndSet(true, false)) armed.set(true)
-        }
-
-        override fun createSocket(): Socket = ParkedSocket()
-
-        private inner class ParkedSocket : Socket() {
-            @Volatile private var parked = false
-
-            override fun close() {
-                super.close()
-                if (parked) closed.countDown()
-            }
-
-            override fun getOutputStream(): OutputStream = object : FilterOutputStream(super.getOutputStream()) {
-                override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
-                override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                    if (armed.get() != true) {
-                        out.write(bytes, offset, length)
-                        return
-                    }
-                    armed.remove()
-                    parked = true
-                    entered.countDown()
-                    try {
-                        check(release.await(9, TimeUnit.SECONDS)) { "test did not release the parked header write" }
-                        out.write(bytes, offset, length)
-                    } finally {
-                        writeFinished.countDown()
-                    }
-                }
-            }
-        }
-
-        override fun createSocket(host: String, port: Int): Socket = error("Only unconnected sockets are used")
-        override fun createSocket(host: InetAddress, port: Int): Socket = error("Only unconnected sockets are used")
-        override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = error("Only unconnected sockets are used")
-        override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = error("Only unconnected sockets are used")
-    }
-
-    private class HeldHello {
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        var authenticated = false
-    }
-
     @Test
     fun coreOpensOnlyWhileVisibleOrPlayingAndLinkIsOn() {
         begin(enabled = true)
@@ -559,11 +292,6 @@ class LiveDriverTest {
         assertTrue(backend.asked.none { it.substringAfter(' ') in sharingPaths })
     }
 
-    // ---- P35: a line whose first attempt fails before any Ready ---------------------------------
-    // Core `cef1e09` (test8's) reopens a lost line by itself only once it has been Ready (its
-    // retry series starts there: `live_line.rs` `lost`); C27 (`f47c1f0`) cures that in core.
-    // These pin the cure on the phone: each failed on `cef1e09` (1 Dec, P35 report).
-
     /** After a sign-in: the first attempt refused (503); the server healthy again. */
     @Test
     fun aFirstAttemptRefusedIsTriedAgainOnceTheServerIsBack() {
@@ -582,18 +310,6 @@ class LiveDriverTest {
         assertEquals("opened", next())
         assertEquals("closed", next())
         dropBeforeReady = false
-        assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
-        state("ready")
-    }
-
-    /** After a sign-in: accepted, and no Ready (core gives up at its deadline). */
-    @Test
-    fun aFirstAttemptWithNoReadyIsTriedAgain() {
-        sendReady = false
-        begin(enabled = true)
-        assertEquals("opened", next())
-        sendReady = true
-        assertEquals("closed", wire.poll(30, TimeUnit.SECONDS))
         assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
         state("ready")
     }
@@ -636,55 +352,6 @@ class LiveDriverTest {
         assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
     }
 
-    /** The app started with a saved sign-in while the whole server is out (its hello too); the
-     *  server back. */
-    @Test
-    fun anAppStartWithTheWholeServerOutOpensOnceItIsBack() {
-        begin(enabled = true)
-        assertEquals("opened", next())
-        state("ready")
-        serverDown = true
-        driver.stop()
-        make(enabled = true)
-        Thread.sleep(5_000)
-        val triedWhileOut = wire.count { it == "refused" }
-        wire.clear()
-        serverDown = false
-        val opened = wire.poll(75, TimeUnit.SECONDS)
-        assertEquals("the line opened once the server was back (tried while out: $triedWhileOut; session ${driver.appSession.value}; " +
-            "line ${driver.liveStatus?.value}; asked since: ${backend.asked.takeLast(6)})", "opened", opened)
-        // Verified: the library's series stops (no hello asked again by it).
-        val hellos = hellos()
-        Thread.sleep(20_000)
-        assertEquals("no re-check once verified", hellos, hellos())
-    }
-
-    private fun hellos() = backend.asked.count { it == "GET /nexus/api/hello" }
-
-    @Test
-    fun aHealthyLiveRouteWaitsForHelloAndRecoversByItself() {
-        begin(enabled = true)
-        assertEquals("opened", next())
-        state("ready")
-        val from = backend.asked.size
-        val closedAt = elapsed()
-        splitFailure.set(2)
-        assertTrue(socket.get()!!.close(1001, "fixture lost the socket"))
-        val first = failedHellos.poll(8, TimeUnit.SECONDS) ?: error("loss did not ask hello")
-        val second = failedHellos.poll(8, TimeUnit.SECONDS) ?: error("first failed hello did not back off and retry")
-        assertTrue(second - first >= 1_000)
-        val waiting = backend.asked.drop(from)
-        assertEquals(listOf("GET /nexus/api/hello", "GET /nexus/api/hello"), waiting)
-        val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
-        while (wire.poll((limit - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS) != "opened") {
-            assertTrue("the healthy live route did not reopen", System.nanoTime() < limit)
-        }
-        state("ready")
-        val asked = backend.asked.drop(from)
-        assertEquals(listOf("GET /nexus/api/hello", "GET /nexus/api/hello", "GET /nexus/api/hello", "GET /nexus/api/live"), asked.take(4))
-        println("Split failure: first hello after ${first - closedAt} ms, retry after ${second - first} ms, Ready after ${elapsed() - closedAt} ms")
-    }
-
     @Test
     fun withoutALiveDriverTheAccountStillWakesToVerifyItsSavedSignIn() = runBlocking {
         begin(enabled = false)
@@ -695,71 +362,6 @@ class LiveDriverTest {
         withTimeout(20_000) { driver.appSession.first { it?.verified == true } }
         assertTrue("the account retried its hello", hellos() >= before + 2)
         assertEquals(0, backend.asked.count { it == "GET /nexus/api/live" })
-    }
-
-    /** P39 (core C29/C32 pinned): signed in, unverified, linking on, and no connection at all
-     *  (none is ever opened while unverified). The library's own series asks the hello again
-     *  at its due times: the driver wakes the line at core's `next_ms` though there is no
-     *  socket (C34's "what the phone must show"). With the app's own loop gone, nothing else
-     *  asks. */
-    @Test
-    fun withNoConnectionTheLibrarysSeriesStillAsksTheServer() {
-        begin(enabled = true)
-        assertEquals("opened", next())
-        state("ready")
-        serverDown = true
-        driver.stop()
-        val livesBefore = backend.asked.count { it == "GET /nexus/api/live" }
-        make(enabled = true)
-        // The start's own hello, then the series' quick phase (each within 15 s of the last).
-        val first = run { Thread.sleep(3_000); hellos() }
-        // (Core C34: "checking" while the series' check is out or within 15 s, so through
-        // the quick phase.)
-        val checking = (1..6).map { Thread.sleep(5_000); driver.appSession.value?.checking }
-        assertTrue("checking through the quick phase: $checking", checking.all { it == true })
-        Thread.sleep(3_000)
-        val again = hellos() - first
-        assertTrue("the series asked again with no connection: $again in 33 s (session ${driver.appSession.value}; asked ${backend.asked.takeLast(6)})", again >= 2)
-        assertEquals("no connection was ever opened while unverified", livesBefore, backend.asked.count { it == "GET /nexus/api/live" })
-        assertEquals("the app told core nothing of its own", 0, driver.rechecksTold.get())
-    }
-
-    /** Started with the server out and Offline on: nothing is asked of the server, however
-     *  long; the session waits. */
-    @Test
-    fun anUnverifiedStartInOfflineAsksNothing() {
-        begin(enabled = true)
-        assertEquals("opened", next())
-        state("ready")
-        serverDown = true
-        offlineMode = true
-        driver.stop()
-        make(enabled = true)
-        val asked = backend.asked.size
-        Thread.sleep(12_000)
-        assertEquals("nothing asked in Offline: ${backend.asked.drop(asked)}", asked, backend.asked.size)
-        assertEquals("core never told to look again in Offline", 0, driver.rechecksTold.get())
-    }
-
-    /** Unverified (started with the server out): a sign-out stops the re-checks. */
-    @Test
-    fun aSignOutStopsTheRechecks() = runBlocking {
-        begin(enabled = true)
-        assertEquals("opened", next())
-        state("ready")
-        serverDown = true
-        driver.stop()
-        make(enabled = true)
-        // (The library's series asks again within 15 s of its start's hello.)
-        val start = hellos()
-        withTimeout(20_000) { while (hellos() <= start) kotlinx.coroutines.delay(50) }
-        driver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
-        withTimeout(10_000) { driver.appSession.first { it == null } }
-        // (A hello already on its way when the session ended is counted on arrival.)
-        kotlinx.coroutines.delay(1_000)
-        val asked = hellos()
-        kotlinx.coroutines.delay(20_000)
-        assertEquals("no re-check after the sign-out", asked, hellos())
     }
 
     /** Unverified: coming to the front asks at once (core's fresh series), between the
@@ -774,7 +376,7 @@ class LiveDriverTest {
         make(enabled = true)
         // Coming to the front is the person waiting (core C32): told to core as that press. (That
         // it asks at once, where the series alone could not, is shown in the long phase:
-        // `inTheLongPhaseCheckingFollowsTheSeriesAndThePersonsPressAsksAtOnce`.)
+        // `LiveDriverSeriesTest.inTheLongPhaseCheckingFollowsTheSeriesAndThePersonsPressAsksAtOnce`.)
         val start = hellos()
         withTimeout(20_000) { while (hellos() <= start) kotlinx.coroutines.delay(20) }
         val before = hellos()
@@ -783,82 +385,6 @@ class LiveDriverTest {
         withTimeout(16_000) { while (hellos() <= before) kotlinx.coroutines.delay(20) }
         assertEquals(1, driver.rechecksTold.get())
         // Verified, signed out or Offline: coming to the front says nothing.
-    }
-
-    /**
-     * Review of P39, LATER 2 and 3, and M3, in the series' long phase (after its first two
-     * minutes): after a failed check `checking` turns false, and true again 15 s before the next
-     * check, at a wake the driver made (no hello between); each flip alone is published as a
-     * session; 16 s after a failure (past the press's 15 s limit) with `checking` still false, no
-     * check is due within 15 s, so a hello within 3 s of the app coming to the front is the
-     * person's press, not the series (a bound the series alone cannot meet); and a flip of
-     * `checking` alone
-     * does not change the sharing session (nothing keyed on it runs again).
-     */
-    @Test
-    fun inTheLongPhaseCheckingFollowsTheSeriesAndThePersonsPressAsksAtOnce() = runBlocking {
-        begin(enabled = true)
-        assertEquals("opened", next())
-        state("ready")
-        serverDown = true
-        driver.stop()
-        make(enabled = true)
-        val sessions = java.util.concurrent.CopyOnWriteArrayList<Pair<Long, AppSession?>>()
-        val sharing = java.util.concurrent.CopyOnWriteArrayList<Pair<Long, Any?>>()
-        val watching = listOf(
-            launch(Dispatchers.Default) { driver.appSession.collect { sessions += elapsed() to it } },
-            launch(Dispatchers.Default) { driver.sharingSession.collect { sharing += elapsed() to it } },
-        )
-        try {
-            // The quick phase ends after two minutes: then a failure leaves `checking` false.
-            withTimeout(200_000) { driver.appSession.first { it != null && !it.verified && !it.checking && elapsed() > 100_000 } }
-            val falseAt = elapsed()
-            val hellosThen = hellos()
-            // True again before the next check, with no hello between: the driver's wake.
-            withTimeout(330_000) { driver.appSession.first { it?.checking == true } }
-            val trueAt = elapsed()
-            assertEquals("no hello between the flips (the flip to true came at a wake, not an answer)", hellosThen, hellos())
-            withTimeout(20_000) { while (hellos() <= hellosThen) kotlinx.coroutines.delay(20) }
-            val checkedAt = elapsed()
-            assertTrue("true ${checkedAt - trueAt} ms before the check (C34: 15 s)", checkedAt - trueAt in 12_000..17_000)
-            assertTrue("false for ${trueAt - falseAt} ms first", trueAt - falseAt > 5_000)
-            // That check fails: false again, and no check due within 15 s.
-            // The press asks only if nothing was asked in the last 15 s (C32), so it is made 16 s
-            // after a failure, while `checking` is still false: by C34 no check is then due
-            // within 15 s, so a hello within 3 s is the press's. (After a 30 s gap's failure
-            // `checking` is true again at 15 s: that one is passed over for the next.)
-            var before: Int
-            do {
-                withTimeout(250_000) { driver.appSession.first { it != null && !it.checking } }
-                before = hellos()
-                kotlinx.coroutines.delay(16_000)
-            } while (driver.appSession.value?.checking != false || hellos() != before)
-            val pressedAt = elapsed()
-            driver.cameToFront()
-            withTimeout(3_000) { while (hellos() <= before) kotlinx.coroutines.delay(20) }
-            assertTrue("the person's press asked within 3 s (${elapsed() - pressedAt} ms)", elapsed() - pressedAt < 3_000)
-            // Each flip was published alone: two sessions in a row that differ only in `checking`.
-            val seen = sessions.map { it.second }.filterNotNull()
-            assertTrue("a flip of checking alone is published: $seen", seen.zipWithNext().any { (a, b) -> a.checking != b.checking && a.copy(checking = b.checking) == b })
-            // The sharing session did not change across the flips.
-            val sharingSinceFalse = sharing.filter { it.first >= falseAt }.map { it.second }.distinct()
-            assertTrue("the sharing session changed with checking: $sharingSinceFalse", sharingSinceFalse.size <= 1)
-        } finally {
-            watching.forEach { it.cancel() }
-        }
-    }
-
-    /** The control: a line that was Ready and drops (the server restarting) is tried again by
-     *  core's own back-off today (C25), within a few seconds. */
-    @Test
-    fun aLineThatWasReadyAndDropsIsTriedAgainWithinSeconds() {
-        begin(enabled = true)
-        assertEquals("opened", next())
-        state("ready")
-        Thread.sleep(6_000)
-        checkNotNull(socket.get()).close(1012, "restarting")
-        assertEquals("closed", next())
-        assertEquals("opened", wire.poll(15, TimeUnit.SECONDS))
     }
 
     @Test
@@ -1464,7 +990,6 @@ class LiveDriverTest {
         assertEquals("closed", next())
     }
 
-
     @Test
     fun aRivalHostEndsTheExtraAllowanceAndLeavesTheOrdinaryPausedDeadline() {
         ReplyWire(backend, oneHost = true).use { rig ->
@@ -1488,56 +1013,6 @@ class LiveDriverTest {
 
     @Test
     fun aRivalWordEndsThePauseEvenWhenCancelFollowsItInTheSameDrain() = rivalWordEndsPause(cancel = true)
-
-    private fun rivalWordEndsPause(cancel: Boolean) = runTest {
-        manualWords = true
-        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() }, clock = ::elapsed,
-            dispatcher = StandardTestDispatcher(testScheduler), oneHost = true)
-        uses.set(LiveUse(foreground = false, playing = true, steering = true, oneHost = true))
-        begin(enabled = true, oneHost = true, link = link)
-        assertEquals("opened", next())
-        val original = awaitLineText(READY)
-        testScheduler.runCurrent()
-
-        uses.set(uses.get().copy(playing = false, quietSince = elapsed()))
-        driver.peerPaused(original, { true }, { false })
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        assertTrue("the paused service initially keeps the allowance", driver.peerPauseForUpdate())
-        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
-
-        assertTrue(socket.get()!!.close(1001, "replacement"))
-        assertEquals("closed", next())
-        assertEquals(original, awaitLineText("closed"))
-        assertEquals("opened", next())
-        val replacement = awaitLineText(READY)
-        assertTrue(original != replacement)
-        testScheduler.runCurrent()
-        assertTrue(driver.canStartHostPause())
-
-        val rival = """{"host":{"n":1,"device":2,"act":88,"away":false,"car":false,"seen":0}}"""
-        assertTrue(socket.get()!!.send(rival))
-        assertEquals(replacement, awaitLineText(rival))
-        if (cancel) {
-            assertTrue(socket.get()!!.close(1001, "after the rival word"))
-            assertEquals("closed", next())
-            assertEquals(replacement, awaitLineText("closed"))
-        } else {
-            val nobody = word(2, 0)
-            assertTrue(socket.get()!!.send(nobody))
-            assertEquals(replacement, awaitLineText(nobody))
-        }
-        // Both frames reached the native inbox before the player's worker takes its turn.
-        testScheduler.runCurrent()
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        assertFalse("a valid word named another host", driver.peerPauseForUpdate())
-    }
-
-    private fun awaitLineText(expected: String): JsonObject {
-        val (body, line) = checkNotNull(lineTexts.poll(8, TimeUnit.SECONDS)) { "No line text reached the account worker" }
-        assertEquals(expected, body)
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        return line
-    }
 
     internal class ReplyWire(
         private val backend: BackendStandIn, private val oneHost: Boolean = false,
@@ -1803,30 +1278,6 @@ class LiveDriverTest {
         }
     }
 
-    private fun sawReceipt(permit: JsonObject): Boolean {
-        val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (true) {
-            val event = writtenToCore.poll((limit - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
-                ?: return false
-            if (event == permit) return true
-        }
-    }
-
-    private fun startReportPausedAfterWriting(): Pair<ReceiptGate, JsonObject> {
-        val gate = ReceiptGate()
-        judging = true
-        uses.set(LiveUse(foreground = true, playing = true, steering = false, oneHost = true))
-        begin(enabled = true, oneHost = true)
-        assertEquals("opened", next())
-        state("ready")
-        // Wait for the ordinary quiet report's receipt so the held sink belongs to this act.
-        checkNotNull(writtenToCore.poll(5, TimeUnit.SECONDS)) { "no quiet report receipt" }
-        receiptGate.set(gate)
-        driver.hostReport(report(77, sounding = true))
-        assertEquals(77L, sound { it.long("act") == 77L }.second.long("act"))
-        return gate to checkNotNull(gate.permits.poll(5, TimeUnit.SECONDS)) { "the write did not complete" }
-    }
-
     @Test
     fun oneHostReportsEveryCompletedWriteWithItsExactPermit() {
         val worker = Executors.newSingleThreadScheduledExecutor()
@@ -2051,136 +1502,5 @@ class LiveDriverTest {
         val reopened = elapsed() - back
         println("REOPENED_MS $reopened")
         assertTrue("reopened ${reopened} ms after coming back", reopened < 1_500)
-    }
-
-    private fun report(act: Long, sounding: Boolean, leaving: Boolean = false) = buildJsonObject {
-        put("act", act); put("sounding", sounding); put("holding", false); put("car", false)
-        put("deliberate", false); put("leaving", leaving); put("started_at_ms", 1)
-    }
-
-    private fun sound(match: (JsonObject) -> Boolean): Pair<Int, JsonObject> {
-        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
-        while (System.nanoTime() < end) {
-            val (line, frame) = frames.poll(200, TimeUnit.MILLISECONDS) ?: continue
-            val sound = frame["sound"]?.jsonObject ?: continue
-            if (match(sound)) return line to sound
-        }
-        error("No matching report reached the server")
-    }
-
-    private fun JsonObject.long(key: String) = (this[key] as? JsonPrimitive)?.content?.toLongOrNull()
-
-    private fun state(value: String) = runBlocking {
-        withTimeout(8_000) { driver.liveStatus!!.first { it?.state == value } }
-    }
-
-    private fun next() = wire.poll(EVENT_SECONDS, TimeUnit.SECONDS)
-
-    private fun begin(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false, link: PhoneLink? = null) {
-        make(enabled, oneHost, watchResume, link)
-        driver.press(buildJsonObject {
-            put("sign_in", buildJsonObject {
-                put("address", backend.address)
-                put("email", "tester@example.org")
-                put("password", "a made-up test password")
-            })
-        })
-        runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
-    }
-
-    /** The app started again over the same saved sign-in (no sign-in pressed). */
-    private fun restart(enabled: Boolean = true) {
-        driver.stop()
-        make(enabled)
-        runBlocking { withTimeout(8_000) { driver.appSession.first { it?.verified == true } } }
-    }
-
-    private fun make(enabled: Boolean, oneHost: Boolean = false, watchResume: Boolean = false, link: PhoneLink? = null) {
-        val box = object : SecretBox {
-            override fun seal(plain: ByteArray): ByteArray {
-                if (failKeep.get()) throw java.io.IOException("test keep failed")
-                return plain
-            }
-            override fun open(sealed: ByteArray) = sealed
-        }
-        driver = Nexus(
-            kept = NexusKept(File(root, "signin"), File(root, "device"), box),
-            side = object : Nexus.Side {
-                override fun handLogin(music: KeptMusic, account: KeptAccount?, generation: String) {}
-                override fun notKept() {
-                    if (!failKeep.get()) error("The fake sign-in could not be kept")
-                    keepFailed.countDown()
-                }
-                override fun refused(count: String, generation: String) {}
-                override fun musicForgotten(account: KeptAccount?, leaveOffline: Boolean) {}
-                override fun inside(host: String): Boolean? = null
-                override val permission: Boolean? = null
-            },
-            userAgent = "nexus-live-test",
-            appVersion = "0.8.0",
-            deviceName = "Test phone",
-            offlineNow = { offlineMode },
-            liveUse = if (enabled) uses::get else null,
-            elapsed = ::elapsed,
-            phoneLink = link,
-            oneHostLine = oneHost,
-            beforeReportReceiptForTests = { event ->
-                val permit = (event["host"] as? JsonObject)?.get("written")?.jsonObject?.get("permit")?.jsonObject
-                if (permit != null) receiptGate.getAndSet(null)?.let { gate ->
-                    gate.permits.add(permit)
-                    check(gate.release.await(5, TimeUnit.SECONDS)) { "test did not release the completed receipt" }
-                }
-            },
-            lineEventForTests = { event ->
-                (event["host"] as? JsonObject)?.get("written")?.jsonObject
-                    ?.get("permit")?.jsonObject?.let(writtenToCore::add)
-                if (manualWords) {
-                    (event["text"] as? JsonObject)?.let { text ->
-                        lineTexts.add((text.getValue("body") as JsonPrimitive).content to text.getValue("line").jsonObject)
-                    }
-                    (event["closed"] as? JsonObject)?.let { closed ->
-                        lineTexts.add("closed" to closed.getValue("line").jsonObject)
-                    }
-                }
-            },
-            awake = if (watchResume) ({ elapsed() - asleep.get() }) else null,
-            afterHttpPreparedForTests = { path ->
-                headerPark?.prepared(path)
-                if (path == "/nexus/api/signout") signOutWriteRelease?.let { release ->
-                    check(release.await(9, TimeUnit.SECONDS)) { "test did not release the sign-out tell" }
-                }
-                if (path == "/nexus/api/change-password") preparedPasswordWrite.getAndSet(null)?.let { parked ->
-                    parked.countDown()
-                    check(continuePasswordWrite.await(5, TimeUnit.SECONDS)) { "Test did not release the connected POST" }
-                }
-            },
-            accountCallForTests = { call ->
-                (call["waits_for"] as? JsonObject)?.let(askChecks::add)
-                val event = (call["happened"] as? JsonObject)?.get("event") as? JsonObject
-                if (event?.containsKey("transport_changed") == true) accountBoundaries.add("transport_changed")
-                (event?.get("ask_cancelled") as? JsonObject)?.let(droppedAsks::add)
-                (event?.get("answered") as? JsonObject)?.let { answer ->
-                    val id = answer["ask"] as? JsonPrimitive
-                    val status = answer.long("status")
-                    if (id != null && status != null) answeredAsks.add(id to status)
-                }
-            },
-        )
-        driver.start()
-    }
-
-    private class ReceiptGate {
-        val permits = LinkedBlockingQueue<JsonObject>()
-        val release = CountDownLatch(1)
-    }
-
-    private companion object {
-        /** The longest a wait for something that must come may last: a hang detector, not a
-         *  measure. Five seconds ran out once with the machine loaded (P36). */
-        const val EVENT_SECONDS = 30L
-
-        fun word(n: Int, seen: Long) = """{"host":{"n":$n,"device":null,"act":null,"away":false,"car":false,"seen":$seen}}"""
-        val DEN_PLACE = "02".repeat(16)
-        const val READY = """{"ready":{"place":"01010101010101010101010101010101","places":[{"place":"01010101010101010101010101010101","device":1,"name":"Test phone","kind":"phone","speaks":[1,1]}],"revisions":{"record":0,"queue":0,"recent":0}}}"""
     }
 }

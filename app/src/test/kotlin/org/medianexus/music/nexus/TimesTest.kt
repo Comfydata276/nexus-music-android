@@ -6,6 +6,32 @@ import org.junit.Test
 
 /** The limits the suite's timings are held to, against the released app's own numbers. */
 class TimesTest {
+    /** PL1: a step's time leaves out what the machine's load took (waiting for a processor) and
+     *  keeps every real wait. Two threads per processor spinning while this one works make it
+     *  wait for a processor; a sleep does not. */
+    @Test
+    fun aWaitIsCountedInFullAndWaitingForAProcessorIsLeftOut() {
+        assumeTrue("this system does not count a thread's wait for a processor", Times.queuedNanos() != null)
+        val asleep = Times.Stopwatch().also { Thread.sleep(400) }.stop()
+        assertTrue("a sleep of 400 ms counted as $asleep", asleep.millis >= 395 && asleep.queued < 50)
+        val spinning = java.util.concurrent.atomic.AtomicBoolean(true)
+        val spinners = List(2 * Runtime.getRuntime().availableProcessors()) {
+            Thread { var n = 0L; while (spinning.get()) n++ }.apply { isDaemon = true; start() }
+        }
+        try {
+            val watch = Times.Stopwatch()
+            val end = System.nanoTime() + 400_000_000
+            var n = 0L
+            while (System.nanoTime() < end) n++
+            val busy = watch.stop()
+            assertTrue("working beside ${spinners.size} spinning threads waited for no processor: $busy", busy.queued > 20)
+            assertTrue("$busy", busy.millis < busy.wall)
+        } finally {
+            spinning.set(false)
+            spinners.forEach { it.join() }
+        }
+    }
+
     @Test
     fun everyReleasedSampleIsWithinItsLimitsAndAWaitOfFourHundredMillisecondsIsNot() {
         val medians = Times.released

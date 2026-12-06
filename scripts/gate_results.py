@@ -127,6 +127,7 @@ def verdict(run, turn_rc, seconds, receipts):
         expected = ["pin-check", "named-off", "jvm-on"]
     budget = budget_classes()
     lines, receipt, failures, named = [], [], [], []
+    positions_seen = {}
     ok = True
     for name in expected:
         if name not in by_name:
@@ -196,6 +197,11 @@ def verdict(run, turn_rc, seconds, receipts):
         for n in note:
             lines.append(f"  {'':<15} {n}")
         receipt.append(f"step.{name}={result} {secs}s {detail}{' (' + '; '.join(note) + ')' if note else ''}")
+        if mode == "full" and name.startswith("jvm-"):
+            # One position's own word, for a reader that needs that position alone (the release
+            # building one-host ON, say). Only a full gate's receipt (<commit>.off+on.full)
+            # carries these; a --switch receipt is named <commit>.on.full and read by nobody.
+            positions_seen[name[4:]] = "PASS" if result == "passed" else "FAIL"
     changed = read_lines(os.path.join(run, "changed")).strip()
     if changed:
         ok = False
@@ -219,6 +225,9 @@ def verdict(run, turn_rc, seconds, receipts):
             f"finished={time.strftime('%Y-%m-%dT%H:%M:%S%z')}", f"seconds={seconds}", f"waited={waited}",
             f"classes={meta.get('classes', '')}", f"slice={meta.get('slice', '')}", f"tree={meta.get('tree', '')}",
             f"branch={meta.get('branch', '')}", f"gate={meta.get('gate', '')}", f"run={run}"] + receipt
+    # position.<off|on>=PASS only when that position's suite passed AND the gate as a whole was
+    # valid (a tree changed during the run voids every word in it).
+    body += [f"position.{p}={'FAIL' if changed else w}" for p, w in positions_seen.items()]
     with open(path + ".new", "w", encoding="utf-8") as f:
         f.write("\n".join(body) + "\n")
     os.replace(path + ".new", path)
