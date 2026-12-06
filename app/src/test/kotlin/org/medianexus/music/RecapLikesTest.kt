@@ -95,7 +95,7 @@ class RecapLikesTest {
         return AccountGraph(
             Account(api.server, api.username, "key", dirs), api, Dispatchers.IO,
             AccountWiring(kotlinx.coroutines.flow.MutableStateFlow(Settings()), watch.state, suspect = { watch.check() },
-                pause = { kotlinx.coroutines.awaitCancellation() }, recap = recap),
+                pause = { kotlinx.coroutines.delay(it.coerceAtMost(20)) }, recap = recap),
         )
     }
 
