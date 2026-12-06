@@ -66,7 +66,7 @@ class Graph(
     val diagnostics = Diagnostics(File(context.filesDir, "diagnostics.txt"), scope, Dispatchers.IO)
     private val folders = org.medianexus.music.nexus.Folders(File(context.filesDir, "accounts/carried.json"))
 
-    internal val recording = org.medianexus.music.nexus.NexusRecording(context.noBackupFilesDir)
+    internal val recording = org.medianexus.music.nexus.NexusRecording(context.noBackupFilesDir, recapEnabled = true)
 
 
     /** Who may connect to the player and read covers: this app, callers Android trusts with
@@ -219,9 +219,8 @@ class Graph(
 
     internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground() else null
 
-    /** One-host mode: whether the phone is in the car (design D2 4.9). None with the switch
-     *  off: nothing about the car is observed then. */
-    internal val car = if (BuildConfig.NEXUS_ONE_HOST && liveForeground != null) org.medianexus.music.playback.CarPresence() else null
+    /** Recording, the updater and one-host linking sample the same Android Auto observer. */
+    internal val car = org.medianexus.music.playback.CarPresence()
 
     /** The signed-in account's refused moves, kept in its own folder (P43 item 3, C36). Written
      *  off the link's worker, in order. */
@@ -253,7 +252,7 @@ class Graph(
                     else -> context.getString(R.string.host_transport_reconnecting_to, name)
                 }
             },
-            car = { car?.state?.value },
+            car = { car.state.value.takeIf { BuildConfig.NEXUS_ONE_HOST } },
         )
     }
 
@@ -349,16 +348,14 @@ class Graph(
         if (!startedOnce.compareAndSet(false, true)) return
         // The updater: made, told how things stand, then it checks (off the main thread).
         if (BuildConfig.NEXUS_UPDATER) scope.launch {
-            val updateCar = car ?: org.medianexus.music.playback.CarPresence()
             val made = try {
-                org.medianexus.music.update.Updates.make(app, this@Graph, updateCar)
+                org.medianexus.music.update.Updates.make(app, this@Graph, car)
             } catch (e: Exception) {
                 diagnostics.note("Update: the updater couldn't be made (${e.javaClass.simpleName})")
                 null
             } ?: return@launch
-            if (car == null) updateCar.listen(app)
             updates = made
-            org.medianexus.music.update.Updates.follow(this@Graph, made, updateCar)
+            org.medianexus.music.update.Updates.follow(this@Graph, made, car)
         }
         scope.launch(Dispatchers.IO) {
             try {
@@ -695,10 +692,8 @@ class Graph(
 
     init {
         quietMedia3(BuildConfig.DEBUG)
-        car?.let { car ->
-            car.listen(context)
-            scope.launch { car.state.collect { phoneLink?.carChanged() } }
-        }
+        car.listen(context)
+        if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }
         scope.launch { front.collect { recording.diagnostics.visible(it) } }
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
         scope.launch {

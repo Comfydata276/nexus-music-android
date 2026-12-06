@@ -15,13 +15,13 @@ use std::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-struct Account {
-    backend_id: String,
-    account: u64,
+pub(super) struct Account {
+    pub(super) backend_id: String,
+    pub(super) account: u64,
 }
 
 impl Account {
-    fn key(&self) -> io::Result<String> {
+    pub(super) fn key(&self) -> io::Result<String> {
         if BackendId::from_hex(&self.backend_id).is_none() || self.account == 0 {
             return Err(invalid(()));
         }
@@ -30,9 +30,9 @@ impl Account {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-struct Scope {
-    account: Account,
-    life: u64,
+pub(super) struct Scope {
+    pub(super) account: Account,
+    pub(super) life: u64,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +48,7 @@ enum Action {
     Inspect {},
     Continuation { scope: Scope, song_id: String },
     Activate { scope: Scope, now: u64 },
+    LegacyAfterRecap { scope: Scope },
     Append { records: Vec<Capture>, lost: u64, active: Option<Scope>, now: u64 },
     Change { effect: Change, active: Option<Scope>, now: u64 },
     Recent { scope: Scope, through: u64 },
@@ -73,7 +74,7 @@ struct Capture {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Observation {
+pub(super) enum Observation {
     Open { version: String },
     Start {
         song_id: String, title: String, artist: String, album: String,
@@ -97,7 +98,7 @@ enum Observation {
 fn one_fault() -> u32 { 1 }
 
 impl Observation {
-    fn kind(self) -> io::Result<Kind> {
+    pub(super) fn kind(self) -> io::Result<Kind> {
         Ok(match self {
             Self::Open { version: app } => Kind::Open { version: version(&app), device: DeviceKind::Phone },
             Self::Start { song_id, title, artist, album, genre_names, legacy_genre, from, began, sound, position_ms } =>
@@ -180,7 +181,7 @@ struct Segment {
 }
 
 impl Scope {
-    fn folder(&self, root: &Path) -> io::Result<PathBuf> {
+    pub(super) fn folder(&self, root: &Path) -> io::Result<PathBuf> {
         Ok(root.join(self.account.key()?).join(self.life.to_string()))
     }
     fn position(&self, root: &Path) -> io::Result<PathBuf> {
@@ -201,7 +202,7 @@ fn load(root: &Path) -> io::Result<State> {
     }
 }
 
-fn segment_numbers(folder: &Path, extension: &str) -> io::Result<Vec<u64>> {
+pub(super) fn segment_numbers(folder: &Path, extension: &str) -> io::Result<Vec<u64>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -220,7 +221,7 @@ fn segment_numbers(folder: &Path, extension: &str) -> io::Result<Vec<u64>> {
     Ok(numbers)
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => File::open(path.parent().ok_or_else(|| invalid(()))?)?.sync_all(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -618,7 +619,7 @@ fn waiting(account: &AccountState, event: &Placed) -> bool {
     !account.settled.contains_key(&event.sequence())
 }
 
-fn random_id() -> Option<EventId> {
+pub(super) fn random_id() -> Option<EventId> {
     use std::io::Read;
     let mut bytes = [0; 16];
     File::open("/dev/urandom").ok()?.read_exact(&mut bytes).ok()?;
@@ -736,6 +737,73 @@ fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
 
 thread_local! { static WRITERS: RefCell<HashMap<PathBuf, Writer>> = RefCell::new(HashMap::new()); }
 
+pub(super) fn reserved(root: &Path) -> io::Result<u64> {
+    Ok(load(root)?.reserved)
+}
+
+/// Use only retained, committed legacy rows. Preserve the identity of the
+/// last play if its Start segment was already pruned by the shipped writer.
+pub(super) fn recap_basis(root: &Path, scope: &Scope) -> io::Result<(Vec<Placed>, events::continuation::Continuation)> {
+    let state = load(root)?;
+    let mut rows = Vec::new();
+    let mut play = events::continuation::Continuation::default();
+    let Some(account) = state.accounts.get(&scope.account.key()?).filter(|a| a.life == scope.life) else {
+        return Ok((rows, play));
+    };
+    for first in segment_numbers(&scope.folder(root)?, "events")? {
+        if state.repairs.iter().any(|repair|
+            repair.remove && !repair.scratch && !repair.position && repair.scope == *scope && repair.first == first
+        ) { continue; }
+        let (file, _) = event_file(&scope.segment(root, first)?)?;
+        if file.life != scope.life { return Err(invalid(())); }
+        rows.extend(file.events);
+    }
+    if let Some(last) = &account.last_play {
+        // This reconstructs only the private observation of an open Start. It
+        // is never an event made visible, appended or sent.
+        let snapshot = json!({
+            "through": last.sequence,
+            "last": {"start": last.id, "song": last.song, "opened": last.sequence,
+                "state": if last.stopped { "Ended" } else { "Open" }}
+        });
+        play = serde_json::from_value(snapshot).map_err(invalid)?;
+    }
+    for row in &rows { play.observe(row); }
+    Ok((rows, play))
+}
+
+pub(super) fn mirror_recap_stop(
+    root: &Path, scope: &Scope, row: &events::recap::Row, placed: &[Placed],
+    play: &mut events::continuation::Continuation,
+) -> io::Result<()> {
+    let Some(start) = play.latest() else { return Ok(()); };
+    let was_open = play.open().is_some();
+    if !row.close_legacy_play(play) || (was_open == play.open().is_some() && play.resumable().is_some()) {
+        return Ok(());
+    }
+    // An interrupted interval can still resume if the old app is installed.
+    // Its per-life state has no separate field for interruption.
+    if play.resumable().is_some() { return Ok(()); }
+    WRITERS.with_borrow_mut(|writers| {
+        if !writers.contains_key(root) { writers.insert(root.to_owned(), Writer::open(root.to_owned())?); }
+        let writer = writers.get_mut(root).ok_or_else(|| invalid(()))?;
+        let mut state = writer.state.clone();
+        let Some(account) = state.accounts.get_mut(&scope.account.key()?).filter(|a| a.life == scope.life) else {
+            return Ok(());
+        };
+        if let Some(last) = account.last_play.as_mut().filter(|last| last.id == start) {
+            last.stopped = true;
+        } else if let Some(row) = placed.iter().find(|row| row.record().id() == start)
+            && let Kind::Start { song_id, .. } = row.record().kind()
+        {
+            account.last_play = Some(LastPlay {
+                sequence: row.sequence(), id: start, song: song_id.clone(), stopped: true,
+            });
+        }
+        writer.commit(state)
+    })
+}
+
 pub(super) fn call(request: Request) -> io::Result<Value> {
     let Request { root, action } = request;
     if let Action::Inspect {} = action {
@@ -759,6 +827,14 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
         match action {
             Action::Activate { scope, now } => {
                 writer.activate(&scope, now)?;
+                Ok(writer.summary(Some(scope), 0))
+            }
+            Action::LegacyAfterRecap { scope } => {
+                // Recap has recovered both lanes for this life. Publish the legacy
+                // summary without independently recovering a second Stop.
+                if writer.set_life(&scope)? {
+                    writer.recovered.insert(scope.clone());
+                }
                 Ok(writer.summary(Some(scope), 0))
             }
             Action::Append { records, lost, active, now } => {

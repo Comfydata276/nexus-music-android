@@ -42,7 +42,37 @@ class SongTable private constructor(
     private val gains: FloatArray,
     /** Times that couldn't be read as times, as they were: by song and field. */
     private val oddTimes: Map<Long, String>,
+    private val recap: Map<Int, RecapTags> = emptyMap(),
 ) {
+    /** Supplemental server tags, separate from the shipped packed columns. */
+    internal data class RecapTags(
+        val artists: List<Credit>,
+        val albumArtists: List<Credit>,
+        val recordingId: String?,
+        val albumId: String?,
+    ) {
+        fun addTo(song: Song) = song.copy(
+            artists = artists, albumArtists = albumArtists,
+            musicBrainzId = recordingId, albumMusicBrainzId = albumId,
+        )
+
+        companion object {
+            fun of(song: Song): RecapTags? {
+                val recording = song.musicBrainzId?.takeIf(String::isNotBlank)
+                val album = song.albumMusicBrainzId?.takeIf(String::isNotBlank)
+                if (recording == null && album == null && song.albumArtists.isEmpty() &&
+                    song.artists.none { !it.musicBrainzId.isNullOrBlank() }) return null
+                return RecapTags(song.artists, song.albumArtists, recording, album)
+            }
+        }
+    }
+
+    internal fun recapTags() = recap
+
+    internal fun withRecapTags(values: Map<Int, RecapTags>) = SongTable(
+        size, ids, titles, texts, credits, genres, genreRefs, textRefs, numbers, times, gains, oddTimes, values,
+    )
+
     fun id(i: Int): String = ids[i]
     fun title(i: Int): String = titles[i]
     fun album(i: Int): String = texts[textRefs[i * TEXTS + ALBUM]]
@@ -85,7 +115,7 @@ class SongTable private constructor(
         val n = i * NUMBERS
         val g = i * 4
         val starred = timeText(i, STARRED)
-        return Song(
+        val song = Song(
             id = ids[i],
             title = titles[i],
             album = texts[textRefs[t + ALBUM]],
@@ -115,6 +145,7 @@ class SongTable private constructor(
                 gains[g].orNull(), gains[g + 1].orNull(), gains[g + 2].orNull(), gains[g + 3].orNull(),
             ),
         )
+        return recap[i]?.addTo(song) ?: song
     }
 
     private fun timeText(i: Int, field: Int): String {
@@ -180,6 +211,7 @@ class SongTable private constructor(
         private var times = LongArray(INITIAL * TIMES)
         private var gains = FloatArray(INITIAL * 4)
         private val oddTimes = HashMap<Long, String>()
+        private val recap = HashMap<Int, RecapTags>()
         private val seen = HashSet<String>()
 
         val count: Int get() = size
@@ -225,6 +257,7 @@ class SongTable private constructor(
             ids[i] = song.id
             titles[i] = song.title
             genreRefs[i] = genresOf(song.genres)
+            RecapTags.of(song)?.let { recap[i] = it }
             val t = i * TEXTS
             textRefs[t + ALBUM] = text(song.album)
             textRefs[t + ARTIST] = text(song.artist)
@@ -283,6 +316,7 @@ class SongTable private constructor(
             times.copyOf(size * TIMES),
             gains.copyOf(size * 4),
             HashMap(oddTimes),
+            HashMap(recap),
         )
 
         /**
@@ -295,7 +329,7 @@ class SongTable private constructor(
         @Suppress("UNCHECKED_CAST")
         fun snapshot(): SongTable = SongTable(
             size, ids as Array<String>, titles as Array<String>, texts as Array<String>, credits as Array<List<Credit>>,
-            genres as Array<List<ItemGenre>>, genreRefs, textRefs, numbers, times, gains, HashMap(oddTimes),
+            genres as Array<List<ItemGenre>>, genreRefs, textRefs, numbers, times, gains, HashMap(oddTimes), HashMap(recap),
         )
     }
 

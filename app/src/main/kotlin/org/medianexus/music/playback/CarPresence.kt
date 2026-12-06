@@ -38,6 +38,11 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
     private val seen = MutableStateFlow(Seen(false, 0, 0))
     val state: StateFlow<Seen> = seen.asStateFlow()
 
+    /** Recap distinguishes absence of evidence from an answer of no connection. */
+    fun recordedConnection(): Boolean? = synchronized(lock) {
+        answer?.let { it == PROJECTION } ?: true.takeIf { controllers.isNotEmpty() }
+    }
+
     /** Android Auto's answer: [PROJECTION] is the car. */
     fun answered(type: Int) = synchronized(lock) {
         answer = type

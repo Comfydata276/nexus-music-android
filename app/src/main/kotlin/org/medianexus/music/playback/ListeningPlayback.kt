@@ -9,10 +9,12 @@ import org.medianexus.music.nexus.PlayBegan
 import org.medianexus.music.nexus.PlayOrigin
 import org.medianexus.music.nexus.PlaySound
 import org.medianexus.music.nexus.StopReason
+import org.medianexus.music.nexus.RecapStartFacts
 
 /** Only the player's application thread touches this. Its sink only offers records. */
 internal class ListeningPlayback(
     private val clock: () -> Long,
+    private val recaps: (JournalScope) -> Boolean = { false },
     private val record: (Listening, JournalScope) -> EventId?,
 ) {
     private data class Play(
@@ -36,6 +38,15 @@ internal class ListeningPlayback(
         play = Play(id, scope, entry, null, 0, null, position, paused = true, restored = true)
     }
 
+    /** The queue still resumes the same Start. Close this audible interval
+     *  now when Android gives us a service shutdown turn. */
+    fun endService(entry: Long?, position: Long) {
+        val current = play ?: return
+        if (recaps(current.scope) && !current.restored && current.entry == entry) {
+            stop(entry, position, StopReason.UNKNOWN)
+        }
+    }
+
     /** Ending the service is a pause in this play. The next service reads the journal. */
     fun detach() {
         play = null
@@ -51,6 +62,7 @@ internal class ListeningPlayback(
         position: Long,
         duration: Long?,
         evidenceEntry: Long?,
+        recap: () -> RecapStartFacts? = { null },
     ) {
         if (evidenceEntry != entry) return
         val existing = play
@@ -68,7 +80,7 @@ internal class ListeningPlayback(
         // recording its Start fails. A sounding play whose Stop was missed is closed here.
         if (existing?.restored == true) play = null
         else if (existing != null) stop(existing.entry, existing.lastPosition, StopReason.UNKNOWN)
-        val id = record(Listening.Start(song, from, began, sound, position), scope) ?: return
+        val id = record(Listening.Start(song, from, began, sound, position, recap()), scope) ?: return
         play = Play(id, scope, entry, duration, 0, clock(), position)
         // Keep the first tick eligible so even a short play has a recovery position.
         checkedAt = -CHECKPOINT_MILLIS
@@ -94,6 +106,7 @@ internal class ListeningPlayback(
         current.paused = false
         current.lastPosition = position
         record(Listening.Resume(current.id, position), current.scope)
+        if (recaps(current.scope)) checkpoint(entry, position, force = true)
     }
 
     fun pause(entry: Long?, position: Long) {
@@ -130,10 +143,13 @@ internal class ListeningPlayback(
     fun checkpoint(entry: Long?, position: Long, force: Boolean = false) {
         val current = play?.takeIf { it.entry == entry && !it.restored } ?: return
         val at = clock()
-        if (!force && at - checkedAt < CHECKPOINT_MILLIS) return
+        val recap = recaps(current.scope)
+        val interval = if (recap) 2_000L else CHECKPOINT_MILLIS
+        if (!force && at - checkedAt < interval) return
         checkedAt = at
         current.lastPosition = position
-        record(Listening.Position(current.id, position), current.scope)
+        val heard = if (recap) current.played + (current.runningSince?.let { (at - it).coerceAtLeast(0) } ?: 0) else null
+        record(Listening.Position(current.id, position, heard), current.scope)
     }
 
     companion object {

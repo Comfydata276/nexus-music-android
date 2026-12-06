@@ -9,12 +9,20 @@ use std::{
 
 mod diagnostics;
 mod journal;
+mod recap;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_nexusJournal(
     env: JNIEnv, _: JClass, input: JByteArray,
 ) -> jbyteArray {
     call_private(env, input, |request| journal::call(request).map_err(|_| "Listening journal unavailable".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusRecapJournal(
+    env: JNIEnv, _: JClass, input: JByteArray,
+) -> jbyteArray {
+    call_private(env, input, |request| recap::call(request).map_err(|_| "Recap journal unavailable".into()))
 }
 
 #[unsafe(no_mangle)]
@@ -91,3 +99,6 @@ impl Drop for TestRoot {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[cfg(test)]
+mod recap_tests;

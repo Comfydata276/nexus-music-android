@@ -83,6 +83,10 @@ import org.medianexus.music.nexus.LinkRouting.Origin
 import org.medianexus.music.nexus.PlayBegan
 import org.medianexus.music.nexus.PlayOrigin
 import org.medianexus.music.nexus.PlaySound
+import org.medianexus.music.nexus.RecapStartFacts
+import org.medianexus.music.nexus.recapSourceName
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import org.medianexus.music.nexus.StopReason
 import org.medianexus.music.graph
 import org.medianexus.music.net.ApiError
@@ -1050,12 +1054,13 @@ class PlaybackService : MediaLibraryService() {
         if (::graph.isInitialized) graph.stopForSignOut = null
         main.removeCallbacksAndMessages(null)
         if (::ahead.isInitialized) ahead.release()
+        if (::exo.isInitialized) listening.endService(entryOf(exo.currentMediaItem), exo.currentPosition)
         // Handed to the app's writer, which finishes it whatever becomes of this service.
         save()
         scope.cancel()
         session.release()
         org.medianexus.music.update.CarControllers.serviceEnded()
-        if (::graph.isInitialized) graph.car?.controllersGone()
+        if (::graph.isInitialized) graph.car.controllersGone()
         player.release()
         exo.release()
         if (::graph.isInitialized) playGate.locked { graph.sounding.value = false }
@@ -1412,6 +1417,7 @@ class PlaybackService : MediaLibraryService() {
         val old = era ?: return
         if (serviceEnding) listening.detach()
         else listening.retire(null, entryOf(exo.currentMediaItem), exo.currentPosition)
+        journalPeerEntry = null
         journalSoundingEntry = null
         journalGapless = null
         journalCarEntry = null
@@ -1764,11 +1770,20 @@ class PlaybackService : MediaLibraryService() {
 
     /** Keep the P12 origin fence even when a peer is admitted through the player port. */
     private fun carryLinkChoice(command: LinkSide.PlayerCommand, apply: () -> Int): Int {
-        if (!command.claim) return apply()
+        val act = {
+            apply().also { outcome ->
+                val operation = (command.command["do"] as? JsonPrimitive)?.contentOrNull
+                if (outcome == LinkSide.CHANGED && command.who == "elsewhere" &&
+                    operation in setOf("play", "next", "previous", "jump", "adopt")) {
+                    journalPeerEntry = player.queue.currentUid()
+                }
+            }
+        }
+        if (!command.claim) return act()
         val previousClaim = queueSharingClaim
         queueSharingClaim = null
         var result = LinkSide.REFUSED
-        quietly { result = apply() }
+        quietly { result = act() }
         if (result != LinkSide.CHANGED) {
             queueSharingClaim = previousClaim
         } else if (command.who == "here") {
@@ -2055,7 +2070,10 @@ class PlaybackService : MediaLibraryService() {
 
     // ---- What the player does -----------------------------------------------------------------
 
-    private val listening = ListeningPlayback(::clock) { event, scope -> graph.recording.capture(event, scope) }
+    private val listening = ListeningPlayback(::clock, { graph.recording.recaps(it) }) { event, scope ->
+        graph.recording.capture(event, scope)
+    }
+    private var journalPeerEntry: Long? = null
     private var journalReason: StopReason? = null
     private var journalBegan = PlayBegan.HERE
     private var journalCarEntry: Long? = null
@@ -2141,9 +2159,50 @@ class PlaybackService : MediaLibraryService() {
         val observed = if (downloaded != null) {
             song.copy(genres = downloaded.genres, genre = song.genre.ifEmpty { downloaded.genre })
         } else song
-        listening.sounding(scope, entry, observed, PlayOrigin.from(source, if (fromRadio) queue.songs.takeIf { it.isNotEmpty() }?.id(0) else null), began, sound, exo.currentPosition, duration, evidenceEntry)
+        listening.sounding(scope, entry, observed,
+            PlayOrigin.from(source, if (fromRadio) queue.songs.takeIf { it.isNotEmpty() }?.id(0) else null),
+            began, sound, exo.currentPosition, duration, evidenceEntry,
+        ) {
+            val recapSource = (queue.linkSource ?: source).takeIf(String::isNotEmpty)
+            RecapStartFacts(
+                song = recapSong(song, opened),
+                source = recapSource,
+                sourceName = recapSourceName(recapSource, queue.context) { getString(R.string.downloads) },
+                soundedLengthMs = duration,
+                carConnected = graph.car.recordedConnection(),
+                offline = graph.offline.on,
+                shuffle = queue.shuffle,
+                repeat = when (queue.repeat) { Repeat.ALL -> "all"; Repeat.ONE -> "one"; else -> "off" },
+                began = if (journalPeerEntry == entry) PlayBegan.REMOTE else began,
+                sound = if (opened == null) PlaySound.UNKNOWN else sound,
+                origin = queue.linkSource?.let { PlayOrigin.from(it) },
+            )
+        }
+        if (journalPeerEntry == entry) journalPeerEntry = null
         journalBegan = PlayBegan.HERE
         journalCarEntry = null
+    }
+
+    private fun recapSong(song: Song, opened: SongCopy?): Song {
+        val account = era?.account ?: return song
+        val saved = if (opened is SongCopy.Download) account.downloads?.state?.value?.downloaded?.get(song.id)?.song else null
+        val library = account.library
+        val album = song.albumId.takeIf(String::isNotEmpty)?.let { library.pages.held(library.album(it)) }
+        val artists = song.artists.ifEmpty { saved?.artists.orEmpty() }.ifEmpty {
+            if (song.artistId.isNotEmpty() && song.artist.isNotEmpty()) {
+                listOf(org.medianexus.music.net.Credit(song.artistId, song.artist))
+            } else emptyList()
+        }
+        fun complete(credit: org.medianexus.music.net.Credit): org.medianexus.music.net.Credit =
+            if (credit.musicBrainzId != null || credit.id.isEmpty()) credit
+            else credit.copy(musicBrainzId = library.pages.held(library.artist(credit.id))?.musicBrainzId)
+        return song.copy(
+            artists = artists.map(::complete),
+            albumArtists = song.albumArtists.ifEmpty { saved?.albumArtists.orEmpty() }
+                .ifEmpty { album?.artists.orEmpty() }.map(::complete),
+            musicBrainzId = song.musicBrainzId?.takeIf(String::isNotBlank) ?: saved?.musicBrainzId,
+            albumMusicBrainzId = song.albumMusicBrainzId?.takeIf(String::isNotBlank) ?: saved?.albumMusicBrainzId?.takeIf(String::isNotBlank) ?: album?.musicBrainzId,
+        )
     }
 
     private inner class Watcher : Player.Listener {
@@ -2887,7 +2946,7 @@ class PlaybackService : MediaLibraryService() {
             // after connecting: Media3 tells nothing after a car's browser has connected.
             if (CarPresence.isAndroidAuto(controller.packageName)) {
                 org.medianexus.music.update.CarControllers.connected(controller)
-                graph.car?.controller(controller, true)
+                graph.car.controller(controller, true)
             }
             if (graph.phoneLink != null) checkedCallers[controller] = caller
             // An app the person allowed in Settings gets what a headset gets, and it is
@@ -3452,7 +3511,7 @@ class PlaybackService : MediaLibraryService() {
             orderBrowsers.remove(controller)
             subscribedFolders.remove(controller)
             org.medianexus.music.update.CarControllers.disconnected(controller)
-            graph.car?.controller(controller, false)
+            graph.car.controller(controller, false)
             forgetPermission(controller)
             requests.gone(controller)
             handedPlays.removeAll { it.from == controller }

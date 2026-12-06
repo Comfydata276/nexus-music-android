@@ -143,6 +143,30 @@ class ListeningPlaybackTest {
         assertEquals((1_000L..3_600_000L step 10_000L).toList(), positions)
     }
 
+    @Test fun recapCheckpointTracksHeardTimeAndServiceExitClosesTheInterval() {
+        val writer = ListeningPlayback({ time }, recaps = { it == one }) { event, scope ->
+            events.add(scope to event)
+            EventId(0, events.size.toLong())
+        }
+        writer.sounding(one, 10, song, PlayOrigin.from("album:m"), PlayBegan.HERE, PlaySound.STREAM,
+            1_000, null, evidenceEntry = 10)
+        time += 1_000
+        writer.checkpoint(10, 2_000)
+        writer.running(false)
+        time += 2_000
+        writer.checkpoint(10, 2_000)
+        writer.running(true)
+        time += 800
+        writer.endService(10, 2_800)
+        writer.detach()
+        val positions = events.map { it.second }.filterIsInstance<Listening.Position>()
+        assertEquals(listOf(1_000L, 1_000L), positions.map { it.heard })
+        val stop = events.map { it.second }.filterIsInstance<Listening.Stop>().single()
+        assertEquals(1_800L, stop.heard)
+        assertEquals(2_800L, stop.position)
+        assertEquals(StopReason.UNKNOWN, stop.reason)
+    }
+
     @Test fun signOutFinishesOldPlayUnderItsOwnAccountAndNewCarPlayIsSeparate() {
         playback.sounding(one, 10, song, PlayOrigin.from("liked"), PlayBegan.HERE, PlaySound.STREAM, 0, 10_000, evidenceEntry = 10)
         time += 1_000

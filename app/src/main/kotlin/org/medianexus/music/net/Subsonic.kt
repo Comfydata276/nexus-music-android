@@ -351,7 +351,15 @@ class Subsonic(
         return call("getAlbumList2", params, "albumList2", AlbumsWrap.serializer(), ::AlbumsWrap).album
     }
 
-    suspend fun album(id: String): Album = call("getAlbum", listOf("id" to id), "album", Album.serializer(), ::Album)
+    suspend fun album(id: String): Album {
+        val album = call("getAlbum", listOf("id" to id), "album", Album.serializer(), ::Album)
+        return album.copy(songs = album.songs.map { song ->
+            song.copy(
+                albumArtists = song.albumArtists.ifEmpty { album.artists },
+                albumMusicBrainzId = song.albumMusicBrainzId?.takeIf(String::isNotBlank) ?: album.musicBrainzId,
+            )
+        })
+    }
 
     suspend fun artists(): List<Artist> =
         call("getArtists", emptyList(), "artists", IndexesWrap.serializer(), ::IndexesWrap).index.flatMap { it.artist }

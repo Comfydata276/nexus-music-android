@@ -100,6 +100,41 @@ class RecordingTest {
         }
     }
 
+    @Test fun recapChangesOnlyAfterConfirmationForThisLifeAndSurvivesAnOlderServer() = runBlocking {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true)
+        val scope = publish(recorder, 1)
+        val old = Listening.Start(Song(id = "one", title = "First"), PlayOrigin.from(""),
+            PlayBegan.HERE, PlaySound.STREAM, 0)
+        val first = requireNotNull(recorder.capture(old, scope))
+        waitForPending(scope, 2)
+        recorder.recapStatus(RecapStatus(scope.copy(life = JsonPrimitive(2)), true, null, false, false), events::add)
+        withTimeout(8_000) { recorder.continuation(scope, "one") }
+        assertFalse(File(folder.root, "listening-recap").exists())
+
+        recorder.recapStatus(RecapStatus(scope, true, null, false, false), events::add)
+        waitFor("recap_waiting")
+        assertTrue(recorder.recaps(scope))
+        recorder.recapStatus(null, events::add)
+        val second = requireNotNull(recorder.capture(Listening.Stop(first, 2000, null, 1800, StopReason.NEXT), scope))
+        waitFor("recap_waiting") { it["pending"]?.jsonPrimitive?.content == "1" }
+        val receipt = LinkedBlockingQueue<Boolean>()
+        recorder.recapEffect(recordingEvent("read", buildJsonObject {
+            put("read", 45)
+            put("account", scope.account)
+            put("life", scope.life)
+            put("from_sequence", 1)
+            put("max_events", 100)
+            put("max_bytes", 512 * 1024)
+        }), events::add, receipt::add)
+        assertEquals(true, receipt.poll(8, TimeUnit.SECONDS))
+        val row = waitFor("recap_read")["rows"]!!.jsonArray.single().jsonObject
+        assertEquals(second.wire(), row.getValue("id").jsonPrimitive.content)
+        val stop = row.getValue("event").jsonObject
+        assertEquals(first.wire(), stop.getValue("start").jsonPrimitive.content)
+        assertEquals("next", stop.getValue("why").jsonObject.getValue("kind").jsonPrimitive.content)
+        assertNull(withTimeout(8_000) { recorder.continuation(scope, "one") })
+    }
+
     @Test fun privateListeningTextIsAbsentFromEveryIntakeDebugString() {
         val title = "private song title"
         val artist = "private artist"

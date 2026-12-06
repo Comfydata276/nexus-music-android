@@ -91,6 +91,27 @@ class LibraryCopyTest {
     }
 
     @Test
+    fun recapTagsSurviveAReopenWithoutChangingTheShippedSongTable() {
+        val plain = Song(id = "song", title = "First", artists = listOf(Credit("artist", "Pale Ferry")))
+        val tagged = plain.copy(
+            artists = listOf(Credit("artist", "Pale Ferry", "11111111-1111-4111-8111-111111111111")),
+            albumArtists = listOf(Credit("album-artist", "Another Ferry")),
+            musicBrainzId = "22222222-2222-4222-8222-222222222222",
+        )
+        val stamp = CopyStamp(1L, "fixture", 1000L)
+        val base = File(folder.root, "base")
+        val file = File(folder.root, "current")
+        fun saved(song: Song) = LibrarySnapshot(SongTable.Builder().apply { add(song) }.build(),
+            emptyList(), emptyList(), stamp, complete = true)
+        CopyFile.write(base, saved(plain))
+        CopyFile.write(file, saved(tagged))
+        assertTrue(base.readBytes().contentEquals(file.readBytes()))
+        assertEquals(tagged, CopyFile.read(file)?.songs?.song(0))
+        assertTrue(File(folder.root, "current.recap-tags").delete())
+        assertEquals(plain, CopyFile.read(file)?.songs?.song(0))
+    }
+
+    @Test
     fun killedMidFetchItCarriesOnWhereItStopped() = runBlocking {
         val server = Server(55)
         // Held at its fourth page: three are on the phone.
