@@ -388,19 +388,27 @@ class Nexus internal constructor(
     internal fun refreshRecap(scope: JournalScope) = onWorker { recapPress(scope, "recap_refresh") }
 
     /**
-     * Accept needs the server's yes, so the person is waiting for the server (core C32): told
-     * first, whatever the dialog's state (P69 ruling 4). Core ignores an Accept until it has
-     * heard the server in the current epoch. NOTE (core at 59c484c): after a cut call core
-     * keeps the backend as seen but drops its confirmation, and `person_waiting` asks nothing
-     * for a backend seen this run, so this does not yet bring the check forward: core's part
-     * (in the recap core slice) makes it do so.
+     * The notice's Accept (C53). Core holds it for exactly this sign-in, account and life, at most
+     * 60 s and never while the dialog is off screen, and when it has not heard the server in this
+     * epoch it says itself that the person is waiting for the server (C32). (Until P72 the phone
+     * told that first, P69 ruling 4: core's own press now does it, so the phone no longer does.)
      */
-    internal fun acceptRecap(scope: JournalScope) = onWorker {
-        if (machine == 0L) return@onWorker
-        waitingTold.incrementAndGet()
-        tell(WAITING_FOR_SERVER)
-        recapPress(scope, "recap_accept")
-    }
+    internal fun acceptRecap(scope: JournalScope) = onWorker { recapPress(scope, "recap_accept") }
+
+    /**
+     * The notice's dialog closed, by any way (Later, back, a tap outside, the account changed or
+     * signed out, the screen gone): a held Accept is dropped and nothing that ends later shows a
+     * line on it (C53). Not scoped: the dialog that closed may belong to an account no longer the
+     * one signed in, and core's Later drops whatever is held.
+     */
+    internal fun recapLater() = onWorker { if (machine != 0L) tellAccount(recordingEvent("recap_later", emptyLine)) }
+
+    /** The notice's dialog is not in front of the person (C53): core refuses an Accept and sends
+     *  none held until [recapShown]. */
+    internal fun recapHidden() = onWorker { if (machine != 0L) tellAccount(recordingEvent("recap_hidden", emptyLine)) }
+
+    /** The notice's dialog is in front of the person again (C53): a press counts from here. */
+    internal fun recapShown() = onWorker { if (machine != 0L) tellAccount(recordingEvent("recap_shown", emptyLine)) }
 
     private fun recapPress(scope: JournalScope, action: String) {
         if (machine != 0L && keptRecapStatus.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {

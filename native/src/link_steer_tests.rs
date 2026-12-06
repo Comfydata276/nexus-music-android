@@ -2176,20 +2176,91 @@ fn one_host_held_next_on_a_painted_full_is_refused_in_cores_words() {
     assert!(rig.phone.presses.is_empty(), "the press is settled: {:?}", rig.phone.presses);
 }
 
-/// Ruling 1, the case Part 2 (core's C52) is to cure: a second Next made on A's paint after
-/// Den confirmed the first but before the phone repainted is, for now, refused, and in core's
-/// words (never the bridge's); nothing more is skipped.
+/// As [`answer_as_den`] for one press, ending sooner (the rig has nonces for some 64 turns): Den
+/// answers looks and carries out the press, then three quiet ticks. With the time it ended.
+/// The press's own words are kept with the rest.
+fn answer_one_press_as_den(rig: &mut Rig, out: Output, (generation, queue_number): (u64, u64), song: usize,
+    mut den: LiveState, mut at: u64) -> (Vec<(Command, Against)>, Vec<String>, LiveState, u64)
+{
+    let mut queue: VecDeque<ToPeer> = sends(&out).collect();
+    let mut words: Vec<String> = said(&out);
+    let mut done = Vec::new();
+    let (mut quiet, mut idle) = (0, 0);
+    // (Never carried out: given up after 20 quiet ticks, a second of the rig's time, and the
+    // caller's assertion says so.)
+    while quiet < 3 && idle < 20 {
+        let Some(frame) = queue.pop_front() else {
+            let out = rig.turn(at, Event::Tick, stopped(), &no_command, &|| None);
+            at += 50;
+            if done.is_empty() { idle += 1; } else { quiet += 1; }
+            words.extend(said(&out));
+            queue.extend(sends(&out));
+            continue;
+        };
+        let (generation, song) = if done.is_empty() { (generation, song) } else { (generation + 1, song + 1) };
+        match LiveAsk::read(&frame.payload) {
+            Some((LiveAsk::Do { command: Command::Next, against }, _)) => {
+                done.push((Command::Next, against));
+                den = den_in(rig, (generation + 1, queue_number), song + 1, den.playing, false);
+                rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, exact_reply(&den));
+            }
+            Some((LiveAsk::Look(_), _)) => {
+                let full = den_in(rig, (generation, queue_number), song, den.playing, true);
+                rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, full.payload().unwrap());
+            }
+            Some((other, _)) => panic!("{other:?}"),
+            None => continue,
+        }
+        let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+        at += 50;
+        words.extend(said(&out));
+        queue.extend(sends(&out));
+    }
+    (done, words, den, at)
+}
+
+/// P72 (core C52; P70 pinned the refusal here, the case C52 was to cure): a second Next made on
+/// A's paint after Den confirmed the first, before the phone repainted, continues the person's
+/// run. The bridge hands core the same capture (A's view) each time; core sends the press
+/// against what the run produced, Den skips once more, and nothing is said. A third on the same
+/// capture, within 2,000 ms of the second's confirmation, skips a third song.
 #[test]
-fn one_host_next_after_the_first_was_confirmed_but_before_the_repaint_is_refused_by_core() {
+fn one_host_next_after_the_first_was_confirmed_but_before_the_repaint_continues_the_run() {
+    let (mut rig, device, view) = followed_den_on_a();
+    let first = rig.turn(250, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
+    let den = den_at(&rig, 1, 0, true, false);
+    // Den answers core's look, then the Next: core takes the confirmation at that turn.
+    let (done, words, den, at) = answer_one_press_as_den(&mut rig, first, (1, 9), 0, den, 300);
+    assert_eq!(commands(&done), vec![Command::Next], "{words:?}");
+    assert!(words.is_empty(), "{words:?}");
+    // Still on A's view (the same capture), 1,000 ms after that turn.
+    let second = rig.turn(at + 850, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
+    let (done, words, den, at) = answer_one_press_as_den(&mut rig, second, (2, 9), 1, den, at + 900);
+    assert_eq!(commands(&done), vec![Command::Next], "the second Next was not carried out: {words:?}");
+    assert_eq!(done[0].1.at.generation, 2, "the second goes against what the first produced: {done:?}");
+    assert_eq!(den.title, "Cedar Lane");
+    assert!(words.is_empty(), "{words:?}");
+    let third = rig.turn(at + 850, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
+    let (done, words, den, _) = answer_one_press_as_den(&mut rig, third, (3, 9), 2, den, at + 900);
+    assert_eq!(commands(&done), vec![Command::Next], "the third Next was not carried out: {words:?}");
+    assert_eq!(done[0].1.at.generation, 3, "{done:?}");
+    assert_eq!(den.title, "Delta Pier");
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// P72 (core C52's bound): a Next on A's paint reaching core more than 2,000 ms after core took
+/// the first's confirmation continues nothing: core refuses it once, in its own words (never the
+/// bridge's), and nothing more is skipped.
+#[test]
+fn one_host_next_more_than_two_seconds_after_the_confirmation_is_refused_once_by_core() {
     let (mut rig, device, view) = followed_den_on_a();
     let first = rig.turn(250, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
     let den = den_at(&rig, 1, 0, true, false);
     let (done, words, _) = answer_as_den(&mut rig, &[first], (1, 9), 0, den, 300, false);
     assert_eq!(commands(&done), vec![Command::Next], "{words:?}");
-    assert!(words.is_empty(), "{words:?}");
-    let second = rig.turn(1_000, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
+    let second = rig.turn(2_600, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
     let mut outs = vec![second];
-    for at in [1_050, 1_500, 13_000] {
+    for at in [2_650, 3_000, 15_000] {
         outs.push(rig.turn(at, Event::Tick, stopped(), &no_command, &|| None));
     }
     assert_eq!(nexts(&outs), 0, "a second song was skipped");
@@ -2197,6 +2268,31 @@ fn one_host_next_after_the_first_was_confirmed_but_before_the_repaint_is_refused
     assert_eq!(words.len(), 1, "one voice: {words:?}");
     assert_ne!(words[0], words::STEERING_VIEW_CHANGED, "the bridge spoke, not core");
     assert!(words[0].contains("Den"), "{words:?}");
+}
+
+/// P72 (core C52): three quick Nexts on one capture (A's painted view, each before any answer)
+/// skip three songs, each sent against what the one before produced, in silence.
+#[test]
+fn one_host_three_quick_nexts_on_one_capture_skip_three_songs() {
+    let (done, words, den) = host_presses_in_a_row(&[json!("next"), json!("next"), json!("next")], false);
+    assert_eq!(commands(&done), vec![Command::Next, Command::Next, Command::Next], "{words:?}");
+    let generations: Vec<u64> = done.iter().map(|(_, against)| against.at.generation).collect();
+    assert_eq!(generations, vec![1, 2, 3], "each against what the one before reached: {done:?}");
+    assert_eq!(den.title, "Delta Pier");
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// P72 (core C52, one message per run): two or three quick Nexts on one capture, the first
+/// refused by Den: the run ends there, nothing behind it is sent, and the phone says ONE thing.
+#[test]
+fn one_host_a_refused_run_of_quick_nexts_says_one_thing() {
+    for presses in [2, 3] {
+        let (done, words, den) = host_presses_in_a_row(&vec![json!("next"); presses], true);
+        assert_eq!(commands(&done), vec![Command::Next], "{presses} presses: only the first reached Den: {words:?}");
+        assert_eq!(den.title, "North Arcade", "{presses} presses");
+        assert_eq!(words.len(), 1, "{presses} presses, one message: {words:?}");
+        assert_ne!(words[0], words::STEERING_VIEW_CHANGED, "the bridge spoke, not core");
+    }
 }
 
 /// Ruling 1 (core's rule 13): a queue row tapped on a paint one generation old (Den paused

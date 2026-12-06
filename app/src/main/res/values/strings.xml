@@ -823,7 +823,6 @@
     <string name="nexus_recap_full">Your listening history on this server is full</string>
     <string name="nexus_recap_later">Later</string>
     <string name="nexus_recap_accept">Accept</string>
-    <string name="nexus_recap_accepting">Accepting…</string>
     <string name="nexus_listening_done">Done</string>
     <string name="diagnostics_recording_notice">What your Nexus server records</string>
     <string name="diagnostics_what_sent">What is sent</string>

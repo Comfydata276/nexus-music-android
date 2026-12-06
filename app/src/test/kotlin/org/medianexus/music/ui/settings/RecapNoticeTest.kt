@@ -1,0 +1,262 @@
+package org.medianexus.music.ui.settings
+
+import android.app.Application
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.activity.ComponentDialog
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.JsonPrimitive
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.nexus.JournalScope
+import org.medianexus.music.nexus.RecapStatus
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
+
+/**
+ * P72 (core C53): the recap notice's dialog on the phone, drawn by Compose in its own window, as
+ * Settings draws it ([RecordingSetting] with the state core gives), and what it tells core:
+ * - every way it closes tells `recap_later` (Later, back, a tap outside, the account changed,
+ *   signed out, the activity destroyed while it shows);
+ * - `recap_hidden` / `recap_shown` on the lifecycle's edges (RESUMED) and the dialog window's
+ *   focus (something drawn over it);
+ * - Later can be pressed while an Accept is out or held;
+ * - the line beside the buttons is core's `words`, exactly, and there is no phone wording.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
+class RecapNoticeTest {
+    private val scope = JournalScope(JsonPrimitive("b0"), JsonPrimitive("7"), JsonPrimitive(1))
+    private val other = JournalScope(JsonPrimitive("b0"), JsonPrimitive("8"), JsonPrimitive(1))
+    private val notice = "What is recorded\n\nYour plays, likes and playlists.\n\nYou can say Later."
+    private fun offered(on: JournalScope = scope, accepting: Boolean = false, words: String? = null) =
+        RecapStatus(on, confirmed = false, notice = notice, accepting = accepting, accountFull = false, words = words)
+
+    private class Told : RecapNoticeTold {
+        val said = mutableListOf<String>()
+        override fun refresh(scope: JournalScope) { said += "refresh" }
+        override fun accept(scope: JournalScope) { said += "accept" }
+        override fun later() { said += "later" }
+        override fun hidden() { said += "hidden" }
+        override fun shown() { said += "shown" }
+    }
+
+    private fun frames(millis: Long = 200) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+
+    private fun composeRoots(view: View): List<ViewRootForTest> = when {
+        view is ViewRootForTest -> listOf(view)
+        view is ViewGroup -> (0 until view.childCount).flatMap { composeRoots(view.getChildAt(it)) }
+        else -> emptyList()
+    }
+
+    private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
+    private fun nodes(view: View) = composeRoots(view).flatMap { nodes(it.semanticsOwner.unmergedRootSemanticsNode) }
+    private fun texts(view: View) = nodes(view).flatMap { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } }
+
+    private fun dialog(): ComponentDialog? = (ShadowDialog.getLatestDialog() as? ComponentDialog)?.takeIf { it.isShowing }
+
+    private fun button(view: View, words: String): SemanticsNode = composeRoots(view)
+        .flatMap { nodes(it.semanticsOwner.rootSemanticsNode) }
+        .first { node -> node.config.getOrNull(SemanticsActions.OnClick) != null && node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == words } == true }
+
+    /** The window's focus as Android gives it: through the window's root (ViewRootImpl), as
+     *  Robolectric's own ActivityController.windowFocusChanged does for an activity. */
+    private fun focus(decor: View, has: Boolean, frame: Boolean = true) {
+        val root = View::class.java.getMethod("getViewRootImpl").invoke(decor)!!
+        val one = root.javaClass.methods.firstOrNull { it.name == "windowFocusChanged" && it.parameterTypes.contentEquals(arrayOf(Boolean::class.javaPrimitiveType)) }
+        if (one != null) one.invoke(root, has)
+        else root.javaClass.getMethod("windowFocusChanged", Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType).invoke(root, has, true)
+        if (frame) frames(50) else shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun press(node: SemanticsNode) { node.config[SemanticsActions.OnClick].action!!.invoke() }
+    private fun enabled(node: SemanticsNode) = !node.config.contains(SemanticsProperties.Disabled)
+
+    /** Each test's activity, ended after it whatever happened (one left running, by a test that
+     *  failed half-way, keeps its dialog and frame clock for the next test). */
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun end() {
+        for (controller in made) runCatching { if (!controller.get().isDestroyed) controller.pause().stop().destroy() }
+        frames()
+    }
+
+    private class Screen(val controller: ActivityController<ComponentActivity>, val told: Told, val state: androidx.compose.runtime.MutableState<Pair<RecapStatus?, String?>>)
+
+    /** Settings' recording row with the dialog opened by its button, focused, in front. */
+    private fun opened(status: RecapStatus? = offered(), words: String? = null): Screen {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        val told = Told()
+        val state = mutableStateOf(status to words)
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value.first, state.value.second, told) } }
+        frames()
+        press(button(controller.get().window.decorView, "Read"))
+        frames()
+        assertNotNull("the dialog is up", dialog())
+        focus(dialog()!!.window!!.decorView, true)
+        frames()
+        assertEquals("opened, then in front", listOf("refresh"), told.said.take(1))
+        assertEquals("shown", told.said.last())
+        told.said.clear()
+        return Screen(controller, told, state)
+    }
+
+    private fun assertClosedWithLater(screen: Screen, how: String) {
+        frames()
+        assertNull("$how closes the dialog", dialog())
+        assertEquals("$how tells core Later, then not on screen, once", listOf("later", "hidden"), screen.told.said)
+    }
+
+    @Test
+    fun laterTellsCoreLater() {
+        val screen = opened()
+        press(button(dialog()!!.window!!.decorView, "Later"))
+        assertClosedWithLater(screen, "Later")
+    }
+
+    @Test
+    fun backTellsCoreLater() {
+        val screen = opened()
+        dialog()!!.onBackPressedDispatcher.onBackPressed()
+        assertClosedWithLater(screen, "Back")
+    }
+
+    @Test
+    fun aTapOutsideTellsCoreLater() {
+        val screen = opened()
+        val up = dialog()!!
+        val at = SystemClock.uptimeMillis()
+        // Through the dialog as Android hands it a touch: its window first, then the dialog. A
+        // point beyond the window's own edge is outside it, wherever the window lies.
+        up.dispatchTouchEvent(MotionEvent.obtain(at, at, MotionEvent.ACTION_DOWN, -200f, -200f, 0))
+        up.dispatchTouchEvent(MotionEvent.obtain(at, at + 50, MotionEvent.ACTION_UP, -200f, -200f, 0))
+        assertClosedWithLater(screen, "A tap outside")
+    }
+
+    @Test
+    fun anotherAccountClosesTheDialogAndTellsCoreLater() {
+        val screen = opened()
+        screen.state.value = offered(on = other) to null
+        assertClosedWithLater(screen, "Another account signed in")
+    }
+
+    @Test
+    fun signingOutClosesTheDialogAndTellsCoreLater() {
+        val screen = opened()
+        screen.state.value = null to null
+        assertClosedWithLater(screen, "Signing out")
+    }
+
+    @Test
+    fun theActivityDestroyedWhileTheDialogShowsTellsCoreLater() {
+        val screen = opened()
+        screen.controller.pause()
+        frames()
+        screen.controller.stop().destroy()
+        frames()
+        assertEquals("paused: not on screen; destroyed: Later", listOf("hidden", "later", "hidden"), screen.told.said)
+    }
+
+    @Test
+    fun theLifecycleAndTheWindowsFocusTellCoreHiddenAndShown() {
+        val screen = opened()
+        val decor = dialog()!!.window!!.decorView
+        screen.controller.pause()
+        frames()
+        assertEquals("paused (another activity, the screen off, the app in the background)", listOf("hidden"), screen.told.said)
+        screen.controller.stop()
+        frames()
+        assertEquals("stopped: still hidden, told once", listOf("hidden"), screen.told.said)
+        screen.controller.start().resume()
+        frames()
+        assertEquals("in front again", listOf("hidden", "shown"), screen.told.said)
+        focus(decor, false)
+        frames()
+        assertEquals("something drawn over the dialog", listOf("hidden", "shown", "hidden"), screen.told.said)
+        focus(decor, true)
+        frames()
+        assertEquals("uncovered", listOf("hidden", "shown", "hidden", "shown"), screen.told.said)
+        // Resumed but covered: not in front.
+        focus(decor, false)
+        screen.controller.pause()
+        screen.controller.resume()
+        frames()
+        assertEquals("resumed under something", "hidden", screen.told.said.last())
+        assertTrue("the dialog stays up through all of it", dialog() != null)
+    }
+
+    /** An activity in the background draws no frames: what is told on its edges must not wait
+     *  for one (walked: the app sent home with an Accept held, P72 W3 A7). Nothing here lets the
+     *  frame clock move; only what is due now runs. */
+    @Test
+    fun theEdgesAreToldWithoutWaitingForAFrame() {
+        val screen = opened()
+        val decor = dialog()!!.window!!.decorView
+        screen.controller.pause().stop()
+        assertEquals("sent to the background: told at once, with no frame drawn", listOf("hidden"), screen.told.said)
+        screen.controller.start().resume()
+        assertEquals("back in front", listOf("hidden", "shown"), screen.told.said)
+        focus(decor, false, frame = false)
+        assertEquals("covered", listOf("hidden", "shown", "hidden"), screen.told.said)
+        focus(decor, true, frame = false)
+        assertEquals("uncovered", listOf("hidden", "shown", "hidden", "shown"), screen.told.said)
+    }
+
+    @Test
+    fun laterCanBePressedWhileAnAcceptIsOutAndAcceptCannot() {
+        val screen = opened(offered(accepting = true, words = "Accepting…"))
+        val decor = dialog()!!.window!!.decorView
+        assertTrue("Later is enabled while accepting", enabled(button(decor, "Later")))
+        assertFalse("Accept takes no second press while accepting", enabled(button(decor, "Accept")))
+        press(button(decor, "Later"))
+        assertClosedWithLater(screen, "Later while accepting")
+    }
+
+    @Test
+    fun theWordsShownAreCores() {
+        val screen = opened(offered())
+        val decor = dialog()!!.window!!.decorView
+        val before = texts(decor)
+        assertFalse("no phone wording for accepting", "Accepting…" in before)
+        press(button(decor, "Accept"))
+        assertEquals(listOf("accept"), screen.told.said)
+        // Whatever core says is shown as it is, and only that; the Accept button keeps its name.
+        for (words in listOf("Accepting…", "Couldn't reach your Nexus server. Try again.", "Not accepted yet. Press Accept again.",
+            "Offline mode is on. Turn it off to accept.", "Words only core would say, 17")) {
+            screen.state.value = offered(accepting = words == "Accepting…", words = words) to null
+            frames()
+            val shown = texts(dialog()!!.window!!.decorView)
+            assertTrue("core's words \"$words\" are on the dialog: $shown", words in shown)
+            assertEquals("one line of words beside the buttons", before.size + 1, shown.size)
+            assertTrue("the button is still Accept", "Accept" in shown)
+        }
+        screen.state.value = offered() to null
+        frames()
+        assertEquals("no words from core, no line", before, texts(dialog()!!.window!!.decorView))
+    }
+}

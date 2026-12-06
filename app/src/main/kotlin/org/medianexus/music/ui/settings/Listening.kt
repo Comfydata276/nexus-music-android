@@ -57,7 +57,14 @@ internal fun RecordingSetting(graph: Graph) {
     val nexus = graph.nexus ?: return
     val words by nexus.recordingWords.collectAsStateWithLifecycle()
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
+    RecordingSetting(recap, words, remember(nexus) { NexusRecapTold(nexus) })
+}
+
+@Composable
+internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, words: String?, told: RecapNoticeTold) {
     val notice = recap?.notice ?: words ?: return
+    // (Keyed by the account: another account signed in, or none, closes the dialog, and its
+    // close is told as every close is: RecapNotice.)
     var open by remember(recap?.scope) { mutableStateOf(false) }
     val status = recap
     val detail = when {
@@ -70,29 +77,126 @@ internal fun RecordingSetting(graph: Graph) {
     SettingRow(stringResource(R.string.nexus_records_title), detail) {
         TextButton(stringResource(R.string.nexus_records_read), onClick = {
             open = true
-            status?.let { nexus.refreshRecap(it.scope) }
+            status?.let { told.refresh(it.scope) }
         })
     }
-    if (open) {
-        val close = { open = false }
-        val ask = status?.takeIf { !it.confirmed && it.notice != null }
-        ListeningDialogFrame(stringResource(R.string.nexus_records_title), close, actions = {
-            if (ask == null) {
-                TextButton(stringResource(R.string.nexus_listening_done), onClick = close, primary = true)
-            } else {
-                TextButton(stringResource(R.string.nexus_recap_later), onClick = close, enabled = !ask.accepting)
-                TextButton(
-                    stringResource(if (ask.accepting) R.string.nexus_recap_accepting else R.string.nexus_recap_accept),
-                    enabled = !ask.accepting,
-                    onClick = { nexus.acceptRecap(ask.scope) },
-                    primary = true,
-                )
-            }
-        }) {
-            notice.substringAfter("\n\n").split("\n\n").forEach { paragraph ->
-                ListeningText(paragraph)
-            }
+    if (open) RecapNotice(status, notice, told, close = { open = false })
+}
+
+/** What the recap notice's dialog tells core (C53). Core decides; the app only says what the
+ *  person did and whether the dialog is in front of them. */
+internal interface RecapNoticeTold {
+    fun refresh(scope: org.medianexus.music.nexus.JournalScope)
+    fun accept(scope: org.medianexus.music.nexus.JournalScope)
+    fun later()
+    fun hidden()
+    fun shown()
+}
+
+private class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus) : RecapNoticeTold {
+    override fun refresh(scope: org.medianexus.music.nexus.JournalScope) = nexus.refreshRecap(scope)
+    override fun accept(scope: org.medianexus.music.nexus.JournalScope) = nexus.acceptRecap(scope)
+    override fun later() = nexus.recapLater()
+    override fun hidden() = nexus.recapHidden()
+    override fun shown() = nexus.recapShown()
+}
+
+/**
+ * **The recap notice's dialog** (C53), while it is in the composition:
+ * - every way it closes tells core `recap_later` then `recap_hidden`, once: Later, back and a
+ *   tap outside (through [close]), and the dialog leaving the composition for any reason (the
+ *   account changed or signed out, the screen left, the activity destroyed);
+ * - while it is up, `recap_shown` when it is in front of the person and `recap_hidden` when it
+ *   is not. In front means the activity is RESUMED (Android's lifecycle: in the foreground and
+ *   taking input; not paused by another activity or a system dialog, the screen off, the app in
+ *   the background, stopped or destroyed) **and** the dialog's own window has the input focus
+ *   (Android's window focus: nothing drawn over it, such as the app's own notices, a system
+ *   dialog or the notification shade). Either one alone misses a case the person would call
+ *   "not on screen": a notice drawn over the dialog leaves the activity resumed, and the
+ *   window's focus alone says nothing of a stopped activity at start;
+ * - Later stays pressable while an Accept is out or held; Accept takes no second press then;
+ * - the line beside the buttons is `recap_status.words`, core's, exactly.
+ */
+@Composable
+internal fun RecapNotice(
+    status: org.medianexus.music.nexus.RecapStatus?,
+    notice: String,
+    told: RecapNoticeTold,
+    close: () -> Unit,
+) {
+    val edges = remember(told) { RecapNoticeEdges(told) }
+    DisposableEffect(edges) { onDispose { edges.closed() } }
+    val dismiss = { edges.closed(); close() }
+    // The activity's lifecycle (taken outside the dialog: a dialog's own lifecycle does not follow
+    // the activity's pause), told from its own callback the moment it moves: an activity in the
+    // background draws no frames, so nothing told on it may wait for a recomposition.
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(edges, owner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { source, _ ->
+            edges.resumed(source.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         }
+        // (Added, it is told the state as it is now.)
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    val ask = status?.takeIf { !it.confirmed && it.notice != null }
+    ListeningDialogFrame(stringResource(R.string.nexus_records_title), dismiss, status = ask?.words, actions = {
+        if (ask == null) {
+            TextButton(stringResource(R.string.nexus_listening_done), onClick = dismiss, primary = true)
+        } else {
+            TextButton(stringResource(R.string.nexus_recap_later), onClick = dismiss)
+            TextButton(
+                stringResource(R.string.nexus_recap_accept),
+                enabled = !ask.accepting,
+                onClick = { told.accept(ask.scope) },
+                primary = true,
+            )
+        }
+    }) {
+        // The dialog window's focus (this view is in the dialog's window, not the activity's),
+        // from the window's own listener, for the same reason.
+        val view = androidx.compose.ui.platform.LocalView.current
+        DisposableEffect(edges, view) {
+            val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { has -> edges.focused(has) }
+            view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+            edges.focused(view.hasWindowFocus())
+            onDispose { view.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(listener) }
+        }
+        notice.substringAfter("\n\n").split("\n\n").forEach { paragraph ->
+            ListeningText(paragraph)
+        }
+    }
+}
+
+/** Tells each edge once, in the order seen: in front / not, and the close (after which
+ *  nothing more is told for this dialog). Main thread only. */
+private class RecapNoticeEdges(private val told: RecapNoticeTold) {
+    private var closed = false
+    private var inFront: Boolean? = null
+    private var resumed: Boolean? = null
+    private var focused: Boolean? = null
+
+    fun resumed(now: Boolean) { resumed = now; update() }
+    fun focused(now: Boolean) { focused = now; update() }
+
+    /** In front: the activity resumed and the dialog's window focused (each known). */
+    private fun update() {
+        val resumed = resumed ?: return
+        val focused = focused ?: return
+        inFront(resumed && focused)
+    }
+
+    private fun inFront(now: Boolean) {
+        if (closed || inFront == now) return
+        inFront = now
+        if (now) told.shown() else told.hidden()
+    }
+
+    fun closed() {
+        if (closed) return
+        closed = true
+        told.later()
+        told.hidden()
     }
 }
 
@@ -205,6 +309,7 @@ internal fun ListeningDialogFrame(
     close: () -> Unit,
     dismissible: Boolean = true,
     scrollAll: Boolean = false,
+    status: String? = null,
     actions: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
@@ -221,6 +326,8 @@ internal fun ListeningDialogFrame(
             BasicText(title, Modifier.semantics { heading() }, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
             val bodyScroll = if (scrollAll) Modifier else Modifier.weight(1f, fill = false).verticalScroll(scroll)
             Column(bodyScroll, verticalArrangement = Arrangement.spacedBy(12.dp)) { content() }
+            // A line beside the buttons, outside the scroll, so it is seen when it changes.
+            status?.let { ListeningText(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End),

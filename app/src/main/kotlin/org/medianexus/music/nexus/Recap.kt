@@ -39,8 +39,14 @@ internal data class RecapStatus(
     val scope: JournalScope,
     val confirmed: Boolean,
     val notice: String?,
+    /** An Accept is out or held in core (C53): the dialog takes no other Accept meanwhile. */
     val accepting: Boolean,
     val accountFull: Boolean,
+    /** What the notice's dialog says beside its buttons, in core's words exactly (C53):
+     *  "Accepting…", or why the last Accept ended without the server's yes. */
+    val words: String? = null,
+    /** The last Accept ended without the server's yes and nothing is held (C53). */
+    val unreachable: Boolean = false,
 ) {
     companion object {
         fun read(value: JsonObject): RecapStatus? {
@@ -51,6 +57,8 @@ internal data class RecapStatus(
                 (value["notice"] as? JsonPrimitive)?.contentOrNull,
                 (value["accepting"] as? JsonPrimitive)?.booleanOrNull == true,
                 (value["account_full"] as? JsonPrimitive)?.booleanOrNull == true,
+                (value["words"] as? JsonPrimitive)?.contentOrNull,
+                (value["unreachable"] as? JsonPrimitive)?.booleanOrNull == true,
             )
         }
     }

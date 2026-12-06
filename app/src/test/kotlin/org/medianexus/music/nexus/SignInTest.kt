@@ -164,12 +164,13 @@ class SignInTest {
         val offered = status("initial offer") { it.notice != null && !it.accepting }
         val waitingBefore = driver.waitingTold.get()
         driver.acceptRecap(offered.scope)
-        // The press tells core first that the person waits for the server (C32), so after a cut
-        // call it asks at once instead of at its next routine check (P69 ruling 4).
-        runBlocking { withTimeout(2_000) { while (driver.waitingTold.get() <= waitingBefore) kotlinx.coroutines.delay(20) } }
-        assertEquals(waitingBefore + 1, driver.waitingTold.get())
+        // Core's own press says the person waits for the server when it must (C53); the phone no
+        // longer tells it first (P72 removed P69 ruling 4's tell).
         try {
-            assertFalse(status("accepting") { it.accepting }.confirmed)
+            val accepting = status("accepting") { it.accepting }
+            assertFalse(accepting.confirmed)
+            assertEquals("core's words while the Accept is out", "Accepting…", accepting.words)
+            assertEquals(waitingBefore, driver.waitingTold.get())
             accountNetworkTurn(driver)
             assertTrue(arrived.await(8, TimeUnit.SECONDS))
         } finally {
@@ -178,6 +179,9 @@ class SignInTest {
         val again = status("offer after failure") { !it.accepting }
         assertEquals(offered.notice, again.notice)
         assertFalse(again.confirmed)
+        // A 500 is "couldn't reach", in core's words, and the next press tries again (C53).
+        assertEquals("Couldn't reach your Nexus server. Try again.", again.words)
+        assertTrue(again.unreachable)
         assertNotNull(graph.recording.capture(noticePlay()))
         runBlocking { withTimeout(8_000) { graph.recording.continuation(offered.scope, "unused") } }
         assertFalse(graph.recording.recaps(offered.scope))

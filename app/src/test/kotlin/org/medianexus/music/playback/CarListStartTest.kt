@@ -116,6 +116,18 @@ class CarListStartTest {
         }
     }
 
+    /**
+     * Online, as the app knows it. The first ask after the sign-in is given four seconds; on a
+     * busy machine it can be given up, and the app then takes the server to be out of reach and
+     * asks again only while something wants to know (a screen in front, something playing,
+     * something waiting): nothing does here, so this asks as a screen coming to the front would
+     * ([ServerWatch.nudge]: only while out of reach, never beside an ask already out).
+     */
+    private fun online(what: String = "online", and: () -> Boolean = { true }) = until(what) {
+        app.graph.watch.nudge()
+        app.graph.watch.state.value.let { it.sure && !it.offline } && and()
+    }
+
     /** The car chooses an id, as Android Auto does (the platform session's playFromMediaId). */
     private fun car(id: String) {
         val implementation = ReflectionHelpers.getField<Any>(inside.session, "impl")
@@ -241,7 +253,7 @@ class CarListStartTest {
         until("the server's Liked songs") {
             kotlinx.coroutines.runBlocking { account.likes.refresh(); account.pages.kept(account.library.liked())?.songs?.size == 3 }
         }
-        until("online, and the downloads") { app.graph.watch.state.value.let { it.sure && !it.offline } && downloads.shown.value.downloaded.size == 2 }
+        online("online, and the downloads") { downloads.shown.value.downloaded.size == 2 }
         val changes = mutableSetOf<String>()
         val browser = browser(changes)
         answer(browser.subscribe("home", null))
@@ -268,7 +280,7 @@ class CarListStartTest {
                 Song(id = "like2", title = "Two", duration = 180),
             )))
         }
-        until("online") { app.graph.watch.state.value.let { it.sure && !it.offline } }
+        online()
         val changes = mutableSetOf<String>()
         val car = browser(changes)
         answer(car.subscribe("home", null))
@@ -303,7 +315,7 @@ class CarListStartTest {
             until("download operation") { isCompleted }
             return runBlocking { await() }
         }
-        until("online") { app.graph.watch.state.value.let { it.sure && !it.offline } }
+        online()
         account.scope.async(Dispatchers.Main.immediate) { downloads.download(emptyList()) }.reply()
         for (song in listOf(a, b)) {
             val file = File(account.catalogue.dir, "${song.id}.flac").apply { writeBytes(byteArrayOf(1)) }
@@ -413,7 +425,7 @@ class CarListStartTest {
         val account = checkNotNull(app.graph.accounts.state.value)
         val spec = account.library.playlist("p1")
         val id = "playlist/p1"
-        until("online") { app.graph.watch.state.value.let { it.sure && !it.offline } }
+        online()
         runBlocking { account.library.fresh(spec) }
         val changes = mutableListOf<String>()
         val car = browser(changes)

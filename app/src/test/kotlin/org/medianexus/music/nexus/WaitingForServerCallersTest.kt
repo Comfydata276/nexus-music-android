@@ -115,19 +115,26 @@ class WaitingForServerCallersTest {
                 assertTrue("$path:${index + 1} is not at a press: $line", pressHandlers.any { it in around })
             }
         }
-        // Core's own three: cameToFront, waitingForServer, and acceptRecap (P69 ruling 4: the
-        // recap notice's Accept needs the server's yes). acceptRecap's one caller is the Accept
-        // button's onClick in Settings' notice dialog.
+        // Core's own two: cameToFront and waitingForServer. (acceptRecap told it too until P72,
+        // P69 ruling 4; since core C53 the Accept press itself makes core say the person is
+        // waiting for the server, so the phone does not.) acceptRecap's one caller is still the
+        // Accept button's onClick in Settings' notice dialog.
         val nexus = File(main, "nexus/Nexus.kt").readText()
-        assertEquals(3, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+        assertEquals(2, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+        assertTrue("acceptRecap tells core only the Accept",
+            nexus.substringAfter("internal fun acceptRecap(").substringBefore("\n").contains("recapPress(scope, \"recap_accept\")"))
         val accepts = kotlinFiles().flatMap { file ->
             file.readLines().mapIndexedNotNull { i, line ->
-                if ("acceptRecap(" in line && "fun " !in line) Triple(file.relativeTo(main).path, i, file.readLines()) else null
+                if ("acceptRecap(" in line && "fun acceptRecap(" !in line) Triple(file.relativeTo(main).path, i, file.readLines()) else null
             }
         }.toList()
         assertEquals("acceptRecap's callers", listOf("ui/settings/Listening.kt"), accepts.map { it.first })
         val (_, at, lines) = accepts.single()
-        assertTrue("acceptRecap is called from a press", lines[at].trim().startsWith("onClick = {"))
+        // (Through the dialog's RecapNoticeTold, whose accept is called at the Accept button only.)
+        assertTrue("acceptRecap is RecapNoticeTold's accept", lines[at].trim().startsWith("override fun accept("))
+        val told = lines.withIndex().filter { "told.accept(" in it.value }
+        assertEquals("told.accept is called once", 1, told.size)
+        assertTrue("told.accept is called from a press", told.single().value.trim().startsWith("onClick = {"))
     }
 
     @Test

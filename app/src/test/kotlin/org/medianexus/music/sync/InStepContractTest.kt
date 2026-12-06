@@ -136,6 +136,10 @@ class InStepContractTest {
         val server = PretendServer().apply { put("a", windows) }
         val phone = phone()
         phone.pin("mine")
+        // A new log's first write (the whole file) is made in the background; until it is made,
+        // plays noted meanwhile go into that whole file and nothing is appended. Wait for it, so
+        // that the plays the exchange brings are appended (on a busy machine it can come late).
+        phone.log.flushed()
         // The phone's log can't be written (the disk is full).
         val real = phone.log.appendBytes
         phone.log.appendBytes = { _, _ -> throw IOException("No space left on device") }
