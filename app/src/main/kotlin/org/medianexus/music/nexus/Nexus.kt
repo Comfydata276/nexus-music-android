@@ -90,6 +90,10 @@ class Nexus internal constructor(
     private val accountCallForTests: ((JsonObject) -> Unit)? = null,
     private val afterHttpPreparedForTests: ((String) -> Unit)? = null,
     private val awake: (() -> Long)? = null,
+    /** Tests only (PL1): wraps each timer thread the machine keeps (its worker, the live line's
+     *  deadlines), with [elapsed], so a test can run the clock faster. Null in the app: the
+     *  timers are the plain executors, as ever. */
+    private val timersForTests: ((ScheduledExecutorService) -> ScheduledExecutorService)? = null,
 ) {
     /** What the app does for the machine, beside the I/O. Called on the machine's thread. */
     interface Side {
@@ -136,6 +140,7 @@ class Nexus internal constructor(
     }
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(namedNexusThread("nexus-worker"))
+        .let { timersForTests?.invoke(it) ?: it }
     private val calls: ExecutorService = Executors.newFixedThreadPool(CALLS, namedNexusThread("nexus-calls"))
 
     /** The backend of OkHttp's scheduler for this alone: shut down with it. */
@@ -217,6 +222,7 @@ class Nexus internal constructor(
             peerPauseChanged = peerPauseChanged,
             reportReceipt = ::tellReportReceipt,
             beforeReportReceiptForTests = beforeReportReceiptForTests,
+            timersForTests = timersForTests,
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)

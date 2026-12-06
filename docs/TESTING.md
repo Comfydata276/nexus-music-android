@@ -56,6 +56,44 @@ scripts/emu reverse 4533 5351              # before each case of a walk: set the
     naming the port, if one cannot be set: a walk stops rather than reading a phone that
     can't reach its server.
 
+## The gate: `scripts/gate`
+
+The one command for checking a piece of phone work (since 6 December 2026, PL1). Commit first: it
+refuses a tree with any change or untracked file.
+
+```sh
+NEXUS_SLICE=p36 scripts/gate                       # the full gate: pin-check, native, JVM off, JVM on, lint and debug build off and on
+NEXUS_SLICE=p36 scripts/gate --round A,B           # a round: classes A and B (switch off), then the full suite with the switch on
+scripts/gate --wait <commit>                       # come back to a gate (after a restart, say) and print its verdict
+```
+
+- **One build turn** for the whole gate, and **one blocking command**: run it in the background
+  and do nothing until it ends. It prints a verdict of about ten lines: each step, its time and
+  its container's memory peak, the names of failed tests, where the logs are.
+- **It runs on by itself.** It starts in a systemd unit of its own (`nexus-gate-<slice>-...`),
+  so a closed terminal or a restart of the agent's host does not end it; `--wait` comes back.
+- **Receipts:** `~/.cache/nexus-music-android/gates/receipts/<full commit>.<positions>.<mode>`.
+  A full gate's (`<commit>.off+on.full`) is what `scripts/release-beta` reads to skip the debug
+  suite; it also has a `position.off=` and `position.on=` line each. A `--switch on` gate's
+  receipt is `<commit>.on.full` and stands for nothing more.
+- **Time-budget classes** (`scripts/gate.time-budget`, today `NeverWaitsTest`): one that fails in
+  a full run is run once more by itself before it counts as failed, and the verdict says so.
+- **Test processes:** the suite runs in 4 processes side by side (`maxParallelForks`,
+  `-PnexusTestForks=<n>` to change it, 1 for one after another). The gate's container has 8 GB
+  (`NEXUS_GATE_MEMORY`). Tests that share a file, a port or a clock with another test class must
+  not assume they run alone: each test class runs in one process, but four run at once.
+
+### Tests that wait on the clock
+
+- `LiveDriverSeriesTest` (the account's series and the line's back-off, which are core's own
+  seconds and minutes) runs the driver's clock and its timers four times faster than the wall
+  (`WarpedTimers`, through `Nexus(timersForTests = ...)`, which is null in the app). A time such
+  a test states is on the driver's clock (`elapsed()`, `pause`, `onTheWall`); a limit that only
+  stops a hung test is on the wall.
+- `NeverWaitsTest` times each step as the wall's time less what the main thread spent waiting
+  for a processor (Linux's `/proc/thread-self/schedstat`, `Times.Stopwatch`): a busy machine is
+  taken out and every real wait is counted. `TimesTest` checks both halves of that.
+
 ## The short version
 
 ```sh
@@ -78,6 +116,7 @@ In the app, the server's address is **`http://127.0.0.1:4533`** (see "Two addres
 
 | Script | What it is for |
 |---|---|
+| `scripts/gate` | The phone gate: the native, JVM, lint and debug-build checks of a commit in one build turn (see "The gate") |
 | `scripts/server` | The test music server: start, stop, reset, status, call its API |
 | `scripts/emu` | The emulators: start, stop, install, drive, look, logs |
 | `scripts/carcheck` | The automated Android Auto check |
