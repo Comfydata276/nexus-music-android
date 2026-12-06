@@ -463,13 +463,18 @@ class ServerWatchTest {
                 val time = java.util.concurrent.atomic.AtomicLong()
                 val reply = java.util.concurrent.atomic.AtomicReference<() -> Unit> { throw ApiError.Network("gone") }
                 val came = java.util.concurrent.atomic.AtomicInteger()
+                // The app is told it is back (`cameOnline`) after the state has said so, once the
+                // watch's lock is let go, on the ask's own thread: the test waits for that telling
+                // itself, not for the state (PL4: it counted before the telling had run, once, in
+                // a full gate on a busy machine).
+                val told = java.util.concurrent.CountDownLatch(1)
                 // Whether the server may be asked (the permission to reach the home network):
                 // the next ask's question about it stands at the gate, and is then answered no.
                 val armed = java.util.concurrent.atomic.AtomicBoolean()
                 val atGate = java.util.concurrent.CountDownLatch(1)
                 val gate = java.util.concurrent.CountDownLatch(1)
                 val watch = ServerWatch(
-                    scope, ping = { reply.get()() }, cameOnline = { came.incrementAndGet() }, signInGone = {},
+                    scope, ping = { reply.get()() }, cameOnline = { came.incrementAndGet(); told.countDown() }, signInGone = {},
                     mayAsk = {
                         if (armed.compareAndSet(true, false)) {
                             atGate.countDown()
@@ -496,6 +501,7 @@ class ServerWatchTest {
                     reply.set {}
                     watch.nudge()
                     watch.state.first { !it.unreachable }
+                    told.await()
                     // The old ask now comes to its end: it may not ask, which is "no answer".
                     // It is the older news. (It used to act on that without asking whether it
                     // was the newest, and put the app out of reach of a server it had just
