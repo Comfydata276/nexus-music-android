@@ -115,9 +115,19 @@ class WaitingForServerCallersTest {
                 assertTrue("$path:${index + 1} is not at a press: $line", pressHandlers.any { it in around })
             }
         }
-        // Core's own two: cameToFront and waitingForServer.
+        // Core's own three: cameToFront, waitingForServer, and acceptRecap (P69 ruling 4: the
+        // recap notice's Accept needs the server's yes). acceptRecap's one caller is the Accept
+        // button's onClick in Settings' notice dialog.
         val nexus = File(main, "nexus/Nexus.kt").readText()
-        assertEquals(2, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+        assertEquals(3, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+        val accepts = kotlinFiles().flatMap { file ->
+            file.readLines().mapIndexedNotNull { i, line ->
+                if ("acceptRecap(" in line && "fun " !in line) Triple(file.relativeTo(main).path, i, file.readLines()) else null
+            }
+        }.toList()
+        assertEquals("acceptRecap's callers", listOf("ui/settings/Listening.kt"), accepts.map { it.first })
+        val (_, at, lines) = accepts.single()
+        assertTrue("acceptRecap is called from a press", lines[at].trim().startsWith("onClick = {"))
     }
 
     @Test
