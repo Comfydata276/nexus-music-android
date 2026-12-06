@@ -19,6 +19,8 @@ import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CopyOnWriteArrayList
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -279,8 +281,15 @@ class PinnedCopyTest {
         // that had "ended", and no error ever came: one run in five timed out.)
         advance(exo).untilLoadingIs(false)
         // Downloaded again at another quality: a file at the same name, and not the same file.
-        downloaded!!.writeBytes(copyAt(160))
-        downloaded!!.setLastModified(downloaded!!.lastModified() + 5_000)
+        // It arrives as the app's downloads do (SongFetch): written beside it as a part, then
+        // moved over it in one step. (Written over in place, as this test once did, a read
+        // still under way was cut short under it, which to the reader is the end of the song:
+        // with four test processes on the machine it timed out in one full run of five, PL1.)
+        val target = downloaded!!
+        val part = File(target.parentFile, ".${target.name}.part")
+        part.writeBytes(copyAt(160))
+        part.setLastModified(target.lastModified() + 5_000)
+        Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         exo.seekTo(100_000)
         advance(exo).untilPlayerError()
         assertTrue((exo.playerError!!.cause as StreamFailure).moved)
