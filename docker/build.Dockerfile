@@ -37,4 +37,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
          --default-toolchain ${RUST_VERSION} --target aarch64-linux-android --target x86_64-linux-android \
     && chmod -R a+rX /opt/rustup /opt/cargo
 
+# sccache, the compile cache every tree shares, the Windows repository's trees too (scripts/dx
+# turns it on when it is here, with ~/.cache/nexus-music-android/sccache as its one folder).
+# Local disk only: no cloud features. The same version as the Windows repository's image.
+ARG SCCACHE_VERSION=0.21.0
+RUN CARGO_HOME=/opt/cargo cargo install sccache --locked --version ${SCCACHE_VERSION} --no-default-features \
+    && rm -rf /opt/cargo/registry /opt/cargo/git && chmod -R a+rX /opt/cargo
+
 WORKDIR /work

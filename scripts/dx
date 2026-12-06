@@ -7,6 +7,17 @@
 # being NEXUS_ROLE or "dx", with NEXUS_MEMORY of memory (6g unless told). A --name or
 # --memory in DX_DOCKER_ARGS is kept, if the name is this slice's. A container of that name
 # already there is refused, with what to do (lib.sh, container_args).
+#
+# Compile cache (PL1, as the Windows repository's scripts/dx): when the image has sccache, rustc
+# goes through it, with ONE cache folder shared by every tree of both repositories,
+# ~/.cache/nexus-music-android/sccache, at most SCCACHE_CACHE_SIZE (15G). Every tree is mounted
+# at /work, so the same crate compiles to the same key in any tree. Off, and an ordinary build,
+# without sccache in the image, with the folder unusable, with NEXUS_SCCACHE=0, and for any
+# command that names a release task (what ships is compiled without it: it says so); a cache
+# that fails during a build falls back to compiling (SCCACHE_IGNORE_SERVER_IO_ERROR). Each
+# container runs its own sccache server on a socket in its own /tmp, never a TCP port: on the
+# host network a port would let one container compile through another tree's server.
+# (NEXUS_SCCACHE_DIR names another folder: only for trying the cache itself.)
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 need_slice
@@ -39,9 +50,29 @@ if [ -n "${NEXUS_CORE_LOCAL:-}" ]; then
   [ -f "$from/Cargo.toml" ] || { echo "error: NEXUS_CORE_LOCAL is set but there is no core at $from" >&2; exit 1; }
   local_core=(-v "$(cd "$from" && pwd)":/core-local:ro -e NEXUS_CORE_LOCAL=/core-local)
 fi
+release=""
+for arg in "$@"; do case "$arg" in *Release*) release=1 ;; esac; done
+shared="${NEXUS_SCCACHE_DIR:-$HOME/.cache/nexus-music-android/sccache}"
+sccache=(-e NEXUS_SCCACHE=0)
+if [ -n "$release" ]; then
+  echo "scripts/dx: a release task: compiled without the shared compile cache." >&2
+elif [ "${NEXUS_SCCACHE:-1}" != 0 ] && mkdir -p "$shared" 2>/dev/null && [ -w "$shared" ]; then
+  sccache=(-v "$shared":/sccache -e NEXUS_SCCACHE=1 -e SCCACHE_DIR=/sccache
+    -e "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-15G}" -e SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    -e SCCACHE_SERVER_UDS=/tmp/sccache.sock -e SCCACHE_IDLE_TIMEOUT=0)
+fi
+# Inside: rustc through the cache only if it was asked for, the image has it, the folder is
+# writable and its server starts; otherwise not at all.
+inside='
+unset RUSTC_WRAPPER
+if [ "${NEXUS_SCCACHE:-}" = 1 ] && command -v sccache >/dev/null && [ -w /sccache ] \
+    && sccache --start-server >/dev/null 2>&1; then
+  export RUSTC_WRAPPER=sccache
+fi
+exec "$@"'
 # shellcheck disable=SC2086
 exec "${turn[@]}" docker run --rm "${named[@]}" "${memory[@]}" ${DX_DOCKER_ARGS:-} "${kvm[@]}" \
   -u "$(id -u):$(id -g)" --network host \
   -e HOME=/home/dev -e GRADLE_USER_HOME=/home/dev/.gradle \
-  -v "$root":/work -v "$cache/home":/home/dev -v "$cache/sdk":/sdk "${sign[@]}" "${local_core[@]}" \
-  -w /work nexus-music-android "$@"
+  -v "$root":/work -v "$cache/home":/home/dev -v "$cache/sdk":/sdk "${sign[@]}" "${local_core[@]}" "${sccache[@]}" \
+  -w /work "${NEXUS_ANDROID_IMAGE:-nexus-music-android}" bash -c "$inside" dx "$@"

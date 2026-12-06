@@ -42,7 +42,10 @@ bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 # (31: the oldest Android the app runs on. See minSdk in app/build.gradle.kts.)
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android31-clang"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$bin/x86_64-linux-android31-clang"
-export CARGO_TARGET_DIR="$out/target"
+# Through the shared compile cache (scripts/dx sets RUSTC_WRAPPER when it is on), the objects
+# go in target/; without it, in target-plain/, so a build without the cache (a release) never
+# takes up an object the cache made.
+if [ -n "${RUSTC_WRAPPER:-}" ]; then export CARGO_TARGET_DIR="$out/target"; else export CARGO_TARGET_DIR="$out/target-plain"; fi
 mkdir -p "$out"
 
 src="$here"
