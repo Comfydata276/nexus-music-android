@@ -122,7 +122,9 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   echo "$waited" > "$run/waited"
   unset NEXUS_ANDROID_CACHE NEXUS_CORE_LOCAL DX_DOCKER_ARGS NEXUS_SIGN
   export NEXUS_ROLE=gate
-  export NEXUS_MEMORY="${NEXUS_GATE_MEMORY:-6g}"
+  # The suite runs in parallel test processes (app/build.gradle.kts, nexusTestForks): the
+  # container is sized for them (PL1's measurements, docs/TESTING.md "The gate").
+  export NEXUS_MEMORY="${NEXUS_GATE_MEMORY:-8g}"
   steps="$run/steps.tsv"; : > "$steps"
   tree_as_asked() { [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(git status --porcelain)" ]; }
   if ! tree_as_asked; then

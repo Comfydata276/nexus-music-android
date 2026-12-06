@@ -15,7 +15,7 @@ import org.junit.Test
  * without `checking` (`map { it?.scope }`, `map { it?.copy(checking = false) }` then
  * `distinctUntilChanged`, or in composition a `derivedStateOf` of the same), or is one of the
  * two screens that draw it. The sharing session is built
- * without `checking`, so it does not change on a flip (`LiveDriverTest`'s long-phase test watches
+ * without `checking`, so it does not change on a flip (`LiveDriverSeriesTest`'s long-phase test watches
  * that it does not, across real flips).
  */
 class CheckingFlipTest {

@@ -98,15 +98,17 @@ internal class LiveDriver(
     private val wireForTests: ((okio.Socket) -> okio.Socket)? = null,
     private val reportReceipt: (JsonObject) -> Unit = event,
     private val beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
+    /** Tests only (PL1): see [Nexus]'s `timersForTests`. Null in the app. */
+    timersForTests: ((ScheduledExecutorService) -> ScheduledExecutorService)? = null,
 ) {
     private val wakeTimer = WakeTimer(worker, now, heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
     /** A write's deadline is kept by its own timer, never by the account worker, whose
      *  durable saves must not postpone it (P64 read round, ruling 1). */
-    private val deadlines = ScheduledThreadPoolExecutor(1, namedNexusThread("nexus-live-deadline")).apply {
+    private val deadlines: ScheduledExecutorService = ScheduledThreadPoolExecutor(1, namedNexusThread("nexus-live-deadline")).apply {
         removeOnCancelPolicy = true
-    }
+    }.let { timersForTests?.invoke(it) ?: it }
     private data class Policy(
         val scope: AppScope, val steering: Boolean, val until: Long?, val sharing: Boolean, val replyUntil: Long?,
     )
