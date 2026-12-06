@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# The phone for a walk: the repository's own emulator (scripts/emu), made ready for the walk
+# kit of the Windows repository (its walks/run). See walks/README.md.
+#
+#   walks/emulator up <front certificate> <port> [<port> ...]
+#                        start the phone and make it reach this machine's walk servers only
+#   walks/emulator down  stop it
+#   walks/emulator status
+#
+# Needs NEXUS_SLICE (the emulator is the container nexus-emu-<slice>-phone). Its own cache
+# (NEXUS_ANDROID_CACHE, default ~/.cache/nexus-walks/emulator) shares the machine's SDK.
+#
+# Made from X15's boot-local-gpu.sh (experiments/x15). What `up` does to the phone:
+# - refuses if two emulators are already running on this machine (everyone's count: at most
+#   two, or the machine runs out of memory);
+# - the front's certificate is added to the phone's user certificates (the app trusts them);
+# - the walk's names (music.example.org, nexus.example.org) and api.github.com are the phone's
+#   own 127.0.0.1, which `adb reverse` passes back to this machine's ports: no local-network
+#   permission is needed, and the front sees the phone come from 127.0.0.1;
+# - every packet that is not for the phone itself is refused (IPv4 and IPv6), so nothing the
+#   phone does reaches past this machine; 443 on 127.0.0.1 goes to the last port given (the
+#   walk's GitHub refusal).
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+export NEXUS_ANDROID_CACHE="${NEXUS_ANDROID_CACHE:-$HOME/.cache/nexus-walks/emulator}"
+export NEXUS_EMU_PORT="${NEXUS_EMU_PORT:-5566}"
+: "${NEXUS_SLICE:?NEXUS_SLICE: your slice, e.g. pl3}"
+emu() { "$here/../scripts/emu" "$@"; }
+name="nexus-emu-$NEXUS_SLICE-phone"
+
+case "${1:-}" in
+up)
+  cert="${2:?the front certificate (PEM)}"; shift 2
+  [ "$#" -gt 0 ] || { echo "error: name the walk's ports to pass back to this machine" >&2; exit 2; }
+  if ! docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
+    others="$(docker ps --format '{{.Names}}' | grep -c '^nexus-emu-' || true)"
+    if [ "$others" -ge 2 ]; then
+      echo "error: two emulators are running on this machine already ($(docker ps --format '{{.Names}}' | grep '^nexus-emu-' | tr '\n' ' ')); at most two at once. Try again when one is stopped." >&2
+      exit 3
+    fi
+    mkdir -p "$NEXUS_ANDROID_CACHE"
+    emu link-sdk >/dev/null
+    emu start
+  fi
+  emu root >/dev/null
+  hash="$(openssl x509 -noout -subject_hash_old -in "$cert")"
+  docker exec -i "$name" sh -c 'cat > /tmp/walk-front.pem' < "$cert"
+  emu adb push /tmp/walk-front.pem /data/local/tmp/walk-front.pem >/dev/null
+  emu shell "mkdir -p /data/misc/user/0/cacerts-added &&
+      cp /data/local/tmp/walk-front.pem /data/misc/user/0/cacerts-added/$hash.0 &&
+      chmod 644 /data/misc/user/0/cacerts-added/$hash.0 &&
+      restorecon /data/misc/user/0/cacerts-added/$hash.0"
+  github="${!#}"
+  emu shell "
+    set -e
+    iptables -D OUTPUT -j WALK_ONLY 2>/dev/null || true
+    iptables -F WALK_ONLY 2>/dev/null || iptables -N WALK_ONLY
+    iptables -A WALK_ONLY -o lo -j RETURN
+    iptables -A WALK_ONLY -j REJECT
+    iptables -I OUTPUT 1 -j WALK_ONLY
+    ip6tables -D OUTPUT ! -o lo -j REJECT 2>/dev/null || true
+    ip6tables -I OUTPUT 1 ! -o lo -j REJECT
+    iptables -t nat -D OUTPUT -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-ports $github 2>/dev/null || true
+    iptables -t nat -A OUTPUT -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-ports $github
+    file=/data/local/tmp/walk-hosts
+    cp /system/etc/hosts \$file 2>/dev/null || echo '127.0.0.1 localhost' > \$file
+    grep -q example.org \$file || printf '\n127.0.0.1 music.example.org nexus.example.org api.github.com\n' >> \$file
+    chmod 644 \$file
+    chcon u:object_r:system_file:s0 \$file
+    grep -q example.org /system/etc/hosts || nsenter -t 1 -m -- mount -o bind \$file /system/etc/hosts
+    settings put system screen_off_timeout 1800000
+  " >/dev/null
+  for port in "$@"; do emu adb reverse "tcp:$port" "tcp:$port" >/dev/null; done
+  listed="$(emu adb reverse --list | tr -d '\r')"
+  for port in "$@"; do
+    grep -q "tcp:$port tcp:$port" <<<"$listed" || { echo "error: port $port is not passed back to this machine" >&2; exit 1; }
+  done
+  emu shell 'grep example.org /system/etc/hosts' >/dev/null || { echo "error: the phone's hosts file is not the walk's" >&2; exit 1; }
+  echo "phone: $name ready, reaching ports $* on this machine only"
+  ;;
+down) emu stop ;;
+status) emu status ;;
+*) sed -n '2,12p' "$0" >&2; exit 2 ;;
+esac

@@ -1,0 +1,437 @@
+"""The phone driver for walks: the app on the emulator that walks/emulator started, pressed
+and read through adb (as root: the walk's emulator is a Google APIs image).
+
+Made from X15's phone.py and x6.py's Phone (experiments/x15), the best of the 48 copies the
+acceptance runs left. Read three ways:
+
+- the screen (uiautomator's tree: text and content descriptions, as TalkBack reads them);
+- the app's own files: its copy of the library (`library/copy.bin`, read as LibraryCopy.kt
+  writes it: a checked file whose stamp says how many songs the server had), its settings;
+- Android's own record of whether the app's player is started (`dumpsys audio`): a release
+  build has no tee of its sound.
+
+    python3 walks/phone.py labels | tap <words> | library | sounding
+"""
+import json
+import os
+import re
+import struct
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+import zlib
+
+APP = "org.medianexus.music"
+DATA = f"/data/user/0/{APP}"
+
+
+class PhoneError(RuntimeError):
+    pass
+
+
+class Phone:
+    def __init__(self, slice_=None, port=None):
+        self.slice = slice_ or os.environ.get("NEXUS_SLICE", "walk")
+        self.port = int(port or os.environ.get("NEXUS_EMU_PORT", "5566"))
+        self.container = f"nexus-emu-{self.slice}-phone"
+        self.steps = []
+
+    # -- adb ------------------------------------------------------------------------------
+    def adb(self, *args, data=None, timeout=60, check=True):
+        result = subprocess.run(["docker", "exec", "-i", self.container, "adb", "-s", f"emulator-{self.port}",
+                                 *map(str, args)], input=data, capture_output=True, timeout=timeout)
+        if check and result.returncode:
+            # The arguments may carry a fixture password: name only the command.
+            raise PhoneError(f"adb {args[0]} {args[1] if len(args) > 1 and args[0] == 'shell' else ''} failed: "
+                             f"{result.stderr.decode(errors='replace')[-200:]}")
+        return result.stdout
+
+    def sh(self, command, timeout=60, check=False):
+        return self.adb("shell", command, timeout=timeout, check=check).decode(errors="replace").replace("\r", "")
+
+    def running(self):
+        out = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", self.container],
+                             capture_output=True, text=True).stdout.strip()
+        return out == "true"
+
+    # -- the app --------------------------------------------------------------------------
+    def install(self, apk):
+        """Installs this exact APK afresh (its data wiped) and checks what is installed is it."""
+        import hashlib
+        expected = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+        self.sh(f"pm uninstall {APP}")
+        subprocess.run(["docker", "exec", "-i", self.container, "sh", "-c", "cat > /tmp/walk.apk"],
+                       stdin=open(apk, "rb"), check=True)
+        out = subprocess.run(["docker", "exec", self.container, "adb", "-s", f"emulator-{self.port}",
+                              "install", "-r", "-g", "/tmp/walk.apk"], capture_output=True, text=True)
+        if "Success" not in out.stdout:
+            raise PhoneError(f"the APK did not install: {out.stdout[-200:]} {out.stderr[-200:]}")
+        installed = self.sh(f"pm path {APP}").strip().removeprefix("package:")
+        if self.sh(f"sha256sum {installed}").split()[:1] != [expected]:
+            raise PhoneError("what is installed is not the APK given")
+        self.sh(f"pm grant {APP} android.permission.POST_NOTIFICATIONS")
+        return expected
+
+    def version(self):
+        found = re.search(r"versionName=(\S+)", self.sh(f"dumpsys package {APP} | grep versionName"))
+        return found[1] if found else None
+
+    def wake(self):
+        if "mWakefulness=Awake" not in self.sh("dumpsys power | grep mWakefulness="):
+            self.sh("input keyevent KEYCODE_WAKEUP")
+            time.sleep(.5)
+        self.sh("wm dismiss-keyguard")
+
+    def launch(self):
+        self.wake()
+        self.sh(f"am start --user current -W -n {APP}/.MainActivity")
+
+    def stop_app(self):
+        self.sh(f"am force-stop --user current {APP}")
+
+    # -- the screen -----------------------------------------------------------------------
+    def tree(self):
+        for attempt in range(4):
+            try:
+                self.sh("uiautomator dump /sdcard/walk-screen.xml", timeout=30, check=True)
+                return ET.fromstring(self.adb("exec-out", "cat", "/sdcard/walk-screen.xml"))
+            except (PhoneError, ET.ParseError, subprocess.TimeoutExpired):
+                if attempt == 3:
+                    raise
+                time.sleep(.5)
+
+    def nodes(self):
+        return list(self.tree().iter("node"))
+
+    def labels(self, nodes=None):
+        return [label for node in (nodes if nodes is not None else self.nodes())
+                for label in (node.get("text"), node.get("content-desc")) if label]
+
+    @staticmethod
+    def point(node):
+        left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds")))
+        return (left + right) // 2, (top + bottom) // 2
+
+    def find(self, label, timeout=10, contains=False, nodes=None):
+        """The first node whose text or description is `label` (or holds it), or None."""
+        end = time.monotonic() + timeout
+        while True:
+            for node in nodes if nodes is not None else self.nodes():
+                for value in (node.get("text") or "", node.get("content-desc") or ""):
+                    if (label in value) if contains else (value == label):
+                        return node
+            if nodes is not None or time.monotonic() > end:
+                return None
+            time.sleep(.4)
+
+    def has(self, label, contains=False):
+        return self.find(label, 0, contains, nodes=self.nodes()) is not None
+
+    def note(self, what):
+        self.steps.append((time.time(), what))
+
+    def tap(self, label, timeout=10, contains=False):
+        node = self.find(label, timeout, contains)
+        if node is None:
+            raise PhoneError(f"nothing on the phone's screen called {label!r}")
+        self.tap_xy(*self.point(node), what=label)
+
+    def tap_xy(self, x, y, what=""):
+        self.note(f"tap {x},{y} {what}")
+        self.sh(f"input tap {x} {y}")
+
+    def key(self, name):
+        self.note(f"key {name}")
+        self.sh(f"input keyevent {name}")
+
+    def back(self):
+        self.key("KEYCODE_BACK")
+        time.sleep(.6)
+
+    def type(self, text):
+        self.sh("input text " + "'" + text.replace("'", "'\\''").replace(" ", "%s") + "'")
+
+    def shot(self, path):
+        data = self.adb("exec-out", "screencap", "-p", check=False)
+        if data:
+            open(path, "wb").write(data)
+        return path
+
+    # -- signing in -----------------------------------------------------------------------
+    def sign_in(self, origin, email, password, timeout=60):
+        """The Nexus sign-in form: address, email, password, then Sign in. Clears each field
+        first (after a sign-out they are still filled). Returns when Home is drawn."""
+        self.launch()
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            screen = self.labels()
+            if "Home" in screen and "Sign in" not in screen:
+                return
+            if "Close app" in screen:
+                self.tap("Close app")
+            elif "Nexus server" in screen or "Sign in" in screen:
+                break
+            time.sleep(.5)
+        for index, value in enumerate((origin, email, password)):
+            # Read afresh each time: the keyboard moves the form while it is open.
+            fields = sorted((n for n in self.nodes() if n.get("class") == "android.widget.EditText"),
+                            key=lambda n: self.point(n)[1])
+            if len(fields) != 3:
+                raise PhoneError(f"the sign-in screen has {len(fields)} fields, not 3: {self.labels()[:12]}")
+            self.tap_xy(*self.point(fields[index]), what="a sign-in field")
+            time.sleep(.8)
+            self.sh("input keycombination 113 29")   # Ctrl+A
+            self.sh("input keyevent KEYCODE_DEL")
+            self.type(value)
+            time.sleep(.3)
+            self.key("KEYCODE_BACK")   # closes the keyboard
+            time.sleep(.5)
+        self.tap("Sign in")
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            screen = self.labels()
+            if "OK" in screen and any("records" in line for line in screen):
+                self.tap("OK")
+            elif "Accept" in screen and any("records" in line for line in screen):
+                self.tap("Accept")
+            elif "Allow" in screen:
+                self.tap("Allow")
+            elif "Home" in screen:
+                return
+            time.sleep(.6)
+        raise PhoneError("sign-in did not reach Home: " + " | ".join(self.labels()[:15]))
+
+    def clear_notices(self):
+        """Taps away the server's notices of what it records, if one is up."""
+        for _ in range(3):
+            screen = self.labels()
+            if not any("records" in line for line in screen):
+                return
+            for button in ("OK", "Accept"):
+                if button in screen:
+                    self.tap(button)
+                    time.sleep(.8)
+                    break
+            else:
+                return
+
+    # -- the app's files ------------------------------------------------------------------
+    def library_copy(self):
+        """(songs stamped, complete) of the app's copy of the library: the count the server
+        had when the copy was taken, from a whole and checked `copy.bin`; None if there is none.
+        A fetch still going (`fetching/` there) or an unsettled stamp (-1) is not complete."""
+        found = self.sh(f"find {DATA}/cache -path '*/library/copy.bin' 2>/dev/null").split()
+        if not found:
+            return None
+        data = self.adb("exec-out", "cat", found[0], check=False)
+        if len(data) < 32:
+            return None
+        body, tail = data[:-4], data[-4:]
+        if zlib.crc32(body) != struct.unpack(">I", tail)[0]:
+            return None
+        magic, version, kind = struct.unpack(">iii", body[:12])
+        if magic != 0x4E584C43 or kind != 1:
+            return None
+        count = struct.unpack(">q", body[12:20])[0]
+        fetching = self.sh(f"ls {os.path.dirname(found[0])}/fetching 2>/dev/null").strip()
+        return count, count >= 0 and not fetching
+
+    def settings(self):
+        try:
+            return json.loads(self.adb("exec-out", "cat", f"{DATA}/files/settings.json", check=False))
+        except ValueError:
+            return {}
+
+    # -- sound ----------------------------------------------------------------------------
+    def sounding(self):
+        """Android's record that this app's media player is started right now."""
+        out = self.sh("dumpsys audio | grep -E 'AudioPlaybackConfiguration.*state:started' | grep -c usage=USAGE_MEDIA")
+        try:
+            return int(out.strip().splitlines()[-1]) > 0
+        except (ValueError, IndexError):
+            return False
+
+
+    # -- what a person does ---------------------------------------------------------------
+    def home(self):
+        """Back to a tab's top: Now Playing, any sheet and the keyboard closed."""
+        for _ in range(5):
+            screen = self.labels()
+            if "mInputShown=true" in self.sh("dumpsys input_method | grep mInputShown"):
+                self.back()
+            elif "Close sheet" in screen:
+                self.back()
+            elif "Close Now Playing" in screen:
+                self.tap("Close Now Playing")
+                time.sleep(.8)
+            else:
+                return screen
+        return self.labels()
+
+    # The mini player: found by its own Play/Pause button (at the right, just above the tabs),
+    # and read as what sits on that button's row. Following another device it shows
+    # "<title> • <artist>" and "Playing on <device>"; playing here, the title and artist apart.
+    NOT_TITLES = {"Devices", "Pause", "Play", "Home", "Search", "Library", "Add to Liked songs",
+                  "Remove from Liked songs"}
+
+    def mini_nodes(self, nodes=None):
+        nodes = nodes if nodes is not None else self.nodes()
+        buttons = [n for n in nodes if (n.get("content-desc") or n.get("text")) in ("Pause", "Play")
+                   and n.get("bounds") and self.point(n)[0] > 700 and self.point(n)[1] > 1700]
+        if not buttons:
+            return []
+        row = max(self.point(n)[1] for n in buttons)
+        return [(n, n.get("text")) for n in nodes if n.get("text") and n.get("bounds")
+                and abs(self.point(n)[1] - row) <= 75]
+
+    def mini(self):
+        """(title, button, device line) of the mini player; Nones if there is none."""
+        nodes = self.nodes()
+        band = self.mini_nodes(nodes)
+        line = next((t for _, t in band if t.startswith("Playing on ")), None)
+        titles = [t.split(" • ")[0] for _, t in band if not t.startswith("Playing on ")
+                  and t not in self.NOT_TITLES and t not in ARTISTS and t not in (line or "")]
+        screen = self.labels(nodes)
+        button = "Pause" if "Pause" in screen else ("Play" if "Play" in screen else None)
+        return (titles[0] if titles else None), button, line
+
+    def open_now_playing(self):
+        if self.has("Close Now Playing"):
+            return
+        self.home()
+        band = self.mini_nodes()
+        line = next((t for _, t in band if t.startswith("Playing on ")), "")
+        band = [(n, t) for n, t in band if not t.startswith("Playing on ") and t not in self.NOT_TITLES and t not in line]
+        if not band:
+            raise PhoneError("no mini player to open: " + " | ".join(self.labels()[-10:]))
+        self.tap_xy(*self.point(band[0][0]), what="the mini player")
+        if self.find("Close Now Playing", 8) is None:
+            raise PhoneError("Now Playing did not open")
+
+    def device_button(self, nodes=None):
+        """Now Playing's device button, at the left of the row that holds Queue: (node, label).
+        Its label is the device it plays on ("Porch") or "Devices" when it plays here. Read
+        from that row only, since the mini player's own "Playing on" line can sit in the
+        screen's tree under Now Playing and say something older."""
+        nodes = nodes if nodes is not None else self.nodes()
+        queue = next((n for n in nodes if n.get("content-desc") == "Queue" and n.get("bounds")), None)
+        if queue is None:
+            return None, None
+        row = self.point(queue)[1]
+        near = [n for n in nodes if n.get("bounds") and abs(self.point(n)[1] - row) <= 45
+                and self.point(n)[0] < 500 and (n.get("text") or n.get("content-desc"))]
+        # A written name ("Porch") says more than the icon's description ("Devices").
+        for key in ("text", "content-desc"):
+            for n in near:
+                label = (n.get(key) or "").strip()
+                if label and label != "Shuffle":
+                    return n, label
+        return None, None
+
+    def now_playing(self):
+        """Title, button and device line on Now Playing (opening it if need be)."""
+        self.open_now_playing()
+        nodes = self.nodes()
+        screen = self.labels(nodes)
+        title = next((line[len("More options for "):] for line in screen
+                      if line.startswith("More options for ")), None)
+        button = "Pause" if "Pause" in screen else ("Play" if "Play" in screen else None)
+        _, label = self.device_button(nodes)
+        if label is None or label == "Devices":
+            line = None
+        else:
+            line = label if label.startswith("Playing on ") else f"Playing on {label}"
+        return dict(title=title, button=button, line=line)
+
+    def devices(self):
+        """Opens the list of devices from Now Playing's device button."""
+        self.open_now_playing()
+        node = until_found(lambda nodes: self.device_button(nodes)[0], self.nodes, 8)
+        if node is None:
+            raise PhoneError("no device button on Now Playing: " + " | ".join(self.labels()[-12:]))
+        self.tap_xy(*self.point(node), what="the list of devices")
+        if self.find("Play on", 8) is None:
+            raise PhoneError("the list of devices did not open")
+        return self.labels()
+
+    def play_on(self, name):
+        """Picks a row of the list of devices: "This phone" or a device's name."""
+        self.devices()
+        node = next((n for n in self.nodes() if (n.get("text") or "") == name
+                     or (n.get("content-desc") or "").startswith(name + ".")), None)
+        if node is None:
+            raise PhoneError(f"no row {name!r} in the list of devices: {self.labels()}")
+        self.tap_xy(*self.point(node), what=f"device row {name}")
+
+    def search(self, words):
+        self.home()
+        self.tap("Search")
+        field = self.find("Artists, albums or songs", 8)
+        if field is None:
+            raise PhoneError("no search field")
+        self.tap_xy(*self.point(field), what="the search field")
+        time.sleep(.6)
+        self.sh("input keycombination 113 29")
+        self.key("KEYCODE_DEL")
+        self.type(words)
+        time.sleep(2)
+        self.key("KEYCODE_BACK")   # the keyboard
+        time.sleep(.8)
+        return self.labels()
+
+    def open_album(self, album):
+        """Finds the album by search and opens its page."""
+        self.search(album)
+        cards = [n for n in self.nodes() if (n.get("text") or "") == album and self.point(n)[1] > 300]
+        if not cards:
+            raise PhoneError(f"no album {album!r} in the search results")
+        self.tap_xy(*self.point(cards[-1]), what=f"album {album}")
+        if self.find("Play " + album, 8) is None:
+            raise PhoneError(f"the album page of {album} did not open")
+
+    def tap_result(self, title):
+        """Taps a result row below the search field (the field itself holds the words typed)."""
+        node = next((n for n in self.nodes() if (n.get("text") or "") == title and self.point(n)[1] > 300), None)
+        if node is None:
+            raise PhoneError(f"no result {title!r}: {self.labels()[:20]}")
+        self.tap_xy(*self.point(node), what=f"result {title}")
+
+    def song_menu(self, title, item):
+        """A song's menu (on the screen shown), then one of its items."""
+        self.tap("More options for " + title)
+        self.tap(item, 6)
+
+    def open_stats(self):
+        self.home()
+        self.tap("Library")
+        self.tap("Your stats", 8)
+
+
+def until_found(pick, read, seconds):
+    """`pick(read())` until it finds something, for up to `seconds`."""
+    end = time.monotonic() + seconds
+    while True:
+        found = pick(read())
+        if found is not None or time.monotonic() > end:
+            return found
+        time.sleep(.4)
+
+
+# The walk library's artists (the Windows repository's walks/kit/library.py).
+ARTISTS = ("Slow Signal", "Marrow Lane Ensemble", "Juniper Static")
+
+
+if __name__ == "__main__":
+    import sys
+    phone = Phone()
+    what, *rest = sys.argv[1:] or ["labels"]
+    if what == "labels":
+        print("\n".join(phone.labels()))
+    elif what == "tap":
+        phone.tap(rest[0])
+    elif what == "library":
+        print(phone.library_copy())
+    elif what == "sounding":
+        print(phone.sounding())
+    elif what == "shot":
+        print(phone.shot(rest[0]))
