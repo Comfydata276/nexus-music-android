@@ -21,12 +21,12 @@ object Times {
     /** This run's own lines carry the process's number, so a run is told from those before it. */
     private val run: Long = ProcessHandle.current().pid()
 
-    /** Writes down a step's time (its [Lap.millis]; the wall's time and the wait for a processor
-     *  follow the process's number, for reading only). */
+    /** Writes down a step's time (its [Lap.millis]; the wall's time, the wait for a processor
+     *  and the garbage collector's pauses follow the process's number, for reading only). */
     @Synchronized
     fun record(test: String, case: String, step: String, lap: Lap) {
         fun ms(value: Double) = "%.1f".format(java.util.Locale.ROOT, value)
-        file.appendText("$test\t$case\t$step\t${ms(lap.millis)}\t$run\t${ms(lap.wall)}\t${ms(lap.queued)}\n")
+        file.appendText("$test\t$case\t$step\t${ms(lap.millis)}\t$run\t${ms(lap.wall)}\t${ms(lap.queued)}\t${ms(lap.paused)}\n")
     }
 
     /**
@@ -47,22 +47,89 @@ object Times {
         null
     }
 
-    /** A step's time: the wall's, and the part of it the timing thread spent waiting for a
-     *  processor (0 where that is not known). */
-    class Lap(val wall: Double, val queued: Double) {
-        val millis: Double get() = wall - queued
-        override fun toString() = "%.0f ms (%.0f on the wall, %.0f of it waiting for a processor)".format(java.util.Locale.ROOT, millis, wall, queued)
+    /**
+     * **The test process's own pauses, measured in the same step (PL4).** The milliseconds every
+     * thread of this process has so far spent stopped for the garbage collector, as the JVM
+     * counts them (its collectors' `collectionTime`; a collector that reports whole concurrent
+     * cycles, named "... Cycles", is left out: its threads run beside the app's).
+     *
+     * While the collector has the process stopped, no thread of it runs, and none is waiting for
+     * a processor either: [queuedNanos] does not see it. A test process has a heap of 512 MB and
+     * fills it (a full compaction of 114 ms was seen in one full run, and stops of 60 to 90 ms
+     * are common). It is the test process's housekeeping, not a wait in the app, and is left out
+     * as the machine's load is. (It was not what slowed the steps that missed their limits in
+     * gates: those were files being synced on the shared disk, see app/build.gradle.kts.) A sleep
+     * is no collection and is counted in full; a collection that happens during a real wait is
+     * taken out of it.
+     */
+    fun pausedMillis(): Long = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()
+        .filter { !it.name.endsWith("Cycles") }
+        .sumOf { it.collectionTime.coerceAtLeast(0L) }
+
+    /** A step's time: the wall's, and the parts of it the timing thread spent waiting for a
+     *  processor and the process stopped for the garbage collector (0 where not known). */
+    class Lap(val wall: Double, val queued: Double, val paused: Double = 0.0) {
+        val millis: Double get() = (wall - queued - paused).coerceAtLeast(0.0)
+        override fun toString() = "%.0f ms (%.0f on the wall, %.0f of it waiting for a processor, %.0f stopped for the garbage collector)".format(java.util.Locale.ROOT, millis, wall, queued, paused)
     }
 
     /** Times what runs on this thread between its making and [stop]. */
     class Stopwatch {
         private val began = System.nanoTime()
         private val queued = queuedNanos()
+        private val paused = pausedMillis()
 
         fun stop(): Lap {
             val wall = System.nanoTime() - began
             val waited = queued?.let { before -> queuedNanos()?.let { it - before } } ?: 0L
-            return Lap(wall / 1e6, waited.coerceIn(0L, wall) / 1e6)
+            val stopped = (pausedMillis() - paused) * 1_000_000L
+            val queuedPart = waited.coerceIn(0L, wall)
+            return Lap(wall / 1e6, queuedPart / 1e6, stopped.coerceIn(0L, wall - queuedPart) / 1e6)
+        }
+    }
+
+    /**
+     * **What a slow step was waiting on (PL4).** From `after` milliseconds into a step and every
+     * 200 ms after until [stop], what the process's threads were doing: each thread whose stack
+     * passes through the app, OkHttp, the stand-in server or a file, or that is blocked on a lock,
+     * with its state and top frames. A step over its limit says it in the test's output, so the
+     * next miss on a busy machine comes with what was in the way, not only a number.
+     */
+    class Lookout(after: Long) {
+        private val seen = java.util.Collections.synchronizedList(ArrayList<String>())
+        private val began = System.nanoTime()
+        private val thread = Thread {
+            try {
+                Thread.sleep(after)
+                while (true) {
+                    seen += snapshot((System.nanoTime() - began) / 1_000_000)
+                    Thread.sleep(200)
+                }
+            } catch (e: InterruptedException) {
+            }
+        }.apply { isDaemon = true; name = "times-lookout"; start() }
+
+        /** Stops looking; what was seen, the same picture twice in a row given once. */
+        fun stop(): List<String> {
+            thread.interrupt()
+            thread.join()
+            return synchronized(seen) { seen.filterIndexed { i, it -> i == 0 || it.substringAfter('\n') != seen[i - 1].substringAfter('\n') } }
+        }
+
+        private fun snapshot(at: Long): String {
+            val lines = Thread.getAllStackTraces().entries
+                .filter { (t, frames) -> t !== Thread.currentThread() && frames.isNotEmpty() && interesting(t, frames) }
+                .sortedBy { it.key.name }
+                .map { (t, frames) -> "  ${t.name} [${t.state}]: " + frames.take(7).joinToString(" < ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" } }
+            return "at $at ms:\n" + lines.joinToString("\n")
+        }
+
+        private fun interesting(t: Thread, frames: Array<StackTraceElement>): Boolean {
+            if (t.state == Thread.State.BLOCKED) return true
+            val top = frames.take(12).joinToString(" ") { it.className + "." + it.methodName }
+            val idle = listOf("ThreadPoolExecutor.getTask", "LockSupport.parkNanos", "TaskRunner", "DefaultExecutor.run", "CoroutineScheduler\$Worker.park", "EPoll", "Object.wait", "ServerSocket", "SelectorImpl", "times-lookout")
+            val app = listOf("medianexus", "okhttp3", "mockwebserver", "FileDescriptor.sync", "FileChannel", "FileOutputStream", "RandomAccessFile", "sqlite", "SQLite")
+            return app.any { it in top } && !(t.state != Thread.State.RUNNABLE && idle.any { it in frames.take(3).joinToString(" ") { f -> f.className + "." + f.methodName } })
         }
     }
 

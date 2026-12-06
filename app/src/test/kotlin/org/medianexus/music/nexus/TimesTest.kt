@@ -13,7 +13,7 @@ class TimesTest {
     fun aWaitIsCountedInFullAndWaitingForAProcessorIsLeftOut() {
         assumeTrue("this system does not count a thread's wait for a processor", Times.queuedNanos() != null)
         val asleep = Times.Stopwatch().also { Thread.sleep(400) }.stop()
-        assertTrue("a sleep of 400 ms counted as $asleep", asleep.millis >= 395 && asleep.queued < 50)
+        assertTrue("a sleep of 400 ms counted as $asleep", asleep.millis + asleep.paused >= 395 && asleep.queued < 50)
         val spinning = java.util.concurrent.atomic.AtomicBoolean(true)
         val spinners = List(2 * Runtime.getRuntime().availableProcessors()) {
             Thread { var n = 0L; while (spinning.get()) n++ }.apply { isDaemon = true; start() }
@@ -30,6 +30,18 @@ class TimesTest {
             spinning.set(false)
             spinners.forEach { it.join() }
         }
+    }
+
+    /** PL4: the process stopped for the garbage collector is left out too (no thread of it runs
+     *  then, and none is waiting for a processor, so the wait for one does not see it); a sleep
+     *  is still counted in full (above). */
+    @Test
+    fun aStopForTheGarbageCollectorIsLeftOut() {
+        val watch = Times.Stopwatch()
+        val end = System.nanoTime() + 400_000_000
+        while (System.nanoTime() < end) System.gc()
+        val collected = watch.stop()
+        assertTrue("400 ms of collections counted as $collected", collected.paused > 200 && collected.millis < collected.wall - 200)
     }
 
     @Test

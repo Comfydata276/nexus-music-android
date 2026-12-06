@@ -234,8 +234,11 @@ class NeverWaitsTest(private val broken: Broken) {
         holds.beforeStep("$test, $step")
         // (Less what the machine's load took of the main thread: see Times.queuedNanos.)
         val watch = Times.Stopwatch()
-        val result = block()
+        // (What the threads were doing, should the step run 400 ms past the released median.)
+        val lookout = Times.heldOneCase(test, step)?.let { Times.Lookout((it - Times.ONE_CASE_MORE_MILLIS + 400).toLong()) }
+        val result = try { block() } catch (e: Throwable) { lookout?.stop(); throw e }
         val lap = watch.stop()
+        lookout?.stop()?.takeIf { it.isNotEmpty() }?.let { println("NeverWaitsTest, $test, $step, ${broken.name}: $lap; what the threads were doing:\n" + it.joinToString("\n")) }
         val millis = lap.millis
         Times.record(test, broken.name, step, lap)
         if (broken != Broken.WARM_UP) {
