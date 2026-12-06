@@ -265,7 +265,11 @@ class LikesTest {
         server = Found()
         val (likes, pages) = setUp { _, _, _ -> }
         likes.load()
-        pages.fresh(likedSpec)
+        // load() asks the server for Liked songs itself, and that answer replaces the whole list:
+        // it is waited for, not asked again beside it. (Asked twice, the later answer could be
+        // taken in straight after the playlist below, by the same one collector, and take its
+        // 20,000 out again before anything looked: the count never came, once in a full gate, PL4.)
+        withTimeout(never) { likes.known.first { it } }
         now += 1_000
         val started = System.nanoTime()
         pages.fresh(PageSpec("playlist:long", org.medianexus.music.net.Playlist.serializer()) { org.medianexus.music.net.Playlist(id = "long", songs = many) })
