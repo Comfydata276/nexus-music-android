@@ -48,8 +48,8 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * P70 closing round, ruling 3: nothing moves while a press waits. Core's "Waiting for the
  * device…" takes one line, and the line keeps the room the words before it took: in Now
- * Playing, words on two lines stay two lines high under the cue, so Play and Next keep their
- * places; in the steer mini player (one line always), the title and Play keep theirs. At 360 dp,
+ * Playing, words on two lines stay two lines high under the cue, so the title, Pause and Next
+ * keep their places; in the steer mini player (one line always), the title and Play keep theirs. At 360 dp,
  * font scale 1.0 and 1.3, on the real screens driven by a stand-in link (as PressesInARowTest).
  * (The one-host mini player's cue is HostScreensTest's.)
  */
@@ -123,7 +123,7 @@ class WaitingCueLayoutTest {
 
     /** Paints the words before the cue, then the cue, then the words again; the bounds of
      *  `marks` must not change. With `twoLines`, the words before are first checked to take
-     *  more room than one line (Play moves down from where short words put it). */
+     *  more room than one line (something marked moves from where short words put it). */
     private fun nothingMoves(size: String, marks: List<String>, twoLines: Boolean, content: @Composable () -> Unit) {
         val app = RuntimeEnvironment.getApplication() as App
         val paint = Paint()
@@ -171,7 +171,9 @@ class WaitingCueLayoutTest {
 
     private fun nowPlaying(size: String) {
         val app = RuntimeEnvironment.getApplication()
-        nothingMoves("Now Playing $size", listOf(app.getString(R.string.pause), app.getString(R.string.next)), twoLines = true) {
+        // (Portrait Now Playing keeps its controls at the foot, so a line more or less moves the
+        // title and the cover above them: the title is measured as well as Pause and Next.)
+        nothingMoves("Now Playing $size", listOf("Bridge Street", app.getString(R.string.pause), app.getString(R.string.next)), twoLines = true) {
             NowPlaying(onClose = {})
         }
     }
