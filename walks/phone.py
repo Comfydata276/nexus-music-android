@@ -101,18 +101,20 @@ class Phone:
         self.sh(f"am force-stop --user current {APP}")
 
     # -- the screen -----------------------------------------------------------------------
-    def tree(self):
+    def tree(self, windows=False):
+        """The screen's accessibility tree; with `windows`, every window's (a sheet opening over
+        the app has been missed by the plain dump for many seconds)."""
         for attempt in range(4):
             try:
-                self.sh("uiautomator dump /sdcard/walk-screen.xml", timeout=30, check=True)
+                self.sh(f"uiautomator dump {'--windows ' if windows else ''}/sdcard/walk-screen.xml", timeout=30, check=True)
                 return ET.fromstring(self.adb("exec-out", "cat", "/sdcard/walk-screen.xml"))
             except (PhoneError, ET.ParseError, subprocess.TimeoutExpired):
                 if attempt == 3:
                     raise
                 time.sleep(.5)
 
-    def nodes(self):
-        return list(self.tree().iter("node"))
+    def nodes(self, windows=False):
+        return list(self.tree(windows).iter("node"))
 
     def labels(self, nodes=None):
         return [label for node in (nodes if nodes is not None else self.nodes())
