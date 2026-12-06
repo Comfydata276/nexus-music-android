@@ -1632,7 +1632,7 @@ impl Phone {
             match sound.filter(|sound| sound.status.words().is_some()) {
                 Some(sound) => sound.status.about(&painted_title),
                 None => SteeringSummary {
-                    peer, against, title: painted_title.clone(), artist: String::new(), playing: shown_playing,
+                    peer, against, title: painted_title.clone(), artist: String::new(), playing: shown_playing, entry: None,
                 }.about(),
             }
         });
@@ -2259,7 +2259,7 @@ impl Phone {
                 {
                     let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
                     self.summary_presses.push((nonce, entry_order(summary.against)));
-                    return self.device.press_on_host_player(None, Some(&summary), *press, nonce, turn);
+                    return self.device.press_on_host_player(None, Some(&summary.aim()), *press, nonce, turn);
                 }
                 let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
                     return changed();
