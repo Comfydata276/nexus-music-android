@@ -61,6 +61,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -378,20 +379,25 @@ private fun ColumnScope.Controls(
     val holdsRoom = cue && waiting != null
     var wordsHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
+    val wordsStyle = Theme.type.label.copy(
+        color = when {
+            error != null -> colors.warm
+            waiting != null -> colors.muted
+            format.lossless -> colors.accentBright
+            else -> colors.muted
+        },
+    )
+    // P74: with nothing to say the line still takes one whole line of words (an empty line is a
+    // pixel shorter), so words coming (core's cue, a player's sound) move nothing below it.
+    val measurer = rememberTextMeasurer()
+    val oneLine = remember(wordsStyle, density) { measurer.measure("Ag", wordsStyle).size.height }
     BasicText(
         waiting ?: if (remote == null && !awaitingFull) format.text else "",
         Modifier.fillMaxWidth().padding(top = 4.dp)
-            .then(if (holdsRoom) Modifier.heightIn(min = with(density) { wordsHeight.toDp() }) else Modifier)
+            .heightIn(min = with(density) { (if (holdsRoom) maxOf(wordsHeight, oneLine) else oneLine).toDp() })
             .onSizeChanged { if (!holdsRoom) wordsHeight = it.height }
             .semantics { liveRegion = LiveRegionMode.Polite },
-        style = Theme.type.label.copy(
-            color = when {
-                error != null -> colors.warm
-                waiting != null -> colors.muted
-                format.lossless -> colors.accentBright
-                else -> colors.muted
-            },
-        ),
+        style = wordsStyle,
         maxLines = if (holdsRoom) 1 else 2,
         overflow = TextOverflow.Ellipsis,
     )

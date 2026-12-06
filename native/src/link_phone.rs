@@ -742,6 +742,11 @@ pub(crate) struct Phone {
     /// Core's display of the shown player while its Full catches up (a notice or a command
     /// answer's Brief moved it on), as last painted: presses on that painting quote it.
     shown_summary: Option<SteeringSummary>,
+    /// P74: the clock as the players last drew it for a view (its peer and version), and the
+    /// clock held while core's summary of that very entry is painted over it: from when that
+    /// summary was first painted, the position then, and whether it runs.
+    drawn_clock: Option<(LivePeer, Against, u64)>,
+    held_clock: Option<(LivePeer, Against, u64, u64)>,
     /// The summaries painted, by handle: a press quotes the one its surface showed when the
     /// gesture began, never the bridge's latest (P64 closing round, rule A).
     summaries: Slots<SteeringSummary>,
@@ -832,6 +837,8 @@ impl Phone {
             test_mutation: None,
             preview: None,
             shown_summary: None,
+            drawn_clock: None,
+            held_clock: None,
             summaries: Slots { next: 0, values: BTreeMap::new() },
             presses: VecDeque::new(),
             calling_press: None,
@@ -1660,21 +1667,57 @@ impl Phone {
         // One-host mode: while the view is held, the screens show the host's last player.
         let view = view.or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized)
             .and_then(|host| host.host_player)).flatten());
+        // P74: core's summary of the very entry the painted Full shows (a Pause, a Play or a seek
+        // carried out, before the Full that follows it) changes only what that player is doing.
+        // The players keep the Full's song, list, seek bar and modes, and its lines count as
+        // current (`lines_current`; the view core keeps for presses is untouched, and core judges
+        // a press on it). Only a summary of another song (a Next, a Previous, a song changed
+        // elsewhere) is painted in the Full's place.
+        let on_full = self.shown_summary.clone()
+            .filter(|summary| view.as_ref().is_some_and(|view| summary_names_the_full(view, summary)));
+        let summary_on_full = on_full.is_some();
+        // The clock through that summary: from where it was drawn when the summary came, standing
+        // after a Pause and running after a Play, until a sound status or the Full says better
+        // (core's stale view would show the Full's own, older position instead).
+        if let Some(summary) = &on_full {
+            let held = self.held_clock.filter(|(peer, against, ..)| *peer == summary.peer && *against == summary.against);
+            if held.is_none() {
+                let drawn = self.drawn_clock.filter(|(peer, against, _)| view.as_ref().is_some_and(|view| view.peer == *peer && view.against == *against));
+                self.held_clock = drawn.map(|(peer, _, position)| (peer, summary.against, now_ms, position));
+            }
+        } else {
+            self.held_clock = None;
+        }
+        let held_clock = self.held_clock;
+        let summary_playing = on_full.as_ref().is_some_and(|summary| summary.playing);
+        let mut drawn = None;
         let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
-            let position_ms = (view.player.position(now_ms) * 1000.0) as u64;
+            let (peer, against) = (view.peer, view.against);
+            let mut position_ms = (view.player.position(now_ms) * 1000.0) as u64;
+            if let Some((_, _, since, at)) = held_clock.filter(|_| summary_on_full) {
+                position_ms = at + if summary_playing { now_ms.saturating_sub(since) } else { 0 };
+                let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
+                position_ms = position_ms.min(duration);
+            }
             let mut envelope = json!({"handle": handle, "view": view, "position_ms": position_ms});
-            // With a sound status for this very version: the clock runs only while Playing,
-            // and the play button says what the player means to do (Windows' `play_wanted`).
-            if let Some(sample) = sound.filter(|_| painted == Some((view.peer, view.against))) {
+            if summary_on_full {
+                envelope["lines_current"] = true.into();
+            }
+            // With a sound status for this very version (or for the summary of this very entry
+            // painted over it): the clock runs only while Playing, and the play button says what
+            // the player means to do (Windows' `play_wanted`).
+            if let Some(sample) = sound.filter(|_| painted == Some((view.peer, view.against)) || summary_on_full) {
                 let duration = view.player.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration));
                 let position = nexus_core::link::sound::position(sample, view.player.position(facts.heard_ms), duration, facts.heard_ms, now_ms);
                 envelope["position_ms"] = ((position.max(0.0) * 1000.0) as u64).into();
                 envelope["play_wanted"] = sample.status.play_wanted(view.player.playing).into();
                 envelope["sounding"] = (sample.status == SoundStatus::Playing).into();
             }
+            drawn = envelope["position_ms"].as_u64().map(|position| (peer, against, position));
             envelope
         });
+        self.drawn_clock = drawn;
         let selected_row = selected.map(|peer| self.rows.remember(peer));
         self.route_peer = routing.steering().then(|| selected.or(self.route_peer)).flatten();
         let stale_route = self.device.routing(now_ms, false, &|_, _| false);
@@ -1703,7 +1746,7 @@ impl Phone {
         };
         // The painted song while the Full catches up: core's summary's (its cover from the song
         // the facts name), else the bridge's push preview.
-        let remote_preview = self.shown_summary.as_ref().filter(|summary| !summary.title.is_empty())
+        let remote_preview = self.shown_summary.as_ref().filter(|summary| !summary.title.is_empty() && !summary_on_full)
             .map(|summary| json!({"title": summary.title, "artist": summary.artist}))
             .or_else(|| self.preview.as_ref().map(|preview| preview.song.clone()));
         let snapshot = json!({
@@ -2591,6 +2634,17 @@ impl Phone {
 /// already passed being due now. Core's `next_deadline_ms` is the earliest of all its deadlines,
 /// so dropping a passed one dropped every other with it (W31's review). A wake that stays due
 /// after the turn that drove it is the app's clock's to hold back (`PhoneLink`'s backstop).
+/// P74: whether core's summary names the very entry this Full shows: the same peer and queue,
+/// and the same song by its ID (by its title and artist from a peer that gives none). Windows'
+/// `seek_entry` makes the same test before it keeps a drag through a summary. (Core marks such a
+/// Full stale once the newer version is known; its lines are still that entry's.)
+fn summary_names_the_full(view: &RemoteView, summary: &SteeringSummary) -> bool {
+    view.peer == summary.peer && view.against.queue_number == summary.against.queue_number
+        && view.player.full.now.as_ref().is_some_and(|entry| summary.entry.as_deref().map_or_else(
+            || entry.title == summary.title && entry.artist == summary.artist,
+            |id| entry.id == id))
+}
+
 fn wake_at(own: impl IntoIterator<Item = Option<u64>>, cores: impl IntoIterator<Item = Option<u64>>, now_ms: u64) -> Option<u64> {
     own.into_iter().flatten().filter(|at| *at > now_ms)
         .chain(cores.into_iter().flatten().map(|at| at.max(now_ms)))

@@ -2419,3 +2419,167 @@ fn a_press_the_bridge_refuses_leaves_no_note() {
     assert_eq!(nexts([&refused]), 0);
     assert!(rig.phone.presses.is_empty(), "a note was left: {:?}", rig.phone.presses);
 }
+
+// ---- P74: a Pause or Play on the followed (or steered) player keeps every line in place ----
+
+/// Den on A ("North Arcade" from "Long Hours", queue 9) at `generation`, as a PC tells it:
+/// with `full` (its position), the Full a player draws every line from; else the Brief a PC
+/// answers a command with (no Full).
+fn p74_den(rig: &Rig, generation: u64, playing: bool, full: Option<f64>) -> LiveState {
+    let entry = |id: &str, title: &str| Entry {
+        id: id.into(), title: title.into(), artist: "Fable".into(), album: "Long Hours".into(), duration: 600, queued: false,
+    };
+    live_state! {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation, minute: 1 }, queue_number: 9 },
+        busy: false, playing: playing, title: "North Arcade".into(), artist: "Fable".into(), steering: String::new(), can_set_volume: true,
+        full: full.map(|position| Full {
+            position, volume: 0.8, context: "Long Hours".into(),
+            now: Some(entry("song-184", "North Arcade")), queue: vec![entry("song-201", "Harbour Road")],
+            ..Default::default()
+        }),
+        queue: None, can_start: None, intends: None, applied: None,
+    }
+}
+
+fn p74_facts(mask: u64, sample: u64, sound: &str) -> Value {
+    json!({"mask": mask, "sample": sample, "state_sample": sample, "song": "song-184", "sound": sound,
+        "position_ms": 61_000, "list": {"kind": "album", "id": "al-long"}, "muted": false})
+}
+
+/// The real states the players are given while the person pauses, then plays, the player they
+/// follow (one-host) or steer: each turn's snapshot, named. Den answers the way a PC does: a look
+/// with its Full, the command with an exact reply that carries no Full, and the Full after it
+/// when core asks for one. A turn 300 ms after each press, before Den answers, shows core's cue.
+fn p74_pause_and_play(one_host: bool) -> Vec<(String, Value)> {
+    let mask = if one_host { 102 } else { 119 };
+    let (mut rig, press): (Rig, Box<dyn Fn(u64, bool) -> Event>) = if one_host {
+        let mut rig = Rig::new(Some(7));
+        let opened = den_hosts(&mut rig, 200);
+        let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+        rig.dispatch(PeerKind::Answer, full.nonce, full.number, measured(&p74_den(&rig, 1, true, Some(61.0)), p74_facts(mask, 1, "playing")));
+        let device = rig.den.device.get();
+        (rig, Box::new(move |view, play| host_press(device, view, json!({"play": play}))))
+    } else {
+        let (rig, row, _, offer) = volume_rig();
+        rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, measured(&p74_den(&rig, 1, true, Some(61.0)), p74_facts(mask, 1, "playing")));
+        (rig, Box::new(move |view, play| serde_json::from_value(json!({"steer_control": {
+            "row": row, "view": view, "action": {"transport": {"play": play}},
+        }})).unwrap()))
+    };
+    let mut states = Vec::new();
+    let mut at = 1_100;
+    // Den's own clock: 61 s into A at 1,100 ms, playing until the Pause is carried out.
+    let (mut den_at, mut den_position, mut den_playing) = (at, 61.0, true);
+    let den_clock = |den_at: u64, den_position: f64, den_playing: bool, now: u64| if den_playing {
+        den_position + now.saturating_sub(den_at) as f64 / 1_000.0
+    } else {
+        den_position
+    };
+    let first = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+    states.push(("playing".to_owned(), first.snapshot.clone()));
+    let mut generation = 1;
+    for play in [false, true] {
+        let name = if play { "play" } else { "pause" };
+        let view = states.last().unwrap().1["remote"]["handle"].as_u64()
+            .unwrap_or_else(|| panic!("{name}: a Full is painted to press on: {}", states.last().unwrap().1));
+        at += 400;
+        let pressed = rig.turn(at, press(view, play), stopped(), &no_command, &|| None);
+        states.push((format!("{name} pressed"), pressed.snapshot.clone()));
+        let cue = rig.turn(at + 300, Event::Tick, stopped(), &no_command, &|| None);
+        states.push((format!("{name} waiting, with core's cue"), cue.snapshot.clone()));
+        at += 350;
+        let mut queue: VecDeque<ToPeer> = sends(&pressed).chain(sends(&cue)).collect();
+        let mut carried = false;
+        while let Some(frame) = queue.pop_front() {
+            let what = match LiveAsk::read(&frame.payload) {
+                Some((LiveAsk::Look(_), _)) => {
+                    let sound = if den_playing { "playing" } else { "paused" };
+                    let position = den_clock(den_at, den_position, den_playing, at);
+                    let mut facts = p74_facts(mask, generation + 1, sound);
+                    facts["position_ms"] = ((position * 1_000.0) as u64).into();
+                    rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                        measured(&p74_den(&rig, generation, den_playing, Some(position)), facts));
+                    if carried { format!("{name}: its Full") } else { format!("{name}: Den looked at") }
+                }
+                Some((LiveAsk::Do { command, .. }, _)) => {
+                    assert_eq!(command, if play { Command::Play } else { Command::Pause });
+                    carried = true;
+                    generation += 1;
+                    (den_position, den_at, den_playing) = (den_clock(den_at, den_position, den_playing, at), at, play);
+                    rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, exact_reply(&p74_den(&rig, generation, play, None)));
+                    format!("{name} carried out, before its Full")
+                }
+                _ => continue,
+            };
+            let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+            at += 50;
+            let carried_now = what.ends_with("before its Full");
+            states.push((what, out.snapshot.clone()));
+            queue.extend(sends(&out));
+            if carried_now {
+                // (The Full is not answered yet: the players' state 200 ms into that window.)
+                at += 200;
+                let later = rig.turn(at, Event::Tick, stopped(), &no_command, &|| None);
+                states.push((format!("{name} carried out, 200 ms on"), later.snapshot.clone()));
+                queue.extend(sends(&later));
+            }
+        }
+        assert!(carried, "{name} was carried out");
+        let settled = rig.turn(at, Event::Tick, stopped(), &no_command, &|| None);
+        states.push((format!("{name} settled"), settled.snapshot.clone()));
+    }
+    states
+}
+
+/// P74: while a Pause or a Play waits, and after Den has carried it out (core's summary of that
+/// very song ahead of the Full that follows), every player is given the Full's view of A: never a
+/// preview of A in its place, which the players draw as a song with no list, album, seek bar or
+/// modes (the jump the acceptance walk saw on 7 of 7 presses). Only what the player is doing
+/// changes. The states are also the ones `FollowedPressLayoutTest` paints: the file it reads is
+/// checked here to be what the bridge gives today (`NEXUS_BLESS=1` writes it again).
+#[test]
+fn a_pause_or_play_on_the_followed_player_keeps_its_full_painted() {
+    let mut file = serde_json::Map::new();
+    let mut modes = Vec::new();
+    for one_host in [true, false] {
+        let mode = if one_host { "one_host" } else { "steer" };
+        let states = p74_pause_and_play(one_host);
+        file.insert(mode.into(), Value::Array(states.iter().map(|(name, snapshot)| json!({"state": name, "snapshot": snapshot})).collect()));
+        modes.push((mode, states));
+    }
+    // (Written first, with NEXUS_BLESS, so that a red run can write the states it gives.)
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/src/test/resources/link/p74-followed-pause-play.json");
+    // (One state to a line, so that a change to the bridge's snapshot reads as a short diff.)
+    let written = format!("{{\n{}\n}}\n", file.iter().map(|(mode, states)| format!("{:?}: [\n{}\n]", mode,
+        states.as_array().unwrap().iter().map(Value::to_string).collect::<Vec<_>>().join(",\n"))).collect::<Vec<_>>().join(",\n"));
+    if std::env::var_os("NEXUS_BLESS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &written).unwrap();
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    for (mode, states) in modes {
+        assert!(states.iter().any(|(name, snapshot)| name.contains("before its Full") && !snapshot["remote_summary"].is_null()),
+            "{mode}: core's summary is ahead of the Full in some state, else this test proves nothing");
+        for (name, snapshot) in &states {
+            assert!(snapshot["remote_preview"].is_null(), "{mode}, {name}: A is painted as a preview: {snapshot}");
+            let full = &snapshot["remote"]["view"]["player"]["full"];
+            assert_eq!(full["now"]["title"], "North Arcade", "{mode}, {name}: {snapshot}");
+            assert_eq!(full["now"]["album"], "Long Hours", "{mode}, {name}");
+            assert_eq!(full["context"], "Long Hours", "{mode}, {name}");
+        }
+        let playing = |name: &str| states.iter().find(|(n, _)| n == name).map(|(_, s)| s["shown"]["playing"].clone()).unwrap();
+        assert_eq!(playing("pause carried out, before its Full"), false, "{mode}: the control says Play");
+        assert_eq!(playing("play carried out, before its Full"), true, "{mode}: the control says Pause");
+        // The clock goes on from where it was drawn: it stands once the Pause is carried out, and
+        // runs once the Play is, never going back to the older Full's own position.
+        let at = |name: &str| states.iter().find(|(n, _)| n == name).unwrap().1["remote"]["position_ms"].as_u64().unwrap();
+        assert!(at("pause carried out, before its Full") >= at("pause waiting, with core's cue"), "{mode}: the clock went back");
+        assert_eq!(at("pause carried out, before its Full"), at("pause carried out, 200 ms on"), "{mode}: the clock ran on after the Pause");
+        assert!(at("play carried out, before its Full") >= at("play waiting, with core's cue"), "{mode}: the clock went back");
+        assert!(at("play carried out, 200 ms on") > at("play carried out, before its Full"), "{mode}: the clock stood after the Play");
+        for (name, snapshot) in states.iter().filter(|(name, _)| name.contains("carried out")) {
+            assert_eq!(snapshot["remote"]["lines_current"], true, "{mode}, {name}: the Full's lines are the painted entry's");
+        }
+    }
+    assert!(kept == written, "{} is not what the bridge gives today: run this test with NEXUS_BLESS=1 and commit it", path.display());
+}

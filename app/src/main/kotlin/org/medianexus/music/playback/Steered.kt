@@ -40,7 +40,10 @@ internal data class Steered(
             val songs = upcoming.map(::songOf)
             val more = full.value("more")?.intOrNull ?: 0
             val manual = upcoming.takeWhile { it.value("queued")?.booleanOrNull == true }.size
-            val stale = view.value("stale")?.booleanOrNull == true
+            // P74: core's summary of this very entry is painted over it (a Pause, Play or seek
+            // carried out, before the Full that follows): the bridge says the lines are still the
+            // painted entry's, so nothing is drawn as out of date. Core still judges a press.
+            val stale = view.value("stale")?.booleanOrNull == true && envelope.value("lines_current")?.booleanOrNull != true
             val projected = !stale && player.value("playing")?.booleanOrNull == true
             val pending = view.value("pending")?.booleanOrNull == true
             // C48: with the player's sound status for this version, core says whether it means
