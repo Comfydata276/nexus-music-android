@@ -63,6 +63,10 @@ internal fun RecordingSetting(graph: Graph) {
 @Composable
 internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, words: String?, told: RecapNoticeTold) {
     val notice = recap?.notice ?: words ?: return
+    // P74: Settings came to the front: what the row says is asked for again (core decides
+    // whether the server is asked), so it is right without the notice being opened. The app
+    // coming to the front asks too (Nexus.cameToFront).
+    LaunchedEffect(told) { told.wanted() }
     // (Keyed by the account: another account signed in, or none, closes the dialog, and its
     // close is told as every close is: RecapNotice.)
     var open by remember(recap?.scope) { mutableStateOf(false) }
@@ -86,6 +90,8 @@ internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, wo
 /** What the recap notice's dialog tells core (C53). Core decides; the app only says what the
  *  person did and whether the dialog is in front of them. */
 internal interface RecapNoticeTold {
+    /** P74: the row is in front of the person: its state is wanted now. */
+    fun wanted() {}
     fun refresh(scope: org.medianexus.music.nexus.JournalScope)
     fun accept(scope: org.medianexus.music.nexus.JournalScope)
     fun later()
@@ -94,6 +100,7 @@ internal interface RecapNoticeTold {
 }
 
 private class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus) : RecapNoticeTold {
+    override fun wanted() = nexus.recapWanted()
     override fun refresh(scope: org.medianexus.music.nexus.JournalScope) = nexus.refreshRecap(scope)
     override fun accept(scope: org.medianexus.music.nexus.JournalScope) = nexus.acceptRecap(scope)
     override fun later() = nexus.recapLater()

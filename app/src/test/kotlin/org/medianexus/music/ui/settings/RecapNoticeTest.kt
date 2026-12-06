@@ -132,6 +132,27 @@ class RecapNoticeTest {
         assertEquals("$how tells core Later, then not on screen, once", listOf("later", "hidden"), screen.told.said)
     }
 
+    /** P74 (X17 fault 3): Settings' row coming to the front asks for the notice's state once,
+     *  before anything is pressed (core decides whether the server is asked), so it says what is
+     *  true for the account without Read; a repaint with a new state does not ask again. */
+    @Test
+    fun theRowAsksForItsStateWhenSettingsComesToTheFront() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        val wanted = mutableListOf<String>()
+        val told = object : RecapNoticeTold by Told() {
+            override fun wanted() { wanted += "wanted" }
+        }
+        val state = mutableStateOf<RecapStatus?>(offered())
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value, null, told) } }
+        frames()
+        assertEquals("asked as the row came to the front", listOf("wanted"), wanted)
+        state.value = offered().copy(confirmed = true)
+        frames()
+        assertTrue("the row says core's confirmed answer", texts(controller.get().window.decorView).any { it.contains("accepted") })
+        assertEquals("a new state is not a new ask", listOf("wanted"), wanted)
+    }
+
     @Test
     fun laterTellsCoreLater() {
         val screen = opened()

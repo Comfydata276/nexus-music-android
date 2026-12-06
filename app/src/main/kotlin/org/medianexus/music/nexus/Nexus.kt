@@ -388,6 +388,19 @@ class Nexus internal constructor(
     internal fun refreshRecap(scope: JournalScope) = onWorker { recapPress(scope, "recap_refresh") }
 
     /**
+     * P74: the notice's state is wanted now: Settings came to the front, or the app did
+     * ([cameToFront]). Core is asked for it (`recap_refresh`) and decides whether the server is
+     * asked again (one ask at a time, none while Offline or out of reach), so the Settings row
+     * says what is true for this account (accepted on another device, say) without the notice
+     * being opened. The row says "accepted" only from core's confirmed answer, as before.
+     */
+    internal fun recapWanted() = onWorker { askRecapAgain() }
+
+    private fun askRecapAgain() {
+        keptRecapStatus.value?.scope?.let { recapPress(it, "recap_refresh") }
+    }
+
+    /**
      * The notice's Accept (C53). Core holds it for exactly this sign-in, account and life, at most
      * 60 s and never while the dialog is off screen, and when it has not heard the server in this
      * epoch it says itself that the person is waiting for the server (C32). (Until P72 the phone
@@ -695,6 +708,7 @@ class Nexus internal constructor(
      */
     fun cameToFront() = onWorker {
         checkResume()
+        askRecapAgain()
         val app = liveApp
         if (app == null || app.verified || app.offline || offlineNow() || stopped.get()) return@onWorker
         rechecksTold.incrementAndGet()

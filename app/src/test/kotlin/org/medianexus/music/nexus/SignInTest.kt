@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -186,6 +187,87 @@ class SignInTest {
         runBlocking { withTimeout(8_000) { graph.recording.continuation(offered.scope, "unused") } }
         assertFalse(graph.recording.recaps(offered.scope))
         assertFalse(File(app.noBackupFilesDir, "listening-recap").exists())
+    }
+
+    /**
+     * P74 (acceptance walk X17, fault 3): the account accepted the recap notice on another device
+     * while the phone showed it offered. Core does not ask the server again by itself in the same
+     * session, so the Settings row went on saying "New recording notice" until Read was opened.
+     * When the app comes to the front (MainActivity.onStart's `checkIfDown`), core is asked for
+     * the notice's state again, and its confirmed answer reaches the row's status within seconds;
+     * nothing is accepted from the phone and the journal switches only on that answer.
+     */
+    @Test
+    fun theRecapNoticeAcceptedElsewhereIsSeenWhenTheAppComesToTheFront() {
+        val graph = plainGraph()
+        graph.resumed.value = true
+        val acceptedElsewhere = java.util.concurrent.atomic.AtomicBoolean(false)
+        val asks = java.util.concurrent.atomic.AtomicInteger()
+        val log = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val held = CountDownLatch(1)
+        standIn.answer = { request ->
+            log += "${request.method} ${request.url.encodedPath}"
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> standIn.feature("hello_recap")
+                "/nexus/api/events/recap/notice" -> {
+                    val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                    check(body["version"] == null || body["version"] == JsonNull) { "an Accept was sent from the phone: $body" }
+                    asks.incrementAndGet()
+                    log += "notice asked, accepted=${acceptedElsewhere.get()}"
+                    standIn.feature(if (acceptedElsewhere.get()) "recap_notice_accepted" else "recap_notice")
+                }
+                // (The stand-in has no answer for these: a refusal would end core's confirmation
+                // of the server, and with it any ask, until the next check. Held unanswered.)
+                "/nexus/api/events/send", "/nexus/api/requests" -> {
+                    held.await(20, TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            acceptedElsewhereIsSeen(graph, acceptedElsewhere, asks, log)
+        } finally {
+            held.countDown()
+        }
+    }
+
+    private fun acceptedElsewhereIsSeen(graph: Graph, acceptedElsewhere: java.util.concurrent.atomic.AtomicBoolean,
+        asks: java.util.concurrent.atomic.AtomicInteger, log: java.util.Queue<String>) {
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val driver = nexus(graph)
+        shown(driver) { it.notice != null }
+        driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(driver) { it.screen == "signed_in" && it.notice == null }
+        fun status(stage: String, seconds: Long, matches: (RecapStatus) -> Boolean): RecapStatus? = runBlocking {
+            kotlinx.coroutines.withTimeoutOrNull(seconds * 1_000) {
+                var value = driver.recapStatus.value?.takeIf(matches)
+                while (value == null) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    kotlinx.coroutines.delay(20)
+                    value = driver.recapStatus.value?.takeIf(matches)
+                }
+                value
+            }
+        }
+        accountNetworkTurn(driver)
+        val offered = checkNotNull(status("offered", 8) { it.notice != null && !it.confirmed }) { "asks: ${standIn.asked}" }
+        // Accepted on the PC: the phone has nothing to tell it so by itself.
+        acceptedElsewhere.set(true)
+        log += "-- accepted elsewhere"
+        val before = asks.get()
+        assertNull("core asked again by itself (so this test proves nothing)", status("before", 3) { it.confirmed }
+            ?.let { log.toList() })
+        assertEquals(before, asks.get())
+        log += "-- the app comes to the front"
+        graph.checkIfDown()
+        val seen = checkNotNull(status("after the app came to the front", 8) { it.confirmed }) {
+            "the row still says the notice is new; $log; status ${driver.recapStatus.value?.copy(notice = "")}"
+        }
+        assertEquals(offered.scope, seen.scope)
+        assertEquals(before + 1, asks.get())
+        // The journal switches only on core's confirmed answer, for that account and life.
+        runBlocking { withTimeout(8_000) { while (!graph.recording.recaps(offered.scope)) kotlinx.coroutines.delay(20) } }
     }
 
     @Test

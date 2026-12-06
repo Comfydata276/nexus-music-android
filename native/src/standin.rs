@@ -34,7 +34,7 @@ struct MusicIn {
 
 #[derive(Deserialize)]
 struct StandInIn {
-    /// "hello", "signed_in", "music_login", "devices", "signed_out", "forced_out",
+    /// "hello", "recap_notice", "recap_notice_accepted", "signed_in", "music_login", "devices", "signed_out", "forced_out",
     /// "password_changed", "session_ended", "wrong_login".
     kind: String,
     backend: String,
@@ -113,6 +113,11 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
             }
             "recap_notice" => reply!((|| Some(Reply::Done {
                 result: events::recap::NoticeStatus { version: 0, account_full: false },
+                receipt: receipt(&given, count)?,
+            }))()),
+            // The account accepted the notice (on any device): the version the notice is at.
+            "recap_notice_accepted" => reply!((|| Some(Reply::Done {
+                result: events::recap::NoticeStatus { version: events::recap::NOTICE_VERSION, account_full: false },
                 receipt: receipt(&given, count)?,
             }))()),
             "signed_in" => reply!((|| {
