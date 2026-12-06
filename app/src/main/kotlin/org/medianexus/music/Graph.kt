@@ -275,14 +275,19 @@ class Graph(
 
     /**
      * Whether anything wants to know, now, that the server is back: the app's screens in
-     * front, something playing or meant to be, downloads waiting, or changes held for the
-     * server. With none of those, an out-of-reach server is not asked after (see ServerWatch).
+     * front, something playing or meant to be, a car browsing the library, downloads waiting,
+     * or changes held for the server. With none of those, an out-of-reach server is not asked after (see ServerWatch).
      */
     private fun wantsToKnow(): Boolean {
         if (org.medianexus.music.downloads.DownloadKeeper.visible || playing) return true
+        // A car browsing the library, with the phone perhaps in a pocket (P73).
+        if (browsing.now()) return true
         val account = accounts.state.value ?: return false
         return account.held.waiting.value > 0 || account.downloads?.state?.value?.busy == true
     }
+
+    /** The library's browsers browsing now (a car's screen): see [wantsToKnow]. */
+    internal val browsing = org.medianexus.music.playback.Browsing()
 
     /** Whether the app's screens are in front: the activity says, as it starts and stops.
      *  What only matters to someone looking (the look, every quarter of a minute, at what

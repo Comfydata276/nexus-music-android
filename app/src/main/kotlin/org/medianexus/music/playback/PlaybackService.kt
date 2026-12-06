@@ -1064,6 +1064,7 @@ class PlaybackService : MediaLibraryService() {
         session.release()
         org.medianexus.music.update.CarControllers.serviceEnded()
         if (::graph.isInitialized) graph.car.controllersGone()
+        if (::graph.isInitialized) graph.browsing.allGone()
         player.release()
         exo.release()
         if (::graph.isInitialized) playGate.locked { graph.sounding.value = false }
@@ -2942,6 +2943,13 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
+        /** A library browser (a car's screen) asked for something: while one browses, the
+         *  server's return is wanted, and one starting to browse is as a screen coming to the
+         *  front: an out-of-reach server is asked once now, then on the watch's own turn (P73). */
+        private fun browsed(browser: MediaSession.ControllerInfo) {
+            if (graph.browsing.asked(browser)) graph.watch.nudge()
+        }
+
         fun forgetPermission(controller: MediaSession.ControllerInfo) {
             checkedCallers.remove(controller)
             if (deferredPlay?.controller == controller) deferredPlay = null
@@ -3160,6 +3168,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onGetLibraryRoot(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?): ListenableFuture<LibraryResult<MediaItem>> {
+            browsed(browser)
             // The legacy bridge can keep the same ControllerInfo on reconnect and does not
             // relay its disconnect. Each legacy root request begins a new browser session.
             if (browser.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION) {
@@ -3188,6 +3197,7 @@ class PlaybackService : MediaLibraryService() {
          * told to look again, so it sat on "Sign in" after the person had signed in.
          */
         override fun onSubscribe(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, params: LibraryParams?): ListenableFuture<LibraryResult<Void>> {
+            browsed(browser)
             if (CarIds.parse(parentId) == null) return com.google.common.util.concurrent.Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
             if (parentId !in CarIds.fixedFolders) subscribedFolders.getOrPut(browser) { HashSet() }.add(parentId)
             // The system hands a car of the older kind the folder as it subscribes; a Media3
@@ -3205,6 +3215,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onGetChildren(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            browsed(browser)
             // "Tap to try again", opened: the folder (or search) it stands in for, fetched
             // again; and the car is told that folder has changed, so going back finds it too.
             when (val again = CarIds.retryOf(parentId)) {
@@ -3285,8 +3296,9 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
-        override fun onGetItem(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String): ListenableFuture<LibraryResult<MediaItem>> =
-            answer({ LibraryResult.ofError(signedOut()) }) { era ->
+        override fun onGetItem(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String): ListenableFuture<LibraryResult<MediaItem>> {
+            browsed(browser)
+            return answer({ LibraryResult.ofError(signedOut()) }) { era ->
                 val node = CarIds.parse(mediaId) ?: return@answer LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
                 try {
                     fromTree(era) { it.item(node) }?.let { LibraryResult.ofItem(carItem(it, era), null) } ?: LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
@@ -3294,9 +3306,11 @@ class PlaybackService : MediaLibraryService() {
                     LibraryResult.ofError(trouble(browser, e))
                 }
             }
+        }
 
-        override fun onSearch(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, params: LibraryParams?): ListenableFuture<LibraryResult<Void>> =
-            answer({
+        override fun onSearch(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, params: LibraryParams?): ListenableFuture<LibraryResult<Void>> {
+            browsed(browser)
+            return answer({
                 // A car asking the old way is only ever answered through this (Media3 sends
                 // its search result when it is told the result has changed, and at no other
                 // time): without it, a search made while signed out is never answered, and
@@ -3330,9 +3344,11 @@ class PlaybackService : MediaLibraryService() {
                     graph.recording.found(search, count)
                 }
             }
+        }
 
-        override fun onGetSearchResult(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
-            answer({ LibraryResult.ofError(signedOut()) }) { era ->
+        override fun onGetSearchResult(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            browsed(browser)
+            return answer({ LibraryResult.ofError(signedOut()) }) { era ->
                 try {
                     val found = era.searches.get(query) ?: run {
                         val search = graph.recording.search(query, era.account.account.nexusPerson)
@@ -3355,6 +3371,7 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
             }
+        }
 
         /**
          * One item asked for: a song chosen in the car, or a spoken request. Either way a
@@ -3528,6 +3545,7 @@ class PlaybackService : MediaLibraryService() {
             orderBrowsers.remove(controller)
             subscribedFolders.remove(controller)
             org.medianexus.music.update.CarControllers.disconnected(controller)
+            graph.browsing.gone(controller)
             graph.car.controller(controller, false)
             forgetPermission(controller)
             requests.gone(controller)

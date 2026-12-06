@@ -58,6 +58,7 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
 @Config(application = App::class, shadows = [LegacyMediaCallerShadow::class])
 class CarListStartTest {
     @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
+    @get:org.junit.Rule val name = org.junit.rules.TestName()
 
     private val app = RuntimeEnvironment.getApplication()
     private lateinit var service: PlaybackService
@@ -74,6 +75,9 @@ class CarListStartTest {
         server.answersById["getPlaylist p1"] = """"playlist":{"id":"p1","name":"First","songCount":4,"entry":[${songs("a")}]}"""
         server.answersById["getPlaylist p2"] = """"playlist":{"id":"p2","name":"Second","songCount":4,"entry":[${songs("b")}]}"""
         server.start()
+        // (P73: these begin with the first ask after the sign-in given up, as on a slow first
+        // connection: the ping answered after six seconds, the ask giving up at four.)
+        if (name.methodName in FIRST_ASK_GIVEN_UP) server.secondPingAfterMillis = 6_000
         server.signIn(app)
         // A car: another app, trusted by Android as Android Auto is (it may read notifications).
         shadowOf(app.packageManager).installPackage(PackageInfo().apply {
@@ -537,5 +541,84 @@ class CarListStartTest {
         } finally {
             controller.release()
         }
+    }
+
+    // ---- P73: the first ask given up, and only a car asking ----------------------------------
+
+    private fun pings() = server.asked.count { it == "ping" }
+
+    private fun givenUp() = until("the first ask given up") { app.graph.watch.state.value.let { it.sure && it.unreachable && !it.manual } }
+
+    /** Pings asked of the server over `millis` (the watch's own turn is fifteen seconds). */
+    private fun pingsOver(millis: Long): Int {
+        val before = pings()
+        val end = System.nanoTime() + millis * 1_000_000
+        while (System.nanoTime() < end) {
+            settle()
+            Thread.sleep(20)
+        }
+        return pings() - before
+    }
+
+    /**
+     * The phone in a pocket, its screen off, the app started by the car, nothing playing, and
+     * the first ask after the sign-in given up (a slow first connection on mobile data): the
+     * car browsing is something that wants to know the server. It is asked again, and the
+     * car's Home, built meanwhile from what is on the phone, is told it changed and becomes the
+     * server's lists (the online branch always has Liked songs; with nothing downloaded the
+     * offline one has none). No screen, no playback, nothing held: only the car.
+     */
+    @Test
+    fun theFirstAskGivenUpWithOnlyTheCarBrowsingIsAskedAgainAndTheCarGetsTheServersLists() {
+        givenUp()
+        // The next ask waits until let go below, so what the car sees meanwhile can be read.
+        val held = java.util.concurrent.CountDownLatch(1)
+        server.holdOnce["ping"] = held
+        val changes = mutableSetOf<String>()
+        val car = browser(changes)
+        answer(car.subscribe("home", null))
+        val meanwhile = children(car, "home").map { it.mediaId }
+        assertFalse("Home built while out of reach is the phone's: $meanwhile", "liked" in meanwhile)
+        assertTrue("still out of reach meanwhile", app.graph.watch.state.value.offline)
+        changes.clear()
+        held.countDown()
+        until("the server asked again with only the car browsing (no screen, nothing playing)") {
+            app.graph.watch.state.value.let { it.sure && !it.offline }
+        }
+        until("the car was not told Home changed when the server was reachable") { "home" in changes }
+        assertNotNull("Home is the server's lists now", likedRow(browser = car, read = "after the server answered"))
+    }
+
+    /** A car that has gone is no reason to ask: the server still out of reach, the car's
+     *  browser connected asks on the watch's turn; released, nothing more is asked. */
+    @Test
+    fun aCarThatHasGoneStopsTheAsking() {
+        givenUp()
+        server.refuses["ping"] = "Not now"
+        val car = browser()
+        answer(car.subscribe("home", null))
+        children(car, "home")
+        assertTrue("while the car browses, the watch's turn asks", pingsOver(17_000) >= 1)
+        car.release()
+        browsers.remove(car)
+        settle()
+        assertEquals("the car gone: nothing asked over a turn of the watch", 0, pingsOver(17_000))
+    }
+
+    /** Battery: out of reach, with no car, no screen in front, nothing playing and nothing held
+     *  or waiting, the server is not asked at all. */
+    @Test
+    fun nothingIsAskedWhenNothingWantsToKnow() {
+        givenUp()
+        server.refuses["ping"] = "Not now"
+        assertEquals("nothing asked over a turn of the watch", 0, pingsOver(17_000))
+    }
+
+    private companion object {
+        val FIRST_ASK_GIVEN_UP = setOf(
+            "theFirstAskGivenUpWithOnlyTheCarBrowsingIsAskedAgainAndTheCarGetsTheServersLists",
+            "aCarThatHasGoneStopsTheAsking",
+            "nothingIsAskedWhenNothingWantsToKnow",
+        )
     }
 }

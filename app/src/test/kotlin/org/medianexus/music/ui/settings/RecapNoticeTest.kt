@@ -227,6 +227,53 @@ class RecapNoticeTest {
         assertEquals("uncovered", listOf("hidden", "shown", "hidden", "shown"), screen.told.said)
     }
 
+    /** Split screen: the dialog's window loses the focus while the activity stays resumed, then
+     *  gets it back and is clicked in one step (nothing run between). Told in the order it
+     *  happened: shown then accept (core takes it: accepting), or a click that lands while it is
+     *  still covered, told before shown (core refuses it once: "Not accepted yet", and Accept is
+     *  pressable again). Never a stuck state. */
+    @Test
+    fun focusBackAndAClickInOneStepIsShownThenAcceptOrOneRefusalNeverStuck() {
+        val screen = opened()
+        val decor = dialog()!!.window!!.decorView
+        focus(decor, false, frame = false)
+        assertEquals("covered, the activity still resumed", listOf("hidden"), screen.told.said)
+        // Focus back, and the click, with nothing run between.
+        val accept = button(decor, "Accept")
+        val root = View::class.java.getMethod("getViewRootImpl").invoke(decor)!!
+        val one = root.javaClass.methods.firstOrNull { it.name == "windowFocusChanged" && it.parameterTypes.contentEquals(arrayOf(Boolean::class.javaPrimitiveType)) }
+        if (one != null) one.invoke(root, true)
+        else root.javaClass.getMethod("windowFocusChanged", Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType).invoke(root, true, true)
+        press(accept)
+        shadowOf(Looper.getMainLooper()).idle()
+        // (Android posts the focus change to the window's thread; the click here is run at once,
+        // so either order can be told. Both are allowed; neither is stuck.)
+        val told = screen.told.said.toList()
+        assertTrue("shown then accept, or accept then shown: $told",
+            told == listOf("hidden", "shown", "accept") || told == listOf("hidden", "accept", "shown"))
+        screen.state.value = offered(accepting = true, words = "Accepting…") to null
+        frames()
+        assertFalse("accepting: Accept takes no second press", enabled(button(dialog()!!.window!!.decorView, "Accept")))
+        assertTrue("and Later can still be pressed", enabled(button(dialog()!!.window!!.decorView, "Later")))
+
+        // The other order: the click lands while still covered, then the focus comes back.
+        screen.state.value = offered() to null
+        frames()
+        screen.told.said.clear()
+        focus(decor, false, frame = false)
+        press(button(decor, "Accept"))
+        focus(decor, true, frame = false)
+        assertEquals("the press told while covered, then shown", listOf("hidden", "accept", "shown"), screen.told.said)
+        // Core refuses that press once, in its words; Accept is pressable again.
+        screen.state.value = offered(words = "Not accepted yet. Press Accept again.") to null
+        frames()
+        val again = dialog()!!.window!!.decorView
+        assertTrue("core's one refusal is shown", "Not accepted yet. Press Accept again." in texts(again))
+        assertTrue("Accept is pressable again: not stuck", enabled(button(again, "Accept")))
+        press(button(again, "Accept"))
+        assertEquals("accept", screen.told.said.last())
+    }
+
     @Test
     fun laterCanBePressedWhileAnAcceptIsOutAndAcceptCannot() {
         val screen = opened(offered(accepting = true, words = "Accepting…"))

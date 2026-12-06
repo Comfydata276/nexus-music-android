@@ -41,6 +41,10 @@ class StandInServer {
      *  let go (once; ten seconds at most). */
     val holdOnce = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
 
+    /** Set, the second ping (the app's first ask after the sign-in's own) is answered only
+     *  after this many milliseconds: a slow first connection (P73). */
+    @Volatile var secondPingAfterMillis = 0L
+
     fun start() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -48,6 +52,7 @@ class StandInServer {
                 val named = listOfNotNull(endpoint, request.url.queryParameter("id")).joinToString(" ")
                 asked += named
                 holdOnce.remove(named)?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                if (named == "ping" && secondPingAfterMillis > 0 && asked.count { it == "ping" } == 2) Thread.sleep(secondPingAfterMillis)
                 if (endpoint == "stream" && holdStreams) streamsHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 val refusal = refuses[endpoint]
                 val body = if (refusal != null) {
