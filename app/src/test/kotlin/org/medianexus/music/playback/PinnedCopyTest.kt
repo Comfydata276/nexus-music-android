@@ -274,22 +274,28 @@ class PinnedCopyTest {
         val exo = start()
         exo.play()
         advance(exo).untilPosition(0, 5_000)
-        // (Once the player has read as far ahead as it means to, and not while it is still
-        // reading: a file rewritten under a read is cut short under it, which to the reader
-        // is the end of the song, not a copy that has gone. On a machine with no time to
-        // spare the read was sometimes still under way here, the seek then found a song
-        // that had "ended", and no error ever came: one run in five timed out.)
+        // Paused while the player reads as far ahead as it means to, so that the seek below
+        // is past what it has read. (Playing, the player's made-up clock ran on while it read,
+        // and its reading is real: on a busy machine the read could be held up long enough for
+        // the playing to catch up with it, and the read then ran on to the end of the file.
+        // The seek to second 100 was then inside what had been read, nothing was opened, the
+        // song played to its end from what was read, and the error this waits for never came:
+        // the timeouts of PL1 and P70. With the read held up at 3,000,000 bytes until the
+        // playing had passed second 35, it then stopped at 104.9 s with the playing at 40 to
+        // 53 s, and it failed every time.)
+        exo.pause()
         advance(exo).untilLoadingIs(false)
+        assertTrue("the seek must be past what has been read ahead: ${exo.bufferedPosition} ms read", exo.bufferedPosition < 100_000)
         // Downloaded again at another quality: a file at the same name, and not the same file.
         // It arrives as the app's downloads do (SongFetch): written beside it as a part, then
-        // moved over it in one step. (Written over in place, as this test once did, a read
-        // still under way was cut short under it, which to the reader is the end of the song:
-        // with four test processes on the machine it timed out in one full run of five, PL1.)
+        // moved over it in one step. (It was once written over in place; that was not why it
+        // timed out: see above.)
         val target = downloaded!!
         val part = File(target.parentFile, ".${target.name}.part")
         part.writeBytes(copyAt(160))
         part.setLastModified(target.lastModified() + 5_000)
         Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        exo.play()
         exo.seekTo(100_000)
         advance(exo).untilPlayerError()
         assertTrue((exo.playerError!!.cause as StreamFailure).moved)
