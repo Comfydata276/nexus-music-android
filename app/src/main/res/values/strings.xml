@@ -820,7 +820,7 @@
     <string name="nexus_recap_available">New recording notice. Read it when you are ready.</string>
     <string name="nexus_recap_checking">Checking for a recording notice…</string>
     <string name="nexus_recap_accepted">Yearly recap recording accepted.</string>
-    <string name="nexus_recap_full">Your listening history has reached this server’s storage limit.</string>
+    <string name="nexus_recap_full">Your listening history on this server is full</string>
     <string name="nexus_recap_later">Later</string>
     <string name="nexus_recap_accept">Accept</string>
     <string name="nexus_recap_accepting">Accepting…</string>

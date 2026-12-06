@@ -32,7 +32,7 @@ pub(super) struct Request {
 enum Action {
     RecapWords {},
     RecapSwitched { scope: Scope },
-    RecapActivate { scope: Scope, confirmed: bool, recover: bool, now: u64, local: LocalTime },
+    RecapActivate { scope: Scope, confirmed: bool, now: u64, local: LocalTime },
     RecapAppend { scope: Scope, records: Vec<Capture> },
     RecapContinuation { scope: Scope, song_id: String },
     RecapRecent { scope: Scope },
@@ -327,13 +327,14 @@ struct Writer {
     sequence: u64,
     reserved: u64,
     lane: Option<Lane>,
+    recovered: HashSet<Scope>,
 }
 
 impl Writer {
     fn open(legacy: PathBuf) -> io::Result<Self> {
         let root = legacy.with_file_name(recap::JOURNAL_DIRECTORY);
         let reserved = load(&root.join("sequence.json"), 32)?.unwrap_or(0);
-        Ok(Self { root, legacy, sequence: reserved, reserved, lane: None })
+        Ok(Self { root, legacy, sequence: reserved, reserved, lane: None, recovered: HashSet::new() })
     }
 
     fn next_sequence(&mut self) -> io::Result<u64> {
@@ -368,23 +369,35 @@ impl Writer {
         result
     }
 
-    fn activate(&mut self, scope: &Scope, confirmed: bool, recover: bool, now: u64, local: LocalTime) -> io::Result<Value> {
-        if !self.switch(scope, confirmed)? { return Ok(json!({"switched": false})); }
-        let lane = self.lane(scope, recover)?;
-        if recover {
-            let checkpoint = lane.saved_position();
-            let intervals = recap::open_intervals(&lane.legacy, lane.rows(),
-                [Some(&lane.legacy_play), Some(&lane.kept.continuation)]);
-            for (start, opened) in intervals {
-                let id = journal::random_id().ok_or_else(|| invalid(()))?;
-                let record = recap::recovered_stop(start, scope.life, opened.unwrap_or_default(), checkpoint, id, now).map_err(invalid)?;
-                let row = encode(record.place(self.next_sequence()?).map_err(invalid)?, &local, None)?;
-                self.append_row(scope, row)?;
-            }
-            let lane = self.lane(scope, false)?;
-            journal::remove(&lane.position().with_extension("next"))?;
-            journal::remove(&lane.position())?;
+    fn recover(&mut self, scope: &Scope, now: u64, local: &LocalTime) -> io::Result<()> {
+        if self.recovered.contains(scope) { return Ok(()); }
+        // The legacy writer may already have made its pass before a mid-song switch.
+        // Any legacy Starts it wrote after that belong to this process.
+        if journal::recovered(&self.legacy, scope)? {
+            self.recovered.insert(scope.clone());
+            return Ok(());
         }
+        let lane = self.lane(scope, false)?;
+        let checkpoint = lane.saved_position();
+        let intervals = recap::open_intervals(&lane.legacy, lane.rows(),
+            [Some(&lane.legacy_play), Some(&lane.kept.continuation)]);
+        // A partially completed write is uncertain. Do not make a second recovery pass with
+        // new Stop identities, and never put Plays this process opens into a recovery pass.
+        self.recovered.insert(scope.clone());
+        for (start, opened) in intervals {
+            let id = journal::random_id().ok_or_else(|| invalid(()))?;
+            let record = recap::recovered_stop(start, scope.life, opened.unwrap_or_default(), checkpoint, id, now).map_err(invalid)?;
+            let row = encode(record.place(self.next_sequence()?).map_err(invalid)?, local, None)?;
+            self.append_row(scope, row)?;
+        }
+        let lane = self.lane(scope, false)?;
+        journal::remove(&lane.position().with_extension("next"))?;
+        journal::remove(&lane.position())
+    }
+
+    fn activate(&mut self, scope: &Scope, now: u64, local: LocalTime) -> io::Result<Value> {
+        self.lane(scope, true)?;
+        self.recover(scope, now, &local)?;
         let lane = self.lane(scope, false)?;
         lane.retain(now)?;
         Ok(json!({"switched": true, "waiting": lane.waiting()}))
@@ -392,7 +405,8 @@ impl Writer {
 
     fn observe(&mut self, captured: Capture) -> io::Result<()> {
         let Capture { scope, id, at, data, local, facts, heard_ms } = captured;
-        self.lane(&scope, false)?;
+        // Activation must settle recovery before a process can open any play of its own.
+        if !self.recovered.contains(&scope) { return Err(invalid(())); }
         let mut kind = match data {
             Observation::Position { start, position_ms } => {
                 let id = EventId::from_hex(&start).ok_or_else(|| invalid(()))?;
@@ -497,10 +511,11 @@ fn choose_form(root: &Path, scope: &Scope, confirmed: bool) -> io::Result<bool> 
     let path = folder.join("switch.json");
     let mut kept = load(&path, 128)?;
     if kept.is_none() {
-        let witness = journal::segment_numbers(&folder, "events")?.last()
-            .and_then(|first| read(&folder.join(format!("{first}.events")), events::FILE_BYTES).ok())
-            .and_then(|bytes| recap::read_journal(&bytes).ok())
-            .is_some_and(|file| file.life == scope.life);
+        let witness = journal::segment_numbers(&folder, "events")?.into_iter().rev().any(|first| {
+            read(&folder.join(format!("{first}.events")), events::FILE_BYTES).ok()
+                .and_then(|bytes| recap::read_journal(&bytes).ok())
+                .is_some_and(|file| file.life == scope.life)
+        });
         kept = witness.then_some(recap::Switch { life: scope.life });
     }
     match recap::recording_form(scope.life, kept, confirmed) {
@@ -544,13 +559,17 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
     if let Action::RecapSwitched { scope } = &action {
         return Ok(json!(choose_form(&root.with_file_name(recap::JOURNAL_DIRECTORY), scope, false)?));
     }
+    if let Action::RecapActivate { scope, confirmed, .. } = &action
+        && !choose_form(&root.with_file_name(recap::JOURNAL_DIRECTORY), scope, *confirmed)?
+    {
+        return Ok(json!({"switched": false}));
+    }
     WRITERS.with_borrow_mut(|writers| {
         if !writers.contains_key(&root) { writers.insert(root.clone(), Writer::open(root.clone())?); }
         let writer = writers.get_mut(&root).ok_or_else(|| invalid(()))?;
         match action {
             Action::RecapWords {} | Action::RecapSwitched { .. } => unreachable!(),
-            Action::RecapActivate { scope, confirmed, recover, now, local } =>
-                writer.activate(&scope, confirmed, recover, now, local),
+            Action::RecapActivate { scope, now, local, .. } => writer.activate(&scope, now, local),
             Action::RecapAppend { scope, records } => {
                 if !writer.switch(&scope, false)? { return Err(invalid(())); }
                 let mut now = 0;

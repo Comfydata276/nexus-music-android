@@ -124,6 +124,62 @@ class SignInTest {
     private fun shown(nexus: Nexus, what: (NexusShown) -> Boolean): NexusShown = runBlocking { withTimeout(30_000) { nexus.shown.first { it != null && what(it) }!! } }
 
     @Test
+    fun aFailedRecapAcceptOffersTheNoticeAgainAndNeverSwitchesTheJournal() {
+        val graph = plainGraph()
+        graph.resumed.value = true
+        val release = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> standIn.feature("hello_recap")
+                "/nexus/api/events/recap/notice" -> {
+                    val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                    if (body["version"] == JsonPrimitive(4)) {
+                        arrived.countDown()
+                        release.await(8, TimeUnit.SECONDS)
+                        MockResponse.Builder().code(500).build()
+                    } else standIn.feature("recap_notice")
+                }
+                else -> standIn.there(request)
+            }
+        }
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val driver = nexus(graph)
+        shown(driver) { it.notice != null }
+        driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(driver) { it.screen == "signed_in" && it.notice == null }
+        fun status(stage: String, matches: (RecapStatus) -> Boolean): RecapStatus = runBlocking {
+            val found = kotlinx.coroutines.withTimeoutOrNull(8_000) {
+                var value = driver.recapStatus.value?.takeIf(matches)
+                while (value == null) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    kotlinx.coroutines.delay(20)
+                    value = driver.recapStatus.value?.takeIf(matches)
+                }
+                value
+            }
+            checkNotNull(found) { "Missing recap status at $stage; asks: ${standIn.asked}" }
+        }
+        accountNetworkTurn(driver)
+        val offered = status("initial offer") { it.notice != null && !it.accepting }
+        driver.acceptRecap(offered.scope)
+        try {
+            assertFalse(status("accepting") { it.accepting }.confirmed)
+            accountNetworkTurn(driver)
+            assertTrue(arrived.await(8, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+        }
+        val again = status("offer after failure") { !it.accepting }
+        assertEquals(offered.notice, again.notice)
+        assertFalse(again.confirmed)
+        assertNotNull(graph.recording.capture(noticePlay()))
+        runBlocking { withTimeout(8_000) { graph.recording.continuation(offered.scope, "unused") } }
+        assertFalse(graph.recording.recaps(offered.scope))
+        assertFalse(File(app.noBackupFilesDir, "listening-recap").exists())
+    }
+
+    @Test
     fun signingInKeepsTheSessionAndTheMusicLoginAndNeverThePassword() {
         plainGraph()
         standIn.signIn(app)

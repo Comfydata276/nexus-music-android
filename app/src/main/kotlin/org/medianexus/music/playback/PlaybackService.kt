@@ -412,7 +412,10 @@ class PlaybackService : MediaLibraryService() {
             carried = { ticket -> if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else linkSide?.startLoaded(ticket) },
         )
         player.observeTransport = ::observeTransport
-        player.pressed = { playing -> linkSide?.soundPressed(playing) }
+        player.pressed = { playing ->
+            if (linkSide?.applying != true) journalPeerEntry = null
+            linkSide?.soundPressed(playing)
+        }
         graph.phoneLink?.let { link ->
             player.routePlayPause = callback::routePlayPause
             followVolumeKeys(link)
@@ -1771,11 +1774,17 @@ class PlaybackService : MediaLibraryService() {
     /** Keep the P12 origin fence even when a peer is admitted through the player port. */
     private fun carryLinkChoice(command: LinkSide.PlayerCommand, apply: () -> Int): Int {
         val act = {
+            val before = player.queue.currentUid()
+            val meantToPlay = exo.playWhenReady && exo.playbackState != Player.STATE_ENDED
+            journalPeerEntry = null
             apply().also { outcome ->
                 val operation = (command.command["do"] as? JsonPrimitive)?.contentOrNull
+                val after = player.queue.currentUid()
                 if (outcome == LinkSide.CHANGED && command.who == "elsewhere" &&
-                    operation in setOf("play", "next", "previous", "jump", "adopt")) {
-                    journalPeerEntry = player.queue.currentUid()
+                    operation in setOf("play", "next", "previous", "jump", "adopt") &&
+                    exo.playWhenReady && exo.playbackState != Player.STATE_ENDED &&
+                    (!meantToPlay || before != after)) {
+                    journalPeerEntry = after
                 }
             }
         }
@@ -1862,6 +1871,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
         if (!action.origin.local) return
+        journalPeerEntry = null
         org.medianexus.music.nexus.HostFence.chosen()
         linkSide?.localPress(action)
         queueTaken = null
@@ -2113,7 +2123,10 @@ class PlaybackService : MediaLibraryService() {
             controller?.packageName == "com.android.car.media"
 
     private fun observeTransport(command: Int) {
-        if (command == Player.COMMAND_STOP && linkSide?.applying != true) forgetSteeredPause()
+        if (linkSide?.applying != true) {
+            journalPeerEntry = null
+            if (command == Player.COMMAND_STOP) forgetSteeredPause()
+        }
         when (command) {
             Player.COMMAND_STOP -> listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.STOPPED)
             Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> journalReason = StopReason.NEXT
@@ -2282,6 +2295,7 @@ class PlaybackService : MediaLibraryService() {
             val newEntry = entryOf(newPosition.mediaItem)
             val sameEntry = oldEntry != null && oldEntry == newEntry
             val automatic = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+            if (automatic || journalPeerEntry != newEntry) journalPeerEntry = null
             if (!sameEntry || automatic) {
                 main.removeCallbacks(confirmGaplessStart)
                 journalGapless = null
@@ -2339,12 +2353,14 @@ class PlaybackService : MediaLibraryService() {
             linkSide?.publishSteered()
             // The end of the queue. The same song started again from the top is a new play.
             if (playbackState == Player.STATE_ENDED) {
+                journalPeerEntry = null
                 listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.FINISHED)
                 plays.ended(clock())
             }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) journalPeerEntry = null
             linkSide?.soundIntent()
             linkSide?.publishSteered()
             // Something is playing, or meant to be: a reason to know whether the server is
@@ -2410,6 +2426,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            journalPeerEntry = null
             linkSide?.publishSteered()
             // By kind only: an error's own message can name the server.
             val status = (error.cause as? StreamFailure)?.status?.takeIf { it > 0 }

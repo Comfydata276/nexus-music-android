@@ -55,8 +55,7 @@ internal class NexusRecording(
         diagnostics.attach(emit)
         val next = saved?.takeUnless { consent == RecordingConsent.NONE }?.let(JournalScope::saved)
         genreScope = next?.takeIf { consent == RecordingConsent.LISTENING_WITH_GENRES }
-        // The account worker reads the small durable switch before it hands
-        // this life to playback. Activation and all writes remain on the writer.
+        // The journal decides the durable form before any queued capture from this life.
         journal.publish(next, emit)
         if (next != null && !opened) {
             opened = true
@@ -240,7 +239,7 @@ internal class ListeningJournal(
         data class Event(val captured: Captured) : Job {
             override fun toString() = captured.toString()
         }
-        data class Publish(val scope: JournalScope?, val switched: Boolean?, val emit: RecordingEvent) : Job
+        data class Publish(val scope: JournalScope?, val emit: RecordingEvent) : Job
         data class Change(val effect: JsonObject, val complete: (Boolean) -> Unit) : Job
         data class RecapRecent(val scope: JournalScope, val reply: CompletableDeferred<JsonArray?>) : Job
         data class RecapConsent(val confirmed: JournalScope?, val emit: RecordingEvent) : Job
@@ -369,8 +368,7 @@ internal class ListeningJournal(
         destination = emit
         startWriter()
         // Publish job precedes all captures that can observe the new scope.
-        val switched = if (next != null && recapEnabled) readRecapSwitch(next) else false
-        jobs.offer(Job.Publish(next, switched, emit))
+        jobs.offer(Job.Publish(next, emit))
         current = next
         LockSupport.unpark(writer)
     }
@@ -499,13 +497,13 @@ internal class ListeningJournal(
                         readLossAtStart = true
                         safe { accept(call("inspect", buildJsonObject {})) }
                     }
-                    activate(now, probe = job.switched)
+                    activate(now)
                     retryAt = retryNow + LOSS_RETRY_NANOS
                 }
                 is Job.RecapConsent -> {
                     if (job.confirmed == active && job.confirmed == current && confirmedRecap != job.confirmed) {
                         confirmedRecap = job.confirmed
-                        activate(now, recover = false)
+                        activate(now)
                         retryAt = retryNow + LOSS_RETRY_NANOS
                     }
                 }
@@ -589,7 +587,7 @@ internal class ListeningJournal(
         }
     }
 
-    private fun activate(now: Long, recover: Boolean = true, probe: Boolean? = null) {
+    private fun activate(now: Long) {
         val scope = active
         if (scope == null) {
             recapScope = null
@@ -598,11 +596,12 @@ internal class ListeningJournal(
         }
         formKnown = !recapEnabled
         retryActivation = safe {
-            if (recapEnabled && (probe != false || confirmedRecap == scope)) {
+            if (recapEnabled) {
+                // Like Windows, decide on the writer. If that read cannot establish the
+                // form, retry and count the loss instead of risking a write to the wrong lane.
                 val result = recapCall("recap_activate", buildJsonObject {
                     put("scope", scope.wire())
                     put("confirmed", confirmedRecap == scope)
-                    put("recover", recover && recapScope != scope)
                     put("now", now)
                     put("local", RecapTime.at(now).wire())
                 }) as JsonObject

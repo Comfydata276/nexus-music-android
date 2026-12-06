@@ -100,6 +100,33 @@ class RecordingTest {
         }
     }
 
+    @Test fun republishingTheSameLifeDoesNotRecoverAnOpenPlayOnTheWriter() = runBlocking {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true)
+        val scope = publish(recorder, 1)
+        waitForPending(scope, 1)
+        recorder.recapStatus(RecapStatus(scope, true, null, false, false), events::add)
+        waitFor("recap_waiting")
+        val start = requireNotNull(recorder.capture(Listening.Start(Song(id = "one"), PlayOrigin.from(""),
+            PlayBegan.HERE, PlaySound.STREAM, 0), scope))
+        waitFor("recap_waiting") { it["pending"] == JsonPrimitive(1) }
+        recorder.publish(null, RecordingConsent.NONE, events::add)
+        assertEquals(scope, publish(recorder, 1))
+        waitFor("recap_waiting")
+        val stop = requireNotNull(recorder.capture(Listening.Stop(start, 2000, null, 1800, StopReason.NEXT), scope))
+        val receipt = LinkedBlockingQueue<Boolean>()
+        recorder.recapEffect(recordingEvent("read", buildJsonObject {
+            put("read", 46)
+            put("account", scope.account)
+            put("life", scope.life)
+            put("from_sequence", 1)
+            put("max_events", 100)
+            put("max_bytes", 512 * 1024)
+        }), events::add, receipt::add)
+        assertEquals(true, receipt.poll(8, TimeUnit.SECONDS))
+        val written = waitFor("recap_read")["rows"]!!.jsonArray
+        assertEquals(listOf(start.wire(), stop.wire()), written.map { it.jsonObject.getValue("id").jsonPrimitive.content })
+    }
+
     @Test fun recapChangesOnlyAfterConfirmationForThisLifeAndSurvivesAnOlderServer() = runBlocking {
         val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true)
         val scope = publish(recorder, 1)

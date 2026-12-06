@@ -737,14 +737,31 @@ fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
 
 thread_local! { static WRITERS: RefCell<HashMap<PathBuf, Writer>> = RefCell::new(HashMap::new()); }
 
+fn with_writer<T>(root: &Path, operation: impl FnOnce(&mut Writer) -> io::Result<T>) -> io::Result<T> {
+    WRITERS.with_borrow_mut(|writers| {
+        let writer = match writers.entry(root.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Writer::open(root.to_owned())?),
+        };
+        operation(writer)
+    })
+}
+
 pub(super) fn reserved(root: &Path) -> io::Result<u64> {
-    Ok(load(root)?.reserved)
+    with_writer(root, |writer| Ok(writer.state.reserved))
+}
+
+pub(super) fn recovered(root: &Path, scope: &Scope) -> io::Result<bool> {
+    with_writer(root, |writer| Ok(writer.recovered.contains(scope)))
 }
 
 /// Use only retained, committed legacy rows. Preserve the identity of the
 /// last play if its Start segment was already pruned by the shipped writer.
 pub(super) fn recap_basis(root: &Path, scope: &Scope) -> io::Result<(Vec<Placed>, events::continuation::Continuation)> {
-    let state = load(root)?;
+    with_writer(root, |writer| recap_basis_from(root, scope, &writer.state))
+}
+
+fn recap_basis_from(root: &Path, scope: &Scope, state: &State) -> io::Result<(Vec<Placed>, events::continuation::Continuation)> {
     let mut rows = Vec::new();
     let mut play = events::continuation::Continuation::default();
     let Some(account) = state.accounts.get(&scope.account.key()?).filter(|a| a.life == scope.life) else {
@@ -754,8 +771,9 @@ pub(super) fn recap_basis(root: &Path, scope: &Scope) -> io::Result<(Vec<Placed>
         if state.repairs.iter().any(|repair|
             repair.remove && !repair.scratch && !repair.position && repair.scope == *scope && repair.first == first
         ) { continue; }
-        let (file, _) = event_file(&scope.segment(root, first)?)?;
-        if file.life != scope.life { return Err(invalid(())); }
+        // One broken segment is not an unreadable journal. Only the legacy writer repairs it.
+        let Ok((file, _)) = event_file(&scope.segment(root, first)?) else { continue; };
+        if file.life != scope.life { continue; }
         rows.extend(file.events);
     }
     if let Some(last) = &account.last_play {
@@ -784,9 +802,7 @@ pub(super) fn mirror_recap_stop(
     // An interrupted interval can still resume if the old app is installed.
     // Its per-life state has no separate field for interruption.
     if play.resumable().is_some() { return Ok(()); }
-    WRITERS.with_borrow_mut(|writers| {
-        if !writers.contains_key(root) { writers.insert(root.to_owned(), Writer::open(root.to_owned())?); }
-        let writer = writers.get_mut(root).ok_or_else(|| invalid(()))?;
+    with_writer(root, |writer| {
         let mut state = writer.state.clone();
         let Some(account) = state.accounts.get_mut(&scope.account.key()?).filter(|a| a.life == scope.life) else {
             return Ok(());
