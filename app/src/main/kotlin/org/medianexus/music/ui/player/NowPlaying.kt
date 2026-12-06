@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +51,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -370,9 +373,17 @@ private fun ColumnScope.Controls(
         buffering -> stringResource(R.string.buffering)
         else -> null
     }
+    // P70 closing round, ruling 3: while core's cue shows (one line), the line keeps the room the
+    // words before it took, so a two-line line stays two lines high and nothing below it moves.
+    val holdsRoom = cue && waiting != null
+    var wordsHeight by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
     BasicText(
         waiting ?: if (remote == null && !awaitingFull) format.text else "",
-        Modifier.fillMaxWidth().padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        Modifier.fillMaxWidth().padding(top = 4.dp)
+            .then(if (holdsRoom) Modifier.heightIn(min = with(density) { wordsHeight.toDp() }) else Modifier)
+            .onSizeChanged { if (!holdsRoom) wordsHeight = it.height }
+            .semantics { liveRegion = LiveRegionMode.Polite },
         style = Theme.type.label.copy(
             color = when {
                 error != null -> colors.warm
@@ -381,7 +392,7 @@ private fun ColumnScope.Controls(
                 else -> colors.muted
             },
         ),
-        maxLines = if (cue && waiting != null) 1 else 2,
+        maxLines = if (holdsRoom) 1 else 2,
         overflow = TextOverflow.Ellipsis,
     )
     val held = host?.dim == true

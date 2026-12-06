@@ -1664,9 +1664,9 @@ fn a_followed_hosts_row_says_the_waiting_press_not_the_old_sound() {
         let waiting = rig.turn(at, event, stopped(), &no_command, &|| None);
         let host = &waiting.snapshot["host"];
         let words = if cue { "Waiting for the device\u{2026}" } else { "" };
-        assert_eq!(waiting.snapshot["remote"]["view"]["pending"], true, "{}", waiting.snapshot["remote"]);
-        assert_eq!(waiting.snapshot["remote"]["view"]["player"]["playing"], false);
-        assert_eq!(waiting.snapshot["shown"], json!({"playing": false, "waiting": true, "words": words}));
+        // (P70 closing round: through core's host entry, as on Windows, the Pause first looks at
+        // Den, so core's view has no command in flight yet; what every surface draws is `shown`.)
+        assert_eq!(waiting.snapshot["shown"], json!({"playing": false, "waiting": true, "words": words}), "{}", waiting.snapshot);
         assert_eq!(host["sound_words"], words, "{host}");
         assert_eq!(host["playing_on"]["about"], if cue { words } else { "Paused on North Arcade" }, "{host}");
         assert!(!host["line"].as_str().unwrap_or_default().contains("Buffering"), "{host}");
@@ -1692,8 +1692,25 @@ fn a_waiting_press_is_settled_across_the_service_going_and_coming_back() {
         "device": den, "view": view, "action": {"transport": {"play": false}},
     }})).unwrap();
     let pressed = rig.turn(250, pause, stopped(), &no_command, &|| None);
-    let ask = sends(&pressed).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))))
-        .expect("the Pause is sent");
+    // (Through core's host entry, as on Windows, the Pause first looks at Den; Den answers.)
+    let pause_of = |out: &Output| sends(out).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))));
+    let ask = match pause_of(&pressed) {
+        Some(ask) => ask,
+        None => {
+            let look = sends(&pressed).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(_), _))))
+                .expect("the Pause is sent, or core looks first");
+            let den_now = live_state! {
+                speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+                busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
+                steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full),
+                queue: None, can_start: None, intends: None, applied: None,
+            };
+            let mut facts = facts(1, "buffering", "al-north");
+            facts["mask"] = 102.into();
+            rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&den_now, facts));
+            pause_of(&rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None)).expect("the Pause is sent")
+        }
+    };
     // The service stops: no player is handed over (PhoneLink's empty player).
     let gone = rig.turn(400, Event::Ingress, PlayerState::default(), &no_command, &|| None);
     assert_eq!(gone.snapshot["remote"]["view"]["pending"], true, "the press is held: {}", gone.snapshot["remote"]);
@@ -1786,8 +1803,16 @@ fn a_waiting_pause_on_one_song_is_never_drawn_on_the_next_one_host() {
     assert_eq!(paused.snapshot["host"]["playing_on"]["about"], "Paused on North Arcade");
     rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, harbour_playing(&rig, 102));
     let moved = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
-    b_drawn_as_reported(&moved.snapshot, &moved.snapshot["host"]["playing_on"]["about"]);
+    // (P70 closing round: through core's host entry the Pause first looks at Den, so B can come
+    // before it is sent; core then never sends it onto B. Either way B is drawn as reported.)
+    let snapshot = &moved.snapshot;
+    assert_eq!(snapshot["remote_preview"]["title"], "Harbour Road", "{snapshot}");
+    assert_eq!(snapshot["host"]["playing_on"]["about"], "Playing Harbour Road", "{snapshot}");
+    assert_eq!(snapshot["shown"]["playing"], true, "{snapshot}");
+    assert_eq!(snapshot["shown"]["words"], "", "{snapshot}");
     assert_eq!(paused.snapshot["shown"], json!({"playing": false, "waiting": true, "words": ""}), "{}", paused.snapshot);
+    assert!(sends(&moved).all(|f| !matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _)))),
+        "the Pause made on A went onto B");
 }
 
 /// Rule A in steer mode, on C50: a Next begun on core's summary of B carries that summary to
@@ -1907,7 +1932,7 @@ fn answer_as_den(rig: &mut Rig, outs: &[Output], (mut generation, queue_number):
     let mut queue: VecDeque<ToPeer> = outs.iter().flat_map(sends).collect();
     let mut words: Vec<String> = outs.iter().flat_map(said).collect();
     let mut done = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..24 {
         let Some(frame) = queue.pop_front() else {
             let out = rig.turn(at, Event::Tick, stopped(), &no_command, &|| None);
             at += 50;
@@ -1915,6 +1940,7 @@ fn answer_as_den(rig: &mut Rig, outs: &[Output], (mut generation, queue_number):
             queue.extend(sends(&out));
             continue;
         };
+        eprintln!("den at {at}: {:?}", LiveAsk::read(&frame.payload).map(|(ask, _)| ask));
         match LiveAsk::read(&frame.payload) {
             Some((LiveAsk::Do { command, against }, _)) => {
                 let refused = refuse_first && done.is_empty();
@@ -1925,6 +1951,7 @@ fn answer_as_den(rig: &mut Rig, outs: &[Output], (mut generation, queue_number):
                     generation += 1;
                     let playing = match &command {
                         Command::Next => { song += 1; den.playing }
+                        Command::Previous => { song = song.saturating_sub(1); den.playing }
                         Command::Pause => false,
                         Command::Play => true,
                         Command::Jump { id, .. } => { song = P70_SONGS.iter().position(|(song, _)| song == id).unwrap(); true }
@@ -2052,4 +2079,247 @@ fn a_held_next_ends_in_the_changed_song_words_when_core_can_show_it() {
     assert_eq!(nexts(&outs), 0);
     let words: Vec<String> = outs.iter().flat_map(said).collect();
     assert_eq!(words, vec!["The song on Den changed. Check what is playing there and try again.".to_owned()]);
+}
+
+// ---- P70 closing round: one-host presses on a painted Full go to core with what was seen ----
+
+/// One-host: the phone follows Den, and Den's Full of A (P70's songs, generation 1 of queue 9,
+/// A playing) is painted. The rig, Den's device and the painted view's handle.
+fn followed_den_on_a() -> (Rig, u64, u64) {
+    let mut rig = Rig::new(Some(7));
+    let opened = den_hosts(&mut rig, 200);
+    let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .expect("the host's first Full is asked for");
+    let mut applied = facts(1, "playing", "al-north");
+    applied["mask"] = 102.into();
+    rig.dispatch(PeerKind::Answer, full.nonce, full.number, measured(&den_at(&rig, 1, 0, true, true), applied));
+    let painted = rig.turn(225, Event::Ingress, stopped(), &no_command, &|| None);
+    let view = painted.snapshot["remote"]["handle"].as_u64().unwrap_or_else(|| panic!("A's Full is painted: {}", painted.snapshot));
+    let device = rig.den.device.get();
+    (rig, device, view)
+}
+
+fn host_press(device: u64, view: u64, action: Value) -> Event {
+    serde_json::from_value(json!({"host_control": {"device": device, "view": view, "action": {"transport": action}}})).unwrap()
+}
+
+fn host_summary_press(device: u64, summary: u64, action: Value) -> Event {
+    serde_json::from_value(json!({"host_control": {"device": device, "summary": summary, "action": {"transport": action}}})).unwrap()
+}
+
+fn commands(done: &[(Command, Against)]) -> Vec<Command> {
+    done.iter().map(|(command, _)| command.clone()).collect()
+}
+
+/// One-host: `presses` made one after another on A's painted Full, each before any answer;
+/// Den carries each out as it comes (or refuses the first).
+fn host_presses_in_a_row(presses: &[Value], refuse_first: bool) -> (Vec<(Command, Against)>, Vec<String>, LiveState) {
+    let (mut rig, device, view) = followed_den_on_a();
+    let outs: Vec<Output> = presses.iter().enumerate()
+        .map(|(i, action)| rig.turn(250 + 10 * i as u64, host_press(device, view, action.clone()), stopped(), &no_command, &|| None))
+        .collect();
+    let den = den_at(&rig, 1, 0, true, false);
+    answer_as_den(&mut rig, &outs, (1, 9), 0, den, 300, refuse_first)
+}
+
+/// Ruling 1: one-host Next, Next on a painted Full skips two songs, the second against the
+/// version the first reached (core chains it), and nothing is said.
+#[test]
+fn one_host_next_next_on_a_painted_full_skips_two_songs() {
+    let (done, words, den) = host_presses_in_a_row(&[json!("next"), json!("next")], false);
+    assert_eq!(commands(&done), vec![Command::Next, Command::Next], "{words:?}");
+    assert_eq!(done[1].1.at.generation, 2, "the second Next goes against what the first reached: {done:?}");
+    assert_eq!(den.title, "Cedar Lane");
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// Ruling 1: one-host Next then Pause on a painted Full pauses the next song, in silence.
+#[test]
+fn one_host_next_then_pause_on_a_painted_full_pauses_the_next_song() {
+    let (done, words, den) = host_presses_in_a_row(&[json!("next"), json!({"play": false})], false);
+    assert_eq!(commands(&done), vec![Command::Next, Command::Pause], "{words:?}");
+    assert_eq!((den.title.as_str(), den.playing), ("Harbour Road", false));
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// Ruling 1: a one-host Next on a painted Full that a song change elsewhere has overtaken (the
+/// finger was down while Den moved on to B) is refused by core, in core's words, and skips
+/// nothing. Before, the bridge refused it in its own "older player view" words.
+#[test]
+fn one_host_held_next_on_a_painted_full_is_refused_in_cores_words() {
+    let (mut rig, device, view) = followed_den_on_a();
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([66; 16]), None, harbour_playing(&rig, 102));
+    let moved = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(moved.snapshot["remote_preview"]["title"], "Harbour Road", "{}", moved.snapshot);
+    let mut outs = vec![rig.turn(350, host_press(device, view, json!("next")), stopped(), &no_command, &|| None)];
+    // Core looks at Den before sending (one-host, a press on a Full); Den answers with B's Full.
+    let mut b = harbour(&rig);
+    b.full = Some(Full {
+        now: Some(Entry { id: "song-201".into(), title: "Harbour Road".into(), duration: 200, ..Default::default() }),
+        volume: 0.8, ..Default::default()
+    });
+    let mut on_b = harbour_facts(false);
+    on_b["mask"] = 102.into();
+    let mut answered = 0;
+    for at in [400, 500, 1_000, 13_000] {
+        let looks: Vec<ToPeer> = outs.iter().flat_map(sends)
+            .filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(_), _)))).collect();
+        for look in &looks[answered..] {
+            rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&b, on_b.clone()));
+        }
+        answered = looks.len();
+        outs.push(rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None));
+    }
+    assert_eq!(nexts(&outs), 0, "B was skipped");
+    let words: Vec<String> = outs.iter().flat_map(said).collect();
+    assert_eq!(words, vec!["The song on Den changed. Check what is playing there and try again.".to_owned()]);
+    assert!(rig.phone.presses.is_empty(), "the press is settled: {:?}", rig.phone.presses);
+}
+
+/// Ruling 1, the case Part 2 (core's C52) is to cure: a second Next made on A's paint after
+/// Den confirmed the first but before the phone repainted is, for now, refused, and in core's
+/// words (never the bridge's); nothing more is skipped.
+#[test]
+fn one_host_next_after_the_first_was_confirmed_but_before_the_repaint_is_refused_by_core() {
+    let (mut rig, device, view) = followed_den_on_a();
+    let first = rig.turn(250, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
+    let den = den_at(&rig, 1, 0, true, false);
+    let (done, words, _) = answer_as_den(&mut rig, &[first], (1, 9), 0, den, 300, false);
+    assert_eq!(commands(&done), vec![Command::Next], "{words:?}");
+    assert!(words.is_empty(), "{words:?}");
+    let second = rig.turn(1_000, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
+    let mut outs = vec![second];
+    for at in [1_050, 1_500, 13_000] {
+        outs.push(rig.turn(at, Event::Tick, stopped(), &no_command, &|| None));
+    }
+    assert_eq!(nexts(&outs), 0, "a second song was skipped");
+    let words: Vec<String> = outs.iter().flat_map(said).collect();
+    assert_eq!(words.len(), 1, "one voice: {words:?}");
+    assert_ne!(words[0], words::STEERING_VIEW_CHANGED, "the bridge spoke, not core");
+    assert!(words[0].contains("Den"), "{words:?}");
+}
+
+/// Ruling 1 (core's rule 13): a queue row tapped on a paint one generation old (Den paused
+/// meanwhile, the same queue) plays the row. Before, the bridge refused it.
+#[test]
+fn one_host_row_tapped_on_a_paint_one_generation_old_plays() {
+    let (mut rig, device, view) = followed_den_on_a();
+    // Den moves on one generation (the same song and queue; say its volume changed), and its
+    // Full of that version answers the phone's next look, so the phone repaints; the row is
+    // tapped on the paint before.
+    let second = rig.turn(5_300, Event::Tick, stopped(), &no_command, &|| None);
+    let look = sends(&second).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _))))
+        .unwrap_or_else(|| panic!("the phone's next look: {:?}", second.effects));
+    let mut applied = facts(2, "playing", "al-north");
+    applied["mask"] = 102.into();
+    rig.dispatch(PeerKind::Answer, look.nonce, look.number, measured(&den_at(&rig, 2, 0, true, true), applied));
+    let repainted = rig.turn(5_325, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(repainted.snapshot["remote"]["view"]["against"]["at"][0], 2, "the newer Full is painted: {}", repainted.snapshot["remote"]);
+    let tapped = rig.turn(5_350, host_press(device, view, json!({"jump": 1})), stopped(), &no_command, &|| None);
+    let den = den_at(&rig, 2, 0, true, false);
+    let (done, words, den) = answer_as_den(&mut rig, &[tapped], (2, 9), 0, den, 5_400, false);
+    assert_eq!(commands(&done), vec![Command::Jump { at: 1, id: "song-301".into() }], "{words:?}");
+    assert_eq!((den.title.as_str(), den.playing), ("Cedar Lane", true));
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// Ruling 1: a one-host queue row tapped during a chain (Next, Next on A's paint; the first
+/// answered, the second still out) goes behind it and ends on the tapped song.
+#[test]
+fn one_host_row_tapped_during_a_chain_plays_the_row() {
+    let (mut rig, device, view) = followed_den_on_a();
+    let outs = [rig.turn(250, host_press(device, view, json!("next")), stopped(), &no_command, &|| None),
+        rig.turn(260, host_press(device, view, json!("next")), stopped(), &no_command, &|| None)];
+    // Den answers core's look (A's Full), then carries out the first Next; the second waits on
+    // that Next's exact reply.
+    let mut queue: VecDeque<ToPeer> = outs.iter().flat_map(sends).collect();
+    let mut at = 270;
+    let den = den_at(&rig, 2, 1, true, false);
+    let answered = loop {
+        assert!(at < 2_000, "the first Next never went");
+        let Some(frame) = queue.pop_front() else {
+            queue.extend(sends(&rig.turn(at, Event::Tick, stopped(), &no_command, &|| None)));
+            at += 50;
+            continue;
+        };
+        match LiveAsk::read(&frame.payload) {
+            Some((LiveAsk::Look(_), _)) => rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                den_at(&rig, 1, 0, true, true).payload().unwrap()),
+            Some((LiveAsk::Do { command: Command::Next, .. }, _)) => {
+                rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, exact_reply(&den));
+                break rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+            }
+            Some((other, _)) => panic!("{other:?}"),
+            None => continue,
+        }
+        queue.extend(sends(&rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None)));
+        at += 10;
+    };
+    assert!(queue.is_empty(), "{queue:?}");
+    // The second Next is out (chained on the first's exact reply); the row is tapped on A's paint.
+    let row = rig.turn(at + 10, host_press(device, view, json!({"jump": 2})), stopped(), &no_command, &|| None);
+    let (done, words, den) = answer_as_den(&mut rig, &[answered, row], (2, 9), 1, den, at + 50, false);
+    assert_eq!(commands(&done), vec![Command::Next, Command::Jump { at: 2, id: "song-401".into() }], "{words:?}");
+    assert_eq!((den.title.as_str(), den.playing), ("Delta Pier", true));
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// Previous begun on core's summary of B goes through core's summary-bound entry in both
+/// modes: one Previous, against B, nothing said.
+#[test]
+fn previous_on_a_summary_goes_through_cores_summary_route_in_both_modes() {
+    let at = |generation| Against { at: At { generation, minute: 1 }, queue_number: 10 };
+    // Steer.
+    let (mut rig, row, _) = steered_den(facts(1, "playing", "al-north"));
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([64; 16]), None, harbour_playing(&rig, 119));
+    let painted = rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None);
+    let on_b = painted.snapshot["remote_summary"]["handle"].as_u64().expect("B's summary");
+    let previous = serde_json::from_value::<Event>(json!({"steer_control": {"row": row, "action": {"transport": "previous"}, "summary": on_b}})).unwrap();
+    let outs = [rig.turn(1_250, previous, stopped(), &no_command, &|| None)];
+    let den = den_in(&rig, (2, 10), 1, true, false);
+    let (done, words, den) = answer_as_den(&mut rig, &outs, (2, 10), 1, den, 1_300, false);
+    assert_eq!(done, vec![(Command::Previous, at(2))], "steer: {words:?}");
+    assert_eq!(den.title, "North Arcade");
+    assert!(words.is_empty(), "steer: {words:?}");
+    // One-host.
+    let (mut rig, _, on_b) = followed_on_harbour();
+    let device = rig.den.device.get();
+    let outs = [rig.turn(450, host_summary_press(device, on_b, json!("previous")), stopped(), &no_command, &|| None)];
+    let den = den_in(&rig, (2, 10), 1, true, false);
+    let (done, words, den) = answer_as_den(&mut rig, &outs, (2, 10), 1, den, 500, false);
+    assert_eq!(commands(&done), vec![Command::Previous], "one-host: {words:?}");
+    assert_eq!(den.title, "North Arcade");
+    assert!(words.is_empty(), "one-host: {words:?}");
+}
+
+/// Item 2 in one-host mode: a press still waiting when the person lets go ends quietly (no
+/// "wasn't sent"), and the staged press never goes.
+#[test]
+fn one_host_letting_go_ends_a_waiting_press_without_words() {
+    let (mut rig, device, view) = followed_den_on_a();
+    // (Core's one-host route first looks at Den, then sends the Pause: it is waiting either way.)
+    let paused = rig.turn(250, host_press(device, view, json!({"play": false})), stopped(), &no_command, &|| None);
+    assert!(sends(&paused).next().is_some(), "the Pause is under way: {:?}", paused.effects);
+    let staged = rig.turn(260, host_press(device, view, json!({"play": true})), stopped(), &no_command, &|| None);
+    assert!(said(&staged).is_empty(), "{:?}", staged.effects);
+    let mut outs = vec![rig.turn(300, Event::Leave, stopped(), &no_command, &|| None)];
+    for at in [400, 2_000, 13_000] {
+        outs.push(rig.turn(at, Event::Tick, stopped(), &no_command, &|| None));
+    }
+    let words: Vec<String> = outs.iter().flat_map(said).collect();
+    assert!(words.iter().all(|w| !w.contains("wasn\u{2019}t sent")), "{words:?}");
+    assert_eq!(outs.iter().flat_map(sends).filter(|f| matches!(LiveAsk::read(&f.payload),
+        Some((LiveAsk::Do { command: Command::Play, .. }, _)))).count(), 0, "the staged Play went after letting go");
+}
+
+/// Ruling 4: a press the bridge refuses itself (nothing painted to hand core) leaves no note
+/// in `presses` that core would never settle.
+#[test]
+fn a_press_the_bridge_refuses_leaves_no_note() {
+    let (mut rig, device, _) = followed_den_on_a();
+    let bare = serde_json::from_value::<Event>(json!({"host_control": {"device": device, "action": {"transport": "next"}}})).unwrap();
+    let refused = rig.turn(250, bare, stopped(), &no_command, &|| None);
+    assert_eq!(said(&refused), vec![words::STEERING_VIEW_CHANGED.to_owned()]);
+    assert_eq!(nexts([&refused]), 0);
+    assert!(rig.phone.presses.is_empty(), "a note was left: {:?}", rig.phone.presses);
 }

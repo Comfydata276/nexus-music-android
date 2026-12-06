@@ -106,7 +106,6 @@ class LinkFactsSnapshotTest {
             "remote_facts": {"song": "song-184", "sound": null, "words": "", "list": null, "muted": false, "play_wanted": null}}"""))
         val shown = checkNotNull(snapshot.remote)
         assertFalse("the Pause's projection", shown.playButtonShowsPause)
-        assertTrue(snapshot.transportWaiting)
         assertNull(snapshot.remoteWords)
         assertEquals("", snapshot.steeringStatus)
     }

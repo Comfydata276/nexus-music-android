@@ -105,7 +105,6 @@ internal class PhoneLink(
          *  so every player reads these rather than deciding for itself. */
         private val shown get() = wire.obj("shown")?.takeIf { live }
         val shownPlaying get() = shown?.get("playing")?.jsonPrimitive?.booleanOrNull
-        private val shownWaiting get() = shown?.get("waiting")?.jsonPrimitive?.booleanOrNull
         /** C50: core's "Waiting for the device…" for a press still owed its outcome (after 300 ms,
          *  never for volume); it is also what the sound words say then (`remoteWords`). */
         val shownWords get() = (shown?.get("words") as? JsonPrimitive)?.content.orEmpty()
@@ -135,8 +134,6 @@ internal class PhoneLink(
 
         val awaitingFull get() = previewSong != null || controlsRemote && remote == null
         val playHereWaiting get() = controlsRemote && wire["play_here_waiting"] == JsonPrimitive(true)
-        val transportWaiting get() = controlsRemote &&
-            (shownWaiting ?: (remote?.pending == true || wire["transport_waiting"] == JsonPrimitive(true)))
         val selected get() = wire.obj("selected")
         val selectedRow get() = wire.text("selected_row")?.toLongOrNull()
         /** One-host mode: core's `HostView` with each row's handle, and the activation now. */

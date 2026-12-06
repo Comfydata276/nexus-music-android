@@ -140,6 +140,72 @@ class Phone:
         self.note(f"tap {x},{y} {what}")
         self.sh(f"input tap {x} {y}")
 
+    # -- touches with set spacing (P70: presses in a row) --------------------------------
+    def _touchscreen(self):
+        """(device, x scale, y scale) of the emulator's touchscreen: its ABS_MT range against
+        the screen's pixels, read once."""
+        if getattr(self, "_touch", None):
+            return self._touch
+        device, ranges = None, {}
+        for line in self.sh("getevent -pl").splitlines():
+            added = re.match(r"add device \d+: (\S+)", line)
+            if added:
+                if "ABS_MT_POSITION_X" in ranges and "ABS_MT_POSITION_Y" in ranges:
+                    break
+                device, ranges = added[1], {}
+            axis = re.search(r"(ABS_MT_POSITION_[XY])\s*:.*max (\d+)", line)
+            if axis:
+                ranges[axis[1]] = int(axis[2])
+        if "ABS_MT_POSITION_X" not in ranges:
+            raise PhoneError("no multi-touch screen among the input devices")
+        size = re.findall(r"(\d+)x(\d+)", self.sh("wm size"))[-1]
+        width, height = int(size[0]), int(size[1])
+        self._touch = (device, (ranges["ABS_MT_POSITION_X"] + 1) / width, (ranges["ABS_MT_POSITION_Y"] + 1) / height)
+        return self._touch
+
+    def touches(self, presses):
+        """Touches made through the kernel's input device in ONE shell, so their spacing is
+        set by `sleep`, not by starting `input` each time. `presses` is a list of steps:
+        ("down", x, y) puts a finger down, ("up",) lifts it, ("tap", x, y) is a down and an up,
+        ("wait", ms) waits, ("mark", name) notes the device's clock. Returns {name: device
+        clock in ms} for every mark and every down ("down1", "down2", ...)."""
+        device, sx, sy = self._touchscreen()
+        lines = [f"d={device}", "n=0",
+                 "now() { echo \"$1 $(date +%s%N)\"; }",
+                 "dn() { n=$((n+1)); now down$n; sendevent $d 3 47 0; sendevent $d 3 57 $n; sendevent $d 3 53 $1;"
+                 " sendevent $d 3 54 $2; sendevent $d 1 330 1; sendevent $d 0 0 0; }",
+                 "up() { sendevent $d 3 57 -1; sendevent $d 1 330 0; sendevent $d 0 0 0; }"]
+        for step in presses:
+            if step[0] in ("down", "tap"):
+                lines.append(f"dn {int(step[1] * sx)} {int(step[2] * sy)}")
+                if step[0] == "tap":
+                    lines.append("up")
+            elif step[0] == "up":
+                lines.append("up")
+            elif step[0] == "wait":
+                lines.append(f"sleep {step[1] / 1000:.3f}")
+            elif step[0] == "mark":
+                lines.append(f"now {step[1]}")
+        self.note(f"touches {presses}")
+        said = self.sh("\n".join(lines), timeout=120)
+        marks = {}
+        for line in said.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                marks[parts[0]] = int(parts[1]) / 1e6
+        return marks
+
+    def taps_apart(self, first, second, gap_ms):
+        """Two taps whose fingers go down `gap_ms` apart (measured on the device): each a
+        (x, y). Returns the spacing measured between the two downs, in ms."""
+        # A tap's own events take a few ms; the first measured run says how many, and the wait
+        # is shortened by that much (never below nothing).
+        lead = getattr(self, "_tap_ms", 0.0)
+        marks = self.touches([("tap", *first), ("wait", max(0.0, gap_ms - lead)), ("tap", *second)])
+        spacing = marks["down2"] - marks["down1"]
+        self._tap_ms = max(0.0, lead + spacing - gap_ms) if lead == 0.0 else lead
+        return spacing
+
     def key(self, name):
         self.note(f"key {name}")
         self.sh(f"input keyevent {name}")

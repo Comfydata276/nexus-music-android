@@ -750,6 +750,9 @@ pub(crate) struct Phone {
     presses: VecDeque<(Nonce, &'static str, Option<String>)>,
     /// The press this call made (its own plain notice already says what became of it).
     calling_press: Option<Nonce>,
+    /// Set when the bridge itself refused the press this call made (nothing to hand core):
+    /// its note in `presses` is dropped at once, as core will never settle it.
+    refused_here: std::cell::Cell<bool>,
     continuing: Option<ContinueMove>,
     continue_result: Option<(u64, &'static str)>,
     rows: Slots<LivePeer>,
@@ -832,6 +835,7 @@ impl Phone {
             summaries: Slots { next: 0, values: BTreeMap::new() },
             presses: VecDeque::new(),
             calling_press: None,
+            refused_here: std::cell::Cell::new(false),
             continuing: None,
             continue_result: None,
             rows: Slots { next: 0, values: BTreeMap::new() },
@@ -1134,6 +1138,7 @@ impl Phone {
     /// Note a press of the person's as it is made: its name, and the player it went to.
     fn note_press(&mut self, name: Option<&'static str>, nonce: Option<Nonce>) {
         self.calling_press = None;
+        self.refused_here.set(false);
         let (Some(name), Some(nonce)) = (name, nonce) else { return };
         self.calling_press = Some(nonce);
         let target = self.device.steering().map(str::to_owned);
@@ -1141,6 +1146,21 @@ impl Phone {
         while self.presses.len() > 64 {
             self.presses.pop_front();
         }
+    }
+
+    /// The bridge's own refusal of the press this call made: it never reached core, so it ends
+    /// here, in these words, and its note is dropped (core will never settle it).
+    fn refuse_here(&self, words: &str) -> Vec<LiveEffect> {
+        self.refused_here.set(true);
+        vec![LiveEffect::Say(words.into())]
+    }
+
+    /// A press the bridge passed to Kotlin to explain (held host, lapsed list): it never
+    /// reached core either.
+    fn hand_back(&self, staged: &mut Vec<Value>, note: Value) -> Vec<LiveEffect> {
+        self.refused_here.set(true);
+        staged.push(note);
+        Vec::new()
     }
 
     /// Rule B on C50's typed outcome (Windows' `HostPresses`): every press the person made ends
@@ -1432,6 +1452,11 @@ impl Phone {
                     // A local give also marks before stopping, but owes no peer answer.
                     self.incoming_mark = Some((key, peer));
                 }
+                if self.refused_here.take()
+                    && let Some(nonce) = self.calling_press
+                {
+                    self.presses.retain(|(noted, _, _)| *noted != nonce);
+                }
                 effects.extend(self.press_effects(acted));
                 self.calling_press = None;
                 presentation.set(false);
@@ -1576,7 +1601,6 @@ impl Phone {
         let steering_words = self.device.steering_words(view.as_ref(), now_ms, &authorized);
         let controls_remote = !ingress_fault && selected.is_some_and(|peer| authorized(peer, now_ms));
         let play_here_waiting = controls_remote && self.device.play_here_pending();
-        let transport_waiting = controls_remote && self.device.transport_waiting_for_full();
         // Core's display of the shown player when it is ahead of the Full (a sound notice, or a
         // command answer's Brief): the players paint that song at once (P64 read round, ruling 2).
         self.shown_summary = self.shown_summary(view.as_ref(), selected, controls_remote, now_ms, &authorized);
@@ -1692,7 +1716,7 @@ impl Phone {
             "route_handle": routing_handle, "route_target": route_target,
             "route_actions": route_actions, "stale_route_actions": stale_route_actions,
             "controls_remote": controls_remote, "selected": selected, "selected_row": selected_row,
-            "play_here_waiting": play_here_waiting, "transport_waiting": transport_waiting,
+            "play_here_waiting": play_here_waiting,
             // The painted entry as every player draws it, and whether a press made on it waits.
             // `words` is core's waiting cue, on the line the sound words take.
             "shown": painted.map(|_| json!({"playing": shown_playing, "waiting": pressing, "words": waiting.words()})),
@@ -2208,18 +2232,15 @@ impl Phone {
         let capture = view.and_then(|handle| self.views.get(handle));
         let aimed_at = device.or_else(|| capture.map(|view| view.peer.device));
         let current = self.device.host_rule().map(|rule| rule.shown());
-        let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         let lookup = matches!(action, ScreenAction::CheckQueue { .. });
         if let Some(Shown::Held { device }) = current
             && (lookup || aimed_at == Some(device))
         {
             let name = self.device.host_view(turn.now_ms, turn.authorized).and_then(|view| view.host_name);
-            staged.push(json!({"app_transport": "held", "host_name": name}));
-            return Vec::new();
+            return self.hand_back(staged, json!({"app_transport": "held", "host_name": name}));
         }
         if self.list_lapsed(list, aimed_at, turn.now_ms, turn.authorized) {
-            staged.push(json!({"app_transport": "list_lapsed"}));
-            return Vec::new();
+            return self.hand_back(staged, json!({"app_transport": "list_lapsed"}));
         }
         if let ScreenAction::CheckQueue { here } = action {
             // The edit checks the queue and song once the library has supplied its songs.
@@ -2228,58 +2249,84 @@ impl Phone {
                 _ => here,
             };
             if !same_player {
-                return changed();
+                return self.refuse_here(words::STEERING_VIEW_CHANGED);
             }
             staged.push(json!({"app_transport": "queue_lookup"}));
             return Vec::new();
         }
-        match current {
-            Some(Shown::There { device, .. }) if aimed_at == Some(device) => {
-                if matches!(action, ScreenAction::TakeHere) {
-                    let current = self.device.selected_peer().is_some_and(|peer|
-                        peer.device == device && (turn.authorized)(peer, turn.now_ms));
-                    return if current {
-                        self.take_selection(nonce, turn)
-                    } else {
-                        changed()
-                    };
+        let Some(Shown::There { device, .. }) = current.filter(|_| aimed_at.is_some()) else {
+            return self.refuse_here(words::STEERING_VIEW_CHANGED);
+        };
+        if aimed_at != Some(device) {
+            return self.refuse_here(words::STEERING_VIEW_CHANGED);
+        }
+        if matches!(action, ScreenAction::TakeHere) {
+            let current = self.device.selected_peer().is_some_and(|peer|
+                peer.device == device && (turn.authorized)(peer, turn.now_ms));
+            return if current {
+                self.take_selection(nonce, turn)
+            } else {
+                self.refuse_here(words::STEERING_VIEW_CHANGED)
+            };
+        }
+        // P70 closing round, ruling 1: the bridge never judges a press core could judge. Each
+        // press goes to core with what the person saw at finger-down, through the entry Windows
+        // uses (`src/link.rs`, `link_press_view_from`): core guards it against that view, chains
+        // it behind an outstanding press of this device's, and says why in its own words when it
+        // refuses. The bridge refuses by itself only when there is nothing to hand over.
+        let transport = match &action {
+            ScreenAction::Transport(press @ (Press::Next | Press::Previous | Press::Play(_) | Press::Toggle)) => Some(*press),
+            _ => None,
+        };
+        // Painted from core's summary while the Full catches up: the summary that surface
+        // painted (rule A), never the latest.
+        let painted = summary.and_then(|handle| self.summaries.get(handle)).cloned()
+            .filter(|summary| summary.peer.device == device);
+        if capture.is_none()
+            && let (Some(press), Some(summary)) = (transport, painted)
+        {
+            let Some(nonce) = nonce else { return self.refuse_here(words::NOT_HERE) };
+            return self.device.press_on_host_player(None, Some(&summary.aim()), press, nonce, turn);
+        }
+        let Some(capture) = capture else {
+            return self.refuse_here(words::STEERING_VIEW_CHANGED);
+        };
+        let Some(nonce) = nonce else { return self.refuse_here(words::NOT_HERE) };
+        match action {
+            // Next, Play and Pause are guarded by the captured song (core's `ShownSong`); Previous
+            // goes on to `press_on_player` inside core, as on Windows.
+            ScreenAction::Transport(press) if transport.is_some() =>
+                self.device.press_on_host_player(Some(capture), None, press, nonce, turn),
+            // A row, a seek, a queue edit: core quotes the captured view's version for each.
+            ScreenAction::Transport(press) => self.device.press_on_player(Some(capture), press, nonce, turn),
+            // Adding songs takes no view in core, so the bridge still checks the paint is current.
+            ScreenAction::QueueSongs { songs, next } => {
+                let current = self.device.view(turn.now_ms, turn.authorized).is_some_and(|fresh|
+                    capture.peer == fresh.peer && !fresh.stale
+                        && capture.against.queue_number == fresh.against.queue_number
+                        && capture.against.at.generation == fresh.against.at.generation);
+                if !current {
+                    return self.refuse_here(words::STEERING_VIEW_CHANGED);
                 }
-                // Painted from core's summary while the Full catches up: transport goes through
-                // core's summary-bound entry (S39: an early Pause to a phone host), with no view,
-                // guarded by the summary that surface painted, never the latest (rule A).
-                if capture.is_none()
-                    && let ScreenAction::Transport(press @ (Press::Next | Press::Previous | Press::Play(_) | Press::Toggle)) = &action
-                    && let Some(summary) = summary.and_then(|handle| self.summaries.get(handle)).cloned()
-                        .filter(|summary| summary.peer.device == device)
-                {
-                    let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
-                    return self.device.press_on_host_player(None, Some(&summary.aim()), *press, nonce, turn);
+                match self.device.add(&songs, next, nonce, turn) {
+                    Some(effects) => effects,
+                    None => self.refuse_here(words::STEERING_VIEW_CHANGED),
                 }
-                let Some((capture, fresh)) = capture.zip(self.device.view(turn.now_ms, turn.authorized)) else {
-                    return changed();
-                };
-                if capture.peer != fresh.peer || fresh.stale
-                    || capture.against.queue_number != fresh.against.queue_number
-                    || capture.against.at.generation != fresh.against.at.generation
-                    || capture.player.full.now.as_ref().map(|e| &e.id) != fresh.player.full.now.as_ref().map(|e| &e.id)
-                {
-                    return changed();
-                }
-                let Some(nonce) = nonce else { return vec![LiveEffect::Say(words::NOT_HERE.into())] };
-                Self::screen_action(&mut self.device, action, Some(capture), nonce, turn)
             }
-            _ => changed(),
+            ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere => self.refuse_here(words::STEERING_VIEW_CHANGED),
         }
     }
 
     fn screen_action(device: &mut LiveDevice, action: ScreenAction, capture: Option<&RemoteView>,
-        nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        nonce: Nonce, turn: &mut LiveTurn<'_>, refused_here: &std::cell::Cell<bool>) -> Vec<LiveEffect> {
+        let refuse = || {
+            refused_here.set(true);
+            vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+        };
         match action {
             ScreenAction::Transport(press) => device.press_on_player(capture, press, nonce, turn),
-            ScreenAction::QueueSongs { songs, next } => device.add(&songs, next, nonce, turn)
-                .unwrap_or_else(|| vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]),
-            ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere =>
-                vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
+            ScreenAction::QueueSongs { songs, next } => device.add(&songs, next, nonce, turn).unwrap_or_else(refuse),
+            ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere => refuse(),
         }
     }
 
@@ -2326,7 +2373,11 @@ impl Phone {
             Event::PauseRow { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)|
                 self.device.pause_row(peer, nonce, turn)),
             Event::SteerControl { row, view, action, summary, .. } => {
-                let changed = || vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+                let refused = &self.refused_here;
+                let changed = || {
+                    refused.set(true);
+                    vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+                };
                 let Some(peer) = row.and_then(|row| self.rows.get(row)).copied() else { return changed() };
                 if Some(peer) != self.device.selected_peer() || !(turn.authorized)(peer, turn.now_ms) {
                     return changed();
@@ -2351,12 +2402,12 @@ impl Phone {
                     return self.device.press_on_summary(&painted.aim(), *press, nonce, turn);
                 }
                 let Some(nonce) = nonce else { return changed() };
-                Self::screen_action(&mut self.device, action, captured, nonce, turn)
+                Self::screen_action(&mut self.device, action, captured, nonce, turn, &self.refused_here)
             }
             Event::Press { view: Some(handle), origin: PhoneOrigin::App, input: PhoneInput::Control(press @ Press::Move(..)) } => {
                 match (self.views.get(handle), nonce) {
                     (Some(view), Some(nonce)) => self.device.press(Some(view), press, nonce, turn),
-                    (None, _) => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
+                    (None, _) => self.refuse_here(words::STEERING_VIEW_CHANGED),
                     _ => Vec::new(),
                 }
             }
@@ -2366,7 +2417,7 @@ impl Phone {
                     PhoneAction::Remote(press) => {
                         let captured = view.and_then(|handle| self.views.get(handle));
                         if view.is_some() && captured.is_none() {
-                            vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+                            self.refuse_here(words::STEERING_VIEW_CHANGED)
                         } else {
                             nonce.map_or_else(Vec::new, |nonce| {
                                 if origin == PhoneOrigin::App {
@@ -2412,7 +2463,7 @@ impl Phone {
                     let list = list.as_deref().and_then(SourceList::from_route_key);
                     nonce.and_then(|nonce| self.device.play_from(&songs, start, &context, list, nonce, turn)).unwrap_or_default()
                 } else {
-                    vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())]
+                    self.refuse_here(words::STEERING_VIEW_CHANGED)
                 }
             }
             Event::PlayHere { peer } => {
