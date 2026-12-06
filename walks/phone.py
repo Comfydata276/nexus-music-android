@@ -389,6 +389,13 @@ class Phone:
         self.home()
         self.tap("Search")
         field = self.find("Artists, albums or songs", 8)
+        for _ in range(3):
+            # The Search tab can come back on a page opened from it earlier (an album):
+            # Back to the field, as a person would.
+            if field is not None:
+                break
+            self.key("KEYCODE_BACK")
+            field = self.find("Artists, albums or songs", 4)
         if field is None:
             raise PhoneError("no search field")
         self.tap_xy(*self.point(field), what="the search field")
