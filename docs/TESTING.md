@@ -94,6 +94,23 @@ scripts/gate --wait <commit>                       # come back to a gate (after 
   for a processor (Linux's `/proc/thread-self/schedstat`, `Times.Stopwatch`): a busy machine is
   taken out and every real wait is counted. `TimesTest` checks both halves of that.
 
+### The shared compile cache
+
+The shared core's Rust is compiled through sccache when the build image has it (since PL1):
+one cache folder for every tree of both repositories, `~/.cache/nexus-music-android/sccache`,
+at most 15 GB (`SCCACHE_CACHE_SIZE`). `scripts/dx` turns it on; each container runs its own
+sccache server on a socket in its own `/tmp`, never a TCP port. A cold native build of a new
+tree then takes its dependencies from the cache instead of compiling them.
+
+- **Off by itself** for any `scripts/dx` command that names a release task (it says so in one
+  line), in `scripts/release-beta` whatever its caller set, with `NEXUS_SCCACHE=0`, without
+  sccache in the image, or with the folder unusable. A cache that fails mid-build falls back to
+  compiling.
+- **What ships is never compiled through it.** `native/build` keeps the objects of a build
+  through the cache (`app/build/core/target/`) apart from one without it (`target-plain/`), and
+  `buildCore` runs again when that changes; a release build that finds `RUSTC_WRAPPER` set is
+  refused by Gradle.
+
 ## The short version
 
 ```sh

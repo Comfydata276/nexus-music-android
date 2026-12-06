@@ -37,6 +37,9 @@ val updaterOn = providers.gradleProperty("nexusUpdater").map { it != "false" }.o
 val coreAbis = listOf("arm64-v8a", "x86_64")
 val coreOut = layout.buildDirectory.dir("core")
 val coreLocal = providers.environmentVariable("NEXUS_CORE_LOCAL").orElse("")
+/** Set when rustc goes through the shared compile cache (scripts/dx; empty without it). */
+val compileCache = providers.environmentVariable("RUSTC_WRAPPER").orElse("")
+val compiledThroughCache = "RUSTC_WRAPPER is set: the shared core of a release build is compiled without the shared compile cache. scripts/dx leaves it off for any release task; or set NEXUS_SCCACHE=0."
 val buildCore = tasks.register<Exec>("buildCore") {
     description = "Builds the shared core (native/) for the phone, the emulator and this machine."
     val crate = rootProject.layout.projectDirectory.dir("native")
@@ -47,6 +50,9 @@ val buildCore = tasks.register<Exec>("buildCore") {
     // (Working on the core and the phone at once: the core as it lies, see native/build.)
     inputs.property("local", coreLocal)
     if (coreLocal.get().isNotEmpty()) inputs.dir(coreLocal.get())
+    // (Through the shared compile cache or not: native/build keeps the two apart, and a build
+    // without it is never the other's, up to date.)
+    inputs.property("compileCache", compileCache)
     outputs.dir(coreOut.map { it.dir("jniLibs") })
     outputs.dir(coreOut.map { it.dir("host") })
     commandLine(crate.file("build").asFile.path, coreOut.get().asFile.path)
@@ -158,8 +164,12 @@ android {
 // whichever task was asked for (an APK, a bundle, or only the packaging of one).
 val refuseLocalCoreInARelease = tasks.register("refuseLocalCoreInARelease") {
     val local = coreLocal
+    val cached = compileCache
+    val cachedSaid = compiledThroughCache
     doLast {
         if (local.get().isNotEmpty()) throw GradleException("NEXUS_CORE_LOCAL is set: a release build is made from the core at its pinned commit, never from a copy as it lies. Unset it.")
+        // What ships is compiled without the shared compile cache (PL1).
+        if (cached.get().isNotEmpty()) throw GradleException(cachedSaid)
     }
 }
 buildCore.configure { mustRunAfter(refuseLocalCoreInARelease) }
@@ -323,6 +333,8 @@ androidComponents {
         val abis = coreAbis
         val release = variant.buildType == "release"
         val local = coreLocal
+        val cached = compileCache
+        val cachedSaid = compiledThroughCache
         val carries = tasks.register("check${named}CarriesCore") {
             description = "Fails unless the APK just built has the shared core in it."
             inputs.dir(apks)
@@ -330,6 +342,7 @@ androidComponents {
                 // A build against a core that isn't the pinned commit is for working on
                 // the two at once: it is never the one that ships.
                 if (release && local.get().isNotEmpty()) throw GradleException("NEXUS_CORE_LOCAL is set: a release build is made from the core at its pinned commit, never from a copy as it lies. Unset it.")
+                if (release && cached.get().isNotEmpty()) throw GradleException(cachedSaid)
                 val built = apks.get().asFile.listFiles { file -> file.extension == "apk" }.orEmpty()
                 if (built.isEmpty()) throw GradleException("No APK was built in ${apks.get().asFile}.")
                 for (apk in built) {
