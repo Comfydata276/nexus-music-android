@@ -389,9 +389,11 @@ class Nexus internal constructor(
 
     /**
      * Accept needs the server's yes, so the person is waiting for the server (core C32): told
-     * first, whatever the dialog's state, so an unverified session is asked about at once (at
-     * most once in 15 s) rather than at the library's next routine check, minutes away after a
-     * cut call. (Core ignores an Accept until it has heard the server: holding it is core's.)
+     * first, whatever the dialog's state (P69 ruling 4). Core ignores an Accept until it has
+     * heard the server in the current epoch. NOTE (core at 59c484c): after a cut call core
+     * keeps the backend as seen but drops its confirmation, and `person_waiting` asks nothing
+     * for a backend seen this run, so this does not yet bring the check forward: core's part
+     * (in the recap core slice) makes it do so.
      */
     internal fun acceptRecap(scope: JournalScope) = onWorker {
         if (machine == 0L) return@onWorker
