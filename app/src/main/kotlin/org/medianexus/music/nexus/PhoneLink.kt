@@ -66,6 +66,12 @@ internal class PhoneLink(
             else -> "Waiting to reconnect to $name. Try again shortly."
         }
     },
+    /** P74 (F16 M6): a take's end, core's "nothing was moved" (`take_end`), shown as [speak]
+     *  shows its words, and let go by [playsHere]. */
+    private val speakTakeEnd: (String) -> Unit = speak,
+    /** P74 (F16 M6): this phone now plays (its player started, or core said so): a take's end
+     *  still shown or waiting is no longer true and goes. */
+    private val playsHere: () -> Unit = {},
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -1114,6 +1120,7 @@ internal class PhoneLink(
             return null
         }
         var said = false
+        var started = false
         var offerStart: (() -> Unit)? = null
         var transportResult: JsonObject? = null
         for (value in effects) {
@@ -1122,6 +1129,8 @@ internal class PhoneLink(
                 fallbacks.value++
                 noteFallback()
             }
+            // (The bridge's own: this phone's player started this turn.)
+            if (effect["plays_here"] == JsonPrimitive(true) && "say" !in effect) started = true
             effect.obj("send")?.let(door.send)
             if (turn.appTransport && "app_transport" in effect) transportResult = effect
             effect.obj("host_report")?.let { report ->
@@ -1156,7 +1165,8 @@ internal class PhoneLink(
             }
             notice.text("refusal")?.let { line -> refused(line, noticeOwner) }
             notice.text("say")?.let {
-                speak(it)
+                if (notice["plays_here"] == JsonPrimitive(true)) playsHere()
+                if (notice["take_end"] == JsonPrimitive(true)) speakTakeEnd(it) else speak(it)
                 said = true
                 // A later answer ends the immediate indication for the tapped row.
                 val hint = moving.get()
@@ -1243,6 +1253,8 @@ internal class PhoneLink(
                 marks.remove(handle)?.let(::rollback)
             }
         }
+        // After this turn's notices: a take's end said before the start goes with it.
+        if (started) playsHere()
         val next = out.obj("snapshot")?.let { Snapshot(it) }
         if (turn === detaching.get() && next?.route?.steering != true) {
             detaching.compareAndSet(turn, null)

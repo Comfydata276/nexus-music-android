@@ -747,6 +747,9 @@ pub(crate) struct Phone {
     /// summary was first painted, the position then, and whether it runs.
     drawn_clock: Option<(LivePeer, Against, u64)>,
     held_clock: Option<(LivePeer, Against, u64, u64)>,
+    /// P74 (F16 M6): this phone's player as the last turn saw it (sound wanted, and its queue),
+    /// for the start that makes a take's "nothing was moved" untrue (`plays_here` below).
+    player_seen: Option<(bool, u64)>,
     /// The summaries painted, by handle: a press quotes the one its surface showed when the
     /// gesture began, never the bridge's latest (P64 closing round, rule A).
     summaries: Slots<SteeringSummary>,
@@ -839,6 +842,7 @@ impl Phone {
             shown_summary: None,
             drawn_clock: None,
             held_clock: None,
+            player_seen: None,
             summaries: Slots { next: 0, values: BTreeMap::new() },
             presses: VecDeque::new(),
             calling_press: None,
@@ -1546,6 +1550,13 @@ impl Phone {
         }
         let rows = self.device.rows(now_ms, &authorized);
         let facts = turn.player.facts();
+        // P74 (F16 M6, as Windows' `link_plays_here`): this phone's player started, sound wanted
+        // from quiet or on a new queue, whoever started it. A take's end said meanwhile
+        // ("nothing was moved", `Said::take_end`) is no longer true: the app lets it go, after
+        // this turn's notices. With no turn before, the player is taken as having been quiet.
+        let (was_playing, was_queue) = self.player_seen.unwrap_or((false, facts.queue_number));
+        let plays_here = facts.playing && (!was_playing || facts.queue_number != was_queue);
+        self.player_seen = Some((facts.playing, facts.queue_number));
         let steer_audio = steer.then_some((audio_start, facts.sounding_queue == Some(facts.queue_number)));
         presentation.set(steer);
         if !ingress_fault && effects.is_empty() && let Some(nonce) = nonces.next() {
@@ -1840,6 +1851,9 @@ impl Phone {
         }
         if let Some(mark) = self.settled_mark.take() {
             staged.push(json!({"settled_mark": mark}));
+        }
+        if plays_here {
+            staged.push(json!({"plays_here": true}));
         }
         let effects = staged;
         let contract_count = self.host.as_ref().map_or(0, |side| side.contract.broken);
@@ -2197,7 +2211,10 @@ impl Phone {
         if self.device.play_here_pending() {
             return Vec::new();
         }
-        nonce.map_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())], |nonce| self.device.play_here(nonce, turn))
+        // P74 (F16): one-host mode's take is bounded, as Windows' "This computer": one deadline
+        // from the press through the queue's arrival and loading, one notice when it ends,
+        // marked as a take's end. (Steering keeps the plain take: core decides by the mode.)
+        nonce.map_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())], |nonce| self.device.play_here_with_bounded_wait(nonce, turn))
     }
 
     fn take_offer(&mut self, press: Option<Nonce>, now_ms: u64) -> Vec<LiveEffect> {
@@ -2629,11 +2646,6 @@ impl Phone {
     }
 }
 
-/// When the bridge is to be woken next (P44): the app's own times while still ahead (a passed
-/// one has been done, or is done again on its own turn), and **core's deadlines always**, one
-/// already passed being due now. Core's `next_deadline_ms` is the earliest of all its deadlines,
-/// so dropping a passed one dropped every other with it (W31's review). A wake that stays due
-/// after the turn that drove it is the app's clock's to hold back (`PhoneLink`'s backstop).
 /// P74: whether core's summary names the very entry this Full shows: the same peer and queue,
 /// and the same song by its ID (by its title and artist from a peer that gives none). Windows'
 /// `seek_entry` makes the same test before it keeps a drag through a summary. (Core marks such a
@@ -2645,6 +2657,11 @@ fn summary_names_the_full(view: &RemoteView, summary: &SteeringSummary) -> bool 
             |id| entry.id == id))
 }
 
+/// When the bridge is to be woken next (P44): the app's own times while still ahead (a passed
+/// one has been done, or is done again on its own turn), and **core's deadlines always**, one
+/// already passed being due now. Core's `next_deadline_ms` is the earliest of all its deadlines,
+/// so dropping a passed one dropped every other with it (W31's review). A wake that stays due
+/// after the turn that drove it is the app's clock's to hold back (`PhoneLink`'s backstop).
 fn wake_at(own: impl IntoIterator<Item = Option<u64>>, cores: impl IntoIterator<Item = Option<u64>>, now_ms: u64) -> Option<u64> {
     own.into_iter().flatten().filter(|at| *at > now_ms)
         .chain(cores.into_iter().flatten().map(|at| at.max(now_ms)))
@@ -2654,10 +2671,19 @@ fn wake_at(own: impl IntoIterator<Item = Option<u64>>, cores: impl IntoIterator<
 /// A notice for the app: its words, and for a refusal core's one line of who decided and why
 /// (`Said::refusal_line`, the device's name escaped), which the app keeps per account (P43).
 fn say_effect(words: &str, said: &nexus_core::link::notice::Said) -> Value {
-    match said.refusal_line() {
+    let mut notice = match said.refusal_line() {
         Some(line) => json!({"say": words, "refusal": line}),
         None => json!({"say": words}),
+    };
+    // P74 (F16 M6): core's typed marks, never read back from the words. A take's end ("nothing
+    // was moved") goes once this phone plays; a notice that says this phone plays ends any.
+    if said.take_end {
+        notice["take_end"] = true.into();
     }
+    if said.plays_here {
+        notice["plays_here"] = true.into();
+    }
+    notice
 }
 
 /// One-host mode: the writer's fence, set on the app's side before the player is stopped

@@ -39,7 +39,11 @@ class Toasts(
     private val onNotice: () -> Unit = {},
 ) {
     /** `shown` runs once when the words reach the screen, even if the window changes later. */
-    data class Toast(val text: String, val action: String? = null, val shown: (() -> Unit)? = null, val onAction: (() -> Unit)? = null)
+    data class Toast(
+        val text: String, val action: String? = null, val shown: (() -> Unit)? = null, val onAction: (() -> Unit)? = null,
+        /** A take's end, "nothing was moved" (core's `Said::take_end`): untrue once this phone plays. */
+        val takeEnd: Boolean = false,
+    )
 
     internal class Presentation(val window: Any, val toast: Toast, val actionTaken: Boolean)
     private class Pending(val toast: Toast, var announced: Boolean = false, var actionTaken: Boolean = false)
@@ -58,6 +62,17 @@ class Toasts(
     val shown: kotlinx.coroutines.flow.Flow<String> = arrivals
 
     fun show(text: String) = offer(Toast(text))
+
+    /** A take's end (core's "nothing was moved"): shown as any other, until [playsHere]. */
+    fun showTakeEnd(text: String) = offer(Toast(text, takeEnd = true))
+
+    /** P74 (F16 M6, Windows' `KeptNotice::plays_here`): this phone now plays, so every take's
+     *  end, on screen or waiting, is no longer true and goes. The rest stay as they were. */
+    fun playsHere() = synchronized(lock) {
+        clearFormerAccount()
+        pending.removeAll { it.toast.takeEnd }
+        present()
+    }
 
     fun show(text: String, action: String, onAction: () -> Unit) =
         offer(Toast(text, action, onAction = onAction))

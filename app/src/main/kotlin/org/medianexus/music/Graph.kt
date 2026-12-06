@@ -253,6 +253,8 @@ class Graph(
                 }
             },
             car = { car.state.value.takeIf { BuildConfig.NEXUS_ONE_HOST } },
+            speakTakeEnd = { words -> toasts.showTakeEnd(words) },
+            playsHere = { toasts.playsHere() },
         )
     }
 

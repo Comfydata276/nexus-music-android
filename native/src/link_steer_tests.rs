@@ -2583,3 +2583,50 @@ fn a_pause_or_play_on_the_followed_player_keeps_its_full_painted() {
     }
     assert!(kept == written, "{} is not what the bridge gives today: run this test with NEXUS_BLESS=1 and commit it", path.display());
 }
+
+// ---- P74 item 3: a take's end is typed, and goes once this phone plays (F16 M6) -------------
+
+/// One-host mode, "This phone" pressed while Den is the host and Den stays silent: the take has
+/// core's one deadline (F16, as Windows' "This computer"), and its end is said once, marked as a
+/// take's end (`take_end`), with its reason; never read back from the words. Then this phone's
+/// player starts: the bridge says so (`plays_here`), once, so the app lets that notice go.
+#[test]
+fn a_take_here_that_runs_out_is_a_take_end_until_this_phone_plays() {
+    let mut rig = Rig::new(Some(7));
+    den_hosts(&mut rig, 200);
+    let device = Some(rig.den.device.get());
+    let pressed = rig.turn(250, Event::HostControl { list: None, summary: None, device, view: None, action: ScreenAction::TakeHere },
+        stopped(), &no_command, &|| None);
+    assert!(pressed.effects.iter().all(|effect| effect.get("say").is_none() && effect.get("plays_here").is_none()),
+        "{:?}", pressed.effects);
+    let held = nexus_core::link::host::HELD_MS;
+    let early = rig.turn(250 + held / 2, Event::Tick, stopped(), &no_command, &|| None);
+    assert!(early.effects.iter().all(|effect| effect.get("say").is_none()), "{:?}", early.effects);
+    let mut ended = Vec::new();
+    let mut at = 250 + held - 500;
+    while at < 250 + held + 5_000 && ended.is_empty() {
+        at += 250;
+        let out = rig.turn(at, Event::Tick, stopped(), &no_command, &|| None);
+        ended.extend(out.effects.iter().filter(|effect| effect.get("say").is_some()).cloned());
+    }
+    let name = rig.den.name.as_str().to_owned();
+    assert_eq!(ended.len(), 1, "one notice for the take: {ended:?}");
+    assert_eq!(ended[0]["say"], words::take_timed_out(&name), "{ended:?}");
+    assert_eq!(ended[0]["take_end"], true, "{ended:?}");
+    assert!(ended[0]["refusal"].as_str().is_some_and(|line| line.contains("timed-out")), "{ended:?}");
+    assert!(at <= 250 + held + 500, "said within half a second of its ten seconds: at {at}");
+
+    let quiet = rig.turn(at + 250, Event::Tick, stopped(), &no_command, &|| None);
+    assert!(quiet.effects.iter().all(|effect| effect.get("plays_here").is_none() && effect.get("say").is_none()));
+    let playing = || state(5, 0.0, true, true, false);
+    let started = rig.turn(at + 500, Event::Tick, playing(), &no_command, &|| None);
+    assert_eq!(started.effects.iter().filter(|effect| effect.get("plays_here") == Some(&json!(true))).count(), 1,
+        "{:?}", started.effects);
+    let still = rig.turn(at + 750, Event::Tick, playing(), &no_command, &|| None);
+    assert!(still.effects.iter().all(|effect| effect.get("plays_here").is_none()), "said once per start");
+    let mut next = playing();
+    next.queue_number = 6;
+    let new_queue = rig.turn(at + 1_000, Event::Tick, next, &no_command, &|| None);
+    assert!(new_queue.effects.iter().any(|effect| effect.get("plays_here") == Some(&json!(true))),
+        "a new queue playing is a start too (as Windows)");
+}
