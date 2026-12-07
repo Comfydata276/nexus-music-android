@@ -19,8 +19,16 @@ tied to this app's internals.
   button), Now Playing (its device button sits at the left of the row that holds Queue), the
   Devices sheet, search, album pages and stats. Made from X15's `phone.py` and `x6.py`'s Phone.
   Also the Library tabs and Songs rows, seeking on Now Playing, Settings tabs (Offline mode,
-  Sign out), the screen off and on, and the media session (`dumpsys media_session`: title,
+  Sign out), the screen off and on, an album's Download, and the media session (`dumpsys media_session`: title,
   state, position, read even with the screen off). Its `hook` lets the Windows kit's
   `--break` faults drop or change a tap, key or typing.
+
+- `car.py`: the car. Installs the car probe (`tools/carprobe`), gives it notification access (so
+  the app trusts it as it trusts Android Auto), sets the probe's stand-in for Android Auto's
+  car-connection provider, and runs the probe's `steps` mode: a list kept open (every load the
+  app sends, with the phone's clock), a row opened or chosen by its title, the car's search,
+  Play, Pause, Next. Returns what the car was given as data. Used by the Windows repository's
+  `walks/kit/checks/car.py` (the `car` set). Its `hook` lets that kit's `--break` faults drop or
+  change a step.
 
 If a screen's labels change in the app, `phone.py` is where the walks need the change.

@@ -533,6 +533,15 @@ class Phone:
         if self.find("Play " + album, 8) is None:
             raise PhoneError(f"the album page of {album} did not open")
 
+    def download_album(self, album):
+        """The album's page (by search), then its Download button. Returns once the button is
+        pressed; the downloads' record says when the songs are on the phone."""
+        self.open_album(album)
+        if self.find("Download", 6) is None:
+            raise PhoneError(f"no Download on the album page of {album}: {self.labels()[:20]}")
+        self.tap("Download")
+        time.sleep(1)
+
     def tap_result(self, title):
         """Taps a result row below the search field (the field itself holds the words typed)."""
         node = next((n for n in self.nodes() if (n.get("text") or "") == title and self.point(n)[1] > 300), None)
@@ -595,16 +604,31 @@ class Phone:
 
     def set_offline(self, on):
         """Settings, Storage, Offline mode switched to `on` (left as it is if it already is)."""
-        self.settings_tab("Storage")
-        nodes = self.nodes()
-        label = self.find("Offline mode", 0, nodes=nodes)
-        switches = [n for n in nodes if n.get("checkable") == "true" and n.get("bounds")]
-        if label is None or not switches:
-            raise PhoneError("no Offline mode switch")
-        # The switch has no words of its own: the one level with its title, or just below.
-        node = min(switches, key=lambda n: abs(self.point(n)[1] - self.point(label)[1] - 60))
-        if (node.get("checked") == "true") != on:
-            self.tap_xy(*self.point(node), what=f"Offline mode {'on' if on else 'off'}")
+        self.set_switch("Offline mode", on)
+
+    def set_wifi_only(self, on):
+        """Settings, Storage, "Download on Wi-Fi only" switched to `on` (it is on from the start;
+        the walk's emulator is on mobile data, where downloads would wait)."""
+        self.set_switch("Download on Wi-Fi only", on)
+
+    def set_switch(self, title, on, tab="Storage"):
+        """A switch on a Settings tab, found by its title, set to `on` and read back."""
+        self.settings_tab(tab)
+        for attempt in range(2):
+            nodes = self.nodes()
+            label = self.find(title, 0, nodes=nodes)
+            if label is None and attempt == 0:
+                self.sh("input swipe 540 1500 540 900 300")
+                time.sleep(.6)
+                continue
+            switches = [n for n in nodes if n.get("checkable") == "true" and n.get("bounds")]
+            if label is None or not switches:
+                raise PhoneError(f"no {title} switch")
+            # The switch has no words of its own: the one level with its title, or just below.
+            node = min(switches, key=lambda n: abs(self.point(n)[1] - self.point(label)[1] - 60))
+            if (node.get("checked") == "true") != on:
+                self.tap_xy(*self.point(node), what=f"{title} {'on' if on else 'off'}")
+            break
         time.sleep(1)
         self.home()
 

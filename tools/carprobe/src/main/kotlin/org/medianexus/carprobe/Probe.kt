@@ -1361,12 +1361,40 @@ class Probe : Instrumentation() {
      * then carry out `-e steps` in order, separated by `;`: `play`, `pause`, `next`,
      * `vol:+` / `vol:-` (the car's volume buttons, through the session), `media:<id>` (a
      * song chosen in the car's lists), `search:<words>` (a spoken request), `wait:<ms>`,
-     * `art` (whether the now-playing artwork opens, as the car would open it).
+     * `art` (whether the now-playing artwork opens, as the car would open it). For the walk
+     * kit's car set (the Windows repository's walks/kit/checks/car.py): `watch:<folder>` and
+     * `unwatch:<folder>` (kept subscribed; every load printed as a LOAD line, with the phone's
+     * clock), `mark:<label>`, `prev`, `find:<words>` (the car's search box: FOUND),
+     * `open:<folder>|<title>` (a row opened by its title: OPENED) and
+     * `choose:<folder>|<title>` (a song row chosen by its title: CHOSE).
      * After each it prints what the session says (`STEP` lines). The connection stays bound
      * for the whole run: `wait` holds it, as a car that is left connected does.
      */
     private fun steps(service: ComponentName) {
+        val asked = SystemClock.elapsedRealtime()
         if (!connect(service, "connect", "Connects")) return
+        say("CONNECT ${SystemClock.elapsedRealtime()} ms=${SystemClock.elapsedRealtime() - asked}")
+        // `watch`: folders kept subscribed, as a car keeps the screen it shows; each load the app
+        // sends (the first, and each one after it says the folder changed) is printed whole.
+        val watched = HashMap<String, MediaBrowserCompat.SubscriptionCallback>()
+        var loads = 0
+        fun json(items: List<MediaItem>) = JSONArray(items.map {
+            JSONObject().put("id", it.mediaId).put("title", it.description.title?.toString())
+                .put("subtitle", it.description.subtitle?.toString()).put("plays", it.isPlayable).put("opens", it.isBrowsable)
+        })
+        fun listed(parent: String): List<MediaItem>? {
+            val got = CompletableFuture<List<MediaItem>?>()
+            val callback = object : MediaBrowserCompat.SubscriptionCallback() {
+                override fun onChildrenLoaded(parentId: String, children: MutableList<MediaItem>) { got.complete(children) }
+                override fun onChildrenLoaded(parentId: String, children: MutableList<MediaItem>, options: Bundle) { got.complete(children) }
+                override fun onError(parentId: String) { got.complete(null) }
+                override fun onError(parentId: String, options: Bundle) { got.complete(null) }
+            }
+            onMain { browser!!.subscribe(parent, callback) }
+            val items = runCatching { got.get(limitMs, TimeUnit.MILLISECONDS) }.getOrNull()
+            onMain { browser!!.unsubscribe(parent, callback) }
+            return items
+        }
         fun line(step: String) {
             val info = onMain { controller?.playbackInfo }
             val volume = info?.let { "${if (it.playbackType == MediaControllerCompat.PlaybackInfo.PLAYBACK_TYPE_REMOTE) "remote" else "local"} ${it.currentVolume}/${it.maxVolume}" }
@@ -1423,6 +1451,48 @@ class Probe : Instrumentation() {
                     say("STEP titles $rest count=${items.size}")
                     for ((i, item) in items.withIndex()) say("ITEM $i\t${item.description.title}\t${item.description.subtitle}\t${if (item.isPlayable) "plays" else ""}${if (item.isBrowsable) "opens" else ""}\t${item.mediaId}")
                 }
+                "watch" -> {
+                    val parent = rest!!
+                    val callback = object : MediaBrowserCompat.SubscriptionCallback() {
+                        fun loaded(children: List<MediaItem>?) {
+                            val n = synchronized(watched) { ++loads }
+                            say("LOAD ${SystemClock.elapsedRealtime()} $n $parent " + (children?.let { json(it).toString() } ?: "error"))
+                        }
+                        override fun onChildrenLoaded(parentId: String, children: MutableList<MediaItem>) = loaded(children)
+                        override fun onChildrenLoaded(parentId: String, children: MutableList<MediaItem>, options: Bundle) = loaded(children)
+                        override fun onError(parentId: String) = loaded(null)
+                        override fun onError(parentId: String, options: Bundle) = loaded(null)
+                    }
+                    synchronized(watched) { watched[parent] = callback }
+                    onMain { browser!!.subscribe(parent, callback) }
+                }
+                "unwatch" -> synchronized(watched) { watched.remove(rest!!) }?.let { cb -> onMain { browser!!.unsubscribe(rest!!, cb) } }
+                // The time on the phone's clock (elapsedRealtime, the same as /proc/uptime), for
+                // lining the probe's lines up with what the walk did meanwhile.
+                "mark" -> say("MARK ${SystemClock.elapsedRealtime()} $rest")
+                "prev" -> onMain { controls.skipToPrevious() }
+                // The car's search box: what it is given to show (not a spoken request).
+                "find" -> {
+                    val t0 = SystemClock.elapsedRealtime()
+                    val (found, error) = searchFor(rest!!)
+                    say("FOUND ${SystemClock.elapsedRealtime()} ms=${SystemClock.elapsedRealtime() - t0} " + (found?.let { json(it).toString() } ?: "error ${error}"))
+                }
+                // `open:<folder>|<title>`: the folder listed, then the row with that title in it
+                // opened, as a person taps a row: what it lists is printed (OPENED).
+                "open" -> {
+                    val (parent, title) = rest!!.split('|', limit = 2).let { it[0] to it.getOrNull(1) }
+                    val row = listed(parent)?.firstOrNull { it.description.title?.toString() == title }
+                    if (row == null || !row.isBrowsable) say("OPENED ${SystemClock.elapsedRealtime()} none no row \"$title\" to open in $parent")
+                    else say("OPENED ${SystemClock.elapsedRealtime()} ${row.mediaId} " + (listed(row.mediaId!!)?.let { json(it).toString() } ?: "error"))
+                }
+                // `choose:<folder>|<title>`: the folder listed, then the playable row with that
+                // title chosen, as a person taps a song in the car's list.
+                "choose" -> {
+                    val (parent, title) = rest!!.split('|', limit = 2).let { it[0] to it.getOrNull(1) }
+                    val row = listed(parent)?.firstOrNull { it.isPlayable && it.description.title?.toString() == title }
+                    say("CHOSE ${SystemClock.elapsedRealtime()} ${row?.mediaId ?: "none"}")
+                    row?.let { onMain { controls.playFromMediaId(it.mediaId, null) } }
+                }
                 "queue" -> say("STEP queue size=${queue?.size} now=${nowPlaying()} at=${queue?.indexOfFirst { it.queueId == state?.activeQueueItemId }}")
                 // The whole queue, one song to a line, in the order it plays.
                 "queueall" -> {
@@ -1432,9 +1502,11 @@ class Probe : Instrumentation() {
                 }
                 else -> say("STEP unknown $step")
             }
-            if (verb != "wait" && verb != "list" && verb != "titles" && verb != "queue" && verb != "queueall") SystemClock.sleep(1500)
+            val quiet = verb in setOf("wait", "list", "titles", "queue", "queueall", "watch", "unwatch", "mark", "find", "open")
+            if (!quiet) SystemClock.sleep(1500)
             if (verb != "list" && verb != "queue") line(step)
         }
+        synchronized(watched) { watched.toMap() }.forEach { (parent, cb) -> onMain { browser!!.unsubscribe(parent, cb) } }
     }
 
     private fun <T> onMain(block: () -> T): T {
