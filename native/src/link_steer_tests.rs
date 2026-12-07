@@ -3244,6 +3244,10 @@ fn a_second_seek_let_go_after_the_first_is_done_is_carried_out_after_the_firsts_
     // T3: from the second let go on, the bar stands where it was let go (or where Den then is),
     // never back at the first place (the walk on 6a525f97 showed 3:49 for 0.4 s after 6:42).
     let second = bars.iter().position(|(name, _)| name == "let go at 190").unwrap();
+    // T3: in the window after the first "done" the bar stands where the first was let go; it does
+    // not run on through the PC's summary and step back at the Full (6:36, 6:37, 6:36 on the walk).
+    let ran: Vec<_> = bars[..second].iter().filter(|(_, bar)| *bar != Some(180_000)).collect();
+    assert!(ran.is_empty(), "before the second let go the bar left 3:00: {ran:?}; all: {}", p74_bars_from(&bars, 0));
     let back: Vec<_> = bars[second..].iter().filter(|(_, bar)| bar.is_some_and(|bar| bar.abs_diff(190_000) > 2_000)).collect();
     assert!(back.is_empty(), "after the second let go the bar left 3:10: {back:?}; all: {}", p74_bars_from(&bars, 0));
     let last = bars.last().unwrap().1.unwrap();

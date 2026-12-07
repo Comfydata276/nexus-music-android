@@ -1836,7 +1836,11 @@ impl Phone {
                 let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
                 position_ms = position_ms.min(duration);
             }
-            if let Some((_, _, since, at)) = held_clock.filter(|_| summary_on_full) {
+            // (P74 third round, T3, one host: not while a seek let go here holds on this player: the summary
+            // is the PC's "done" to that seek, and its clock ran the bar on from the place let go
+            // and stepped it back at the Full: 6:36, 6:37, 6:36 on the walk on 0194aaca.)
+            let seek_holds_here = one_host && seek_hold.is_some_and(|hold| hold.peer == peer);
+            if let Some((_, _, since, at)) = held_clock.filter(|_| summary_on_full && !seek_holds_here) {
                 position_ms = at + if summary_playing { now_ms.saturating_sub(since) } else { 0 };
                 let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
                 position_ms = position_ms.min(duration);
