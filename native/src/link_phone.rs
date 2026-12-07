@@ -1823,6 +1823,7 @@ impl Phone {
         let summary_playing = on_full.as_ref().is_some_and(|summary| summary.playing);
         let mut drawn = None;
         let one_host = self.host.is_some();
+        let seek_wanted = self.seek_wanted.clone();
         let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
             let (peer, against) = (view.peer, view.against);
@@ -1869,6 +1870,13 @@ impl Phone {
                 }
                 envelope["play_wanted"] = sample.status.play_wanted(view.player.playing).into();
                 envelope["sounding"] = (sample.status == SoundStatus::Playing).into();
+            }
+            if let Some(wanted) = seek_wanted.as_ref().filter(|wanted| wanted.peer == peer) {
+                // P74 third round (T3): a newer seek waits for this player's Full: the bar stands
+                // where it was let go, not on the first seek's clock through the summary (the walk
+                // on 6a525f97 showed 3:49 for 0.4 s after 6:42 was let go).
+                let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
+                envelope["position_ms"] = ((wanted.to.max(0.0) * 1000.0) as u64).min(duration).into();
             }
             drawn = envelope["position_ms"].as_u64().map(|position| (peer, against, position));
             envelope
