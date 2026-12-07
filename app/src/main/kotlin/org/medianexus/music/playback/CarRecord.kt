@@ -1,0 +1,393 @@
+package org.medianexus.music.playback
+
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+/** One thing seen, in words: when first and last, and how many times. */
+@Serializable
+internal data class CarEvent(val at: Long, val text: String, val count: Int = 1, val last: Long = at)
+
+/**
+ * One car session as [CarPresence] saw it: from Android Auto saying the phone is in the car to
+ * its saying it is not. `ended` null is a session still open; `unseen` one whose end the app
+ * never saw, because its process stopped during it (`ended` is then the last moment the app
+ * was seen running).
+ */
+@Serializable
+internal data class CarSession(
+    val began: Long,
+    val ended: Long? = null,
+    val unseen: Boolean = false,
+    val events: List<CarEvent> = emptyList(),
+    val dropped: Int = 0,
+    val clientSeen: Boolean = false,
+    val rootAsked: Boolean = false,
+    val silenceNoted: Boolean = false,
+    val folders: Int = 0,
+)
+
+/** What is kept on the phone, as one file. Times are the wall clock's, in milliseconds. */
+@Serializable
+internal data class CarBook(
+    val form: Int = 1,
+    /** Oldest first, at most [CarRecord.SESSIONS]. */
+    val sessions: List<CarSession> = emptyList(),
+    /** What a car app did with no car session open, latest last, at most [CarRecord.OUTSIDE]. */
+    val outside: List<CarEvent> = emptyList(),
+    val outsideDropped: Int = 0,
+    /** The last update Android put in place, and when the person first opened the app after it. */
+    val replacedAt: Long? = null,
+    val replacedTo: String? = null,
+    val openedAt: Long? = null,
+    /** The last moment the app was seen running during a car session. */
+    val alive: Long? = null,
+)
+
+/**
+ * The car record (P77): what happened between the phone and a car, kept on the phone across
+ * restarts of the app and shown in plain words in the Diagnostics export, so that after a
+ * drive where the car would not show the library the phone can say what it saw.
+ *
+ * Plain state, no Android: [CarLog] owns the file and the clocks' sources. Nothing
+ * identifying goes in: package names, kinds and reasons, counts and times, never a title, a
+ * name, an account or an address. Every text here is made in this class from those.
+ *
+ * `wall` is the wall clock (for the times shown); `since` is time since boot, sleep included
+ * (`elapsedRealtime`); `awake` is time the phone was awake (`uptimeMillis`). The two last
+ * tell a phone that slept from an app that was not let run (frozen) while the phone was awake.
+ */
+internal class CarRecord(
+    stored: CarBook?,
+    private val wall: () -> Long,
+    private val since: () -> Long,
+    private val awake: () -> Long,
+    private val silenceAfterMs: Long = SILENCE_MS,
+) {
+    var book: CarBook = stored ?: CarBook()
+        private set
+
+    private var processStartedSince: Long? = null
+    private var processStartedWall: Long? = null
+    private var cause: String? = null
+    private var sessionBeganSince: Long? = null
+    private var lastTick: Pair<Long, Long>? = null
+    private var aliveSaved = 0L
+    private val liveCarClients = HashMap<String, Int>()
+
+    init {
+        // A session left open by a process that stopped during it: the app did not see its end.
+        val last = book.sessions.lastOrNull()
+        if (last != null && last.ended == null) {
+            val end = maxOf(last.began, book.alive ?: last.began)
+            book = book.copy(sessions = book.sessions.dropLast(1) + last.copy(ended = end, unseen = true))
+        }
+    }
+
+    private val open: CarSession? get() = book.sessions.lastOrNull()?.takeIf { it.ended == null }
+
+    /** The process this record lives in started at `startedSince` (time since boot). */
+    fun processBegan(startedSince: Long): Boolean {
+        processStartedSince = startedSince
+        processStartedWall = wall() - (since() - startedSince).coerceAtLeast(0)
+        return false
+    }
+
+    /**
+     * Something asked for the app: the first to ask within [COLD_MS] of the process starting
+     * is what started it; one that asks later says the process was started by something else.
+     * Only the first counts.
+     */
+    fun cause(by: String): Boolean {
+        if (cause != null) return false
+        val started = processStartedSince ?: return false
+        val cold = since() - started < COLD_MS
+        cause = if (cold) by else "something else (not a car app, a media button or the person)"
+        add("the app's process started at ${clock(processStartedWall ?: wall())}, by $cause")
+        return true
+    }
+
+    /** Android Auto's answer, as [CarPresence] has it: in the car or not. */
+    fun car(connected: Boolean): Boolean {
+        val now = wall()
+        val current = open
+        if (connected) {
+            if (current != null) return false
+            sessionBeganSince = since()
+            lastTick = since() to awake()
+            val firsts = ArrayList<CarEvent>()
+            val running = processStartedSince?.let { since() - it }
+            firsts += CarEvent(now, "car session began" + (running?.let { "; the app's process had been running ${span(it)}" + (cause?.let { c -> ", started by $c" } ?: "") } ?: ""))
+            if (book.replacedAt != null && book.openedAt == null) {
+                firsts += CarEvent(now, "the app has not been opened since Android put ${book.replacedTo ?: "an update"} in place at ${clock(book.replacedAt!!)}")
+            }
+            val already = liveCarClients.filterValues { it > 0 }.keys.sorted()
+            if (already.isNotEmpty()) firsts += CarEvent(now, "already connected as it began: ${already.joinToString()}")
+            val session = CarSession(began = now, events = firsts, clientSeen = already.isNotEmpty())
+            book = book.copy(sessions = (book.sessions + session).takeLast(SESSIONS), alive = now)
+            return true
+        }
+        if (current == null) return false
+        silenceCheck(ending = true)
+        val after = open ?: return true
+        val ended = after.copy(ended = now, events = after.events + CarEvent(now, "car session ended after ${span(now - after.began)}"))
+        book = book.copy(sessions = book.sessions.dropLast(1) + ended, alive = now)
+        sessionBeganSince = null
+        lastTick = null
+        return true
+    }
+
+    /** A car app (or, during a session, any app) asked to connect to the player; `outcome` is
+     *  what it was told, in words ("let in", "refused: …"). */
+    fun client(pkg: String, outcome: String, car: Boolean, refused: Boolean): Boolean {
+        if (!car && !(refused || open != null)) return false
+        if (car && !refused) liveCarClients[pkg] = (liveCarClients[pkg] ?: 0) + 1
+        add("connection from $pkg: $outcome")
+        if (car && !refused) firstClient(pkg)
+        return true
+    }
+
+    /** A connected app has gone. */
+    fun clientGone(pkg: String, car: Boolean): Boolean {
+        if (car) liveCarClients[pkg]?.let { if (it <= 1) liveCarClients.remove(pkg) else liveCarClients[pkg] = it - 1 }
+        if (!car) return false
+        if (open == null) return false
+        add("$pkg disconnected")
+        return true
+    }
+
+    /** The library's top folder asked for, and answered at once with it. */
+    fun root(pkg: String, car: Boolean): Boolean {
+        if (!car && open == null) return false
+        add("the library's top folder asked for by $pkg: answered with it")
+        val current = open
+        if (current != null && !current.rootAsked) replaceOpen(current.copy(rootAsked = true))
+        if (car) firstClient(pkg)
+        return true
+    }
+
+    /** A folder's contents asked for and answered: `items` when answered with a list,
+     *  `error` (a kind, in words) when not. The first [FIRST_FOLDERS] of a session one by one. */
+    fun folder(pkg: String, kind: String, ms: Long, items: Int?, error: String?, car: Boolean): Boolean {
+        val current = open
+        if (current == null) {
+            if (!car || error == null) return false
+            add("folder $kind asked for by $pkg: an error ($error)")
+            return true
+        }
+        val answer = if (error != null) "an error ($error)" else "${items ?: 0} entries"
+        if (current.folders < FIRST_FOLDERS) {
+            add("folder $kind asked for by $pkg: answered with $answer in $ms ms", merge = false)
+        } else {
+            add(if (error != null) "later folders answered with an error ($error)" else "later folders answered (each not kept)")
+        }
+        open?.let { replaceOpen(it.copy(folders = it.folders + 1)) }
+        return true
+    }
+
+    /** An error said to a car app on its screen: its kind, in words. */
+    fun errorGiven(pkg: String, kind: String): Boolean {
+        add("error shown by $pkg: $kind")
+        return true
+    }
+
+    /** Android put a new version of the app in place. */
+    fun replaced(version: String): Boolean {
+        val now = wall()
+        book = book.copy(replacedAt = now, replacedTo = version, openedAt = null)
+        add("Android put $version in place (an update)")
+        return true
+    }
+
+    /** The person brought the app's screen up. */
+    fun opened(): Boolean {
+        if (book.replacedAt == null || book.openedAt != null) return false
+        val now = wall()
+        book = book.copy(openedAt = now)
+        add("the app opened by the person, the first time since the update")
+        return true
+    }
+
+    /**
+     * The beat, every few seconds while a session is open. Says whether to write the file:
+     * at once for something noted, and every [ALIVE_EVERY_MS] for the moment last seen alive.
+     */
+    fun tick(): Boolean {
+        if (open == null) return false
+        var changed = false
+        val nowSince = since()
+        val nowAwake = awake()
+        lastTick?.let { (beforeSince, beforeAwake) ->
+            val gap = nowSince - beforeSince
+            if (gap >= GAP_MS) {
+                val awakeFor = nowAwake - beforeAwake
+                add(
+                    if (awakeFor >= GAP_MS - TICK_SLACK_MS) "the app did not run for ${span(gap)} while the phone was awake (Android froze or held it back)"
+                    else "the phone slept for about ${span(gap - awakeFor)}",
+                )
+                changed = true
+            }
+        }
+        lastTick = nowSince to nowAwake
+        if (silenceCheck(ending = false)) changed = true
+        val now = wall()
+        book = book.copy(alive = now)
+        if (now - aliveSaved >= ALIVE_EVERY_MS) changed = true
+        if (changed) aliveSaved = now
+        return changed
+    }
+
+    /** The important line: in the car for [silenceAfterMs] and no car app has connected to
+     *  us or asked for the library. Seen at the beat, or as the session ends if the app was
+     *  not let run meanwhile. */
+    private fun silenceCheck(ending: Boolean): Boolean {
+        val current = open ?: return false
+        if (current.silenceNoted || current.clientSeen || current.rootAsked) return false
+        if (liveCarClients.values.any { it > 0 }) return false
+        val inFor = sessionBeganSince?.let { since() - it } ?: return false
+        if (inFor < silenceAfterMs && !ending) return false
+        val words = if (ending && inFor < silenceAfterMs) "the car session ended after ${span(inFor)} and no car app had connected to Nexus Music or asked for its library"
+        else "in the car for ${span(silenceAfterMs)} and no car app has connected to Nexus Music or asked for its library (seen ${span(inFor)} in)"
+        add(words)
+        open?.let { replaceOpen(it.copy(silenceNoted = true)) }
+        return true
+    }
+
+    private fun firstClient(pkg: String) {
+        val current = open ?: return
+        if (current.clientSeen) return
+        val inFor = wall() - current.began
+        add("first car app to connect or ask: $pkg, ${span(inFor)} into the session", merge = false)
+        open?.let { replaceOpen(it.copy(clientSeen = true)) }
+    }
+
+    private fun replaceOpen(session: CarSession) {
+        book = book.copy(sessions = book.sessions.dropLast(1) + session)
+    }
+
+    /** Adds `text` to the open session, or to the outside list; the same words again add to
+     *  the count of the line already there (unless `merge` is off). */
+    private fun add(text: String, merge: Boolean = true) {
+        val line = text.take(MOST_CHARS)
+        val now = wall()
+        val current = open
+        if (current != null) {
+            val index = if (merge) current.events.indexOfFirst { it.text == line } else -1
+            val events = current.events.toMutableList()
+            var dropped = current.dropped
+            if (index >= 0) {
+                val was = events[index]
+                events[index] = was.copy(count = was.count + 1, last = now)
+            } else if (events.size < EVENTS) {
+                events += CarEvent(now, line)
+            } else {
+                dropped++
+            }
+            replaceOpen(current.copy(events = events, dropped = dropped))
+        } else {
+            val events = book.outside.toMutableList()
+            val index = events.indexOfFirst { it.text == line }
+            var dropped = book.outsideDropped
+            if (index >= 0) {
+                val was = events.removeAt(index)
+                events += was.copy(count = was.count + 1, last = now)
+            } else {
+                events += CarEvent(now, line)
+                while (events.size > OUTSIDE) {
+                    events.removeAt(0)
+                    dropped++
+                }
+            }
+            book = book.copy(outside = events, outsideDropped = dropped)
+        }
+    }
+
+    companion object {
+        const val SESSIONS = 24
+        const val EVENTS = 40
+        const val OUTSIDE = 30
+        const val FIRST_FOLDERS = 8
+        const val MOST_CHARS = 200
+        const val SILENCE_MS = 30_000L
+        const val COLD_MS = 3_000L
+        const val TICK_MS = 10_000L
+        const val GAP_MS = 30_000L
+        private const val TICK_SLACK_MS = 5_000L
+        const val ALIVE_EVERY_MS = 30_000L
+
+        private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+
+        fun encode(book: CarBook): String = json.encodeToString(CarBook.serializer(), book)
+
+        /** What was kept, or null if there was nothing or it could not be read. */
+        fun decode(text: String?): CarBook? = if (text.isNullOrBlank()) null else runCatching { json.decodeFromString(CarBook.serializer(), text) }.getOrNull()
+
+        fun span(ms: Long): String {
+            val s = (ms.coerceAtLeast(0) + 500) / 1000
+            return when {
+                s < 60 -> "$s s"
+                s < 3600 -> "${s / 60} min ${s % 60} s"
+                else -> "${s / 3600} h ${(s % 3600) / 60} min"
+            }
+        }
+
+        private val TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+        private fun clock(ms: Long): String = TIME.format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
+
+        /**
+         * The section of the export, in plain words: the last update and whether the app has
+         * been opened since, then each car session newest first with what happened in it, then
+         * what car apps did outside a session.
+         */
+        fun section(book: CarBook, zone: ZoneId = ZoneId.systemDefault()): String = buildString {
+            val day = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss xxx").withZone(zone)
+            val time = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(zone)
+            fun at(ms: Long) = day.format(Instant.ofEpochMilli(ms))
+            fun t(ms: Long) = time.format(Instant.ofEpochMilli(ms))
+            appendLine("Car (kept on this phone, not sent; the phone's local time):")
+            if (book.replacedAt != null) {
+                append("  Last update: Android put ${book.replacedTo ?: "a new version"} in place ${at(book.replacedAt)}; ")
+                appendLine(if (book.openedAt != null) "opened by the person since: yes, ${at(book.openedAt)}" else "opened by the person since: not yet")
+            } else {
+                appendLine("  Last update: none seen since this record began")
+            }
+            if (book.sessions.isEmpty()) appendLine("  Car sessions: none seen yet (the app sees one only while it is running)")
+            else appendLine("  Car sessions: the last ${book.sessions.size}, newest first (at most $SESSIONS kept)")
+            for ((index, session) in book.sessions.withIndex().reversed()) {
+                append("  Session ${index + 1}: ${at(session.began)}")
+                when {
+                    session.ended == null -> append(", still open")
+                    session.unseen -> append(" to about ${t(session.ended)}: its end was not seen (the app's process stopped during it)")
+                    else -> append(" to ${t(session.ended)} (${span(session.ended - session.began)})")
+                }
+                appendLine()
+                append("    Car apps: ")
+                appendLine(
+                    when {
+                        session.clientSeen && session.rootAsked -> "connected, and asked for the library"
+                        session.clientSeen -> "connected, and did not ask for the library"
+                        session.rootAsked -> "asked for the library"
+                        else -> "NONE connected to Nexus Music or asked for its library"
+                    },
+                )
+                for (event in session.events) {
+                    append("    ").append(t(event.at)).append("  ").append(event.text)
+                    if (event.count > 1) append("  (${event.count} times, last ${t(event.last)})")
+                    appendLine()
+                }
+                if (session.dropped > 0) appendLine("    (${session.dropped} later lines not kept)")
+            }
+            if (book.outside.isNotEmpty() || book.outsideDropped > 0) {
+                appendLine("  Outside car sessions (latest last):")
+                if (book.outsideDropped > 0) appendLine("    (${book.outsideDropped} earlier lines not kept)")
+                for (event in book.outside) {
+                    append("    ").append(at(event.last)).append("  ").append(event.text)
+                    if (event.count > 1) append("  (${event.count} times since ${at(event.at)})")
+                    appendLine()
+                }
+            }
+        }.trimEnd()
+    }
+}

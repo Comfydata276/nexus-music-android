@@ -95,6 +95,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // For the car record (P77): what started the process, and whether the app has been
+        // opened since the last update.
+        graph.carLog.cause("the person opening the app")
+        graph.carLog.opened()
         // On screen: downloads waiting may now be carried on the way Android allows only an
         // app on screen to ask for (see DownloadKeeper).
         org.medianexus.music.downloads.DownloadKeeper.visible = true

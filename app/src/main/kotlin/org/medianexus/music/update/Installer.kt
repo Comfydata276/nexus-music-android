@@ -166,6 +166,8 @@ class Replaced : BroadcastReceiver() {
         val pending = goAsync()
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ pending.finish() }, Updater.CAME_BACK_MS + 2_000)
         context.graph.diagnostics.note("Update: Android put ${org.medianexus.music.BuildConfig.VERSION_NAME} in place", now = true)
+        context.graph.carLog.cause("Android putting an update in place")
+        context.graph.carLog.replaced(org.medianexus.music.BuildConfig.VERSION_NAME)
         context.graph.updates?.replaced()
         // (A debug build can be told to try opening itself here, to find out whether Android
         // lets it: update/DebugUpdates.kt. A release build never does.)

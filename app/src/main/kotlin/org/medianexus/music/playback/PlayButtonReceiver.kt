@@ -58,6 +58,7 @@ class PlayButtonReceiver : MediaButtonReceiver() {
             else org.medianexus.music.nexus.DiagnosticNote.MEDIA_BUTTON_EMPTY,
         )
         context.graph.diagnostics.note("a media button with the player not running: ${if (worth) "starting it" else "nothing to resume, so not started"}", now = true)
+        context.graph.carLog.cause("a media button")
         if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusPlayback", "play button with the app not running: ${if (worth) "starting the player" else "nothing to resume, not started"}")
         return worth
     }
