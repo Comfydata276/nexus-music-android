@@ -2359,20 +2359,13 @@ impl Phone {
                 self.device.press_on_host_player(Some(capture), None, press, nonce, turn),
             // A row, a seek, a queue edit: core quotes the captured view's version for each.
             ScreenAction::Transport(press) => self.device.press_on_player(Some(capture), press, nonce, turn),
-            // Adding songs takes no view in core, so the bridge still checks the paint is current.
-            ScreenAction::QueueSongs { songs, next } => {
-                let current = self.device.view(turn.now_ms, turn.authorized).is_some_and(|fresh|
-                    capture.peer == fresh.peer && !fresh.stale
-                        && capture.against.queue_number == fresh.against.queue_number
-                        && capture.against.at.generation == fresh.against.at.generation);
-                if !current {
-                    return self.refuse_here(words::STEERING_VIEW_CHANGED);
-                }
-                match self.device.add(&songs, next, nonce, turn) {
-                    Some(effects) => effects,
-                    None => self.refuse_here(words::STEERING_VIEW_CHANGED),
-                }
-            }
+            // P74 item 4b: an add goes to core as Windows' does (`link_host_add`); core decides,
+            // and its one refusal is its own words. (Core's add quotes no view: an add does not
+            // depend on the song playing. The host it is for was checked above.)
+            ScreenAction::QueueSongs { songs, next } => match self.device.add(&songs, next, nonce, turn) {
+                Some(effects) => effects,
+                None => self.refuse_here(words::NOT_HERE),
+            },
             ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere => self.refuse_here(words::STEERING_VIEW_CHANGED),
         }
     }

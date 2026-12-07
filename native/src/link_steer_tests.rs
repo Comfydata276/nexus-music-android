@@ -2630,3 +2630,125 @@ fn a_take_here_that_runs_out_is_a_take_end_until_this_phone_plays() {
     assert!(new_queue.effects.iter().any(|effect| effect.get("plays_here") == Some(&json!(true))),
         "a new queue playing is a start too (as Windows)");
 }
+
+/// P74 item 4b: Den has just carried out a Pause pressed on the PC itself (told by its exact
+/// reply, a newer version, its Full stale), and the surface still shows the Full painted a moment
+/// before. Gives (device, painted view, time).
+fn p74_paused_from_the_pc(rig: &mut Rig) -> (u64, u64, u64) {
+    let opened = den_hosts(rig, 200);
+    let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    rig.dispatch(PeerKind::Answer, full.nonce, full.number, measured(&p74_den(rig, 1, true, Some(61.0)), p74_facts(102, 1, "playing")));
+    let painted = rig.turn(1_100, Event::Ingress, stopped(), &no_command, &|| None);
+    let view = painted.snapshot["remote"]["handle"].as_u64().expect("a Full painted");
+    let device = rig.den.device.get();
+    let pause = rig.turn(1_200, host_press(device, view, json!({"play": false})), stopped(), &no_command, &|| None);
+    let mut queue: VecDeque<ToPeer> = sends(&pause).collect();
+    let mut at = 1_300;
+    let mut done = false;
+    while let Some(frame) = queue.pop_front() {
+        match LiveAsk::read(&frame.payload) {
+            Some((LiveAsk::Do { .. }, _)) => {
+                rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, exact_reply(&p74_den(rig, 2, false, None)));
+                done = true;
+                break;
+            }
+            Some((LiveAsk::Look(_), _)) => rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                measured(&p74_den(rig, 1, true, Some(61.3)), p74_facts(102, 2, "playing"))),
+            _ => continue,
+        }
+        let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+        queue.extend(sends(&out));
+        at += 50;
+    }
+    assert!(done, "the Pause was carried out");
+    let carried = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(carried.snapshot["remote"]["view"]["stale"], true, "Den's Full is stale: {}", carried.snapshot["remote"]);
+    (device, view, at + 50)
+}
+
+fn p74_add(device: u64, view: u64, songs: &[&str], next: bool) -> Event {
+    Event::HostControl { list: None, summary: None, device: Some(device), view: Some(view),
+        action: ScreenAction::QueueSongs { songs: songs.iter().map(|song| (*song).into()).collect(), next } }
+}
+
+/// Every add frame among `outs`: (to, nonce, ids, next, the version it quotes).
+fn p74_adds(outs: &[&Output]) -> Vec<(PlaceId, Nonce, Vec<String>, bool, Against)> {
+    outs.iter().flat_map(|out| sends(out).collect::<Vec<_>>()).filter_map(|frame| match LiveAsk::read(&frame.payload) {
+        Some((LiveAsk::Do { command: Command::Add { ids, next }, against }, _)) => Some((frame.to, frame.nonce, ids, next, against)),
+        _ => None,
+    }).collect()
+}
+
+/// P74 item 4b: "Add to queue" on the followed player is handed to core with what the surface
+/// painted, and core decides; the bridge does not refuse it because the paint is older. The
+/// ordinary case: an add made a moment after a Pause pressed on the PC. It goes to Den (the host
+/// whose queue was shown), once: answered, nothing sends it again; never to this phone's player
+/// (`no_command` would panic).
+#[test]
+fn an_add_on_an_older_paint_of_the_same_host_goes_to_core() {
+    let mut rig = Rig::new(Some(7));
+    let (device, view, at) = p74_paused_from_the_pc(&mut rig);
+    let add = rig.turn(at, p74_add(device, view, &["willow"], false), stopped(), &no_command, &|| None);
+    assert!(add.effects.iter().all(|effect| effect["say"] != words::STEERING_VIEW_CHANGED), "{:?}", add.effects);
+    let later = rig.turn(at + 50, Event::Tick, stopped(), &no_command, &|| None);
+    let adds = p74_adds(&[&add, &later]);
+    assert_eq!(adds.len(), 1, "one add frame: {adds:?}");
+    let (to, nonce, ids, next, _) = adds[0].clone();
+    assert_eq!((to, ids.as_slice(), next), (rig.den.place, ["willow".to_string()].as_slice(), false), "the add goes to Den");
+    let number = sends(&add).chain(sends(&later)).find(|frame| frame.nonce == nonce).and_then(|frame| frame.number);
+    rig.dispatch(PeerKind::Answer, nonce, number, exact_reply(&p74_den(&rig, 3, false, None)));
+    let mut outs = vec![rig.turn(at + 100, Event::Ingress, stopped(), &no_command, &|| None)];
+    // (Twenty seconds of turns: past any wait core keeps for an answer. The rig has nonces
+    // for about forty turns in all.)
+    for step in 1..=10 {
+        outs.push(rig.turn(at + 100 + step * 2_000, Event::Tick, stopped(), &no_command, &|| None));
+    }
+    let again = p74_adds(&outs.iter().collect::<Vec<_>>());
+    assert!(again.is_empty(), "applied once: the answered add is never sent again: {again:?}");
+}
+
+/// P74 item 4b: "Play next" a moment after the Pause goes to Den as an add with `next` and no
+/// place in it, quoting Den's latest version (the Pause's, generation 2), not the older painted
+/// one (generation 1). Den places it after the song it is on when it carries it out (Windows'
+/// `queue_up`: the cursor + 1 at that moment); had Den moved on again, its own guard refuses the
+/// add (`Why::Changed`) rather than putting it anywhere else, and core says so.
+#[test]
+fn play_next_on_an_older_paint_quotes_the_hosts_latest_version_and_no_place() {
+    let mut rig = Rig::new(Some(7));
+    let (device, view, at) = p74_paused_from_the_pc(&mut rig);
+    let add = rig.turn(at, p74_add(device, view, &["willow", "aster"], true), stopped(), &no_command, &|| None);
+    let later = rig.turn(at + 50, Event::Tick, stopped(), &no_command, &|| None);
+    let adds = p74_adds(&[&add, &later]);
+    assert_eq!(adds.len(), 1, "{adds:?}");
+    let (to, _, ids, next, against) = adds[0].clone();
+    assert_eq!(to, rig.den.place);
+    assert_eq!(ids, vec!["willow".to_string(), "aster".to_string()]);
+    assert!(next, "Play next stays Play next");
+    assert_eq!(against.at.generation, 2, "quotes Den's version after the Pause, not the painted one: {against:?}");
+    assert_eq!(against.queue_number, 9);
+}
+
+/// P74 item 4b: the host changed between the paint and the press (Annex took the music): the add
+/// aimed at Den's painted queue is refused in core's words, and nothing is added anywhere: no add
+/// frame to Den or Annex, and this phone's player is asked nothing (`no_command` would panic).
+#[test]
+fn an_add_aimed_at_a_host_that_is_no_longer_the_host_adds_nothing_anywhere() {
+    use nexus_core::link::host::Heard;
+
+    let mut rig = Rig::new(Some(7));
+    let (device, view, at) = p74_paused_from_the_pc(&mut rig);
+    let annex = annex_joins(&rig);
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: LINE,
+        word: line::Word { n: 2, device: Some(annex), act: Act::new(78), away: false, car: false, seen: 0 },
+    }));
+    let add = rig.turn(at, p74_add(device, view, &["willow"], true), stopped(), &no_command, &|| None);
+    assert_eq!(add.snapshot["host"]["shown"]["there"]["device"], annex.get(), "Annex is the host now");
+    assert!(add.effects.iter().any(|effect| effect["say"] == words::STEERING_VIEW_CHANGED), "{:?}", add.effects);
+    let mut outs = vec![add];
+    for step in 1..=10 {
+        outs.push(rig.turn(at + step * 500, Event::Tick, stopped(), &no_command, &|| None));
+    }
+    let adds = p74_adds(&outs.iter().collect::<Vec<_>>());
+    assert!(adds.is_empty(), "nothing added anywhere: {adds:?}");
+}
