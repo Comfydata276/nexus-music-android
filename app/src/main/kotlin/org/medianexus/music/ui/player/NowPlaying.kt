@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -526,8 +527,18 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
     // go, until that player says better; the bar draws what the bridge gives, and never this
     // phone's own player while following (second closing round).
     val clock = remember { ShownClock() }.read(remote, following = aim !is PlayerAim.Here, localPosition, localDuration, localEntry)
+    // Let go here while following: where it was let go until the bridge has taken the press
+    // (waited for only while one is out).
+    val letGo = remember((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row) { SeekLetGo() }
+    val link = LocalUi.current.graph.phoneLink
+    val waiting = letGo.waiting
+    if (link != null && waiting != null) {
+        // (With the window's lifecycle, as every flow here: never a wait that outlives it.)
+        val upTo by link.taken.collectAsStateWithLifecycle()
+        SideEffect { letGo.taken(upTo) }
+    }
     // (P74 R10: a new song whose Full has not come: at 0:00, its length not yet known.)
-    val position = if (atStart) 0L else clock.positionMs
+    val position = if (atStart) 0L else if (aim is PlayerAim.Here) clock.positionMs else letGo.shown(clock.positionMs)
     val duration = if (atStart) 0L else clock.durationMs
     val entry = clock.entry
     key((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row, remote?.queueNumber, entry) {
@@ -553,6 +564,7 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
                         if (shownDuration > 0 || held) {
                             val positionMs = (it * shownDuration).toLong()
                             player.seek(positionMs, aim.player)
+                            if (aim.player !is PlayerAim.Here && link != null) letGo.letGo(positionMs, link.lastAsked)
                         }
                     }
                 },
@@ -574,6 +586,37 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
             }
         }
     }
+}
+
+/**
+ * A seek let go here on a player this phone follows: the bar stands where it was let go from the
+ * release until the bridge has taken the press (its turn, [org.medianexus.music.nexus.PhoneLink.taken]),
+ * and from then is the bridge's: its hold (R8), or, a seek refused, where the player is. Without it the
+ * bar showed the snapshot from before the press, the old place, for the frames between (the walk
+ * rig, 7 Dec, second closing round). No clock of its own.
+ */
+@androidx.compose.runtime.Stable
+internal class SeekLetGo {
+    private var place by mutableStateOf<Long?>(null)
+    /** The press's turn while the bridge has not taken it. */
+    var waiting by mutableStateOf<Long?>(null)
+        private set
+
+    /** Let go at `at`, the press being turn `press` ([org.medianexus.music.nexus.PhoneLink.lastAsked]). */
+    fun letGo(at: Long, press: Long) {
+        place = at
+        waiting = press
+    }
+
+    /** The bridge has taken its turns up to `upTo`: from the press's on, the bar is the bridge's. */
+    fun taken(upTo: Long) {
+        if (waiting?.let { upTo >= it } != true) return
+        place = null
+        waiting = null
+    }
+
+    /** What the bar shows: where it was let go while the press is out, else `bridge`'s position. */
+    fun shown(bridge: Long): Long = place ?: bridge
 }
 
 /** A player surface's clock: position, length and entry. */

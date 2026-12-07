@@ -364,6 +364,15 @@ class HostScreensTest {
         val seek = rail.config.getOrNull(SemanticsActions.SetProgress)?.action
         assertNotNull("a held seek reaches the transport like a Play press does", seek)
         assertTrue(seek!!.invoke(0.5f))
+        // The press writes the bar's own state (SeekLetGo, second closing round), which asks for a
+        // frame, and the bar waits for the app's link to take the press on the link's own thread.
+        // Ended with that frame asked for and not drawn, Robolectric's reset dropped it and no
+        // later window in this class drew another frame (state no person can reach: the app's
+        // main looper always runs). So the frame is drawn, then the bar is taken off the window,
+        // which ends its wait, and that frame drawn too.
+        frames()
+        activity.setContent {}
+        frames()
     }
 
     @Test

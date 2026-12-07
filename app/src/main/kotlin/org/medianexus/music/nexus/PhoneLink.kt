@@ -178,7 +178,10 @@ internal class PhoneLink(
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
         val then: Owner? = null,
-    )
+    ) {
+        /** Its place in the mailbox, given as it goes in ([mail]): see [taken]. */
+        var number = 0L
+    }
 
     /** The Nexus person whose device the bridge drives; null signed out. */
     private class Owner(val person: String?)
@@ -228,6 +231,16 @@ internal class PhoneLink(
     private val random by lazy { SecureRandom() }
     private val detaching = AtomicReference<Turn?>()
     private val shown = MutableStateFlow<Snapshot?>(null)
+
+    /** The number of the last turn asked for, and of the last one taken (its snapshot shown, or
+     *  dropped): P74 second closing round, a seek let go here is shown where it was let go until
+     *  the turn that carries it has been taken. */
+    val lastAsked: Long get() = synchronized(numbering) { lastNumber }
+    private val numbering = Any()
+    private var lastNumber = 0L
+    private val takenTurn = MutableStateFlow(0L)
+    val taken = takenTurn.asStateFlow()
+
     val state = shown.asStateFlow()
     private val fallbacks = MutableStateFlow(0L)
     val takeoverFallbacks = fallbacks.asStateFlow()
@@ -266,6 +279,7 @@ internal class PhoneLink(
                         stamp.mark.previous = stamp.previous
                         rollback(stamp.mark)
                     }
+                    takenTurn.value = turn.number
                     continue
                 }
                 turn.stamp?.let { stamp ->
@@ -277,7 +291,10 @@ internal class PhoneLink(
                     }
                 }
                 timer?.cancel()
-                if (turn.event == TICK && !showing() && !playerTurns()) continue
+                if (turn.event == TICK && !showing() && !playerTurns()) {
+                    takenTurn.value = turn.number
+                    continue
+                }
                 val line = authority?.line
                 val epoch = synchronized(room) { roomEpoch }
                 val next = try {
@@ -295,6 +312,7 @@ internal class PhoneLink(
                     failed(current, line)
                     null
                 } finally {
+                    takenTurn.value = turn.number
                     turn.takeHint?.let(::clearTakeHint)
                     drained(epoch)
                     // (The retired account's turn is over: the next one is the next account's.)
@@ -306,7 +324,7 @@ internal class PhoneLink(
                     val wait = backstop.wait(next, drivenAt, clock())
                     timer = launch {
                         delay(wait.coerceAtLeast(1))
-                        mailbox.send(Turn(TICK, door = current))
+                        mail(Turn(TICK, door = current))
                     }
                 } else backstop.clear()
             }
@@ -314,8 +332,15 @@ internal class PhoneLink(
     }
 
     private fun enqueue(turn: Turn): Boolean {
-        if (mailbox.trySend(turn).isFailure) return false
+        if (!mail(turn)) return false
         return worker.isActive
+    }
+
+    /** Into the mailbox, numbered in the order it goes in, so the turns are taken in their
+     *  numbers' order and [taken] only rises. */
+    private fun mail(turn: Turn): Boolean = synchronized(numbering) {
+        turn.number = lastNumber + 1
+        mailbox.trySend(turn).isSuccess.also { sent -> if (sent) lastNumber = turn.number }
     }
 
     private fun ready() = wanted() && authority != null
@@ -1238,7 +1263,7 @@ internal class PhoneLink(
                     } catch (_: Exception) {
                         false
                     }
-                    mailbox.send(Turn(
+                    mail(Turn(
                         effect("mark_finished") { put("mark", handle); put("written", kept) },
                         door = door, stamp = WrittenMark(handle, mark, previous),
                     ))
@@ -1357,7 +1382,7 @@ internal class PhoneLink(
                     false
                 }
             }
-            mailbox.send(Turn(effect(kind) {
+            mail(Turn(effect(kind) {
                 put("work", handle)
                 put("found", buildJsonArray { songs.keys.forEach { add(JsonPrimitive(it)) } })
             }, songs, door, lookupFinished = true, list = known))

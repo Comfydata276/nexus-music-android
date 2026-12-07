@@ -1779,7 +1779,11 @@ impl Phone {
             let (peer, against) = (view.peer, view.against);
             let mut position_ms = (view.player.position(now_ms) * 1000.0) as u64;
             if let Some(hold) = seek_hold.filter(|hold| hold.peer == peer) {
-                let playing = if summary_on_full { summary_playing } else { view.player.playing };
+                // (Running on only while the player sounds: a PC answers a seek "buffering" and
+                // stands there until the stream is in; run on meanwhile, the bar would jump back
+                // to where it is when it next says. Second closing round.)
+                let sounding = sound.is_none_or(|sample| sample.status == SoundStatus::Playing);
+                let playing = sounding && if summary_on_full { summary_playing } else { view.player.playing };
                 position_ms = hold.to_ms + if playing { now_ms.saturating_sub(hold.at_ms) } else { 0 };
                 let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
                 position_ms = position_ms.min(duration);
