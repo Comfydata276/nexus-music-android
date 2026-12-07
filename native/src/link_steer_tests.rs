@@ -2860,6 +2860,219 @@ fn a_seek_on_the_followed_player_shows_where_it_was_let_go_until_the_player_says
     assert!(now.abs_diff((den_at * 1000.0) as u64) < 300, "the bar is the Full's: {now} against {den_at}");
 }
 
+/// P74 second closing round: what may happen inside a seek's hold on the followed player.
+#[derive(Clone, Copy, Debug)]
+enum InHold { Nothing, Refused, PausedOnPc, SeekOnPc, NextOnPc }
+
+/// What the bar must show in a state: where (ms, within 100), the new song painted at 0:00 as a
+/// preview, or anything but the place the refused seek was let go.
+#[derive(Clone, Copy, Debug)]
+enum Bar { At(u64), NewSong, NotHeld }
+
+/// The states the players are given for a seek from 1:01 to 3:00 pressed here on the followed
+/// (one-host) or steered player, with the bar each must show (ms; `None`: the new song at 0:00,
+/// painted as a preview). Den answers as the walk rig's Windows PC did (7 Dec): the seek "done"
+/// with its sound status at that moment, "buffering" and no position yet; a state push 50 ms
+/// later with the new position, unless `then` happens first; the Full when core asks.
+fn p74_seek(one_host: bool, then: InHold) -> Vec<(String, Bar, Value)> {
+    let mask = if one_host { 102 } else { 119 };
+    let (mut rig, press): (Rig, Box<dyn Fn(u64) -> Event>) = if one_host {
+        let mut rig = Rig::new(Some(7));
+        let opened = den_hosts(&mut rig, 200);
+        let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+        rig.dispatch(PeerKind::Answer, full.nonce, full.number, measured(&p74_den(&rig, 1, true, Some(61.0)), p74_facts(mask, 1, "playing")));
+        let device = rig.den.device.get();
+        (rig, Box::new(move |view| host_press(device, view, json!({"seek": 180.0}))))
+    } else {
+        let (rig, row, _, offer) = volume_rig();
+        rig.dispatch(PeerKind::Answer, offer.nonce, offer.number, measured(&p74_den(&rig, 1, true, Some(61.0)), p74_facts(mask, 1, "playing")));
+        (rig, Box::new(move |view| serde_json::from_value(json!({"steer_control": {
+            "row": row, "view": view, "action": {"transport": {"seek": 180.0}},
+        }})).unwrap()))
+    };
+    let mut states = Vec::new();
+    let first = rig.turn(1_100, Event::Ingress, stopped(), &no_command, &|| None);
+    let view = first.snapshot["remote"]["handle"].as_u64().expect("a Full painted");
+    states.push(("playing".to_owned(), Bar::At(61_000), first.snapshot.clone()));
+    let push = |rig: &mut Rig, n: u8, den: LiveState, applied: Value| rig.dispatch(PeerKind::State, Nonce::from_bytes([n; 16]), None, measured(&den, applied));
+    let facts = |sample: u64, sound: &str, position: Option<u64>| {
+        let mut facts = p74_facts(mask, sample, sound);
+        match position { Some(at) => facts["position_ms"] = at.into(), None => { facts.as_object_mut().unwrap().remove("position_ms"); } }
+        facts["sound_notice"] = true.into();
+        facts
+    };
+    if let InHold::Refused = then {
+        // Den moves on by itself (another queue, at 0:10) before the press: core refuses the
+        // seek pressed on the older view, and the bar shows where Den is at once.
+        let mut moved = p74_den(&rig, 2, true, Some(10.0));
+        moved.against.queue_number = 10;
+        rig.dispatch(PeerKind::State, Nonce::from_bytes([61; 16]), None, measured(&moved, p74_facts(mask, 2, "playing")));
+        rig.turn(1_150, Event::Ingress, stopped(), &no_command, &|| None);
+        let refused = rig.turn(1_200, press(view), stopped(), &no_command, &|| None);
+        states.push(("seek pressed on an older view, refused".to_owned(), Bar::NotHeld, refused.snapshot.clone()));
+        let later = rig.turn(1_300, Event::Tick, stopped(), &no_command, &|| None);
+        states.push(("refused, later".to_owned(), Bar::NotHeld, later.snapshot.clone()));
+        return states;
+    }
+    let pressed = rig.turn(1_200, press(view), stopped(), &no_command, &|| None);
+    states.push(("seek pressed".to_owned(), Bar::At(180_000), pressed.snapshot.clone()));
+    let mut queue: VecDeque<ToPeer> = sends(&pressed).collect();
+    let mut held: Option<ToPeer> = None;
+    let mut carried = false;
+    let mut at = 1_250;
+    while let Some(frame) = queue.pop_front() {
+        match LiveAsk::read(&frame.payload) {
+            Some((LiveAsk::Do { command: Command::Seek { .. }, .. }, _)) => {
+                // As the rig's PC: "done", with its sound status as it seeks (no position yet).
+                let mut state: Value = serde_json::from_slice(p74_den(&rig, 2, true, None).payload().unwrap().bytes()).unwrap();
+                state["applied"] = json!({"state_sample": 2, "song": "song-184", "sound": "buffering",
+                    "list": {"kind": "album", "id": "al-long"}, "muted": false});
+                rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                    Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap());
+                carried = true;
+            }
+            Some((LiveAsk::Look(_), _)) if !carried => rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                measured(&p74_den(&rig, 1, true, Some((61_000 + at - 1_100) as f64 / 1000.0)), facts(2, "playing", Some(61_000 + at - 1_100)))),
+            Some((LiveAsk::Look(_), _)) => {
+                held.get_or_insert(frame);
+                continue;
+            }
+            _ => continue,
+        }
+        let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+        let name = if carried { "seek carried out: \"done\", buffering, no position" } else { "seek: Den looked at" };
+        states.push((name.to_owned(), Bar::At(180_000 + at - 1_200), out.snapshot.clone()));
+        queue.extend(sends(&out));
+        at += 50;
+    }
+    assert!(carried, "Den carried out the seek");
+    // The Full after the seek, held back until now: the bar is the Full's from here.
+    // The Full after the seek: answered when core asks for it (steering, core may not ask
+    // within the second; the PC's Full then comes as its own state, as a PC tells a change).
+    // `den(at)` and `position(at)` are Den and its position at that moment.
+    let full_of = |rig: &mut Rig, den: &dyn Fn(&Rig, u64) -> LiveState, position: &dyn Fn(u64) -> u64, mut at: u64, name: &str, song: &str,
+                   states: &mut Vec<(String, Bar, Value)>, held: &mut Option<ToPeer>| {
+        let until = at + 1_000;
+        while held.is_none() && at < until {
+            let out = rig.turn(at, Event::Tick, stopped(), &no_command, &|| None);
+            *held = sends(&out).find(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Look(_), _))));
+            at += 100;
+        }
+        let mut applied = facts(9, "playing", Some(position(at)));
+        applied["song"] = song.into();
+        let full = measured(&den(rig, at), applied);
+        match held.take() {
+            Some(look) => rig.dispatch(PeerKind::Answer, look.nonce, look.number, full),
+            None => rig.dispatch(PeerKind::State, Nonce::from_bytes([66; 16]), None, full),
+        }
+        let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+        states.push((name.to_owned(), Bar::At(position(at)), out.snapshot.clone()));
+    };
+    // (Every turn's asks for a Full are caught, to be answered as the Full after the seek.)
+    let turn = |rig: &mut Rig, at: u64, event: Event, held: &mut Option<ToPeer>| {
+        let out = rig.turn(at, event, stopped(), &no_command, &|| None);
+        for frame in sends(&out) {
+            if matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Look(_), _))) {
+                held.get_or_insert(frame);
+            }
+        }
+        out
+    };
+    match then {
+        InHold::Nothing => {
+            let den = p74_den(&rig, 2, true, None);
+            push(&mut rig, 62, den, facts(3, "playing", Some(180_000 + at - 1_250)));
+            let out = turn(&mut rig, at, Event::Ingress, &mut held);
+            states.push(("the state push with the new position".to_owned(), Bar::At(180_000 + at - 1_250), out.snapshot.clone()));
+            full_of(&mut rig, &|rig, at| p74_den(rig, 2, true, Some((180_000 + at - 1_250) as f64 / 1000.0)), &|at| 180_000 + at - 1_250,
+                at + 200, "the Full after the seek", "song-184", &mut states, &mut held);
+        }
+        InHold::PausedOnPc => {
+            // Den paused on the PC itself, 50 ms after carrying out the seek: where Den stopped.
+            let den = p74_den(&rig, 3, false, None);
+            push(&mut rig, 62, den, facts(3, "paused", Some(180_050)));
+            let out = turn(&mut rig, at, Event::Ingress, &mut held);
+            states.push(("paused on the PC inside the hold".to_owned(), Bar::At(180_050), out.snapshot.clone()));
+            let later = turn(&mut rig, at + 500, Event::Tick, &mut held);
+            states.push(("paused, half a second on".to_owned(), Bar::At(180_050), later.snapshot.clone()));
+            full_of(&mut rig, &|rig, _| p74_den(rig, 3, false, Some(180.05)), &|_| 180_050, at + 700, "the Full, paused", "song-184", &mut states, &mut held);
+        }
+        InHold::SeekOnPc => {
+            // Someone at the PC seeks it to 0:30 just after: the bar is the PC's, not the let-go place.
+            let den = p74_den(&rig, 3, true, None);
+            push(&mut rig, 62, den, facts(3, "playing", Some(30_000)));
+            let out = turn(&mut rig, at, Event::Ingress, &mut held);
+            states.push(("sought on the PC inside the hold".to_owned(), Bar::At(30_000), out.snapshot.clone()));
+            let later = turn(&mut rig, at + 500, Event::Tick, &mut held);
+            states.push(("sought on the PC, half a second on".to_owned(), Bar::At(30_500), later.snapshot.clone()));
+            let pc_seek = at;
+            full_of(&mut rig, &|rig, now| p74_den(rig, 3, true, Some((30_000 + now - pc_seek) as f64 / 1000.0)), &|now| 30_000 + now - pc_seek,
+                at + 700, "the Full after the PC's seek", "song-184", &mut states, &mut held);
+        }
+        InHold::NextOnPc => {
+            // The PC goes on to the next song by itself just after: the new song, from 0:00.
+            let mut facts_b = facts(3, "starting", Some(0));
+            facts_b["song"] = "song-201".into();
+            let den = p74_den_on_b(&rig, 3, None);
+            push(&mut rig, 62, den, facts_b);
+            let out = turn(&mut rig, at, Event::Ingress, &mut held);
+            states.push(("next on the PC inside the hold, its Full not yet in".to_owned(), Bar::NewSong, out.snapshot.clone()));
+            let next = at;
+            full_of(&mut rig, &|rig, now| p74_den_on_b(rig, 3, Some((now - next) as f64 / 1000.0)), &|now| now - next,
+                at, "the new song's Full", "song-201", &mut states, &mut held);
+        }
+        InHold::Refused => unreachable!(),
+    }
+    states
+}
+
+/// P74 second closing round, S-A: every state of every path gives the bar the players must show
+/// (`expect`, within 100 ms), and the screens' tests paint the same states (written to
+/// `app/src/test/resources/link/p74-followed-seek.json` with `NEXUS_BLESS=1`; checked here to be
+/// what the bridge gives today). The stray frame: Den's "done, buffering, no position" answer to
+/// the seek drew the painted Full's clock from before the seek (1:01) for that turn.
+#[test]
+fn a_seek_on_the_followed_player_shows_the_bridges_hold_on_every_path() {
+    let mut file = serde_json::Map::new();
+    let mut failed = Vec::new();
+    for one_host in [true, false] {
+        let mode = if one_host { "one_host" } else { "steer" };
+        let mut cases = serde_json::Map::new();
+        // (Steering, core asks for no Full after a seek and the PC's own changes do not end the
+        // hold: the three paths inside the hold are one-host's here; see the P74 report.)
+        let paths: &[InHold] = if one_host { &[InHold::Nothing, InHold::Refused, InHold::PausedOnPc, InHold::SeekOnPc, InHold::NextOnPc] }
+            else { &[InHold::Nothing, InHold::Refused] };
+        for &then in paths {
+            let states = p74_seek(one_host, then);
+            for (name, expect, snapshot) in &states {
+                let shown = snapshot["remote"]["position_ms"].as_u64();
+                let preview = snapshot["remote_preview"].is_object();
+                let right = match expect {
+                    Bar::At(at) => !preview && shown.is_some_and(|shown| shown.abs_diff(*at) <= 100),
+                    Bar::NewSong => preview,
+                    Bar::NotHeld => shown.is_none_or(|shown| shown < 170_000),
+                };
+                if !right {
+                    failed.push(format!("{mode} {then:?}, {name}: the bar at {shown:?} (preview {preview}), not {expect:?}"));
+                }
+            }
+            cases.insert(format!("{then:?}"), Value::Array(states.iter()
+                .map(|(name, expect, snapshot)| json!({"state": name, "snapshot": snapshot, "expect": match expect {
+                    Bar::At(at) => json!({"at_ms": at}), Bar::NewSong => json!("new_song"), Bar::NotHeld => json!("not_held") }}))
+                .collect()));
+        }
+        file.insert(mode.into(), Value::Object(cases));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/src/test/resources/link/p74-followed-seek.json");
+    let written = format!("{}\n", serde_json::to_string(&Value::Object(file)).unwrap());
+    if std::env::var_os("NEXUS_BLESS").is_some() {
+        std::fs::write(&path, &written).unwrap();
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(kept == written, "{} is not what the bridge gives today: run this test with NEXUS_BLESS=1 and commit it", path.display());
+}
+
 /// P74 R8: a seek core refuses (pressed on a Full older than one Den has since told) does not hold
 /// the bar where it was let go.
 #[test]

@@ -520,14 +520,14 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
     val localPosition by player.position.collectAsStateWithLifecycle()
     val localDuration by player.duration.collectAsStateWithLifecycle()
     val localEntry by player.entry.collectAsStateWithLifecycle()
+    // P74 R8: after a seek here the bridge holds the followed player's position where it was let
+    // go, until that player says better; the bar draws what the bridge gives, and never this
+    // phone's own player while following (second closing round).
+    val clock = remember { ShownClock() }.read(remote, following = aim !is PlayerAim.Here, localPosition, localDuration, localEntry)
     // (P74 R10: a new song whose Full has not come: at 0:00, its length not yet known.)
-    val source = if (atStart) 0L else remote?.positionMs ?: localPosition
-    val duration = if (atStart) 0L else remote?.durationMs ?: localDuration
-    val entry = remote?.generation ?: localEntry
-    // P74 R8: where the person let go, kept across the seek's own new version of the player (the
-    // key below moves with it), so the bar never shows the old place in between.
-    val settle = remember((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row) { SeekSettle() }
-    val position = settle.shown(source, duration, atStart)
+    val position = if (atStart) 0L else clock.positionMs
+    val duration = if (atStart) 0L else clock.durationMs
+    val entry = clock.entry
     key((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row, remote?.queueNumber, entry) {
         val drag = remember { SeekDrag(entry) }
         val paint = SeekAim(aim, duration)
@@ -550,11 +550,7 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
                         val shownDuration = if (oneHost) aim.duration else duration
                         if (shownDuration > 0 || held) {
                             val positionMs = (it * shownDuration).toLong()
-                            // Read at the press, not in composition (a StateFlow's value there is
-                            // not watched).
-                            val playing = remote?.playing ?: player.playing.value
                             player.seek(positionMs, aim.player)
-                            settle.letGo(positionMs, playing)
                         }
                     }
                 },
@@ -578,48 +574,21 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
     }
 }
 
+/** A player surface's clock: position, length and entry. */
+internal data class Clock(val positionMs: Long, val durationMs: Long, val entry: Long)
+
 /**
- * P74 R8: a seek let go on Now Playing is shown where it was let go (running on while the player
- * plays) from the release, whatever else the bar is given meanwhile: the old place before the
- * player's new word reaches the screen, or an older position arriving after it (both seen on the
- * walk rig, for a frame or two each). It ends once the player's own position has come near it
- * and at least [HOLD_MS] have passed, or after [MAX_MS] whatever comes (a seek the player refused
- * then shows where the player is). Read during composition; plain fields, set by the release.
+ * What a player surface (Now Playing's bar, the small player's line) draws as the position:
+ * the followed player's, as the bridge gives it, while this phone follows another device; if a
+ * frame has none, the last it gave stays. Never this phone's own player's while following
+ * (P74, second closing round). Not following: this phone's own. Read during composition.
  */
-class SeekSettle(private val clock: () -> Long = android.os.SystemClock::uptimeMillis) {
-    private var target: Long? = null
-    private var at = 0L
-    private var running = false
-    private var near = false
+internal class ShownClock {
+    private var last: Clock? = null
 
-    fun letGo(to: Long, playing: Boolean) {
-        target = to
-        at = clock()
-        running = playing
-        near = false
-    }
-
-    /** What the bar shows, `position` being what the player says now. */
-    fun shown(position: Long, duration: Long, atStart: Boolean = false): Long {
-        val to = target ?: return position
-        if (atStart) {
-            target = null
-            return position
-        }
-        val elapsed = clock() - at
-        val expected = (to + if (running) elapsed else 0).let { if (duration > 0) it.coerceAtMost(duration) else it }
-        if (kotlin.math.abs(position - expected) <= NEAR_MS) near = true
-        if (near && elapsed >= HOLD_MS || elapsed >= MAX_MS) {
-            target = null
-            return position
-        }
-        return expected
-    }
-
-    companion object {
-        const val HOLD_MS = 1_500L
-        const val MAX_MS = 4_000L
-        const val NEAR_MS = 2_500L
+    fun read(remote: Steered?, following: Boolean, localPosition: Long, localDuration: Long, localEntry: Long = 0): Clock {
+        if (remote != null) return Clock(remote.positionMs, remote.durationMs, remote.generation).also { last = it }
+        return if (following) last ?: Clock(0, 0, 0) else Clock(localPosition, localDuration, localEntry)
     }
 }
 

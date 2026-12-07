@@ -1800,9 +1800,16 @@ impl Phone {
             // painted over it): the clock runs only while Playing, and the play button says what
             // the player means to do (Windows' `play_wanted`).
             if let Some(sample) = sound.filter(|_| (painted == Some((view.peer, view.against)) || summary_on_full) && sound_after_seek(painted)) {
-                let duration = view.player.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration));
-                let position = nexus_core::link::sound::position(sample, view.player.position(facts.heard_ms), duration, facts.heard_ms, now_ms);
-                envelope["position_ms"] = ((position.max(0.0) * 1000.0) as u64).into();
+                // While a seek here holds the bar, a status with no position (a PC answers the
+                // seek "buffering", before it can say where it is) leaves the bar where it was let
+                // go: the clock it would fall back on is the painted Full's, from before the seek
+                // (the stray frame of the R8 walk, second closing round).
+                let holding = seek_hold.is_some_and(|hold| hold.peer == view.peer);
+                if sample.position_ms.is_some() || !holding {
+                    let duration = view.player.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration));
+                    let position = nexus_core::link::sound::position(sample, view.player.position(facts.heard_ms), duration, facts.heard_ms, now_ms);
+                    envelope["position_ms"] = ((position.max(0.0) * 1000.0) as u64).into();
+                }
                 envelope["play_wanted"] = sample.status.play_wanted(view.player.playing).into();
                 envelope["sounding"] = (sample.status == SoundStatus::Playing).into();
             }

@@ -114,6 +114,11 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
     // Read only while drawing the line, so it moving redraws the line and nothing else.
     val position = player.position.collectAsStateWithLifecycle()
     val duration = player.duration.collectAsStateWithLifecycle()
+    // While following, the followed player's (the last the bridge gave if a frame has none),
+    // never this phone's own; a new song waiting for its Full at 0:00 (P74 second closing round).
+    val shownLocal = remote == null && !awaitingFull && aim is org.medianexus.music.playback.PlayerAim.Here
+    val lastFollowed = remember { ShownClock() }
+    val followed = lastFollowed.read(remote, following = true, 0, 0).takeUnless { awaitingFull && remote == null } ?: Clock(0, 0, 0)
     val colors = Theme.colors
     val res = androidx.compose.ui.platform.LocalResources.current
     val scope = rememberCoroutineScope()
@@ -131,8 +136,8 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
             .clip(shape)
             .background(colors.overlay)
             .progressLine(
-                if (remote == null && !awaitingFull) position else androidx.compose.runtime.rememberUpdatedState(remote?.positionMs ?: 0L),
-                if (remote == null && !awaitingFull) duration else androidx.compose.runtime.rememberUpdatedState(remote?.durationMs ?: 0L),
+                if (shownLocal) position else androidx.compose.runtime.rememberUpdatedState(followed.positionMs),
+                if (shownLocal) duration else androidx.compose.runtime.rememberUpdatedState(followed.durationMs),
                 colors.text, colors.track,
             )
             .pointerInput(Unit) {

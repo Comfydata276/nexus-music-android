@@ -95,6 +95,10 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val duration = player.duration.collectAsStateWithLifecycle()
     val res = androidx.compose.ui.platform.LocalResources.current
     val local = !follows
+    // Following: the followed player's (the last the bridge gave if a frame has none), never this
+    // phone's own; a new song waiting for its Full at 0:00 (P74 second closing round).
+    val lastFollowed = remember { ShownClock() }
+    val followed = lastFollowed.read(remote, following = true, 0, 0).takeUnless { preview != null } ?: Clock(0, 0, 0)
     val aim = paintedPlayer(ownQueue, host, snapshot, remote)
     // Each press (button, swipe, accessibility action) is aimed at what was painted when its
     // finger went down, or at that moment for an accessibility action (rule A).
@@ -116,8 +120,8 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         playEnabled = true,
         onPlayPause = { player.playPause(pressed.forPress(), wasPlaying = playing) },
         onDevices = { openDevices = true }.takeIf { link != null && host?.others == true },
-        position = if (local) position else rememberUpdatedState(remote?.positionMs ?: 0L),
-        duration = if (local) duration else rememberUpdatedState(remote?.durationMs ?: 0L),
+        position = if (local) position else rememberUpdatedState(followed.positionMs),
+        duration = if (local) duration else rememberUpdatedState(followed.durationMs),
         onOpen = { ui.nowPlaying = true },
         onNext = { player.next(pressed.forPress()) },
         onPrevious = { player.previous(pressed.forPress()) },

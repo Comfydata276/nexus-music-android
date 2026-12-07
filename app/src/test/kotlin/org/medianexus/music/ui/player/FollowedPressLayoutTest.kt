@@ -304,6 +304,66 @@ class FollowedPressLayoutTest {
         }
     }
 
+    /** P74 second closing round (S-A): a seek pressed here on the followed player, and what may
+     *  happen inside its hold, as the bridge gives them (`p74-followed-seek.json`, written and
+     *  checked by `a_seek_on_the_followed_player_shows_the_bridges_hold_on_every_path`): Now
+     *  Playing's time is the bridge's in every state, never the place from before the seek (the
+     *  stray frame), and a refused seek is never shown where it was let go. */
+    @Test
+    fun aSeekOnTheFollowedPlayerShowsTheBridgesBarOnNowPlaying() {
+        val app = RuntimeEnvironment.getApplication() as App
+        val paint = Paint()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val graphField = app.graph.javaClass.getDeclaredField("phoneLink").apply { isAccessible = true }
+        val original = graphField.get(app.graph)
+        val text = checkNotNull(javaClass.getResource("/link/p74-followed-seek.json")).readText()
+        val cases = Json.parseToJsonElement(text).jsonObject.getValue(if (oneHost) "one_host" else "steer").jsonObject
+        val link = paint.opened(scope)
+        graphField.set(app.graph, link)
+        try {
+            for ((case, states) in cases) {
+                val window = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+                val ui = Ui(app.graph, Navigator.fresh())
+                ui.player.phoneLink = link
+                var shown = false
+                for (state in (states as JsonArray).map { it.jsonObject }) {
+                    val name = "$case, ${state.getValue("state").jsonPrimitive.content}"
+                    val snapshot = state.getValue("snapshot").jsonObject
+                    paint.snapshot = snapshot
+                    link.wake()
+                    until("$name: given to the screens") { link.state.value?.wire == snapshot }
+                    if (!shown) {
+                        window.get().setContent {
+                            CompositionLocalProvider(LocalUi provides ui, LocalHostLink provides link) {
+                                NexusTheme(THEMES[0]) { NowPlaying(onClose = {}) }
+                            }
+                        }
+                        shown = true
+                    }
+                    frames()
+                    val texts = nodes(laidOut(window.get().window.decorView)).mapNotNull { it.text() }
+                    val expect = state.getValue("expect")
+                    when {
+                        expect is kotlinx.serialization.json.JsonPrimitive && expect.content == "new_song" ->
+                            assertTrue("$name: the new song at 0:00: $texts", "0:00" in texts)
+                        expect is kotlinx.serialization.json.JsonPrimitive && expect.content == "not_held" ->
+                            assertFalse("$name: a refused seek is not shown where it was let go: $texts", "3:00" in texts)
+                        else -> {
+                            val at = expect.jsonObject.getValue("at_ms").jsonPrimitive.content.toLong()
+                            val time = "${at / 60_000}:${"%02d".format(at / 1000 % 60)}"
+                            assertTrue("$name: the time is the bridge's, $time: $texts", time in texts)
+                        }
+                    }
+                }
+                window.pause().stop().destroy()
+                frames()
+            }
+        } finally {
+            graphField.set(app.graph, original)
+            scope.cancel()
+        }
+    }
+
     @Test
     fun aNextWithASlowFullMovesNothingOnNowPlaying() = nextMovesNothing("1.0")
 
