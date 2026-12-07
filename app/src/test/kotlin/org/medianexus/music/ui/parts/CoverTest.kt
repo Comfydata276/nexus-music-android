@@ -115,6 +115,12 @@ class CoverTest {
         } finally {
             controller.pause().stop().destroy()
             loader.shutdown()
+            // Destroying the window hands Compose's main dispatcher its last tasks. Run them here:
+            // left on the looper, Robolectric drops them between tests while the dispatcher still
+            // counts them as scheduled, and no later window in this JVM recomposes again
+            // (WaitingCueLayoutTest after this class failed P74's gate, and failed on 79bc4da5 too).
+            // No person can reach that state.
+            frames()
         }
     }
 
