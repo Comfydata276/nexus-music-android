@@ -325,7 +325,7 @@ private fun ColumnScope.Controls(
     val localRepeat by player.repeat.collectAsStateWithLifecycle()
     val repeat = if (aim is PlayerAim.Here) localRepeat else modes?.repeat ?: Repeat.OFF
     // P74 R9: in the window before the followed player's next Full (or, R10, before the new
-    // song's Full), the seek bar, the modes and like keep their place and look and take no press.
+    // song's Full), the seek bar and the modes keep their place and look and take no press.
     val previewing = lastFull != null
     val takesPress = remote?.window != true && !previewing
     val canPrevious by player.canPrevious.collectAsStateWithLifecycle()
@@ -371,7 +371,9 @@ private fun ColumnScope.Controls(
             tint = if (liked) colors.warm else colors.muted,
             iconSize = 26.dp,
             enabled = !awaitingFull || previewing,
-            takesPress = takesPress,
+            // (Core does not refuse a like in R9's window: it takes a press there. A new song
+            // waiting for its Full, R10, does not.)
+            takesPress = !previewing,
         )
     }
     // What the player is waiting on, in words, where the format line goes; else the format.

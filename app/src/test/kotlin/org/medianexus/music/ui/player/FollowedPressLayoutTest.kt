@@ -55,10 +55,11 @@ import org.robolectric.annotation.GraphicsMode
  * there, and none is switched off. Only the play button and the words line may change.
  *
  * P74 R9: in the window between a press carried out and the player's next Full (core's summary
- * painted over the Full, which core still holds as out of date), the seek bar, shuffle, repeat,
- * like and the queue's rows keep their place and look but take no press: core would refuse a
- * press on that view ("That control was for an older player view…"), so none can be made there.
- * Previous, Play/Pause and Next stay pressable. Once the Full is in, everything takes a press.
+ * painted over the Full, which core still holds as out of date), the seek bar, shuffle, repeat
+ * and the queue's rows keep their place and look but take no press: core would refuse a press on
+ * that view ("That control was for an older player view…"), so none can be made there.
+ * Previous, Play/Pause, Next and like (core does not refuse it) stay pressable. Once the Full is
+ * in, everything takes a press.
  *
  * The states are the bridge's own, not written by hand: `link_steer_tests.rs`
  * (`a_pause_or_play_on_the_followed_player_keeps_its_full_painted`) drives the real bridge through
@@ -154,9 +155,12 @@ class FollowedPressLayoutTest {
         val all = nodes(laidOut(screen.window.decorView))
         val out = linkedMapOf<String, Boolean>()
         out["seek"] = all.filter { it.label() == app.getString(R.string.seek) }.any { it.config.getOrNull(SemanticsActions.SetProgress) != null }
-        for (label in listOf(R.string.previous, R.string.next, R.string.shuffle, R.string.repeat, R.string.add_to_liked).map(app::getString)) {
+        for (label in listOf(R.string.previous, R.string.next, R.string.shuffle, R.string.repeat).map(app::getString)) {
             out[label] = all.filter { it.label() == label }.any { it.config.getOrNull(SemanticsActions.OnClick) != null }
         }
+        // (Like, by either of its names: liked or not.)
+        val like = listOf(R.string.add_to_liked, R.string.remove_from_liked).map(app::getString)
+        out["like"] = all.filter { it.label() in like }.any { it.config.getOrNull(SemanticsActions.OnClick) != null }
         val play = listOf(R.string.play, R.string.pause).map(app::getString)
         out["play"] = all.filter { it.label() in play }.any { it.config.getOrNull(SemanticsActions.OnClick) != null }
         return out
@@ -171,7 +175,8 @@ class FollowedPressLayoutTest {
 
     private fun pressRule(state: State, now: Map<String, Boolean>, size: String) {
         val app = RuntimeEnvironment.getApplication()
-        val held = setOf("seek", app.getString(R.string.shuffle), app.getString(R.string.repeat), app.getString(R.string.add_to_liked))
+        // (Like is not held: core does not refuse it in the window, so it takes a press there.)
+        val held = setOf("seek", app.getString(R.string.shuffle), app.getString(R.string.repeat))
         for ((mark, takes) in now) {
             val wanted = !(inWindow(state) && mark in held)
             assertEquals("$size, ${state.name}: $mark takes a press", wanted, takes)
@@ -295,7 +300,7 @@ class FollowedPressLayoutTest {
                 }
             }
             val last = presses(screen)
-            assertTrue("$size: B's Full in, everything takes a press: $last", last.filterKeys { it != app.getString(R.string.add_to_liked) }.values.all { it })
+            assertTrue("$size: B's Full in, everything takes a press: $last", last.values.all { it })
         } finally {
             window.pause().stop().destroy()
             frames()
