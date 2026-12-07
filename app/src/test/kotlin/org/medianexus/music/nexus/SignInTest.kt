@@ -252,6 +252,8 @@ class SignInTest {
         }
         accountNetworkTurn(driver)
         val offered = checkNotNull(status("offered", 8) { it.notice != null && !it.confirmed }) { "asks: ${standIn.asked}" }
+        // C54: the row's words are core's own (`RecapRow`), carried beside its status.
+        assertEquals("New recording notice. Read it when you are ready.", offered.row)
         // Accepted on the PC: the phone has nothing to tell it so by itself.
         acceptedElsewhere.set(true)
         log += "-- accepted elsewhere"
@@ -265,6 +267,7 @@ class SignInTest {
             "the row still says the notice is new; $log; status ${driver.recapStatus.value?.copy(notice = "")}"
         }
         assertEquals(offered.scope, seen.scope)
+        assertEquals("Yearly recap recording accepted.", seen.row)
         assertEquals(before + 1, asks.get())
         // The journal switches only on core's confirmed answer, for that account and life.
         runBlocking { withTimeout(8_000) { while (!graph.recording.recaps(offered.scope)) kotlinx.coroutines.delay(20) } }

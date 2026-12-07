@@ -47,6 +47,9 @@ internal data class RecapStatus(
     val words: String? = null,
     /** The last Accept ended without the server's yes and nothing is held (C53). */
     val unreachable: Boolean = false,
+    /** What Settings' one recap row says, core's words (C54 `RecapRow`: checking, offered, or
+     *  accepted only on the server's confirmed yes). */
+    val row: String? = null,
 ) {
     companion object {
         fun read(value: JsonObject): RecapStatus? {
@@ -59,6 +62,7 @@ internal data class RecapStatus(
                 (value["account_full"] as? JsonPrimitive)?.booleanOrNull == true,
                 (value["words"] as? JsonPrimitive)?.contentOrNull,
                 (value["unreachable"] as? JsonPrimitive)?.booleanOrNull == true,
+                ((value["row"] as? JsonObject)?.get("words") as? JsonPrimitive)?.contentOrNull,
             )
         }
     }

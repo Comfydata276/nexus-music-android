@@ -53,7 +53,8 @@ class RecapNoticeTest {
     private val other = JournalScope(JsonPrimitive("b0"), JsonPrimitive("8"), JsonPrimitive(1))
     private val notice = "What is recorded\n\nYour plays, likes and playlists.\n\nYou can say Later."
     private fun offered(on: JournalScope = scope, accepting: Boolean = false, words: String? = null) =
-        RecapStatus(on, confirmed = false, notice = notice, accepting = accepting, accountFull = false, words = words)
+        RecapStatus(on, confirmed = false, notice = notice, accepting = accepting, accountFull = false, words = words,
+            row = "Row: offered, in core's words")
 
     private class Told : RecapNoticeTold {
         val said = mutableListOf<String>()
@@ -147,9 +148,11 @@ class RecapNoticeTest {
         controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value, null, told) } }
         frames()
         assertEquals("asked as the row came to the front", listOf("wanted"), wanted)
-        state.value = offered().copy(confirmed = true)
+        assertTrue("the row says core's row, as core words it", "Row: offered, in core's words" in texts(controller.get().window.decorView))
+        state.value = offered().copy(confirmed = true, row = "Row: accepted, in core's words")
         frames()
-        assertTrue("the row says core's confirmed answer", texts(controller.get().window.decorView).any { it.contains("accepted") })
+        assertTrue("the row says core's confirmed answer, in core's words",
+            "Row: accepted, in core's words" in texts(controller.get().window.decorView))
         assertEquals("a new state is not a new ask", listOf("wanted"), wanted)
     }
 

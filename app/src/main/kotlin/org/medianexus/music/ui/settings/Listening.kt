@@ -74,9 +74,8 @@ internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, wo
     val detail = when {
         status == null -> ""
         status.accountFull -> stringResource(R.string.nexus_recap_full)
-        status.confirmed -> stringResource(R.string.nexus_recap_accepted)
-        status.notice != null -> stringResource(R.string.nexus_recap_available)
-        else -> stringResource(R.string.nexus_recap_checking)
+        // C54: core's row, in core's words; never worded here from its fields.
+        else -> status.row.orEmpty()
     }
     SettingRow(stringResource(R.string.nexus_records_title), detail) {
         TextButton(stringResource(R.string.nexus_records_read), onClick = {
