@@ -154,8 +154,12 @@ class QueueStepTest {
         assertEquals("only the one", 1, server.saves.size)
     }
 
+    /** The deliberate state for the account's turn: an earlier sign-in's send is on its way
+     *  (never abandoned half-way) when the next sign-in sends: the next waits until it has
+     *  landed, so the server keeps the newer queue. (P74 second closing round: only the send
+     *  waits; the next sign-in's own steps, its look at the server among them, do not.) */
     @Test
-    fun savesTakeTurnsForAnAccountNotForASignIn() = runBlocking {
+    fun sendsTakeTurnsForAnAccountNotForASignIn() = runBlocking {
         val server = Server()
         val first = PretendPlayer(stamp = DAY + 300)
         val one = QueueStep(save = server::save, saved = server::saved, deviceId = { "feedf00d" }, account = "the-same", may = { true }, scope = scope, clock = { DAY + 700 }, pause = {}, onMain = main).also { it.here = first }
@@ -170,12 +174,59 @@ class QueueStepTest {
         val second = PretendPlayer(stamp = DAY + 310).apply { songs = listOf("later", "next"); current = "later" }
         val two = QueueStep(save = server::save, saved = server::saved, deviceId = { "feedf00d" }, account = "the-same", may = { true }, scope = scope, clock = { DAY + 700 }, pause = {}, onMain = main).also { it.here = second }
         server.onSave = {}
-        val asked = server.asked
         two.changedHere()
-        assertEquals("not even its look at the server is made while the first is on its way", asked, server.asked)
-        assertTrue(server.saves.isEmpty())
+        assertTrue("its send waits while the first's is on its way", server.saves.isEmpty())
         held.complete(Unit)
         assertEquals(listOf("mine", "later"), server.saves.map { it.current })
+    }
+
+    /**
+     * Signed out and straight back in as the same person: a save of the earlier sign-in is stuck
+     * at a main-thread step that never runs (in the tests: its looper dropped with its test). The
+     * next sign-in's saves, and its cut-over [QueueStep.drain], do not wait behind it. (Before,
+     * the save's turn was one lock per account for the whole of a save, main-thread steps and
+     * all: this waited for ever, as the look did in the gate's failure.)
+     */
+    @Test
+    fun aSaveOfAnEarlierSignInStuckOnItsMainThreadDoesNotHoldUpTheNextSignInsSaves() = runBlocking {
+        val account = "account-${System.nanoTime()}"
+        val server = Server()
+        val gone = Main().apply { busy = true } // never freed
+        val earlier = QueueStep(save = server::save, saved = server::saved, deviceId = { "feedf00d" }, account = account, may = { true },
+            scope = scope, clock = { DAY + 700 }, pause = {}, onMain = gone).also { it.here = PretendPlayer(stamp = DAY + 300) }
+        earlier.changedHere()
+        assertTrue(server.saves.isEmpty())
+        val next = QueueStep(save = server::save, saved = server::saved, deviceId = { "feedf00d" }, account = account, may = { true },
+            scope = scope, clock = { DAY + 700 }, pause = {}, onMain = main).also {
+            it.here = PretendPlayer(stamp = DAY + 310).apply { songs = listOf("later", "next"); current = "later" }
+        }
+        next.changedHere()
+        assertEquals("the next sign-in's save is made", listOf("later"), server.saves.map { it.current })
+        val drained = scope.launch { next.drain() }
+        assertTrue("its cut-over does not wait for the earlier sign-in's save", drained.isCompleted)
+    }
+
+    /** The deliberate state within one sign-in: a save's send is out when another save is asked
+     *  for; the second waits its turn (saves in the order asked) and is made once the first's
+     *  send ends. */
+    @Test
+    fun aSecondSaveAskedWhileTheFirstsSendIsOutIsMadeWhenItEnds() = runBlocking {
+        val server = Server()
+        val player = PretendPlayer(stamp = DAY + 300)
+        val step = step(server, player)
+        val held = CompletableDeferred<Unit>()
+        val going = CompletableDeferred<Unit>()
+        server.onSave = { going.complete(Unit); held.await() }
+        step.changedHere()
+        going.await()
+        server.onSave = {}
+        player.songs = listOf("mine", "another", "next")
+        player.stamp = DAY + 310
+        player.revision++
+        step.changedHere()
+        assertTrue("the second waits its turn", server.saves.isEmpty())
+        held.complete(Unit)
+        assertEquals(listOf(listOf("mine", "next"), listOf("mine", "another", "next")), server.saves.map { it.ids })
     }
 
     @Test

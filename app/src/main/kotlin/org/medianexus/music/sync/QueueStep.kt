@@ -196,10 +196,20 @@ class QueueStep(
      *  test held it for ever.) */
     private val looking = Mutex()
 
-    /** Saves take turns, in the order they were asked for: **for the account**, whichever
-     *  of its objects asks (signing out and straight back in makes a second set while a
-     *  save of the first's may still be on its way). */
-    private val saving = turnOf(account)
+    /** Saves take turns, in the order they were asked for, for this sign-in (as looks do).
+     *
+     *  (P74 second closing round: the sending alone takes the account's turn, [sending]. A save
+     *  of an earlier sign-in whose main-thread step never ran, its looper dropped with its test,
+     *  held the account's one lock for ever, and every later sign-in's saves and its cut-over
+     *  [drain] waited behind it: the shape of the look lock that failed the gate.) */
+    private val saving = Mutex()
+
+    /** Sends take turns **for the account**, whichever of its objects sends: signing out and
+     *  straight back in makes a second set while a send of the first's may still be on its way
+     *  (it is never abandoned half-way), and the newer must not land before it, or the server
+     *  would keep the older queue. Held only while a send is out (bounded by the API's 45 s);
+     *  no main-thread step is made inside it, so nothing can strand it. */
+    private val sending = turnOf(account)
 
     /** The name this device saves the queue under, so it can tell its own from others'. */
     private fun device(): String = Core.deviceName(deviceId())
@@ -272,8 +282,12 @@ class QueueStep(
             // until a newer choice here (the writer's fence, design D2 5.6).
             if (!same || !may() || !org.medianexus.music.nexus.HostFence.open()) return@withLock
             uploadedAt = clock()
-            // (Not abandoned half-way: see InStep.)
-            withContext(NonCancellable) { save(name, upload) }
+            sending.withLock {
+                // (An earlier sign-in's send let go: still this account with sharing on.)
+                if (!may()) return@withLock
+                // (Not abandoned half-way: see InStep.)
+                withContext(NonCancellable) { save(name, upload) }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: ApiError) {
@@ -422,7 +436,7 @@ class QueueStep(
     private companion object {
         private val turns = HashMap<String, Mutex>()
 
-        /** One save at a time for an account (see [saving]). */
+        /** One send at a time for an account (see [sending]). */
         private fun turnOf(account: String): Mutex = synchronized(turns) { turns.getOrPut(account) { Mutex() } }
 
         /** How often the place in a song that is simply playing is saved (Windows: every
