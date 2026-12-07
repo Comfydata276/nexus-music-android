@@ -114,12 +114,17 @@ fun NowPlaying(onClose: () -> Unit) {
     val remote = snapshot?.remote.takeUnless { preview != null }?.takeIf { follows }
     val host = hostState?.copy(transportView = remote?.handle)
     val awaitingFull = follows && snapshot?.awaitingFull == true
+    // P74 R10: a summary of another song waiting for its Full, with a Full of the song before it
+    // known: the new song's title and artist; everything else keeps its place, with the last
+    // known look, and takes no press (`lastFull` is that older Full, for the look only).
+    val lastFull = snapshot?.remote?.takeIf { follows }
+    val previewing = awaitingFull && preview != null && lastFull != null
     val localSong by player.song.collectAsStateWithLifecycle()
     val localQueue by player.queue.collectAsStateWithLifecycle()
     val aim = paintedPlayer(localQueue, host, snapshot, remote)
     val steered = if (oneHost) host?.another == true else snapshot?.steering != null
     val song = if (steered) preview ?: remote?.song else localSong
-    val queue = remote?.queue ?: localQueue.takeIf { !steered } ?: org.medianexus.music.playback.UpNext()
+    val queue = remote?.queue ?: lastFull?.queue?.takeIf { previewing } ?: localQueue.takeIf { !steered } ?: org.medianexus.music.playback.UpNext()
     val connect = !oneHost && canConnect()
     var connectOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     if (!oneHost) LaunchedEffect(connect) {
@@ -251,8 +256,8 @@ fun NowPlaying(onClose: () -> Unit) {
                     // type makes them taller than a short screen.
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
-                        if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, awaitingFull, aim = aim, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        if (lyrics && previewing) Box(Modifier.size(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side), aim, remote) else Art(now.coverArt, side)
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -264,8 +269,8 @@ fun NowPlaying(onClose: () -> Unit) {
                         verticalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Spacer(Modifier.height(8.dp))
-                        if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, awaitingFull, aim = aim, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        if (lyrics && previewing) Box(Modifier.fillMaxWidth().height(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side), aim, remote) else Art(now.coverArt, side)
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 }
             }
@@ -285,6 +290,8 @@ private fun Art(cover: String, side: Dp) {
 @Composable
 private fun ColumnScope.Controls(
     now: org.medianexus.music.net.Song, remote: Steered?, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
+    /** P74 R10: the Full of the song before, while a summary of another song waits for its own. */
+    lastFull: Steered? = null,
     queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {},
     host: HostUi? = null, onDevices: () -> Unit = {}, onTakeOffer: (String) -> Unit = {},
 ) {
@@ -312,9 +319,15 @@ private fun ColumnScope.Controls(
     val error = if (reported != null && blocked) stringResource(R.string.local_network_short) else reported ?: refusal?.words
     val format by player.format.collectAsStateWithLifecycle()
     val localShuffle by player.shuffle.collectAsStateWithLifecycle()
-    val shuffle = if (aim is PlayerAim.Here) localShuffle else remote?.shuffle == true
+    // (P74 R10: with no Full of the new song yet, the last known look.)
+    val modes = remote ?: lastFull
+    val shuffle = if (aim is PlayerAim.Here) localShuffle else modes?.shuffle == true
     val localRepeat by player.repeat.collectAsStateWithLifecycle()
-    val repeat = if (aim is PlayerAim.Here) localRepeat else remote?.repeat ?: Repeat.OFF
+    val repeat = if (aim is PlayerAim.Here) localRepeat else modes?.repeat ?: Repeat.OFF
+    // P74 R9: in the window before the followed player's next Full (or, R10, before the new
+    // song's Full), the seek bar, the modes and like keep their place and look and take no press.
+    val previewing = lastFull != null
+    val takesPress = remote?.window != true && !previewing
     val canPrevious by player.canPrevious.collectAsStateWithLifecycle()
 
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -336,7 +349,7 @@ private fun ColumnScope.Controls(
             Box(artistLink.heightIn(min = Theme.dimens.touch), contentAlignment = Alignment.CenterStart) {
                 BasicText(now.artistLabel, style = Theme.type.body.copy(color = colors.muted, fontSize = 16.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (showAlbum && now.album.isNotEmpty()) {
+            if (showAlbum && (now.album.isNotEmpty() || previewing && lastFull?.song?.album?.isNotEmpty() == true)) {
                 val albumLink = if (now.albumId.isNotEmpty()) {
                     Modifier.clickable(role = Role.Button) { ui.open(Route.Album(now.albumId, now.album, now.artistLabel, now.coverArt)) }
                 } else {
@@ -357,7 +370,8 @@ private fun ColumnScope.Controls(
             },
             tint = if (liked) colors.warm else colors.muted,
             iconSize = 26.dp,
-            enabled = !awaitingFull,
+            enabled = !awaitingFull || previewing,
+            takesPress = takesPress,
         )
     }
     // What the player is waiting on, in words, where the format line goes; else the format.
@@ -402,8 +416,8 @@ private fun ColumnScope.Controls(
         overflow = TextOverflow.Ellipsis,
     )
     val held = host?.dim == true
-    if (!awaitingFull) SeekBar(remote, aim, held)
-    TransportControls(playing, shuffle, repeat, canPrevious, modesEnabled = !awaitingFull, host = host, aim = aim)
+    if (!awaitingFull || previewing) SeekBar(remote, aim, held, takesPress = takesPress, atStart = previewing)
+    TransportControls(playing, shuffle, repeat, canPrevious, modesEnabled = !awaitingFull || previewing, host = host, aim = aim, modesTakePress = takesPress)
     if (host?.reconnecting != true) host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -419,7 +433,7 @@ private fun ColumnScope.Controls(
 @Composable
 private fun TransportControls(
     playing: Boolean, shuffle: Boolean, repeat: Int, canPrevious: Boolean, modesEnabled: Boolean,
-    host: HostUi?, aim: PlayerAim,
+    host: HostUi?, aim: PlayerAim, modesTakePress: Boolean = true,
 ) {
     val player = LocalUi.current.player
     val colors = Theme.colors
@@ -436,6 +450,7 @@ private fun TransportControls(
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
+            takesPress = reconnecting || modesTakePress,
         )
         IconButton(
             R.drawable.ic_prev_fill, stringResource(R.string.previous), { player.previous(pressed.forPress()) },
@@ -466,6 +481,7 @@ private fun TransportControls(
             enabled = reconnecting || (modesEnabled && !held),
             dimmed = held,
             iconSize = 24.dp,
+            takesPress = reconnecting || modesTakePress,
         )
     }
 }
@@ -498,14 +514,15 @@ internal fun BigPlay(playing: Boolean, enabled: Boolean, dimmed: Boolean = false
 private data class SeekAim(val player: PlayerAim, val duration: Long)
 
 @Composable
-internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean) {
+internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress: Boolean = true, atStart: Boolean = false) {
     val player = LocalUi.current.player
     val colors = Theme.colors
     val localPosition by player.position.collectAsStateWithLifecycle()
     val localDuration by player.duration.collectAsStateWithLifecycle()
     val localEntry by player.entry.collectAsStateWithLifecycle()
-    val position = remote?.positionMs ?: localPosition
-    val duration = remote?.durationMs ?: localDuration
+    // (P74 R10: a new song whose Full has not come: at 0:00, its length not yet known.)
+    val position = if (atStart) 0L else remote?.positionMs ?: localPosition
+    val duration = if (atStart) 0L else remote?.durationMs ?: localDuration
     val entry = remote?.generation ?: localEntry
     key((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row, remote?.queueNumber, entry) {
         val drag = remember { SeekDrag(entry) }
@@ -537,8 +554,9 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean) {
                     captured = null
                     drag.cancel()
                 },
-                enabled = held || duration > 0 && remote?.stale != true,
+                enabled = held || atStart || duration > 0 && remote?.stale != true,
                 dimmed = held,
+                takesPress = takesPress,
             )
             Row(Modifier.fillMaxWidth()) {
                 BasicText(clock((shown / 1000).toInt()), style = Theme.type.caption.copy(color = colors.muted))

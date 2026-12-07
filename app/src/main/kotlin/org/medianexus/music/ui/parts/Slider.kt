@@ -43,6 +43,9 @@ fun Slider(
     enabled: Boolean = true,
     onCancel: () -> Unit = {},
     dimmed: Boolean = false,
+    /** False: drawn as `enabled` says, but no tap or drag starts (P74 R9: the window before a
+     *  followed player's next Full). */
+    takesPress: Boolean = true,
 ) {
     val colors = Theme.colors
     var dragging by remember { mutableStateOf(false) }
@@ -62,7 +65,7 @@ fun Slider(
             .semantics {
                 contentDescription = label
                 progressBarRangeInfo = ProgressBarRangeInfo(shown, 0f..1f)
-                if (enabled) {
+                if (enabled && takesPress) {
                     setProgress { target ->
                         release(target.coerceIn(0f, 1f))
                         true
@@ -70,7 +73,7 @@ fun Slider(
                 }
             }
             .then(
-                if (!enabled) Modifier else Modifier
+                if (!enabled || !takesPress) Modifier else Modifier
                     .pointerInput(Unit) {
                         detectTapGestures { offset -> release(at(offset.x, size.width)) }
                     }

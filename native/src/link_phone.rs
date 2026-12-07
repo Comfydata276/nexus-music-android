@@ -747,6 +747,14 @@ pub(crate) struct Phone {
     /// summary was first painted, the position then, and whether it runs.
     drawn_clock: Option<(LivePeer, Against, u64)>,
     held_clock: Option<(LivePeer, Against, u64, u64)>,
+    /// P74 R8: a seek pressed here on the followed (or steered) player, handed to core: the bar
+    /// shows where the person let go until that player's next Full, or a sound status for a
+    /// version after the one the seek was made on, says better. Never the position from before.
+    seek_hold: Option<SeekHold>,
+    /// P74 R11: a Next or Previous pressed here, handed to core, and the version it was pressed
+    /// on. A summary of that player newer than it is another entry, even of the same song (core's
+    /// summary names the song, not its place in the queue).
+    entry_moved: Option<(LivePeer, Against)>,
     /// P74 (F16 M6): this phone's player as the last turn saw it (sound wanted, and its queue),
     /// for the start that makes a take's "nothing was moved" untrue (`plays_here` below).
     player_seen: Option<(bool, u64)>,
@@ -842,6 +850,8 @@ impl Phone {
             shown_summary: None,
             drawn_clock: None,
             held_clock: None,
+            seek_hold: None,
+            entry_moved: None,
             player_seen: None,
             summaries: Slots { next: 0, values: BTreeMap::new() },
             presses: VecDeque::new(),
@@ -1132,7 +1142,13 @@ impl Phone {
                 }
                 LiveEffect::ContinueSaved(id) => self.finish_continue(id.nonce, "pickup"),
                 LiveEffect::Continued(id) => self.finish_continue(id.nonce, "moved"),
-                LiveEffect::PressRefused { nonce, .. } => self.finish_continue(*nonce, "declined"),
+                LiveEffect::PressRefused { nonce, .. } => {
+                    // (A seek core refused shows where the player is, not where it was let go.)
+                    if self.seek_hold.is_some_and(|hold| hold.nonce == *nonce) {
+                        self.seek_hold = None;
+                    }
+                    self.finish_continue(*nonce, "declined")
+                }
                 LiveEffect::PressRoutedHere { nonce } => self.finish_continue(*nonce, "pickup"),
                 LiveEffect::PressOutcomesLost => {
                     if let Some(moving) = self.continuing.as_mut().filter(|moving| !moving.cancelled) {
@@ -1425,6 +1441,13 @@ impl Phone {
                     });
                 }
                 presentation.set(steer && finishing_work);
+                // P74 R8, R11: a seek, or a Next or Previous, pressed on a painted player.
+                let aimed = match &event {
+                    Event::HostControl { view: Some(handle), action: ScreenAction::Transport(press), .. }
+                    | Event::SteerControl { view: Some(handle), action: ScreenAction::Transport(press), .. } =>
+                        self.views.get(*handle).map(|view| (view.peer, view.against, *press)),
+                    _ => None,
+                };
                 let acted = match event {
                     Event::TakeOffer { press } => {
                         offer_press = Some(press);
@@ -1462,6 +1485,20 @@ impl Phone {
                     // An incoming Moved still owes an answer after the durable handoff mark.
                     // A local give also marks before stopping, but owes no peer answer.
                     self.incoming_mark = Some((key, peer));
+                }
+                let refused_at_once = self.refused_here.get()
+                    || acted.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty()));
+                if let (Some((peer, against, press)), Some(nonce), false) = (aimed, self.calling_press, refused_at_once) {
+                    match press {
+                        Press::Seek(to) => self.seek_hold = Some(SeekHold {
+                            peer, against, to_ms: (to.max(0.0) * 1000.0) as u64, at_ms: now_ms, nonce,
+                        }),
+                        Press::Next | Press::Previous => {
+                            self.entry_moved = Some((peer, against));
+                            self.seek_hold = None;
+                        }
+                        _ => {}
+                    }
                 }
                 if self.refused_here.take()
                     && let Some(nonce) = self.calling_press
@@ -1684,9 +1721,44 @@ impl Phone {
         // current (`lines_current`; the view core keeps for presses is untouched, and core judges
         // a press on it). Only a summary of another song (a Next, a Previous, a song changed
         // elsewhere) is painted in the Full's place.
+        // P74 R11: core's summary names the song, not its place in the queue, so with repeat-one
+        // or the same song twice it cannot tell the same entry from the next. Not guessed: a
+        // summary that follows a Next or Previous pressed here, or the painted song's end, is
+        // another entry (its clock from 0:00), whatever its song.
+        let entry_moved = self.entry_moved;
+        let drawn_clock = self.drawn_clock;
+        let moved_on = |view: &RemoteView, summary: &SteeringSummary| {
+            let pressed = entry_moved.is_some_and(|(peer, against)| peer == summary.peer
+                && version_order(summary.against) > version_order(against));
+            let ended = drawn_clock.is_some_and(|(peer, against, position)| peer == summary.peer
+                && version_order(summary.against) > version_order(against)
+                && view.player.full.now.as_ref().is_some_and(|entry| entry.duration > 0
+                    && position.saturating_add(SONG_END_MS) >= u64::from(entry.duration) * 1000));
+            pressed || ended
+        };
         let on_full = self.shown_summary.clone()
-            .filter(|summary| view.as_ref().is_some_and(|view| summary_names_the_full(view, summary)));
+            .filter(|summary| view.as_ref().is_some_and(|view| summary_names_the_full(view, summary) && !moved_on(view, summary)));
         let summary_on_full = on_full.is_some();
+        // A Full newer than the press's version is that player's word on it: the press is done with.
+        if let Some(view) = view.as_ref().filter(|view| !view.stale) {
+            self.entry_moved = self.entry_moved.filter(|(peer, against)| *peer == view.peer
+                && version_order(view.against) <= version_order(*against));
+        }
+        // P74 R8: a seek pressed here holds the bar where it was let go until the player's next
+        // Full (a version after the seek's, painted with no summary over it) or a sound status for
+        // such a version; one on another player, or a Next, ends it.
+        if let Some(hold) = self.seek_hold {
+            let ended = view.as_ref().is_none_or(|view| view.peer != hold.peer
+                || !summary_on_full && version_order(view.against) > version_order(hold.against));
+            if ended {
+                self.seek_hold = None;
+            }
+        }
+        let seek_hold = self.seek_hold;
+        // A sound status for the seek's version or one before it says where the player was, not
+        // where it was sent: it does not move the bar while the seek holds it.
+        let sound_after_seek = |version: Option<(LivePeer, Against)>| seek_hold.is_none_or(|hold|
+            version.is_some_and(|(peer, against)| peer == hold.peer && version_order(against) > version_order(hold.against)));
         // The clock through that summary: from where it was drawn when the summary came, standing
         // after a Pause and running after a Play, until a sound status or the Full says better
         // (core's stale view would show the Full's own, older position instead).
@@ -1706,6 +1778,12 @@ impl Phone {
             let handle = self.views.remember(view.clone());
             let (peer, against) = (view.peer, view.against);
             let mut position_ms = (view.player.position(now_ms) * 1000.0) as u64;
+            if let Some(hold) = seek_hold.filter(|hold| hold.peer == peer) {
+                let playing = if summary_on_full { summary_playing } else { view.player.playing };
+                position_ms = hold.to_ms + if playing { now_ms.saturating_sub(hold.at_ms) } else { 0 };
+                let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
+                position_ms = position_ms.min(duration);
+            }
             if let Some((_, _, since, at)) = held_clock.filter(|_| summary_on_full) {
                 position_ms = at + if summary_playing { now_ms.saturating_sub(since) } else { 0 };
                 let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
@@ -1714,11 +1792,14 @@ impl Phone {
             let mut envelope = json!({"handle": handle, "view": view, "position_ms": position_ms});
             if summary_on_full {
                 envelope["lines_current"] = true.into();
+                // P74 R12: what the player is doing is the summary's, not the older Full's (the
+                // queue sheet's playing mark after a Pause carried out).
+                envelope["summary_playing"] = summary_playing.into();
             }
             // With a sound status for this very version (or for the summary of this very entry
             // painted over it): the clock runs only while Playing, and the play button says what
             // the player means to do (Windows' `play_wanted`).
-            if let Some(sample) = sound.filter(|_| painted == Some((view.peer, view.against)) || summary_on_full) {
+            if let Some(sample) = sound.filter(|_| (painted == Some((view.peer, view.against)) || summary_on_full) && sound_after_seek(painted)) {
                 let duration = view.player.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration));
                 let position = nexus_core::link::sound::position(sample, view.player.position(facts.heard_ms), duration, facts.heard_ms, now_ms);
                 envelope["position_ms"] = ((position.max(0.0) * 1000.0) as u64).into();
@@ -2643,6 +2724,24 @@ impl Phone {
 /// and the same song by its ID (by its title and artist from a peer that gives none). Windows'
 /// `seek_entry` makes the same test before it keeps a drag through a summary. (Core marks such a
 /// Full stale once the newer version is known; its lines are still that entry's.)
+/// P74 R11: a painted song this near its end when another summary of the player comes has ended.
+const SONG_END_MS: u64 = 1_500;
+
+/// P74 R8: where a seek pressed here let go, on which player and version, and when.
+#[derive(Debug, Clone, Copy)]
+struct SeekHold {
+    peer: LivePeer,
+    against: Against,
+    to_ms: u64,
+    at_ms: u64,
+    nonce: Nonce,
+}
+
+/// A player version's place in that player's order (as `RemotePreview` reads it).
+fn version_order(against: Against) -> (u64, u64, u64) {
+    (against.at.generation, against.queue_number, against.at.minute)
+}
+
 fn summary_names_the_full(view: &RemoteView, summary: &SteeringSummary) -> bool {
     view.peer == summary.peer && view.against.queue_number == summary.against.queue_number
         && view.player.full.now.as_ref().is_some_and(|entry| summary.entry.as_deref().map_or_else(

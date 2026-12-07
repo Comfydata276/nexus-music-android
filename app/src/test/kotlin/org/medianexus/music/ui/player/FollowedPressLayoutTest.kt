@@ -24,6 +24,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,6 +53,12 @@ import org.robolectric.annotation.GraphicsMode
  * that Full is here, the title, the artist, the album line, "Playing from" and its list, the seek
  * bar and both times, previous, next, shuffle, repeat and like all keep their places, are all
  * there, and none is switched off. Only the play button and the words line may change.
+ *
+ * P74 R9: in the window between a press carried out and the player's next Full (core's summary
+ * painted over the Full, which core still holds as out of date), the seek bar, shuffle, repeat,
+ * like and the queue's rows keep their place and look but take no press: core would refuse a
+ * press on that view ("That control was for an older player view…"), so none can be made there.
+ * Previous, Play/Pause and Next stay pressable. Once the Full is in, everything takes a press.
  *
  * The states are the bridge's own, not written by hand: `link_steer_tests.rs`
  * (`a_pause_or_play_on_the_followed_player_keeps_its_full_painted`) drives the real bridge through
@@ -133,12 +140,42 @@ class FollowedPressLayoutTest {
         // The clock left of the seek bar: where it is (its figures run on while Den plays).
         out += "clock: ${all.filter { it.text()?.matches(Regex("\\d+:\\d\\d")) == true && it.text() != "10:00" }.map(::where)}"
         val seek = all.filter { it.label() == app.getString(R.string.seek) }
-        out += "seek: ${seek.map { "${where(it)} usable=${it.config.getOrNull(SemanticsActions.SetProgress) != null}" }}"
+        out += "seek: ${seek.map(::where)}"
         for (label in listOf(R.string.previous, R.string.next, R.string.shuffle, R.string.repeat, R.string.add_to_liked).map(app::getString)) {
             val found = all.filter { it.label() == label }
             out += "$label: ${found.map { "${where(it)} on=${it.config.getOrNull(SemanticsProperties.Disabled) == null}" }}"
         }
         return out
+    }
+
+    /** Which marks take a press now: the seek bar's progress action, each button's click. */
+    private fun presses(screen: ComponentActivity): Map<String, Boolean> {
+        val app = RuntimeEnvironment.getApplication()
+        val all = nodes(laidOut(screen.window.decorView))
+        val out = linkedMapOf<String, Boolean>()
+        out["seek"] = all.filter { it.label() == app.getString(R.string.seek) }.any { it.config.getOrNull(SemanticsActions.SetProgress) != null }
+        for (label in listOf(R.string.previous, R.string.next, R.string.shuffle, R.string.repeat, R.string.add_to_liked).map(app::getString)) {
+            out[label] = all.filter { it.label() == label }.any { it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        val play = listOf(R.string.play, R.string.pause).map(app::getString)
+        out["play"] = all.filter { it.label() in play }.any { it.config.getOrNull(SemanticsActions.OnClick) != null }
+        return out
+    }
+
+    /** The window (R9): core holds the painted Full as out of date, and the bridge keeps its lines. */
+    private fun inWindow(state: State): Boolean {
+        val remote = state.snapshot["remote"] as? JsonObject ?: return false
+        val view = remote["view"] as? JsonObject ?: return false
+        return view["stale"]?.jsonPrimitive?.content == "true" && remote["lines_current"]?.jsonPrimitive?.content == "true"
+    }
+
+    private fun pressRule(state: State, now: Map<String, Boolean>, size: String) {
+        val app = RuntimeEnvironment.getApplication()
+        val held = setOf("seek", app.getString(R.string.shuffle), app.getString(R.string.repeat), app.getString(R.string.add_to_liked))
+        for ((mark, takes) in now) {
+            val wanted = !(inWindow(state) && mark in held)
+            assertEquals("$size, ${state.name}: $mark takes a press", wanted, takes)
+        }
     }
 
     private fun nothingMoves(size: String) {
@@ -174,9 +211,12 @@ class FollowedPressLayoutTest {
             val before = marks(screen)
             assertTrue("$size: everything is on screen to begin with: $before",
                 before.none { it.endsWith("[]") } && before.first { it.startsWith("Long Hours") }.count { it == '(' } >= 2)
+            assertTrue("$size: the states include the window (R9)", states.any(::inWindow))
+            pressRule(states.first(), presses(screen), size)
             for (state in states.drop(1)) {
                 show(state)
                 assertEquals("$size, ${state.name}", before.joinToString("\n"), marks(screen).joinToString("\n"))
+                pressRule(state, presses(screen), size)
             }
         } finally {
             window.pause().stop().destroy()
@@ -185,6 +225,91 @@ class FollowedPressLayoutTest {
             scope.cancel()
         }
     }
+
+    /** P74 R10: where each control is, by its label (the title and album change on Next). */
+    private fun places(screen: ComponentActivity): List<String> {
+        val app = RuntimeEnvironment.getApplication()
+        val all = nodes(laidOut(screen.window.decorView))
+        val out = mutableListOf<String>()
+        out += "seek: ${all.filter { it.label() == app.getString(R.string.seek) }.map { it.boundsInWindow }}"
+        for (label in listOf(R.string.previous, R.string.next, R.string.shuffle, R.string.repeat).map(app::getString)) {
+            out += "$label: ${all.filter { it.label() == label }.map { "${it.boundsInWindow} on=${it.config.getOrNull(SemanticsProperties.Disabled) == null}" }}"
+        }
+        val like = listOf(R.string.add_to_liked, R.string.remove_from_liked).map(app::getString)
+        out += "like: ${all.filter { it.label() in like }.map { "${it.boundsInWindow} on=${it.config.getOrNull(SemanticsProperties.Disabled) == null}" }}"
+        return out
+    }
+
+    private fun nextMovesNothing(size: String) {
+        val app = RuntimeEnvironment.getApplication() as App
+        val paint = Paint()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val graphField = app.graph.javaClass.getDeclaredField("phoneLink").apply { isAccessible = true }
+        val original = graphField.get(app.graph)
+        val window = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val text = checkNotNull(javaClass.getResource("/link/p74-followed-next.json")).readText()
+            val states = (Json.parseToJsonElement(text).jsonObject.getValue(if (oneHost) "one_host" else "steer") as JsonArray).map {
+                State(it.jsonObject.getValue("state").jsonPrimitive.content, it.jsonObject.getValue("snapshot").jsonObject)
+            }
+            val link = paint.opened(scope)
+            graphField.set(app.graph, link)
+            val ui = Ui(app.graph, Navigator.fresh())
+            ui.player.phoneLink = link
+            val screen = window.get()
+            fun show(state: State) {
+                paint.snapshot = state.snapshot
+                link.wake()
+                until("$size, ${state.name}: given to the screens") { link.state.value?.wire == state.snapshot }
+                frames()
+                frames()
+            }
+            show(states.first())
+            screen.setContent {
+                CompositionLocalProvider(LocalUi provides ui, LocalHostLink provides link) {
+                    NexusTheme(THEMES[0]) { NowPlaying(onClose = {}) }
+                }
+            }
+            frames()
+            val before = places(screen)
+            assertTrue("$size: everything is on screen to begin with: $before", before.none { it.endsWith("[]") })
+            val texts = { nodes(laidOut(screen.window.decorView)).mapNotNull { it.text() } }
+            val held = states.filter { it.name.contains("held back") }
+            assertTrue("$size: the states include B's Full held back", held.isNotEmpty())
+            for (state in states.drop(1)) {
+                show(state)
+                assertEquals("$size, ${state.name}: nothing moves or vanishes", before.joinToString("\n"), places(screen).joinToString("\n"))
+                val takes = presses(screen)
+                if (state in held) {
+                    assertTrue("$size, ${state.name}: B's title: ${texts()}", "Harbour Road" in texts())
+                    assertTrue("$size, ${state.name}: the bar at 0:00: ${texts()}", "0:00" in texts())
+                    // ("Long Hours" stays once, in "Playing from" at the top; the album line under the
+                    // title is blank in its place until B's Full says B's album.)
+                    assertEquals("$size, ${state.name}: A's album line is not drawn for B: ${texts()}", 1, texts().count { it == "Long Hours" })
+                    for (mark in listOf("seek", app.getString(R.string.shuffle), app.getString(R.string.repeat))) {
+                        assertFalse("$size, ${state.name}: $mark takes no press", takes.getValue(mark))
+                    }
+                    for (mark in listOf("play", app.getString(R.string.previous), app.getString(R.string.next))) {
+                        assertTrue("$size, ${state.name}: $mark takes a press", takes.getValue(mark))
+                    }
+                }
+            }
+            val last = presses(screen)
+            assertTrue("$size: B's Full in, everything takes a press: $last", last.filterKeys { it != app.getString(R.string.add_to_liked) }.values.all { it })
+        } finally {
+            window.pause().stop().destroy()
+            frames()
+            graphField.set(app.graph, original)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun aNextWithASlowFullMovesNothingOnNowPlaying() = nextMovesNothing("1.0")
+
+    @Test
+    @Config(fontScale = 1.3f)
+    fun aNextWithASlowFullMovesNothingOnNowPlayingWithLargeText() = nextMovesNothing("1.3")
 
     @Test
     fun aPauseThenPlayOnTheFollowedPlayerMovesNothingOnNowPlaying() = nothingMoves("1.0")

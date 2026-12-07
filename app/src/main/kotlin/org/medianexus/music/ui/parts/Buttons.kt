@@ -69,13 +69,16 @@ fun IconButton(
     active: Boolean = false,
     enabled: Boolean = true,
     dimmed: Boolean = false,
+    /** False: drawn as `enabled` says, but takes no press (P74 R9: the window before a followed
+     *  player's next Full). */
+    takesPress: Boolean = true,
 ) {
     Box(
         modifier
             .size(Theme.dimens.touch)
             .alpha(if (enabled && !dimmed) 1f else 0.35f)
             .clip(CircleShape)
-            .whenContentInteractive { clickable(enabled = enabled, role = Role.Button, onClickLabel = null, onClick = onClick) }
+            .whenContentInteractive { if (takesPress) clickable(enabled = enabled, role = Role.Button, onClickLabel = null, onClick = onClick) else this }
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {

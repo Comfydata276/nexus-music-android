@@ -18,6 +18,14 @@ internal data class Steered(
     val playing: Boolean,
     val playButtonShowsPause: Boolean,
     val stale: Boolean,
+    /**
+     * P74 R9: the window between a press the player carried out and its next Full. The lines
+     * stay (they are still that entry's: `lines_current`), but core still holds this view as
+     * out of date, and would refuse a seek, a mode or a queue row pressed on it ("That control
+     * was for an older player view…"). Those keep their place and look and take no press; Play,
+     * Pause, Next and Previous stay pressable (core runs presses in a row on them).
+     */
+    val window: Boolean,
     val pending: Boolean,
     val shuffle: Boolean,
     val repeat: Int,
@@ -43,7 +51,12 @@ internal data class Steered(
             // P74: core's summary of this very entry is painted over it (a Pause, Play or seek
             // carried out, before the Full that follows): the bridge says the lines are still the
             // painted entry's, so nothing is drawn as out of date. Core still judges a press.
-            val stale = view.value("stale")?.booleanOrNull == true && envelope.value("lines_current")?.booleanOrNull != true
+            val linesCurrent = envelope.value("lines_current")?.booleanOrNull == true
+            val coreStale = view.value("stale")?.booleanOrNull == true
+            val stale = coreStale && !linesCurrent
+            // P74 R12: in that window what the player is doing is core's summary's (a Pause
+            // carried out is paused), not the older Full's.
+            val summaryPlaying = envelope.value("summary_playing")?.booleanOrNull?.takeIf { linesCurrent }
             val projected = !stale && player.value("playing")?.booleanOrNull == true
             val pending = view.value("pending")?.booleanOrNull == true
             // C48: with the player's sound status for this version, core says whether it means
@@ -66,9 +79,10 @@ internal data class Steered(
                 ),
                 positionMs = envelope.value("position_ms")?.longOrNull ?: 0,
                 durationMs = now?.duration?.times(1_000L) ?: 0,
-                playing = !stale && (sounding ?: view.value("confirmed_playing")?.booleanOrNull ?: projected),
+                playing = !stale && (sounding ?: summaryPlaying ?: view.value("confirmed_playing")?.booleanOrNull ?: projected),
                 playButtonShowsPause = wanted ?: projected,
                 stale = stale,
+                window = coreStale && linesCurrent,
                 pending = pending,
                 shuffle = full.value("shuffle")?.booleanOrNull == true,
                 repeat = full.value("repeat")?.intOrNull ?: Repeat.OFF,

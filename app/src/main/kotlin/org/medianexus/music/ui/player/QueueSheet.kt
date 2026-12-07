@@ -165,6 +165,11 @@ internal fun QueueList() {
     val rows = drag.rows.toList()
     val shownRemote = drag.shownRemote
     val shownQueue = drag.shownQueue
+    // P74 R9: in the window before the followed player's next Full, the rows keep their place
+    // and look and take no press: a jump, a removal, a move or a clear made on that view is one
+    // core refuses ("That control was for an older player view…"). The playing row's Play and
+    // Pause stay pressable.
+    val window = steering && shownRemote?.window == true
     val aim = paintedPlayer(shownQueue, host, snapshot, shownRemote)
     val nowAim = paintedPlayer(localQueue, host, snapshot, remote)
     // The playing row's press is aimed at what was painted when its finger went down (rule A).
@@ -174,6 +179,7 @@ internal fun QueueList() {
 
     fun send(move: EntryMove?, view: Steered? = shownRemote, local: UpNext = shownQueue) {
         if (move == null) return
+        if (steering && view?.window == true) return
         if (!steering) {
             player.move(move.uid, move.after, move.queued, local)
             return
@@ -195,6 +201,7 @@ internal fun QueueList() {
     // the removal it saw then), a menu when it opened, an accessibility action at its moment.
     fun remoteRowControl(action: String, row: QueueRow.Entry, painted: Pair<PlayerAim, Steered?>) {
         val (at, view) = painted
+        if (view?.window == true) return
         val index = view?.queue?.uids?.indexOf(row.uid) ?: -1
         if (view != null && index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), at)
         else if (oneHost) ui.graph.phoneLink?.appTransportChanged()
@@ -210,6 +217,7 @@ internal fun QueueList() {
     fun clear(queued: Boolean) {
         val (at, shown) = pressedRows.forPress()
         val captured = if (steering) shown ?: return else null
+        if (captured?.window == true) return
         val expected = captured?.queue ?: if (oneHost) shownQueue else upNext
         val manual = expected.totalQueuedAhead
         val count = manual?.let { if (queued) it else expected.total - it }
@@ -326,13 +334,13 @@ internal fun QueueList() {
                 is QueueRow.Entry -> {
                     // For screen readers: a step up or down, against the rows as shown. Only
                     // offered where it does something.
-                    val actions = buildList {
+                    val actions = if (window) emptyList() else buildList {
                         if (index > 0) add(CustomAccessibilityAction(moveUp) { send(drag.step(row.key, -1)); true })
                         if (index < rows.lastIndex) add(CustomAccessibilityAction(moveDown) { send(drag.step(row.key, 1)); true })
                         add(CustomAccessibilityAction(removeWord) { removeRow(row); true })
                         add(CustomAccessibilityAction(playNextWord) { playNext(row); true })
                     }
-                    SwipeAway(row.key, onGone = { removeRow(row) }, modifier = place, onNext = { playNext(row) }) {
+                    SwipeAway(row.key, onGone = { removeRow(row) }, modifier = place, onNext = { playNext(row) }, swipes = !window) {
                         SongLine(
                             row.song,
                             current = false,
@@ -341,8 +349,9 @@ internal fun QueueList() {
                             onClick = {
                                 if (steering) remoteRowControl("jump", row, pressedRows.forPress()) else player.jump(row.uid, shownQueue)
                             },
+                            takesPress = !window,
                             onMenu = { ui.menu = ui.playerSongMenu(row.song, aim) { removeRow(row) } },
-                            handle = Modifier.pointerInput(row.key, drag, shownRemote?.handle) {
+                            handle = if (window) Modifier else Modifier.pointerInput(row.key, drag, shownRemote?.handle) {
                                 detectDragGestures(
                                     onDragStart = {
                                         drag.start(row.key)
@@ -431,16 +440,19 @@ private fun SongLine(
     actions: List<CustomAccessibilityAction> = emptyList(),
     /** Its menu is offered. */
     menu: Boolean = true,
+    /** False: drawn the same, but a tap does nothing (P74 R9). */
+    takesPress: Boolean = true,
 ) {
     val colors = Theme.colors
     val queuedWord = stringResource(R.string.in_next_in_queue)
     val playingWord = stringResource(if (playing) R.string.track_playing else R.string.track_paused)
+    val label = stringResource(if (current) (if (playing) R.string.pause else R.string.play) else R.string.play)
     Row(
         Modifier
             .fillMaxWidth()
             .height(ROW)
             .background(if (lifted) colors.overlay else colors.panel)
-            .clickable(role = Role.Button, onClickLabel = stringResource(if (current) (if (playing) R.string.pause else R.string.play) else R.string.play), onClick = onClick)
+            .then(if (takesPress) Modifier.clickable(role = Role.Button, onClickLabel = label, onClick = onClick) else Modifier)
             .semantics(mergeDescendants = true) {
                 if (current) stateDescription = playingWord else if (queued) stateDescription = queuedWord
                 if (actions.isNotEmpty()) customActions = actions
@@ -475,7 +487,7 @@ private fun SongLine(
 /** A song that can be swiped sideways in the queue: right to left out of it, left to right
  *  played next as a copy, the row springing back where it was (see [QueueRowSwipe]). */
 @Composable
-internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Modifier, onNext: (() -> Unit)? = null, content: @Composable () -> Unit) {
+internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Modifier, onNext: (() -> Unit)? = null, swipes: Boolean = true, content: @Composable () -> Unit) {
     val colors = Theme.colors
     val scope = rememberCoroutineScope()
     val shift = remember(key) { Animatable(0f) }
@@ -486,12 +498,15 @@ internal fun SwipeAway(key: String, onGone: () -> Unit, modifier: Modifier = Mod
     val trigger = with(density) { 112.dp.toPx() }
     val next by androidx.compose.runtime.rememberUpdatedState(onNext)
     val gone by androidx.compose.runtime.rememberUpdatedState(onGone)
+    val swiping by androidx.compose.runtime.rememberUpdatedState(swipes)
     var left by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     Box(modifier.fillMaxWidth().background(if (shift.value > 0) colors.accentBright else colors.danger.copy(alpha = 0.85f))
         .onGloballyPositioned { left = it.positionInWindow().x }
         .pointerInput(key, edge, trigger) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
+                // (P74 R9: a row that takes no press does not start a swipe.)
+                if (!swiping) return@awaitEachGesture
                 val aimedNext = next
                 val aimedRemoval = gone
                 val swipe = QueueRowSwipe(left + down.position.x, edge, viewConfiguration.touchSlop,
