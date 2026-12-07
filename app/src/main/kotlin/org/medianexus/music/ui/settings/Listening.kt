@@ -55,32 +55,32 @@ import org.medianexus.music.ui.theme.Theme
 @Composable
 internal fun RecordingSetting(graph: Graph) {
     val nexus = graph.nexus ?: return
-    val words by nexus.recordingWords.collectAsStateWithLifecycle()
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
-    RecordingSetting(recap, words, remember(nexus) { NexusRecapTold(nexus) })
+    RecordingSetting(recap, remember(nexus) { NexusRecapTold(nexus) })
 }
 
 @Composable
-internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, words: String?, told: RecapNoticeTold) {
-    // No recap status (signed out, or core has none for this account): the notice OK'd at sign-in,
-    // when there is one, is what the row opens.
-    if (recap == null && words == null) return
+internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, told: RecapNoticeTold) {
+    // (Told as Settings' About section shows, as Windows tells it, row or no row: core asks only
+    // when it has something to ask.)
     RecapRowWanted(told)
+    // P74 R4: no recap status from core (signed out, or no word from the server yet this run:
+    // started offline or with the server down), no row, as on Windows: never a title with no
+    // words, and never the sign-in notice opened from here. It appears when core gives a status.
+    val status = recap ?: return
     // (Keyed by the account: another account signed in, or none, closes the dialog, and its
     // close is told as every close is: RecapNotice.)
-    var open by remember(recap?.scope) { mutableStateOf(false) }
-    val status = recap
+    var open by remember(status.scope) { mutableStateOf(false) }
     // C54: core's row in core's words (`row_words`), drawn as they come; Read opens the notice only
     // when core says the row has one to open (`RecapRow::readable`).
-    val detail = status?.rowWords.orEmpty()
-    val notice = status?.notice ?: words
-    val readable = if (status == null) notice != null else status.readable && notice != null
-    SettingRow(stringResource(R.string.nexus_records_title), detail) {
+    val notice = status.notice
+    val readable = status.readable && notice != null
+    SettingRow(stringResource(R.string.nexus_records_title), status.rowWords.orEmpty()) {
         TextButton(stringResource(R.string.nexus_records_read), enabled = readable, onClick = onClick@{
             // (Also refused here: an accessibility service can send a disabled button's click.)
             if (!readable) return@onClick
             open = true
-            status?.let { told.refresh(it.scope) }
+            told.refresh(status.scope)
         })
     }
     if (open && notice != null) RecapNotice(status, notice, told, close = { open = false })

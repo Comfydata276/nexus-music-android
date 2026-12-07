@@ -114,7 +114,7 @@ class RecapNoticeTest {
         made += controller
         val told = Told()
         val state = mutableStateOf(status to words)
-        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value.first, state.value.second, told) } }
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value.first, told) } }
         frames()
         press(button(controller.get().window.decorView, "Read"))
         frames()
@@ -152,7 +152,7 @@ class RecapNoticeTest {
             NexusTheme(THEMES[0]) {
                 // (Read in the same scope as the row, so each change recomposes it.)
                 androidx.compose.foundation.text.BasicText("pass ${nudge.value}")
-                RecordingSetting(state.value, null, told)
+                RecordingSetting(state.value, told)
             }
         }
         frames()
@@ -194,7 +194,7 @@ class RecapNoticeTest {
         made += controller
         val told = Told()
         val state = mutableStateOf<RecapStatus?>(null)
-        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value, "Sign-in notice\n\nText.", told) } }
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value, told) } }
         val decor = controller.get().window.decorView
         for ((row, words) in listOf("checking" to "Checking for a recording notice…", "unreached" to "Couldn't reach your Nexus server.",
             "offline" to "Offline mode is on. Turn it off to check for a recording notice.", "stranger" to "Words for a stranger",
@@ -224,6 +224,35 @@ class RecapNoticeTest {
         frames()
         val done = texts(dialog()!!.window!!.decorView)
         assertTrue("accepted opens the accepted text with Done: $done", "Done" in done && "Accept" !in done)
+    }
+
+    /** P74 R4: with no recap status from core (started offline or with the server down: no word
+     *  from the server this run), there is no row at all, as on Windows: no title without words, and
+     *  nothing that opens the sign-in notice. The row appears, with core's words, when core gives
+     *  a status, with no further step. */
+    @Test
+    fun noStatusFromCoreIsNoRowUntilCoreGivesOne() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        val wanted = mutableListOf<String>()
+        val told = object : RecapNoticeTold by Told() {
+            override fun wanted() { wanted += "wanted" }
+        }
+        val state = mutableStateOf<RecapStatus?>(null)
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value, told) } }
+        frames()
+        val decor = controller.get().window.decorView
+        assertFalse("no row title without a status", "What this server records" in texts(decor))
+        assertFalse("no Read without a status", "Read" in texts(decor))
+        assertEquals("the section showing is still told, as Windows tells it", listOf("wanted"), wanted)
+        state.value = offered()
+        frames()
+        assertTrue("the row appears with core's words", "What this server records" in texts(decor) && "Row: offered, in core's words" in texts(decor))
+        assertTrue(enabled(button(decor, "Read")))
+        state.value = null
+        frames()
+        assertFalse("gone again with the status", "What this server records" in texts(decor))
+        assertEquals("no extra Wanted from the status coming and going", listOf("wanted"), wanted)
     }
 
     @Test
