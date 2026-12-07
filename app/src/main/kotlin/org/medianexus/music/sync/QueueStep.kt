@@ -183,9 +183,18 @@ class QueueStep(
     private var soon: Job? = null
     @Volatile private var uploadedAt = 0L
 
-    /** Looks take turns too, for the account: one that began later reads the server later,
-     *  and what it finds is never put in the player before an earlier look's. */
-    private val looking = lookOf(account)
+    /** Looks take turns too, for this sign-in: one that began later reads the server later,
+     *  and what it finds is never put in the player before an earlier look's.
+     *
+     *  (P74: for this sign-in, not for the account over the whole process. An earlier
+     *  sign-in's look puts nothing in once that sign-in has ended: its graph is closed, so its
+     *  scope is cancelled and `may` is false, before this one is made, and the service lets go
+     *  of its player. A look of that sign-in still out (its ask up to the API's 45 s limit), or
+     *  one that never finishes, held the account's one lock, and this sign-in's looks waited
+     *  behind it: "Continue here" was not offered, and an empty player was not filled, for that
+     *  long. In the tests, whose sign-ins are all the same person, a look stranded by an earlier
+     *  test held it for ever.) */
+    private val looking = Mutex()
 
     /** Saves take turns, in the order they were asked for: **for the account**, whichever
      *  of its objects asks (signing out and straight back in makes a second set while a
@@ -415,11 +424,6 @@ class QueueStep(
 
         /** One save at a time for an account (see [saving]). */
         private fun turnOf(account: String): Mutex = synchronized(turns) { turns.getOrPut(account) { Mutex() } }
-
-        private val looks = HashMap<String, Mutex>()
-
-        /** One look at a time for an account (see [looking]). */
-        private fun lookOf(account: String): Mutex = synchronized(looks) { looks.getOrPut(account) { Mutex() } }
 
         /** How often the place in a song that is simply playing is saved (Windows: every
          *  twenty seconds; a phone may be on a data plan). */

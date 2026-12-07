@@ -498,6 +498,70 @@ class QueueStepTest {
         assertTrue(idle.replaced.isEmpty())
     }
 
+    // ---- P74 R1/R17: a look that is slow, stuck or left behind ---------------------------------
+
+    /**
+     * Signed out and straight back in as the same person: the earlier sign-in's look is still
+     * out and never finishes (in the tests: a look of an earlier test whose main-thread step was
+     * dropped with its looper; in the app: an ask still out, up to its 45 s limit). The next
+     * sign-in's look does not wait behind it: it reads the server and offers at once. (Before
+     * P74 the look's turn was one lock per account for the whole process, so this waited for
+     * ever: the gate's ContinueHereTest failure, whose tests all sign in as the same person.)
+     */
+    @Test
+    fun aLookOfAnEarlierSignInThatNeverFinishesDoesNotHoldUpTheNextSignInsLook() = runBlocking {
+        val account = "account-${System.nanoTime()}"
+        val left = Server().apply { savedBy(pc, "1970-01-02T00:05:02Z", "a", "b") }
+        val never = CompletableDeferred<Unit>()
+        left.onRead = { never.await() }
+        val earlierLife = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val earlier = QueueStep(save = left::save, saved = left::saved, deviceId = { "feedf00d" }, account = account, may = { on && reached }, on = { on },
+            scope = earlierLife, clock = { DAY + 700 }, pause = {}, onMain = main).also { it.here = PretendPlayer(stamp = DAY + 300) }
+        val stuck = earlierLife.launch { earlier.check() }
+        assertEquals(1, left.asked)
+        assertFalse(stuck.isCompleted)
+        val server = Server().apply { savedBy(pc, "1970-01-02T00:05:02Z", "a", "b") }
+        val next = QueueStep(save = server::save, saved = server::saved, deviceId = { "feedf00d" }, account = account, may = { on && reached }, on = { on },
+            scope = scope, clock = { DAY + 700 }, pause = {}, onMain = main).also { it.here = PretendPlayer(stamp = DAY + 300) }
+        val look = scope.launch { next.check() }
+        assertTrue("the next sign-in's look waited behind the earlier sign-in's", look.isCompleted)
+        assertEquals(1, server.asked)
+        assertEquals("Ta", next.elsewhere.value?.title)
+        never.complete(Unit)
+        earlierLife.cancel()
+    }
+
+    /**
+     * The deliberate state: within one sign-in the first look is stuck (its ask out) and a second
+     * look is asked for. The second waits its turn, so that what it finds is never put in before
+     * the first's; it does not read the server beside it. When the first's ask ends (in the app:
+     * answered, or given up at the API's 45 s limit, which is an ApiError and clears the offer),
+     * the turn is let go and the second look runs and offers.
+     */
+    @Test
+    fun aSecondLookAskedWhileTheFirstIsStuckRunsWhenTheFirstsAskEnds() = runBlocking {
+        val server = Server().apply { savedBy(pc, "1970-01-02T00:05:02Z", "a", "b") }
+        val held = CompletableDeferred<Unit>()
+        server.onRead = {
+            if (server.asked == 1) {
+                held.await()
+                throw org.medianexus.music.net.ApiError.Network("given up")
+            }
+        }
+        val step = step(server, PretendPlayer(stamp = DAY + 300))
+        val first = scope.launch { step.check() }
+        val second = scope.launch { step.check() }
+        assertEquals("the second look read the server beside the first", 1, server.asked)
+        assertFalse(first.isCompleted)
+        assertFalse(second.isCompleted)
+        assertNull(step.elsewhere.value)
+        held.complete(Unit)
+        assertTrue(first.isCompleted)
+        assertTrue("the second look ran once the first's ask ended", second.isCompleted)
+        assertEquals(2, server.asked)
+        assertEquals("Ta", step.elsewhere.value?.title)
+    }
+
     private companion object {
         /** 1970-01-02T00:00:00Z. */
         const val DAY = 86_400L
