@@ -3094,3 +3094,42 @@ fn an_add_with_no_painted_view_goes_to_the_shown_host() {
     assert!(out.effects.iter().any(|effect| effect["say"] == words::NOT_HERE), "no host shown: {:?}", out.effects);
     assert!(p74_adds(&[&out]).is_empty());
 }
+
+/// P74 R9: in the window between a press carried out and the player's next Full (Den's Full held
+/// stale, core's summary over it), the controls that stay pressable there, Play/Pause, Next and
+/// Previous, go to core and are carried to Den: none meets core's older-view refusal ("That
+/// control was for an older player view…"). (The window's other controls take no press at all:
+/// `FollowedPressLayoutTest`.)
+#[test]
+fn the_controls_pressable_in_the_window_never_meet_the_older_view_refusal() {
+    for (press, command) in [(json!({"play": true}), Command::Play), (json!("next"), Command::Next), (json!("previous"), Command::Previous)] {
+        let mut rig = Rig::new(Some(7));
+        let (device, view, at) = p74_paused_from_the_pc(&mut rig);
+        let first = rig.turn(at, host_press(device, view, press.clone()), stopped(), &no_command, &|| None);
+        let mut outs = vec![first];
+        let mut queue: VecDeque<ToPeer> = sends(&outs[0]).collect();
+        let mut t = at + 50;
+        let mut sent = None;
+        while let Some(frame) = queue.pop_front() {
+            match LiveAsk::read(&frame.payload) {
+                Some((LiveAsk::Do { command: given, .. }, _)) => {
+                    sent = Some(given);
+                    break;
+                }
+                Some((LiveAsk::Look(_), _)) => rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                    measured(&p74_den(&rig, 2, false, Some(61.3)), p74_facts(102, 3, "paused"))),
+                _ => continue,
+            }
+            let out = rig.turn(t, Event::Ingress, stopped(), &no_command, &|| None);
+            queue.extend(sends(&out));
+            outs.push(out);
+            t += 50;
+        }
+        outs.push(rig.turn(t, Event::Tick, stopped(), &no_command, &|| None));
+        for out in &outs {
+            assert!(out.effects.iter().all(|effect| effect["say"] != words::STEERING_VIEW_CHANGED),
+                "{press}: refused as an older view in the window: {:?}", out.effects);
+        }
+        assert_eq!(sent, Some(command), "{press} pressed in the window is carried to Den");
+    }
+}
