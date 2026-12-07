@@ -635,7 +635,7 @@ internal class ShownClock {
     private var last: Clock? = null
 
     fun read(remote: Steered?, following: Boolean, localPosition: Long, localDuration: Long, localEntry: Long = 0): Clock {
-        if (remote != null) return Clock(remote.positionMs, remote.durationMs, remote.generation).also { last = it }
+        if (remote != null) return Clock(remote.positionMs, remote.durationMs, remote.entry).also { last = it }
         return if (following) last ?: Clock(0, 0, 0) else Clock(localPosition, localDuration, localEntry)
     }
 }

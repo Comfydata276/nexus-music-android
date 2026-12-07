@@ -37,6 +37,14 @@ internal data class Steered(
      * bar takes a press in the window (a drag under way when it opens is not dropped).
      */
     val seekWaits: Boolean = false,
+    /**
+     * P79: the entry the seek bar belongs to, the bridge's number for it: the same through a seek,
+     * a Pause or a minute on that entry; another for another song, queue or player, or the same
+     * song again after a Next or its end. (Not [generation]: the player moves that for every
+     * command it carries out, this phone's own seek too, and a second drag still under way when
+     * the first seek's Full came was thrown away with nothing sent: X18 B3.)
+     */
+    val entry: Long = generation,
 ) {
     /** A fresh view can change its handle while it still describes the same peer's queue. */
     fun sameQueueAs(other: Steered): Boolean =
@@ -69,11 +77,12 @@ internal data class Steered(
             // to play and whether it is sounding (the bridge's envelope).
             val wanted = envelope.value("play_wanted")?.booleanOrNull?.takeIf { !stale }
             val sounding = envelope.value("sounding")?.booleanOrNull?.takeIf { !stale }
+            val generation = against.obj("at")?.value("generation")?.longOrNull
+                ?: (against["at"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.longOrNull ?: 0
             return Steered(
                 handle = handle,
                 queueNumber = against.value("queue_number")?.longOrNull ?: return null,
-                generation = against.obj("at")?.value("generation")?.longOrNull
-                    ?: (against["at"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.longOrNull ?: 0,
+                generation = generation,
                 song = now,
                 queue = UpNext(
                     songs, manual,
@@ -95,6 +104,7 @@ internal data class Steered(
                 volume = full.value("volume")?.floatOrNull?.takeIf { !stale && view.value("can_set_volume")?.booleanOrNull == true },
                 peer = view.obj("peer"),
                 seekWaits = envelope.value("seek_waits")?.booleanOrNull == true,
+                entry = envelope.value("entry")?.longOrNull ?: generation,
             )
         }
 

@@ -36,7 +36,7 @@ struct Rig {
     machine: u64,
     phone: Phone,
     den: line::Place,
-    nonce: u8,
+    nonce: u16,
 }
 
 impl Rig {
@@ -82,7 +82,8 @@ impl Rig {
     fn turn_with_reply(&mut self, at: u64, event: Event, player: PlayerState,
         apply: &dyn Fn(&Command, Who, Option<LivePeer>) -> ApplyResult, read: &dyn Fn() -> Option<PlayerState>,
     ) -> Output {
-        let nonces = (self.nonce..self.nonce + 4).map(|n| format!("{n:02x}").repeat(16)).collect();
+        // (Past 255, for the long timelines of P79: two bytes, so no nonce comes round again.)
+        let nonces = (self.nonce..self.nonce + 4).map(|n| if n < 256 { format!("{n:02x}").repeat(16) } else { format!("{n:04x}").repeat(8) }).collect();
         self.nonce += 4;
         let out = self.phone.turn_with_reply_read(Input {
             machine: self.machine, now_ms: at, event, player, nonces,
@@ -3630,4 +3631,258 @@ fn the_controls_pressable_in_the_window_never_meet_the_older_view_refusal() {
         }
         assert_eq!(sent, Some(command), "{press} pressed in the window is carried to Den");
     }
+}
+
+// ---- P79: a second seek let go soon after the first, on the tester's timeline -------------------
+
+/// What happened on one timeline of [`p79_two_seeks`].
+struct P79Run {
+    /// Each turn's bar after the second let go (ms of the turn, the bar), `None` for a preview.
+    bars_after: Vec<(u64, Option<u64>)>,
+    /// The seeks Den was sent, in order, and those it carried out.
+    sent: Vec<f64>,
+    carried: Vec<f64>,
+    words: Vec<String>,
+    /// Where Den is at the end.
+    den_place: f64,
+    /// Every turn, for a failure's message.
+    trace: Vec<String>,
+    /// The seek bar's entry number, every turn it was given (P79: the app keys the bar on it).
+    entries: std::collections::BTreeSet<u64>,
+}
+
+/// Something else on a [`p79_timeline`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum P79Also {
+    Nothing,
+    /// Den's Fulls carry the next minute (a minute's end between its "done" and its Full).
+    FullInTheNextMinute,
+    /// Someone at the PC seeks it to 1:00 itself at this time (ms).
+    PcSeeksAt(u64),
+}
+
+/// X18's B3 as the bridge sees it (one-host, the phone following Den). From 2:00 the first seek is let
+/// go to 3:00; a second drag begins `gap_ms` after that let go, on the view the screen shows at
+/// that moment (as `SeekBar` captures it), and is let go `drag_ms` later at 4:10. Each leg through
+/// the relay takes 75 ms (X18: the PC answered 0.1 to 0.25 s after a let go), and every answer of
+/// Den's is held `late_ms` more on its way back (a slow relay). Den is a PC: a seek quoting an
+/// older generation than its own is refused "changed"; a seek carried out moves its generation
+/// and is answered "done" (buffering, no place); a Look is answered with its Full at its place.
+fn p79_two_seeks(gap_ms: u64, drag_ms: u64, late_ms: u64) -> P79Run {
+    p79_timeline(gap_ms, drag_ms, late_ms, P79Also::Nothing)
+}
+
+fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Run {
+    const LEG: u64 = 75;
+    let (mut rig, device, view) = p74_den_painted(120.0);
+    let mut generation = 1u64;
+    let mut place = 120.0;
+    let (mut sent, mut carried, mut words, mut trace, mut bars_after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut entries = std::collections::BTreeSet::new();
+    let mut pc_seek = match also { P79Also::PcSeeksAt(at) => Some(at), _ => None };
+    let full_minute = |mut state: LiveState| {
+        if also == P79Also::FullInTheNextMinute { state.against.at.minute = 2; }
+        state
+    };
+    // Frames on their way to Den (when they arrive), and Den's answers on their way back.
+    let mut to_den: Vec<(u64, ToPeer)> = Vec::new();
+    let mut to_phone: Vec<(u64, Nonce, Option<RequestId>, Payload)> = Vec::new();
+    let start = 2_000u64;
+    let (grab, release) = (start + gap_ms, start + gap_ms + drag_ms);
+    let mut handle = view;
+    let mut captured = None;
+    let mut pressed_first = false;
+    let mut released = false;
+    let mut now = 1_100u64;
+    while now < start + 9_000 {
+        // The next thing to happen: a frame arriving, a finger, or a tick every 50 ms.
+        let mut next = now + 50 - now % 50;
+        for at in to_den.iter().map(|(at, _)| *at).chain(to_phone.iter().map(|(at, ..)| *at)) {
+            next = next.min(at.max(now + 1));
+        }
+        if !pressed_first { next = next.min(start); }
+        if captured.is_none() { next = next.min(grab.max(now + 1)); }
+        if !released { next = next.min(release.max(now + 1)); }
+        if let Some(at) = pc_seek { next = next.min(at.max(now + 1)); }
+        now = next;
+        let mut pc_sought = false;
+        if pc_seek.is_some_and(|at| now >= at) {
+            // Someone at the PC seeks it itself: a summary of the same entry, a newer version.
+            pc_seek = None;
+            pc_sought = true;
+            generation += 1;
+            place = 60.0;
+            let mut facts = p74_facts(102, generation + 5, "playing");
+            facts["position_ms"] = 60_000.into();
+            facts["sound_notice"] = true.into();
+            rig.dispatch(PeerKind::State, Nonce::from_bytes([62; 16]), None, measured(&p74_den(&rig, generation, true, None), facts));
+        }
+        // Den takes what has reached it, and answers.
+        let (arrived, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut to_den).into_iter().partition(|(at, _)| *at <= now);
+        to_den = waiting;
+        for (_, frame) in arrived {
+            let back = now + LEG + late_ms;
+            match LiveAsk::read(&frame.payload) {
+                Some((LiveAsk::Do { command: Command::Seek { to }, against }, _)) => {
+                    sent.push(to);
+                    if against.at.generation < generation {
+                        to_phone.push((back, frame.nonce, frame.number, LiveAnswer::Refused(Why::Changed).payload().unwrap()));
+                    } else {
+                        generation += 1;
+                        place = to;
+                        carried.push(to);
+                        let mut state: Value = serde_json::from_slice(p74_den(&rig, generation, true, None).payload().unwrap().bytes()).unwrap();
+                        state["applied"] = json!({"state_sample": generation, "song": "song-184", "sound": "buffering",
+                            "list": {"kind": "album", "id": "al-long"}, "muted": false});
+                        to_phone.push((back, frame.nonce, frame.number,
+                            Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap()));
+                    }
+                }
+                Some((LiveAsk::Look(_), _)) => {
+                    let mut facts = p74_facts(102, generation + 10, "playing");
+                    facts["position_ms"] = ((place * 1000.0) as u64).into();
+                    to_phone.push((back, frame.nonce, frame.number, measured(&full_minute(p74_den(&rig, generation, true, Some(place))), facts)));
+                }
+                _ => {}
+            }
+        }
+        let (home, still): (Vec<_>, Vec<_>) = std::mem::take(&mut to_phone).into_iter().partition(|(at, ..)| *at <= now);
+        to_phone = still;
+        let any_home = !home.is_empty() || pc_sought;
+        for (_, nonce, number, payload) in home {
+            rig.dispatch(PeerKind::Answer, nonce, number, payload);
+        }
+        // The finger: a drag captures the view shown when it begins (`SeekBar`'s `captured`).
+        if captured.is_none() && now >= grab && pressed_first {
+            captured = Some(handle);
+        }
+        let (event, name) = if !pressed_first && now >= start {
+            pressed_first = true;
+            (host_press(device, handle, json!({"seek": 180.0})), "let go at 3:00".to_owned())
+        } else if !released && now >= release && captured.is_some() {
+            released = true;
+            (host_press(device, captured.unwrap(), json!({"seek": 250.0})), format!("let go at 4:10 on view {}", captured.unwrap()))
+        } else if any_home {
+            (Event::Ingress, "ingress".to_owned())
+        } else {
+            (Event::Tick, "tick".to_owned())
+        };
+        let pressing = matches!(event, Event::HostControl { .. });
+        let out = rig.turn(now, event, stopped(), &no_command, &|| None);
+        let preview = out.snapshot["remote_preview"].is_object();
+        let bar = if preview { None } else { out.snapshot["remote"]["position_ms"].as_u64() };
+        let said_now = said(&out);
+        if let Some(shown) = out.snapshot["remote"]["handle"].as_u64() { handle = shown; }
+        entries.extend(out.snapshot["remote"]["entry"].as_u64());
+        trace.push(format!("{now} {name}: bar {bar:?} view {handle} stale {} entry {}{}", out.snapshot["remote"]["view"]["stale"],
+            out.snapshot["remote"]["entry"], if said_now.is_empty() { String::new() } else { format!(" said {said_now:?}") }));
+        words.extend(said_now);
+        if released && (pressing || !bars_after.is_empty()) {
+            bars_after.push((now, bar));
+        }
+        for frame in sends(&out) {
+            to_den.push((now + LEG, frame));
+        }
+    }
+    P79Run { bars_after, sent, carried, words, den_place: place, trace, entries }
+}
+
+/// P79-1: every gap the tester used (and those around it), each with a drag of 250 and 400 ms, the
+/// answers on time: the last seek let go wins, nothing is said, and from its let go the bar stands
+/// at 4:10 (running on from there as Den plays), never back at 3:00 or 2:00.
+fn p79_last_seek_wins(late_ms: u64) {
+    let mut failures = Vec::new();
+    for gap in [150, 250, 360, 409, 450, 458, 520, 523, 600, 1_000] {
+        for drag in [250, 400] {
+            let run = p79_two_seeks(gap, drag, late_ms);
+            let back: Vec<_> = run.bars_after.iter().filter(|(_, bar)| bar.is_some_and(|bar| bar < 249_000)).collect();
+            if run.den_place != 250.0 || !run.words.is_empty() || !back.is_empty() || run.carried.last() != Some(&250.0) || run.entries.len() != 1 {
+                failures.push(format!("gap {gap} drag {drag} late {late_ms}: Den at {} sent {:?} carried {:?} words {:?} back {:?} entries {:?}\n    {}",
+                    run.den_place, run.sent, run.carried, run.words, back, run.entries, run.trace.join("\n    ")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} of 20 lost the last seek or showed an older place:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn a_second_seek_at_the_testers_gaps_wins_with_the_answers_on_time() {
+    p79_last_seek_wins(0);
+}
+
+#[test]
+fn a_second_seek_at_the_testers_gaps_wins_with_the_answers_a_second_late() {
+    p79_last_seek_wins(1_000);
+}
+
+#[test]
+fn a_second_seek_at_the_testers_gaps_wins_with_the_answers_three_seconds_late() {
+    p79_last_seek_wins(3_000);
+}
+
+/// P79: the second drag begun before the first seek's Full and let go after it, but someone at the
+/// PC sought it to 1:00 meanwhile: the PC's own choice wins (as for a waiting seek, P74b F1), and
+/// the person is told. (Known here before the let go, it is refused here, as for any older view;
+/// on its way, the PC refuses 4:10 itself.)
+#[test]
+fn a_second_seek_let_go_after_the_pc_sought_itself_is_refused_in_words() {
+    for (gap, pc) in [(150, 2_350), (250, 2_450), (150, 2_200), (150, 2_250)] {
+        let run = p79_timeline(gap, 250, 0, P79Also::PcSeeksAt(pc));
+        assert!(!run.carried.contains(&250.0), "gap {gap}, the PC at {pc}: 4:10 was carried out over the PC's own seek: {:?}\n    {}", run.sent, run.trace.join("\n    "));
+        assert_eq!(run.den_place, 60.0, "gap {gap}: {}", run.trace.join("\n    "));
+        assert!(!run.words.is_empty(), "gap {gap}, the PC at {pc}: refused without a word\n    {}", run.trace.join("\n    "));
+    }
+}
+
+/// P79 (P74b F1's measure): a seek waiting in the window, the first's Full carrying the next minute
+/// (a minute's end between its "done" and its Full). The PC chose nothing: the waiting seek is
+/// sent, not dropped as "changed".
+#[test]
+fn a_waiting_seek_is_sent_when_the_firsts_full_is_in_the_next_minute() {
+    // The answers a second late: "done" at 3.15 s, the Full at 4.3 s; let go at 3.55 s, in between.
+    let run = p79_timeline(1_300, 250, 1_000, P79Also::FullInTheNextMinute);
+    assert_eq!(run.carried, vec![180.0, 250.0], "{:?}\n    {}", run.words, run.trace.join("\n    "));
+    assert!(run.words.is_empty(), "{:?}", run.words);
+}
+
+/// P79: the entry number the app keys the seek bar on holds through this phone's seeks (the PC's
+/// generation moving for each), and moves when the same song starts again after its end
+/// (repeat-one: the bridge's other entry), once its Full has come.
+#[test]
+fn the_seek_bars_entry_holds_through_seeks_and_moves_for_the_same_song_again() {
+    let run = p79_two_seeks(450, 250, 0);
+    assert_eq!(run.entries.len(), 1, "{:?}", run.entries);
+
+    let (mut rig, _, _) = p74_den_painted(598.0);
+    let near_end = rig.turn(2_200, Event::Tick, stopped(), &no_command, &|| None);
+    let before = near_end.snapshot["remote"]["entry"].as_u64().expect("an entry number");
+    let mut facts = p74_facts(102, 2, "starting");
+    facts["position_ms"] = 0.into();
+    facts["sound_notice"] = true.into();
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([62; 16]), None, measured(&p74_den(&rig, 2, true, None), facts));
+    let again = rig.turn(2_300, Event::Ingress, stopped(), &no_command, &|| None);
+    assert!(again.snapshot["remote_preview"].is_object(), "{}", again.snapshot);
+    let mut frames: Vec<ToPeer> = sends(&again).collect();
+    let mut at = 2_350;
+    let mut after = None;
+    let mut seen = Vec::new();
+    for _ in 0..120 {
+        for frame in std::mem::take(&mut frames) {
+            if let Some((LiveAsk::Look(_), _)) = LiveAsk::read(&frame.payload) {
+                let mut facts = p74_facts(102, 3, "playing");
+                facts["position_ms"] = 0.into();
+                rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, measured(&p74_den(&rig, 2, true, Some(0.0)), facts));
+            }
+        }
+        let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+        frames = sends(&out).collect();
+        at += 50;
+        seen.push(format!("{at}: preview {} stale {} entry {}", out.snapshot["remote_preview"], out.snapshot["remote"]["view"]["stale"], out.snapshot["remote"]["entry"]));
+        if out.snapshot["remote_preview"].is_null() && out.snapshot["remote"]["view"]["stale"] == false {
+            after = out.snapshot["remote"]["entry"].as_u64();
+            break;
+        }
+    }
+    let after = after.unwrap_or_else(|| panic!("the new Full painted: {seen:#?}"));
+    assert_ne!(after, before, "the same song again is another entry for the bar");
 }

@@ -66,5 +66,35 @@ class ShownClockTest {
         assertEquals("not following: this phone's own", ownPlayer, clock.read(null, following = false, ownPlayer, 600_000).positionMs)
     }
 
+    /**
+     * P79 (X18 B3): the seek bar is keyed on the clock's entry, and a drag lives only as long as
+     * the key. Through a seek pressed here and carried out (the player's generation moving for it,
+     * the Full after it) the entry stays, so a second drag under way when that Full comes is not
+     * thrown away; on the new song after the PC's own Next it moves.
+     */
+    @Test
+    fun theBarsEntryHoldsThroughASeekCarriedOutAndMovesForAnotherSong() {
+        val text = checkNotNull(javaClass.getResource("/link/p74-followed-seek.json")).readText()
+        val cases = Json.parseToJsonElement(text).jsonObject.getValue("one_host").jsonObject
+        var generationsMoved = false
+        for ((case, states) in cases) {
+            val clock = ShownClock()
+            val read = states.jsonArray().map { state ->
+                val snapshot = state.getValue("snapshot").jsonObject
+                val preview = snapshot["remote_preview"] is JsonObject
+                val remote = (snapshot["remote"] as? JsonObject)?.takeUnless { preview }?.let(Steered::read)
+                Triple(preview, remote?.generation, clock.read(remote, following = true, ownPlayer, 600_000).entry)
+            }
+            val beforeAnotherSong = read.takeWhile { !it.first }
+            val generations = beforeAnotherSong.mapNotNull { it.second }.toSet()
+            if (generations.size > 1) generationsMoved = true
+            assertEquals("$case: one entry for the bar while the same song plays, through generations $generations",
+                1, beforeAnotherSong.map { it.third }.toSet().size)
+            val after = read.drop(beforeAnotherSong.size).lastOrNull { it.second != null }
+            if (after != null) assertTrue("$case: the new song is another entry", after.third != beforeAnotherSong.first().third)
+        }
+        assertTrue("the seek moved the player's generation in some case (else this proves nothing)", generationsMoved)
+    }
+
     private fun kotlinx.serialization.json.JsonElement.jsonArray() = (this as JsonArray).map { it.jsonObject }
 }
