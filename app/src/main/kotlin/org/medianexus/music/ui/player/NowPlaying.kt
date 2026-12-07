@@ -419,7 +419,10 @@ private fun ColumnScope.Controls(
         overflow = TextOverflow.Ellipsis,
     )
     val held = host?.dim == true
-    if (!awaitingFull || previewing) SeekBar(remote, aim, held, takesPress = takesPress, atStart = previewing)
+    // (P74 third round, T2: a newer seek in that window waits in the bridge while one let go here
+    // still holds, so the bar takes it; a drag under way when the window opens is not dropped.)
+    val seekTakesPress = takesPress || !previewing && remote?.seekWaits == true
+    if (!awaitingFull || previewing) SeekBar(remote, aim, held, takesPress = seekTakesPress, atStart = previewing)
     TransportControls(playing, shuffle, repeat, canPrevious, modesEnabled = !awaitingFull || previewing, host = host, aim = aim, modesTakePress = takesPress)
     if (host?.reconnecting != true) host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
     // The sleep timer and the lyrics (Windows' player bar has both), then the queue.

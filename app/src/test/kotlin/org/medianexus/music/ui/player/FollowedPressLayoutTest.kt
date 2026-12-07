@@ -313,7 +313,10 @@ class FollowedPressLayoutTest {
      *  happen inside its hold, as the bridge gives them (`p74-followed-seek.json`, written and
      *  checked by `a_seek_on_the_followed_player_shows_the_bridges_hold_on_every_path`): Now
      *  Playing's time is the bridge's in every state, never the place from before the seek (the
-     *  stray frame), and a refused seek is never shown where it was let go. */
+     *  stray frame), and a refused seek is never shown where it was let go. Third closing round
+     *  (T2): one host, in the window while a seek let go here still holds, the bar takes a newer
+     *  seek (the bridge keeps it until the player's Full, then sends it); R9 keeps the bar from
+     *  every other window (`nothingMoves`). */
     @Test
     fun aSeekOnTheFollowedPlayerShowsTheBridgesBarOnNowPlaying() {
         val app = RuntimeEnvironment.getApplication() as App
@@ -325,6 +328,7 @@ class FollowedPressLayoutTest {
         val cases = Json.parseToJsonElement(text).jsonObject.getValue(if (oneHost) "one_host" else "steer").jsonObject
         val link = paint.opened(scope)
         graphField.set(app.graph, link)
+        var waits = 0
         try {
             for ((case, states) in cases) {
                 val window = Robolectric.buildActivity(ComponentActivity::class.java).setup()
@@ -359,10 +363,17 @@ class FollowedPressLayoutTest {
                             assertTrue("$name: the time is the bridge's, $time: $texts", time in texts)
                         }
                     }
+                    val remote = snapshot["remote"] as? JsonObject
+                    if (remote?.get("seek_waits")?.jsonPrimitive?.content == "true" && remote["lines_current"]?.jsonPrimitive?.content == "true") {
+                        waits++
+                        assertEquals("$name: in the window with a seek here holding, the bar takes a newer seek (T2)",
+                            true, presses(window.get())["seek"])
+                    }
                 }
                 window.pause().stop().destroy()
                 frames()
             }
+            if (oneHost) assertTrue("the states include the window with a seek here holding: $waits", waits >= 4)
         } finally {
             graphField.set(app.graph, original)
             scope.cancel()

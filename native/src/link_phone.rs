@@ -1822,6 +1822,7 @@ impl Phone {
         let held_clock = self.held_clock;
         let summary_playing = on_full.as_ref().is_some_and(|summary| summary.playing);
         let mut drawn = None;
+        let one_host = self.host.is_some();
         let view = view.map(|view| {
             let handle = self.views.remember(view.clone());
             let (peer, against) = (view.peer, view.against);
@@ -1840,6 +1841,12 @@ impl Phone {
                 position_ms = position_ms.min(duration);
             }
             let mut envelope = json!({"handle": handle, "view": view, "position_ms": position_ms});
+            if one_host && seek_hold.is_some_and(|hold| hold.peer == peer) {
+                // P74 third round (T2): a seek let go here still holds on this player. A newer
+                // seek let go on this view in the window before its Full waits in the bridge for
+                // that Full and then goes, so the bar takes it (R9 kept it from core's refusal).
+                envelope["seek_waits"] = true.into();
+            }
             if summary_on_full {
                 envelope["lines_current"] = true.into();
                 // P74 R12: what the player is doing is the summary's, not the older Full's (the

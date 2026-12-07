@@ -31,6 +31,12 @@ internal data class Steered(
     val repeat: Int,
     val volume: Float?,
     private val peer: JsonObject?,
+    /**
+     * P74 third round (T2): a seek let go here still holds on this player (one host). A newer
+     * seek let go in [window] waits in the bridge for the player's Full and then goes, so the seek
+     * bar takes a press in the window (a drag under way when it opens is not dropped).
+     */
+    val seekWaits: Boolean = false,
 ) {
     /** A fresh view can change its handle while it still describes the same peer's queue. */
     fun sameQueueAs(other: Steered): Boolean =
@@ -88,6 +94,7 @@ internal data class Steered(
                 repeat = full.value("repeat")?.intOrNull ?: Repeat.OFF,
                 volume = full.value("volume")?.floatOrNull?.takeIf { !stale && view.value("can_set_volume")?.booleanOrNull == true },
                 peer = view.obj("peer"),
+                seekWaits = envelope.value("seek_waits")?.booleanOrNull == true,
             )
         }
 
