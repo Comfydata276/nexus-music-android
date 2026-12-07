@@ -3659,6 +3659,14 @@ enum P79Also {
     FullInTheNextMinute,
     /// Someone at the PC seeks it to 1:00 itself at this time (ms).
     PcSeeksAt(u64),
+    /// The rig's PC (P79's walk): each leg 5 ms; it pushes its state (same version, its sound
+    /// "playing" at its place, no Full) 18 ms after "done" and 80 ms after each Full.
+    FastPcThatPushes,
+    /// As `FastPcThatPushes`, with a screen `behind` ms behind the bridge (a drag captures the
+    /// view painted that long before it begins: the walk's emulator), and its Fulls `full_late`
+    /// ms later (the walk: the phone's Look went 120 ms after "done", paced by the Looks before
+    /// it, so the Full came after a second let go).
+    FastPcAnd { behind: u64, full_late: u64 },
 }
 
 /// X18's B3 as the bridge sees it (one-host, the phone following Den). From 2:00 the first seek is let
@@ -3673,12 +3681,15 @@ fn p79_two_seeks(gap_ms: u64, drag_ms: u64, late_ms: u64) -> P79Run {
 }
 
 fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Run {
-    const LEG: u64 = 75;
+    let fast = matches!(also, P79Also::FastPcThatPushes | P79Also::FastPcAnd { .. });
+    let (lag, full_late) = if let P79Also::FastPcAnd { behind, full_late } = also { (behind, full_late) } else { (0, 0) };
+    let leg: u64 = if fast { 5 } else { 75 };
     let (mut rig, device, view) = p74_den_painted(120.0);
     let mut generation = 1u64;
     let mut place = 120.0;
     let (mut sent, mut carried, mut words, mut trace, mut bars_after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut entries = std::collections::BTreeSet::new();
+    let mut pushes = 0u8;
     let mut pc_seek = match also { P79Also::PcSeeksAt(at) => Some(at), _ => None };
     let full_minute = |mut state: LiveState| {
         if also == P79Also::FullInTheNextMinute { state.against.at.minute = 2; }
@@ -3686,10 +3697,11 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
     };
     // Frames on their way to Den (when they arrive), and Den's answers on their way back.
     let mut to_den: Vec<(u64, ToPeer)> = Vec::new();
-    let mut to_phone: Vec<(u64, Nonce, Option<RequestId>, Payload)> = Vec::new();
+    let mut to_phone: Vec<(u64, PeerKind, Nonce, Option<RequestId>, Payload)> = Vec::new();
     let start = 2_000u64;
     let (grab, release) = (start + gap_ms, start + gap_ms + drag_ms);
     let mut handle = view;
+    let mut painted = vec![(0u64, view)];
     let mut captured = None;
     let mut pressed_first = false;
     let mut released = false;
@@ -3721,12 +3733,12 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
         let (arrived, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut to_den).into_iter().partition(|(at, _)| *at <= now);
         to_den = waiting;
         for (_, frame) in arrived {
-            let back = now + LEG + late_ms;
+            let back = now + leg + late_ms;
             match LiveAsk::read(&frame.payload) {
                 Some((LiveAsk::Do { command: Command::Seek { to }, against }, _)) => {
                     sent.push(to);
                     if against.at.generation < generation {
-                        to_phone.push((back, frame.nonce, frame.number, LiveAnswer::Refused(Why::Changed).payload().unwrap()));
+                        to_phone.push((back, PeerKind::Answer, frame.nonce, frame.number, LiveAnswer::Refused(Why::Changed).payload().unwrap()));
                     } else {
                         generation += 1;
                         place = to;
@@ -3734,14 +3746,31 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
                         let mut state: Value = serde_json::from_slice(p74_den(&rig, generation, true, None).payload().unwrap().bytes()).unwrap();
                         state["applied"] = json!({"state_sample": generation, "song": "song-184", "sound": "buffering",
                             "list": {"kind": "album", "id": "al-long"}, "muted": false});
-                        to_phone.push((back, frame.nonce, frame.number,
+                        to_phone.push((back, PeerKind::Answer, frame.nonce, frame.number,
                             Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap()));
+                        if fast {
+                            // (As the walk's PC: its sound "playing" at the new place 18 ms after "done".)
+                            let mut facts = p74_facts(102, generation + 12, "playing");
+                            facts["position_ms"] = ((place * 1000.0) as u64).into();
+                            facts["sound_notice"] = true.into();
+                            pushes += 1;
+                            to_phone.push((back + 18, PeerKind::State, Nonce::from_bytes([200u8.wrapping_add(pushes); 16]), None,
+                                measured(&p74_den(&rig, generation, true, None), facts)));
+                        }
                     }
                 }
                 Some((LiveAsk::Look(_), _)) => {
                     let mut facts = p74_facts(102, generation + 10, "playing");
                     facts["position_ms"] = ((place * 1000.0) as u64).into();
-                    to_phone.push((back, frame.nonce, frame.number, measured(&full_minute(p74_den(&rig, generation, true, Some(place))), facts)));
+                    to_phone.push((back + full_late, PeerKind::Answer, frame.nonce, frame.number, measured(&full_minute(p74_den(&rig, generation, true, Some(place))), facts)));
+                    if fast {
+                        let mut facts = p74_facts(102, generation + 11, "playing");
+                        facts["position_ms"] = ((place * 1000.0) as u64 + 80).into();
+                        facts["sound_notice"] = true.into();
+                        pushes += 1;
+                        to_phone.push((back + full_late + 80, PeerKind::State, Nonce::from_bytes([200u8.wrapping_add(pushes); 16]), None,
+                            measured(&p74_den(&rig, generation, true, None), facts)));
+                    }
                 }
                 _ => {}
             }
@@ -3749,12 +3778,12 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
         let (home, still): (Vec<_>, Vec<_>) = std::mem::take(&mut to_phone).into_iter().partition(|(at, ..)| *at <= now);
         to_phone = still;
         let any_home = !home.is_empty() || pc_sought;
-        for (_, nonce, number, payload) in home {
-            rig.dispatch(PeerKind::Answer, nonce, number, payload);
+        for (_, kind, nonce, number, payload) in home {
+            rig.dispatch(kind, nonce, number, payload);
         }
         // The finger: a drag captures the view shown when it begins (`SeekBar`'s `captured`).
         if captured.is_none() && now >= grab && pressed_first {
-            captured = Some(handle);
+            captured = painted.iter().rev().find(|(at, _)| *at + lag <= now).map(|(_, shown)| *shown);
         }
         let (event, name) = if !pressed_first && now >= start {
             pressed_first = true;
@@ -3772,7 +3801,10 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
         let preview = out.snapshot["remote_preview"].is_object();
         let bar = if preview { None } else { out.snapshot["remote"]["position_ms"].as_u64() };
         let said_now = said(&out);
-        if let Some(shown) = out.snapshot["remote"]["handle"].as_u64() { handle = shown; }
+        if let Some(shown) = out.snapshot["remote"]["handle"].as_u64() {
+            if shown != handle { painted.push((now, shown)); }
+            handle = shown;
+        }
         entries.extend(out.snapshot["remote"]["entry"].as_u64());
         trace.push(format!("{now} {name}: bar {bar:?} view {handle} stale {} entry {}{}", out.snapshot["remote"]["view"]["stale"],
             out.snapshot["remote"]["entry"], if said_now.is_empty() { String::new() } else { format!(" said {said_now:?}") }));
@@ -3781,7 +3813,7 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
             bars_after.push((now, bar));
         }
         for frame in sends(&out) {
-            to_den.push((now + LEG, frame));
+            to_den.push((now + leg, frame));
         }
     }
     P79Run { bars_after, sent, carried, words, den_place: place, trace, entries }
@@ -3886,3 +3918,29 @@ fn the_seek_bars_entry_holds_through_seeks_and_moves_for_the_same_song_again() {
     let after = after.unwrap_or_else(|| panic!("the new Full painted: {seen:#?}"));
     assert_ne!(after, before, "the same song again is another entry for the bar");
 }
+
+/// P79 walk (the rig's own PC): it answers in a few ms and pushes its state 80 ms after each Full.
+/// The second seek at the short gaps (from let go to let go, as the walk's tapper measured them,
+/// with its 100 ms drags: the second drag begun 30 ms after the first let go) still wins, with
+/// nothing said, whether the screen paints with the bridge or up to 200 ms behind it.
+#[test]
+fn a_second_seek_wins_against_a_fast_pc_that_pushes_its_state() {
+    let mut failures = Vec::new();
+    let gaps = [130, 140, 150, 170, 200, 220, 233, 250, 300, 360, 450].into_iter()
+        .flat_map(|gap| [100, 250].into_iter().filter(move |drag| drag + 30 <= gap).map(move |drag| (gap, drag)));
+    let screens = [(0, 0), (60, 0), (120, 0), (200, 0), (0, 60), (0, 120), (0, 200), (100, 120)];
+    for ((gap, drag), (lag, full_late)) in gaps.flat_map(|gap| screens.into_iter().map(move |screen| (gap, screen))) {
+        for late in [0, 1_000, 3_000] {
+            let also = if (lag, full_late) == (0, 0) { P79Also::FastPcThatPushes } else { P79Also::FastPcAnd { behind: lag, full_late } };
+            let run = p79_timeline(gap - drag, drag, late, also);
+            let back: Vec<_> = run.bars_after.iter().filter(|(_, bar)| bar.is_some_and(|bar| bar < 249_000)).collect();
+            if run.den_place != 250.0 || !run.words.is_empty() || !back.is_empty() || run.carried.last() != Some(&250.0) {
+                failures.push(format!("gap {gap} drag {drag} screen {lag} ms behind, Full {full_late} ms late, answers {late} ms late: \
+                    Den at {} sent {:?} words {:?} back {:?}\n    {}",
+                    run.den_place, run.sent, run.words, &back[..back.len().min(3)], run.trace.join("\n    ")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} lost:\n{}", failures.len(), failures.join("\n"));
+}
+

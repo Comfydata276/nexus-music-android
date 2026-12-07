@@ -1192,13 +1192,13 @@ impl Phone {
         effects
     }
 
-    /// Note a press of the person's as it is made: its name, and the player it went to.
     /// The followed (or steered) player's view as core holds it now.
     fn current_player_view(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<RemoteView> {
         self.device.view(now_ms, authorized)
             .or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, authorized).and_then(|host| host.host_player)).flatten())
     }
 
+    /// Note a press of the person's as it is made: its name, and the player it went to.
     fn note_press(&mut self, name: Option<&'static str>, nonce: Option<Nonce>) {
         self.calling_press = None;
         self.refused_here.set(false);
@@ -1490,7 +1490,8 @@ impl Phone {
                 // P79: a view is older when core now knows a newer version of that player, or counts the
                 // version it shows as out of date (a "done" has come): a view kept by a handle is as it
                 // was painted, so a drag begun before "done" quotes a view stored as current.
-                let followed = self.current_player_view(now_ms, &authorized);
+                let seek_here = !steer && matches!(&event, Event::HostControl { view: Some(_), action: ScreenAction::Transport(Press::Seek(_)), .. });
+                let followed = if seek_here { self.current_player_view(now_ms, &authorized) } else { None };
                 let older = |view: &RemoteView| view.stale || followed.as_ref().is_some_and(|now| now.peer == view.peer
                     && (now.stale || version_order(now.against) > version_order(view.against)));
                 let wanted = match &event {
@@ -1652,9 +1653,13 @@ impl Phone {
                     .or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized).and_then(|host| host.host_player)).flatten())
                     .filter(|view| view.peer == hold.peer && !view.stale && version_order(view.against) > version_order(hold.against)));
                 // (P79: by the generation, which only a change moves; not the minute, which a Full
-                // after a "done" can carry on by itself across a minute's end.)
+                // after a "done" can carry on by itself across a minute's end. The versions the
+                // seeks held here make when carried out, one each, are this phone's, not the PC's:
+                // their Full can come on the turn the second is let go, or after a drag that quoted
+                // the view their "done" made out of date.)
+                let own = hold.map_or(0, |hold| hold.against.at.generation.saturating_add(hold.seeks));
                 let chosen_there = |against: Against| !wanted.pressed_since && against.queue_number == wanted.queue_number
-                    && against.at.generation > wanted.seen.at.generation;
+                    && against.at.generation > wanted.seen.at.generation.max(own);
                 let summary_there = self.device.host_summary(now_ms, &authorized).is_some_and(|summary| summary.peer == wanted.peer
                     && summary.entry.as_ref().is_none_or(|entry| Some(entry) == wanted.song.as_ref()) && chosen_there(summary.against));
                 let full_there = full.as_ref().is_some_and(|full| chosen_there(full.against));
