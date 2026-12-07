@@ -45,6 +45,12 @@ class StandInServer {
      *  after this many milliseconds: a slow first connection (P73). */
     @Volatile var secondPingAfterMillis = 0L
 
+    /** Set, the second ping is never answered while the server runs: a link that swallows it,
+     *  as a server truly out of reach does (P74 R16: an answer that comes after the ask was
+     *  given up is now heard, and any answer is a reason to ask again). */
+    @Volatile var secondPingUnanswered = false
+    private val pingHeld = java.util.concurrent.CountDownLatch(1)
+
     fun start() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -53,6 +59,7 @@ class StandInServer {
                 asked += named
                 holdOnce.remove(named)?.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 if (named == "ping" && secondPingAfterMillis > 0 && asked.count { it == "ping" } == 2) Thread.sleep(secondPingAfterMillis)
+                if (named == "ping" && secondPingUnanswered && asked.count { it == "ping" } == 2) pingHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 if (endpoint == "stream" && holdStreams) streamsHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 val refusal = refuses[endpoint]
                 val body = if (refusal != null) {
@@ -69,6 +76,7 @@ class StandInServer {
 
     fun stop() {
         streamsHeld.countDown()
+        pingHeld.countDown()
         server.close()
     }
 

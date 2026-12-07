@@ -349,6 +349,92 @@ class ServerWatchTest {
         assertFalse(watch.state.value.unreachable)
     }
 
+    // ---- P74 R16: the first ask given up, and its answer late -----------------------------------
+
+    /** A watch whose first ask gives up after four seconds, as the app's does. */
+    private fun TestScope.givingUp() = ServerWatch(
+        backgroundScope,
+        ping = { pings++; answer() },
+        cameOnline = { online++ }, signInGone = { signedOut++ }, caughtUp = { caughtUp++ },
+        firstGivesUpAfter = 4_000,
+    )
+
+    /** The ordinary case: the first ask answered inside its four seconds is the server there,
+     *  asked once and at once, with nothing more asked after. */
+    @Test
+    fun aFirstAskAnsweredInTimeIsTheServerThereWithNothingMoreAsked() = runTest {
+        answer = { kotlinx.coroutines.delay(3_000) }
+        val watch = givingUp()
+        watch.begin(networkThere = true)
+        runCurrent()
+        assertFalse(watch.state.value.sure)
+        advanceTimeBy(3_001)
+        runCurrent()
+        assertTrue(watch.state.value.sure)
+        assertFalse(watch.offline)
+        assertEquals(1, pings)
+        advanceTimeBy(ServerWatch.AGAIN_MILLIS * 2)
+        runCurrent()
+        assertEquals("nothing asked once the server is there", 1, pings)
+    }
+
+    /** A slow first connection: the first ask is given up at four seconds (out of reach, and
+     *  sure of it), and its answer two seconds later is the server there: asked again at once,
+     *  not at the watch's turn fifteen seconds on. It used to be thrown away with the ask. */
+    @Test
+    fun aFirstAskGivenUpAndAnsweredLateIsAskedAgainAtOnce() = runTest {
+        var asked = 0
+        answer = { if (++asked == 1) kotlinx.coroutines.delay(6_000) }
+        val watch = givingUp()
+        watch.begin(networkThere = true)
+        advanceTimeBy(4_001)
+        runCurrent()
+        assertTrue("given up: out of reach", watch.state.value.unreachable)
+        assertTrue(watch.state.value.sure)
+        assertEquals(1, pings)
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals("its answer came: asked again at once", 2, pings)
+        assertFalse(watch.state.value.unreachable)
+        assertEquals(1, online)
+        assertEquals(0, signedOut)
+    }
+
+    /** Its late answer an error: nothing is asked before the watch's own turn. */
+    @Test
+    fun aFirstAskGivenUpThatFailsLateAsksNothingBeforeTheWatchsTurn() = runTest {
+        var asked = 0
+        answer = { if (++asked == 1) { kotlinx.coroutines.delay(6_000); throw ApiError.Network("gone") } }
+        val watch = givingUp()
+        watch.begin(networkThere = true)
+        advanceTimeBy(4_001 + 3_000)
+        runCurrent()
+        assertTrue(watch.state.value.unreachable)
+        assertEquals(1, pings)
+        advanceTimeBy(ServerWatch.AGAIN_MILLIS)
+        runCurrent()
+        assertEquals("the watch's turn", 2, pings)
+        assertFalse(watch.state.value.unreachable)
+    }
+
+    /** Its late answer for an account that has gone meanwhile: nothing is asked for it. */
+    @Test
+    fun aLateAnswerToAGivenUpFirstAskForAnAccountThatHasGoneAsksNothing() = runTest {
+        var asked = 0
+        answer = { if (++asked == 1) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { kotlinx.coroutines.delay(6_000) } }
+        val watch = givingUp()
+        watch.begin(networkThere = true)
+        advanceTimeBy(4_001)
+        runCurrent()
+        assertTrue(watch.state.value.unreachable)
+        watch.reset()
+        advanceTimeBy(ServerWatch.AGAIN_MILLIS * 2)
+        runCurrent()
+        assertEquals(1, pings)
+        assertFalse(watch.state.value.unreachable)
+        assertEquals(0, online)
+    }
+
     @Test
     fun losingTheNetworkIsOutOfReachAtOnce() = runTest {
         val watch = watch()

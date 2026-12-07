@@ -1,12 +1,15 @@
 package org.medianexus.music
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.medianexus.music.net.ApiError
 
 /** Where the app stands with the server: offline mode switched on by hand, and whether the
@@ -77,6 +80,9 @@ class ServerWatch(
     /** The first ask after an account is taken on: the same question, given up on sooner
      *  (see [begin]). */
     private val firstPing: suspend () -> Unit = ping,
+    /** How long the first ask is waited for before it is given up (0: as long as the request
+     *  itself may take). Given up, its answer is still listened for: see [firstAsk]. */
+    private val firstGivesUpAfter: Long = 0L,
     /** Whether there is a reason to know now whether the server is back (see the class). */
     private val wanted: () -> Boolean = { true },
     /** The clock the time out of reach is counted on (milliseconds). */
@@ -239,7 +245,7 @@ class ServerWatch(
         val error: ApiError? = if (!mayAsk()) {
             NOT_ASKED
         } else {
-            try {
+            if (first && firstGivesUpAfter > 0) firstAsk(asked) else try {
                 if (first) firstPing() else ping()
                 null
             } catch (e: ApiError) {
@@ -272,6 +278,44 @@ class ServerWatch(
             }
         }
         tell?.invoke()
+    }
+
+    /**
+     * The first ask after an account is taken on, given up after [firstGivesUpAfter] (the car,
+     * started in a dead spot, is shown what is on the phone without waiting longer), **but not
+     * thrown away**: a slow first connection that answers a moment after it was given up is the
+     * server there, and the watch takes its next turn at once ([lateAnswer]) rather than leave
+     * the app out of reach until its own turn fifteen seconds on. (A late answer used to be
+     * dropped with the ask: with only the car browsing, the server was heard from about 19 s
+     * after the car's first request, P74 R16.) The answer is asked after again rather than taken
+     * as it stands, so it goes through the one way of asking and the newest answer still wins.
+     */
+    private suspend fun firstAsk(asked: Long): ApiError? {
+        val reply = scope.async {
+            try {
+                firstPing()
+                null
+            } catch (e: ApiError) {
+                e
+            }
+        }
+        val inTime = try {
+            withTimeoutOrNull(firstGivesUpAfter) { reply.join(); true } == true
+        } catch (e: CancellationException) {
+            // This ask was given up for a newer one, or the account has gone: so is its reply.
+            reply.cancel()
+            throw e
+        }
+        if (inTime) return reply.await()
+        scope.launch { if (reply.await() == null) lateAnswer(asked) }
+        return TOO_SLOW
+    }
+
+    /** The server answered an ask that had been given up (see [firstAsk]): if it is still taken
+     *  to be out of reach, for the same account, it is asked again now. */
+    private fun lateAnswer(asked: Long) {
+        if (generation.get() != asked) return
+        if (now.value.unreachable && !now.value.manual) ask(afresh = true)
     }
 
     /** The server answered a ping: back, if it was out of reach; caught up with, if offline
@@ -327,6 +371,9 @@ class ServerWatch(
     companion object {
         /** An ask that may not be made (see `mayAsk`). */
         private val NOT_ASKED = ApiError.Network("Not asked.")
+
+        /** The first ask, given up (see `firstGivesUpAfter`). */
+        private val TOO_SLOW = ApiError.Network("It took too long to answer.")
 
         /** How often the server is asked again when it has just gone out of reach, as on
          *  Windows. */

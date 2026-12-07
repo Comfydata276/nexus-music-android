@@ -200,11 +200,8 @@ class Graph(
         ping = { accounts.state.value?.api?.ping() },
         // The first ask after start-up is given a few seconds, not the half minute a request
         // may take: on a link that swallows everything, the car must not wait that long to
-        // be shown what is on the phone.
-        firstPing = {
-            kotlinx.coroutines.withTimeoutOrNull(FIRST_ASK_MILLIS) { accounts.state.value?.api?.ping(); Unit }
-                ?: throw org.medianexus.music.net.ApiError.Network("It took too long to answer.")
-        },
+        // be shown what is on the phone. (Its answer, if it comes later, is still heard.)
+        firstGivesUpAfter = FIRST_ASK_MILLIS,
         cameOnline = { caughtUp(back = true) },
         // **A refusal by the music server never signs anyone out** (the backend design's 6.3):
         // the client set that login aside the moment it was refused and told the shared core's

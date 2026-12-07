@@ -76,9 +76,13 @@ class CarListStartTest {
         server.answersById["getPlaylist p1"] = """"playlist":{"id":"p1","name":"First","songCount":4,"entry":[${songs("a")}]}"""
         server.answersById["getPlaylist p2"] = """"playlist":{"id":"p2","name":"Second","songCount":4,"entry":[${songs("b")}]}"""
         server.start()
-        // (P73: these begin with the first ask after the sign-in given up, as on a slow first
-        // connection: the ping answered after six seconds, the ask giving up at four.)
-        if (name.methodName in FIRST_ASK_GIVEN_UP) server.secondPingAfterMillis = 6_000
+        // (P73: these begin with the first ask after the sign-in given up at four seconds, the
+        // server out of reach: that ping is never answered. R16: in the test of a slow first
+        // connection, it is answered at six.)
+        if (name.methodName in FIRST_ASK_GIVEN_UP) server.secondPingUnanswered = true
+        if (name.methodName in FIRST_ASK_ANSWERED_LATE) server.secondPingAfterMillis = 6_000
+        // (R16(b): the same first ask slow, but answered inside its four seconds.)
+        if (name.methodName in FIRST_ASK_IN_TIME) server.secondPingAfterMillis = 2_000
         server.signIn(app)
         // A car: another app, trusted by Android as Android Auto is (it may read notifications).
         shadowOf(app.packageManager).installPackage(PackageInfo().apply {
@@ -615,56 +619,96 @@ class CarListStartTest {
         assertEquals("nothing asked over a turn of the watch", 0, pingsOver(17_000))
     }
 
+    /** A row of Home only the server has: an album in its recently played and added lists,
+     *  which nothing on the phone holds (no page of them is kept before the car asks, and
+     *  offline Home shows only albums that play). */
+    private val serverOnly = "Only On The Server"
+
+    private fun serverOnlyAlbum() {
+        server.answers["getAlbumList2"] = """"albumList2":{"album":[{"id":"al-s","name":"$serverOnly","artist":"Somebody","artistId":"ar-s","songCount":3}]}"""
+    }
+
+    private fun titles(browser: MediaBrowser) = children(browser, "home").map { it.mediaMetadata.title.toString() }
+
     /**
-     * P74 item 4a. The app started by the car: the car's first request comes while the first
-     * ask after the sign-in is still out (unanswered, not yet given up). The car is shown what
-     * the phone has of Home (at once from kept pages; with none, once that ask is given up at
-     * four seconds), and its Home becomes the server's lists once the server is heard from,
-     * with no screen, no playback, nothing held.
-     *
-     * Measured: a car arriving beside the ask cannot hurry it (one ask at a time), so when
-     * that ask is given up at four seconds the next is the watch's own turn, fifteen seconds
-     * on: from the car's first request to the server heard from is about 19 s (printed).
+     * The app started by the car, whose first request comes while the first ask after the
+     * sign-in is out; Home is the server's lists once the server is heard from, with no screen,
+     * no playback, nothing held, and the car is told. Both ways the first ask can end:
+     * given up and answered late, or answered in time. `what`: for the messages.
+     * Returns ms to the server heard from (from the car's first request), and whether the app
+     * took the server to be out of reach meanwhile.
      */
-    @Test
-    fun theCarsFirstRequestWhileTheFirstAskIsOutGetsTheServersLists() {
+    private fun carAsksWhileTheFirstAskIsOut(what: String): Pair<Long, Boolean> {
+        serverOnlyAlbum()
         until("the first ask after the sign-in is out") { pings() == 2 && !app.graph.watch.state.value.sure }
         val asked = System.nanoTime()
         val changes = mutableSetOf<String>()
         val car = browser(changes)
         answer(car.subscribe("home", null))
-        val meanwhile = children(car, "home").map { it.mediaId }
+        changes.clear()
+        val meanwhile = titles(car)
         val shownAfter = (System.nanoTime() - asked) / 1_000_000
         // (With nothing of it kept on the phone, Home waits for the first ask's verdict, a few
         // seconds at most, as `CarTree.first` has it: the ask's four seconds, never longer.)
-        assertTrue("the car is answered within the first ask's own seconds: $shownAfter ms",
+        assertTrue("$what: the car is answered within the first ask's own seconds: $shownAfter ms",
             shownAfter < ServerWatch.STALE_ASK_MILLIS + 2_000)
-        // (What the car is shown first is what the phone has of Home: kept pages from the
-        // sign-in if they were kept in time, with Liked songs among them; else the phone's own.)
-        val kept = "liked" in meanwhile
-        assertTrue("not yet heard from when the car is first answered", app.graph.watch.state.value.let { !it.sure || it.offline })
-        changes.clear()
+        val firstHomeWasTheServers = serverOnly in meanwhile
+        var wentOutOfReach = false
         val limit = System.nanoTime() + 45_000_000_000L
         while (!app.graph.watch.state.value.let { it.sure && !it.offline }) {
+            if (app.graph.watch.state.value.unreachable) wentOutOfReach = true
             settle()
-            check(System.nanoTime() < limit) { "the server never heard from with only the car browsing (45 s); ${pings()} pings" }
-            Thread.sleep(20)
+            check(System.nanoTime() < limit) { "$what: the server never heard from with only the car browsing (45 s); ${pings()} pings" }
+            Thread.sleep(5)
         }
         val heardAfter = (System.nanoTime() - asked) / 1_000_000
-        if (!kept) until("the car was not told Home changed once the server was heard from") { "home" in changes }
-        assertNotNull(likedRow(browser = car, read = "after the server answered"))
-        println("P74 4a: the car's first request to the server heard from: $heardAfter ms; first Home in $shownAfter ms, " +
-            "kept pages ${if (kept) "shown" else "none"} (the watch's turn ${ServerWatch.AGAIN_MILLIS} ms)")
-        assertTrue("within the first ask's seconds and one turn of the watch: $heardAfter ms",
-            heardAfter < ServerWatch.STALE_ASK_MILLIS + ServerWatch.AGAIN_MILLIS + 5_000)
+        if (!firstHomeWasTheServers) until("$what: the car was not told Home changed once the server was heard from") { "home" in changes }
+        val after = titles(car)
+        assertTrue("$what: Home is the server's lists (its own row \"$serverOnly\"): $after", serverOnly in after)
+        println("P74 R16 $what: the car's first request to the server heard from: $heardAfter ms; first Home in $shownAfter ms " +
+            "(${if (firstHomeWasTheServers) "the server's" else "the phone's: $meanwhile"}); out of reach meanwhile: $wentOutOfReach; ${pings()} pings")
+        return heardAfter to wentOutOfReach
+    }
+
+    /**
+     * P74 4a and R16(c). The first ask out when the car's first request comes, given up at four
+     * seconds (out of reach), and answered at six (a slow first connection). The car is shown
+     * what the phone has of Home meanwhile, and the server's lists **when that late answer
+     * comes**: the watch asks again at once. It used to throw the late answer away and be heard
+     * from only at its own turn, fifteen seconds after giving up (about 18.4 s from the car's
+     * first request).
+     */
+    @Test
+    fun theCarsFirstRequestWhileTheFirstAskIsOutAndGivenUpGetsTheServersListsWhenItsLateAnswerComes() {
+        val (heardAfter, wentOutOfReach) = carAsksWhileTheFirstAskIsOut("given up, answered late")
+        assertTrue("the first ask was given up meanwhile (out of reach)", wentOutOfReach)
+        assertTrue("heard from when the late answer came (at ${server.secondPingAfterMillis} ms), not at the watch's turn: $heardAfter ms",
+            heardAfter < server.secondPingAfterMillis + 2_500)
+        assertTrue("asked again once the late answer came: ${pings()} pings", pings() >= 3)
+    }
+
+    /**
+     * R16(b), the ordinary state the test above steps around: the first ask out when the car's
+     * first request comes, and **answered in time** (two seconds, under the four it is given).
+     * The car's lists come from the server with no wait for a turn of the watch: heard from
+     * when that answer comes, never out of reach, nothing asked again.
+     */
+    @Test
+    fun theCarsFirstRequestWhileTheFirstAskIsOutAndAnsweredInTimeGetsTheServersListsWithNoWait() {
+        val (heardAfter, wentOutOfReach) = carAsksWhileTheFirstAskIsOut("answered in time")
+        assertFalse("never out of reach", wentOutOfReach)
+        assertTrue("heard from when the first ask's answer came (${server.secondPingAfterMillis} ms), inside its own seconds: $heardAfter ms",
+            heardAfter < ServerWatch.STALE_ASK_MILLIS)
+        assertEquals("the first ask's own answer, nothing asked again", 2, pings())
     }
 
     private companion object {
+        val FIRST_ASK_ANSWERED_LATE = setOf("theCarsFirstRequestWhileTheFirstAskIsOutAndGivenUpGetsTheServersListsWhenItsLateAnswerComes")
         val FIRST_ASK_GIVEN_UP = setOf(
-            "theCarsFirstRequestWhileTheFirstAskIsOutGetsTheServersLists",
             "theFirstAskGivenUpWithOnlyTheCarBrowsingIsAskedAgainAndTheCarGetsTheServersLists",
             "aCarThatHasGoneStopsTheAsking",
             "nothingIsAskedWhenNothingWantsToKnow",
         )
+        val FIRST_ASK_IN_TIME = setOf("theCarsFirstRequestWhileTheFirstAskIsOutAndAnsweredInTimeGetsTheServersListsWithNoWait")
     }
 }
