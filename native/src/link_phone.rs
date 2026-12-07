@@ -14,11 +14,12 @@ use nexus_core::{
         command::{Command, SourceList},
         device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressFailure, PressRefusalReason, PressResult, PressWaiting, Ready, SteeringSummary},
         host::{Authority, ClaimHold, LatestClaim, Pressed as HostPressed, Route},
-        message::{Against, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want},
+        message::{Against, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, SoundSample, SoundStatus, Want, Why},
         moving::{InstalledMark, MarkKey, MarkRequest, MarkResult},
         news::{News, gap_ms},
         rule::Waiting,
         view::{PhoneAction, PhoneInput, PhoneOrigin, PhoneRouting, Press, RemoteView},
+        steer::Outcome,
         words::{self, Here},
     },
     nexus::{account::{DeviceId, DeviceKind}, client::LineId, line::{Act, ClientFrame, Nonce, PeerKind, PlaceId, PlaceList}},
@@ -1155,6 +1156,12 @@ impl Phone {
                     }
                     self.finish_continue(*nonce, "declined")
                 }
+                // P74b: and a seek sent from waiting that the player itself refused ("changed"): it
+                // was sent against the Full that ended the first's hold, so no newer Full follows to
+                // end its own, and the bar stood at the refused place. (A chained seek's hold, which
+                // replaced the first's, is left as it was: NOTE 1, parked.)
+                LiveEffect::Answered { id, answer: Some(LiveAnswer::Refused(_)) }
+                    if self.seek_hold.is_some_and(|hold| hold.from_waiting && hold.nonce == id.nonce) => self.seek_hold = None,
                 LiveEffect::PressRoutedHere { nonce } => self.finish_continue(*nonce, "pickup"),
                 LiveEffect::PressOutcomesLost => {
                     if let Some(moving) = self.continuing.as_mut().filter(|moving| !moving.cancelled) {
@@ -1461,9 +1468,28 @@ impl Phone {
                     Event::HostControl { view: Some(handle), action: ScreenAction::Transport(Press::Seek(to)), .. } if !steer =>
                         self.views.get(*handle)
                             .filter(|view| view.stale && self.seek_hold.as_ref().is_some_and(|hold| hold.peer == view.peer))
-                            .map(|view| SeekWanted { peer: view.peer, to: *to, song: view.player.full.now.as_ref().map(|entry| entry.id.clone()) }),
+                            .and_then(|view| self.seek_hold.map(|hold| (view, hold)))
+                            .map(|(view, hold)| {
+                                // (P74b F1: the newest version of that player known now, the
+                                // PC's "done" summary included: a later one is not this seek's.)
+                                let seen = self.device.host_summary(now_ms, &authorized)
+                                    .filter(|summary| summary.peer == view.peer && version_order(summary.against) > version_order(view.against))
+                                    .map_or(view.against, |summary| summary.against);
+                                SeekWanted {
+                                    peer: view.peer, to: *to, song: view.player.full.now.as_ref().map(|entry| entry.id.clone()),
+                                    queue_number: view.against.queue_number, seen, at_ms: now_ms,
+                                    // (Where the bar goes back to if it is dropped: the seek that holds.)
+                                    held_ms: self.seek_wanted.as_ref().filter(|older| older.peer == view.peer).map_or(hold.to_ms, |older| older.held_ms),
+                                    pressed_since: false,
+                                }
+                            }),
                     _ => None,
                 };
+                // P74b F1: anything else pressed here on a player meanwhile: a newer version of it
+                // may be this phone's own doing, so it is not taken as the PC's choice.
+                if wanted.is_none() && presses_a_player(&event) && let Some(waiting) = self.seek_wanted.as_mut() {
+                    waiting.pressed_since = true;
+                }
                 let acted = if let Some(wanted) = wanted {
                     if let Some(hold) = self.seek_hold.as_mut() {
                         hold.to_ms = (wanted.to.max(0.0) * 1000.0) as u64;
@@ -1513,7 +1539,7 @@ impl Phone {
                 if let (Some((peer, against, press)), Some(nonce), false) = (aimed, self.calling_press, refused_at_once) {
                     match press {
                         Press::Seek(to) => self.seek_hold = Some(SeekHold {
-                            peer, against, to_ms: (to.max(0.0) * 1000.0) as u64, nonce,
+                            peer, against, to_ms: (to.max(0.0) * 1000.0) as u64, nonce, from_waiting: false,
                         }),
                         Press::Next | Press::Previous => {
                             self.entry_moved = Some((peer, against));
@@ -1536,24 +1562,46 @@ impl Phone {
             effects.extend(self.press_effects(polled));
             // P74 third round (T2): the waiting seek goes once the first seek's Full has come (a
             // version after the one the first was made on, core's own), against that Full; on
-            // another song, or with the hold gone (refused, a Next, another player), it is dropped.
+            // another entry (another song, or the same song in another queue: P74b F3), or with
+            // the hold gone (refused, a Next, another player), it is dropped.
+            // P74b F1: it is also dropped, the bar going back to the seek that holds, and said,
+            // when it has waited longer than `SEEK_WAITS_MS`, or when the PC has made a newer
+            // choice on that entry itself (a summary or a Full of a version after every one known
+            // when it was let go, with nothing else pressed here since): the PC's choice wins.
             if let Some(wanted) = self.seek_wanted.clone() {
                 let hold = self.seek_hold.filter(|hold| hold.peer == wanted.peer);
                 let full = hold.and_then(|hold| self.device.view(now_ms, &authorized)
                     .or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized).and_then(|host| host.host_player)).flatten())
                     .filter(|view| view.peer == hold.peer && !view.stale && version_order(view.against) > version_order(hold.against)));
+                let chosen_there = |against: Against| !wanted.pressed_since && against.queue_number == wanted.queue_number
+                    && version_order(against) > version_order(wanted.seen);
+                let summary_there = self.device.host_summary(now_ms, &authorized).is_some_and(|summary| summary.peer == wanted.peer
+                    && summary.entry.as_ref().is_none_or(|entry| Some(entry) == wanted.song.as_ref()) && chosen_there(summary.against));
+                let full_there = full.as_ref().is_some_and(|full| chosen_there(full.against));
+                let expired = now_ms.saturating_sub(wanted.at_ms) > SEEK_WAITS_MS;
                 if hold.is_none() {
                     self.seek_wanted = None;
+                } else if summary_there || full_there || expired {
+                    self.seek_wanted = None;
+                    if let Some(hold) = self.seek_hold.as_mut() {
+                        hold.to_ms = wanted.held_ms;
+                    }
+                    let name = self.device.rows(now_ms, &authorized).into_iter().find(|row| row.peer == wanted.peer)
+                        .map_or_else(|| "The other device".to_owned(), |row| row.name);
+                    let outcome = if summary_there || full_there { Outcome::Refused(Why::Changed) } else { Outcome::NotReached };
+                    effects.extend(self.press_effects(vec![LiveEffect::Say(words::outcome(outcome, &name))]));
                 } else if let Some(full) = full {
                     self.seek_wanted = None;
-                    let same_song = full.player.full.now.as_ref().map(|entry| &entry.id) == wanted.song.as_ref();
-                    if same_song && let Some(nonce) = nonces.next() {
+                    let same_entry = full.player.full.now.as_ref().map(|entry| &entry.id) == wanted.song.as_ref()
+                        && full.against.queue_number == wanted.queue_number;
+                    if same_entry && let Some(nonce) = nonces.next() {
                         let press = Press::Seek(wanted.to);
                         self.note_press(press_name(&ScreenAction::Transport(press)), Some(nonce));
                         let acted = self.device.press_on_player(Some(&full), press, nonce, &mut turn);
                         let refused = self.refused_here.get() || acted.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty()));
                         self.seek_hold = (!refused).then(|| SeekHold {
                             peer: full.peer, against: full.against, to_ms: (wanted.to.max(0.0) * 1000.0) as u64, nonce,
+                            from_waiting: true,
                         });
                         effects.extend(self.press_effects(acted));
                         self.calling_press = None;
@@ -1691,7 +1739,9 @@ impl Phone {
                 }.map(|at| at.max(now_ms.saturating_add(250)))
             });
             let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
-            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake],
+            // (P74b F1: a waiting seek is dropped on time even with nothing else due.)
+            let seek_due = self.seek_wanted.as_ref().map(|wanted| wanted.at_ms.saturating_add(SEEK_WAITS_MS + 1));
+            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due],
                 [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
         presentation.set(false);
@@ -2821,6 +2871,9 @@ struct SeekHold {
     against: Against,
     to_ms: u64,
     nonce: Nonce,
+    /// P74b: sent from waiting (against the Full that ended the first's hold): no newer Full
+    /// follows to end it, so the player's own refusal of it ends it.
+    from_waiting: bool,
 }
 
 /// P74 third round (T2): a seek let go while another let go here still waits on that player.
@@ -2831,6 +2884,32 @@ struct SeekWanted {
     to: f64,
     /// The song it was let go on (the Full's), by id: it is never sent to another.
     song: Option<String>,
+    /// P74b F3: and the queue it was let go on: never sent to the same song in another queue.
+    queue_number: u64,
+    /// P74b F1: the newest version of that player known when it was let go.
+    seen: Against,
+    /// P74b F1: when it was let go.
+    at_ms: u64,
+    /// Where the seek that holds was let go: the bar goes back there if this one is dropped.
+    held_ms: u64,
+    /// P74b F1: something else was pressed here on a player since.
+    pressed_since: bool,
+}
+
+/// P74b F1: how long a seek let go may wait for the first seek's Full before it is dropped.
+/// The PC answers a seek "done" and core asks its Full at once, so the Full comes one round
+/// trip later (well under a second on the walks). Core's next Full look is 5 s on
+/// (`LOOK_EVERY_MS`): waiting for that would send a seek the person may have moved on from,
+/// so the bound is shorter than one look, 3 s.
+const SEEK_WAITS_MS: u64 = 3_000;
+
+/// P74b F1: an event that presses something on a player here (a newer version of it may be
+/// this phone's own doing).
+fn presses_a_player(event: &Event) -> bool {
+    matches!(event, Event::Press { .. } | Event::HostControl { .. } | Event::SteerControl { .. }
+        | Event::HardwareVolume { .. } | Event::VolumeKey { .. } | Event::Takeover { .. } | Event::Play { .. }
+        | Event::PlayHere { .. } | Event::ContinueHere { .. } | Event::PauseRow { .. } | Event::Choose { .. }
+        | Event::TakeOffer { .. })
 }
 
 /// A player version's place in that player's order (as `RemotePreview` reads it).
