@@ -576,7 +576,7 @@ class PlaybackService : MediaLibraryService() {
         val cold = madeAt - android.os.Process.getStartElapsedRealtime() < COLD_START_MILLIS
         graph.recording.diagnostics.note(DiagnosticNote.PLAYER_STARTED)
         graph.diagnostics.note("player started by $what, with the app ${if (cold) "not running" else "already running"}", now = true)
-        graph.carLog.cause("$what, to the player")
+        CarRecordWords.quietly { graph.carLog.cause("$what, to the player") }
     }
 
     override fun onBind(intent: Intent?): android.os.IBinder? {
@@ -3191,7 +3191,7 @@ class PlaybackService : MediaLibraryService() {
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
             }
-            graph.carLog.root(browser.packageName, carApp(browser))
+            CarRecordWords.quietly { graph.carLog.root(browser.packageName, carApp(browser)) }
             graph.diagnostics.note("library opened by ${browser.packageName}" + (params?.let { " (recent: ${yes(it.isRecent)}; offline: ${yes(it.isOffline)}; suggested: ${yes(it.isSuggested)})" } ?: ""))
             val root = CarMedia.item(CarEntry(CarIds.ROOT, getString(R.string.app_name), browsable = true), "")
             return com.google.common.util.concurrent.Futures.immediateFuture(LibraryResult.ofItem(root, LibraryParams.Builder().setExtras(extras).build()))
@@ -3223,19 +3223,22 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onGetChildren(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             // For the car record (P77): which kind of folder, how long, and what came of it.
+            // The answer is made first and given back as it is, whatever the record throws.
             val askedAt = android.os.SystemClock.elapsedRealtime()
-            val answered = childrenAsked(session, browser, parentId, page, pageSize, params)
-            if (browser.uid != android.os.Process.myUid()) {
-                val kind = CarIds.parse(parentId)?.let { it::class.simpleName } ?: if (CarIds.retryOf(parentId) != null) "tap to try again" else "unknown"
-                val car = carApp(browser)
-                answered.addListener({
-                    val ms = android.os.SystemClock.elapsedRealtime() - askedAt
-                    val result = runCatching { answered.get() }.getOrNull()
-                    val ok = result?.resultCode == LibraryResult.RESULT_SUCCESS
-                    graph.carLog.folder(browser.packageName, kind, ms, if (ok) result?.value?.size else null, if (ok) null else CarRecordWords.errorWords(result?.resultCode), car)
-                }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
+            return CarRecordWords.recorded(childrenAsked(session, browser, parentId, page, pageSize, params)) { answered ->
+                if (browser.uid != android.os.Process.myUid()) {
+                    val kind = CarRecordWords.folderWords(parentId)
+                    val car = carApp(browser)
+                    answered.addListener({
+                        CarRecordWords.quietly {
+                            val ms = android.os.SystemClock.elapsedRealtime() - askedAt
+                            val result = runCatching { answered.get() }.getOrNull()
+                            val ok = result?.resultCode == LibraryResult.RESULT_SUCCESS
+                            graph.carLog.folder(browser.packageName, kind, ms, if (ok) result?.value?.size else null, if (ok) null else CarRecordWords.errorWords(result?.resultCode), car)
+                        }
+                    }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
+                }
             }
-            return answered
         }
 
         private fun childrenAsked(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
@@ -3551,7 +3554,7 @@ class PlaybackService : MediaLibraryService() {
                 // Said in words to whoever asked, unless what's wrong is that nobody is
                 // signed in, which the car is already being told.
                 if (era != null) session.sendError(controller, SessionError(SessionError.ERROR_NOT_SUPPORTED, getString(R.string.nothing_to_play)))
-                if (era != null) graph.carLog.errorGiven(controller.packageName, "nothing to play")
+                if (era != null) CarRecordWords.quietly { graph.carLog.errorGiven(controller.packageName, "nothing to play") }
                 main.post { if (holding) standDown() }
                 throw UnsupportedOperationException("Nothing to resume")
             }
@@ -3572,7 +3575,7 @@ class PlaybackService : MediaLibraryService() {
             org.medianexus.music.update.CarControllers.disconnected(controller)
             graph.browsing.gone(controller)
             graph.car.controller(controller, false)
-            if (controller.uid != android.os.Process.myUid()) graph.carLog.clientGone(controller.packageName, carApp(controller))
+            if (controller.uid != android.os.Process.myUid()) CarRecordWords.quietly { graph.carLog.clientGone(controller.packageName, carApp(controller)) }
             forgetPermission(controller)
             requests.gone(controller)
             handedPlays.removeAll { it.from == controller }
@@ -3890,12 +3893,14 @@ class PlaybackService : MediaLibraryService() {
             Caller.NOTIFICATION -> "let in as the notification's own"
             Caller.OWN_INTERFACE -> "let in as the app's own screens"
         }
-        if (!own) graph.carLog.client(
-            controller.packageName,
-            "$outcome (by $how; Android trusts it: ${yes(controller.isTrusted)}; known host: ${yes(known)})",
-            car = carApp(controller),
-            refused = caller == Caller.REFUSED,
-        )
+        if (!own) CarRecordWords.quietly {
+            graph.carLog.client(
+                controller.packageName,
+                "$outcome (by $how; Android trusts it: ${yes(controller.isTrusted)}; known host: ${yes(known)})",
+                car = carApp(controller),
+                refused = caller == Caller.REFUSED,
+            )
+        }
         if (!own) graph.recording.diagnostics.note(when {
             caller == Caller.REFUSED && carController(controller) -> DiagnosticNote.AUTO_REFUSED
             caller == Caller.REFUSED -> DiagnosticNote.CONTROLLER_REFUSED
@@ -4037,7 +4042,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun trouble(controller: MediaSession.ControllerInfo, error: ApiError): SessionError {
         val kind = CarTrouble.of(error, graph.localAccess.blocked.value)
-        graph.carLog.errorGiven(controller.packageName, kind.name.lowercase().replace('_', ' '))
+        CarRecordWords.quietly { graph.carLog.errorGiven(controller.packageName, CarRecordWords.troubleWords(kind)) }
         if (error is ApiError.Server) graph.refusals.said(error.message.orEmpty())
         val message = getString(
             when (kind) {
@@ -4062,7 +4067,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun refuse(controller: MediaSession.ControllerInfo, error: SessionError): Exception {
         if (error.code != SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED) session.sendError(controller, error)
-        graph.carLog.errorGiven(controller.packageName, CarRecordWords.errorWords(error.code))
+        CarRecordWords.quietly { graph.carLog.errorGiven(controller.packageName, CarRecordWords.errorWords(error.code)) }
         return UnsupportedOperationException(error.message)
     }
 

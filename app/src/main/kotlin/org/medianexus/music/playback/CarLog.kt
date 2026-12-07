@@ -31,16 +31,24 @@ internal class CarLog(
     private var beat: ScheduledFuture<*>? = null
 
     init {
-        this.run(Runnable {
+        post {
             val text = try { if (file.exists()) file.readText() else null } catch (_: IOException) { null }
-            record = CarRecord(CarRecord.decode(text), wall, since, awake)
-        })
+            record = try { CarRecord(CarRecord.decode(text), wall, since, awake) } catch (_: RuntimeException) { CarRecord(null, wall, since, awake) }
+        }
     }
 
-    private fun change(what: CarRecord.() -> Boolean) = run(Runnable {
-        val changed = try { record.what() } catch (_: RuntimeException) { false }
-        if (changed) save()
-    })
+    /** Queues `task` on the record's thread. Nothing it throws, as it is queued or as it
+     *  runs, reaches the caller or ends the thread (closing round of P77, Z3). */
+    private fun post(task: () -> Unit) {
+        try {
+            run(Runnable { CarRecordWords.quietly(task) })
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun change(what: CarRecord.() -> Boolean) = post {
+        if (record.what()) save()
+    }
 
     private fun save() {
         try {
@@ -61,7 +69,7 @@ internal class CarLog(
     fun opened() = change { opened() }
 
     /** Android Auto's answer changed: a session begins or ends, and the beat with it. */
-    fun car(connected: Boolean) = run(Runnable {
+    fun car(connected: Boolean) = post {
         val changed = try { record.car(connected) } catch (_: RuntimeException) { false }
         if (changed) save()
         if (connected && beat == null) beat = every(CarRecord.TICK_MS, Runnable { change { tick() } })
@@ -69,7 +77,7 @@ internal class CarLog(
             beat?.cancel(false)
             beat = null
         }
-    })
+    }
 
     /** The beat, by hand (for the tests). */
     fun tick() = change { tick() }
@@ -77,7 +85,7 @@ internal class CarLog(
     /** The export's section, read on the record's own thread. */
     fun section(): String {
         val done = java.util.concurrent.CompletableFuture<String>()
-        run(Runnable { done.complete(CarRecord.section(record.book)) })
+        post { done.complete(CarRecord.section(record.book)) }
         return try { done.get(2, TimeUnit.SECONDS) } catch (_: Exception) { "Car: the record could not be read just now." }
     }
 
@@ -91,6 +99,77 @@ internal class CarLog(
 
 /** Words for the car record. */
 internal object CarRecordWords {
+    /**
+     * A folder's kind, in fixed words of its own (closing round of P77, Z1): never a class's
+     * name, which a minified release build renames. Exhaustive, so a new kind of folder cannot
+     * be left out. No id, title or name of the person's goes in.
+     */
+    fun folderWords(node: CarNode): String = when (node) {
+        CarNode.Root -> "the top"
+        CarNode.Home -> "Home"
+        CarNode.Playlists -> "Playlists"
+        CarNode.Library -> "Library"
+        CarNode.Albums -> "Albums"
+        CarNode.Artists -> "Artists"
+        CarNode.Genres -> "Genres"
+        CarNode.Radio -> "Radio"
+        CarNode.Liked -> "Liked songs"
+        is CarNode.AlbumLetter -> "albums by letter"
+        is CarNode.ArtistLetter -> "artists by letter"
+        is CarNode.Album -> "an album"
+        is CarNode.Artist -> "an artist"
+        is CarNode.Playlist -> "a playlist"
+        is CarNode.Genre -> "a genre"
+        is CarNode.Track -> "a song"
+        is CarNode.Shuffle -> "Shuffle"
+        is CarNode.PlayAll -> "Play all"
+        is CarNode.Order -> "the order menu"
+        is CarNode.OrderChoice -> "an order chosen"
+        is CarNode.AlbumsBy -> "albums in the server's order"
+        is CarNode.Part -> "part of " + folderWords(node.parent)
+        CarNode.Downloads -> "Downloads"
+        CarNode.DownloadedSongs -> "downloaded songs"
+        is CarNode.DownloadedAlbum -> "a downloaded album"
+        is CarNode.DownloadedList -> "a downloaded list"
+        is CarNode.Mix -> "a mix"
+    }
+
+    /** What a media id names, in words: a folder's kind, "tap to try again", or "unknown". */
+    fun folderWords(parentId: String): String =
+        CarIds.parse(parentId)?.let(::folderWords) ?: if (CarIds.retryOf(parentId) != null) "tap to try again" else "unknown"
+
+    /** The kind of trouble a car was told of, in fixed words (not the enum's name). */
+    fun troubleWords(kind: CarTrouble): String = when (kind) {
+        CarTrouble.LOCAL_NETWORK -> "local network not allowed"
+        CarTrouble.UNREACHABLE -> "server out of reach"
+        CarTrouble.SIGN_IN -> "sign-in refused"
+        CarTrouble.NOT_ALLOWED -> "not allowed"
+        CarTrouble.NOT_FOUND -> "not found"
+        CarTrouble.REFUSED -> "refused by the server"
+        CarTrouble.NOT_UNDERSTOOD -> "answer not understood"
+    }
+
+    /**
+     * Records `answer` with `record` and gives back that same answer, whatever recording
+     * throws (closing round of P77, Z3): the car gets what it would have got with no record.
+     */
+    fun <T> recorded(answer: T, record: (T) -> Unit): T {
+        try {
+            record(answer)
+        } catch (_: Throwable) {
+            // The record is the loser, never the car.
+        }
+        return answer
+    }
+
+    /** Runs `what`, and nothing it throws goes further. */
+    inline fun quietly(what: () -> Unit) {
+        try {
+            what()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** A library or session error's code, as a kind in words. */
     fun errorWords(code: Int?): String = when (code) {
         null -> "no answer"
