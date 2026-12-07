@@ -43,8 +43,8 @@ class CarRecordTest {
         pass(10_000)
         log.tick()
         val said = text(log)
-        assertTrue(said, said.contains("in the car for 30 s and no car app has connected to Nexus Music or asked for its library"))
-        assertTrue(said, said.contains("Car apps: NONE connected to Nexus Music or asked for its library"))
+        assertTrue(said, said.contains("in the car for 30 s and no car app has connected to Nexus Music or asked for its library in this session"))
+        assertTrue(said, said.contains("Car apps: NONE connected to Nexus Music or asked for its library in this session"))
         // Said once, not at every beat.
         repeat(5) { pass(10_000); log.tick() }
         assertEquals(1, Regex("no car app has connected").findAll(text(log)).count())
@@ -89,15 +89,19 @@ class CarRecordTest {
     }
 
     @Test
-    fun aCarAppConnectedBeforeTheSessionCounts() {
+    fun aConnectionLeftFromBeforeTheSessionDoesNotHideTheSilence() {
+        // Found on the rig (P77, C8): Android's older kind of connection, Android Auto's, never
+        // tells the player it has ended. One from the drive before looks connected still.
         val log = log()
         log.client("com.google.android.projection.gearhead", "let in", car = true, refused = false)
-        pass(1_000)
+        log.root("com.google.android.projection.gearhead", car = true)
+        pass(60_000)
         log.car(true)
         repeat(4) { pass(10_000); log.tick() }
         val said = text(log)
-        assertTrue(said, said.contains("already connected as it began: com.google.android.projection.gearhead"))
-        assertFalse(said, said.contains("no car app has connected"))
+        assertTrue(said, said.contains("connected before it began, and not known to have gone (an older connection may never say): com.google.android.projection.gearhead"))
+        assertTrue(said, said.contains("no car app has connected to Nexus Music or asked for its library in this session"))
+        assertTrue(said, said.contains("Car apps: NONE connected to Nexus Music or asked for its library in this session"))
     }
 
     @Test
@@ -108,7 +112,7 @@ class CarRecordTest {
         pass(120_000)
         log.car(false)
         val said = text(log)
-        assertTrue(said, said.contains("no car app has connected to Nexus Music or asked for its library (seen 2 min 0 s in)"))
+        assertTrue(said, said.contains("no car app has connected to Nexus Music or asked for its library in this session (seen 2 min 0 s in)"))
     }
 
     @Test

@@ -123,9 +123,12 @@ internal class CarRecord(
             if (book.replacedAt != null && book.openedAt == null) {
                 firsts += CarEvent(now, "the app has not been opened since Android put ${book.replacedTo ?: "an update"} in place at ${clock(book.replacedAt!!)}")
             }
+            // Connected before the session, as far as the player knows. Not counted as this
+            // session's: Android's older kind of connection (Android Auto's) never tells the
+            // player it has ended, so one from an earlier drive can look connected still.
             val already = liveCarClients.filterValues { it > 0 }.keys.sorted()
-            if (already.isNotEmpty()) firsts += CarEvent(now, "already connected as it began: ${already.joinToString()}")
-            val session = CarSession(began = now, events = firsts, clientSeen = already.isNotEmpty())
+            if (already.isNotEmpty()) firsts += CarEvent(now, "connected before it began, and not known to have gone (an older connection may never say): ${already.joinToString()}")
+            val session = CarSession(began = now, events = firsts)
             book = book.copy(sessions = (book.sessions + session).takeLast(SESSIONS), alive = now)
             return true
         }
@@ -245,11 +248,10 @@ internal class CarRecord(
     private fun silenceCheck(ending: Boolean): Boolean {
         val current = open ?: return false
         if (current.silenceNoted || current.clientSeen || current.rootAsked) return false
-        if (liveCarClients.values.any { it > 0 }) return false
         val inFor = sessionBeganSince?.let { since() - it } ?: return false
         if (inFor < silenceAfterMs && !ending) return false
-        val words = if (ending && inFor < silenceAfterMs) "the car session ended after ${span(inFor)} and no car app had connected to Nexus Music or asked for its library"
-        else "in the car for ${span(silenceAfterMs)} and no car app has connected to Nexus Music or asked for its library (seen ${span(inFor)} in)"
+        val words = if (ending && inFor < silenceAfterMs) "the car session ended after ${span(inFor)} and no car app had connected to Nexus Music or asked for its library in it"
+        else "in the car for ${span(silenceAfterMs)} and no car app has connected to Nexus Music or asked for its library in this session (seen ${span(inFor)} in)"
         add(words)
         open?.let { replaceOpen(it.copy(silenceNoted = true)) }
         return true
@@ -369,7 +371,7 @@ internal class CarRecord(
                         session.clientSeen && session.rootAsked -> "connected, and asked for the library"
                         session.clientSeen -> "connected, and did not ask for the library"
                         session.rootAsked -> "asked for the library"
-                        else -> "NONE connected to Nexus Music or asked for its library"
+                        else -> "NONE connected to Nexus Music or asked for its library in this session"
                     },
                 )
                 for (event in session.events) {
