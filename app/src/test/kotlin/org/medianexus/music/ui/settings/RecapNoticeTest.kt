@@ -54,7 +54,7 @@ class RecapNoticeTest {
     private val notice = "What is recorded\n\nYour plays, likes and playlists.\n\nYou can say Later."
     private fun offered(on: JournalScope = scope, accepting: Boolean = false, words: String? = null) =
         RecapStatus(on, confirmed = false, notice = notice, accepting = accepting, accountFull = false, words = words,
-            row = "offered", rowWords = "Row: offered, in core's words")
+            row = "offered", rowWords = "Row: offered, in core's words", readable = true)
 
     private class Told : RecapNoticeTold {
         val said = mutableListOf<String>()
@@ -185,11 +185,13 @@ class RecapNoticeTest {
         assertEquals("a pause alone is not the app coming to the front", listOf("wanted", "wanted"), wanted)
     }
 
-    /** C54: Read opens the notice only when core's row has one to open (`RecapRow::readable`):
-     *  Offered opens it with Later and Accept, Accepted opens the accepted text with Done, and every
+    /** C54 and P74 R14: a press on Read always asks core again (`recap_refresh`), on every row,
+     *  and Read is never disabled; it opens the notice only when core says the row has one to open
+     *  (`RecapRow::readable`, from the bridge, not from the row's name): Offered opens it with Later
+     *  and Accept, Accepted opens core's accepted text with Done (also with no `notice`), and every
      *  other row shows its words and opens nothing. */
     @Test
-    fun readOpensTheNoticeOnlyForARowCoreCallsReadable() {
+    fun readAsksCoreAgainOnEveryRowAndOpensTheNoticeOnlyWhenCoreSaysReadable() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         made += controller
         val told = Told()
@@ -203,27 +205,45 @@ class RecapNoticeTest {
             frames()
             assertTrue("$row: core's words shown", words in texts(decor))
             val read = button(decor, "Read")
-            assertFalse("$row: Read cannot be pressed", enabled(read))
+            assertTrue("$row: Read can be pressed", enabled(read))
+            told.said.clear()
             press(read)
             frames()
+            assertEquals("$row: the press asks core again", listOf("refresh"), told.said)
             assertNull("$row: nothing opens", dialog())
         }
+        // Readable is core's, not the row's name: a row named "offered" that core does not call
+        // readable opens nothing (and is asked about again).
+        state.value = offered().copy(readable = false)
+        frames()
+        told.said.clear()
+        press(button(decor, "Read"))
+        frames()
+        assertEquals(listOf("refresh"), told.said)
+        assertNull("not readable by core: nothing opens", dialog())
         state.value = offered()
         frames()
-        assertTrue("offered: Read can be pressed", enabled(button(decor, "Read")))
+        told.said.clear()
         press(button(decor, "Read"))
         frames()
+        assertEquals("refresh", told.said.first())
         val up = dialog()!!.window!!.decorView
         assertTrue("offered opens the notice with Later and Accept", "Later" in texts(up) && "Accept" in texts(up))
+        assertTrue("the notice below its heading", "Your plays, likes and playlists." in texts(up) && "What is recorded" !in texts(up))
         dialog()!!.onBackPressedDispatcher.onBackPressed()
         frames()
-        state.value = RecapStatus(scope, confirmed = true, notice = notice, accepting = false, accountFull = false,
-            row = "accepted", rowWords = "Yearly recap recording accepted.")
+        // Accepted, with no notice from core: the accepted text the bridge gives, so it always opens.
+        state.value = RecapStatus(scope, confirmed = true, notice = null, accepting = false, accountFull = false,
+            row = "accepted", rowWords = "Yearly recap recording accepted.", readable = true,
+            acceptedText = "Core's accepted text.\n\nIts second paragraph.")
         frames()
+        told.said.clear()
         press(button(decor, "Read"))
         frames()
+        assertEquals("refresh", told.said.first())
         val done = texts(dialog()!!.window!!.decorView)
-        assertTrue("accepted opens the accepted text with Done: $done", "Done" in done && "Accept" !in done)
+        assertTrue("accepted opens core's accepted text with Done: $done",
+            "Done" in done && "Accept" !in done && "Core's accepted text." in done && "Its second paragraph." in done)
     }
 
     /** P74 R4: with no recap status from core (started offline or with the server down: no word

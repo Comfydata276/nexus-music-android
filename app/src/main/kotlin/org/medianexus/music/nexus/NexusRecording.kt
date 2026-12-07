@@ -96,7 +96,6 @@ internal class NexusRecording(
         journal.recapEffect(thing, emit, complete)
     }
 
-    fun recapWords(): String? = journal.recapWords()
 
     fun recaps(scope: JournalScope): Boolean = journal.recapScope == scope
 
@@ -442,10 +441,6 @@ internal class ListeningJournal(
         if (!recapEnabled || confirmed == null) return
         jobs.offer(Job.RecapConsent(confirmed, emit))
         LockSupport.unpark(writer)
-    }
-
-    fun recapWords(): String? = safe {
-        (recapCall("recap_words", buildJsonObject {}) as? JsonPrimitive)?.content
     }
 
     fun recapEffect(effect: JsonObject, emit: RecordingEvent, complete: (Boolean) -> Unit) {

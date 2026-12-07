@@ -52,11 +52,14 @@ internal data class RecapStatus(
     val row: String? = null,
     /** What that row says, core's words exactly (`RecapStatus.row_words`). */
     val rowWords: String? = null,
+    /** The row has a notice to open: core's `RecapRow::readable`, told by the bridge beside the
+     *  status (P74 R14), never worked out here from the row's name. Offered opens the notice
+     *  with Later and Accept, Accepted the accepted text with Done; the others open nothing. */
+    val readable: Boolean = false,
+    /** Accepted: the text read with Done, core's (the body of its `RECAP_TEXT`, as Windows shows
+     *  it), told by the bridge (P74 R14), so an accepted row can always be opened. */
+    val acceptedText: String? = null,
 ) {
-    /** The row has a notice to open (core's `RecapRow::readable`): Offered opens it with Later
-     *  and Accept, Accepted opens the accepted text with Done; the others open nothing. */
-    val readable: Boolean get() = row == "offered" || row == "accepted"
-
     companion object {
         fun read(value: JsonObject): RecapStatus? {
             val scope = JournalScope.read(value) ?: return null
@@ -70,6 +73,8 @@ internal data class RecapStatus(
                 (value["unreachable"] as? JsonPrimitive)?.booleanOrNull == true,
                 (value["row"] as? JsonPrimitive)?.contentOrNull,
                 (value["row_words"] as? JsonPrimitive)?.contentOrNull,
+                (value["readable"] as? JsonPrimitive)?.booleanOrNull == true,
+                (value["accepted_text"] as? JsonPrimitive)?.contentOrNull,
             )
         }
     }

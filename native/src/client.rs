@@ -25,8 +25,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use nexus_core::link::host::ClaimHold;
-use nexus_core::nexus::account::{RequestHead, Stamp};
-use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows, LineId};
+use nexus_core::nexus::account::{Notice, RequestHead, Stamp};
+use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows, LineId, RecapRow};
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
 use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
@@ -206,6 +206,22 @@ fn connect_json(shows: ConnectShows) -> serde_json::Value {
     }
 }
 
+/// P74 R14: what core says of Settings' one recap row that its JSON leaves for the app to work
+/// out, added to the status it gave (as Windows' `recap_row_shown` reads them from core):
+/// `readable`, whether the row has a notice to open (`RecapRow::readable`), and for an
+/// accepted row `accepted_text`, the text read with Done (the body of core's `RECAP_TEXT`), so
+/// an accepted row can always be opened. Only beside the status of this answer, and only if it
+/// is still the row core holds.
+fn recap_row_shown(row: Option<RecapRow>, parsed: &mut serde_json::Value) {
+    let Some(given) = parsed.get_mut("recap_status").filter(|status| status.is_object()) else { return };
+    let Some(row) = row else { return };
+    if serde_json::to_value(row).ok().as_ref() != given.get("row") { return; }
+    given["readable"] = row.readable().into();
+    if row == RecapRow::Accepted {
+        given["accepted_text"] = Notice::RECAP_TEXT.split_once("\n\n").map_or("", |(_, body)| body).into();
+    }
+}
+
 /// One call to the machine of that number, through `Client::call_json`: its answer as the core
 /// wrote it (`{"generation":N,"do":[…]}`, or `{"error":"input"}`).
 #[unsafe(no_mangle)]
@@ -222,6 +238,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
         parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
         parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
+        recap_row_shown(machine.client.recap_status().map(|status| status.row), &mut parsed);
         let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
             effects.iter().filter_map(|effect| effect.as_object()).any(|effect| effect.keys().any(|key| link.inbox.wakes(key)))
         )) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
@@ -407,5 +424,37 @@ mod connect_tests {
             assert!(shown["reason"].as_str().is_some_and(|name| !name.is_empty()));
         }
         assert_eq!(connect_json(ConnectShows::Reason(ConnectReason::CantReach))["reason"], "cant_reach");
+    }
+
+    /// P74 R14: Settings' recap row is told core's `RecapRow::readable` and, accepted, the text
+    /// read with Done (the body of core's `RECAP_TEXT`, as Windows shows it), beside the status
+    /// core gave; nothing for another row than core holds, or with no status.
+    #[test]
+    fn the_recap_row_is_told_cores_readable_and_the_accepted_text() {
+        let body = Notice::RECAP_TEXT.split_once("\n\n").unwrap().1;
+        assert!(!body.is_empty());
+        for row in [RecapRow::Checking, RecapRow::Offered, RecapRow::Accepted, RecapRow::Offline, RecapRow::Unreached, RecapRow::Stranger, RecapRow::TooOld] {
+            let mut parsed = serde_json::json!({"recap_status": {"row": serde_json::to_value(row).unwrap(), "notice": null}});
+            recap_row_shown(Some(row), &mut parsed);
+            assert_eq!(parsed["recap_status"]["readable"], row.readable(), "{row:?}");
+            let accepted = parsed["recap_status"].get("accepted_text");
+            if row == RecapRow::Accepted {
+                assert_eq!(accepted.and_then(|text| text.as_str()), Some(body), "accepted: core's text, so it can always be opened");
+            } else {
+                assert!(accepted.is_none(), "{row:?}: no accepted text");
+            }
+        }
+        assert!(RecapRow::Offered.readable() && RecapRow::Accepted.readable() && !RecapRow::Unreached.readable());
+        // Another row than core holds now: left as core gave it.
+        let mut parsed = serde_json::json!({"recap_status": {"row": "offered"}});
+        recap_row_shown(Some(RecapRow::Accepted), &mut parsed);
+        assert_eq!(parsed, serde_json::json!({"recap_status": {"row": "offered"}}));
+        // No status in this answer, or none in core: nothing added.
+        let mut parsed = serde_json::json!({"recap_status": null});
+        recap_row_shown(Some(RecapRow::Accepted), &mut parsed);
+        assert_eq!(parsed, serde_json::json!({"recap_status": null}));
+        let mut parsed = serde_json::json!({"recap_status": {"row": "accepted"}});
+        recap_row_shown(None, &mut parsed);
+        assert_eq!(parsed, serde_json::json!({"recap_status": {"row": "accepted"}}));
     }
 }

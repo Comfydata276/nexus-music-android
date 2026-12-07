@@ -425,10 +425,8 @@ class Nexus internal constructor(
     }
 
     private fun showRecapStatus(body: JsonObject?) {
-        val state = body?.let(RecapStatus::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
-        val shown = if (state?.confirmed == true && state.notice == null) {
-            state.copy(notice = safe { recording?.recapWords() })
-        } else state
+        // (The accepted text, read with Done, is core's, beside the status: `accepted_text`, P74 R14.)
+        val shown = body?.let(RecapStatus::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
         if (keptRecapStatus.value == shown) return
         keptRecapStatus.value = shown
         recording?.recapStatus(shown, sink)

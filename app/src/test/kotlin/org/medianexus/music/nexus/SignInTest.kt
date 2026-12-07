@@ -199,7 +199,18 @@ class SignInTest {
      * nothing is accepted from the phone and the journal switches only on that answer.
      */
     @Test
-    fun theRecapNoticeAcceptedElsewhereIsSeenWhenTheRowIsWanted() {
+    fun theRecapNoticeAcceptedElsewhereIsSeenWhenTheRowIsWanted() = recapAcceptedElsewhere(paced = false)
+
+    /**
+     * P74 R15, the state the test above steps around (it waits past core's 15 s first): Settings'
+     * About opened within 15 s of the last ask, so core paces that Wanted away. What the person
+     * sees: the row keeps its words (still offered, nothing asked), and it is asked about when the
+     * row next comes into view after that. No product change.
+     */
+    @Test
+    fun theRecapRowOpenedWithinFifteenSecondsOfTheLastAskKeepsItsWordsAndAsksWhenNextInView() = recapAcceptedElsewhere(paced = true)
+
+    private fun recapAcceptedElsewhere(paced: Boolean) {
         val graph = plainGraph()
         graph.resumed.value = true
         val acceptedElsewhere = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -227,14 +238,14 @@ class SignInTest {
             }
         }
         try {
-            acceptedElsewhereIsSeen(graph, acceptedElsewhere, asks, log)
+            acceptedElsewhereIsSeen(graph, acceptedElsewhere, asks, log, paced)
         } finally {
             held.countDown()
         }
     }
 
     private fun acceptedElsewhereIsSeen(graph: Graph, acceptedElsewhere: java.util.concurrent.atomic.AtomicBoolean,
-        asks: java.util.concurrent.atomic.AtomicInteger, log: java.util.Queue<String>) {
+        asks: java.util.concurrent.atomic.AtomicInteger, log: java.util.Queue<String>, paced: Boolean) {
         standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
         val driver = nexus(graph)
         shown(driver) { it.notice != null }
@@ -256,10 +267,28 @@ class SignInTest {
         // C54: the row's words are core's own (`row_words`), with its row.
         assertEquals("offered", offered.row)
         assertEquals("New recording notice. Read it when you are ready.", offered.rowWords)
+        // P74 R14: readable is core's, told by the bridge.
+        assertTrue("offered: core calls it readable", offered.readable)
+        assertNull(offered.acceptedText)
         // Accepted on the PC: the phone has nothing to tell it so by itself.
         acceptedElsewhere.set(true)
         log += "-- accepted elsewhere"
         val before = asks.get()
+        if (paced) {
+            // About opened at once, within 15 s of the offer's ask: core paces the Wanted away.
+            log += "-- Settings' recap row comes into view within 15 s of the last ask"
+            driver.recapWanted()
+            Thread.sleep(2_000)
+            assertEquals("paced away: nothing asked; $log", before, asks.get())
+            val kept = checkNotNull(driver.recapStatus.value)
+            assertEquals("the row keeps its words", "offered" to "New recording notice. Read it when you are ready.", kept.row to kept.rowWords)
+            assertFalse(kept.confirmed)
+            // Nothing asks by itself after: the time passing alone asks nothing.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+            Thread.sleep(1_000)
+            assertEquals("nothing asked until the row comes into view again; $log", before, asks.get())
+            assertEquals("offered", driver.recapStatus.value?.row)
+        }
         assertNull("core asked again by itself (so this test proves nothing)", status("before", 3) { it.confirmed }
             ?.let { log.toList() })
         assertEquals(before, asks.get())
@@ -274,6 +303,9 @@ class SignInTest {
         assertEquals("accepted", seen.row)
         assertEquals("Yearly recap recording accepted.", seen.rowWords)
         assertEquals(before + 1, asks.get())
+        // P74 R14: accepted, readable, and core's accepted text beside it (so Read always opens it).
+        assertTrue(seen.readable)
+        assertFalse("core's accepted text", seen.acceptedText.isNullOrBlank())
         // The journal switches only on core's confirmed answer, for that account and life.
         runBlocking { withTimeout(8_000) { while (!graph.recording.recaps(offered.scope)) kotlinx.coroutines.delay(20) } }
     }

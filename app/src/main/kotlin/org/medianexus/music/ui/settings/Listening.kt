@@ -71,19 +71,29 @@ internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, to
     // (Keyed by the account: another account signed in, or none, closes the dialog, and its
     // close is told as every close is: RecapNotice.)
     var open by remember(status.scope) { mutableStateOf(false) }
-    // C54: core's row in core's words (`row_words`), drawn as they come; Read opens the notice only
-    // when core says the row has one to open (`RecapRow::readable`).
-    val notice = status.notice
-    val readable = status.readable && notice != null
+    // C54: core's row in core's words (`row_words`), drawn as they come. P74 R14: a press on Read
+    // always asks core again (`recap_refresh`), on every row, also one that opens nothing (so Read
+    // is never disabled), and opens the notice only when core says the row has one to open
+    // (`RecapRow::readable`, from the bridge). Its text is core's: the offered notice, or for an
+    // accepted row the accepted text (`accepted_text`).
     SettingRow(stringResource(R.string.nexus_records_title), status.rowWords.orEmpty()) {
-        TextButton(stringResource(R.string.nexus_records_read), enabled = readable, onClick = onClick@{
-            // (Also refused here: an accessibility service can send a disabled button's click.)
-            if (!readable) return@onClick
-            open = true
+        TextButton(stringResource(R.string.nexus_records_read), onClick = {
             told.refresh(status.scope)
+            if (status.readable && recapNoticeText(status) != null) open = true
         })
     }
-    if (open && notice != null) RecapNotice(status, notice, told, close = { open = false })
+    // (Once open it stays while core gives it text, whatever the row says meanwhile: an Accept that
+    // fails leaves the offered notice up with core's words beside its buttons, and one that is
+    // taken turns it into the accepted text with Done.)
+    val text = recapNoticeText(status)
+    if (open && text != null) RecapNotice(status, text, told, close = { open = false })
+}
+
+/** The notice's paragraphs as Read opens them, core's: offered, the notice below its heading
+ *  (as the dialog's title is the row's); accepted, the accepted text core gives. */
+internal fun recapNoticeText(status: org.medianexus.music.nexus.RecapStatus): String? = when {
+    status.confirmed || status.row == "accepted" -> status.acceptedText
+    else -> status.notice?.substringAfter("\n\n")
 }
 
 /**
@@ -146,7 +156,8 @@ private class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus
 @Composable
 internal fun RecapNotice(
     status: org.medianexus.music.nexus.RecapStatus?,
-    notice: String,
+    /** Its paragraphs, core's words (see [recapNoticeText]). */
+    text: String,
     told: RecapNoticeTold,
     close: () -> Unit,
 ) {
@@ -188,7 +199,7 @@ internal fun RecapNotice(
             edges.focused(view.hasWindowFocus())
             onDispose { view.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(listener) }
         }
-        notice.substringAfter("\n\n").split("\n\n").forEach { paragraph ->
+        text.split("\n\n").forEach { paragraph ->
             ListeningText(paragraph)
         }
     }
