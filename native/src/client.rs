@@ -26,7 +26,7 @@ use serde_json::value::RawValue;
 
 use nexus_core::link::host::ClaimHold;
 use nexus_core::nexus::account::{RequestHead, Stamp};
-use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows, LineId, RecapRow, RecapStatus};
+use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows, LineId};
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
 use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
@@ -206,18 +206,6 @@ fn connect_json(shows: ConnectShows) -> serde_json::Value {
     }
 }
 
-/// C54 (P74 item 2): what Settings' one recap row says, core's own (`RecapStatus::row` and its
-/// words): `{"kind":"offered","words":"New recording notice. …"}`. The app words none of it.
-fn recap_row_json(status: &RecapStatus) -> serde_json::Value {
-    let row = status.row();
-    let kind = match row {
-        RecapRow::Checking => "checking",
-        RecapRow::Offered => "offered",
-        RecapRow::Accepted => "accepted",
-    };
-    serde_json::json!({"kind": kind, "words": row.words()})
-}
-
 /// One call to the machine of that number, through `Client::call_json`: its answer as the core
 /// wrote it (`{"generation":N,"do":[…]}`, or `{"error":"input"}`).
 #[unsafe(no_mangle)]
@@ -234,10 +222,6 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
         parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
         parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
-        // (Beside the status core wrote in this same answer, from the same state.)
-        if parsed["recap_status"].is_object() && let Some(status) = machine.client.recap_status() {
-            parsed["recap_status"]["row"] = recap_row_json(&status);
-        }
         let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
             effects.iter().filter_map(|effect| effect.as_object()).any(|effect| effect.keys().any(|key| link.inbox.wakes(key)))
         )) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));

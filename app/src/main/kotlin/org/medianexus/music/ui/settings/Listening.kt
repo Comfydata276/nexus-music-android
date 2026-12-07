@@ -62,34 +62,54 @@ internal fun RecordingSetting(graph: Graph) {
 
 @Composable
 internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, words: String?, told: RecapNoticeTold) {
-    val notice = recap?.notice ?: words ?: return
-    // P74: Settings came to the front: what the row says is asked for again (core decides
-    // whether the server is asked), so it is right without the notice being opened. The app
-    // coming to the front asks too (Nexus.cameToFront).
-    LaunchedEffect(told) { told.wanted() }
+    // No recap status (signed out, or core has none for this account): the notice OK'd at sign-in,
+    // when there is one, is what the row opens.
+    if (recap == null && words == null) return
+    RecapRowWanted(told)
     // (Keyed by the account: another account signed in, or none, closes the dialog, and its
     // close is told as every close is: RecapNotice.)
     var open by remember(recap?.scope) { mutableStateOf(false) }
     val status = recap
-    val detail = when {
-        status == null -> ""
-        status.accountFull -> stringResource(R.string.nexus_recap_full)
-        // C54: core's row, in core's words; never worded here from its fields.
-        else -> status.row.orEmpty()
-    }
+    // C54: core's row in core's words (`row_words`), drawn as they come; Read opens the notice only
+    // when core says the row has one to open (`RecapRow::readable`).
+    val detail = status?.rowWords.orEmpty()
+    val notice = status?.notice ?: words
+    val readable = if (status == null) notice != null else status.readable && notice != null
     SettingRow(stringResource(R.string.nexus_records_title), detail) {
-        TextButton(stringResource(R.string.nexus_records_read), onClick = {
+        TextButton(stringResource(R.string.nexus_records_read), enabled = readable, onClick = onClick@{
+            // (Also refused here: an accessibility service can send a disabled button's click.)
+            if (!readable) return@onClick
             open = true
             status?.let { told.refresh(it.scope) }
         })
     }
-    if (open) RecapNotice(status, notice, told, close = { open = false })
+    if (open && notice != null) RecapNotice(status, notice, told, close = { open = false })
+}
+
+/**
+ * C54: the row's state is wanted now: `recap_wanted` is told when the row comes into view and each
+ * time the app comes back to the front with it showing (the activity's ON_START), from the
+ * lifecycle's own callback and the row joining the composition, never from a recomposition (the
+ * P72 lesson). Core paces the asks (at most one per 15 s, never beside one out); the app keeps no
+ * timer, pacing or retry of its own.
+ */
+@Composable
+private fun RecapRowWanted(told: RecapNoticeTold) {
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(told, owner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_START) told.wanted()
+        }
+        // (Added while started, it is told ON_START at once: the row came into view.)
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
 }
 
 /** What the recap notice's dialog tells core (C53). Core decides; the app only says what the
  *  person did and whether the dialog is in front of them. */
 internal interface RecapNoticeTold {
-    /** P74: the row is in front of the person: its state is wanted now. */
+    /** C54: the row came into view, or the app came to the front with it showing (`recap_wanted`). */
     fun wanted() {}
     fun refresh(scope: org.medianexus.music.nexus.JournalScope)
     fun accept(scope: org.medianexus.music.nexus.JournalScope)
@@ -216,6 +236,8 @@ internal fun HistorySetting(graph: Graph) {
     val whole = nexus.appSession.collectAsStateWithLifecycle()
     val session by remember(whole) { derivedStateOf { whole.value?.copy(checking = false) } }
     val scope = session?.scope
+    val recap = nexus.recapStatus.collectAsStateWithLifecycle()
+    val accountFull by remember(recap) { derivedStateOf { recap.value?.accountFull == true } }
     val work = rememberCoroutineScope()
     var message by remember { mutableStateOf<HistoryMessage?>(null) }
     var deleteOpen by remember { mutableStateOf<AppScope?>(null) }
@@ -239,6 +261,9 @@ internal fun HistorySetting(graph: Graph) {
             enabled = session?.verified == true && session?.offline == false && !deleting && waiting == 0L,
             danger = true)
     }
+    // Under the history's row, as Windows shows it (core's `account_full`); not the recap row's
+    // words, which are core's own (C54).
+    if (accountFull) ListeningText(stringResource(R.string.nexus_recap_full))
     val deletion = deleteOpen
     if (deletion == null) {
         currentMessage?.let { ListeningText(it.words, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }

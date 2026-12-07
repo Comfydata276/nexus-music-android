@@ -388,17 +388,12 @@ class Nexus internal constructor(
     internal fun refreshRecap(scope: JournalScope) = onWorker { recapPress(scope, "recap_refresh") }
 
     /**
-     * P74: the notice's state is wanted now: Settings came to the front, or the app did
-     * ([cameToFront]). Core is asked for it (`recap_refresh`) and decides whether the server is
-     * asked again (one ask at a time, none while Offline or out of reach), so the Settings row
-     * says what is true for this account (accepted on another device, say) without the notice
-     * being opened. The row says "accepted" only from core's confirmed answer, as before.
+     * C54: the notice's state is wanted now: Settings' recap row came into view, or the app came to
+     * the front with it showing (the row tells this from the lifecycle, never a recomposition).
+     * Core paces the asks (at most one per 15 s, never beside one already out, none while signed
+     * out, Offline or with nothing to ask); the app runs no timer or retry of its own.
      */
-    internal fun recapWanted() = onWorker { askRecapAgain() }
-
-    private fun askRecapAgain() {
-        keptRecapStatus.value?.scope?.let { recapPress(it, "recap_refresh") }
-    }
+    internal fun recapWanted() = onWorker { if (machine != 0L) tellAccount(recordingEvent("recap_wanted", emptyLine)) }
 
     /**
      * The notice's Accept (C53). Core holds it for exactly this sign-in, account and life, at most
@@ -708,7 +703,6 @@ class Nexus internal constructor(
      */
     fun cameToFront() = onWorker {
         checkResume()
-        askRecapAgain()
         val app = liveApp
         if (app == null || app.verified || app.offline || offlineNow() || stopped.get()) return@onWorker
         rechecksTold.incrementAndGet()

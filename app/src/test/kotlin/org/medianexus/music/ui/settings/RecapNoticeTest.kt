@@ -54,7 +54,7 @@ class RecapNoticeTest {
     private val notice = "What is recorded\n\nYour plays, likes and playlists.\n\nYou can say Later."
     private fun offered(on: JournalScope = scope, accepting: Boolean = false, words: String? = null) =
         RecapStatus(on, confirmed = false, notice = notice, accepting = accepting, accountFull = false, words = words,
-            row = "Row: offered, in core's words")
+            row = "offered", rowWords = "Row: offered, in core's words")
 
     private class Told : RecapNoticeTold {
         val said = mutableListOf<String>()
@@ -133,11 +133,13 @@ class RecapNoticeTest {
         assertEquals("$how tells core Later, then not on screen, once", listOf("later", "hidden"), screen.told.said)
     }
 
-    /** P74 (X17 fault 3): Settings' row coming to the front asks for the notice's state once,
-     *  before anything is pressed (core decides whether the server is asked), so it says what is
-     *  true for the account without Read; a repaint with a new state does not ask again. */
+    /** C54 (P74 item 2): `recap_wanted` is told when the row comes into view and each time the app
+     *  comes back to the front with it showing, from the lifecycle and the row joining the
+     *  composition, never from a recomposition (the P72 lesson): recomposing the row N times, with
+     *  new states from core and without, tells it once. The row draws core's `row_words` as they
+     *  come. */
     @Test
-    fun theRowAsksForItsStateWhenSettingsComesToTheFront() {
+    fun recomposingTheRowNTimesTellsWantedOnceAndTheFrontAgain() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         made += controller
         val wanted = mutableListOf<String>()
@@ -145,15 +147,83 @@ class RecapNoticeTest {
             override fun wanted() { wanted += "wanted" }
         }
         val state = mutableStateOf<RecapStatus?>(offered())
-        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value, null, told) } }
+        val nudge = mutableStateOf(0)
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                // (Read in the same scope as the row, so each change recomposes it.)
+                androidx.compose.foundation.text.BasicText("pass ${nudge.value}")
+                RecordingSetting(state.value, null, told)
+            }
+        }
         frames()
-        assertEquals("asked as the row came to the front", listOf("wanted"), wanted)
-        assertTrue("the row says core's row, as core words it", "Row: offered, in core's words" in texts(controller.get().window.decorView))
-        state.value = offered().copy(confirmed = true, row = "Row: accepted, in core's words")
+        assertEquals("told as the row came into view", listOf("wanted"), wanted)
+        val decor = controller.get().window.decorView
+        assertTrue("the row says core's row_words", "Row: offered, in core's words" in texts(decor))
+        val rows = listOf("checking" to "Checking for a recording notice…", "unreached" to "Couldn't reach your Nexus server.",
+            "offline" to "Offline mode is on. Turn it off to check for a recording notice.", "offered" to "Row: offered, again")
+        repeat(25) { pass ->
+            nudge.value = pass + 1
+            val (row, words) = rows[pass % rows.size]
+            if (pass % 2 == 0) state.value = offered().copy(row = row, rowWords = words)
+            frames(50)
+            if (pass % 2 == 0) assertTrue("pass $pass: core's words \"$words\" drawn as they come", words in texts(decor))
+        }
+        assertTrue("it recomposed", "pass 25" in texts(decor))
+        assertEquals("25 recompositions tell nothing more", listOf("wanted"), wanted)
+        // The app goes behind and comes back to the front with the row showing.
+        controller.pause().stop()
         frames()
-        assertTrue("the row says core's confirmed answer, in core's words",
-            "Row: accepted, in core's words" in texts(controller.get().window.decorView))
-        assertEquals("a new state is not a new ask", listOf("wanted"), wanted)
+        assertEquals("behind: nothing told", listOf("wanted"), wanted)
+        controller.start().resume()
+        frames()
+        assertEquals("back in front with the row showing: told again", listOf("wanted", "wanted"), wanted)
+        // Paused only (a system dialog over the app): still started, not a new front.
+        controller.pause()
+        frames()
+        controller.resume()
+        frames()
+        assertEquals("a pause alone is not the app coming to the front", listOf("wanted", "wanted"), wanted)
+    }
+
+    /** C54: Read opens the notice only when core's row has one to open (`RecapRow::readable`):
+     *  Offered opens it with Later and Accept, Accepted opens the accepted text with Done, and every
+     *  other row shows its words and opens nothing. */
+    @Test
+    fun readOpensTheNoticeOnlyForARowCoreCallsReadable() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        val told = Told()
+        val state = mutableStateOf<RecapStatus?>(null)
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecordingSetting(state.value, "Sign-in notice\n\nText.", told) } }
+        val decor = controller.get().window.decorView
+        for ((row, words) in listOf("checking" to "Checking for a recording notice…", "unreached" to "Couldn't reach your Nexus server.",
+            "offline" to "Offline mode is on. Turn it off to check for a recording notice.", "stranger" to "Words for a stranger",
+            "too_old" to "Words for too old")) {
+            state.value = RecapStatus(scope, confirmed = false, notice = null, accepting = false, accountFull = false, row = row, rowWords = words)
+            frames()
+            assertTrue("$row: core's words shown", words in texts(decor))
+            val read = button(decor, "Read")
+            assertFalse("$row: Read cannot be pressed", enabled(read))
+            press(read)
+            frames()
+            assertNull("$row: nothing opens", dialog())
+        }
+        state.value = offered()
+        frames()
+        assertTrue("offered: Read can be pressed", enabled(button(decor, "Read")))
+        press(button(decor, "Read"))
+        frames()
+        val up = dialog()!!.window!!.decorView
+        assertTrue("offered opens the notice with Later and Accept", "Later" in texts(up) && "Accept" in texts(up))
+        dialog()!!.onBackPressedDispatcher.onBackPressed()
+        frames()
+        state.value = RecapStatus(scope, confirmed = true, notice = notice, accepting = false, accountFull = false,
+            row = "accepted", rowWords = "Yearly recap recording accepted.")
+        frames()
+        press(button(decor, "Read"))
+        frames()
+        val done = texts(dialog()!!.window!!.decorView)
+        assertTrue("accepted opens the accepted text with Done: $done", "Done" in done && "Accept" !in done)
     }
 
     @Test

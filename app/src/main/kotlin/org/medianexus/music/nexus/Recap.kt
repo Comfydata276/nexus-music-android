@@ -47,10 +47,16 @@ internal data class RecapStatus(
     val words: String? = null,
     /** The last Accept ended without the server's yes and nothing is held (C53). */
     val unreachable: Boolean = false,
-    /** What Settings' one recap row says, core's words (C54 `RecapRow`: checking, offered, or
-     *  accepted only on the server's confirmed yes). */
+    /** Which Settings' one recap row this is (C54 `RecapRow`, as core names it: `checking`,
+     *  `offered`, `accepted`, `offline`, `unreached`, `stranger`, `too_old`). */
     val row: String? = null,
+    /** What that row says, core's words exactly (`RecapStatus.row_words`). */
+    val rowWords: String? = null,
 ) {
+    /** The row has a notice to open (core's `RecapRow::readable`): Offered opens it with Later
+     *  and Accept, Accepted opens the accepted text with Done; the others open nothing. */
+    val readable: Boolean get() = row == "offered" || row == "accepted"
+
     companion object {
         fun read(value: JsonObject): RecapStatus? {
             val scope = JournalScope.read(value) ?: return null
@@ -62,7 +68,8 @@ internal data class RecapStatus(
                 (value["account_full"] as? JsonPrimitive)?.booleanOrNull == true,
                 (value["words"] as? JsonPrimitive)?.contentOrNull,
                 (value["unreachable"] as? JsonPrimitive)?.booleanOrNull == true,
-                ((value["row"] as? JsonObject)?.get("words") as? JsonPrimitive)?.contentOrNull,
+                (value["row"] as? JsonPrimitive)?.contentOrNull,
+                (value["row_words"] as? JsonPrimitive)?.contentOrNull,
             )
         }
     }

@@ -193,12 +193,13 @@ class SignInTest {
      * P74 (acceptance walk X17, fault 3): the account accepted the recap notice on another device
      * while the phone showed it offered. Core does not ask the server again by itself in the same
      * session, so the Settings row went on saying "New recording notice" until Read was opened.
-     * When the app comes to the front (MainActivity.onStart's `checkIfDown`), core is asked for
-     * the notice's state again, and its confirmed answer reaches the row's status within seconds;
+     * When Settings' recap row comes into view, or the app comes to the front with it showing, the
+     * row tells core `recap_wanted` (C54; core paces the asks), and core's confirmed answer reaches
+     * the row's status within seconds;
      * nothing is accepted from the phone and the journal switches only on that answer.
      */
     @Test
-    fun theRecapNoticeAcceptedElsewhereIsSeenWhenTheAppComesToTheFront() {
+    fun theRecapNoticeAcceptedElsewhereIsSeenWhenTheRowIsWanted() {
         val graph = plainGraph()
         graph.resumed.value = true
         val acceptedElsewhere = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -252,8 +253,9 @@ class SignInTest {
         }
         accountNetworkTurn(driver)
         val offered = checkNotNull(status("offered", 8) { it.notice != null && !it.confirmed }) { "asks: ${standIn.asked}" }
-        // C54: the row's words are core's own (`RecapRow`), carried beside its status.
-        assertEquals("New recording notice. Read it when you are ready.", offered.row)
+        // C54: the row's words are core's own (`row_words`), with its row.
+        assertEquals("offered", offered.row)
+        assertEquals("New recording notice. Read it when you are ready.", offered.rowWords)
         // Accepted on the PC: the phone has nothing to tell it so by itself.
         acceptedElsewhere.set(true)
         log += "-- accepted elsewhere"
@@ -261,13 +263,16 @@ class SignInTest {
         assertNull("core asked again by itself (so this test proves nothing)", status("before", 3) { it.confirmed }
             ?.let { log.toList() })
         assertEquals(before, asks.get())
-        log += "-- the app comes to the front"
-        graph.checkIfDown()
-        val seen = checkNotNull(status("after the app came to the front", 8) { it.confirmed }) {
+        // (Past core's 15 s between two asks a Wanted starts, from the offer's ask.)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+        log += "-- Settings' recap row comes into view"
+        driver.recapWanted()
+        val seen = checkNotNull(status("after the row was wanted", 8) { it.confirmed }) {
             "the row still says the notice is new; $log; status ${driver.recapStatus.value?.copy(notice = "")}"
         }
         assertEquals(offered.scope, seen.scope)
-        assertEquals("Yearly recap recording accepted.", seen.row)
+        assertEquals("accepted", seen.row)
+        assertEquals("Yearly recap recording accepted.", seen.rowWords)
         assertEquals(before + 1, asks.get())
         // The journal switches only on core's confirmed answer, for that account and life.
         runBlocking { withTimeout(8_000) { while (!graph.recording.recaps(offered.scope)) kotlinx.coroutines.delay(20) } }
