@@ -527,7 +527,6 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
     // P74 R8: where the person let go, kept across the seek's own new version of the player (the
     // key below moves with it), so the bar never shows the old place in between.
     val settle = remember((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row) { SeekSettle() }
-    val playing = remote?.playing ?: player.playing.value
     val position = settle.shown(source, duration, atStart)
     key((aim as? PlayerAim.Host)?.device, (aim as? PlayerAim.Steered)?.row, remote?.queueNumber, entry) {
         val drag = remember { SeekDrag(entry) }
@@ -551,6 +550,9 @@ internal fun SeekBar(remote: Steered?, aim: PlayerAim, held: Boolean, takesPress
                         val shownDuration = if (oneHost) aim.duration else duration
                         if (shownDuration > 0 || held) {
                             val positionMs = (it * shownDuration).toLong()
+                            // Read at the press, not in composition (a StateFlow's value there is
+                            // not watched).
+                            val playing = remote?.playing ?: player.playing.value
                             player.seek(positionMs, aim.player)
                             settle.letGo(positionMs, playing)
                         }
