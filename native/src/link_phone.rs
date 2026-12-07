@@ -2907,7 +2907,7 @@ const SEEK_WAITS_MS: u64 = 3_000;
 /// this phone's own doing).
 fn presses_a_player(event: &Event) -> bool {
     matches!(event, Event::Press { .. } | Event::HostControl { .. } | Event::SteerControl { .. }
-        | Event::HardwareVolume { .. } | Event::VolumeKey { .. } | Event::Takeover { .. } | Event::Play { .. }
+        | Event::HardwareVolume { .. } | Event::Takeover { .. } | Event::Play { .. }
         | Event::PlayHere { .. } | Event::ContinueHere { .. } | Event::PauseRow { .. } | Event::Choose { .. }
         | Event::TakeOffer { .. })
 }
