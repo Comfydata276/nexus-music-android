@@ -400,6 +400,30 @@ class ServerWatchTest {
         assertEquals(0, signedOut)
     }
 
+    /** Its late answer with nothing wanting to know (app out of sight, nothing playing or
+     *  waiting): nothing asked for it, as for every other ask (second closing round, S-D). */
+    @Test
+    fun aFirstAskGivenUpAndAnsweredLateAsksNothingWhenNothingWantsToKnow() = runTest {
+        var asked = 0
+        var wanted = true
+        answer = { if (++asked == 1) kotlinx.coroutines.delay(6_000) }
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = { pings++; answer() },
+            cameOnline = { online++ }, signInGone = { signedOut++ }, caughtUp = { caughtUp++ },
+            wanted = { wanted },
+            firstGivesUpAfter = 4_000,
+        )
+        watch.begin(networkThere = true)
+        advanceTimeBy(4_001)
+        runCurrent()
+        assertTrue(watch.state.value.unreachable)
+        wanted = false
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals("its answer came, nothing wants to know: nothing asked", 1, pings)
+    }
+
     /** Its late answer an error: nothing is asked before the watch's own turn. */
     @Test
     fun aFirstAskGivenUpThatFailsLateAsksNothingBeforeTheWatchsTurn() = runTest {

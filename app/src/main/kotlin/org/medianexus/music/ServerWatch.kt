@@ -312,10 +312,11 @@ class ServerWatch(
     }
 
     /** The server answered an ask that had been given up (see [firstAsk]): if it is still taken
-     *  to be out of reach, for the same account, it is asked again now. */
+     *  to be out of reach, for the same account, it is asked again now, if something wants to
+     *  know (as every other ask; else when that changes: see [nudge]). */
     private fun lateAnswer(asked: Long) {
         if (generation.get() != asked) return
-        if (now.value.unreachable && !now.value.manual) ask(afresh = true)
+        if (now.value.unreachable && !now.value.manual && wanted()) ask(afresh = true)
     }
 
     /** The server answered a ping: back, if it was out of reach; caught up with, if offline
