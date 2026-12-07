@@ -2066,8 +2066,13 @@ impl Phone {
         };
         // The painted song while the Full catches up: core's summary's (its cover from the song
         // the facts name), else the bridge's push preview.
+        // (P79-2: with the song core saw that player play at that version, when it did: the heart
+        // likes the song painted, and this is the only ID that is that song's.)
         let remote_preview = self.shown_summary.as_ref().filter(|summary| !summary.title.is_empty() && !summary_on_full)
-            .map(|summary| json!({"title": summary.title, "artist": summary.artist}))
+            .map(|summary| match &summary.entry {
+                Some(id) => json!({"title": summary.title, "artist": summary.artist, "id": id}),
+                None => json!({"title": summary.title, "artist": summary.artist}),
+            })
             .or_else(|| self.preview.as_ref().map(|preview| preview.song.clone()));
         let snapshot = json!({
             "rows": rows, "remote": view, "remote_preview": remote_preview,

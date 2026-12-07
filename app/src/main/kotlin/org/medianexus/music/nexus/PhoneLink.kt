@@ -99,6 +99,10 @@ internal class PhoneLink(
             val id = remoteSong
             if (song.id.isEmpty() && id != null) song.copy(id = id, coverArt = id) else song
         }
+        /** P79-2: the painted new song's ID as the bridge knows it (core saw that player play it at
+         *  that version, or the up-next list names it alone): the song a like on it is for. Not
+         *  [remoteSong], which may still be the song before. Null while it is not known. */
+        val previewEntry get() = (wire.obj("remote_preview")?.takeIf { live }?.get("id") as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)
         /** Core's display of the shown player while its Full catches up (P64 read round,
          *  ruling 2): whether it is playing. The painted song is [previewSong]. */
         private val summaryPlaying get() = wire.obj("remote_summary")?.takeIf { live }?.get("playing")?.jsonPrimitive?.booleanOrNull

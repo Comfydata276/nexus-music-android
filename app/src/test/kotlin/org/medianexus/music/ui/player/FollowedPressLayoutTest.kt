@@ -294,7 +294,8 @@ class FollowedPressLayoutTest {
                     for (mark in listOf("seek", app.getString(R.string.shuffle), app.getString(R.string.repeat))) {
                         assertFalse("$size, ${state.name}: $mark takes no press", takes.getValue(mark))
                     }
-                    for (mark in listOf("play", app.getString(R.string.previous), app.getString(R.string.next))) {
+                    // (P79-2, X18 B4: and the heart, for the song shown: LikeTargetTest.)
+                    for (mark in listOf("play", app.getString(R.string.previous), app.getString(R.string.next), "like")) {
                         assertTrue("$size, ${state.name}: $mark takes a press", takes.getValue(mark))
                     }
                 }

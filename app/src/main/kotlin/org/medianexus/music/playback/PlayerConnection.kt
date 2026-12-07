@@ -187,10 +187,14 @@ class PlayerConnection(
     val reported: StateFlow<Boolean> = reportedNow
 
 
-    /** Whether the song playing is liked. */
-    val liked: StateFlow<Boolean> = accounts.state
+    /** The songs liked, by ID (as liked here at once, then on the server). */
+    val likedSongs: StateFlow<Set<String>> = accounts.state
         .flatMapLatest { account -> account?.likes?.liked ?: flowOf(emptySet()) }
-        .let { likes -> combine(likes, song) { set, song -> song != null && song.id in set } }
+        .stateIn(scope, SharingStarted.Eagerly, emptySet())
+
+    /** Whether the song playing here is liked. (A surface showing another player's song reads
+     *  [likedSongs] for that song: P79, X18 fault 4.) */
+    val liked: StateFlow<Boolean> = combine(likedSongs, song) { set, song -> song != null && song.id in set }
         .stateIn(scope, SharingStarted.Eagerly, false)
 
     /** What's being played, as the line under the song says it. */

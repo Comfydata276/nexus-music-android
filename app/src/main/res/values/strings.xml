@@ -230,6 +230,7 @@
     <string name="removed_from_liked_albums">Removed from liked albums</string>
     <string name="added_to_liked">Added to Liked songs</string>
     <string name="removed_from_liked">Removed from Liked songs</string>
+    <string name="like_not_known_yet">Not liked: that song isn\'t known here yet. Try again in a moment.</string>
     <string name="didnt_save">That didn\'t save. %1$s</string>
 
     <!-- Search -->

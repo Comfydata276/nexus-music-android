@@ -1,0 +1,59 @@
+package org.medianexus.music.ui.player
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.PhoneLink
+
+/**
+ * P79-2 (X18 B4): the heart on Now Playing takes a press at any moment after a Next, and the like
+ * is for the song shown at the press. The states are the bridge's own for a Next pressed here
+ * while following (or steering), with the new song's Full held back (`p74-followed-next.json`,
+ * written by `a_next_with_a_slow_full_paints_the_new_song_over_the_last_full`).
+ * - Before the PC has carried the Next out, the song before is shown: the like is for it.
+ * - Once it has, the new song is painted from core's summary before its Full: the like is for the
+ *   new song, by the ID core saw the PC play at that version.
+ * - Its Full in: the new song.
+ */
+class LikeTargetTest {
+    @Test
+    fun aLikeAfterNextIsForTheSongShownAtThePress() {
+        val text = checkNotNull(javaClass.getResource("/link/p74-followed-next.json")).readText()
+        for ((mode, states) in Json.parseToJsonElement(text).jsonObject) {
+            var held = 0
+            for (state in (states as JsonArray).map { it.jsonObject }) {
+                val name = "$mode, ${state.getValue("state").jsonPrimitive.content}"
+                val snapshot = PhoneLink.Snapshot(state.getValue("snapshot").jsonObject)
+                val preview = snapshot.previewSong
+                // (As Now Playing paints it: the preview, else the Full's song.)
+                val now = checkNotNull(preview ?: snapshot.remote?.song) { name }
+                val previewing = preview != null && snapshot.remote != null
+                val target = likeTarget(now, previewing, snapshot.previewEntry)
+                val shownTitle = now.title
+                when (shownTitle) {
+                    "North Arcade" -> assertEquals("$name: the song shown, A", "song-184", target?.id)
+                    "Harbour Road" -> assertEquals("$name: the song shown, B", "song-201", target?.id)
+                    else -> error("$name: $shownTitle")
+                }
+                if (previewing) held++
+            }
+            assertTrue("$mode: the states include B painted before its Full", held >= 2)
+        }
+    }
+
+    @Test
+    fun aNewSongNotYetKnownByItsIdIsNotLikedAsTheSongBefore() {
+        // (The app reads the song's ID from the player's facts for its cover; they may still be the
+        // song before's. The like waits for the bridge's ID, and is said not to have been made.)
+        val shown = Song(id = "song-184", title = "Harbour Road", artist = "Fable")
+        assertNull(likeTarget(shown, previewing = true, previewEntry = null))
+        assertEquals("song-201", likeTarget(shown, previewing = true, previewEntry = "song-201")?.id)
+        assertEquals("song-184", likeTarget(shown, previewing = false, previewEntry = null)?.id)
+    }
+}

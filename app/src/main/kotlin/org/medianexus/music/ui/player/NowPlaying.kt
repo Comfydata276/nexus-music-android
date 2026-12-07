@@ -301,7 +301,7 @@ private fun ColumnScope.Controls(
     val player = ui.player
     val snapshot = linkSnapshot()
     val colors = Theme.colors
-    val liked by player.liked.collectAsStateWithLifecycle()
+    val likedSongs by player.likedSongs.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
     // Another player: the bridge's one decision for the painted entry (rule C, second closing round).
     val playing = when {
@@ -330,6 +330,10 @@ private fun ColumnScope.Controls(
     val previewing = lastFull != null
     val takesPress = remote?.window != true && !previewing
     val canPrevious by player.canPrevious.collectAsStateWithLifecycle()
+    // P79-2: the song a like is for, the one shown (X18 fault 4: the heart was this phone's own
+    // player's while following).
+    val likes = likeTarget(now, previewing, snapshot?.previewEntry)
+    val liked = likes != null && likes.id in likedSongs
 
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -366,15 +370,18 @@ private fun ColumnScope.Controls(
             stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
             {
                 // As on Windows, a like says so.
-                player.toggleLike(now)
-                ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
+                if (likes == null) {
+                    ui.toast(res.getString(R.string.like_not_known_yet))
+                } else {
+                    player.toggleLike(likes)
+                    ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
+                }
             },
             tint = if (liked) colors.warm else colors.muted,
             iconSize = 26.dp,
             enabled = !awaitingFull || previewing,
-            // (Core does not refuse a like in R9's window: it takes a press there. A new song
-            // waiting for its Full, R10, does not.)
-            takesPress = !previewing,
+            // (P79-2: it always takes a press, in R9's window, and while a new song waits for its
+            // Full, R10: it is for the song shown, which the person sees under their finger.)
         )
     }
     // What the player is waiting on, in words, where the format line goes; else the format.
@@ -621,6 +628,17 @@ internal class SeekLetGo {
     /** What the bar shows: where it was let go while the press is out, else `bridge`'s position. */
     fun shown(bridge: Long): Long = place ?: bridge
 }
+
+/**
+ * P79-2: the song a like pressed on Now Playing is for: the one shown at the press. Shown as a new
+ * song waiting for its Full (a Next, or the player's own next song), the bridge's ID for it
+ * (`previewEntry`); null when the bridge does not know it yet, and the like is then said not to
+ * have been made, never put on the song before (`now`'s ID may still be that one's). Otherwise
+ * the song shown.
+ */
+internal fun likeTarget(now: org.medianexus.music.net.Song, previewing: Boolean, previewEntry: String?): org.medianexus.music.net.Song? =
+    if (!previewing) now.takeIf { it.id.isNotEmpty() }
+    else previewEntry?.let { id -> now.copy(id = id, coverArt = now.coverArt.ifEmpty { id }) }
 
 /** A player surface's clock: position, length and entry. */
 internal data class Clock(val positionMs: Long, val durationMs: Long, val entry: Long)

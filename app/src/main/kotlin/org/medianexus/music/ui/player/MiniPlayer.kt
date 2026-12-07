@@ -101,7 +101,9 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
     val playing = snapshot?.shownPlaying?.takeIf { snapshot.steering != null }
         ?: if (preview != null && snapshot.steering != null) snapshot.previewPlaying
         else !awaitingFull && (remote?.playButtonShowsPause ?: ownPlaying)
-    val liked by player.liked.collectAsStateWithLifecycle()
+    // (P79, X18 fault 4: the song shown, not this phone's own player's while it steers another.)
+    val likedSongs by player.likedSongs.collectAsStateWithLifecycle()
+    val liked = now != null && now.id in likedSongs
     val buffering by player.buffering.collectAsStateWithLifecycle()
     val reported by player.error.collectAsStateWithLifecycle()
     // The service words it for the car ("When it's safe, open Nexus Music…"); on the phone
