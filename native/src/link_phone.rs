@@ -1491,7 +1491,7 @@ impl Phone {
                 if let (Some((peer, against, press)), Some(nonce), false) = (aimed, self.calling_press, refused_at_once) {
                     match press {
                         Press::Seek(to) => self.seek_hold = Some(SeekHold {
-                            peer, against, to_ms: (to.max(0.0) * 1000.0) as u64, at_ms: now_ms, nonce,
+                            peer, against, to_ms: (to.max(0.0) * 1000.0) as u64, nonce,
                         }),
                         Press::Next | Press::Previous => {
                             self.entry_moved = Some((peer, against));
@@ -1779,12 +1779,10 @@ impl Phone {
             let (peer, against) = (view.peer, view.against);
             let mut position_ms = (view.player.position(now_ms) * 1000.0) as u64;
             if let Some(hold) = seek_hold.filter(|hold| hold.peer == peer) {
-                // (Running on only while the player sounds: a PC answers a seek "buffering" and
-                // stands there until the stream is in; run on meanwhile, the bar would jump back
-                // to where it is when it next says. Second closing round.)
-                let sounding = sound.is_none_or(|sample| sample.status == SoundStatus::Playing);
-                let playing = sounding && if summary_on_full { summary_playing } else { view.player.playing };
-                position_ms = hold.to_ms + if playing { now_ms.saturating_sub(hold.at_ms) } else { 0 };
+                // (It stands where it was let go: run on, it crossed into the next second while
+                // the PC's last sample still said playing, and stepped back when the PC answered
+                // "buffering", as it does to a seek. Second closing round, R8 as ruled.)
+                position_ms = hold.to_ms;
                 let duration = view.player.full.now.as_ref().map_or(0, |entry| u64::from(entry.duration) * 1000);
                 position_ms = position_ms.min(duration);
             }
@@ -2749,13 +2747,12 @@ impl Phone {
 /// P74 R11: a painted song this near its end when another summary of the player comes has ended.
 const SONG_END_MS: u64 = 1_500;
 
-/// P74 R8: where a seek pressed here let go, on which player and version, and when.
+/// P74 R8: where a seek pressed here let go, on which player and version.
 #[derive(Debug, Clone, Copy)]
 struct SeekHold {
     peer: LivePeer,
     against: Against,
     to_ms: u64,
-    at_ms: u64,
     nonce: Nonce,
 }
 

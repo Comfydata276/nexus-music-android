@@ -2873,7 +2873,7 @@ enum Bar { At(u64), NewSong, NotHeld }
 /// (one-host) or steered player, with the bar each must show (ms; `None`: the new song at 0:00,
 /// painted as a preview). Den answers as the walk rig's Windows PC did (7 Dec): the seek "done"
 /// with its sound status at that moment, "buffering" and no position yet (the bar stands where it
-/// was let go); a state push 50 ms later with the new position, unless `then` happens first; the
+/// was let go, as it does until Den says where it is); a state push 50 ms later with the new position, unless `then` happens first; the
 /// Full when core asks.
 fn p74_seek(one_host: bool, then: InHold) -> Vec<(String, Bar, Value)> {
     let mask = if one_host { 102 } else { 119 };
@@ -2942,8 +2942,8 @@ fn p74_seek(one_host: bool, then: InHold) -> Vec<(String, Bar, Value)> {
         }
         let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
         let name = if carried { "seek carried out: \"done\", buffering, no position" } else { "seek: Den looked at" };
-        // (Den said "buffering": the bar stands where it was let go, not running on.)
-        states.push((name.to_owned(), Bar::At(if carried { 180_000 } else { 180_000 + at - 1_200 }), out.snapshot.clone()));
+        // (The bar stands where it was let go until Den says where it is.)
+        states.push((name.to_owned(), Bar::At(180_000), out.snapshot.clone()));
         queue.extend(sends(&out));
         at += 50;
     }
