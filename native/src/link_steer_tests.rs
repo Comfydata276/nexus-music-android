@@ -3072,3 +3072,25 @@ fn a_next_with_a_slow_full_paints_the_new_song_over_the_last_full() {
     }
     assert!(kept == written, "{} is not what the bridge gives today: run this test with NEXUS_BLESS=1 and commit it", path.display());
 }
+
+/// P74 R18: an add made with no painted view held (the songs' own menu, say) goes to core while
+/// the host is shown: never "That control was for an older player view…". With no host shown it
+/// is refused in core's NOT_HERE words, and nothing is added anywhere.
+#[test]
+fn an_add_with_no_painted_view_goes_to_the_shown_host() {
+    let mut rig = Rig::new(Some(7));
+    let (device, _, at) = p74_paused_from_the_pc(&mut rig);
+    let add = rig.turn(at, Event::HostControl { list: None, summary: None, device: Some(device), view: None,
+        action: ScreenAction::QueueSongs { songs: vec!["willow".into()], next: false } }, stopped(), &no_command, &|| None);
+    assert!(add.effects.iter().all(|effect| effect["say"] != words::STEERING_VIEW_CHANGED), "{:?}", add.effects);
+    let later = rig.turn(at + 50, Event::Tick, stopped(), &no_command, &|| None);
+    let adds = p74_adds(&[&add, &later]);
+    assert_eq!(adds.len(), 1, "{adds:?}");
+    assert_eq!(adds[0].0, rig.den.place);
+    let none = Rig::new(Some(7));
+    let mut none = none;
+    let out = none.turn(1_000, Event::HostControl { list: None, summary: None, device: None, view: None,
+        action: ScreenAction::QueueSongs { songs: vec!["willow".into()], next: true } }, stopped(), &no_command, &|| None);
+    assert!(out.effects.iter().any(|effect| effect["say"] == words::NOT_HERE), "no host shown: {:?}", out.effects);
+    assert!(p74_adds(&[&out]).is_empty());
+}

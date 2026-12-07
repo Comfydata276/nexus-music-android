@@ -2395,6 +2395,22 @@ impl Phone {
             staged.push(json!({"app_transport": "queue_lookup"}));
             return Vec::new();
         }
+        // P74 item 4b and R18: an add goes to core as Windows' does (`link_host_add`); core decides,
+        // and needs no view (its add quotes none: it does not depend on the song playing). With a
+        // host shown it goes to core, a view painted or not, unless it was aimed at another device
+        // than the host now shown (the host changed between the paint and the press); with no host
+        // shown it is refused in core's words for that.
+        if let ScreenAction::QueueSongs { songs, next } = &action {
+            let Some(Shown::There { device: host, .. }) = current else { return self.refuse_here(words::NOT_HERE) };
+            if aimed_at.is_some_and(|aimed| aimed != host) {
+                return self.refuse_here(words::STEERING_VIEW_CHANGED);
+            }
+            let Some(nonce) = nonce else { return self.refuse_here(words::NOT_HERE) };
+            return match self.device.add(songs, *next, nonce, turn) {
+                Some(effects) => effects,
+                None => self.refuse_here(words::NOT_HERE),
+            };
+        }
         let Some(Shown::There { device, .. }) = current.filter(|_| aimed_at.is_some()) else {
             return self.refuse_here(words::STEERING_VIEW_CHANGED);
         };
@@ -2440,14 +2456,9 @@ impl Phone {
                 self.device.press_on_host_player(Some(capture), None, press, nonce, turn),
             // A row, a seek, a queue edit: core quotes the captured view's version for each.
             ScreenAction::Transport(press) => self.device.press_on_player(Some(capture), press, nonce, turn),
-            // P74 item 4b: an add goes to core as Windows' does (`link_host_add`); core decides,
-            // and its one refusal is its own words. (Core's add quotes no view: an add does not
-            // depend on the song playing. The host it is for was checked above.)
-            ScreenAction::QueueSongs { songs, next } => match self.device.add(&songs, next, nonce, turn) {
-                Some(effects) => effects,
-                None => self.refuse_here(words::NOT_HERE),
-            },
-            ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere => self.refuse_here(words::STEERING_VIEW_CHANGED),
+            // (An add went to core above; a lookup and a take were answered above too.)
+            ScreenAction::QueueSongs { .. } | ScreenAction::CheckQueue { .. } | ScreenAction::TakeHere =>
+                self.refuse_here(words::STEERING_VIEW_CHANGED),
         }
     }
 
