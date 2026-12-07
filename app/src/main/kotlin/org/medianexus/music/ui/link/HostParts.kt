@@ -332,7 +332,11 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
                 }
             }
         }
-        val playOn = listOfNotNull(thisPhone.takeIf { host.shown != HostUi.Shown.HERE }) + host.playOn
+        // P74 item 7 (W74): a row under "Play on" is the device's name alone, this phone or another.
+        // Choosing it moves the music playing now there, so what that device last played is not
+        // what would play (this phone's own player keeps its queue from before it followed), and
+        // Windows' Connect shows nothing under "This computer". (Its update words stay.)
+        val playOn = (listOfNotNull(thisPhone.takeIf { host.shown != HostUi.Shown.HERE }) + host.playOn).map { it.copy(about = "") }
         item(key = "h-play-on") {
             GroupHeading(stringResource(R.string.host_play_on),
                 rule = top != null || host.reconnecting || host.nothingPlaying.isNotEmpty())

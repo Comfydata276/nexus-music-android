@@ -326,7 +326,7 @@ class HostScreensTest {
         }
         assertNotNull(all.saying("Music you start plays on this phone."))
         val laptop = all.starting("STUDY-LAPTOP")!!
-        assertEquals("STUDY-LAPTOP. Paused on What Lovers Do", laptop.said.first())
+        assertEquals("under Play on, the name alone (P74 item 7)", "STUDY-LAPTOP", laptop.said.first())
         laptop.click()
         assertEquals(listOf(11L), chosen)
         val tablet = all.starting("Tablet")!!
@@ -388,6 +388,29 @@ class HostScreensTest {
         assertEquals("wren@example.org", accountShown("Wren (wren@example.org)"))
         assertEquals("Wren", accountShown("Wren ()"))
         assertEquals("Wren", accountShown("Wren"))
+    }
+
+    /** P74 item 7 (W74): following the PC, the sheet listed "This phone" under "Play on" with the
+     *  phone's own last song from before it followed (the bridge's `this_about`, from the phone's
+     *  own player, which keeps its queue while following). A row under "Play on" is the device's
+     *  name alone, this phone or another; the row playing keeps its words, and so does a row's
+     *  update line. */
+    @Test
+    fun aRowUnderPlayOnIsTheNameAloneWithNoSong() {
+        val state = F.there.copy(
+            thisPhone = HostUi.Row(HostUi.HERE, "This phone", phone = true, about = "Lose Something — Old Artist", tappable = true),
+            playOn = listOf(F.pc, F.pixel.copy(update = "Update Nexus Music on Pocket Phone to control it from here")),
+        )
+        val activity = show { HostDevicesList(state, onChoose = {}) }
+        val all = nodes(activity.window.decorView)
+        val said = all.flatMap { it.said }
+        assertEquals("This phone", all.starting("This phone")!!.said.first())
+        assertFalse("no stale song of this phone's anywhere on the sheet: $said", said.any { "Lose Something" in it })
+        assertEquals("Living room PC", all.starting("Living room PC")!!.said.first())
+        assertFalse(said.any { "Let You Down" in it })
+        assertEquals("Pocket Phone. Update Nexus Music on Pocket Phone to control it from here", all.starting("Pocket Phone")!!.said.first())
+        assertFalse(said.any { "Homewrecker" in it })
+        assertEquals("the row playing keeps its words", "STUDY-LAPTOP, playing now. Playing What Lovers Do", all.starting("STUDY-LAPTOP")!!.said.first())
     }
 
     @Test
