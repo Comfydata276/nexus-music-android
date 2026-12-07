@@ -3075,6 +3075,193 @@ fn a_seek_on_the_followed_player_shows_the_bridges_hold_on_every_path() {
     assert!(kept == written, "{} is not what the bridge gives today: run this test with NEXUS_BLESS=1 and commit it", path.display());
 }
 
+/// P74 third round (M1): what Den does with the seeks it is sent, and what happens before the Full
+/// for the first one comes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Seeks { Carried, SecondRefused, HostChanges, SongChanges }
+
+/// Seeks let go one after another on the followed player (one-host), each before the PC's Full
+/// for the first has come: at once, before Den has answered the first (each pressed on the view
+/// the screen then has), or with `after_done` once Den has answered each "done". Den carries out each seek it is sent as the walk's PC did ("done",
+/// buffering, no position), refusing the second "changed" with `SecondRefused`; it answers core's
+/// asks for a Full only after the last let go, at the place of the last seek it carried out (on
+/// another song with `SongChanges`; never, with Annex the host, with `HostChanges`). Gives each
+/// turn's bar (ms, `None` with the new song painted as a preview), the seeks Den was sent, in
+/// order, and what was said.
+fn p74_seeks(lets: &[f64], then: Seeks, after_done: bool) -> (Vec<(String, Option<u64>)>, Vec<f64>, Vec<String>) {
+    use nexus_core::link::host::Heard;
+    let (mut rig, device, view) = p74_den_painted(61.0);
+    let mut bars = Vec::new();
+    let mut sent = Vec::new();
+    let mut words = Vec::new();
+    let mut generation = 1;
+    let mut place = 61.0;
+    let mut held: Vec<ToPeer> = Vec::new();
+    let mut at = 1_200;
+    let mut handle = view;
+    let record = |out: &Output, name: String, bars: &mut Vec<(String, Option<u64>)>, words: &mut Vec<String>| {
+        let preview = out.snapshot["remote_preview"].is_object();
+        bars.push((name, if preview { None } else { out.snapshot["remote"]["position_ms"].as_u64() }));
+        words.extend(said(out));
+    };
+    // Den's frames: seeks carried out (or the second refused), Looks before any seek answered
+    // with Den's Full as it plays, later Looks held until `release`.
+    let answer = |rig: &mut Rig, frames: Vec<ToPeer>, release: bool, sent: &mut Vec<f64>, held: &mut Vec<ToPeer>,
+                      generation: &mut u64, place: &mut f64| {
+        for frame in frames {
+            match LiveAsk::read(&frame.payload) {
+                Some((LiveAsk::Do { command: Command::Seek { to }, against }, _)) => {
+                    sent.push(to);
+                    // As a PC: a seek quoting a version older than its own is refused "changed".
+                    if against.at.generation < *generation || then == Seeks::SecondRefused && sent.len() == 2 {
+                        rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, LiveAnswer::Refused(Why::Changed).payload().unwrap());
+                    } else {
+                        *generation += 1;
+                        *place = to;
+                        let mut state: Value = serde_json::from_slice(p74_den(rig, *generation, true, None).payload().unwrap().bytes()).unwrap();
+                        state["applied"] = json!({"state_sample": *generation, "song": "song-184", "sound": "buffering",
+                            "list": {"kind": "album", "id": "al-long"}, "muted": false});
+                        rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                            Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap());
+                    }
+                }
+                Some((LiveAsk::Look(_), _)) if sent.is_empty() => rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                    measured(&p74_den(rig, *generation, true, Some(*place)), p74_facts(102, *generation, "playing"))),
+                Some((LiveAsk::Look(_), _)) if release => {
+                    let full = if then == Seeks::SongChanges { p74_den_on_b(rig, *generation + 1, Some(0.0)) }
+                        else { p74_den(rig, *generation, true, Some(*place)) };
+                    let mut facts = p74_facts(102, *generation + 10, "playing");
+                    facts["position_ms"] = ((*place * 1000.0) as u64).into();
+                    if then == Seeks::SongChanges { facts["song"] = "song-201".into(); facts["position_ms"] = 0.into(); }
+                    rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, measured(&full, facts));
+                }
+                Some((LiveAsk::Look(_), _)) => held.push(frame),
+                _ => {}
+            }
+        }
+    };
+    for (i, to) in lets.iter().enumerate() {
+        let out = rig.turn(at, host_press(device, handle, json!({"seek": to})), stopped(), &no_command, &|| None);
+        record(&out, format!("let go at {to}"), &mut bars, &mut words);
+        let mut frames: Vec<ToPeer> = sends(&out).collect();
+        if let Some(shown) = out.snapshot["remote"]["handle"].as_u64() { handle = shown; }
+        if !after_done {
+            held.extend(frames);
+            at += 50;
+            continue;
+        }
+        // Den answers what it was sent before the next seek is let go (the first is carried out).
+        for _ in 0..2 {
+            at += 50;
+            answer(&mut rig, std::mem::take(&mut frames), false, &mut sent, &mut held, &mut generation, &mut place);
+            let out = rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None);
+            record(&out, format!("after seek {}", i + 1), &mut bars, &mut words);
+            frames = sends(&out).collect();
+            if let Some(shown) = out.snapshot["remote"]["handle"].as_u64() { handle = shown; }
+        }
+        held.extend(frames.into_iter().filter(|frame| matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Look(_), _)))));
+    }
+    if then == Seeks::HostChanges {
+        let annex = annex_joins(&rig);
+        test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+            line: LINE,
+            word: line::Word { n: 2, device: Some(annex), act: Act::new(78), away: false, car: false, seen: 0 },
+        }));
+    }
+    let before = sent.len();
+    // The Full after the seeks; then whatever follows, answered as it comes.
+    let mut frames = std::mem::take(&mut held);
+    for step in 0..14 {
+        at += 50;
+        let release = then != Seeks::HostChanges;
+        answer(&mut rig, std::mem::take(&mut frames), release, &mut sent, &mut held, &mut generation, &mut place);
+        let event = if step % 3 == 2 { Event::Tick } else { Event::Ingress };
+        let out = rig.turn(at, event, stopped(), &no_command, &|| None);
+        record(&out, format!("after the Full, {step}"), &mut bars, &mut words);
+        frames = sends(&out).collect();
+        frames.extend(std::mem::take(&mut held).into_iter().filter(|_| release));
+    }
+    if then == Seeks::HostChanges || then == Seeks::SongChanges {
+        assert_eq!(&sent[before..], &[] as &[f64], "nothing sent once the host or the song changed: {sent:?}");
+    }
+    (bars, sent, words)
+}
+
+fn p74_bars_from(bars: &[(String, Option<u64>)], from: usize) -> String {
+    bars[from..].iter().map(|(name, bar)| format!("{name}: {bar:?}")).collect::<Vec<_>>().join("; ")
+}
+
+/// P74 third round, T1 and T2: a second seek let go before the PC's Full for the first, refused by
+/// the PC: the bar never goes back to the place from before the first seek (1:01), and the second
+/// is not lost without a word.
+#[test]
+fn a_second_seek_refused_before_the_first_seeks_full_never_shows_the_old_place() {
+    let (bars, sent, words) = p74_seeks(&[180.0, 190.0], Seeks::SecondRefused, false);
+    let old: Vec<_> = bars.iter().skip(1).filter(|(_, bar)| bar.is_some_and(|bar| bar < 170_000)).collect();
+    assert!(old.is_empty(), "the bar showed the old place: {old:?}; all: {}", p74_bars_from(&bars, 0));
+    assert_eq!(sent.len(), 2, "both seeks went to Den: {sent:?}");
+    let last = bars.last().unwrap().1.unwrap();
+    assert!(last.abs_diff(180_000) <= 2_000, "the bar ends where Den is (3:00), not {last}: {}", p74_bars_from(&bars, 0));
+    assert!(!words.is_empty(), "the refused second seek is said: {}", p74_bars_from(&bars, 0));
+}
+
+/// P74 third round, T2: a second seek let go while the first still waits is carried out once the
+/// first's Full has come, against it, and the bar ends at the second place.
+#[test]
+fn a_second_seek_let_go_while_the_first_waits_is_carried_out_after_the_firsts_full() {
+    let (bars, sent, words) = p74_seeks(&[180.0, 190.0], Seeks::Carried, false);
+    assert_eq!(sent, vec![180.0, 190.0], "Den carried out both, in order: {}", p74_bars_from(&bars, 0));
+    let old: Vec<_> = bars.iter().skip(1).filter(|(_, bar)| bar.is_some_and(|bar| bar < 170_000)).collect();
+    assert!(old.is_empty(), "the bar showed the old place: {old:?}");
+    let last = bars.last().unwrap().1.unwrap();
+    assert!(last.abs_diff(190_000) <= 2_000, "the bar ends at 3:10, not {last}: {}", p74_bars_from(&bars, 0));
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// P74 third round, T3: three seeks in a row end at the last place let go; the newest waiting one
+/// wins, and the bar stands meanwhile only at places let go (or where Den has said it is).
+#[test]
+fn three_seeks_in_a_row_end_at_the_last_place_let_go() {
+    let (bars, sent, words) = p74_seeks(&[180.0, 190.0, 200.0], Seeks::Carried, false);
+    assert_eq!(sent.first(), Some(&180.0), "{sent:?}");
+    assert_eq!(sent.last(), Some(&200.0), "the last place let go is the last sent: {sent:?}");
+    assert!(sent.len() <= 2, "at most one seek waits, the newest: {sent:?}");
+    let stray: Vec<_> = bars.iter().skip(1).filter(|(_, bar)| bar.is_some_and(|bar|
+        ![180_000, 190_000, 200_000].iter().any(|place: &u64| bar.abs_diff(*place) <= 2_000))).collect();
+    assert!(stray.is_empty(), "the bar stood elsewhere than a place let go: {stray:?}");
+    let last = bars.last().unwrap().1.unwrap();
+    assert!(last.abs_diff(200_000) <= 2_000, "the bar ends at 3:20, not {last}: {}", p74_bars_from(&bars, 0));
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// P74 third round, T2: the same once Den has answered the first "done" (the screen then holds a
+/// view core counts as older, and core refused the second at once: "That control was for an older
+/// player view").
+#[test]
+fn a_second_seek_let_go_after_the_first_is_done_is_carried_out_after_the_firsts_full() {
+    let (bars, sent, words) = p74_seeks(&[180.0, 190.0], Seeks::Carried, true);
+    assert_eq!(sent, vec![180.0, 190.0], "Den carried out both, in order: {}; {words:?}", p74_bars_from(&bars, 0));
+    let last = bars.last().unwrap().1.unwrap();
+    assert!(last.abs_diff(190_000) <= 2_000, "the bar ends at 3:10, not {last}: {}", p74_bars_from(&bars, 0));
+    assert!(words.is_empty(), "{words:?}");
+}
+
+/// P74 third round, T2's bound: a seek waiting when the PC stops being the host is dropped with the
+/// hold, and nothing is sent to Den or to the new host.
+#[test]
+fn a_waiting_seek_is_dropped_when_the_host_changes() {
+    let (_, sent, _) = p74_seeks(&[180.0, 190.0], Seeks::HostChanges, true);
+    assert!(!sent.contains(&190.0), "the waiting seek was not sent: {sent:?}");
+}
+
+/// P74 third round, T2's bound: a seek waiting when the PC's Full comes on another song is dropped:
+/// it is never sent to a song other than the one it was let go on.
+#[test]
+fn a_waiting_seek_is_dropped_when_the_song_changes() {
+    let (bars, sent, _) = p74_seeks(&[180.0, 190.0], Seeks::SongChanges, true);
+    assert!(!sent.contains(&190.0), "the waiting seek was not sent to the next song: {sent:?}; {}", p74_bars_from(&bars, 0));
+}
+
 /// P74 R8: a seek core refuses (pressed on a Full older than one Den has since told) does not hold
 /// the bar where it was let go.
 #[test]

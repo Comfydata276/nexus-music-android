@@ -751,6 +751,11 @@ pub(crate) struct Phone {
     /// shows where the person let go until that player's next Full, or a sound status for a
     /// version after the one the seek was made on, says better. Never the position from before.
     seek_hold: Option<SeekHold>,
+    /// P74 third round (T2): a seek let go on that player while `seek_hold` still waits, on a view
+    /// core counts as older (the PC has answered the first "done", its Full not yet come). Core
+    /// would refuse it as for an older view; it is kept here instead, the newest only, and sent
+    /// against the first seek's Full when that comes, on the same song alone. It goes with the hold.
+    seek_wanted: Option<SeekWanted>,
     /// P74 R11: a Next or Previous pressed here, handed to core, and the version it was pressed
     /// on. A summary of that player newer than it is another entry, even of the same song (core's
     /// summary names the song, not its place in the queue).
@@ -851,6 +856,7 @@ impl Phone {
             drawn_clock: None,
             held_clock: None,
             seek_hold: None,
+            seek_wanted: None,
             entry_moved: None,
             player_seen: None,
             summaries: Slots { next: 0, values: BTreeMap::new() },
@@ -1448,7 +1454,23 @@ impl Phone {
                         self.views.get(*handle).map(|view| (view.peer, view.against, *press)),
                     _ => None,
                 };
-                let acted = match event {
+                // P74 third round (T2): a seek let go on a view core counts as older, while a seek
+                // let go here still waits on that player: kept (the newest), its place shown, and
+                // sent when the first's Full has come (below), not refused as for an older view.
+                let wanted = match &event {
+                    Event::HostControl { view: Some(handle), action: ScreenAction::Transport(Press::Seek(to)), .. } if !steer =>
+                        self.views.get(*handle)
+                            .filter(|view| view.stale && self.seek_hold.as_ref().is_some_and(|hold| hold.peer == view.peer))
+                            .map(|view| SeekWanted { peer: view.peer, to: *to, song: view.player.full.now.as_ref().map(|entry| entry.id.clone()) }),
+                    _ => None,
+                };
+                let acted = if let Some(wanted) = wanted {
+                    if let Some(hold) = self.seek_hold.as_mut() {
+                        hold.to_ms = (wanted.to.max(0.0) * 1000.0) as u64;
+                    }
+                    self.seek_wanted = Some(wanted);
+                    Vec::new()
+                } else { match event {
                     Event::TakeOffer { press } => {
                         offer_press = Some(press);
                         Vec::new()
@@ -1475,7 +1497,7 @@ impl Phone {
                         self.note_press(name, nonce);
                         self.act(other, nonce, &mut turn)
                     }
-                };
+                } };
                 if steer && finishing_work && let Some(peer) = reply_peer.get()
                     && let Some(key) = acted.iter().find_map(|effect| match effect {
                         LiveEffect::WriteMark(request) => Some(request.key()),
@@ -1512,6 +1534,32 @@ impl Phone {
             }
             let polled = self.device.poll(nonces.next(), &mut turn);
             effects.extend(self.press_effects(polled));
+            // P74 third round (T2): the waiting seek goes once the first seek's Full has come (a
+            // version after the one the first was made on, core's own), against that Full; on
+            // another song, or with the hold gone (refused, a Next, another player), it is dropped.
+            if let Some(wanted) = self.seek_wanted.clone() {
+                let hold = self.seek_hold.filter(|hold| hold.peer == wanted.peer);
+                let full = hold.and_then(|hold| self.device.view(now_ms, &authorized)
+                    .or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized).and_then(|host| host.host_player)).flatten())
+                    .filter(|view| view.peer == hold.peer && !view.stale && version_order(view.against) > version_order(hold.against)));
+                if hold.is_none() {
+                    self.seek_wanted = None;
+                } else if let Some(full) = full {
+                    self.seek_wanted = None;
+                    let same_song = full.player.full.now.as_ref().map(|entry| &entry.id) == wanted.song.as_ref();
+                    if same_song && let Some(nonce) = nonces.next() {
+                        let press = Press::Seek(wanted.to);
+                        self.note_press(press_name(&ScreenAction::Transport(press)), Some(nonce));
+                        let acted = self.device.press_on_player(Some(&full), press, nonce, &mut turn);
+                        let refused = self.refused_here.get() || acted.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if !words.is_empty()));
+                        self.seek_hold = (!refused).then(|| SeekHold {
+                            peer: full.peer, against: full.against, to_ms: (wanted.to.max(0.0) * 1000.0) as u64, nonce,
+                        });
+                        effects.extend(self.press_effects(acted));
+                        self.calling_press = None;
+                    }
+                }
+            }
             // The poll also expires the words and offer, even when the tap beat its timer.
             if let Some(press) = offer_press {
                 effects.extend(self.take_offer(Nonce::from_hex(&press), now_ms));
@@ -2754,6 +2802,16 @@ struct SeekHold {
     against: Against,
     to_ms: u64,
     nonce: Nonce,
+}
+
+/// P74 third round (T2): a seek let go while another let go here still waits on that player.
+#[derive(Debug, Clone)]
+struct SeekWanted {
+    peer: LivePeer,
+    /// Where, in seconds.
+    to: f64,
+    /// The song it was let go on (the Full's), by id: it is never sent to another.
+    song: Option<String>,
 }
 
 /// A player version's place in that player's order (as `RemotePreview` reads it).
