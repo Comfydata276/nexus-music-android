@@ -44,14 +44,25 @@ class CoverProvider : ContentProvider() {
         // Who is asking, before what for: a caller that isn't let in learns nothing here,
         // not even which ids are covers.
         val asker = admit(context)
+        val askedAt = org.medianexus.music.net.MusicCalls.clock()
         // What became of it is noted when it is known: "given" used to be written the moment
         // the asker was let in, before the address had been looked at or any file opened.
         try {
-            return find(context, uri).also { asker?.noted("given") }
+            return find(context, uri).also { asker?.noted("given"); carArtwork(context, asker, uri, askedAt, given = true) }
         } catch (e: FileNotFoundException) {
             asker?.noted("not given (${e.message})")
+            carArtwork(context, asker, uri, askedAt, given = false)
             throw FileNotFoundException("No such cover")
         }
+    }
+
+    /** P81: a car's artwork, for the car record, with the fetch of that cover it waited on, if
+     *  any (measured only; matched in memory, the cover id never written). */
+    private fun carArtwork(context: android.content.Context, asker: Asker?, uri: Uri, askedAt: Long, given: Boolean) = org.medianexus.music.playback.CarRecordWords.quietly {
+        val name = asker?.name?.takeIf { org.medianexus.music.playback.CarPresence.isAndroidAuto(it) } ?: return@quietly
+        val ms = org.medianexus.music.net.MusicCalls.clock() - askedAt
+        val fetches = partsOf(uri)?.second?.let { org.medianexus.music.net.MusicCalls.coverFetches(it, askedAt) }
+        context.graph.carLog.artwork(name, ms, given) { fetches?.takeIf { it.isNotEmpty() }?.let { org.medianexus.music.playback.CarRecordWords.waits(it, askedAt + ms) } }
     }
 
     /** The cover an address names, opened; or `FileNotFoundException` saying, in one of a
@@ -108,7 +119,7 @@ class CoverProvider : ContentProvider() {
     }
 
     /** Someone who has been let in, and where to note what became of what they asked for. */
-    private class Asker(private val name: String?, private val standing: org.medianexus.music.playback.Callers.Standing, private val note: (String) -> Unit) {
+    private class Asker(val name: String?, private val standing: org.medianexus.music.playback.Callers.Standing, private val note: (String) -> Unit) {
         fun noted(outcome: String) = note(
             "covers asked for by ${name ?: "an app that gave no name"}: $outcome. " +
                 "Android trusts it: ${yes(standing.trusted)}; known host: ${yes(standing.knownHost)}",

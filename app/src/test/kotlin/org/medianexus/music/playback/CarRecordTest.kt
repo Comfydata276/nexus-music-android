@@ -208,7 +208,20 @@ class CarRecordTest {
         val log = log()
         log.car(true)
         log.folder("com.google.android.projection.gearhead", "Album", 10, 3, null, car = true)
+        // P81: what the car's calls waited on is the record's own words and milliseconds too (the
+        // requests' ids, user, token and address never reach it: see CarWaitsTest).
+        val call = org.medianexus.music.net.MusicCalls.Call("a list", "al-made-up".hashCode()).apply { acquired = began + 3; behind = "a stream"; wire = began + 1_503 }
+        log.firstAsk(false, null)
+        log.proof("a stream, 1520 ms from its start")
+        log.folder("com.google.android.projection.gearhead", "albums in the server's order", 7_004, 1, null, car = true, gaveUp = true) { CarRecordWords.waits(listOf(call, call), call.began + 2_000) }
+        log.artwork("com.google.android.projection.gearhead", 1_600, given = false) { CarRecordWords.waits(listOf(call), call.began + 1_600) }
         val said = text(log)
         assertTrue(said.contains("folder Album asked for by"))
+        assertTrue(said, said.contains("its slowest call: a list: queued 0 ms, connecting 3 ms, at the login Gate 1500 ms behind a stream; server had not answered after 497 ms (the slowest of 2)"))
+        assertTrue(said, said.contains("artwork asked for by com.google.android.projection.gearhead: not given in 1600 ms"))
+        assertTrue(said, said.contains("the music login proven in this process by its first proving request: a stream, 1520 ms from its start"))
+        // Nothing that could be an address, a query, an id or anyone's name: words, numbers, package names.
+        assertFalse(said, said.contains("al-made-up"))
+        assertTrue(said, said.all { it.isLetterOrDigit() || it in " \n.,:;()'+-" })
     }
 }

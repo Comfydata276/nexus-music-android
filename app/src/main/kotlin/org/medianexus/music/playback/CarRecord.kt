@@ -27,6 +27,7 @@ internal data class CarSession(
     val rootAsked: Boolean = false,
     val silenceNoted: Boolean = false,
     val folders: Int = 0,
+    val artwork: Int = 0,
 )
 
 /** What is kept on the phone, as one file. Times are the wall clock's, in milliseconds. */
@@ -76,6 +77,8 @@ internal class CarRecord(
     private var lastTick: Pair<Long, Long>? = null
     private var aliveSaved = 0L
     private val liveCarClients = HashMap<String, Int>()
+    private var askedInProcess = false
+    private var proofTold = false
 
     init {
         // A session left open by a process that stopped during it: the app did not see its end.
@@ -173,20 +176,61 @@ internal class CarRecord(
 
     /** A folder's contents asked for and answered: `items` when answered with a list,
      *  `error` (a kind, in words) when not. The first [FIRST_FOLDERS] of a session one by one. */
-    fun folder(pkg: String, kind: String, ms: Long, items: Int?, error: String?, car: Boolean): Boolean {
+    fun folder(pkg: String, kind: String, ms: Long, items: Int?, error: String?, car: Boolean, gaveUp: Boolean = false, waits: String? = null): Boolean {
         val current = open
         if (current == null) {
-            if (!car || error == null) return false
-            add("folder $kind asked for by $pkg: an error ($error)")
+            if (!car || (error == null && !gaveUp)) return false
+            add("folder $kind asked for by $pkg: " + (if (gaveUp) GAVE_UP else "an error ($error)"))
+            waits?.let { add("  its slowest call: $it", merge = false) }
             return true
         }
-        val answer = if (error != null) "an error ($error)" else "${items ?: 0} entries"
+        val answer = if (gaveUp) "$GAVE_UP, after $ms ms" else "answered with " + (if (error != null) "an error ($error)" else "${items ?: 0} entries") + " in $ms ms"
         if (current.folders < FIRST_FOLDERS) {
-            add("folder $kind asked for by $pkg: answered with $answer in $ms ms", merge = false)
+            add("folder $kind asked for by $pkg: $answer", merge = false)
+            waits?.let { add("  its slowest call: $it", merge = false) }
         } else {
-            add(if (error != null) "later folders answered with an error ($error)" else "later folders answered (each not kept)")
+            add(if (error != null) "later folders answered with an error ($error)" else if (gaveUp) "later folders $GAVE_UP" else "later folders answered (each not kept)")
         }
         open?.let { replaceOpen(it.copy(folders = it.folders + 1)) }
+        return true
+    }
+
+    /** A car's artwork asked for in a session: given or not after `ms`, and the fetch it waited
+     *  on. The first [FIRST_FOLDERS] of a session one by one; later ones counted by what came of them. */
+    fun artwork(pkg: String, ms: Long, given: Boolean, waits: String?): Boolean {
+        val current = open ?: return false
+        if (current.artwork < FIRST_FOLDERS) {
+            add("artwork asked for by $pkg: ${if (given) "given" else "not given"} in $ms ms", merge = false)
+            waits?.let { add("  its fetch: $it", merge = false) }
+        } else {
+            add("later artwork ${if (given) "given" else "not given"} (each not kept)")
+        }
+        open?.let { replaceOpen(it.copy(artwork = it.artwork + 1)) }
+        return true
+    }
+
+    /** The car's first ask in this process: whether the music login was proven by then (null: no
+     *  one signed in), and its first proving request, if that is known yet. Once per process. */
+    fun firstAsk(proven: Boolean?, proof: String?): Boolean {
+        if (askedInProcess) return false
+        askedInProcess = true
+        proofTold = proof != null
+        add(
+            when (proven) {
+                null -> "at the car's first ask in this process no one was signed in"
+                true -> "at the car's first ask in this process the music login was already proven (first proving request: ${proof ?: "not seen"})"
+                false -> "at the car's first ask in this process the music login was NOT yet proven: requests to the music server go one at a time until it is"
+            },
+            merge = false,
+        )
+        return true
+    }
+
+    /** The music login's first proving request in this process, once known, if the car has asked. */
+    fun proof(words: String): Boolean {
+        if (!askedInProcess || proofTold) return false
+        proofTold = true
+        add("the music login proven in this process by its first proving request: $words", merge = false)
         return true
     }
 
@@ -311,6 +355,7 @@ internal class CarRecord(
         const val EVENTS = 40
         const val OUTSIDE = 30
         const val FIRST_FOLDERS = 8
+        const val GAVE_UP = "given up at the car's 7 s (shown as Tap to try again)"
         const val MOST_CHARS = 200
         const val SILENCE_MS = 30_000L
         const val COLD_MS = 3_000L

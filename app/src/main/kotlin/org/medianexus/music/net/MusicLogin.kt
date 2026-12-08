@@ -254,7 +254,10 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
                         pass.owner.refuse(pass)
                         throw RefusedLogin()
                     }
-                    Judged.ACCEPTED -> prove(pass)
+                    Judged.ACCEPTED -> {
+                        if (!pass.proven) MusicCalls.proved(chain.call())
+                        prove(pass)
+                    }
                     Judged.NOTHING -> Unit
                 }
                 return response
@@ -282,6 +285,7 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
                     if (chain.call().isCanceled()) throw IOException("Canceled")
                     val left = until - System.currentTimeMillis()
                     if (left <= 0) throw NotSentYet()
+                    MusicCalls.waitingBehind(chain.call(), pass.prover)
                     pass.changed.await(minOf(left, 100L), java.util.concurrent.TimeUnit.MILLISECONDS)
                 }
             } finally {

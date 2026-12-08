@@ -6,6 +6,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import org.medianexus.music.net.MusicCalls
 import org.medianexus.music.store.writeAtomically
 
 /**
@@ -63,7 +64,11 @@ internal class CarLog(
     fun client(pkg: String, outcome: String, car: Boolean, refused: Boolean) = change { client(pkg, outcome, car, refused) }
     fun clientGone(pkg: String, car: Boolean) = change { clientGone(pkg, car) }
     fun root(pkg: String, car: Boolean) = change { root(pkg, car) }
-    fun folder(pkg: String, kind: String, ms: Long, items: Int?, error: String?, car: Boolean) = change { folder(pkg, kind, ms, items, error, car) }
+    fun folder(pkg: String, kind: String, ms: Long, items: Int?, error: String?, car: Boolean, gaveUp: Boolean = false, waits: (() -> String?)? = null) =
+        change { folder(pkg, kind, ms, items, error, car, gaveUp, waits?.invoke()) }
+    fun artwork(pkg: String, ms: Long, given: Boolean, waits: () -> String?) = change { artwork(pkg, ms, given, waits()) }
+    fun firstAsk(proven: Boolean?, proof: String?) = change { firstAsk(proven, proof) }
+    fun proof(words: String) = change { proof(words) }
     fun errorGiven(pkg: String, kind: String) = change { errorGiven(pkg, kind) }
     fun replaced(version: String) = change { replaced(version) }
     fun opened() = change { opened() }
@@ -169,6 +174,17 @@ internal object CarRecordWords {
         } catch (_: Throwable) {
         }
     }
+
+    /** What the slowest call of `kind` under way since `since` (a [MusicCalls.clock] time) waited
+     *  on, as of `at`; or that there was none. Read on the record's own thread. */
+    fun waits(calls: List<MusicCalls.Call>, at: Long): String {
+        val begun = calls.filter { it.began <= at }
+        val worst = begun.maxByOrNull { it.tookMs(at) } ?: return "no call to the music server"
+        return worst.words(at) + if (begun.size > 1) " (the slowest of ${begun.size})" else ""
+    }
+
+    /** A folder answered only after the car's `limit` with a lone "Tap to try again" (`onlyId`). */
+    fun gaveUp(ms: Long, limit: Long, onlyId: String?): Boolean = ms >= limit && onlyId?.let { CarIds.retryOf(it) } != null
 
     /** A library or session error's code, as a kind in words. */
     fun errorWords(code: Int?): String = when (code) {

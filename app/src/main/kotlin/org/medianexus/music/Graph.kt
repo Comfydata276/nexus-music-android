@@ -222,6 +222,7 @@ class Graph(
     /** What happened between the phone and a car, kept across restarts for the Diagnostics
      *  export (P77; see [org.medianexus.music.playback.CarRecord]). */
     internal val carLog = org.medianexus.music.playback.CarLog(File(context.filesDir, "car-record.json"))
+        .also { log -> org.medianexus.music.net.MusicCalls.onFirstProof = { log.proof(it) } }
 
     /** The signed-in account's refused moves, kept in its own folder (P43 item 3, C36). Written
      *  off the link's worker, in order. */

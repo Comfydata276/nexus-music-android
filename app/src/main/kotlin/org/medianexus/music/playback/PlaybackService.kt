@@ -3224,7 +3224,13 @@ class PlaybackService : MediaLibraryService() {
         override fun onGetChildren(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             // For the car record (P77): which kind of folder, how long, and what came of it.
             // The answer is made first and given back as it is, whatever the record throws.
+            // P81: and what its calls to the music server waited on (measured only).
             val askedAt = android.os.SystemClock.elapsedRealtime()
+            val callsFrom = org.medianexus.music.net.MusicCalls.clock()
+            if (browser.uid != android.os.Process.myUid() && carApp(browser)) CarRecordWords.quietly {
+                val login = (graph.session.state.value as? org.medianexus.music.SessionState.SignedIn)?.api?.login
+                graph.carLog.firstAsk(login?.isProven, org.medianexus.music.net.MusicCalls.firstProof)
+            }
             return CarRecordWords.recorded(childrenAsked(session, browser, parentId, page, pageSize, params)) { answered ->
                 if (browser.uid != android.os.Process.myUid()) {
                     val kind = CarRecordWords.folderWords(parentId)
@@ -3232,9 +3238,14 @@ class PlaybackService : MediaLibraryService() {
                     answered.addListener({
                         CarRecordWords.quietly {
                             val ms = android.os.SystemClock.elapsedRealtime() - askedAt
+                            val endedAt = org.medianexus.music.net.MusicCalls.clock()
                             val result = runCatching { answered.get() }.getOrNull()
                             val ok = result?.resultCode == LibraryResult.RESULT_SUCCESS
-                            graph.carLog.folder(browser.packageName, kind, ms, if (ok) result?.value?.size else null, if (ok) null else CarRecordWords.errorWords(result?.resultCode), car)
+                            // The car's few seconds ran out: the answer is a lone "Tap to try again".
+                            val gaveUp = ok && CarRecordWords.gaveUp(ms, CAR_WAIT_MILLIS, result?.value?.singleOrNull()?.mediaId)
+                            graph.carLog.folder(browser.packageName, kind, ms, if (ok) result?.value?.size else null, if (ok) null else CarRecordWords.errorWords(result?.resultCode), car, gaveUp) {
+                                CarRecordWords.waits(org.medianexus.music.net.MusicCalls.since(callsFrom, "a list"), endedAt)
+                            }
                         }
                     }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
                 }

@@ -48,6 +48,8 @@ object Http {
         // aside is never sent, an unproven one has one request on the wire at a time, and a
         // refusal in any answer is seen before the caller gets it (see `MusicLogin`).
         .addNetworkInterceptor(MusicLogin.Gate)
+        // What each call to the music server waited on, for the car record: measured only (P81).
+        .eventListenerFactory(MusicCalls.listeners)
         .build()
 
     /**
