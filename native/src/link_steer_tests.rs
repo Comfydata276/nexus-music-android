@@ -3649,6 +3649,11 @@ struct P79Run {
     trace: Vec<String>,
     /// The seek bar's entry number, every turn it was given (P79: the app keys the bar on it).
     entries: std::collections::BTreeSet<u64>,
+    /// P79b: when the second drag began, and when words were said.
+    grab_at: u64,
+    said_at: Vec<u64>,
+    /// Every turn's bar.
+    bars: Vec<(u64, Option<u64>)>,
 }
 
 /// Something else on a [`p79_timeline`].
@@ -3667,6 +3672,37 @@ enum P79Also {
     /// ms later (the walk: the phone's Look went 120 ms after "done", paced by the Looks before
     /// it, so the Full came after a second let go).
     FastPcAnd { behind: u64, full_late: u64 },
+    /// P79b: see [`Crossing`].
+    Crossing(Crossing),
+}
+
+/// P79b (the read's S1): the first seek let go just after the phone's own routine Look has left
+/// (so a Full is on its way back across it), with someone at the PC choosing in that moment.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Crossing {
+    /// The first seek is let go this many ms after the phone's first Look from 1.5 s.
+    seek_after_look: u64,
+    /// Someone at the PC chooses (Den's own time) this many ms after that Look left the phone:
+    /// before the Look reaches Den (75 ms), so Den's Full is of its own choice, and before the
+    /// phone's seek does, so Den refuses that seek "changed". Its summary push follows.
+    pc: Option<(u64, PcChoice)>,
+    /// Den's refusal of a seek is held this much more on its way back.
+    refusal_late: u64,
+    /// Den's "done" for the first seek is held and handed to the phone on the turn its next Full
+    /// comes, `Some(true)` the Full first, `Some(false)` the "done" first; and the second drag is
+    /// begun 50 ms before that turn and let go 30 ms after it.
+    same_turn: Option<bool>,
+    /// Den's "done" for the first seek never reaches the phone.
+    done_lost: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PcChoice {
+    /// A seek to 1:00 at the PC.
+    Seek,
+    /// Next at the PC, onto the same song again (repeat-one, or the song twice in a row): the same
+    /// song and queue, a newer version, at 0:00.
+    NextSameSong,
 }
 
 /// X18's B3 as the bridge sees it (one-host, the phone following Den). From 2:00 the first seek is let
@@ -3691,6 +3727,10 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
     let mut entries = std::collections::BTreeSet::new();
     let mut pushes = 0u8;
     let mut pc_seek = match also { P79Also::PcSeeksAt(at) => Some(at), _ => None };
+    let crossing = if let P79Also::Crossing(crossing) = also { Some(crossing) } else { None };
+    let mut pc_choice: Option<(u64, PcChoice)> = None;
+    let mut first_seek: Option<Nonce> = None;
+    let mut held_done: Option<(PeerKind, Nonce, Option<RequestId>, Payload)> = None;
     let full_minute = |mut state: LiveState| {
         if also == P79Also::FullInTheNextMinute { state.against.at.minute = 2; }
         state
@@ -3698,15 +3738,20 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
     // Frames on their way to Den (when they arrive), and Den's answers on their way back.
     let mut to_den: Vec<(u64, ToPeer)> = Vec::new();
     let mut to_phone: Vec<(u64, PeerKind, Nonce, Option<RequestId>, Payload)> = Vec::new();
-    let start = 2_000u64;
-    let (grab, release) = (start + gap_ms, start + gap_ms + drag_ms);
+    // (A crossing's first let go is set by the Look it follows; until then, far off.)
+    let mut start = if crossing.is_some() { 60_000 } else { 2_000u64 };
+    let (mut grab, mut release) = (start + gap_ms, start + gap_ms + drag_ms);
     let mut handle = view;
     let mut painted = vec![(0u64, view)];
     let mut captured = None;
     let mut pressed_first = false;
     let mut released = false;
     let mut now = 1_100u64;
-    while now < start + 9_000 {
+    // (A lost "done" is given up on by core after `WAIT_MS`, 12 s.)
+    let more = if crossing.is_some_and(|crossing| crossing.done_lost) { 16_000 } else { 9_000 };
+    let mut said_at = Vec::new();
+    let mut bars = Vec::new();
+    while now < start.min(20_000) + more {
         // The next thing to happen: a frame arriving, a finger, or a tick every 50 ms.
         let mut next = now + 50 - now % 50;
         for at in to_den.iter().map(|(at, _)| *at).chain(to_phone.iter().map(|(at, ..)| *at)) {
@@ -3716,7 +3761,18 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
         if captured.is_none() { next = next.min(grab.max(now + 1)); }
         if !released { next = next.min(release.max(now + 1)); }
         if let Some(at) = pc_seek { next = next.min(at.max(now + 1)); }
+        if let Some((at, _)) = pc_choice { next = next.min(at.max(now + 1)); }
         now = next;
+        if let Some((_, choice)) = pc_choice.filter(|(at, _)| now >= *at) {
+            // Someone at the PC chooses: Den moves on, and pushes its summary (a leg later).
+            pc_choice = None;
+            generation += 1;
+            place = if choice == PcChoice::Seek { 60.0 } else { 0.0 };
+            let mut facts = p74_facts(102, generation + 5, "playing");
+            facts["position_ms"] = ((place * 1000.0) as u64).into();
+            facts["sound_notice"] = true.into();
+            to_phone.push((now + leg, PeerKind::State, Nonce::from_bytes([63; 16]), None, measured(&p74_den(&rig, generation, true, None), facts)));
+        }
         let mut pc_sought = false;
         if pc_seek.is_some_and(|at| now >= at) {
             // Someone at the PC seeks it itself: a summary of the same entry, a newer version.
@@ -3738,7 +3794,8 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
                 Some((LiveAsk::Do { command: Command::Seek { to }, against }, _)) => {
                     sent.push(to);
                     if against.at.generation < generation {
-                        to_phone.push((back, PeerKind::Answer, frame.nonce, frame.number, LiveAnswer::Refused(Why::Changed).payload().unwrap()));
+                        let late = crossing.map_or(0, |crossing| crossing.refusal_late);
+                        to_phone.push((back + late, PeerKind::Answer, frame.nonce, frame.number, LiveAnswer::Refused(Why::Changed).payload().unwrap()));
                     } else {
                         generation += 1;
                         place = to;
@@ -3746,8 +3803,14 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
                         let mut state: Value = serde_json::from_slice(p74_den(&rig, generation, true, None).payload().unwrap().bytes()).unwrap();
                         state["applied"] = json!({"state_sample": generation, "song": "song-184", "sound": "buffering",
                             "list": {"kind": "album", "id": "al-long"}, "muted": false});
-                        to_phone.push((back, PeerKind::Answer, frame.nonce, frame.number,
-                            Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap()));
+                        let done = Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap();
+                        let first = first_seek == Some(frame.nonce);
+                        let lost = first && crossing.is_some_and(|crossing| crossing.done_lost);
+                        if first && crossing.is_some_and(|crossing| crossing.same_turn.is_some()) {
+                            held_done = Some((PeerKind::Answer, frame.nonce, frame.number, done));
+                        } else if !lost {
+                            to_phone.push((back, PeerKind::Answer, frame.nonce, frame.number, done));
+                        }
                         if fast {
                             // (As the walk's PC: its sound "playing" at the new place 18 ms after "done".)
                             let mut facts = p74_facts(102, generation + 12, "playing");
@@ -3762,7 +3825,18 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
                 Some((LiveAsk::Look(_), _)) => {
                     let mut facts = p74_facts(102, generation + 10, "playing");
                     facts["position_ms"] = ((place * 1000.0) as u64).into();
-                    to_phone.push((back + full_late, PeerKind::Answer, frame.nonce, frame.number, measured(&full_minute(p74_den(&rig, generation, true, Some(place))), facts)));
+                    let full = (back + full_late, PeerKind::Answer, frame.nonce, frame.number, measured(&full_minute(p74_den(&rig, generation, true, Some(place))), facts));
+                    match (held_done.take(), crossing.and_then(|crossing| crossing.same_turn)) {
+                        (Some((kind, nonce, number, done)), Some(full_first)) => {
+                            // (The held "done" and this Full, handed over on one turn, in that order;
+                            // the second drag begun 50 ms before it, let go 30 ms after.)
+                            let at = full.0;
+                            let done = (at, kind, nonce, number, done);
+                            if full_first { to_phone.extend([full, done]); } else { to_phone.extend([done, full]); }
+                            (grab, release) = (at - 50, at + 30);
+                        }
+                        _ => to_phone.push(full),
+                    }
                     if fast {
                         let mut facts = p74_facts(102, generation + 11, "playing");
                         facts["position_ms"] = ((place * 1000.0) as u64 + 80).into();
@@ -3787,6 +3861,7 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
         }
         let (event, name) = if !pressed_first && now >= start {
             pressed_first = true;
+            first_seek = None;
             (host_press(device, handle, json!({"seek": 180.0})), "let go at 3:00".to_owned())
         } else if !released && now >= release && captured.is_some() {
             released = true;
@@ -3808,15 +3883,28 @@ fn p79_timeline(gap_ms: u64, drag_ms: u64, late_ms: u64, also: P79Also) -> P79Ru
         entries.extend(out.snapshot["remote"]["entry"].as_u64());
         trace.push(format!("{now} {name}: bar {bar:?} view {handle} stale {} entry {}{}", out.snapshot["remote"]["view"]["stale"],
             out.snapshot["remote"]["entry"], if said_now.is_empty() { String::new() } else { format!(" said {said_now:?}") }));
+        if !said_now.is_empty() { said_at.push(now); }
+        bars.push((now, bar));
         words.extend(said_now);
         if released && (pressing || !bars_after.is_empty()) {
             bars_after.push((now, bar));
         }
         for frame in sends(&out) {
+            match LiveAsk::read(&frame.payload) {
+                Some((LiveAsk::Look(_), _)) => {
+                    if let Some(crossing) = crossing.filter(|_| start == 60_000 && now >= 1_500) {
+                        start = now + crossing.seek_after_look;
+                        (grab, release) = (start + gap_ms, start + gap_ms + drag_ms);
+                        pc_choice = crossing.pc.map(|(after, choice)| (now + after, choice));
+                    }
+                }
+                Some((LiveAsk::Do { command: Command::Seek { .. }, .. }, _)) if first_seek.is_none() && pressed_first => first_seek = Some(frame.nonce),
+                _ => {}
+            }
             to_den.push((now + leg, frame));
         }
     }
-    P79Run { bars_after, sent, carried, words, den_place: place, trace, entries }
+    P79Run { bars_after, sent, carried, words, den_place: place, trace, entries, grab_at: grab, said_at, bars }
 }
 
 /// P79-1: every gap the tester used (and those around it), each with a drag of 250 and 400 ms, the
@@ -3942,5 +4030,100 @@ fn a_second_seek_wins_against_a_fast_pc_that_pushes_its_state() {
         }
     }
     assert!(failures.is_empty(), "{} lost:\n{}", failures.len(), failures.join("\n"));
+}
+
+
+
+/// P79b B1 (the read's S1): someone at the PC seeks, or presses Next onto the same song again, in
+/// the moment the phone's first seek is let go, with the phone's own Look already on its way: Den's
+/// Full of its own choice lands before its refusal of that seek (on time, or the refusal 1 s or 3 s
+/// late). A second seek whose drag began before the phone showed or said the PC's choice (let go
+/// before or after that Full, or after the refusal) is refused in words, never sent over it: Den
+/// stays where it was put there, no seek of the phone's is carried out (so no words about one are
+/// untrue), and the bar ends at Den's place. A drag begun after that is a new seek of the person's
+/// own: on the PC's place now shown it goes, with nothing more said; on the view the refusal had
+/// just made out of date it is refused in words.
+#[test]
+fn a_choice_at_the_pc_crossing_the_phones_first_seek_is_kept_and_the_second_seek_refused_in_words() {
+    let mut failures = Vec::new();
+    let (mut refused, mut fresh) = (0, 0);
+    for choice in [PcChoice::Seek, PcChoice::NextSameSong] {
+        for refusal_late in [0, 1_000, 3_000] {
+            // (Drags of 100 to 300 ms: the longer ones begun before Den's Full of its choice and let go
+            // after its refusal, on the view from before: the old count's settled run sent those.)
+            for (gap, drag) in [100, 130, 150, 200, 250, 300, 400, 500, 900].into_iter()
+                .flat_map(|gap| [100, 200, 300].into_iter().filter(move |drag| *drag <= gap).map(move |drag| (gap, drag)))
+            {
+                let crossing = Crossing { seek_after_look: 10, pc: Some((50, choice)), refusal_late, same_turn: None, done_lost: false };
+                let run = p79_timeline(gap - drag, drag, 0, P79Also::Crossing(crossing));
+                let theirs = if choice == PcChoice::Seek { 60.0 } else { 0.0 };
+                let end = run.bars_after.last().and_then(|(_, bar)| *bar);
+                // (Shown: the bar at Den's choice, from its summary or its Full, before the drag began.)
+                let shown = run.bars.iter().find(|(_, bar)| bar.is_some_and(|bar| bar.abs_diff((theirs * 1000.0) as u64) <= 2_000)).map(|(at, _)| *at);
+                let told_first = run.said_at.first().is_some_and(|said| *said < run.grab_at) || shown.is_some_and(|at| at < run.grab_at);
+                let words_after = run.said_at.iter().filter(|said| **said > run.grab_at).count();
+                let right = if told_first {
+                    // (Begun on the Full the refusal made out of date, it is refused in words too.)
+                    fresh += 1;
+                    run.den_place == 250.0 && run.carried == [250.0] && words_after == 0
+                        || run.den_place == theirs && run.carried.is_empty() && words_after > 0
+                } else {
+                    refused += 1;
+                    run.den_place == theirs && run.carried.is_empty() && !run.words.is_empty()
+                        && end.is_some_and(|bar| bar.abs_diff((theirs * 1000.0) as u64) <= 15_000)
+                };
+                if !right {
+                    failures.push(format!("{choice:?} refusal {refusal_late} ms late, gap {gap} drag {drag} (told first {told_first}): Den at {} sent {:?} \
+                        carried {:?} words {:?} bar at the end {end:?}\n    {}", run.den_place, run.sent, run.carried, run.words,
+                        run.trace.iter().filter(|line| !line.contains(" tick:")).cloned().collect::<Vec<_>>().join("\n    ")));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} overrode the PC or were not said:\n{}", failures.len(), failures.join("\n"));
+    assert!(refused >= 30 && fresh >= 2, "the crossing reached ({refused} begun before the words, {fresh} after)");
+}
+
+/// P79b B1: the first seek's "done" and the Full after it reach the phone on one turn, in either
+/// order, with the second drag begun before that turn and let go after it: the version is the
+/// phone's own by the "done" (whatever the order on the turn), and the second seek wins with
+/// nothing said.
+#[test]
+fn a_seeks_done_and_its_full_on_one_turn_in_either_order_are_the_phones_own() {
+    let mut failures = Vec::new();
+    for full_first in [true, false] {
+        let crossing = Crossing { seek_after_look: 10, pc: None, refusal_late: 0, same_turn: Some(full_first), done_lost: false };
+        let run = p79_timeline(5_000, 100, 0, P79Also::Crossing(crossing));
+        let back: Vec<_> = run.bars_after.iter().filter(|(_, bar)| bar.is_some_and(|bar| bar < 249_000)).collect();
+        if run.den_place != 250.0 || !run.words.is_empty() || run.carried != [180.0, 250.0] || !back.is_empty() {
+            failures.push(format!("Full first {full_first}: Den at {} carried {:?} words {:?} back {:?}\n    {}", run.den_place, run.carried,
+                run.words, &back[..back.len().min(3)], run.trace.iter().filter(|line| !line.contains(" tick:")).cloned().collect::<Vec<_>>().join("\n    ")));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// P79b B1: the first seek's "done" never reaches the phone (Den carried it out). Its Full, with no
+/// "done" for it, is not known to be the phone's own, so nothing is sent over it on that account. A
+/// second seek let go before that Full waits behind the first in core and is given up with it,
+/// in words, when core stops waiting for the first's answer (`WAIT_MS`, 12 s); the bar shows
+/// where Den is meanwhile. Never silent, never a third place.
+#[test]
+fn a_lost_done_never_lets_a_second_seek_be_lost_in_silence() {
+    let mut failures = Vec::new();
+    for gap in [100, 150, 200, 300, 500, 900] {
+        let crossing = Crossing { seek_after_look: 10, pc: None, refusal_late: 0, same_turn: None, done_lost: true };
+        let run = p79_timeline(gap - 100, 100, 0, P79Also::Crossing(crossing));
+        let won = run.den_place == 250.0 && run.carried.contains(&250.0);
+        let refused = run.den_place == 180.0 && !run.words.is_empty() && !run.carried.contains(&250.0);
+        let end = run.bars_after.last().and_then(|(_, bar)| *bar);
+        let bar_true = end.is_some_and(|bar| bar.abs_diff((run.den_place * 1000.0) as u64) <= 15_000);
+        if !(won || refused) || !bar_true {
+            failures.push(format!("gap {gap}: Den at {} carried {:?} words {:?} bar at the end {end:?}\n    {}", run.den_place, run.carried, run.words,
+                run.trace.iter().filter(|line| !line.contains(" tick:")).cloned().collect::<Vec<_>>().join("\n    ")));
+        }
+        println!("lost done, gap {gap}: Den at {} carried {:?} words {:?}", run.den_place, run.carried, run.words);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

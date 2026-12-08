@@ -7,11 +7,32 @@ use nexus_core::{
     link::{bind::MarkedPeer, device::{AskId, LivePeer}, host::Heard, message::{Against, LiveAsk, LiveState}},
     nexus::{
         client::{HostLineEffect, LineId, LineJudging},
-        line::{PeerKind, PlaceList, Ready, Reply, ServerFrame},
+        line::{Nonce, Payload, PeerKind, PlaceList, Ready, Reply, ServerFrame},
     },
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
+
+/// P79b: a player's "done" for a command, and the version its state says the command left it at:
+/// how the bridge knows a version was made by a seek of this phone's (by that seek's own nonce).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Done {
+    pub peer: LivePeer,
+    pub nonce: Nonce,
+    pub made: Against,
+}
+
+impl Done {
+    /// An answer `{"done": true, "state": {...}}` whose state core can read.
+    fn read(peer: LivePeer, nonce: Nonce, payload: &Payload) -> Option<Self> {
+        let answer: serde_json::Value = serde_json::from_slice(payload.bytes()).ok()?;
+        if answer.get("done") != Some(&serde_json::Value::Bool(true)) {
+            return None;
+        }
+        let state = Payload::read(&serde_json::to_vec(answer.get("state")?).ok()?).ok()?;
+        Some(Done { peer, nonce, made: LiveState::read(&state)?.against })
+    }
+}
 
 /// Volume from a real Full, before core applies its UI projections.
 pub(crate) struct FullVolume {
@@ -23,7 +44,8 @@ pub(crate) struct FullVolume {
 pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
-    Dispatch { line: LineId, marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume> },
+    Dispatch { line: LineId, marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume>,
+        done: Option<Done> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
     /// The phone's socket closed before the account worker could mark its Cancel.
@@ -138,11 +160,14 @@ impl WireEffect<'_> {
                             level: state.can_set_volume.then_some(full.volume),
                         })
                     });
+                    let done = (peer.kind == PeerKind::Answer && peer.number.is_some())
+                        .then(|| Done::read(LivePeer { line, place: peer.from, device: peer.device }, peer.nonce, &peer.payload))
+                        .flatten();
                     let marked = MarkedPeer::at_ingress(line, peer);
                     // Paint ahead only from a push core takes as an ordinary state: a sound
                     // notice, or one core cannot read, is never shown here before core decides.
                     let preview = preview.filter(|_| marked.carries_ordinary_state_notice());
-                    Ingress::Dispatch { line, marked, preview, look, volume }
+                    Ingress::Dispatch { line, marked, preview, look, volume, done }
                 },
                 _ => return Err(()),
             },

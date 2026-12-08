@@ -761,6 +761,11 @@ pub(crate) struct Phone {
     /// version the first of them was let go on, and the Full the last brought. A drag begun on any
     /// view between them is on what the person saw, moved only by their own seeks.
     seek_settled: Option<SeekSettled>,
+    /// P79b: the seeks let go here on that player since the run began (a seek with no hold or
+    /// settled run before it), by nonce, and the versions the player's "done" for each of them
+    /// said it made. Only these are this phone's own: a version is never taken as its own by
+    /// counting (the read's S1: a choice made at the PC in the same moment fills the same slot).
+    seek_run: Option<SeekRun>,
     /// P79: the entry the seek bar belongs to, as a number the app keys the bar on (a drag lives as
     /// long as it): that player, its queue and its song, and the number. A Full of the same entry
     /// (after a seek, a Pause, a minute) keeps it; another song, queue or player, or a Next or
@@ -873,6 +878,7 @@ impl Phone {
             seek_hold: None,
             seek_wanted: None,
             seek_settled: None,
+            seek_run: None,
             bar_entry: (None, 0),
             bar_entry_previewed: false,
             entry_moved: None,
@@ -1192,6 +1198,21 @@ impl Phone {
         effects
     }
 
+    /// P79b: a seek sent here to that player, by its nonce: one more of the run (`fresh`: the first
+    /// of a new one, or another player's).
+    fn seek_sent(&mut self, peer: LivePeer, nonce: Nonce, fresh: bool) {
+        if fresh || self.seek_run.as_ref().is_none_or(|run| run.peer != peer) {
+            self.seek_run = Some(SeekRun { peer, nonces: Vec::new(), made: Vec::new() });
+        }
+        if let Some(run) = self.seek_run.as_mut() {
+            run.nonces.push(nonce);
+            // (A run is a few seeks; a person dragging on and on keeps the latest.)
+            if run.nonces.len() > 32 {
+                run.nonces.remove(0);
+            }
+        }
+    }
+
     /// The followed (or steered) player's view as core holds it now.
     fn current_player_view(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<RemoteView> {
         self.device.view(now_ms, authorized)
@@ -1385,7 +1406,12 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch { line, marked, preview, look, volume } => {
+                    Ingress::Dispatch { line, marked, preview, look, volume, done } => {
+                        if let Some(done) = done
+                            && let Some(run) = self.seek_run.as_mut().filter(|run| run.peer == done.peer && run.nonces.contains(&done.nonce))
+                        {
+                            run.made.push(done.made);
+                        }
                         if let Some((peer, state)) = preview
                             && self.device.selected_peer() == Some(peer) && authorized(peer, now_ms)
                             && let Some(before) = self.views.values.values().rev().find(|view| view.peer == peer)
@@ -1500,14 +1526,9 @@ impl Phone {
                             .filter(|view| older(view) && self.seek_hold.as_ref().is_some_and(|hold| hold.peer == view.peer))
                             .and_then(|view| self.seek_hold.map(|hold| (view, hold)))
                             .map(|(view, hold)| {
-                                // (P74b F1: the newest version of that player known now, the
-                                // PC's "done" summary included: a later one is not this seek's.)
-                                let seen = self.device.host_summary(now_ms, &authorized)
-                                    .filter(|summary| summary.peer == view.peer && version_order(summary.against) > version_order(view.against))
-                                    .map_or(view.against, |summary| summary.against);
                                 SeekWanted {
                                     peer: view.peer, to: *to, song: view.player.full.now.as_ref().map(|entry| entry.id.clone()),
-                                    queue_number: view.against.queue_number, seen, at_ms: now_ms,
+                                    queue_number: view.against.queue_number, at_ms: now_ms,
                                     // (Where the bar goes back to if it is dropped: the seek that holds.)
                                     held_ms: self.seek_wanted.as_ref().filter(|older| older.peer == view.peer).map_or(hold.to_ms, |older| older.held_ms),
                                     pressed_since: false,
@@ -1560,8 +1581,11 @@ impl Phone {
                             // newer Full follows a refusal to end its hold.)
                             self.seek_hold = (!refused).then(|| SeekHold {
                                 peer: full.peer, against: full.against, to_ms: (to.max(0.0) * 1000.0) as u64, nonce,
-                                from_waiting: true, chain_from: settled.from, seeks: 1,
+                                from_waiting: true, chain_from: settled.from,
                             });
+                            if !refused {
+                                self.seek_sent(full.peer, nonce, false);
+                            }
                             acted
                         }
                         None => Vec::new(),
@@ -1616,13 +1640,14 @@ impl Phone {
                             self.seek_hold = Some(SeekHold {
                                 peer, against, to_ms: (to.max(0.0) * 1000.0) as u64, nonce, from_waiting: false,
                                 chain_from: chained.map(|hold| hold.chain_from).or(after.map(|settled| settled.from)).unwrap_or(against),
-                                seeks: chained.map_or(1, |hold| hold.seeks + 1),
                             });
+                            self.seek_sent(peer, nonce, chained.is_none() && after.is_none());
                         }
                         Press::Next | Press::Previous => {
                             self.entry_moved = Some((peer, against));
                             self.seek_hold = None;
                             self.seek_settled = None;
+                            self.seek_run = None;
                         }
                         _ => {}
                     }
@@ -1645,21 +1670,27 @@ impl Phone {
             // the hold gone (refused, a Next, another player), it is dropped.
             // P74b F1: it is also dropped, the bar going back to the seek that holds, and said,
             // when it has waited longer than `SEEK_WAITS_MS`, or when the PC has made a newer
-            // choice on that entry itself (a summary or a Full of a version after every one known
-            // when it was let go, with nothing else pressed here since): the PC's choice wins.
+            // choice on that entry itself (with nothing else pressed here since): the PC's choice
+            // wins.
+            // P79b (the read's S1): a newer version of that player is this phone's own only when the
+            // player's "done" for one of its seeks said it made it (`seek_run`). Any other (a
+            // summary or a Full) is a choice made there: by someone at the PC, or another device,
+            // even in the same moment as the seek let go here, and even if its Full lands before
+            // the PC's refusal of that seek. The PC answers in order, so a Full of a version made by
+            // a seek here never comes before that seek's "done": with the answers on time or late,
+            // a drag begun before the Full, or the Full on the turn the second is let go, the
+            // "done" is in hand first.
             if let Some(wanted) = self.seek_wanted.clone() {
                 let hold = self.seek_hold.filter(|hold| hold.peer == wanted.peer);
                 let full = hold.and_then(|hold| self.device.view(now_ms, &authorized)
                     .or_else(|| self.host.is_some().then(|| self.device.host_view(now_ms, &authorized).and_then(|host| host.host_player)).flatten())
                     .filter(|view| view.peer == hold.peer && !view.stale && version_order(view.against) > version_order(hold.against)));
                 // (P79: by the generation, which only a change moves; not the minute, which a Full
-                // after a "done" can carry on by itself across a minute's end. The versions the
-                // seeks held here make when carried out, one each, are this phone's, not the PC's:
-                // their Full can come on the turn the second is let go, or after a drag that quoted
-                // the view their "done" made out of date.)
-                let own = hold.map_or(0, |hold| hold.against.at.generation.saturating_add(hold.seeks));
+                // after a "done" can carry on by itself across a minute's end.)
+                let run = self.seek_run.clone();
                 let chosen_there = |against: Against| !wanted.pressed_since && against.queue_number == wanted.queue_number
-                    && against.at.generation > wanted.seen.at.generation.max(own);
+                    && hold.is_some_and(|hold| against.at.generation > hold.against.at.generation)
+                    && !run.as_ref().is_some_and(|run| run.made_it(wanted.peer, against));
                 let summary_there = self.device.host_summary(now_ms, &authorized).is_some_and(|summary| summary.peer == wanted.peer
                     && summary.entry.as_ref().is_none_or(|entry| Some(entry) == wanted.song.as_ref()) && chosen_there(summary.against));
                 let full_there = full.as_ref().is_some_and(|full| chosen_there(full.against));
@@ -1687,8 +1718,11 @@ impl Phone {
                         let chain_from = hold.map_or(full.against, |hold| hold.chain_from);
                         self.seek_hold = (!refused).then(|| SeekHold {
                             peer: full.peer, against: full.against, to_ms: (wanted.to.max(0.0) * 1000.0) as u64, nonce,
-                            from_waiting: true, chain_from, seeks: 1,
+                            from_waiting: true, chain_from,
                         });
+                        if !refused {
+                            self.seek_sent(full.peer, nonce, false);
+                        }
                         effects.extend(self.press_effects(acted));
                         self.calling_press = None;
                     }
@@ -1942,12 +1976,17 @@ impl Phone {
                 || !summary_on_full && version_order(view.against) > version_order(hold.against));
             if ended {
                 self.seek_hold = None;
-                // P79: ended by that player's Full, moved by this hold's seeks and nothing else
-                // (one generation for each it carried out, the same queue): settled.
+                // P79: ended by that player's Full, moved by this hold's seeks and nothing else:
+                // settled. P79b: a Full of a version a seek here made, by its "done" (the read's
+                // S1: never by counting), the same queue.
+                let run = self.seek_run.as_ref();
                 self.seek_settled = view.as_ref().filter(|view| view.peer == hold.peer && !view.stale
                     && view.against.queue_number == hold.against.queue_number
-                    && view.against.at.generation <= hold.against.at.generation + hold.seeks)
+                    && run.is_some_and(|run| run.made_it(hold.peer, view.against)))
                     .map(|view| SeekSettled { peer: hold.peer, from: hold.chain_from, to: view.against });
+                if self.seek_settled.is_none() {
+                    self.seek_run = None;
+                }
             }
         }
         let seek_hold = self.seek_hold;
@@ -2989,9 +3028,24 @@ struct SeekHold {
     /// P79: the version the first of this run of seeks let go here was let go on (its own, or an
     /// earlier seek's whose Full this one was sent against).
     chain_from: Against,
-    /// P79: how many seeks this hold stands for, the player moving one generation for each it
-    /// carries out (more than one when core chained a seek let go before the first's "done").
-    seeks: u64,
+}
+
+/// P79b: see `seek_run`.
+#[derive(Debug, Clone)]
+struct SeekRun {
+    peer: LivePeer,
+    nonces: Vec<Nonce>,
+    /// The versions the player's "done" for those seeks said they made.
+    made: Vec<Against>,
+}
+
+impl SeekRun {
+    /// A seek of this run made that version of that player (by generation and queue: the
+    /// minute can move on by itself).
+    fn made_it(&self, peer: LivePeer, version: Against) -> bool {
+        self.peer == peer && self.made.iter().any(|made|
+            made.at.generation == version.at.generation && made.queue_number == version.queue_number)
+    }
 }
 
 /// P79: see `seek_settled`.
@@ -3012,8 +3066,6 @@ struct SeekWanted {
     song: Option<String>,
     /// P74b F3: and the queue it was let go on: never sent to the same song in another queue.
     queue_number: u64,
-    /// P74b F1: the newest version of that player known when it was let go.
-    seen: Against,
     /// P74b F1: when it was let go.
     at_ms: u64,
     /// Where the seek that holds was let go: the bar goes back there if this one is dropped.
