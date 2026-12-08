@@ -56,4 +56,29 @@ class LikeTargetTest {
         assertEquals("song-201", likeTarget(shown, previewing = true, previewEntry = "song-201")?.id)
         assertEquals("song-184", likeTarget(shown, previewing = false, previewEntry = null)?.id)
     }
+
+    @Test
+    fun aLikeIsForTheSongShownAsTheFingerWentDownWhenTheNewSongLandsInTheTap() {
+        // (The walk: the PC's "done" for a Next names the new song a few ms after the Next reaches
+        // it, so a heart tapped just after Next can see the new song painted before the finger
+        // lifts. The person saw the song before.)
+        val text = checkNotNull(javaClass.getResource("/link/p74-followed-next.json")).readText()
+        val states = Json.parseToJsonElement(text).jsonObject.getValue("one_host") as JsonArray
+        val shown = states.map { it.jsonObject }.map { state ->
+            val snapshot = PhoneLink.Snapshot(state.getValue("snapshot").jsonObject)
+            val preview = snapshot.previewSong
+            val now = checkNotNull(preview ?: snapshot.remote?.song)
+            likeTarget(now, preview != null && snapshot.remote != null, snapshot.previewEntry)
+        }
+        val a = shown.first { it?.id == "song-184" }
+        val b = shown.first { it?.id == "song-201" }
+        val press = TakenAtPress<Song?>()
+        press.down(a, atMs = 10_000)
+        assertEquals("down on A, B painted before the lift", "song-184", press.take(b, nowMs = 10_040)?.id)
+        // A click with no finger just before it (a screen reader's): the song shown at the click.
+        assertEquals("song-201", press.take(b, nowMs = 10_100)?.id)
+        // A touch that never became a press, long before: not this click's.
+        press.down(a, atMs = 10_000)
+        assertEquals("song-201", press.take(b, nowMs = 20_000)?.id)
+    }
 }

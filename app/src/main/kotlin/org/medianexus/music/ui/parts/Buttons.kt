@@ -7,6 +7,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -23,12 +25,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -72,13 +77,28 @@ fun IconButton(
     /** False: drawn as `enabled` says, but takes no press (P74 R9: the window before a followed
      *  player's next Full). */
     takesPress: Boolean = true,
+    /** Told when a finger goes down on it (before `onClick`, which comes as it lifts): for a
+     *  press that is about what was shown under the finger (P79-2). */
+    onPressStart: (() -> Unit)? = null,
 ) {
+    val pressStart by rememberUpdatedState(onPressStart)
     Box(
         modifier
             .size(Theme.dimens.touch)
             .alpha(if (enabled && !dimmed) 1f else 0.35f)
             .clip(CircleShape)
-            .whenContentInteractive { if (takesPress) clickable(enabled = enabled, role = Role.Button, onClickLabel = null, onClick = onClick) else this }
+            .whenContentInteractive {
+                if (!takesPress) return@whenContentInteractive this
+                val down = if (onPressStart != null && enabled) {
+                    pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            pressStart?.invoke()
+                        }
+                    }
+                } else this
+                down.clickable(enabled = enabled, role = Role.Button, onClickLabel = null, onClick = onClick)
+            }
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {

@@ -334,6 +334,9 @@ private fun ColumnScope.Controls(
     // player's while following).
     val likes = likeTarget(now, previewing, snapshot?.previewEntry)
     val liked = likes != null && likes.id in likedSongs
+    // (Taken as the finger goes down: the song can change in the tap itself, when the PC's answer
+    // to a Next just pressed lands before the finger lifts; the person saw the one before.)
+    val likePress = remember { TakenAtPress<Pair<org.medianexus.music.net.Song?, Boolean>>() }
 
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -369,12 +372,13 @@ private fun ColumnScope.Controls(
             if (liked) R.drawable.ic_heart_fill else R.drawable.ic_heart,
             stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
             {
+                val (song, wasLiked) = likePress.take(likes to liked, android.os.SystemClock.uptimeMillis())
                 // As on Windows, a like says so.
-                if (likes == null) {
+                if (song == null) {
                     ui.toast(res.getString(R.string.like_not_known_yet))
                 } else {
-                    player.toggleLike(likes)
-                    ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))
+                    player.toggleLike(song)
+                    ui.toast(res.getString(if (wasLiked) R.string.removed_from_liked else R.string.added_to_liked))
                 }
             },
             tint = if (liked) colors.warm else colors.muted,
@@ -382,6 +386,7 @@ private fun ColumnScope.Controls(
             enabled = !awaitingFull || previewing,
             // (P79-2: it always takes a press, in R9's window, and while a new song waits for its
             // Full, R10: it is for the song shown, which the person sees under their finger.)
+            onPressStart = { likePress.down(likes to liked, android.os.SystemClock.uptimeMillis()) },
         )
     }
     // What the player is waiting on, in words, where the format line goes; else the format.
@@ -636,6 +641,28 @@ internal class SeekLetGo {
  * have been made, never put on the song before (`now`'s ID may still be that one's). Otherwise
  * the song shown.
  */
+/** P79-2: what was shown when a finger went down on a control, for the press it makes as it lifts
+ *  (`current` when no finger went down just before, as for a screen reader's click, or after a
+ *  touch that never became a press). */
+internal class TakenAtPress<T> {
+    private var atDown: Pair<T, Long>? = null
+
+    fun down(shown: T, atMs: Long) {
+        atDown = shown to atMs
+    }
+
+    fun take(current: T, nowMs: Long): T {
+        val taken = atDown?.takeIf { (_, at) -> nowMs - at in 0..PRESS_HELD_MS }?.first ?: current
+        atDown = null
+        return taken
+    }
+
+    private companion object {
+        /** Longer than any tap: a finger down this long before the click was another touch. */
+        const val PRESS_HELD_MS = 3_000L
+    }
+}
+
 internal fun likeTarget(now: org.medianexus.music.net.Song, previewing: Boolean, previewEntry: String?): org.medianexus.music.net.Song? =
     if (!previewing) now.takeIf { it.id.isNotEmpty() }
     else previewEntry?.let { id -> now.copy(id = id, coverArt = now.coverArt.ifEmpty { id }) }
