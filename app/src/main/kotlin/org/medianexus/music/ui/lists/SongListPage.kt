@@ -156,9 +156,10 @@ fun SongListPage(
         ui.play(drawn.list, start, context, key, anyStart = anyStart, view = drawn.view, shown = drawn.order.takeIf { !drawn.view.isDefault })
     }
     val list = rememberLazyListState()
+    KeepPlace(list, arranged)
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     // Several songs chosen together (a long press starts it): by their places in the list.
-    val selection = rememberSelection(arranged)
+    val selection = rememberCarriedSelection(arranged)
     // A playlist's songs in its own order can be dragged by their handles (see PlaylistDrag).
     val drag = remember(key) { PlaylistDrag() }
     androidx.compose.runtime.LaunchedEffect(songs) { drag.reset() }
@@ -368,6 +369,34 @@ fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListVie
         }
     }
     return arranged?.takeIf { it.list === songs }
+}
+
+/**
+ * P76 R3: when the songs change under the view (Liked songs or a playlist looked at again by
+ * itself, a change made on another device), the song at the top of the view stays where it
+ * was, by core's `kept_place`, rather than every row moving by the rows that came or went above
+ * it. (Another order or find is a new view, and starts where it starts.)
+ */
+@Composable
+private fun KeepPlace(list: androidx.compose.foundation.lazy.LazyListState, arranged: org.medianexus.music.library.Shown<List<Song>>?) {
+    val last = remember { arrayOfNulls<org.medianexus.music.library.Shown<List<Song>>>(1) }
+    val old = last[0]
+    if (arranged != null && old != null && old.list !== arranged.list && old.view == arranged.view) {
+        // (Read without following it: the page is not drawn again for every scrolled pixel.)
+        val (top, offset) = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+            list.layoutInfo.visibleItemsInfo.firstOrNull() to list.firstVisibleItemScrollOffset
+        }
+        // Song rows' keys are "<place>/<id>" (PlaylistDrag).
+        val place = (top?.key as? String)?.substringBefore('/', "")?.toIntOrNull()
+        val row = if (place == null) -1 else old.order.indexOf(place)
+        if (top != null && row >= 0) {
+            val now = org.medianexus.music.core.Core.own(org.medianexus.music.core.Core.OwnIn(
+                call = "kept_place", old = old.order.map { old.list[it].id }, new = arranged.order.map { arranged.list[it].id }, first = row,
+            )).at?.toInt()
+            if (now != null && now != row) list.requestScrollToItem(top.index - row + now, offset)
+        }
+    }
+    androidx.compose.runtime.SideEffect { if (arranged != null) last[0] = arranged }
 }
 
 /** Where no dates are kept (no account): they never change. */

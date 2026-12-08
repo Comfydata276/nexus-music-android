@@ -65,6 +65,45 @@ class Selection {
     fun clear() {
         places = emptySet()
     }
+
+    internal fun choose(chosen: Set<Int>) {
+        places = chosen
+    }
+}
+
+/**
+ * As [rememberSelection], for a page whose songs can change under it by themselves (P76 R3:
+ * Liked songs or a playlist changed on another device and looked at again): across a change
+ * of the songs alone, the rows chosen follow their songs (core's `chosen_at` / `places_of`; a
+ * song gone leaves the selection), so the selection is not dropped. Another order or find
+ * still drops it, as before.
+ */
+@Composable
+fun rememberCarriedSelection(arranged: org.medianexus.music.library.Shown<List<org.medianexus.music.net.Song>>?): Selection {
+    val last = remember { arrayOfNulls<Any>(2) }
+    // (While a long list is being arranged again there is no arrangement for a moment: the
+    // selection stays with the last one meanwhile.)
+    val selection = remember(Identity(arranged ?: last[0])) {
+        val before = last[1] as Selection?
+        @Suppress("UNCHECKED_CAST")
+        val old = last[0] as org.medianexus.music.library.Shown<List<org.medianexus.music.net.Song>>?
+        Selection().also { now ->
+            if (before == null || !before.active || old == null || arranged == null || old.view != arranged.view) return@also
+            now.choose(
+                if (old.list === arranged.list) before.places
+                else org.medianexus.music.core.Core.own(org.medianexus.music.core.Core.OwnIn(
+                    call = "carry", old = old.list.map { it.id }, new = arranged.list.map { it.id }, places = before.places.sorted(),
+                )).places.toSet(),
+            )
+        }
+    }
+    SideEffect {
+        if (arranged != null) {
+            last[0] = arranged
+            last[1] = selection
+        }
+    }
+    return selection
 }
 
 /** A selection of `list` (the very list, as drawn: compared by identity), dropped the moment
