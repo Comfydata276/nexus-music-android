@@ -547,8 +547,13 @@ impl RemotePreview {
         }
         // The push does not identify the song. Only reuse a cached cover when
         // the title and artist identify one song in the last full queue.
+        // P79b B2 (the read's NOTE 1): and only in that queue still. A push of another queue (its
+        // queue number not the Full's: a new list started there) gives no song from the old one,
+        // even of the same title and artist: a copy of it under another id (another album) is
+        // never taken for the song on screen. The heart then likes nothing and says so.
+        let same_queue = state.against.queue_number == before.queue_number;
         let mut matching = full.now.iter().chain(&full.queue)
-            .filter(|song| song.title == state.title && song.artist == state.artist);
+            .filter(|song| same_queue && song.title == state.title && song.artist == state.artist);
         let entry = matching.next()
             .filter(|first| matching.all(|other| other.id == first.id));
         let song = entry.map_or_else(

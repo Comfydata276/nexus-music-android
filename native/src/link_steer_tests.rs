@@ -1183,6 +1183,43 @@ fn a_sound_notice_core_drops_is_never_painted_as_a_preview() {
     }
 }
 
+/// P79b B2 (the read's NOTE 1): a pushed preview gives a song id (the heart's) from the last
+/// Full's queue only while it is that queue. Den's Full has "Song X" by Fable up next (song-310);
+/// a push of "Song X" by Fable in the same queue is that song, with its id. The same push in another
+/// queue (a new list started at Den: the studio album, whose "Song X" is another id) gives no id,
+/// and no cover from the old queue: the heart likes nothing (`likeTarget`) and says so.
+#[test]
+fn a_pushed_preview_of_another_queue_gives_no_song_from_the_old_one() {
+    // (The bridge's own preview, used when core gives no summary of the push: `RemotePreview`.)
+    let entry = |id: &str, title: &str, album: &str| Entry {
+        id: id.into(), title: title.into(), artist: "Fable".into(), album: album.into(), duration: 200, queued: false,
+    };
+    let peer = LivePeer { line: LINE, place: PlaceId::from_bytes([2; 16]), device: DeviceId::new(2).unwrap() };
+    let painted = RemoteView {
+        peer, against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+        can_set_volume: true, stale: false, confirmed_playing: true, pending: false,
+        player: nexus_core::link::view::View {
+            full: Full { now: Some(entry("song-184", "North Arcade", "Best Of")), queue: vec![entry("song-310", "Song X", "Best Of")], ..Default::default() },
+            playing: true, heard_ms: 1_000,
+        },
+    };
+    for new_queue in [false, true] {
+        let push = live_state! {
+            speaks: SPEAKS, against: Against { at: At { generation: 2, minute: 1 }, queue_number: if new_queue { 10 } else { 9 } },
+            busy: false, playing: true, title: "Song X".into(), artist: "Fable".into(), steering: String::new(), can_set_volume: true,
+            full: None, queue: None, can_start: None, intends: None, applied: None,
+        };
+        let preview = RemotePreview::from_push(peer, push, &painted, 1_100).expect("a push of another song previews");
+        if new_queue {
+            assert!(preview.song.get("id").is_none(), "another queue's push names no song of the old queue: {}", preview.song);
+            assert!(preview.song.get("album").is_none(), "{}", preview.song);
+            assert_eq!(preview.song["title"], "Song X");
+        } else {
+            assert_eq!(preview.song["id"], "song-310", "the same queue: that song, by its id: {}", preview.song);
+        }
+    }
+}
+
 /// MUST 4: a player captured under one account is told only on that account's line. The
 /// app took the player for account 1; before the turn ran, account 2 signed in on the same
 /// machine and its Ready and a C48 peer's Full arrived. That Full gets no song, list or title
