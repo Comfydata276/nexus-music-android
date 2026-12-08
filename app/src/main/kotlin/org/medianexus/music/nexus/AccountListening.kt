@@ -95,17 +95,35 @@ internal class StatsCalendar(
 
 internal sealed interface ListeningResult<out T> {
     data class Done<T>(val value: T) : ListeningResult<T>
-    data class Error(val words: String, val owner: AppScope? = null, val waitS: Long? = null) : ListeningResult<Nothing>
+    /** [elsewhere]: said for an account signed out of since (already said as a toast); the
+     *  sheet, which was for it, closes. */
+    data class Error(val words: String, val owner: AppScope? = null, val waitS: Long? = null, val elsewhere: Boolean = false) : ListeningResult<Nothing>
 }
 
-/** Account stats are held in memory only for the current verified session and history life. */
+/** Account stats are held in memory only for the current verified session and history life.
+ *
+ *  [clearHistory]: that account's history goes, in hand if it is the account in hand (the
+ *  scope at its new life), else from its folder on disk; never what is in hand for another
+ *  account. [coreScope]: the session core has signed in now (its life may have moved before
+ *  it is published). [say]: words for a delete's end when no sheet is there to show them. */
 internal class AccountListening(
     private val currentScope: () -> AppScope?,
     private val post: suspend (AppScope, FeaturePost) -> FeatureResult,
-    private val clearRecentlyPlayed: suspend (AppScope) -> Unit,
+    private val clearHistory: suspend (AppScope) -> Unit,
+    private val coreScope: () -> AppScope? = currentScope,
+    private val say: (String) -> Unit = {},
 ) {
-    constructor(nexus: Nexus, clearRecentlyPlayed: suspend (AppScope) -> Unit) :
-        this({ nexus.appSession.value?.scope }, { scope, request -> nexus.postFeature(scope, request) }, clearRecentlyPlayed)
+    constructor(nexus: Nexus, clearHistory: suspend (AppScope) -> Unit, say: (String) -> Unit) :
+        this({ nexus.appSession.value?.scope }, { scope, request -> nexus.postFeature(scope, request) }, clearHistory, nexus::coreSession, say)
+
+    /** Settings' history row is on screen (a delete's end is said there, not as a toast). */
+    private val watching = java.util.concurrent.atomic.AtomicInteger()
+
+    fun watched(): () -> Unit {
+        watching.incrementAndGet()
+        val once = java.util.concurrent.atomic.AtomicBoolean()
+        return { if (once.compareAndSet(false, true)) watching.decrementAndGet() }
+    }
 
     data class Page(
         val scope: AppScope, val period: Int, val stats: ListeningOverview?, val words: String? = null,
@@ -177,43 +195,110 @@ internal class AccountListening(
         outcome
     }
 
-    suspend fun delete(scope: AppScope, password: String): ListeningResult<AppScope> = inBackground {
+    /**
+     * P80 N2 (C61 K6, K7, L2): deletes the history of the account `scope` is for, and says how it
+     * ended, for that account. Runs to its end whatever happens to its caller (the screen left,
+     * the app frozen behind the browser): every wait in it is bounded by core's own limits, and
+     * the end is core's (the delete's answer, or core's reconciliation of a lost one), said by
+     * the bridge's `shown`:
+     * - done, still signed in to it (Offline or not): its history goes and the sheet closes;
+     * - done, signed out since: said for that account as a toast; its history on disk goes;
+     * - not known, or nothing deleted: said so, on the sheet (a toast if none is there).
+     */
+    suspend fun delete(scope: AppScope, password: String): ListeningResult<AppScope> = withContext(NonCancellable) {
+        val result = inBackground { deleteSaid(scope, password) }
+        if (watching.get() == 0 && result is ListeningResult.Error && !result.elsewhere) say(result.words)
+        if (watching.get() == 0 && result is ListeningResult.Done) say(StatsWords["deleted"])
+        result
+    }
+
+    private suspend fun deleteSaid(scope: AppScope, password: String): ListeningResult<AppScope> {
         val stats = try {
-            fetchStats(scope)
+            fetchStats(scope, unreachableNotDeleted = true)
         } catch (error: ListeningFailure) {
             val now = currentScope()
             if (now != null && now.sameSession(scope) && now != scope) {
-                withContext(NonCancellable) { clearRecentlyPlayed(now) }
+                clearHistory(now)
                 empty(now)
-                return@inBackground ListeningResult.Error("Your listening history was already deleted.", now)
+                return ListeningResult.Error("Your listening history was already deleted.", now)
             }
-            throw error
+            return said(scope, if (error.unreachable) kind("unreachable") else notDone(error.words), error.waitS)
         }
         val plan = buildJsonObject {
             put("stats", stats)
             put("action", random.nextLong().ushr(1).coerceAtLeast(1))
         }
-        val grant = step(scope, "grant") { put("delete", plan); put("password", password) }
-        val granted = send(scope, grant)
-        val spend = step(scope, "spend") { put("delete", plan); put("answer", granted) }
-        val deleted = send(scope, spend)
-        val confirmation = step(scope, "confirm") { put("delete", plan); put("answer", deleted) }
-        val now = currentScope()?.takeIf { it.sameSession(scope) } ?: throw ListeningFailure(STOPPED)
-        withContext(NonCancellable) { clearRecentlyPlayed(now) }
-        empty(now)
-        val confirmed = currentScope()?.takeIf { it.sameSession(scope) && it.life == confirmation["life"] }
-        ListeningResult.Done(confirmed ?: throw ListeningFailure(STOPPED))
+        var waitS: Long? = null
+        val outcome: JsonObject = try {
+            val grant = step(scope, "grant") { put("delete", plan); put("password", password) }
+            val granted = send(scope, grant, unreachableNotDeleted = true)
+            val spend = step(scope, "spend") { put("delete", plan); put("answer", granted) }
+            val request = FeaturePost.read(spend) ?: throw ListeningFailure(INVALID)
+            when (val answer = post(scope, request)) {
+                is FeatureResult.Checked -> {
+                    val answered = buildJsonObject { put("status", answer.status); put("body", answer.body) }
+                    val confirmation = step(scope, "confirm") { put("delete", plan); put("answer", answered) }
+                    done(confirmation["life"]?.jsonPrimitive?.longOrNull ?: throw ListeningFailure(INVALID))
+                }
+                is FeatureResult.Done -> done(answer.life)
+                FeatureResult.NotYet -> kind("not_yet")
+                FeatureResult.Unsure -> kind("unsure")
+                FeatureResult.Unreachable -> kind("unreachable")
+                FeatureResult.Invalid, FeatureResult.NotAvailable -> notDone(INVALID)
+                FeatureResult.Stopped, FeatureResult.HelloPending -> notDone(STOPPED)
+            }
+        } catch (failure: ListeningFailure) {
+            waitS = failure.waitS
+            if (failure.unreachable) kind("unreachable") else notDone(failure.words)
+        }
+        return said(scope, outcome, waitS)
     }
 
-    private suspend fun fetchStats(scope: AppScope): JsonObject = send(scope, step(scope, "stats"))
+    /** The bridge's words for how the delete ended (`shown`), and that account's history cleared
+     *  if it was done. */
+    private suspend fun said(scope: AppScope, outcome: JsonObject, waitS: Long?): ListeningResult<AppScope> {
+        val signedIn = coreScope()?.sameSession(scope) == true
+        val shown = step(scope, "shown") { put("outcome", outcome); put("signed_in", signedIn) }
+        val words = shown.getValue("words").jsonPrimitive.content
+        val life = (outcome["life"] as? JsonPrimitive)?.longOrNull
+        // The session at the life the delete moved it to, or later if core is already past it.
+        val atLife = life?.let { done ->
+            coreScope()?.takeIf { now -> now.sameSession(scope) && ((now.life as? JsonPrimitive)?.longOrNull ?: 0) >= done }
+                ?: AppScope(JsonObject(scope.wire + ("life" to JsonPrimitive(done))))
+        }
+        if (shown["clear"]?.jsonPrimitive?.boolean == true && atLife != null) clearHistory(atLife)
+        return when (shown.getValue("shown").jsonPrimitive.content) {
+            "deleted" -> {
+                val now = currentScope()?.takeIf { it.sameSession(scope) }
+                if (now != null) empty(now)
+                if (atLife != null) empty(atLife)
+                ListeningResult.Done(atLife ?: scope)
+            }
+            "signed_out" -> {
+                say(words)
+                ListeningResult.Error(words, elsewhere = true)
+            }
+            else -> ListeningResult.Error(words, waitS = waitS)
+        }
+    }
 
-    private suspend fun send(scope: AppScope, command: JsonObject, invalid: String = INVALID): JsonObject {
+    private fun done(life: Long) = buildJsonObject { put("kind", "done"); put("life", life) }
+    private fun kind(kind: String) = buildJsonObject { put("kind", kind) }
+    private fun notDone(words: String) = buildJsonObject { put("kind", "not_done"); put("words", words) }
+
+    private suspend fun fetchStats(scope: AppScope, unreachableNotDeleted: Boolean = false): JsonObject =
+        send(scope, step(scope, "stats"), unreachableNotDeleted = unreachableNotDeleted)
+
+    /** A read or a step of a delete before anything is written. `unreachableNotDeleted`: a delete's
+     *  step, whose "not reached" is said as nothing deleted. A delete's spend is not sent here. */
+    private suspend fun send(scope: AppScope, command: JsonObject, invalid: String = INVALID, unreachableNotDeleted: Boolean = false): JsonObject {
         val request = FeaturePost.read(command) ?: throw ListeningFailure(INVALID)
         return when (val answer = post(scope, request)) {
             is FeatureResult.Checked -> buildJsonObject { put("status", answer.status); put("body", answer.body) }
-            FeatureResult.Invalid, FeatureResult.NotAvailable -> throw ListeningFailure(invalid)
+            FeatureResult.Invalid, FeatureResult.NotAvailable, FeatureResult.Unsure, FeatureResult.NotYet, is FeatureResult.Done ->
+                throw ListeningFailure(invalid)
             FeatureResult.Stopped, FeatureResult.HelloPending -> throw ListeningFailure(STOPPED)
-            FeatureResult.Unreachable -> throw ListeningFailure(StatsWords["unreachable"])
+            FeatureResult.Unreachable -> throw ListeningFailure(StatsWords["unreachable"], unreachable = unreachableNotDeleted)
         }
     }
 
@@ -241,7 +326,7 @@ internal class AccountListening(
             }
         }
 
-    private class ListeningFailure(val words: String, val waitS: Long? = null) : Exception()
+    private class ListeningFailure(val words: String, val waitS: Long? = null, val unreachable: Boolean = false) : Exception()
 
     private companion object {
         const val INVALID = "Your Nexus server couldn't complete this action. Try again."

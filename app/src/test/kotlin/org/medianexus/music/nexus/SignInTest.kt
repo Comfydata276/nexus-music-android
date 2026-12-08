@@ -14,6 +14,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -36,7 +37,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
@@ -737,13 +737,11 @@ class SignInTest {
     fun overviewStaysInPlaceOnFailureAndDeletionWaitsForTheJournal() = overviewAndDeletion(unreadableDuringTheDelete = false)
 
     /**
-     * P74, the state the test above steps around: another call's answer that cannot be read (a 404,
-     * a proxy's page) lands while the delete is out. Core then counts the delete's answer as not
-     * current and does not take its new life (machine.rs, `answered`: `common` returns before
-     * `absorb`): the server has deleted, and the phone says "Sign in again or turn off Offline
-     * mode to continue." on the old life. Core's to change (reported to the lead); runs when it is.
+     * P74, the state the test above stepped around, now taken by core (C61, pinned in P80):
+     * another call's answer that cannot be read (a 404, a proxy's page) lands while the delete is
+     * out. Core takes the delete's own stamped answer (its life moved) once the server is checked
+     * again, so the delete is done, its history cleared, and nothing says "Sign in again".
      */
-    @Ignore("P74: core does not take a delete's life when another answer was unreadable meanwhile; core change ordered")
     @Test
     fun aDeleteOutWhenAnotherAnswerCannotBeReadIsDoneOrSaysNothingWasDeleted() = overviewAndDeletion(unreadableDuringTheDelete = true)
 
@@ -816,7 +814,8 @@ class SignInTest {
             assertFalse(standIn.asked.contains("POST /nexus/api/delete-listening-data"))
             allowDeletion = true
             val askedBefore = standIn.asked.size
-            val result = nexus.listening.delete(scope, PASSWORD)
+            val result = if (unreadableDuringTheDelete) clockRunning { nexus.listening.delete(scope, PASSWORD) }
+                else nexus.listening.delete(scope, PASSWORD)
             // (A failure here names itself: the delete's words, the session then, what was asked.)
             val deleted = result as? ListeningResult.Done ?: throw AssertionError(
                 "the delete answered $result; asked for ${scope.wire}; the session now " +
@@ -835,7 +834,7 @@ class SignInTest {
     }
 
     @Test
-    fun retryAfterALostDeletionAnswerClearsThePhoneWhenStatsMoveTheLife() {
+    fun aCutDeletionAnswerIsReconciledByCoreAndClearsThePhoneWhenStatsMoveTheLife() {
         val graph = plainGraph()
         standIn.signIn(app)
         val nexus = graph.nexus!!
@@ -859,17 +858,375 @@ class SignInTest {
                 else -> standIn.there(request)
             }
         }
-        runBlocking {
-            assertTrue(nexus.listening.delete(scope, PASSWORD) is ListeningResult.Error)
-            assertTrue(spent.get() && history.exists() && damaged.exists())
-            accountNetworkTurn(nexus)
-            val retry = nexus.listening.delete(scope, PASSWORD) as ListeningResult.Error
-            assertEquals("Your listening history was already deleted.", retry.words)
-            assertEquals("2", retry.owner?.life.toString())
-            assertTrue(account.recentlyPlayed.state.value.isEmpty())
-            assertFalse(history.exists())
-            assertFalse(damaged.exists())
-            assertEquals(1, standIn.asked.count { it == "POST /nexus/api/delete-listening-data" })
+        // P80 (C61 R5, K6): the delete was written and its answer cut. Core checks the server
+        // and reads the stats itself (the line's clock running, as on a phone): the life moved,
+        // so it was done. Before C61 this said nothing useful and a second press found it
+        // "already deleted"; now the first press ends done, and nothing is sent twice.
+        val deleted = clockRunning { nexus.listening.delete(scope, PASSWORD) }
+        assertEquals("2", ((deleted as ListeningResult.Done).value.life).toString())
+        assertTrue(spent.get())
+        until { Unit.takeIf { account.recentlyPlayed.state.value.isEmpty() && !history.exists() && !damaged.exists() } }
+        assertEquals(1, standIn.asked.count { it == "POST /nexus/api/delete-listening-data" })
+        // A second press finds it already deleted, and sends no second delete.
+        accountNetworkTurn(nexus)
+        val retry = clockRunning { nexus.listening.delete(scope, PASSWORD) } as ListeningResult.Error
+        assertEquals("Your listening history was already deleted.", retry.words)
+        assertEquals(1, standIn.asked.count { it == "POST /nexus/api/delete-listening-data" })
+    }
+
+    /**
+     * P80 hostile orders: signed in with history in hand and on disk, the recap notice seen, and
+     * the backend standing in for the delete. `doesIt` says whether the server carries the delete
+     * out (its stats then show the new life); `answer` is what comes back for it.
+     */
+    private inner class DeleteRig {
+        val graph = plainGraph()
+        val nexus: Nexus
+        val scope: AppScope
+        val account: org.medianexus.music.AccountGraph
+        val history: File
+        val deletes = AtomicInteger()
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        @Volatile var doesIt = true
+        @Volatile var spent = false
+        @Volatile var answer: () -> MockResponse = { standIn.feature("signed_out", life = 2) }
+
+        init {
+            standIn.signIn(app)
+            nexus = graph.nexus!!
+            scope = until { nexus.appSession.value?.takeIf { it.verified }?.scope }
+            account = until { graph.accounts.state.value }
+            account.recentlyPlayed.played(org.medianexus.music.net.Song(id = "erased"))
+            history = File(account.account.dirs.data, "history.json")
+            until { history.takeIf(File::isFile) }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            until { graph.recording.scope() }
+            standIn.answer = { request ->
+                when (request.url.encodedPath) {
+                    "/nexus/api/events/stats" -> standIn.feature("stats", life = if (spent) 2 else 1)
+                    "/nexus/api/events/overview" -> standIn.feature("overview", life = if (spent) 2 else 1)
+                    "/nexus/api/grant" -> standIn.feature("granted")
+                    "/nexus/api/delete-listening-data" -> {
+                        deletes.incrementAndGet()
+                        if (doesIt) spent = true
+                        arrived.countDown()
+                        answer()
+                    }
+                    else -> standIn.there(request)
+                }
+            }
+        }
+
+        fun deleteAsync() = kotlinx.coroutines.GlobalScope.async(Dispatchers.IO) { nexus.listening.delete(scope, PASSWORD) }
+
+        fun awaitArrived() = assertTrue("the delete reached the server", arrived.await(30, TimeUnit.SECONDS))
+
+        fun cleared() = account.recentlyPlayed.state.value.isEmpty() && !history.exists()
+    }
+
+    /** Holds an answer until `release`, or for `seconds` at most (a late answer). */
+    private fun held(rig: DeleteRig, seconds: Long, then: () -> MockResponse): () -> MockResponse = {
+        rig.release.await(seconds, TimeUnit.SECONDS)
+        then()
+    }
+
+    private fun lateDelete(seconds: Long) {
+        val rig = DeleteRig()
+        rig.answer = held(rig, seconds) { standIn.feature("signed_out", life = 2) }
+        try {
+            val result = clockRunning { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+            // Late within the read limit, core takes the answer; later, the call ends unsure and
+            // core's reconciliation reads the server's stats: the life moved, so it was done.
+            val done = result as? ListeningResult.Done ?: throw AssertionError("late by $seconds s: $result")
+            assertEquals("2", done.value.life.toString())
+            until { Unit.takeIf { rig.cleared() } }
+            assertEquals(1, rig.deletes.get())
+        } finally {
+            rig.release.countDown()
+        }
+    }
+
+    @Test
+    fun aDeleteAnsweredASecondLateIsDone() = lateDelete(1)
+
+    @Test
+    fun aDeleteAnsweredTenSecondsLateIsDone() = lateDelete(10)
+
+    @Test
+    fun aDeleteAnsweredFortySecondsLateIsDoneByCoresReconciliation() = lateDelete(40)
+
+    /** P80 N2: the delete's answer spoiled each way (a proxy's HTML 502, a JSON 404, cut before
+     *  it starts, cut part-way, not JSON at all), done or not at the server. */
+    private val spoiledAnswers = mapOf<String, () -> MockResponse>(
+        "html502" to {
+            MockResponse.Builder().code(502).setHeader("Content-Type", "text/html")
+                .body("<html><body><h1>502 Bad Gateway</h1></body></html>").build()
+        },
+        "json404" to {
+            MockResponse.Builder().code(404).setHeader("Content-Type", "application/json")
+                .body("""{"error":"not found"}""").build()
+        },
+        "cutBeforeItStarts" to {
+            MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseSocket()).build()
+        },
+        "cutPartWay" to {
+            MockResponse.Builder().setHeader("Content-Type", "application/json").body("{\"kind\":\"del" + " ".repeat(64))
+                .onResponseBody(mockwebserver3.SocketEffect.CloseSocket()).build()
+        },
+        "unreadable" to {
+            MockResponse.Builder().setHeader("Content-Type", "application/json").body("{\"kind\":").build()
+        },
+    )
+
+    /** The end follows the server's record. Done there: said done, and the history goes. Not
+     *  done there: never said done, the sheet keeps its words, the history stays. Either way one
+     *  delete is sent. */
+    private fun spoiledDelete(how: String, doesIt: Boolean) {
+        val rig = DeleteRig()
+        rig.doesIt = doesIt
+        rig.answer = spoiledAnswers.getValue(how)
+        val result = clockRunning { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+        val case = "$how, ${if (doesIt) "done" else "not done"} at the server: $result; asked ${standIn.asked.takeLast(12)}"
+        assertEquals(case, 1, rig.deletes.get())
+        if (doesIt) {
+            assertTrue(case, result is ListeningResult.Done)
+            until { Unit.takeIf { rig.cleared() } }
+        } else {
+            val error = result as? ListeningResult.Error ?: throw AssertionError(case)
+            assertTrue(case, error.words.isNotBlank() && !error.elsewhere)
+            assertFalse(case, rig.cleared())
+        }
+    }
+
+    @Test fun aDeleteAnsweredByAProxysHtml502DoneAtTheServerIsDone() = spoiledDelete("html502", true)
+    @Test fun aDeleteAnsweredByAProxysHtml502NotDoneAtTheServerIsNeverSaidDone() = spoiledDelete("html502", false)
+    @Test fun aDeleteAnsweredByAJson404DoneAtTheServerIsDone() = spoiledDelete("json404", true)
+    @Test fun aDeleteAnsweredByAJson404NotDoneAtTheServerIsNeverSaidDone() = spoiledDelete("json404", false)
+    @Test fun aDeleteAnswerCutBeforeItStartsDoneAtTheServerIsDone() = spoiledDelete("cutBeforeItStarts", true)
+    @Test fun aDeleteAnswerCutBeforeItStartsNotDoneAtTheServerIsNeverSaidDone() = spoiledDelete("cutBeforeItStarts", false)
+    @Test fun aDeleteAnswerCutPartWayDoneAtTheServerIsDone() = spoiledDelete("cutPartWay", true)
+    @Test fun aDeleteAnswerCutPartWayNotDoneAtTheServerIsNeverSaidDone() = spoiledDelete("cutPartWay", false)
+    @Test fun aDeleteAnswerUnreadableDoneAtTheServerIsDone() = spoiledDelete("unreadable", true)
+    @Test fun aDeleteAnswerUnreadableNotDoneAtTheServerIsNeverSaidDone() = spoiledDelete("unreadable", false)
+
+    /** P80 N1, N2: signed out while the delete is out. The end is said for that account (a toast,
+     *  never on the next sheet), nothing hangs, and nothing of it is left in hand. */
+    @Test
+    fun aDeleteOutAtASignOutEndsForThatAccount() = runBlocking {
+        val rig = DeleteRig()
+        rig.answer = held(rig, 30) { standIn.feature("signed_out", life = 2) }
+        val said = Channel<String>(Channel.UNLIMITED)
+        val listener = launch(start = CoroutineStart.UNDISPATCHED) { rig.graph.toasts.shown.collect { said.send(it) } }
+        try {
+            val out = rig.deleteAsync()
+            rig.awaitArrived()
+            rig.nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+            shown(rig.nexus) { it.screen == "sign_in" }
+            rig.release.countDown()
+            val result = withTimeout(130_000) { out.await() } as ListeningResult.Error
+            assertTrue(result.elsewhere)
+            val words = withTimeout(10_000) { said.receive() }
+            assertTrue(words, words.contains("signed out"))
+            val playLog = File(rig.history.parentFile, "plays.log")
+            if (words == "The listening history of the account you signed out of was deleted.") {
+                // Said done: that account's history went before the words.
+                assertFalse(words, rig.history.exists() || playLog.exists())
+            } else {
+                // Not known: the sign-out's own clean-up takes it.
+                until { Unit.takeIf { !rig.history.exists() && !playLog.exists() } }
+            }
+            assertEquals(1, rig.deletes.get())
+        } finally {
+            rig.release.countDown()
+            listener.cancel()
+        }
+    }
+
+    /** P80 N1: the server ends the session (a forced sign-out) while the delete is out. */
+    @Test
+    fun aDeleteOutAtAForcedSignOutEndsAndNothingHangs() = runBlocking {
+        val rig = DeleteRig()
+        rig.answer = held(rig, 30) { standIn.feature("signed_out", life = 2) }
+        try {
+            val out = rig.deleteAsync()
+            rig.awaitArrived()
+            val before = standIn.answer
+            standIn.answer = { request ->
+                if (request.url.encodedPath == "/nexus/api/hello" || request.url.encodedPath == "/nexus/api/devices") standIn.feature("forced_out")
+                else before!!(request)
+            }
+            accountNetworkTurn(rig.nexus)
+            val result = clockRunning { withTimeout(130_000) { out.await() } }
+            assertTrue("$result", result is ListeningResult.Done || (result as ListeningResult.Error).words.isNotBlank())
+            assertEquals(1, rig.deletes.get())
+        } finally {
+            rig.release.countDown()
+        }
+    }
+
+    /** P80 N1: the process frozen with the delete out (the line's clock jumps on at the thaw):
+     *  the end comes in words, and nothing hangs. */
+    @Test
+    fun aDeleteOutWhileTheAppIsFrozenEndsInWordsAtTheThaw() = runBlocking {
+        val rig = DeleteRig()
+        rig.answer = held(rig, 30) { standIn.feature("signed_out", life = 2) }
+        try {
+            val out = rig.deleteAsync()
+            rig.awaitArrived()
+            ShadowSystemClock.advanceBy(Duration.ofMinutes(10))
+            rig.release.countDown()
+            accountNetworkTurn(rig.nexus)
+            val result = clockRunning { withTimeout(130_000) { out.await() } }
+            when (result) {
+                is ListeningResult.Done -> until { Unit.takeIf { rig.cleared() } }
+                is ListeningResult.Error -> assertTrue(result.words.isNotBlank())
+            }
+            assertEquals(1, rig.deletes.get())
+        } finally {
+            rig.release.countDown()
+        }
+    }
+
+    /** P80: the same delete pressed twice while the first is out: one delete is sent, and both
+     *  presses end. */
+    @Test
+    fun theSameDeletePressedTwiceSendsOneDelete() = runBlocking {
+        val rig = DeleteRig()
+        rig.answer = held(rig, 30) { standIn.feature("signed_out", life = 2) }
+        try {
+            val first = rig.deleteAsync()
+            rig.awaitArrived()
+            val second = rig.deleteAsync()
+            Thread.sleep(500)
+            rig.release.countDown()
+            val ends = clockRunning { withTimeout(130_000) { listOf(first.await(), second.await()) } }
+            assertTrue("$ends", ends.any { it is ListeningResult.Done })
+            for (end in ends) assertTrue("$ends", end is ListeningResult.Done || (end as ListeningResult.Error).words.isNotBlank())
+            assertEquals(1, rig.deletes.get())
+            until { Unit.takeIf { rig.cleared() } }
+        } finally {
+            rig.release.countDown()
+        }
+    }
+
+    /** P80: the app ended with the delete out and started again: nothing is sent again, the
+     *  server's record decides, and the history is not left in hand once the new life is read. */
+    @Test
+    fun theAppEndedWithADeleteOutAndStartedAgainSendsNothingTwice() {
+        val rig = DeleteRig()
+        rig.answer = held(rig, 30) { standIn.feature("signed_out", life = 2) }
+        val out = rig.deleteAsync()
+        try {
+            rig.awaitArrived()
+            // The next start's backend offers today's figures (and so the life they carry).
+            val rigs = standIn.answer!!
+            standIn.answer = { request ->
+                if (request.url.encodedPath == "/nexus/api/hello") standIn.feature("hello_overview") else rigs(request)
+            }
+            val restored = plainGraph()
+            restored.resumed.value = true
+            rig.release.countDown()
+            val ended = runBlocking { withTimeout(30_000) { out.await() } }
+            assertTrue("$ended", ended is ListeningResult.Done || (ended as ListeningResult.Error).words.isNotBlank())
+            val driver = nexus(restored)
+            val newScope = clockRunning { until { driver.appSession.value?.takeIf { it.statsOverview && it.verified }?.scope } }
+            accountNetworkTurn(driver)
+            val read = clockRunning { driver.listening.read(newScope, 0) }
+            // A read made at the life kept from before ends (in words: the server is at another
+            // life), and nothing hangs.
+            assertTrue("$read", read is ListeningResult.Done || (read as ListeningResult.Error).words.isNotBlank())
+            // The server's record decides: the new life read, the old history is not in hand.
+            clockRunning { until { driver.appSession.value?.scope?.life?.takeIf { it == JsonPrimitive(2) } } }
+            until { Unit.takeIf { !rig.history.exists() && restored.accounts.state.value?.recentlyPlayed?.state?.value?.isEmpty() == true } }
+            accountNetworkTurn(driver)
+            Thread.sleep(500)
+            assertEquals(1, rig.deletes.get())
+        } finally {
+            rig.release.countDown()
+        }
+    }
+
+    /** P80 N3: Accept then Later while the Accept is out: the press ends with Later, nothing is
+     *  accepted from the failure, and nothing goes again later. */
+    @Test
+    fun acceptThenLaterWhileTheAcceptIsOutAcceptsNothingAndSendsNothingLater() {
+        val graph = plainGraph()
+        graph.resumed.value = true
+        val release = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        val accepts = AtomicInteger()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> standIn.feature("hello_recap")
+                "/nexus/api/events/recap/notice" -> {
+                    val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                    if (body["version"] == JsonPrimitive(4)) {
+                        accepts.incrementAndGet()
+                        arrived.countDown()
+                        release.await(30, TimeUnit.SECONDS)
+                        MockResponse.Builder().code(500).build()
+                    } else standIn.feature("recap_notice")
+                }
+                else -> standIn.there(request)
+            }
+        }
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val driver = nexus(graph)
+        shown(driver) { it.notice != null }
+        driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        shown(driver) { it.screen == "signed_in" && it.notice == null }
+        fun status(matches: (RecapStatus) -> Boolean): RecapStatus = runBlocking {
+            withTimeout(8_000) {
+                var value = driver.recapStatus.value?.takeIf(matches)
+                while (value == null) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    kotlinx.coroutines.delay(20)
+                    value = driver.recapStatus.value?.takeIf(matches)
+                }
+                value
+            }
+        }
+        accountNetworkTurn(driver)
+        val offered = status { it.notice != null && !it.accepting }
+        driver.acceptRecap(offered.scope)
+        try {
+            status { it.accepting }
+            accountNetworkTurn(driver)
+            assertTrue(arrived.await(8, TimeUnit.SECONDS))
+            driver.recapLater()
+            // The Accept was written: core ends it when its answer comes (here a failure), not
+            // before. (Releasing it here, not at the server's own 8 s limit, keeps this order
+            // fixed: the two timers raced when both were 8 s.)
+            release.countDown()
+            runBlocking { withTimeout(20_000) { driver.recapStatus.first { it == null || !it.accepting } } }
+        } finally {
+            release.countDown()
+        }
+        // Long past the press's hold: nothing went again, and nothing is recorded in the recap form.
+        repeat(40) { ShadowSystemClock.advanceBy(Duration.ofSeconds(5)); Thread.sleep(25) }
+        accountNetworkTurn(driver)
+        Thread.sleep(300)
+        assertEquals(1, accepts.get())
+        assertFalse(driver.recapStatus.value?.confirmed == true)
+        assertFalse(graph.recording.recaps(offered.scope))
+    }
+
+    /** P80: the line's clock runs (ten times real time) while `work` does, as it does on a phone,
+     *  so core's own checks and its reconciliation of a delete come due. */
+    private fun <T> clockRunning(work: suspend () -> T): T {
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val ticker = Thread {
+            while (running.get()) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(250))
+                Thread.sleep(25)
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            return runBlocking { work() }
+        } finally {
+            running.set(false)
+            ticker.join()
         }
     }
 
@@ -903,7 +1260,10 @@ class SignInTest {
             cleared += matching
             account.clearRecentlyPlayed(matching)
         })
-        assertTrue(runBlocking { listening.delete(scope, PASSWORD) } is ListeningResult.Error)
+        // P80: the delete's own answer says done (life 2) and the session is already past it
+        // (life 3): done, said as done (before P80 it said "Sign in again"), and the history
+        // cleared at the life the session is at now.
+        assertEquals(ListeningResult.Done(after), runBlocking { listening.delete(scope, PASSWORD) })
         assertEquals(listOf(after), cleared)
         assertTrue(account.recentlyPlayed.state.value.isEmpty())
         assertFalse(history.exists())
@@ -1039,7 +1399,9 @@ class SignInTest {
         }
         standIn.signIn(app)
         val driver = graph.nexus!!
-        val original = until { driver.listening.pages.value[0]?.scope }
+        // Core's own check of the answer's origin runs on the line clock (921a9fd), which a test
+        // must move as a phone's does.
+        val original = clockRunning { until { driver.listening.pages.value[0]?.scope } }
         driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         until { graph.recording.scope() }
         assertEquals(1, reads.get())
@@ -1339,7 +1701,12 @@ class SignInTest {
         assertFalse(graph.nexusKept.load()!!.session)
     }
 
-    private fun <T : Any> until(what: () -> T?): T = runBlocking {
+    private fun <T : Any> until(what: () -> T?): T {
+        val asked = Throwable("until was asked here")
+        try { return untilFound(what) } catch (e: TimeoutCancellationException) { throw AssertionError("Not found in 30 s", asked) }
+    }
+
+    private fun <T : Any> untilFound(what: () -> T?): T = runBlocking {
         withTimeout(30_000) {
             var found = what()
             while (found == null) {

@@ -228,6 +228,40 @@ class SessionTest {
         assertEquals(listOf(good), after.notes)
     }
 
+    /**
+     * P80 N2 (C61 L2, F1): after a done delete, that account's history goes. Signed in on a
+     * phone set up before the backend (its folder carried over), the account is in hand and
+     * clears its own history: the folder is the old one, and the account knows whose it is.
+     * Signed out since, that account's own folder loses its history and play log, and the
+     * account then in hand keeps its own.
+     */
+    @Test
+    fun aDoneDeletesHistoryGoesForAProfileFromBeforeTheBackendAndForASignedOutAccountOnly() = runBlocking<Unit> {
+        val dir = folder.newFolder()
+        val m = made(dir, before = secure to "ada")
+        m.session.handed(music(at = secure), who("7"))
+        val ada = signedIn(m.session)
+        val person = Folders.personOf(who("7"))
+        assertEquals("the folder from before the backend", accountKey(secure, "ada"), ada.account.key)
+        assertEquals(person, ada.account.nexusPerson)
+        assertTrue("in hand: the account clears its own", m.session.eraseHistoryOf(person).await())
+        m.session.forgotten().await()
+        // Something of Ada's left on disk (a late writer, a removal that failed at sign-out).
+        val adaData = ada.account.dirs.data.apply { mkdirs() }
+        File(adaData, "history.json").writeText("[]")
+        File(adaData, "plays.log").writeText("late\n")
+        m.session.handed(music("grace", salt = "e".repeat(64), at = secure), who("8"))
+        val grace = signedIn(m.session)
+        assertNotEquals(ada.account.key, grace.account.key)
+        val graceHistory = File(grace.account.dirs.data.apply { mkdirs() }, "history.json").apply { writeText("[]") }
+        assertFalse("not in hand", m.session.eraseHistoryOf(person).await())
+        assertFalse(File(adaData, "history.json").exists())
+        assertFalse(File(adaData, "plays.log").exists())
+        assertTrue("another account in hand is never touched", graceHistory.exists())
+        assertTrue(m.session.eraseHistoryOf(Folders.personOf(who("8"))).await())
+        assertTrue(graceHistory.exists())
+    }
+
     @Test
     fun signInWithoutMusicLeavesTheEarlierFolderOpenUntilAMatch() = runBlocking<Unit> {
         val dir = folder.newFolder()

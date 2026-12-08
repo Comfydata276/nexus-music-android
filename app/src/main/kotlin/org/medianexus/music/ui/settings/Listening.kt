@@ -97,22 +97,46 @@ internal fun recapNoticeText(status: org.medianexus.music.nexus.RecapStatus): St
 }
 
 /**
- * C54: the row's state is wanted now: `recap_wanted` is told when the row comes into view and each
- * time the app comes back to the front with it showing (the activity's ON_START), from the
- * lifecycle's own callback and the row joining the composition, never from a recomposition (the
- * P72 lesson). Core paces the asks (at most one per 15 s, never beside one out); the app keeps no
- * timer, pacing or retry of its own.
+ * C54, C64: the app says only "in view" and "out of view", and core does the rest (it asks again
+ * every 15 s while the row is in view, never while it is out). `recap_wanted` ("in view") is
+ * told when the row comes into view and each time the app comes back to the front with it
+ * showing (the activity's ON_START); `recap_unwanted` ("out of view") when the app goes to the
+ * background or the screen turns off with it showing (ON_STOP) and when the row leaves the
+ * screen (it leaves the composition), so a phone left on that screen in a pocket asks nothing.
+ * From the lifecycle's own callbacks and the row joining or leaving the composition, never from
+ * a recomposition (the P72 lesson). The app keeps no timer, pacing or retry of its own.
  */
 @Composable
 private fun RecapRowWanted(told: RecapNoticeTold) {
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(told, owner) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_START) told.wanted()
-        }
+        val edges = RecapRowEdges(told)
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event -> edges.lifecycle(event) }
         // (Added while started, it is told ON_START at once: the row came into view.)
         owner.lifecycle.addObserver(observer)
-        onDispose { owner.lifecycle.removeObserver(observer) }
+        onDispose {
+            owner.lifecycle.removeObserver(observer)
+            edges.left()
+        }
+    }
+}
+
+/** The recap row's two edges, each told once per change (main thread only). */
+internal class RecapRowEdges(private val told: RecapNoticeTold) {
+    private var inView = false
+
+    fun lifecycle(event: androidx.lifecycle.Lifecycle.Event) = when (event) {
+        androidx.lifecycle.Lifecycle.Event.ON_START -> shown(true)
+        androidx.lifecycle.Lifecycle.Event.ON_STOP -> shown(false)
+        else -> Unit
+    }
+
+    fun left() = shown(false)
+
+    private fun shown(now: Boolean) {
+        if (inView == now) return
+        inView = now
+        if (now) told.wanted() else told.unwanted()
     }
 }
 
@@ -121,6 +145,9 @@ private fun RecapRowWanted(told: RecapNoticeTold) {
 internal interface RecapNoticeTold {
     /** C54: the row came into view, or the app came to the front with it showing (`recap_wanted`). */
     fun wanted() {}
+    /** C64: the row left the screen, or the app went to the background or the screen turned off
+     *  with it showing (`recap_unwanted`). */
+    fun unwanted() {}
     fun refresh(scope: org.medianexus.music.nexus.JournalScope)
     fun accept(scope: org.medianexus.music.nexus.JournalScope)
     fun later()
@@ -130,6 +157,7 @@ internal interface RecapNoticeTold {
 
 private class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus) : RecapNoticeTold {
     override fun wanted() = nexus.recapWanted()
+    override fun unwanted() = nexus.recapUnwanted()
     override fun refresh(scope: org.medianexus.music.nexus.JournalScope) = nexus.refreshRecap(scope)
     override fun accept(scope: org.medianexus.music.nexus.JournalScope) = nexus.acceptRecap(scope)
     override fun later() = nexus.recapLater()
@@ -257,6 +285,11 @@ internal fun HistorySetting(graph: Graph) {
         if (!deleting && deleteOpen != scope) deleteOpen = null
     }
 
+    // A delete's end is said here while this row is on screen; a toast otherwise (P80 N2).
+    DisposableEffect(nexus) {
+        val unwatch = nexus.listening.watched()
+        onDispose { unwatch() }
+    }
     val confirmation = remember(nexus) { Confirmations() }
     confirmation.Host()
     val currentMessage = message?.takeIf { it.scope == scope }
@@ -288,13 +321,18 @@ internal fun HistorySetting(graph: Graph) {
                 deleting = true
                 message = null
                 work.launch {
+                    // (Runs to its end even if this screen goes: AccountListening.delete.)
                     val outcome = nexus.listening.delete(deletion, password)
                     val now = nexus.appSession.value?.scope
                     when {
-                        outcome is ListeningResult.Done && now == outcome.value -> {
+                        // Done for this session: said under the row (at its new life, once
+                        // published), and the sheet closes.
+                        outcome is ListeningResult.Done -> {
                             message = HistoryMessage(outcome.value, StatsWords["deleted"])
                             deleteOpen = null
                         }
+                        // Said for the account signed out of, as a toast: its sheet closes.
+                        outcome is ListeningResult.Error && outcome.elsewhere -> deleteOpen = null
                         outcome is ListeningResult.Error && now != null && now == outcome.owner -> {
                             message = HistoryMessage(now, outcome.words)
                             deleteOpen = null
@@ -302,6 +340,12 @@ internal fun HistorySetting(graph: Graph) {
                         outcome is ListeningResult.Error && now == deletion -> {
                             val until = outcome.waitS?.let { android.os.SystemClock.elapsedRealtime() + it * 1_000 } ?: 0L
                             message = HistoryMessage(deletion, outcome.words, until)
+                        }
+                        // Not done or not known, for this session at another life or with its
+                        // check under way: never closed without words.
+                        outcome is ListeningResult.Error && now != null && now.sameSession(deletion) -> {
+                            message = HistoryMessage(now, outcome.words)
+                            deleteOpen = null
                         }
                         else -> deleteOpen = null
                     }

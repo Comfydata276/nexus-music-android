@@ -256,7 +256,8 @@ internal class NexusRecord(
 
     internal suspend fun checkedPost(scope: AppScope, request: FeaturePost, allowed: () -> Boolean): FeatureResult.Checked? =
         sharingPosts.withPermit {
-            if (allowed()) nexus.postFeature(scope, request, allowed, sharing = true) as? FeatureResult.Checked else null
+            // (Core gives the result as decided, P80 N1: sharing's own permit is checked here.)
+            if (allowed()) (nexus.postFeature(scope, request, allowed, sharing = true) as? FeatureResult.Checked)?.takeIf { allowed() } else null
         }
 
     internal fun answer(route: String, scope: AppScope, result: FeatureResult.Checked): JsonObject? {

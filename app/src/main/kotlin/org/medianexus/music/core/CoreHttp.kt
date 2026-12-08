@@ -850,7 +850,8 @@ internal object CoreHttp {
                     byteArrayOf(FINE, (result.status shr 8).toByte(), result.status.toByte()) + result.body.encodeToByteArray()
                 }
                 FeatureResult.Stopped, FeatureResult.HelloPending -> stopped
-                FeatureResult.Invalid, FeatureResult.Unreachable, FeatureResult.NotAvailable -> failed(NOT_MADE)
+                FeatureResult.Invalid, FeatureResult.Unreachable, FeatureResult.NotAvailable,
+                FeatureResult.Unsure, FeatureResult.NotYet, is FeatureResult.Done -> failed(NOT_MADE)
             }
         } catch (_: CancellationException) {
             stopped

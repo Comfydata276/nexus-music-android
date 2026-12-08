@@ -412,9 +412,16 @@ class Graph(
             sharingUse = { scope -> accounts.state.value?.sharingEnabled(scope) == true },
             sharingWaiting = { scope -> accounts.state.value?.sharingWaiting(scope) == true },
             sharingFetch = { fetch -> accounts.state.value?.fetchSharing(fetch) == true },
+            // P80 N2 (C61 L2): a done delete's account's history goes: in hand if that account is
+            // in hand (its folder carried over from before the backend or not), else from its own
+            // folder on disk; never what is in hand for another account.
             clearRecentlyPlayed = { owner ->
-                if (nexus?.appSession?.value?.scope?.sameSession(owner) == true) accounts.state.value?.clearRecentlyPlayed(owner)
+                val person = owner.person
+                if (person != null && session.eraseHistoryOf(person).await()) {
+                    accounts.state.value?.clearRecentlyPlayed(owner)
+                }
             },
+            sayListening = { words -> toasts.show(words) },
             noteLocal = { line -> diagnostics.note(line) },
             peerPauseChanged = { updates?.peerPauseChanged() },
             awake = android.os.SystemClock::uptimeMillis,

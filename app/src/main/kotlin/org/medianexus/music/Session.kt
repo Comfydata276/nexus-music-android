@@ -376,6 +376,26 @@ class Session(
         }
     }
 
+    /**
+     * P80 N2 (C61 L2): a delete for `person` was done. In this ordered step, so no sign-in moves
+     * under it: if `person` is in hand, nothing is touched here and the answer is true (the
+     * account in hand clears its own history, which knows its folder, carried over from before
+     * the backend or not). Otherwise that person's own folder loses its Recently played and its
+     * play log on disk (both already go at a sign-out; this makes sure of it), and another
+     * account in hand is never touched.
+     */
+    fun eraseHistoryOf(person: String) = inOrder {
+        val now = current.value as? SessionState.SignedIn
+        if (now?.person == person) return@inOrder true
+        val dirs = dirsFor(folders.of(person))
+        if (now?.account?.dirs?.data?.canonicalPath == dirs.data.canonicalPath) return@inOrder false
+        if (dirs.data.exists()) {
+            withContext(io) { org.medianexus.music.store.Fence.close(dirs.data, HISTORY_FILES) }
+            org.medianexus.music.store.PlayLog.forget(dirs.data, io)
+        }
+        false
+    }
+
     /** What is kept of the sign-in (for the tests, which stand in for the Nexus server's machine
      *  where it is not what they are about). */
     internal val keptForTests: NexusKept get() = kept
@@ -394,6 +414,9 @@ class Session(
 
         /** What a sign-out removes of an account's folder (downloads stay). */
         val SIGNED_OUT_FILES = listOf("queue.json", "queue-place.json", "history.json", "history.json.damaged")
+
+        /** An account's Recently played on disk. */
+        val HISTORY_FILES = listOf("history.json", "history.json.damaged")
     }
 }
 

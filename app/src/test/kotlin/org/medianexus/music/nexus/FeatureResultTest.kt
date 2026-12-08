@@ -13,4 +13,15 @@ class FeatureResultTest {
         assertSame(FeatureResult.Unreachable, FeatureResult.fromCore("unreachable", staged))
         assertSame(staged, FeatureResult.fromCore("checked", staged))
     }
+
+    /** P80: core's C61 results, each as core names it; `done` carries the life it found. */
+    @Test
+    fun coresDeleteResultsAreReadAsCoreGivesThem() {
+        val staged = FeatureResult.Checked(200, "{}")
+        assertSame(FeatureResult.Unsure, FeatureResult.fromCore(kotlinx.serialization.json.JsonPrimitive("unsure"), staged))
+        assertSame(FeatureResult.NotYet, FeatureResult.fromCore(kotlinx.serialization.json.JsonPrimitive("not_yet"), staged))
+        org.junit.Assert.assertEquals(FeatureResult.Done(7), FeatureResult.fromCore(
+            kotlinx.serialization.json.Json.parseToJsonElement("""{"done":{"life":7}}"""), staged))
+        assertSame(staged, FeatureResult.fromCore(kotlinx.serialization.json.JsonPrimitive("checked"), staged))
+    }
 }

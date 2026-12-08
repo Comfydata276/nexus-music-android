@@ -1,8 +1,11 @@
 package org.medianexus.music.nexus
 
 import java.security.SecureRandom
-import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.TimeZone
 import java.util.concurrent.ExecutorService
@@ -78,7 +81,10 @@ class Nexus internal constructor(
     private val sharingWaiting: (AppScope) -> Boolean = { false },
     private val sharingFetch: (SharingFetch) -> Boolean = { false },
     private val phoneLink: PhoneLink? = null,
+    /** P80 N2: a done delete's account's history goes (in hand, or from its folder on disk). */
     clearRecentlyPlayed: suspend (AppScope) -> Unit = {},
+    /** Words of a delete's end with no sheet there to show them (a toast). */
+    sayListening: (String) -> Unit = {},
     private val statsSignedIn: (AppScope) -> Unit = {},
     /** One-host mode's line (design D2 5.6): the app's switch, as the link carries it. */
     private val oneHostLine: Boolean = phoneLink?.oneHost == true,
@@ -179,11 +185,14 @@ class Nexus internal constructor(
     private var statsSignIn: AppScope? = null
     private val sharingState = MutableStateFlow<SharingSession?>(null)
     internal val sharingSession: StateFlow<SharingSession?> = sharingState
-    internal val listening = AccountListening(this, clearRecentlyPlayed)
+    internal val listening = AccountListening(this, clearRecentlyPlayed, sayListening)
     @Volatile private var liveApp: AppSession? = null
     private var failedLifeMove: AppScope? = null
     private val features = mutableMapOf<Long, FeatureFlight>()
-    private val featureResults = mutableMapOf<Long, String>()
+    private val featureResults = mutableMapOf<Long, JsonElement>()
+    /** A call's own limit, and the longer wait for a deed written (tests shorten them). */
+    internal var featureWithinMs = FEATURE_WITHIN_MS
+    internal var writtenGraceMs = WRITTEN_GRACE_MS
     private val featureNumbers = java.util.concurrent.atomic.AtomicLong()
     internal val requestsDoor = RequestsDoor()
     private val clock = liveUse?.let { SharingClock(elapsed) }
@@ -394,6 +403,8 @@ class Nexus internal constructor(
      * out, Offline or with nothing to ask); the app runs no timer or retry of its own.
      */
     internal fun recapWanted() = onWorker { if (machine != 0L) tellAccount(recordingEvent("recap_wanted", emptyLine)) }
+    /** C64: the recap row is out of view (core asks nothing more for it until it is in view). */
+    internal fun recapUnwanted() = onWorker { if (machine != 0L) tellAccount(recordingEvent("recap_unwanted", emptyLine)) }
 
     /**
      * The notice's Accept (C53). Core holds it for exactly this sign-in, account and life, at most
@@ -734,45 +745,93 @@ class Nexus internal constructor(
             postFeature(endpoint.scope, FeaturePost("/nexus/api/requests", body), endpoint::active)
         }
 
+    /**
+     * One app call through core (P80 N1, C61 L1/L2). **Only core completes it**: the result is
+     * core's `app_result`, delivered as decided (for the account it was decided for, whoever is
+     * signed in by then), and core is told `app_taken` once it is. The phone decides nothing:
+     * - Not handed to a machine (none, or the session not usable now): core never had it,
+     *   stopped.
+     * - At its own time limit the caller reads core: a deed written and not yet decided waits
+     *   for core's own limits ([WRITTEN_GRACE_MS]); else core is told `app_cancelled` and its
+     *   result is what the caller gets (a deed written: not known; else not reached or stopped).
+     * - The caller cancelled (its screen gone): core is told `app_cancelled`; core still settles
+     *   the call and its result is taken, for nobody.
+     * Nothing here waits on a lock across a call into core, the UI or the network, and no wait
+     * is unbounded: with the machine gone, stopped.
+     */
     internal suspend fun postFeature(
         scope: AppScope,
         post: FeaturePost,
         allowed: () -> Boolean = { true },
         sharing: Boolean = false,
-    ): FeatureResult =
-        withTimeoutOrNull(FEATURE_WITHIN_MS) {
-            suspendCancellableCoroutine { continuation ->
-                val request = featureNumbers.incrementAndGet()
-                continuation.invokeOnCancellation { onWorker { cancelFeature(request) } }
-                onWorker {
-                    if (!continuation.isActive) return@onWorker
-                    if (machine == 0L || !canUseFeature(scope) || !allowed()) {
-                        continuation.resume(FeatureResult.Stopped)
-                        return@onWorker
-                    }
-                    features[request] = FeatureFlight(scope, post.deletesHistory, sharing, continuation, allowed)
-                    tell(buildJsonObject {
-                        put("app_post", buildJsonObject {
-                            put("request", request)
-                            put("scope", scope.wire)
-                            put("path", post.path)
-                            put("body", post.body)
-                        })
-                    })
-                }
+    ): FeatureResult {
+        val request = featureNumbers.incrementAndGet()
+        val done = CompletableDeferred<FeatureResult>()
+        onWorker {
+            if (machine == 0L || !canUseFeature(scope) || !allowed()) {
+                done.complete(FeatureResult.Stopped)
+                return@onWorker
             }
-        } ?: FeatureResult.Unreachable
+            features[request] = FeatureFlight(scope, post.deletesHistory, sharing, done, allowed)
+            tell(buildJsonObject {
+                put("app_post", buildJsonObject {
+                    put("request", request)
+                    put("scope", scope.wire)
+                    put("path", post.path)
+                    put("body", post.body)
+                })
+            })
+        }
+        if (stopped.get()) done.complete(FeatureResult.Stopped)
+        try {
+            withTimeoutOrNull(featureWithinMs) { done.await() }?.let { return it }
+            // The caller's own limit decides nothing: a deed written is core's to end.
+            if (onWorkerAnswer { featureWaitsForCore(request) } == true) {
+                withTimeoutOrNull(writtenGraceMs) { done.await() }?.let { return it }
+            }
+            onWorker { giveUp(request) }
+            return withTimeoutOrNull(GIVEN_UP_MS) { done.await() } ?: FeatureResult.Stopped
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { onWorker { giveUp(request) } }
+            throw cancelled
+        }
+    }
 
     private fun canUseFeature(scope: AppScope): Boolean =
         !stopped.get() && !criticalKeepFailed && !offlineNow() && liveApp?.scope == scope &&
             liveApp?.offline == false && featureSession.value?.scope == scope
 
-    private fun cancelFeature(request: Long) {
-        val flight = features.remove(request) ?: return
-        featureResults.remove(request)
-        flight.ask?.let { inFlight[it]?.cancel() }
-        flight.continuation.resume(FeatureResult.Stopped)
+    /** The session core has signed in now (its life may have moved before it is published),
+     *  Offline or not. */
+    internal fun coreSession(): AppScope? = liveApp?.scope
+
+    /** On [worker]: core holds this call's deed as written and has given no result yet. */
+    private fun featureWaitsForCore(request: Long): Boolean {
+        if (request !in features || request in featureResults || machine == 0L) return false
+        val answer = safe { Core.nexusCall(buildJsonObject {
+            put("machine", machine)
+            put("call", buildJsonObject { put("app_call", buildJsonObject { put("request", request) }) })
+        }) } ?: return false
+        return (answer["written"] as? JsonPrimitive)?.booleanOrNull == true && answer["result"].let { it == null || it is JsonNull }
+    }
+
+    /** On [worker]: the caller stopped waiting. Core settles the call (`app_cancelled`) and its
+     *  result comes as any other; nothing is completed here. */
+    private fun giveUp(request: Long) {
+        val flight = features[request] ?: return
+        if (flight.givenUp) return
+        flight.givenUp = true
         tell(buildJsonObject { put("app_cancelled", buildJsonObject { put("request", request) }) })
+    }
+
+    /** Runs [step] on [worker] and gives its answer; null if the worker cannot (stopped). */
+    private suspend fun <T> onWorkerAnswer(step: () -> T): T? = withContext(Dispatchers.IO) {
+        if (stopped.get()) return@withContext null
+        try {
+            worker.submit<T> { if (stopped.get()) null else step() }.get(STOP_SECONDS * 5, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** Close retired calls before publishing app results or a new account. A call registered
@@ -806,23 +865,24 @@ class Nexus internal constructor(
             statsSignIn = null
             if (app?.verified == true && !app.offline && app.statsOverview) statsSignedIn(scope)
         }
+        // P80 N1 (C61 L1, L2): each result as core decided it, for the call's own account; its
+        // caller checks what it needs of who is signed in now. Published here, after the
+        // journal has made what this turn changed (a life moved is kept first).
         val results = featureResults.toMap()
         featureResults.clear()
         for ((request, result) in results) {
             val flight = features.remove(request) ?: continue
-            val same = app != null && app.scope.sameSession(flight.scope) &&
-                (app.scope == flight.scope || flight.deletesHistory)
-            val answer = if (!same || app?.offline != false || offlineNow() || !flight.allowed()) {
-                FeatureResult.Stopped
-            } else FeatureResult.fromCore(result, flight.answer)
-            if (answer is FeatureResult.Checked && answer.status == 200) {
-                answer.clock?.let { heardSharingClock(flight.scope, it) }
-            }
-            flight.continuation.resume(answer)
+            deliver(request, flight, FeatureResult.fromCore(result, flight.answer), app)
         }
-        // Core can retire flights when a different session or life becomes current.
-        val abandoned = features.filterValues { app?.scope != it.scope || app.offline }.keys.toList()
-        for (request in abandoned) cancelFeature(request)
+    }
+
+    /** Hands core's result to the caller and tells core it was taken (after this turn). */
+    private fun deliver(request: Long, flight: FeatureFlight, answer: FeatureResult, app: AppSession?) {
+        if (answer is FeatureResult.Checked && answer.status == 200 && app?.scope == flight.scope && !app.offline) {
+            answer.clock?.let { heardSharingClock(flight.scope, it) }
+        }
+        flight.done.complete(answer)
+        onWorker { if (machine != 0L) tell(buildJsonObject { put("app_taken", buildJsonObject { put("request", request) }) }) }
     }
 
     /**
@@ -843,12 +903,22 @@ class Nexus internal constructor(
                     liveCapability.value = false
                     featureSession.value = null
                     featureOwner.value = null
-                    features.values.forEach { it.continuation.resume(FeatureResult.Stopped) }
+                    val number = machine
+                    // P80 N1 (C61 L1): core gives every call still open its one result as it
+                    // stops (written: not known; else stopped); those are delivered as decided.
+                    // A call core never had (not yet handed over) is stopped.
+                    val decided = if (number == 0L) null else safe {
+                        Core.nexusCall(buildJsonObject { put("machine", number); put("call", buildJsonObject { put("stop", buildJsonObject {}) }) })
+                    }
+                    val given = (decided?.get("app_results") as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                        .mapNotNull { row -> (row["request"] as? JsonPrimitive)?.longOrNull?.let { it to row["result"] } }.toMap()
+                    for ((request, flight) in features) {
+                        val result = given[request] ?: featureResults[request]
+                        flight.done.complete(result?.let { FeatureResult.fromCore(it, flight.answer) } ?: FeatureResult.Stopped)
+                    }
                     features.clear()
                     featureResults.clear()
-                    val number = machine
                     if (number != 0L) {
-                        quiet { Core.nexusCall(buildJsonObject { put("machine", number); put("call", buildJsonObject { put("stop", buildJsonObject {}) }) }) }
                         quiet { Core.nexusCall(buildJsonObject { put("machine", number); put("close", true) }) }
                         machine = 0L
                     }
@@ -1018,7 +1088,7 @@ class Nexus internal constructor(
             if (offline != toldOffline) tellOffline(offline)
             if (offline) return@submit null
             val feature = if (request == null) null else features[request] ?: return@submit null
-            if (feature != null && (!feature.continuation.isActive || !feature.allowed() || !canUseFeature(feature.scope))) return@submit null
+            if (feature != null && (feature.givenUp || !feature.allowed() || !canUseFeature(feature.scope))) return@submit null
             PreparedHttpWrite(machine, feature)
         }.get()
     } catch (_: Exception) {
@@ -1029,7 +1099,7 @@ class Nexus internal constructor(
     private fun mayWriteHttp(prepared: PreparedHttpWrite, id: JsonPrimitive): Boolean {
         if (machine != prepared.machine || stopped.get() || criticalKeepFailed || offlineNow()) return false
         val feature = prepared.feature
-        if (feature != null && (!feature.continuation.isActive || !feature.allowed() ||
+        if (feature != null && (feature.givenUp || !feature.allowed() ||
             featureSession.value?.scope != feature.scope)) return false
         val check = buildJsonObject {
             put("waits_for", buildJsonObject { put("ask", id); put("at_ms", elapsed()) })
@@ -1210,8 +1280,12 @@ class Nexus internal constructor(
                 "ask" -> (value as? JsonObject)?.let(::send)
                 "app_result" -> (value as? JsonObject)?.let {
                     val request = (it["request"] as? JsonPrimitive)?.longOrNull
-                    val result = (it["result"] as? JsonPrimitive)?.contentOrNull
-                    if (request != null && result != null && request in features) featureResults[request] = result
+                    val result = it["result"]
+                    if (request != null && result != null && result !is JsonNull) {
+                        if (request in features) featureResults[request] = result
+                        // (A call this phone no longer holds: taken, so core can forget it.)
+                        else onWorker { if (machine != 0L) tell(buildJsonObject { put("app_taken", buildJsonObject { put("request", request) }) }) }
+                    }
                 }
             }
         }
@@ -1309,15 +1383,12 @@ class Nexus internal constructor(
         }
     }
 
+    /** P80 N1 (C61 L1): whatever came of a call's ask goes to core, which alone decides the
+     *  call's result (a dropped ask: core holds it again, or settles it). */
     private fun featureAnswered(request: Long, event: JsonElement, sample: SharingClock.Sample?) {
-        if (event is JsonObject && "ask_cancelled" in event) {
+        val flight = features[request]
+        if (flight == null || event is JsonObject && "ask_cancelled" in event) {
             tell(event)
-            cancelFeature(request)
-            return
-        }
-        val flight = features[request] ?: return
-        if (!flight.continuation.isActive || !flight.allowed() || !canUseFeature(flight.scope)) {
-            cancelFeature(request)
             return
         }
         val answered = (event as? JsonObject)?.get("answered") as? JsonObject
@@ -1487,6 +1558,13 @@ class Nexus internal constructor(
         const val STOP_SECONDS = 2L
 
         private const val FEATURE_WITHIN_MS = 57_000L
+        /** C61 (K2): how much longer a call whose deed was written is waited for, past the 57 s:
+         *  core's own limits end it well inside this (a parked answer's check, 18 s; a
+         *  reconciliation, 10 s from its first read, which may wait 17 s for a check). */
+        private const val WRITTEN_GRACE_MS = 60_000L
+        /** After telling core a caller gave up, its result comes in that same turn; this only
+         *  bounds a worker that can no longer run (stopped). */
+        private const val GIVEN_UP_MS = 10_000L
 
         const val CONNECT_SECONDS = 8L
         const val READ_SECONDS = 10L

@@ -1,6 +1,7 @@
 package org.medianexus.music.nexus
 
-import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -82,6 +83,15 @@ internal sealed interface FeatureResult {
     data object Unreachable : FeatureResult
     data object HelloPending : FeatureResult
     data object NotAvailable : FeatureResult
+    /** C61: a deed that changes data for good (a delete) was written, its answer could not be
+     *  read or never came, and nothing core could read since settled it: not known. */
+    data object Unsure : FeatureResult
+    /** C61 (K6): a written delete whose answer was lost, that core's reads found done: the
+     *  account's history life is now [life]. */
+    data class Done(val life: Long) : FeatureResult
+    /** C61 (K6): a written delete whose answer was lost, and core's reads up to its limit still
+     *  showed the history: said as what was seen. */
+    data object NotYet : FeatureResult
 
     companion object {
         fun fromCore(result: String, staged: Checked?): FeatureResult = when (result) {
@@ -90,21 +100,37 @@ internal sealed interface FeatureResult {
             "invalid" -> Invalid
             "hello_pending" -> HelloPending
             "not_available" -> NotAvailable
+            "unsure" -> Unsure
+            "not_yet" -> NotYet
+            else -> Stopped
+        }
+
+        /** Core's `AppResult` as its JSON gives it: a name, or `{"done":{"life":N}}`. */
+        fun fromCore(result: JsonElement, staged: Checked?): FeatureResult = when (result) {
+            is JsonPrimitive -> result.contentOrNull?.let { fromCore(it, staged) } ?: Stopped
+            is JsonObject -> ((result["done"] as? JsonObject)?.get("life") as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+                ?.let(::Done) ?: Stopped
             else -> Stopped
         }
     }
 }
 
-/** Staging belongs to the driver thread. The send grant also checks the caller's cancellation. */
+/**
+ * One app call, from its `app_post` until core's result for it is delivered (P80 N1, C61 L1/L2):
+ * only core completes it (`app_result`), and the phone tells core when it took that result
+ * (`app_taken`). Staging belongs to the driver thread. [givenUp]: the caller stopped waiting
+ * (core was told `app_cancelled`); nothing more is written for it.
+ */
 internal class FeatureFlight(
     val scope: AppScope,
     val deletesHistory: Boolean,
     val sharing: Boolean,
-    val continuation: CancellableContinuation<FeatureResult>,
+    val done: CompletableDeferred<FeatureResult>,
     val allowed: () -> Boolean,
 ) {
     var ask: JsonPrimitive? = null
     var answer: FeatureResult.Checked? = null
+    @Volatile var givenUp: Boolean = false
 }
 
 /** A Rust Requests operation keeps this endpoint for its entire lifetime. */

@@ -222,6 +222,39 @@ fn recap_row_shown(row: Option<RecapRow>, parsed: &mut serde_json::Value) {
     }
 }
 
+/// P80 (C61 L1, L2): which of the calls that core's JSON answers without a call's result this
+/// envelope is. Only the envelope's outer key is read (the rest is skipped unread, so nothing
+/// private is kept).
+#[derive(Deserialize, Default)]
+struct Peek {
+    #[serde(default)]
+    stop: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    app_call: Option<AppCallPeek>,
+}
+
+#[derive(Deserialize)]
+struct AppCallPeek {
+    request: u64,
+}
+
+/// P80 (C61 L1, L2): what core decided of app calls, beside the answer that does not carry it,
+/// so the phone completes nothing itself:
+/// - `{"app_call":{"request":N}}`: core's `waiting` and `written`, and `result`, the one result
+///   core gave that call and the phone has not yet said it took (`null` if none yet);
+/// - `{"stop":{}}`: `app_results`, every result core gave and the phone has not taken; on a
+///   stop core gives one to every call still open (written: not known; else stopped).
+fn app_results_beside(client: &Client, peek: &Peek, parsed: &mut serde_json::Value) {
+    if let Some(call) = &peek.app_call {
+        parsed["result"] = serde_json::to_value(client.app_call_result(call.request)).unwrap_or(serde_json::Value::Null);
+    }
+    if peek.stop.is_some() {
+        parsed["app_results"] = client.app_results().into_iter()
+            .map(|(request, result)| serde_json::json!({"request": request, "result": result}))
+            .collect::<Vec<_>>().into();
+    }
+}
+
 /// One call to the machine of that number, through `Client::call_json`: its answer as the core
 /// wrote it (`{"generation":N,"do":[…]}`, or `{"error":"input"}`).
 #[unsafe(no_mangle)]
@@ -236,6 +269,8 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let call = given.call.ok_or(REFUSED)?;
         let answer = machine.client.call_json(call.get().as_bytes());
         let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
+        let peek = serde_json::from_str::<Peek>(call.get()).unwrap_or_default();
+        app_results_beside(&machine.client, &peek, &mut parsed);
         parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
         parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
         recap_row_shown(machine.client.recap_status().map(|status| status.row), &mut parsed);
@@ -411,6 +446,41 @@ impl FeatureScope {
 #[cfg(test)]
 mod connect_tests {
     use super::*;
+
+    fn given() -> serde_json::Value {
+        serde_json::json!({"now_ms": 1_000_000, "local_offset_minutes": 0, "random": "00".repeat(32)})
+    }
+
+    fn call(client: &mut Client, envelope: serde_json::Value) -> serde_json::Value {
+        let text = serde_json::to_string(&envelope).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_slice(&client.call_json(text.as_bytes())).unwrap();
+        app_results_beside(client, &serde_json::from_str::<Peek>(&text).unwrap_or_default(), &mut parsed);
+        parsed
+    }
+
+    /// P80 N1: a call core gives a result to is told with that result, and after the stop the
+    /// results not yet taken are there to deliver; once taken, core forgets it. Nothing here
+    /// decides a result: each is core's.
+    #[test]
+    fn an_app_calls_result_and_the_results_at_a_stop_are_cores() {
+        let mut client = Client::default();
+        let scope = serde_json::json!({"backend": "07".repeat(16), "account": 21, "restore": 1, "life": 1, "session": 9, "generation": 0});
+        let posted = call(&mut client, serde_json::json!({"happened": {"event": {"app_post": {
+            "request": 5, "scope": scope, "path": "/nexus/api/events/stats", "body": "{}"}}, "given": given()}}));
+        let results: Vec<_> = posted["do"].as_array().into_iter().flatten().filter_map(|thing| thing.get("app_result")).collect();
+        assert_eq!(results.len(), 1, "core answers a call it cannot take at once: {posted}");
+        let asked = call(&mut client, serde_json::json!({"app_call": {"request": 5}}));
+        assert_eq!(asked["result"], results[0]["result"], "the one result core gave, read back: {asked}");
+        assert_eq!(asked["waiting"], false);
+        let stopped = call(&mut client, serde_json::json!({"stop": {}}));
+        assert_eq!(stopped["app_results"], serde_json::json!([{"request": 5, "result": results[0]["result"]}]));
+        call(&mut client, serde_json::json!({"happened": {"event": {"app_taken": {"request": 5}}, "given": given()}}));
+        assert_eq!(call(&mut client, serde_json::json!({"app_call": {"request": 5}}))["result"], serde_json::Value::Null, "taken: forgotten");
+        assert_eq!(call(&mut client, serde_json::json!({"stop": {}}))["app_results"], serde_json::json!([]));
+        // Any other envelope carries neither.
+        let other = call(&mut client, serde_json::json!({"happened": {"event": {"wake": {}}, "given": given()}}));
+        assert!(other.get("app_results").is_none() && other.get("result").is_none());
+    }
 
     /// P40 item 2: what Connect shows comes from core's own function, words included.
     #[test]

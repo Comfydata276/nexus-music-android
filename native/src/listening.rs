@@ -61,6 +61,59 @@ enum Step {
     Grant { delete: Delete, password: String },
     Spend { delete: Delete, answer: Answer },
     Confirm { delete: Delete, answer: Answer },
+    /// P80 (C61 K7, L2): what the phone says of a delete's end, and whether that account's
+    /// history goes. `signed_in`: the session the delete was made under is still signed in
+    /// (core's own session, Offline or not).
+    Shown { outcome: Outcome, signed_in: bool },
+}
+
+/// How a delete ended, as core gave it (the phone decides none of it).
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Outcome {
+    /// Done: the server's confirmation read, or core's reconciliation found the life moved.
+    Done,
+    /// Core's reads up to its limit still showed the history (`AppResult::NotYet`).
+    NotYet,
+    /// Written, and nothing core could read settled it (`AppResult::Unsure`).
+    Unsure,
+    /// Never written: the server could not be reached (`AppResult::Unreachable`).
+    Unreachable,
+    /// Not done, in these words (a refusal, a wrong password, the session gone).
+    NotDone { words: String },
+}
+
+/// What the phone shows of a delete's end (as Windows' `listening::shown`).
+#[derive(Debug, PartialEq, Eq)]
+enum Shown {
+    /// Done for the session still signed in: its history goes, the sheet closes, "deleted".
+    Deleted,
+    /// The account it was made for was signed out of since (or another is in): said as a toast
+    /// for that account; `clear`: it was done, and that account's own history on disk goes.
+    SignedOut { words: &'static str, clear: bool },
+    /// Not done, or not known: said on the sheet (a toast if it was closed meanwhile).
+    Words(String),
+}
+
+fn shown(outcome: Outcome, signed_in: bool) -> Shown {
+    match (outcome, signed_in) {
+        (Outcome::Done, true) => Shown::Deleted,
+        (Outcome::Done, false) => Shown::SignedOut { words: stats::DELETED_SIGNED_OUT, clear: true },
+        (Outcome::NotYet | Outcome::Unsure, false) => Shown::SignedOut { words: stats::DELETE_SIGNED_OUT_UNCONFIRMED, clear: false },
+        (_, false) => Shown::SignedOut { words: stats::NOT_DELETED_SIGNED_OUT, clear: false },
+        (Outcome::NotYet, true) => Shown::Words(stats::NOT_DELETED_YET.into()),
+        (Outcome::Unsure, true) => Shown::Words(stats::DELETE_UNCONFIRMED.into()),
+        (Outcome::Unreachable, true) => Shown::Words(stats::NOT_DELETED_UNREACHABLE.into()),
+        (Outcome::NotDone { words }, true) => Shown::Words(words),
+    }
+}
+
+fn shown_json(shown: Shown) -> Value {
+    match shown {
+        Shown::Deleted => json!({"shown": "deleted", "words": stats::DELETED, "clear": true}),
+        Shown::SignedOut { words, clear } => json!({"shown": "signed_out", "words": words, "clear": clear}),
+        Shown::Words(words) => json!({"shown": "words", "words": words, "clear": false}),
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,6 +249,7 @@ fn step(Input { scope, step }: Input) -> Result<Value, HistoryDeleteError> {
             let life = delete.plan(&scope)?.confirmed_life(answer.status, answer.body.as_bytes())?;
             Ok(json!({"life": life}))
         }
+        Step::Shown { outcome, signed_in } => Ok(shown_json(shown(outcome, signed_in))),
     }
 }
 
@@ -222,5 +276,50 @@ mod tests {
         let legacy = refusal(HistoryDeleteError::Refused(Refusal::Busy { retry_after_seconds: Some(wait) }));
         assert_eq!(legacy["error"], account_words::busy(2));
         assert_eq!(legacy["wait_s"], 2);
+    }
+
+    /// P80 N2 (C61 K7, L2): a delete's end is said for the account it was made for. Done with the
+    /// session still in (Offline since or not): deleted, its history cleared. Signed out since:
+    /// a toast for that account, never the next one's sheet; its history on disk goes only if
+    /// it was done. Not known is never said as done or not done; one never written says nothing
+    /// was deleted.
+    #[test]
+    fn a_delete_end_is_said_for_the_account_it_was_made_for() {
+        assert_eq!(shown(Outcome::Done, true), Shown::Deleted);
+        assert_eq!(shown(Outcome::Done, false), Shown::SignedOut { words: stats::DELETED_SIGNED_OUT, clear: true });
+        for unknown in [Outcome::NotYet, Outcome::Unsure] {
+            assert_eq!(shown(unknown, false), Shown::SignedOut { words: stats::DELETE_SIGNED_OUT_UNCONFIRMED, clear: false });
+        }
+        for not_done in [Outcome::Unreachable, Outcome::NotDone { words: "x".into() }] {
+            assert_eq!(shown(not_done, false), Shown::SignedOut { words: stats::NOT_DELETED_SIGNED_OUT, clear: false });
+        }
+        assert_eq!(shown(Outcome::NotYet, true), Shown::Words(stats::NOT_DELETED_YET.into()));
+        assert_eq!(shown(Outcome::Unsure, true), Shown::Words(stats::DELETE_UNCONFIRMED.into()));
+        assert_eq!(shown(Outcome::Unreachable, true), Shown::Words(stats::NOT_DELETED_UNREACHABLE.into()));
+        assert_eq!(shown(Outcome::NotDone { words: "That password didn't match. Try again.".into() }, true),
+            Shown::Words("That password didn't match. Try again.".into()));
+        assert!(!stats::DELETE_SIGNED_OUT_UNCONFIRMED.contains("Your listening history"), "never said as the next account's");
+        assert!(stats::NOT_DELETED_UNREACHABLE.contains("nothing was deleted"));
+        assert!(!stats::DELETE_UNCONFIRMED.contains("nothing was deleted") && stats::DELETE_UNCONFIRMED.contains("couldn't confirm whether"));
+    }
+
+    /// The same, through the JSON step Kotlin calls: only `deleted` and a done `signed_out` clear.
+    #[test]
+    fn the_shown_step_reads_cores_outcome_and_says_whether_to_clear() {
+        let scope = json!({"backend": "07".repeat(16), "account": 21, "restore": 1, "life": 1});
+        let ask = |outcome: Value, signed_in: bool| {
+            let input: Input = serde_json::from_value(json!({"scope": scope, "step": "shown", "outcome": outcome, "signed_in": signed_in})).unwrap();
+            step(input).unwrap()
+        };
+        let done = ask(json!({"kind": "done"}), true);
+        assert_eq!((done["shown"].as_str(), done["words"].as_str(), done["clear"].as_bool()), (Some("deleted"), Some(stats::DELETED), Some(true)));
+        let gone = ask(json!({"kind": "done"}), false);
+        assert_eq!((gone["shown"].as_str(), gone["clear"].as_bool()), (Some("signed_out"), Some(true)));
+        for kind in ["not_yet", "unsure", "unreachable"] {
+            let said = ask(json!({"kind": kind}), true);
+            assert_eq!((said["shown"].as_str(), said["clear"].as_bool()), (Some("words"), Some(false)), "{kind}");
+        }
+        let refused = ask(json!({"kind": "not_done", "words": "Busy."}), true);
+        assert_eq!(refused["words"], "Busy.");
     }
 }
