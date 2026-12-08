@@ -53,6 +53,8 @@ fun Slider(
     val move by rememberUpdatedState(onMove)
     val release by rememberUpdatedState(onRelease)
     val cancel by rememberUpdatedState(onCancel)
+    val takes by rememberUpdatedState(takesPress)
+    val press = remember { BarPress() }
 
     val shown = if (dragging) dragValue else value.coerceIn(0f, 1f)
     val knob by animateDpAsState(if (dragging) 16.dp else 12.dp, label = "knob")
@@ -73,35 +75,45 @@ fun Slider(
                 }
             }
             .then(
-                if (!enabled || !takesPress) Modifier else Modifier
+                // (P79b: kept while the bar takes no press, `takesPress` read as each press starts:
+                // a drag under way when that window opens goes on, and is let go as any other.)
+                if (!enabled) Modifier else Modifier
                     .pointerInput(Unit) {
-                        detectTapGestures { offset -> release(at(offset.x, size.width)) }
+                        detectTapGestures { offset -> if (takes) release(at(offset.x, size.width)) }
                     }
                     .pointerInput(Unit) {
                         try {
                             detectHorizontalDragGestures(
                                 onDragStart = { offset ->
-                                    dragging = true
-                                    dragValue = at(offset.x, size.width)
-                                    move(dragValue)
+                                    if (press.start(takes)) {
+                                        dragging = true
+                                        dragValue = at(offset.x, size.width)
+                                        move(dragValue)
+                                    }
                                 },
                                 onDragEnd = {
-                                    dragging = false
-                                    release(dragValue)
+                                    if (press.end()) {
+                                        dragging = false
+                                        release(dragValue)
+                                    }
                                 },
                                 onDragCancel = {
-                                    dragging = false
-                                    cancel()
+                                    if (press.end()) {
+                                        dragging = false
+                                        cancel()
+                                    }
                                 },
                             ) { change, _ ->
-                                change.consume()
-                                dragValue = at(change.position.x, size.width)
-                                move(dragValue)
+                                if (press.dragging) {
+                                    change.consume()
+                                    dragValue = at(change.position.x, size.width)
+                                    move(dragValue)
+                                }
                             }
                         } finally {
                             // The gesture's own work was stopped part-way (the bar left the
                             // screen, or was switched off).
-                            if (dragging) {
+                            if (press.end()) {
                                 dragging = false
                                 cancel()
                             }
@@ -119,4 +131,27 @@ fun Slider(
             drawCircle(Color.White, r, Offset((size.width * shown).coerceIn(r, size.width - r), middle))
         }
     }
+}
+
+/**
+ * P79b: whether a press on a [Slider] is taken, decided as the finger starts: in the window where
+ * the bar takes no press (`takesPress` false: P74 R9, the window before a followed player's next
+ * Full) no drag starts, but a drag that started before the window opened is kept, and its let-go
+ * goes on like any other (core judges it, and says so if it refuses it). Before, the window took
+ * the bar's gesture away mid-drag: the drag was thrown away with nothing sent and nothing said,
+ * when someone at the PC sought in the same moment (the walk on b33ad102).
+ */
+internal class BarPress {
+    /** A drag under way that was taken as it started. */
+    var dragging = false
+        private set
+
+    /** A finger starts a drag: taken only while the bar takes a press. */
+    fun start(takesPress: Boolean): Boolean {
+        dragging = takesPress
+        return dragging
+    }
+
+    /** The drag ends (let go, or cancelled): true for one that was taken, whatever the bar takes now. */
+    fun end(): Boolean = dragging.also { dragging = false }
 }
