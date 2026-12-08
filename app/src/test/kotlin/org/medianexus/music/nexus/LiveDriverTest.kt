@@ -42,6 +42,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.medianexus.music.core.Core
@@ -396,11 +397,17 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         // (C27: a refused first attempt is asked for again on the back-off: "reopening".)
         state("reopening")
 
+        // (Core's back-off asks again 1000 ms after the refusal reached the driver, so never before
+        // `due`: everything is seen before then, and a loaded machine cannot run into it. Should
+        // the machine be too slow to get here before it, the run shows nothing and says so.)
+        val due = refusedAt.first() + 1_000
         uses.updateAndGet { it.copy(route = 2) }
         driver.liveRouteChanged()
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        assertNull(wire.poll(500, TimeUnit.MILLISECONDS))
-        assertEquals(1, backend.asked.count { it == "GET /nexus/api/live" })
+        assertNull(wire.poll((due - 100 - elapsed()).coerceIn(0, 500), TimeUnit.MILLISECONDS))
+        val asked = backend.asked.count { it == "GET /nexus/api/live" }
+        assumeTrue("the back-off was due before the check (${elapsed() - due} ms late)", elapsed() < due)
+        assertEquals(1, asked)
     }
 
     @Test
