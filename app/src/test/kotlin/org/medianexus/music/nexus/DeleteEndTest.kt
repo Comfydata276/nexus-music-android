@@ -1,6 +1,7 @@
 package org.medianexus.music.nexus
 
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -42,7 +43,7 @@ class DeleteEndTest {
 
     /** One delete: the stats and the grant answered; the delete's own call ends in `spend`
      *  (core's result); `grant` in place of the grant's when given. `signedIn`: core still has
-     *  the session it was made under. `watched`: Settings' row is on screen. */
+     *  the session it was made under. `watched`: the sheet that started it is still there. */
     private fun delete(
         spend: FeatureResult, signedIn: Boolean = true, watched: Boolean = true, grant: FeatureResult? = null,
     ): Run {
@@ -63,9 +64,8 @@ class DeleteEndTest {
             coreScope = { scope.takeIf { signedIn } },
             say = { said += it },
         )
-        val unwatch = if (watched) listening.watched() else null
-        val result = runBlocking { listening.delete(scope, SignInTest.PASSWORD) }
-        unwatch?.invoke()
+        val receiver = AccountListening.Receiver().takeIf { watched }
+        val result = runBlocking { listening.delete(scope, SignInTest.PASSWORD, receiver) }
         return Run(result, cleared, said, deletes)
     }
 
@@ -136,5 +136,53 @@ class DeleteEndTest {
         val unsure = delete(FeatureResult.Unsure, watched = false)
         assertTrue(unsure.said.single().contains("couldn't confirm"))
         assertTrue(delete(FeatureResult.Unsure, watched = true).said.isEmpty())
+    }
+
+    /**
+     * P80 closing round (C2): the activity recreated while a delete is out (a font size changed
+     * in Android's settings): the sheet that started it goes and a new Settings screen comes,
+     * which did not start it. The end is offered exactly once, as a toast; the new screen does
+     * not silence it. With nothing recreated, the sheet says it and no toast is offered.
+     */
+    @Test
+    fun aDeleteWhoseScreenWasMadeAnewIsSaidOnceAsAToast() {
+        for (recreated in listOf(true, false)) {
+            val said = CopyOnWriteArrayList<String>()
+            val answer = kotlinx.coroutines.CompletableDeferred<FeatureResult>()
+            val asked = java.util.concurrent.CountDownLatch(1)
+            val listening = AccountListening(
+                currentScope = { scope },
+                post = { _, request ->
+                    when (request.path) {
+                        "/nexus/api/events/stats" -> checked("stats")
+                        "/nexus/api/grant" -> checked("granted")
+                        "/nexus/api/delete-listening-data" -> { asked.countDown(); answer.await() }
+                        else -> error("unexpected ${request.path}")
+                    }
+                },
+                clearHistory = {},
+                coreScope = { scope },
+                say = { said += it },
+            )
+            val first = AccountListening.Receiver()
+            @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+            val out = kotlinx.coroutines.GlobalScope.async(kotlinx.coroutines.Dispatchers.Default) {
+                listening.delete(scope, SignInTest.PASSWORD, first)
+            }
+            assertTrue(asked.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            val second = if (recreated) {
+                first.gone()
+                AccountListening.Receiver()
+            } else null
+            answer.complete(FeatureResult.Done(2))
+            val result = runBlocking { out.await() }
+            assertEquals(ListeningResult.Done(atLife(2)), result)
+            if (recreated) {
+                assertEquals("offered once, as a toast", listOf(StatsWords["deleted"]), said.toList())
+                assertTrue(second!!.alive)
+            } else {
+                assertTrue("the sheet says it", said.isEmpty())
+            }
+        }
     }
 }

@@ -7,6 +7,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ToastsTest {
+    /**
+     * P80 closing round (C3): a delete's end said for the account just signed out of stays when
+     * the account changes before it is painted, and is painted then; the old account's other
+     * toasts go, as before.
+     */
+    @Test
+    fun aToastKeptAcrossAccountsIsPaintedAfterTheAccountChanges() {
+        var account: String? = "wren"
+        val toasts = Toasts(account = { account })
+        toasts.show("Old account's notice")
+        toasts.show("The listening history of the account you signed out of was deleted.", acrossAccounts = true)
+        account = null
+        toasts.accountChanged()
+        val activity = Any()
+        toasts.open(activity, modal = false)
+        val shown = checkNotNull(toasts.presentation.value) { "the delete's end was thrown away with the account" }
+        assertEquals("The listening history of the account you signed out of was deleted.", shown.toast.text)
+        assertTrue(toasts.painted(shown))
+        assertTrue(toasts.finish(shown))
+        assertNull(toasts.presentation.value)
+    }
+
     @Test
     fun theSameNoticeGetsAFullPresentationWhenItsWindowCloses() {
         var recorded = 0

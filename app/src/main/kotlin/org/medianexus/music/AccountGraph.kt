@@ -567,16 +567,24 @@ class AccountGraph(
         }
     }
 
-    internal suspend fun clearRecentlyPlayed(now: org.medianexus.music.nexus.AppScope) {
-        if (closed || now.person != account.nexusPerson) return
+    /** A done delete's history cleared here; false if it could not be (P80 closing round C1:
+     *  said on its own). Not this account's, or closed: nothing to clear here. */
+    internal suspend fun clearRecentlyPlayed(now: org.medianexus.music.nexus.AppScope): Boolean {
+        if (closed || now.person != account.nexusPerson) return true
+        eraseFailed = false
         if (BuildConfig.NEXUS_LIVE && recentSync != null) recentSync.scopeChanged(now, confirmed = true)
-        else eraseLocalHistory()
+        else if (!eraseLocalHistory()) return false
+        return !eraseFailed
     }
+
+    /** Whether the last erase of the local history files failed (the live path erases through
+     *  its life label, which asks for it only when the life moved). */
+    @Volatile private var eraseFailed = false
 
     private suspend fun eraseLocalHistory(): Boolean {
         val history = recentlyPlayed.erase()
         val log = playLog.erase()
-        return history && log
+        return (history && log).also { if (!it) eraseFailed = true }
     }
 
     private fun watchSharing() {

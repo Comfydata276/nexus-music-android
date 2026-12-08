@@ -58,6 +58,8 @@ internal object StatsWords {
     val groups get() = labels("groups")
     val all get() = text.getValue("all").jsonPrimitive.content.toInt()
     fun empty(period: Int) = labels("empty")[period.coerceIn(0, all + 1)]
+    /** P80 closing round (C1): a done delete whose history this phone could not remove. */
+    const val PHONE_NOT_CLEARED = "This phone couldn't remove its own copy of your listening history. Restart the app to try again."
 }
 
 /** The core computes calendar dates. Android resolves their local midnight with the phone's
@@ -116,13 +118,16 @@ internal class AccountListening(
     constructor(nexus: Nexus, clearHistory: suspend (AppScope) -> Unit, say: (String) -> Unit) :
         this({ nexus.appSession.value?.scope }, { scope, request -> nexus.postFeature(scope, request) }, clearHistory, nexus::coreSession, say)
 
-    /** Settings' history row is on screen (a delete's end is said there, not as a toast). */
-    private val watching = java.util.concurrent.atomic.AtomicInteger()
+    /**
+     * P80 closing round (C2): the sheet that started one delete, while it lives. The end of that
+     * delete is said by it, or else by a toast: a screen made anew (the activity recreated) did
+     * not start it and is never its receiver.
+     */
+    class Receiver {
+        @Volatile var alive = true
+            private set
 
-    fun watched(): () -> Unit {
-        watching.incrementAndGet()
-        val once = java.util.concurrent.atomic.AtomicBoolean()
-        return { if (once.compareAndSet(false, true)) watching.decrementAndGet() }
+        fun gone() { alive = false }
     }
 
     data class Page(
@@ -205,10 +210,11 @@ internal class AccountListening(
      * - done, signed out since: said for that account as a toast; its history on disk goes;
      * - not known, or nothing deleted: said so, on the sheet (a toast if none is there).
      */
-    suspend fun delete(scope: AppScope, password: String): ListeningResult<AppScope> = withContext(NonCancellable) {
+    suspend fun delete(scope: AppScope, password: String, receiver: Receiver? = null): ListeningResult<AppScope> = withContext(NonCancellable) {
         val result = inBackground { deleteSaid(scope, password) }
-        if (watching.get() == 0 && result is ListeningResult.Error && !result.elsewhere) say(result.words)
-        if (watching.get() == 0 && result is ListeningResult.Done) say(StatsWords["deleted"])
+        val heard = receiver?.alive == true
+        if (!heard && result is ListeningResult.Error && !result.elsewhere) say(result.words)
+        if (!heard && result is ListeningResult.Done) say(StatsWords["deleted"])
         result
     }
 

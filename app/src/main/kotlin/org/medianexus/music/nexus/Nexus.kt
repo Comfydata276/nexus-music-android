@@ -1038,7 +1038,7 @@ class Nexus internal constructor(
     private fun drain() {
         while (awaiting == null && ready.isNotEmpty()) {
             val batch = ready.removeFirst()
-            if (!criticalKeepFailed || batch.signOut) doAll(batch)
+            if (!criticalKeepFailed || batch.signOut) doAll(batch) else stageResults(batch.items)
         }
         if (awaiting == null) {
             publishFeatures()
@@ -1190,14 +1190,17 @@ class Nexus internal constructor(
                 "forget" -> (value is JsonPrimitive && value.contentOrNull == "saved") || (value is JsonObject && (value["note"] is JsonObject || value["unreadable_note"] is JsonObject))
                 else -> false
             }
-            if (inFile) dirty = true else if (!flush()) return
+            if (inFile) dirty = true else if (!flush()) return stageResults(does.subList(index, does.size))
             when (kind) {
                 "keep" -> {
                     val (part, kept) = (value as? JsonObject)?.entries?.singleOrNull() ?: continue
                     when (part) {
                         "device_secret" -> {
                             val provisional = batch.atStart && savedCouldNotOpen
-                            if (!provisional && !this.kept.keepDeviceSecret(kept)) return keepFailed("the device key")
+                            if (!provisional && !this.kept.keepDeviceSecret(kept)) {
+                                keepFailed("the device key")
+                                return stageResults(does.subList(index + 1, does.size))
+                            }
                         }
                         "saved" -> (kept as? JsonObject)?.let {
                             parts = parts.withSaved(it)
@@ -1278,18 +1281,30 @@ class Nexus internal constructor(
                     if (journal(change, batch.copy(items = does.subList(index + 1, does.size)))) return
                 }
                 "ask" -> (value as? JsonObject)?.let(::send)
-                "app_result" -> (value as? JsonObject)?.let {
-                    val request = (it["request"] as? JsonPrimitive)?.longOrNull
-                    val result = it["result"]
-                    if (request != null && result != null && result !is JsonNull) {
-                        if (request in features) featureResults[request] = result
-                        // (A call this phone no longer holds: taken, so core can forget it.)
-                        else onWorker { if (machine != 0L) tell(buildJsonObject { put("app_taken", buildJsonObject { put("request", request) }) }) }
-                    }
-                }
+                "app_result" -> (value as? JsonObject)?.let(::stageResult)
             }
         }
         if (flush()) batch.line?.let { live?.apply(it) }
+    }
+
+    private fun stageResult(given: JsonObject) {
+        val request = (given["request"] as? JsonPrimitive)?.longOrNull
+        val result = given["result"]
+        if (request != null && result != null && result !is JsonNull) {
+            if (request in features) featureResults[request] = result
+            // (A call this phone no longer holds: taken, so core can forget it.)
+            else onWorker { if (machine != 0L) tell(buildJsonObject { put("app_taken", buildJsonObject { put("request", request) }) }) }
+        }
+    }
+
+    /**
+     * P80 closing round (C1): a batch cut short by a failed keep (storage full) still hands on
+     * the results core decided in it: a delete done at the server is said done, and its history
+     * cleaned, while the keep's failure is said on its own (`keepFailed`). Nothing else of the
+     * batch is done.
+     */
+    private fun stageResults(items: List<JsonObject>) {
+        for (thing in items) (thing["app_result"] as? JsonObject)?.let(::stageResult)
     }
 
     /** Hands the player what the machine said (`Do::Hand`), in its place among the rest. */

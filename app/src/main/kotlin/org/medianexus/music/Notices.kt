@@ -43,6 +43,9 @@ class Toasts(
         val text: String, val action: String? = null, val shown: (() -> Unit)? = null, val onAction: (() -> Unit)? = null,
         /** A take's end, "nothing was moved" (core's `Said::take_end`): untrue once this phone plays. */
         val takeEnd: Boolean = false,
+        /** P80 closing round (C3): kept when the account changes (a delete's end said for the
+         *  account just signed out of names that account itself). */
+        val acrossAccounts: Boolean = false,
     )
 
     internal class Presentation(val window: Any, val toast: Toast, val actionTaken: Boolean)
@@ -61,7 +64,7 @@ class Toasts(
     /** Observe new words independently of how long or where they are painted. */
     val shown: kotlinx.coroutines.flow.Flow<String> = arrivals
 
-    fun show(text: String) = offer(Toast(text))
+    fun show(text: String, acrossAccounts: Boolean = false) = offer(Toast(text, acrossAccounts = acrossAccounts))
 
     /** A take's end (core's "nothing was moved"): shown as any other, until [playsHere]. */
     fun showTakeEnd(text: String) = offer(Toast(text, takeEnd = true))
@@ -114,7 +117,7 @@ class Toasts(
         val now = account()
         if (now != owner) {
             owner = now
-            pending.clear()
+            pending.removeAll { !it.toast.acrossAccounts }
         }
     }
 

@@ -244,7 +244,7 @@ class SessionTest {
         val person = Folders.personOf(who("7"))
         assertEquals("the folder from before the backend", accountKey(secure, "ada"), ada.account.key)
         assertEquals(person, ada.account.nexusPerson)
-        assertTrue("in hand: the account clears its own", m.session.eraseHistoryOf(person).await())
+        assertEquals("in hand: the account clears its own", Session.HistoryErase.InHand, m.session.eraseHistoryOf(person).await())
         m.session.forgotten().await()
         // Something of Ada's left on disk (a late writer, a removal that failed at sign-out).
         val adaData = ada.account.dirs.data.apply { mkdirs() }
@@ -254,11 +254,11 @@ class SessionTest {
         val grace = signedIn(m.session)
         assertNotEquals(ada.account.key, grace.account.key)
         val graceHistory = File(grace.account.dirs.data.apply { mkdirs() }, "history.json").apply { writeText("[]") }
-        assertFalse("not in hand", m.session.eraseHistoryOf(person).await())
+        assertEquals("not in hand: erased on disk", Session.HistoryErase.Erased(true), m.session.eraseHistoryOf(person).await())
         assertFalse(File(adaData, "history.json").exists())
         assertFalse(File(adaData, "plays.log").exists())
         assertTrue("another account in hand is never touched", graceHistory.exists())
-        assertTrue(m.session.eraseHistoryOf(Folders.personOf(who("8"))).await())
+        assertEquals(Session.HistoryErase.InHand, m.session.eraseHistoryOf(Folders.personOf(who("8"))).await())
         assertTrue(graceHistory.exists())
     }
 

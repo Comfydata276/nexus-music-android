@@ -417,11 +417,17 @@ class Graph(
             // folder on disk; never what is in hand for another account.
             clearRecentlyPlayed = { owner ->
                 val person = owner.person
-                if (person != null && session.eraseHistoryOf(person).await()) {
-                    accounts.state.value?.clearRecentlyPlayed(owner)
+                val cleaned = when (val erased = person?.let { session.eraseHistoryOf(it).await() }) {
+                    Session.HistoryErase.InHand -> accounts.state.value?.clearRecentlyPlayed(owner) ?: false
+                    is Session.HistoryErase.Erased -> erased.ok
+                    null -> true
                 }
+                // (Its own words, beside the delete's: the server's history went either way.)
+                if (!cleaned) toasts.show(org.medianexus.music.nexus.StatsWords.PHONE_NOT_CLEARED, acrossAccounts = true)
             },
-            sayListening = { words -> toasts.show(words) },
+            // P80 closing round (C3): a delete's end is said to that person even if the account
+            // changes (signed out) before it is painted.
+            sayListening = { words -> toasts.show(words, acrossAccounts = true) },
             noteLocal = { line -> diagnostics.note(line) },
             peerPauseChanged = { updates?.peerPauseChanged() },
             awake = android.os.SystemClock::uptimeMillis,

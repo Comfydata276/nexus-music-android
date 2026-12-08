@@ -871,6 +871,8 @@ class SignInTest {
         accountNetworkTurn(nexus)
         val retry = clockRunning { nexus.listening.delete(scope, PASSWORD) } as ListeningResult.Error
         assertEquals("Your listening history was already deleted.", retry.words)
+        // (P80 closing round C4: said for the session at the life the delete moved it to.)
+        assertEquals(JsonPrimitive(2), retry.owner?.life)
         assertEquals(1, standIn.asked.count { it == "POST /nexus/api/delete-listening-data" })
     }
 
@@ -944,6 +946,37 @@ class SignInTest {
             assertEquals(1, rig.deletes.get())
         } finally {
             rig.release.countDown()
+        }
+    }
+
+    /**
+     * P80 closing round (C1): the phone cannot write its kept sign-in at the delete's new life
+     * (storage full). Core decided the delete was done; that verdict still reaches the person,
+     * promptly (not at the caller's own limit), the history on the phone is still cleaned, and
+     * the failure to keep is said on its own (the sign-in's "not kept"), not in its place.
+     */
+    @Test
+    fun aDoneDeleteIsSaidAndCleanedWhenTheSignInCannotBeKeptAtTheNewLife() = runBlocking {
+        val rig = DeleteRig()
+        rig.nexus.featureWithinMs = 15_000
+        val said = Channel<String>(Channel.UNLIMITED)
+        val listener = launch(start = CoroutineStart.UNDISPATCHED) { rig.graph.toasts.shown.collect { said.send(it) } }
+        try {
+            refuseSaved = true
+            val started = System.nanoTime()
+            val result = clockRunning { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+            val took = (System.nanoTime() - started) / 1_000_000
+            val done = result as? ListeningResult.Done ?: throw AssertionError("the verdict was lost: $result after $took ms")
+            assertEquals("2", done.value.life.toString())
+            assertTrue("delivered at the caller's limit ($took ms), not as core decided", took < 10_000)
+            until { Unit.takeIf { rig.cleared() } }
+            assertEquals(1, rig.deletes.get())
+            // The keep's failure, in its own words, beside the verdict.
+            shown(rig.nexus) { it.signIn.state == "not_kept" }
+            assertEquals("Your listening history was deleted.", withTimeout(10_000) { said.receive() })
+        } finally {
+            refuseSaved = false
+            listener.cancel()
         }
     }
 

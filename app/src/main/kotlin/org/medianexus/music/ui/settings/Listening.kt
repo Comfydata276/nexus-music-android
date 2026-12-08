@@ -265,7 +265,39 @@ private class RecapNoticeEdges(private val told: RecapNoticeTold) {
     }
 }
 
-private data class HistoryMessage(val scope: AppScope, val words: String, val until: Long = 0)
+internal data class HistoryMessage(val scope: AppScope, val words: String, val until: Long = 0)
+
+/**
+ * The words under the history row: for the session shown, or (P80 closing round C1) with no
+ * usable session shown at all (its sign-in could not be kept after a delete was done), the last
+ * words this row was given, so a delete's end is never closed without words.
+ */
+/** How the sheet that started a delete ends it: the words it leaves under the row, and whether it
+ *  closes. It never closes without words, except for a signed-out account's end (a toast). */
+internal data class DeleteSheetEnd(val message: HistoryMessage?, val closes: Boolean)
+
+internal fun deleteSheetEnd(
+    outcome: ListeningResult<AppScope>, now: AppScope?, deletion: AppScope, deleted: String, nowMs: Long,
+): DeleteSheetEnd = when {
+    // Done for this session: said under the row (at its new life), and the sheet closes; with
+    // no usable session shown (its sign-in could not be kept, closing round C1), said still.
+    outcome is ListeningResult.Done -> DeleteSheetEnd(HistoryMessage(outcome.value, deleted), true)
+    // Said for the account signed out of, as a toast: its sheet closes.
+    outcome is ListeningResult.Error && outcome.elsewhere -> DeleteSheetEnd(null, true)
+    outcome is ListeningResult.Error && now != null && now == outcome.owner ->
+        DeleteSheetEnd(HistoryMessage(now, outcome.words), true)
+    outcome is ListeningResult.Error && now == deletion ->
+        DeleteSheetEnd(HistoryMessage(deletion, outcome.words, outcome.waitS?.let { nowMs + it * 1_000 } ?: 0L), false)
+    // Not done or not known, for this session at another life or with its check under way.
+    outcome is ListeningResult.Error && now != null && now.sameSession(deletion) ->
+        DeleteSheetEnd(HistoryMessage(now, outcome.words), true)
+    // No usable session shown (C1): the delete's own words stay under the row.
+    outcome is ListeningResult.Error && now == null -> DeleteSheetEnd(HistoryMessage(deletion, outcome.words), true)
+    else -> DeleteSheetEnd(null, true)
+}
+
+internal fun historyMessageShown(message: HistoryMessage?, scope: AppScope?): HistoryMessage? =
+    message?.takeIf { scope == null || it.scope == scope }
 
 @Composable
 internal fun HistorySetting(graph: Graph) {
@@ -285,14 +317,13 @@ internal fun HistorySetting(graph: Graph) {
         if (!deleting && deleteOpen != scope) deleteOpen = null
     }
 
-    // A delete's end is said here while this row is on screen; a toast otherwise (P80 N2).
-    DisposableEffect(nexus) {
-        val unwatch = nexus.listening.watched()
-        onDispose { unwatch() }
-    }
+    // A delete's end is said by the sheet that started it while it lives; a toast otherwise
+    // (P80 N2, closing round C2): a row made anew is not the receiver of a delete it did not start.
+    val receiver = remember(nexus) { org.medianexus.music.nexus.AccountListening.Receiver() }
+    DisposableEffect(receiver) { onDispose { receiver.gone() } }
     val confirmation = remember(nexus) { Confirmations() }
     confirmation.Host()
-    val currentMessage = message?.takeIf { it.scope == scope }
+    val currentMessage = historyMessageShown(message, scope)
     val waitUntil = currentMessage?.until ?: 0L
     val waiting = retryCountdown(waitUntil)
     SettingRow(stringResource(R.string.nexus_history_title), stringResource(R.string.nexus_history_setting_detail)) {
@@ -322,33 +353,11 @@ internal fun HistorySetting(graph: Graph) {
                 message = null
                 work.launch {
                     // (Runs to its end even if this screen goes: AccountListening.delete.)
-                    val outcome = nexus.listening.delete(deletion, password)
-                    val now = nexus.appSession.value?.scope
-                    when {
-                        // Done for this session: said under the row (at its new life, once
-                        // published), and the sheet closes.
-                        outcome is ListeningResult.Done -> {
-                            message = HistoryMessage(outcome.value, StatsWords["deleted"])
-                            deleteOpen = null
-                        }
-                        // Said for the account signed out of, as a toast: its sheet closes.
-                        outcome is ListeningResult.Error && outcome.elsewhere -> deleteOpen = null
-                        outcome is ListeningResult.Error && now != null && now == outcome.owner -> {
-                            message = HistoryMessage(now, outcome.words)
-                            deleteOpen = null
-                        }
-                        outcome is ListeningResult.Error && now == deletion -> {
-                            val until = outcome.waitS?.let { android.os.SystemClock.elapsedRealtime() + it * 1_000 } ?: 0L
-                            message = HistoryMessage(deletion, outcome.words, until)
-                        }
-                        // Not done or not known, for this session at another life or with its
-                        // check under way: never closed without words.
-                        outcome is ListeningResult.Error && now != null && now.sameSession(deletion) -> {
-                            message = HistoryMessage(now, outcome.words)
-                            deleteOpen = null
-                        }
-                        else -> deleteOpen = null
-                    }
+                    val outcome = nexus.listening.delete(deletion, password, receiver)
+                    val end = deleteSheetEnd(outcome, nexus.appSession.value?.scope, deletion,
+                        StatsWords["deleted"], android.os.SystemClock.elapsedRealtime())
+                    message = end.message
+                    if (end.closes) deleteOpen = null
                     deleting = false
                 }
             }

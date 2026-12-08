@@ -382,18 +382,24 @@ class Session(
      * account in hand clears its own history, which knows its folder, carried over from before
      * the backend or not). Otherwise that person's own folder loses its Recently played and its
      * play log on disk (both already go at a sign-out; this makes sure of it), and another
-     * account in hand is never touched.
+     * account in hand is never touched: the answer is then whether they went (P80 closing round
+     * C1: a failure to clean is said on its own).
      */
     fun eraseHistoryOf(person: String) = inOrder {
         val now = current.value as? SessionState.SignedIn
-        if (now?.person == person) return@inOrder true
+        if (now?.person == person) return@inOrder HistoryErase.InHand
         val dirs = dirsFor(folders.of(person))
-        if (now?.account?.dirs?.data?.canonicalPath == dirs.data.canonicalPath) return@inOrder false
-        if (dirs.data.exists()) {
-            withContext(io) { org.medianexus.music.store.Fence.close(dirs.data, HISTORY_FILES) }
-            org.medianexus.music.store.PlayLog.forget(dirs.data, io)
-        }
-        false
+        if (now?.account?.dirs?.data?.canonicalPath == dirs.data.canonicalPath) return@inOrder HistoryErase.Erased(true)
+        if (!dirs.data.exists()) return@inOrder HistoryErase.Erased(true)
+        val history = withContext(io) { org.medianexus.music.store.Fence.close(dirs.data, HISTORY_FILES) }
+        val log = org.medianexus.music.store.PlayLog.forget(dirs.data, io)
+        HistoryErase.Erased(history && log)
+    }
+
+    /** What [eraseHistoryOf] did: left it to the account in hand, or erased it on disk (or not). */
+    sealed interface HistoryErase {
+        data object InHand : HistoryErase
+        data class Erased(val ok: Boolean) : HistoryErase
     }
 
     /** What is kept of the sign-in (for the tests, which stand in for the Nexus server's machine
