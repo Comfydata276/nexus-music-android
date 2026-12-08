@@ -34,7 +34,7 @@ class LikeTargetTest {
                 // (As Now Playing paints it: the preview, else the Full's song.)
                 val now = checkNotNull(preview ?: snapshot.remote?.song) { name }
                 val previewing = preview != null && snapshot.remote != null
-                val target = likeTarget(now, previewing, snapshot.previewEntry)
+                val target = likeTarget(now, preview != null, snapshot.previewEntry)
                 val shownTitle = now.title
                 when (shownTitle) {
                     "North Arcade" -> assertEquals("$name: the song shown, A", "song-184", target?.id)
@@ -52,9 +52,19 @@ class LikeTargetTest {
         // (The app reads the song's ID from the player's facts for its cover; they may still be the
         // song before's. The like waits for the bridge's ID, and is said not to have been made.)
         val shown = Song(id = "song-184", title = "Harbour Road", artist = "Fable")
-        assertNull(likeTarget(shown, previewing = true, previewEntry = null))
-        assertEquals("song-201", likeTarget(shown, previewing = true, previewEntry = "song-201")?.id)
-        assertEquals("song-184", likeTarget(shown, previewing = false, previewEntry = null)?.id)
+        assertNull(likeTarget(shown, previewDrawn = true, previewEntry = null))
+        assertEquals("song-201", likeTarget(shown, previewDrawn = true, previewEntry = "song-201")?.id)
+        assertEquals("song-184", likeTarget(shown, previewDrawn = false, previewEntry = null)?.id)
+    }
+
+    @Test
+    fun aNewSongDrawnWithNoFullBeforeItIsNotLikedByTheIdItsFactsStillGive() {
+        // P76 R1: a followed player's new song drawn ahead of any Full (just linked): the press is
+        // for the bridge's id or refused in words, never the song's own field, which may still
+        // name the song before.
+        val drawn = Song(id = "song-184", title = "Harbour Road", artist = "Fable")
+        assertNull(likeTarget(drawn, previewDrawn = true, previewEntry = null))
+        assertEquals("song-201", likeTarget(drawn, previewDrawn = true, previewEntry = "song-201")?.id)
     }
 
     @Test
@@ -68,7 +78,7 @@ class LikeTargetTest {
             val snapshot = PhoneLink.Snapshot(state.getValue("snapshot").jsonObject)
             val preview = snapshot.previewSong
             val now = checkNotNull(preview ?: snapshot.remote?.song)
-            likeTarget(now, preview != null && snapshot.remote != null, snapshot.previewEntry)
+            likeTarget(now, preview != null, snapshot.previewEntry)
         }
         val a = shown.first { it?.id == "song-184" }
         val b = shown.first { it?.id == "song-201" }

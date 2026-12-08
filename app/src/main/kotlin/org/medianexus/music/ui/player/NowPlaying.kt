@@ -258,7 +258,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
                         if (lyrics && previewing) Box(Modifier.size(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -271,7 +271,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     ) {
                         Spacer(Modifier.height(8.dp))
                         if (lyrics && previewing) Box(Modifier.fillMaxWidth().height(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 }
             }
@@ -293,6 +293,9 @@ private fun ColumnScope.Controls(
     now: org.medianexus.music.net.Song, remote: Steered?, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
     /** P74 R10: the Full of the song before, while a summary of another song waits for its own. */
     lastFull: Steered? = null,
+    /** The song drawn is a followed player's new song ahead of its Full (its id is the bridge's
+     *  `previewEntry`, not the song's own field). */
+    previewDrawn: Boolean = false,
     queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {},
     host: HostUi? = null, onDevices: () -> Unit = {}, onTakeOffer: (String) -> Unit = {},
 ) {
@@ -332,7 +335,7 @@ private fun ColumnScope.Controls(
     val canPrevious by player.canPrevious.collectAsStateWithLifecycle()
     // P79-2: the song a like is for, the one shown (X18 fault 4: the heart was this phone's own
     // player's while following).
-    val likes = likeTarget(now, previewing, snapshot?.previewEntry)
+    val likes = likeTarget(now, previewDrawn, snapshot?.previewEntry)
     val liked = likes != null && likes.id in likedSongs
     // (Taken as the finger goes down: the song can change in the tap itself, when the PC's answer
     // to a Next just pressed lands before the finger lifts; the person saw the one before.)
@@ -377,15 +380,15 @@ private fun ColumnScope.Controls(
                 if (song == null) {
                     ui.toast(res.getString(R.string.like_not_known_yet))
                 } else {
-                    player.toggleLike(song)
+                    // (What the heart showed under the finger is what the press changes.)
+                    player.setLike(song, !wasLiked)
                     ui.toast(res.getString(if (wasLiked) R.string.removed_from_liked else R.string.added_to_liked))
                 }
             },
             tint = if (liked) colors.warm else colors.muted,
             iconSize = 26.dp,
-            enabled = !awaitingFull || previewing,
-            // (P79-2: it always takes a press, in R9's window, and while a new song waits for its
-            // Full, R10: it is for the song shown, which the person sees under their finger.)
+            // (P76 R1: it always takes a press, for the song drawn under the finger, or says
+            // in words that that song is not known yet; never a press dropped unsaid.)
             onPressStart = { likePress.down(likes to liked, android.os.SystemClock.uptimeMillis()) },
         )
     }
@@ -663,8 +666,11 @@ internal class TakenAtPress<T> {
     }
 }
 
-internal fun likeTarget(now: org.medianexus.music.net.Song, previewing: Boolean, previewEntry: String?): org.medianexus.music.net.Song? =
-    if (!previewing) now.takeIf { it.id.isNotEmpty() }
+/** The song a heart press is for: the song drawn, by its own id; or, while a followed player's
+ *  new song is drawn ahead of its Full (`previewDrawn`), the bridge's id for it (null while not
+ *  known: the press then says so). */
+internal fun likeTarget(now: org.medianexus.music.net.Song, previewDrawn: Boolean, previewEntry: String?): org.medianexus.music.net.Song? =
+    if (!previewDrawn) now.takeIf { it.id.isNotEmpty() }
     else previewEntry?.let { id -> now.copy(id = id, coverArt = now.coverArt.ifEmpty { id }) }
 
 /** A player surface's clock: position, length and entry. */
