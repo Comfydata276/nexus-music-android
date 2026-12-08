@@ -3534,6 +3534,129 @@ fn a_refused_next_does_not_change_the_bars_entry() {
     }
 }
 
+/// P79b B4: what moves the seek bar's entry (the read's NOTE 5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EntryMove { NextHereSameSong { answered: bool }, QueueReplaced { pushed: bool }, AnotherHost }
+
+/// P79b B4: Den painted on A ("North Arcade", song-184, queue 9) at 3:20, then `change`, each with
+/// the PC's real frames: a Next pressed here that Den carries out onto the same song again (its
+/// "done" carries no Full; or, that "done" lost on the way, only the Full of core's next look); Den's queue replaced by one starting with the same song (a pushed
+/// state, then its Full; or, the push lost on the way, only the Full of core's next look); or Annex taking the music, playing the same song in a queue numbered 9
+/// as well. Each turn's (time, entry number, preview painted, the device painted).
+fn p79b_entry_after(change: EntryMove) -> Vec<(u64, Option<u64>, bool, Option<u64>)> {
+    use nexus_core::link::host::Heard;
+    let (mut rig, device, view) = p74_den_painted(200.0);
+    let annex_place = PlaceId::from_bytes([3; 16]);
+    let mut annex = None;
+    let mut generation = 1;
+    let mut queue = 9;
+    let mut place = 200.0;
+    let mut turns = Vec::new();
+    let note = |at: u64, out: &Output, turns: &mut Vec<(u64, Option<u64>, bool, Option<u64>)>| {
+        let remote = &out.snapshot["remote"];
+        if remote.is_object() {
+            turns.push((at, remote["entry"].as_u64(), out.snapshot["remote_preview"].is_object(),
+                out.snapshot["host"]["shown"]["there"]["device"].as_u64()));
+        }
+    };
+    let den_at = |rig: &Rig, generation: u64, queue: u64, full: Option<f64>| {
+        let mut state = p74_den(rig, generation, true, full);
+        state.against.queue_number = queue;
+        state
+    };
+    let first = rig.turn(1_200, Event::Tick, stopped(), &no_command, &|| None);
+    note(1_200, &first, &mut turns);
+    let out = match change {
+        EntryMove::NextHereSameSong { .. } => rig.turn(1_250, host_press(device, view, json!("next")), stopped(), &no_command, &|| None),
+        EntryMove::QueueReplaced { pushed } => {
+            generation += 1;
+            queue = 10;
+            place = 0.0;
+            let mut facts = p74_facts(102, generation + 5, "playing");
+            facts["position_ms"] = 0.into();
+            facts["sound_notice"] = true.into();
+            if pushed {
+                rig.dispatch(PeerKind::State, Nonce::from_bytes([64; 16]), None, measured(&den_at(&rig, generation, queue, None), facts));
+            }
+            rig.turn(1_250, if pushed { Event::Ingress } else { Event::Tick }, stopped(), &no_command, &|| None)
+        }
+        EntryMove::AnotherHost => {
+            let joined = annex_joins(&rig);
+            annex = Some(joined);
+            test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+                line: LINE,
+                word: line::Word { n: 2, device: Some(joined), act: Act::new(78), away: false, car: false, seen: 0 },
+            }));
+            place = 30.0;
+            rig.turn(1_250, Event::Ingress, stopped(), &no_command, &|| None)
+        }
+    };
+    note(1_250, &out, &mut turns);
+    let mut frames: VecDeque<ToPeer> = sends(&out).collect();
+    let mut at = 1_300;
+    // (Past core's next look, 5 s on, for a change pushed without its Full.)
+    while at < 8_000 {
+        let answered = !frames.is_empty();
+        while let Some(frame) = frames.pop_front() {
+            let from_annex = annex.filter(|_| frame.to == annex_place);
+            let reply = |kind: PeerKind, payload: Payload| match from_annex {
+                Some(device) => {
+                    let peer = LivePeer { line: LINE, place: annex_place, device };
+                    test_dispatch(rig.machine, peer, &FromPeer { from: annex_place, device, kind, nonce: frame.nonce, number: frame.number, payload });
+                }
+                None => rig.dispatch(kind, frame.nonce, frame.number, payload),
+            };
+            match LiveAsk::read(&frame.payload) {
+                Some((LiveAsk::Do { command: Command::Next, against }, _)) => {
+                    assert_eq!(against.at.generation, generation);
+                    // Repeat-one: Den plays the same song again from the start.
+                    generation += 1;
+                    place = 0.0;
+                    let state: Value = serde_json::from_slice(den_at(&rig, generation, queue, None).payload().unwrap().bytes()).unwrap();
+                    if change != (EntryMove::NextHereSameSong { answered: false }) {
+                        reply(PeerKind::Answer, Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap());
+                    }
+                }
+                Some((LiveAsk::Look(_), _)) => {
+                    let mut facts = p74_facts(102, generation + 10, "playing");
+                    facts["position_ms"] = ((place * 1000.0) as u64).into();
+                    let state = if from_annex.is_some() { den_at(&rig, 1, 9, Some(place)) } else { den_at(&rig, generation, queue, Some(place)) };
+                    reply(PeerKind::Answer, measured(&state, facts));
+                }
+                _ => {}
+            }
+        }
+        let out = rig.turn(at, if answered { Event::Ingress } else { Event::Tick }, stopped(), &no_command, &|| None);
+        note(at, &out, &mut turns);
+        frames.extend(sends(&out));
+        at += 50;
+    }
+    turns
+}
+
+/// P79b B4: the entry number moves for a Next pressed here onto the same song (repeat-one), for a
+/// queue replaced by one starting with the same song, and for another device becoming the host
+/// playing the same song: a drag begun on the entry before is not carried onto the new one. It
+/// holds before the change, and stands on the new entry's Full once that is painted.
+#[test]
+fn the_bars_entry_moves_for_a_next_here_a_replaced_queue_and_another_host() {
+    let changes = [EntryMove::NextHereSameSong { answered: true }, EntryMove::NextHereSameSong { answered: false }, EntryMove::QueueReplaced { pushed: true },
+        EntryMove::QueueReplaced { pushed: false }, EntryMove::AnotherHost];
+    for change in changes {
+        let turns = p79b_entry_after(change);
+        let before = turns[0].1.expect("an entry painted");
+        let last = turns.last().unwrap();
+        assert!(!last.2, "{change:?}: the new entry's Full is painted at the end: {turns:?}");
+        assert!(last.1.is_some_and(|entry| entry > before), "{change:?}: the entry moved: {turns:?}");
+        if change == EntryMove::AnotherHost {
+            assert_eq!(last.3, Some(3), "Annex is painted: {turns:?}");
+        }
+        // Once the new entry's Full is painted (no preview over it), the entry stands.
+        let settled = turns.iter().rposition(|turn| turn.2 || turn.1 != last.1).map_or(0, |i| i + 1);
+        assert!(settled < turns.len() - 10, "{change:?}: the entry stood on the new Full: {turns:?}");
+    }
+}
+
 /// P74 R11: the painted song reaches its end (599 s of 600) and Den then says it plays the same
 /// song again (repeat-one: a newer version, the same song). Another entry, as after a Next.
 #[test]
