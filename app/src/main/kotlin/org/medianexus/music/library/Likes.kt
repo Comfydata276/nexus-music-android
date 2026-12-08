@@ -209,6 +209,17 @@ class Likes(
         publish()
     }
 
+    /** A reading of one song (the heart shown on Now Playing, P76), asked at `askedAt`: the
+     *  server has it `liked`. Taken as any page naming the song is (a change here settled since,
+     *  or one still on its way, wins), and from then it is the newest word on the song: a
+     *  reading of Liked songs asked before it does not undo it. */
+    fun heardSong(song: Song, liked: Boolean, askedAt: Long) = synchronized(lock) {
+        heardSongsLocked(listOf(song.copy(starred = if (liked) song.starred ?: "" else null)), askedAt)
+        val item = Item(StarTarget.SONG, song.id)
+        settledAt[item] = maxOf(settledAt[item] ?: Long.MIN_VALUE, askedAt)
+        publish()
+    }
+
     private fun heardSongs(songs: List<Song>, askedAt: Long) = synchronized(lock) {
         heardSongsLocked(songs, askedAt)
         publish()

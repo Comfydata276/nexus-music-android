@@ -146,7 +146,7 @@ fun AlbumsPage(route: Route.Albums) {
 private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
     val ui = LocalUi.current
     val res = LocalResources.current
-    val feed = rememberPageFeed("playlists") { it.playlists() }
+    val feed = rememberPageFeed("playlists", own = true) { it.playlists() }
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     val liked = likedSongs()
     val pinned = settings.pinnedPlaylists

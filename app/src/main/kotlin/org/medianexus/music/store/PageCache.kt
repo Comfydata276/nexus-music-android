@@ -232,7 +232,10 @@ class PageCache(
      */
     suspend fun <T> fresh(spec: PageSpec<T>): T = freshChange(spec).value
 
-    internal suspend fun <T> freshChange(spec: PageSpec<T>): PageChange<T> {
+    /** `take`: asked as the answer comes, whether to keep it (P76: core's `Lists` says no to an
+     *  answer asked before Offline mode was switched on, or under an account signed out). Not
+     *  asked when this joins a request already out. */
+    internal suspend fun <T> freshChange(spec: PageSpec<T>, take: () -> Boolean = { true }): PageChange<T> {
         val key = spec.key
         val shared = synchronized(state) {
             val slot = slotFor(key)
@@ -248,7 +251,7 @@ class PageCache(
                     try {
                         val askedAt = clock()
                         val value = spec.fetch()
-                        store(spec, value, since, askedAt, request)
+                        (if (take()) store(spec, value, since, askedAt, request) else null)
                             ?: PageChange(key, kept(spec) ?: value, beganAt)
                     } finally {
                         synchronized(state) { if (inFlight[key] === request) inFlight.remove(key) }
@@ -264,6 +267,9 @@ class PageCache(
         @Suppress("UNCHECKED_CAST")
         return shared.result.await() as PageChange<T>
     }
+
+    /** Whether a reading of `key` is out (for tests). */
+    internal fun inFlightFor(key: String): Int = synchronized(state) { if (inFlight[key] != null) 1 else 0 }
 
     /** The page as the server sent it within the last `withinMillis`, without asking again. */
     private fun recent(key: String, withinMillis: Long): Current? = synchronized(state) {

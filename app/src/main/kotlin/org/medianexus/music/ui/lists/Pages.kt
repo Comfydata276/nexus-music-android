@@ -128,7 +128,7 @@ fun AlbumPage(route: Route.Album) {
 @Composable
 fun PlaylistPage(route: Route.Playlist) {
     val res = LocalResources.current
-    val feed = rememberPageFeed(route.key) { it.playlist(route.id) }
+    val feed = rememberPageFeed(route.key, own = true) { it.playlist(route.id) }
     if (fromDownloads(route.key, feed, feed.value?.songs)) {
         org.medianexus.music.ui.downloads.DownloadedListPage(Route.Downloaded(route.key, route.name))
         return
@@ -184,7 +184,7 @@ fun PlaylistPage(route: Route.Playlist) {
 @Composable
 fun LikedPage() {
     val res = LocalResources.current
-    val feed = rememberPageFeed(Route.Liked.key) { it.liked() }
+    val feed = rememberPageFeed(Route.Liked.key, own = true) { it.liked() }
     if (fromDownloads(Route.Liked.key, feed, feed.value?.songs)) {
         org.medianexus.music.ui.downloads.DownloadedListPage(Route.Downloaded(Route.Liked.key))
         return
