@@ -3450,6 +3450,90 @@ fn a_next_to_the_same_song_is_another_entry() {
     assert_eq!(after.snapshot["remote_preview"]["title"], "North Arcade", "the new entry is painted as itself: {}", after.snapshot);
 }
 
+/// P79b B3 (the read's NOTE 3): a Next pressed here that Den refuses without moving (`why`), then
+/// then a seek let go here on that entry and carried out: each turn's (time, entry number, preview
+/// painted, where the bar stands). (A drag under way in the app is kept while the entry holds.)
+fn p79b_refused_next(why: Why) -> Vec<(u64, Option<u64>, bool, u64)> {
+    let (mut rig, device, view) = p74_den_painted(200.0);
+    let mut generation = 1;
+    let mut place = 200.0;
+    let mut turns = Vec::new();
+    let note = |at: u64, out: &Output, turns: &mut Vec<(u64, Option<u64>, bool, u64)>| {
+        let remote = &out.snapshot["remote"];
+        if remote.is_object() {
+            turns.push((at, remote["entry"].as_u64(), out.snapshot["remote_preview"].is_object(),
+                remote["position_ms"].as_u64().unwrap_or(0)));
+        }
+    };
+    let next = rig.turn(1_200, host_press(device, view, json!("next")), stopped(), &no_command, &|| None);
+    note(1_200, &next, &mut turns);
+    let mut queue: VecDeque<ToPeer> = sends(&next).collect();
+    let mut at = 1_250;
+    let mut seeked = false;
+    let mut handle = next.snapshot["remote"]["handle"].as_u64();
+    while at < 6_000 {
+        let mut answered = false;
+        while let Some(frame) = queue.pop_front() {
+            answered = true;
+            match LiveAsk::read(&frame.payload) {
+                Some((LiveAsk::Do { command: Command::Next, .. }, _)) => {
+                    // Den does not move: it refuses the Next.
+                    rig.dispatch(PeerKind::Answer, frame.nonce, frame.number, LiveAnswer::Refused(why).payload().unwrap());
+                }
+                Some((LiveAsk::Do { command: Command::Seek { to }, against }, _)) => {
+                    assert_eq!(against.at.generation, generation, "the seek is sent on Den's version");
+                    generation += 1;
+                    place = to;
+                    let mut state: Value = serde_json::from_slice(p74_den(&rig, generation, true, None).payload().unwrap().bytes()).unwrap();
+                    state["applied"] = json!({"state_sample": generation + 5, "song": "song-184", "sound": "buffering",
+                        "list": {"kind": "album", "id": "al-long"}, "muted": false});
+                    rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                        Payload::read(&serde_json::to_vec(&json!({"done": true, "state": state})).unwrap()).unwrap());
+                }
+                Some((LiveAsk::Look(_), _)) => {
+                    let mut facts = p74_facts(102, generation + 10, "playing");
+                    facts["position_ms"] = ((place * 1000.0) as u64).into();
+                    rig.dispatch(PeerKind::Answer, frame.nonce, frame.number,
+                        measured(&p74_den(&rig, generation, true, Some(place)), facts));
+                }
+                _ => {}
+            }
+        }
+        let out = if !seeked && at >= 2_000 {
+            // The person lets go a seek on the same Full, the Next's refusal said.
+            seeked = true;
+            let view = handle.expect("the Full is painted");
+            rig.turn(at, Event::HostControl { list: None, summary: None, view: Some(view), device: Some(device),
+                action: ScreenAction::Transport(Press::Seek(300.0)) }, stopped(), &no_command, &|| None)
+        } else if answered {
+            rig.turn(at, Event::Ingress, stopped(), &no_command, &|| None)
+        } else {
+            rig.turn(at, Event::Tick, stopped(), &no_command, &|| None)
+        };
+        note(at, &out, &mut turns);
+        handle = out.snapshot["remote"]["handle"].as_u64().or(handle);
+        queue.extend(sends(&out));
+        at += 50;
+    }
+    assert_eq!(generation, 2, "Den carried out the seek: {turns:?}");
+    turns
+}
+
+/// P79b B3 (NOTE 3): when Den refuses a Next pressed here without moving, the bar's entry does not
+/// change because of it: the Full the seek let go next brings keeps the entry (a second drag under
+/// way is kept), and the seek's summary is painted on the Full, not as a new entry.
+#[test]
+fn a_refused_next_does_not_change_the_bars_entry() {
+    for why in [Why::Cannot, Why::Changed] {
+        let turns = p79b_refused_next(why);
+        let first = turns[0].1;
+        assert!(first.is_some(), "{why:?}: an entry painted: {turns:?}");
+        assert!(turns.iter().all(|turn| turn.1 == first), "{why:?}: the entry moved after a refused Next: {turns:?}");
+        assert!(turns.iter().all(|turn| !turn.2), "{why:?}: a preview (a new entry) painted after a refused Next: {turns:?}");
+        assert!(turns.last().unwrap().3 >= 300_000, "{why:?}: the bar ends at the seek: {turns:?}");
+    }
+}
+
 /// P74 R11: the painted song reaches its end (599 s of 600) and Den then says it plays the same
 /// song again (repeat-one: a newer version, the same song). Another entry, as after a Next.
 #[test]

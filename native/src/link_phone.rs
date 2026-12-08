@@ -783,8 +783,9 @@ pub(crate) struct Phone {
     bar_entry_previewed: bool,
     /// P74 R11: a Next or Previous pressed here, handed to core, and the version it was pressed
     /// on. A summary of that player newer than it is another entry, even of the same song (core's
-    /// summary names the song, not its place in the queue).
-    entry_moved: Option<(LivePeer, Against)>,
+    /// summary names the song, not its place in the queue). P79b B3: with the press's nonce; its
+    /// refusal ends it (`press_effects_for`).
+    entry_moved: Option<(LivePeer, Against, Nonce)>,
     /// P74 (F16 M6): this phone's player as the last turn saw it (sound wanted, and its queue),
     /// for the start that makes a take's "nothing was moved" untrue (`plays_here` below).
     player_seen: Option<(bool, u64)>,
@@ -1157,6 +1158,17 @@ impl Phone {
         let has_notice = plain_notice || effects.iter().any(|effect|
             matches!(effect, LiveEffect::ScopedRefusal(refusal) if !refusal.said.words.is_empty()));
         for effect in effects.iter().chain(&outcomes) {
+            // P79b B3 (the read's NOTE 3): a Next or Previous pressed here that was refused (by core,
+            // or by the player without moving) moved no entry: the bar's entry does not change
+            // because of it, and a later summary or Full of the same song is not taken as another.
+            let refused = match effect {
+                LiveEffect::PressRefused { nonce, .. } => Some(*nonce),
+                LiveEffect::Answered { id, answer: Some(LiveAnswer::Refused(_)) } => Some(id.nonce),
+                _ => None,
+            };
+            if refused.is_some() && self.entry_moved.is_some_and(|(_, _, nonce)| Some(nonce) == refused) {
+                self.entry_moved = None;
+            }
             let refusal_notice = match effect {
                 LiveEffect::PressRefused { nonce, reason, announced, .. } => {
                     use PressRefusalReason::*;
@@ -1649,7 +1661,7 @@ impl Phone {
                             self.seek_sent(peer, nonce, chained.is_none() && after.is_none());
                         }
                         Press::Next | Press::Previous => {
-                            self.entry_moved = Some((peer, against));
+                            self.entry_moved = Some((peer, against, nonce));
                             self.seek_hold = None;
                             self.seek_settled = None;
                             self.seek_run = None;
@@ -1951,7 +1963,7 @@ impl Phone {
         let entry_moved = self.entry_moved;
         let drawn_clock = self.drawn_clock;
         let moved_on = |view: &RemoteView, summary: &SteeringSummary| {
-            let pressed = entry_moved.is_some_and(|(peer, against)| peer == summary.peer
+            let pressed = entry_moved.is_some_and(|(peer, against, _)| peer == summary.peer
                 && version_order(summary.against) > version_order(against));
             let ended = drawn_clock.is_some_and(|(peer, against, position)| peer == summary.peer
                 && version_order(summary.against) > version_order(against)
@@ -1965,7 +1977,7 @@ impl Phone {
         // A Full newer than the press's version is that player's word on it: the press is done with.
         if let Some(view) = view.as_ref().filter(|view| !view.stale) {
             let moved = self.entry_moved.is_some();
-            self.entry_moved = self.entry_moved.filter(|(peer, against)| *peer == view.peer
+            self.entry_moved = self.entry_moved.filter(|(peer, against, _)| *peer == view.peer
                 && version_order(view.against) <= version_order(*against));
             if moved && self.entry_moved.is_none() {
                 // P79: a Next or Previous pressed here has its Full: another entry for the seek bar,
