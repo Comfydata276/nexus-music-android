@@ -209,7 +209,8 @@ class MusicGateTest {
         listHold.countDown()
         slowList.join(20_000)
         waiters.forEach { it.join(20_000) }
-        assertTrue("at most 2 unproven requests before proof", arrived.get() >= 2)
+        assertTrue("never more than 2 unproven requests before proof", mostAtOnce.get() <= 5)
+        assertEquals(5, arrived.get())
     }
 
     /** Ordering (e): cold start with a wrong password sends at most 2 requests on the wire

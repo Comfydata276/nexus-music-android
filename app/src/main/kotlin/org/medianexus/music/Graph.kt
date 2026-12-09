@@ -197,7 +197,7 @@ class Graph(
      */
     val watch: ServerWatch = ServerWatch(
         scope,
-        ping = { accounts.state.value?.api?.ping(serverCheck = true)?.also { localAccess.reached(true) } },
+        ping = { accounts.state.value?.api?.ping(serverCheck = true) },
         // The first ask after start-up is given a few seconds, not the half minute a request
         // may take: on a link that swallows everything, the car must not wait that long to
         // be shown what is on the phone. (Its answer, if it comes later, is still heard.)
@@ -212,6 +212,8 @@ class Graph(
         // answer, so asking is for nothing. Allowed, asking resumes (see localAccess.allowed).
         mayAsk = { !localAccess.certain.value },
         wanted = ::wantsToKnow,
+        worldToken = { accounts.state.value?.api?.login?.pass?.takeUnless { it.refused || it.retired } },
+        onPingReached = { localAccess.reached(it) },
     )
 
     internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground() else null
@@ -531,6 +533,7 @@ class Graph(
         // Signing out is a choice about where sound should be: nowhere (rule D).
         org.medianexus.music.playback.Choices.chooseWhere()
         signOutTapped = android.os.SystemClock.elapsedRealtime() to session.state.value
+        watch.fence()
         session.fenceMusicForSignOut()
         stopForSignOut?.invoke()
     }
@@ -849,7 +852,9 @@ class Graph(
                 watch.reset()
                 // (What one account's server said is not the next account's to be shown.)
                 refusals.clear()
-                account?.api?.onReached = ::reached
+                account?.api?.onReached = { ok ->
+                    if (accounts.state.value === account && !account.api.login.isRefused) reached(ok)
+                }
                 // Is its server there? With no network, no: from this instant. Otherwise it
                 // is asked at once (see ServerWatch.begin).
                 if (account != null) watch.begin(networkThere = network.state.value.connected)

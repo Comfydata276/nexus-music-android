@@ -533,11 +533,12 @@ class PlaybackService : MediaLibraryService() {
         // The sound settings reach the sound processor as one value, heard at once.
         scope.launch { graph.settings.state.collect { sound.update(it, player.queue.shuffle) } }
         main.postDelayed(ticker, TICK_MILLIS)
-        // The server found to be out of reach, with a song chosen that isn't on the phone:
-        // passed over then, not after the stream's own tries have run their course.
-        scope.launch { graph.watch.state.map { it.unreachable && it.sure && !it.manual }.distinctUntilChanged().collect { if (it) passOverOutOfReach() } }
-        // Fetching ahead stops the moment offline mode goes on, or the server is gone.
-        scope.launch { graph.watch.state.map { it.offline }.distinctUntilChanged().collect { aheadNow() } }
+        // The server confirmed to be out of reach, with a song chosen that isn't on the phone:
+        // passed over then, not after the stream's own tries have run their course (never on a
+        // later ping's 5 s wait still listening).
+        scope.launch { graph.watch.state.map { it.confirmedUnreachable && it.sure && !it.manual }.distinctUntilChanged().collect { if (it) passOverOutOfReach() } }
+        // Fetching ahead stops only when offline mode goes on, or the server is confirmed gone.
+        scope.launch { graph.watch.state.map { it.confirmedOffline }.distinctUntilChanged().collect { aheadNow() } }
         scope.launch { graph.settings.state.map { it.cacheAhead to it.cacheLimitMb }.distinctUntilChanged().collect { aheadNow() } }
         // Offline, or back: the car's tabs show something else now (only what plays).
         scope.launch {
@@ -1948,7 +1949,7 @@ class PlaybackService : MediaLibraryService() {
                     player.prepare(marked, index, context, shuffle = false)
                 }
                 if (this@PlaybackService.era !== era || !Choices.stands(choice) || !still()) return false
-                if (graph.watch.offline && !era.account.availability.plays(songs[index])) return false
+                if (graph.watch.state.value.confirmedOffline && !era.account.availability.plays(songs[index])) return false
                 holdForeground(why = "to carry on from another device")
                 var done = false
                 quietly { done = player.playFor(choice, next, position, press = PlaybackPress.ContinueHere) }
@@ -2720,7 +2721,7 @@ class PlaybackService : MediaLibraryService() {
         val era = era ?: return false
         val reach = graph.watch.state.value
         val song = player.queue.current() ?: return false
-        val known = reach.unreachable && reach.sure && !reach.manual
+        val known = reach.confirmedUnreachable && reach.sure && !reach.manual
         val onPhone = song.radioUrl.isEmpty() && era.account.availability.plays(song)
         if (!Recovery.passesOverOutOfReach(known, onPhone, heard = heardUid == player.queue.currentUid(), meansToPlay = exo.playWhenReady)) return false
         val next = nextOnThePhone()
@@ -4079,8 +4080,9 @@ class PlaybackService : MediaLibraryService() {
             CarTrouble.LOCAL_NETWORK, CarTrouble.SIGN_IN -> SessionError(SessionError.ERROR_IO, message, openAppButton())
             else -> SessionError(SessionError.ERROR_IO, message)
         }
-        // Said on the car's screen too only when playback itself failed, never from a browse.
-        if (tellSession) session.sendError(controller, sessionError)
+        // Said on the car's screen on playback failure, or for Android 17's local-network remedy
+        // on a browse (never for network or 5xx browse failures).
+        if (tellSession || CarTrouble.sendsSessionErrorOnBrowse(kind)) session.sendError(controller, sessionError)
         return sessionError
     }
 
@@ -4209,7 +4211,7 @@ class PlaybackService : MediaLibraryService() {
     /** Offline (by hand, or the server out of reach), which songs a list started now may
      *  hold: only those on the phone. Null when anything may. */
     private fun playsOffline(): ((Song) -> Boolean)? {
-        if (!graph.watch.offline) return null
+        if (!graph.watch.state.value.confirmedOffline) return null
         val availability = era?.account?.availability ?: return null
         return availability::plays
     }
@@ -4268,7 +4270,7 @@ class PlaybackService : MediaLibraryService() {
         val era = era
         val settings = graph.settings.value
         val count = when {
-            era == null || !exo.playWhenReady || settings.cacheLimitMb <= 0 || graph.watch.offline -> 0
+            era == null || !exo.playWhenReady || settings.cacheLimitMb <= 0 || graph.watch.state.value.confirmedOffline -> 0
             else -> {
                 val connectivity = getSystemService(android.net.ConnectivityManager::class.java)
                 val saver = connectivity?.restrictBackgroundStatus == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
@@ -4309,7 +4311,7 @@ class PlaybackService : MediaLibraryService() {
         // the song playing, 1 the next.
         account.lyrics.ahead(listOf(now.id) + FetchAhead.upcoming(player.queue, 5) { false }) { place ->
             when {
-                graph.watch.offline -> false
+                graph.watch.state.value.confirmedOffline -> false
                 connectivity?.restrictBackgroundStatus == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED -> false
                 connectivity?.isActiveNetworkMetered == true -> place <= FetchAhead.ON_MOBILE_DATA
                 else -> true

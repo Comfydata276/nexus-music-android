@@ -339,7 +339,7 @@ class Downloads(
                 gate()
             }
         }
-        scope.launch(Dispatchers.Main.immediate) { reach.map { it.offline }.distinctUntilChanged().collect { gate() } }
+        scope.launch(Dispatchers.Main.immediate) { reach.map { it.confirmedOffline }.distinctUntilChanged().collect { gate() } }
         // The last cover kept with the downloads done: the unmetered network may be let go.
         scope.launch(Dispatchers.Main.immediate) { pinning.collect { if (initialized && !closing) wantsUnmetered() } }
     }
@@ -381,7 +381,7 @@ class Downloads(
             wifiOnly && route == null -> Held.WIFI
             // (Not yet answered on that network is not a yes.)
             wifiOnly && !(route != null && answersOn(route)) -> Held.SERVER
-            !wifiOnly && reach.value.unreachable -> Held.SERVER
+            !wifiOnly && reach.value.confirmedUnreachable -> Held.SERVER
             !wifiOnly && !net.connected -> Held.NETWORK
             stopped -> Held.ANDROID
             else -> Held.NOTHING
@@ -1689,7 +1689,7 @@ class Downloads(
             val bound = if (wifiOnly) unmetered.now.value ?: return@pin null else null
             // (No cover is asked of a server known to be out of reach, nor sent by an
             // unmetered network before the server has answered on it: waited for, a while.)
-            if (!wifiOnly && reach.value.offline) return@pin null
+            if (!wifiOnly && reach.value.confirmedOffline) return@pin null
             if (bound != null && kotlinx.coroutines.withTimeoutOrNull(ANSWER_WAIT_MILLIS) { answersThere.first { answersOn(bound) } } == null) return@pin null
             withContext(Dispatchers.IO) {
                 if (!mayPin(generation)) return@withContext null

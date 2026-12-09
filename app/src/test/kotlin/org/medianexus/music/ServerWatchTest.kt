@@ -697,11 +697,13 @@ class ServerWatchTest {
         assertFalse("older yes after newer give-up is believed", watch.state.value.unreachable)
         assertEquals(1, online)
 
-        // Order 2: ping 1 gives up at 5 s; ping 2 starts at 6 s and fails immediately (refused); ping 1's yes arrives at 8 s.
+        // Order 2 (M2): ping 1 gives up at 5 s; ping 2 starts at 6 s and fails with a REAL refusal;
+        // ping 1's older yes arrives at 8 s -> MUST be ignored (still out of reach, no online callback).
         pings = 0
         online = 0
         n = 0
         val firstGate2 = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val reached2 = mutableListOf<Boolean>()
         val watch2 = ServerWatch(
             backgroundScope,
             ping = {
@@ -710,20 +712,24 @@ class ServerWatchTest {
             },
             cameOnline = { online++ }, signInGone = { signedOut++ },
             clock = { testScheduler.currentTime },
+            onPingReached = { reached2 += it },
         )
         watch2.check()
         advanceTimeBy(5_001)
         runCurrent()
         assertTrue(watch2.state.value.unreachable)
+        assertFalse("5 s give-up alone is unsure, not confirmed", watch2.state.value.confirmed)
         advanceTimeBy(1_000)
         watch2.browseCheck()
         runCurrent()
         assertEquals(2, pings)
-        assertTrue(watch2.state.value.unreachable)
+        assertTrue(watch2.state.value.confirmedUnreachable)
+        assertEquals(listOf(false), reached2)
         firstGate2.complete(Unit)
         runCurrent()
-        assertFalse("older yes after newer refusal is believed", watch2.state.value.unreachable)
-        assertEquals(1, online)
+        assertTrue("older yes after newer real refusal must stay offline", watch2.state.value.unreachable)
+        assertEquals(0, online)
+        assertEquals("old yes did not signal LocalAccess", listOf(false), reached2)
 
         // Order 3: ping 1 gives up at 5 s; ping 2 starts at 6 s and is in flight when ping 1's yes arrives at 8 s;
         // ping 2 later fails (NonCancellable) at 9 s and must NOT knock it back offline.
@@ -863,5 +869,228 @@ class ServerWatchTest {
         assertEquals("five rapid browseChecks sent one ping", 2, pings)
         assertFalse(watch.state.value.unreachable)
         assertEquals(1, online)
+    }
+
+    // ---- P75 step 3: M1 (unsure vs confirmed), M2 (world fence), M4 (LocalAccess ping signal) ---
+
+    /** M1: a later ping's 5 s give-up sets browsing offline (unsure) without setting confirmedOffline
+     *  (playback/downloads keep running); real failure promotes to confirmed; first-ask 4 s give-up
+     *  is confirmed immediately as on the line. */
+    @Test
+    fun laterPingGiveUpIsUnsureUntilRealFailureAndConfirmedOnFirstAskOrRealFailure() = runTest {
+        // 1. Later ping gives up at 5 s -> browsing offline, playback/downloads NOT offline; late yes at 8 s -> online.
+        val lateYesGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = { pings++; lateYesGate.await() },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        watch.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue("browsing offline at 5 s", watch.offline)
+        assertFalse("playback/downloads NOT offline on 5 s wait", watch.state.value.confirmedOffline)
+        assertFalse(watch.state.value.confirmedUnreachable)
+        lateYesGate.complete(Unit)
+        runCurrent()
+        assertFalse(watch.offline)
+        assertFalse(watch.state.value.confirmedOffline)
+        assertEquals(1, online)
+
+        // 2. Later ping gives up at 5 s (unsure), then really fails on the wire -> promoted to confirmed.
+        val lateFailGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val reached = mutableListOf<Boolean>()
+        val watch2 = ServerWatch(
+            backgroundScope,
+            ping = { lateFailGate.await(); throw ApiError.Network("timed out") },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+            onPingReached = { reached += it },
+        )
+        watch2.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue(watch2.offline)
+        assertFalse(watch2.state.value.confirmedOffline)
+        assertEquals("no LocalAccess signal on 5 s wait alone", emptyList<Boolean>(), reached)
+        lateFailGate.complete(Unit)
+        runCurrent()
+        assertTrue("promoted to confirmed on real wire failure", watch2.state.value.confirmedOffline)
+        assertTrue(watch2.state.value.confirmedUnreachable)
+        assertEquals(listOf(false), reached)
+
+        // 3. First ask 4 s give-up is confirmed immediately (unchanged from line).
+        val watch3 = ServerWatch(
+            backgroundScope,
+            ping = { kotlinx.coroutines.delay(10_000) },
+            cameOnline = {}, signInGone = {},
+            firstGivesUpAfter = 4_000,
+            clock = { testScheduler.currentTime },
+        )
+        watch3.begin(networkThere = true)
+        advanceTimeBy(4_001)
+        runCurrent()
+        assertTrue(watch3.offline)
+        assertTrue("first ask 4 s give-up is confirmed as on the line", watch3.state.value.confirmedOffline)
+    }
+
+    /** M2: a slow check gives up, then network is lost (tunnel) -> old yes must NOT bring it online
+     *  or trigger Back online or LocalAccess. */
+    @Test
+    fun lateYesAfterNetworkLostChangesNothingAndFiresNoSideEffects() = runTest {
+        val oldReply = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val reached = mutableListOf<Boolean>()
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = { pings++; kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { oldReply.await() } },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+            onPingReached = { reached += it },
+        )
+        watch.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue(watch.offline)
+        assertFalse(watch.state.value.confirmedOffline)
+        // Enter tunnel: network lost promotes to confirmed and fences the old ping.
+        watch.noNetwork()
+        assertTrue(watch.state.value.confirmedOffline)
+        // Buffered response from before the tunnel finishes decoding.
+        oldReply.complete(Unit)
+        runCurrent()
+        assertTrue("must stay offline after network loss", watch.state.value.confirmedOffline)
+        assertEquals(0, online)
+        assertEquals(emptyList<Boolean>(), reached)
+    }
+
+    /** M2: Offline mode toggled on and off while an old ping reply is pending -> old reply changes nothing. */
+    @Test
+    fun lateYesAfterOfflineModeToggledOnAndOffChangesNothing() = runTest {
+        val oldReply = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val newReply = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val reached = mutableListOf<Boolean>()
+        var n = 0
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = {
+                pings++
+                if (++n == 1) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { oldReply.await() }
+                else newReply.await()
+            },
+            cameOnline = { online++ }, signInGone = { signedOut++ }, caughtUp = { caughtUp++ },
+            clock = { testScheduler.currentTime },
+            onPingReached = { reached += it },
+        )
+        watch.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        watch.manual(true)
+        watch.manual(false)
+        runCurrent()
+        assertTrue("still offline until new check answers", watch.offline)
+        assertFalse(watch.state.value.sure)
+        // Old reply from before Offline toggle arrives: ignored completely.
+        oldReply.complete(Unit)
+        runCurrent()
+        assertTrue(watch.offline)
+        assertFalse(watch.state.value.sure)
+        assertEquals(0, online)
+        assertEquals(0, caughtUp)
+        assertEquals(emptyList<Boolean>(), reached)
+        // Current check answers: now online quietly (caughtUp).
+        newReply.complete(Unit)
+        runCurrent()
+        assertFalse(watch.offline)
+        assertEquals(1, caughtUp)
+        assertEquals(0, online)
+        assertEquals(listOf(true), reached)
+    }
+
+    /** M2: password changed on server (code 40 invalidates pass / worldToken) or sign-out fence
+     *  while old ping reply is pending -> no Back online, no catch-up, no LocalAccess side effect. */
+    @Test
+    fun lateYesAfterPasswordRefusedOrFenceChangesNothing() = runTest {
+        var token: Any? = Any()
+        val oldReply = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val reached = mutableListOf<Boolean>()
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = { pings++; kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { oldReply.await() } },
+            cameOnline = { online++ }, signInGone = { signedOut++ }, caughtUp = { caughtUp++ },
+            clock = { testScheduler.currentTime },
+            worldToken = { token },
+            onPingReached = { reached += it },
+        )
+        watch.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue(watch.offline)
+        // Password changed on server -> another request received code 40 -> pass refused -> worldToken is null.
+        token = null
+        oldReply.complete(Unit)
+        runCurrent()
+        assertTrue("refused pass blocks old yes", watch.offline)
+        assertEquals(0, online)
+        assertEquals(0, caughtUp)
+        assertEquals(emptyList<Boolean>(), reached)
+
+        // Fence (sign-out pressed before reset) blocks old yes and its side effects too.
+        val token2 = Any()
+        val oldReply2 = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val reached2 = mutableListOf<Boolean>()
+        val watch2 = ServerWatch(
+            backgroundScope,
+            ping = { kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { oldReply2.await() } },
+            cameOnline = { online++ }, signInGone = {},
+            clock = { testScheduler.currentTime },
+            worldToken = { token2 },
+            onPingReached = { reached2 += it },
+        )
+        watch2.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        watch2.fence()
+        oldReply2.complete(Unit)
+        runCurrent()
+        assertTrue(watch2.offline)
+        assertEquals(0, online)
+        assertEquals(emptyList<Boolean>(), reached2)
+    }
+
+    /** M4: watch's own ping tells LocalAccess what it observed (blocked -> false, cert error -> true,
+     *  ok -> true) without re-entering ServerWatch, and respects the M2 world fence. */
+    @Test
+    fun watchPingReportsReachabilityToLocalAccessWithoutReenteringWatch() = runTest {
+        val reached = mutableListOf<Boolean>()
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = { pings++; answer() },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+            onPingReached = { reached += it },
+        )
+        // 1. LocalNetworkBlocked / unanswered network error -> LocalAccess hears false.
+        answer = { throw ApiError.Network("Nexus Music isn't allowed to reach devices on your home network.", answered = false, unsent = true) }
+        watch.check()
+        runCurrent()
+        assertEquals(1, pings)
+        assertTrue(watch.state.value.confirmedUnreachable)
+        assertEquals(listOf(false), reached)
+
+        // 2. Certificate error (answered = true) -> LocalAccess hears true (cert distinction preserved).
+        answer = { throw ApiError.Network("The server's certificate isn't one this phone trusts.", answered = true) }
+        watch.networkBack()
+        runCurrent()
+        assertEquals(2, pings)
+        assertEquals(listOf(false, true), reached)
+
+        // 3. Server answers OK -> LocalAccess hears true, online once.
+        answer = {}
+        watch.networkBack()
+        runCurrent()
+        assertEquals(3, pings)
+        assertFalse(watch.offline)
+        assertEquals(listOf(false, true, true), reached)
     }
 }

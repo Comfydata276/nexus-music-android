@@ -22,9 +22,19 @@ data class Reach(
      *  first, and nothing waits on the server that has an answer here (the car, started
      *  cold in a dead spot, must not sit waiting to find out there is no signal). */
     val sure: Boolean = true,
+    /** True when [unreachable] rests on real evidence (network lost, a failed ping, or the
+     *  cold-start 4 s give-up); false when a later ping only gave up at 5 s and is still
+     *  listening. Browsing uses [offline]; playback and downloads use [confirmedOffline]. */
+    val confirmed: Boolean = unreachable,
 ) {
-    /** Nothing should be expected of the server (Windows' `is_offline`). */
+    /** Nothing should be expected of the server for browsing/lists (Windows' `is_offline`). */
     val offline: Boolean get() = manual || unreachable
+
+    /** Out of reach on real evidence (not a later ping's 5 s wait still listening). */
+    val confirmedUnreachable: Boolean get() = unreachable && confirmed
+
+    /** Offline for playback and downloads: manual offline or [confirmedUnreachable]. */
+    val confirmedOffline: Boolean get() = manual || confirmedUnreachable
 }
 
 /**
@@ -90,6 +100,12 @@ class ServerWatch(
     private val wanted: () -> Boolean = { true },
     /** The clock the time out of reach is counted on (milliseconds). */
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    /** Identity of the active account/server/pass world (null when refused or signed out); a
+     *  ping's answer and side effects apply only while this stays identical. */
+    private val worldToken: () -> Any? = { Unit },
+    /** Told what the watch's own ping observed of reachability, inside the same world fence
+     *  (used for `LocalAccess`, without feeding the ping back into `ServerWatch`). */
+    private val onPingReached: (Boolean) -> Unit = {},
 ) {
     private val now = MutableStateFlow(Reach())
     val state: StateFlow<Reach> = now.asStateFlow()
@@ -114,6 +130,9 @@ class ServerWatch(
      */
     private val turns = java.util.concurrent.atomic.AtomicLong()
     private var applied = 0L
+    /** Highest turn that ended in a real failure or refusal (never a 5 s give-up); an older
+     *  ping's late yes cannot override a later real failure. */
+    private var realFailureTurn = 0L
 
     /** When the ask now in flight (or most recently begun) began (by [clock]); -1 before any. */
     @Volatile private var askedAt = -1L
@@ -162,7 +181,7 @@ class ServerWatch(
                 now.value = now.value.copy(sure = false)
             } else {
                 assumed = true
-                gone()
+                gone(confirmed = true)
             }
         }
         // (Asked all the same with no network: a server on the phone itself, or over a link
@@ -172,7 +191,10 @@ class ServerWatch(
 
     /** The phone has lost its network: the server is out of reach until it answers. */
     fun noNetwork() = synchronized(lock) {
-        if (!now.value.manual && !now.value.unreachable) gone()
+        generation.incrementAndGet()
+        asking?.cancel()
+        asking = null
+        if (!now.value.manual && !now.value.confirmedUnreachable) gone(confirmed = true)
     }
 
     /**
@@ -187,7 +209,12 @@ class ServerWatch(
         synchronized(lock) {
             val was = now.value
             if (was.manual == on) return
+            generation.incrementAndGet()
             if (on) {
+                asking?.cancel()
+                asking = null
+                loop?.cancel()
+                loop = null
                 switchedOff = false
                 now.value = was.copy(manual = true)
                 return
@@ -195,7 +222,7 @@ class ServerWatch(
             // (Its first answer after this is no return worth announcing: see [answered].)
             switchedOff = true
             goneAt = clock()
-            now.value = was.copy(manual = false, unreachable = true, sure = false)
+            now.value = was.copy(manual = false, unreachable = true, sure = false, confirmed = true)
         }
         ask(first = true, afresh = true)
     }
@@ -237,7 +264,18 @@ class ServerWatch(
 
     /** The phone has a network again, or may now reach the home network: worth asking. */
     fun networkBack() {
-        if (now.value.unreachable && !now.value.manual) ask(afresh = true)
+        val probe = synchronized(lock) {
+            generation.incrementAndGet()
+            now.value.unreachable && !now.value.manual
+        }
+        if (probe) ask(afresh = true)
+    }
+
+    /** Fences any in-flight or retained ping immediately (e.g. sign-out pressed before reset). */
+    fun fence() = synchronized(lock) {
+        generation.incrementAndGet()
+        asking?.cancel()
+        asking = null
     }
 
     /** Whoever was signed in has gone: what was found out about their server goes too. */
@@ -249,33 +287,53 @@ class ServerWatch(
             asking?.cancel()
             asking = null
             askedAt = -1L
+            realFailureTurn = 0L
             assumed = false
-            now.value = now.value.copy(unreachable = false, sure = true)
+            now.value = now.value.copy(unreachable = false, sure = true, confirmed = false)
         }
+    }
+
+    /** Under [lock]: whether the world a ping was started in still stands. */
+    private fun sameWorld(asked: Long, askedToken: Any?): Boolean =
+        generation.get() == asked && askedToken != null && worldToken() === askedToken && !now.value.manual
+
+    private fun reachedOf(error: ApiError?): Boolean? = when {
+        error == null -> true
+        error === TOO_SLOW || error === NOT_ASKED -> null
+        error is ApiError.Network -> error.answered
+        error is ApiError.Server -> error.httpStatus < 500
+        else -> false
     }
 
     private suspend fun askOnce(first: Boolean = false) {
         val asked = generation.get()
+        val askedToken = worldToken()
         val turn = turns.incrementAndGet()
         // (May not be asked: the same as no answer.)
         val limit = if (first && firstGivesUpAfter > 0) firstGivesUpAfter else givesUpAfter
         val error: ApiError? = if (!mayAsk()) {
             NOT_ASKED
         } else if (limit > 0) {
-            boundedAsk(first, asked, limit)
+            boundedAsk(first, asked, askedToken, turn, limit)
         } else try {
             if (first) firstPing() else ping()
             null
         } catch (e: ApiError) {
             e
         }
+        var pingReached: Boolean? = null
         val tell: (() -> Unit)? = synchronized(lock) {
-            // The account this was asked for has gone meanwhile: its answer is nobody's.
-            if (generation.get() != asked) return
+            // The world this was asked in has ended meanwhile: its answer is nobody's.
+            if (!sameWorld(asked, askedToken)) return
             // An ask begun after this one has already been answered: this answer is the older
             // news, and changes nothing. Asked and acted on in one step (see [turns]).
             if (turn < applied) return
+            if (error == null && turn < realFailureTurn) return
             applied = turn
+            if (error != null && error !== TOO_SLOW && error !== NOT_ASKED && turn > realFailureTurn) {
+                realFailureTurn = turn
+            }
+            pingReached = reachedOf(error)
             when {
                 error == null -> answered()
                 error.signInRefused -> {
@@ -289,23 +347,25 @@ class ServerWatch(
                 // phone and keep asking.
                 else -> {
                     switchedOff = false
-                    gone()
+                    gone(confirmed = first || error !== TOO_SLOW)
                     null
                 }
             }
         }
+        pingReached?.let(onPingReached)
         tell?.invoke()
     }
 
     /**
-     * An ask given up after `limit` milliseconds (so a black hole flips the app offline promptly),
-     * **but not thrown away**: a slow connection that answers after the limit is the server there
-     * now, and brings the app online at once with no second ping ([lateYes]). A late error changes
-     * nothing.
+     * An ask given up after `limit` milliseconds (so a black hole flips browsing offline promptly),
+     * **but not thrown away**: a slow connection that answers after the limit brings the app
+     * online at once ([lateYes]) if its world still stands; a real failure after the limit
+     * promotes an unsure dip to confirmed ([lateNo]).
      */
-    private suspend fun boundedAsk(first: Boolean, asked: Long, limit: Long): ApiError? {
+    private suspend fun boundedAsk(first: Boolean, asked: Long, askedToken: Any?, turn: Long, limit: Long): ApiError? {
         var givenUp = false
-        var succeeded = false
+        var done = false
+        var outcome: ApiError? = null
         val reply = scope.async {
             val result = try {
                 if (first) firstPing() else ping()
@@ -313,11 +373,14 @@ class ServerWatch(
             } catch (e: ApiError) {
                 e
             }
-            val tellLate = result == null && synchronized(lock) {
-                succeeded = true
+            val late = synchronized(lock) {
+                outcome = result
+                done = true
                 givenUp
             }
-            if (tellLate) lateYes(asked)
+            if (late) {
+                if (result == null) lateYes(asked, askedToken, turn) else lateNo(asked, askedToken, turn, result)
+            }
             result
         }
         val inTime = try {
@@ -328,27 +391,51 @@ class ServerWatch(
             throw e
         }
         if (inTime) return reply.await()
-        val alreadyYes = synchronized(lock) {
+        val finished = synchronized(lock) {
             givenUp = true
-            succeeded
+            done
         }
-        if (alreadyYes) {
-            lateYes(asked)
-            return null
-        }
+        if (finished) return outcome
         return TOO_SLOW
     }
 
-    /** A ping answered after its give-up limit: a yes that arrives is the freshest fact for this
-     *  account and is believed at once (no second ping), unless offline mode is on by hand. */
-    private fun lateYes(asked: Long) {
+    /** A ping answered yes after its give-up limit: brings the app online at once (no second
+     *  ping) only if its world still stands and no later ping has ended in a real failure. */
+    private fun lateYes(asked: Long, askedToken: Any?, turn: Long) {
         val tell: (() -> Unit)? = synchronized(lock) {
-            if (generation.get() != asked || now.value.manual) return
+            if (!sameWorld(asked, askedToken) || turn < realFailureTurn) return
             applied = turns.incrementAndGet()
             asking?.cancel()
             asking = null
             answered()
         }
+        onPingReached(true)
+        tell?.invoke()
+    }
+
+    /** A given-up ping really failed on the wire: records the failure, tells `LocalAccess`, and
+     *  promotes an unsure dip to confirmed offline. */
+    private fun lateNo(asked: Long, askedToken: Any?, turn: Long, error: ApiError) {
+        var pingReached: Boolean? = null
+        val tell: (() -> Unit)? = synchronized(lock) {
+            if (!sameWorld(asked, askedToken)) return
+            if (!now.value.unreachable && turn < applied) return
+            if (turn > realFailureTurn) realFailureTurn = turn
+            pingReached = reachedOf(error)
+            when {
+                error.signInRefused -> {
+                    now.value = now.value.copy(sure = true)
+                    switchedOff = false
+                    signInGone
+                }
+                now.value.unreachable && !now.value.confirmed -> {
+                    now.value = now.value.copy(confirmed = true)
+                    null
+                }
+                else -> null
+            }
+        }
+        pingReached?.let(onPingReached)
         tell?.invoke()
     }
 
@@ -366,10 +453,10 @@ class ServerWatch(
     }
 
     /** Under [lock]. */
-    private fun gone() {
+    private fun gone(confirmed: Boolean) {
         if (now.value.manual) return
         if (!now.value.unreachable) goneAt = clock()
-        now.value = now.value.copy(unreachable = true, sure = true)
+        now.value = now.value.copy(unreachable = true, sure = true, confirmed = confirmed || now.value.confirmed)
         if (loop?.isActive == true) return
         loop = scope.launch {
             while (true) {
@@ -389,7 +476,7 @@ class ServerWatch(
     private fun back(quiet: Boolean): (() -> Unit)? {
         val was = now.value
         if (!was.unreachable) return null
-        now.value = was.copy(unreachable = false, sure = true)
+        now.value = was.copy(unreachable = false, sure = true, confirmed = false)
         loop?.cancel()
         loop = null
         // Taken to be out of reach only because the phone had no network when the app
