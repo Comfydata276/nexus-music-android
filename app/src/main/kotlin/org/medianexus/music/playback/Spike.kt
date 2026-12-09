@@ -1,18 +1,19 @@
 package org.medianexus.music.playback
 
 // THROWAWAY spike (b1rs): never merged. Debug commands that drive the two real tokens and
-// notification 1001 by hand, so the platform is the only thing under test.
+// the foreground notifications by hand, so the platform is the only thing under test.
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -26,89 +27,103 @@ import org.medianexus.music.R
 internal class Spike(
     private val service: PlaybackService, private val main: Handler, private val exo: ExoPlayer,
     private val local: MediaSession, private val openApp: () -> PendingIntent,
-    private val enter: (Notification) -> Unit, private val type: () -> Int,
+    private val type: () -> Int,
+    /** The real local start: a library lookup, then `player.play` (through `mayPlay`); park = load paused. */
+    private val startLocal: (park: Boolean) -> Unit,
+    private val pauseLocal: () -> Unit,
+    /** Today's line: `holdForeground` (its token-free 1001) for a pending start. */
+    private val hold: () -> Boolean,
 ) {
     private var follower: MediaSession? = null
-    var direct = false                  // the app's empty-queue guard lets the spike's own play stand
+    private var hostPlayer: HostPlayer? = null
+    var direct = false                  // the app's empty-queue guard lets a spike-set item stand
     private var ticking = false
+    private var cardWhenPlaying = false   // write the local media card on 1001 once local audio plays
+    private var releaseWhenPlaying = false
+    private val nm get() = service.getSystemService(NotificationManager::class.java)
 
-    fun mark(what: String) = Log.i(TAG, "MARK $what up=${SystemClock.uptimeMillis()} svc=${System.identityHashCode(service)} type=${type()}")
+    fun mark(what: String) = Log.i(TAG, "MARK $what up=${SystemClock.uptimeMillis()} svc=${System.identityHashCode(service)} type=${type()} fgid=${fgId}")
+    private var fgId = 0
 
     init {
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 mark("exo_state=${stateName(state)} items=${exo.mediaItemCount} pwr=${exo.playWhenReady}")
             }
-            override fun onIsPlayingChanged(playing: Boolean) { mark("exo_isPlaying=$playing position=${exo.currentPosition}") }
-            override fun onPlayWhenReadyChanged(pwr: Boolean, reason: Int) { mark("exo_playWhenReady=$pwr reason=$reason")
+            override fun onIsPlayingChanged(playing: Boolean) {
+                mark("exo_isPlaying=$playing position=${exo.currentPosition}")
+                if (playing && cardWhenPlaying) {
+                    cardWhenPlaying = false
+                    write(LOCAL, card(local, "Local song", "Playing on this phone"), "local media card (W)")
+                    if (releaseWhenPlaying) { releaseWhenPlaying = false; release("after the verified local write") }
+                }
+                if (playing) tick()
             }
+            override fun onPlayWhenReadyChanged(pwr: Boolean, reason: Int) { mark("exo_playWhenReady=$pwr reason=$reason") }
         })
     }
 
-    /** One command from `am broadcast` or the service's own start. */
+    /** One command from `am broadcast`. */
     fun run(cmd: String, arg: String?) {
         mark("cmd $cmd arg=$arg")
+        val id = if (arg?.contains("shared") == true) LOCAL else FOLLOW
         when (cmd) {
-            // B: ordinary self-start from the live service, then immediate promotion with the host card.
-            "enter" -> enterFollow(foregroundStart = false)
-            "enter_fgs" -> enterFollow(foregroundStart = true)
-            // A: replace 1001 in place with the local starting card, then release by mode.
-            "takeover" -> takeover(arg ?: "buffer")
-            // B: a simulated hand-over answered in the dark: the local card and a ready stream.
-            "handover" -> takeover("ready")
-            "teardown" -> { direct = false; exo.stop(); exo.clearMediaItems(); release("teardown")
-                androidx.core.app.ServiceCompat.stopForeground(service, androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE)
-                mark("stopForeground done"); service.stopSelf(); mark("stopSelf done") }
+            // Follower entry: an ordinary self-start, then the follower's MediaStyle card (playing or paused) on `id`.
+            "enter" -> { selfStart(); write(id, card(follower(playing = arg?.contains("paused") != true), "PC song", "Made-up Band on Porch"), "follower card") }
+            // E: an ordinary token-free notice on the follower id, no follower session at all.
+            "enter_plain" -> { selfStart(); write(FOLLOW, notice("Following Porch"), "plain follower notice") }
+            "pcpause" -> { hostPlayer?.update(face(false)); mark("follower now paused (truthful)") }
+            "park" -> startLocal(true)
+            // A local song that plays (started service; the line's hold through mayPlay), its media card on 1001.
+            "localplay" -> { selfStart(); cardWhenPlaying = true; startLocal(false) }
+            "pauselocal" -> pauseLocal()
+            // C (a)/(b): the forced cut. Token-free starting notice on 1001 first, release at once, lookup held.
+            "cut" -> { write(LOCAL, notice("Starting playback"), "token-free starting notice (H/P)"); release("forced cut, at once")
+                cardWhenPlaying = true; heldStart() }
+            // C (c), D and E hand-over: token-free notice, start now, card when playing, then release.
+            "takeover" -> { write(LOCAL, notice("Starting playback"), "token-free starting notice (H)")
+                cardWhenPlaying = true; releaseWhenPlaying = follower != null; startLocal(false) }
+            // C (e): the old shared-id case, the local MediaStyle starting card on 1001, release 2 s later, lookup held.
+            "shared_delay" -> { write(LOCAL, card(local, "Starting playback", "On this phone"), "local MediaStyle starting card (shared id)")
+                main.postDelayed({ release("2 s after the replacement write") }, 2_000); cardWhenPlaying = true; heldStart() }
+            // C (d): the reverse, local playing to the PC's card back.
+            "back" -> { write(FOLLOW, card(follower(playing = true), "PC song", "Made-up Band on Porch"), "follower card back")
+                pauseLocal(); main.postDelayed({ if (posted(LOCAL)) { nm.cancel(LOCAL); mark("cancel 1001 (still posted)") } else mark("1001 already gone") }, 500) }
+            // E controls: today's line, no follower, a pending local start held 5 s.
+            "pending" -> { mark("holdForeground -> ${hold()}"); cardWhenPlaying = true; main.postDelayed({ startLocal(false) }, 5_000) }
+            "teardown" -> { cardWhenPlaying = false; releaseWhenPlaying = false; direct = false; exo.pause(); exo.stop(); release("teardown")
+                ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE); nm.cancel(LOCAL); nm.cancel(FOLLOW)
+                mark("stopForeground + cancels done"); service.stopSelf(); mark("stopSelf done") }
         }
     }
 
-    private fun enterFollow(foregroundStart: Boolean) {
-        val s = follower ?: MediaSession.Builder(service, HostPlayer(main.looper) { _, _ -> }.also {
-            it.update(HostFace("spike-song", 1, "Spike Song", "Made-up Band", "Made-up Album", "Made-up Band on Porch",
-                null, true, false, true, 180_000, 30_000, null))
-        }).setId("follow").setSessionActivity(openApp()).build().also { follower = it; mark("follower token made ${it.token}") }
-        val intent = Intent(service, PlaybackService::class.java).setAction(ACTION)
-            .putExtra("cmd", "started").putExtra("arg", if (foregroundStart) "fgs" else "plain")
-        val name = if (foregroundStart) service.startForegroundService(intent) else service.startService(intent)
-        mark("self-start ${if (foregroundStart) "startForegroundService" else "startService"} -> $name")
-        enter(card(s, "Spike Song", "Made-up Band on Porch"))
-        mark("bridge write host card on 1001 (receipt: startForeground returned)")
+    private fun heldStart() { mark("local lookup held ${HOLD_MS} ms"); main.postDelayed({ mark("local lookup let go"); startLocal(false) }, HOLD_MS) }
+
+    private fun selfStart() {
+        val name = service.startService(Intent(service, PlaybackService::class.java).setAction(ACTION).putExtra("arg", "plain"))
+        mark("self-start startService -> $name")
     }
 
-    private fun takeover(mode: String) {
-        enter(card(local, "Starting playback", "On this phone"))
-        mark("bridge write local starting card on 1001 (receipt: startForeground returned) mode=$mode")
-        val url = if (mode == "ready") READY_URL else SLOW_URL
-        when (mode) {
-            "buffer" -> { play(url); releaseWhen("held in BUFFERING") { exo.playbackState == Player.STATE_BUFFERING && exo.playWhenReady } }
-            "empty" -> { release("before any item (forced cut)"); main.postDelayed({ play(url) }, 3_000) }
-            "ready" -> { play(url); releaseWhen("local playing") { exo.isPlaying } }
-        }
-        tick()
+    private fun write(id: Int, n: Notification, what: String) {
+        ServiceCompat.startForeground(service, id, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        fgId = id
+        mark("startForeground id=$id $what returned")
     }
 
-    /** Releases the follower 2 s after the local play, once the precondition holds (checked every 100 ms). */
-    private fun releaseWhen(what: String, holds: () -> Boolean) {
-        val since = SystemClock.uptimeMillis()
-        main.postDelayed(object : Runnable {
-            override fun run() {
-                if (follower == null) return
-                if (holds()) release("$what: state=${stateName(exo.playbackState)} pwr=${exo.playWhenReady} playing=${exo.isPlaying}")
-                else if (SystemClock.uptimeMillis() - since > 20_000) mark("PRECONDITION NOT MET ($what) state=${stateName(exo.playbackState)} pwr=${exo.playWhenReady}")
-                else main.postDelayed(this, 100)
-            }
-        }, 2_000)
-    }
+    private fun posted(id: Int) = nm.activeNotifications.any { it.id == id }
 
-    private fun play(url: String) {
-        direct = true
-        exo.setMediaItem(MediaItem.fromUri(url)); exo.prepare(); exo.play()
-        mark("local item set and play asked url=$url")
+    private fun face(playing: Boolean) = HostFace("spike-song", 1, "PC song", "Made-up Band", "Made-up Album", "Made-up Band on Porch",
+        null, playing, false, true, 180_000, 30_000, null)
+
+    private fun follower(playing: Boolean): MediaSession = follower ?: run {
+        val p = HostPlayer(main.looper) { _, _ -> }.also { it.update(face(playing)); hostPlayer = it }
+        MediaSession.Builder(service, p).setId("follow").setPeriodicPositionUpdateEnabled(false).setSessionActivity(openApp()).build()
+            .also { follower = it; mark("follower token made playing=$playing") }
     }
 
     private fun release(why: String) {
         val s = follower ?: return
-        follower = null
+        follower = null; hostPlayer = null
         mark("release follower token begin ($why)"); s.release(); mark("release follower token end")
     }
 
@@ -117,28 +132,35 @@ internal class Spike(
         ticking = true
         main.post(object : Runnable {
             override fun run() {
-                if (exo.mediaItemCount == 0 && follower == null && exo.playbackState == Player.STATE_IDLE) { ticking = false; return }
-                mark("local position=${exo.currentPosition} state=${stateName(exo.playbackState)} playing=${exo.isPlaying}")
+                if (!exo.isPlaying) { ticking = false; return }
+                mark("local position=${exo.currentPosition}")
                 main.postDelayed(this, 1_000)
             }
         })
     }
 
-    private fun card(token: MediaSession, title: String, text: String): Notification {
-        val nm = service.getSystemService(NotificationManager::class.java)
+    private fun channel(): String {
         val ch = DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID
         if (nm.getNotificationChannel(ch) == null) nm.createNotificationChannel(NotificationChannel(ch, "Playing", NotificationManager.IMPORTANCE_LOW))
-        return NotificationCompat.Builder(service, ch).setSmallIcon(R.drawable.ic_bars).setContentTitle(title).setContentText(text)
+        return ch
+    }
+
+    private fun notice(text: String): Notification = NotificationCompat.Builder(service, channel()).setSmallIcon(R.drawable.ic_bars)
+        .setContentTitle("Nexus Music").setContentText(text).setContentIntent(openApp()).setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setOnlyAlertOnce(true).setOngoing(true).setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE).build()
+
+    private fun card(token: MediaSession, title: String, text: String): Notification =
+        NotificationCompat.Builder(service, channel()).setSmallIcon(R.drawable.ic_bars).setContentTitle(title).setContentText(text)
             .setContentIntent(openApp()).setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setStyle(MediaStyleNotificationHelper.MediaStyle(token)).build()
-    }
 
     companion object {
         const val TAG = "B1RS"
         const val ACTION = "org.medianexus.music.SPIKE"
-        const val SLOW_URL = "http://127.0.0.1:7870/slow.wav"
-        const val READY_URL = "http://127.0.0.1:7870/ready.wav"
+        const val LOCAL = 1001
+        const val FOLLOW = 1002
+        const val HOLD_MS = 15_000L
         fun stateName(s: Int) = when (s) { 1 -> "IDLE"; 2 -> "BUFFERING"; 3 -> "READY"; 4 -> "ENDED"; else -> "$s" }
     }
 }

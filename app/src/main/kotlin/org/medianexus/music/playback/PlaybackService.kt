@@ -513,7 +513,15 @@ class PlaybackService : MediaLibraryService() {
             }
             // SPIKE b1rs: no FollowCard; the spike's commands drive the tokens by hand.
         }
-        spike = Spike(this, main, exo, session, ::openApp, { foreground.enter(it) }, { foregroundServiceType })
+        spike = Spike(this, main, exo, session, ::openApp, { foregroundServiceType },
+            startLocal = { park -> era?.let { e -> e.scope.launch {
+                spike?.mark("local lookup begin (library.randomSongs)")
+                val songs = runCatching { e.account.library.randomSongs(3) }.getOrElse { spike?.mark("lookup failed $it"); emptyList() }
+                spike?.mark("local lookup end: ${songs.size} songs; player.play(playNow=${!park}) through mayPlay")
+                player.play(songs, 0, "spike", playNow = !park)
+            } } ?: spike?.mark("no account: no local start") },
+            pauseLocal = { player.pause(); spike?.mark("player.pause() done") },
+            hold = { holdForeground(why = "spike pending start") })
         spike?.mark("service created")
         val spikeIn = object : android.content.BroadcastReceiver() {
             override fun onReceive(context: android.content.Context, intent: Intent) {
