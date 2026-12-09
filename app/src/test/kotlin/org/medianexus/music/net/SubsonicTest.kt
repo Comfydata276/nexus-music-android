@@ -6,6 +6,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -479,5 +480,27 @@ class SubsonicTest {
         expect<ApiError.Network> { api.fetchBytes(api.coverUrl("c1", 300), 5) }
         server.enqueue(MockResponse.Builder().code(404).build())
         assertEquals("Can't reach the server. HTTP status 404.", expect<ApiError.Network> { api.fetchBytes(api.coverUrl("c1", 300), 5) }.message)
+    }
+
+    /** P76 F4: an own list looked at again whose answer is byte for byte the one kept is not
+     *  decoded; one that differs is, and its hash is what is kept next. */
+    @Test
+    fun anAnswerTheSameAsTheOneKeptIsNotDecoded() = runBlocking {
+        val starred = """"starred2":{"song":[{"id":"s1","title":"One"}]}"""
+        ok(starred)
+        val first = SameBody(kept = null)
+        assertEquals(listOf("s1"), withContext(first) { client().starred() }.songs.map { it.id })
+        ok(starred)
+        val second = SameBody(kept = first.seen)
+        try {
+            withContext(second) { client().starred() }
+            fail("decoded an answer the same as the one kept")
+        } catch (_: SameBody.Same) {
+        }
+        assertEquals(first.seen, second.seen)
+        ok(""""starred2":{"song":[{"id":"s2","title":"Two"}]}""")
+        val third = SameBody(kept = first.seen)
+        assertEquals(listOf("s2"), withContext(third) { client().starred() }.songs.map { it.id })
+        assertFalse(third.seen == first.seen)
     }
 }

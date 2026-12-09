@@ -49,7 +49,8 @@ class KeepingUpTest {
 
     /** Each reading of Liked songs waits for the test to hand its answer. */
     private val listAnswers = Channel<Found>(Channel.UNLIMITED)
-    private val likedSpec = PageSpec("liked", Found.serializer()) { listAnswers.receive() }
+    @Volatile private var listsAsked = 0
+    private val likedSpec = PageSpec("liked", Found.serializer()) { listsAsked++; listAnswers.receive() }
 
     /** Each reading of one song: which song was asked, and the answer the test gives it. */
     private val songAsks = Channel<Pair<String, CompletableDeferred<Song>>>(Channel.UNLIMITED)
@@ -152,6 +153,30 @@ class KeepingUpTest {
         look.cancelAndJoin()
     }
 
+    /** F1, the other way round (the reader's case): a slow reading of the song shown, asked
+     *  before a reading of Liked songs that has since been taken, does not turn the heart back
+     *  nor take the row away. */
+    @Test
+    fun aSongReadingAskedBeforeALikedSongsReadingTakenSinceDoesNotTurnTheHeartBack() = runBlocking {
+        val rig = rig()
+        // The song shown read at 2 000 (a slow getSong): the server then had it not liked ...
+        wall = 2_000
+        rig.keeping.front.value = true
+        rig.keeping.song.value = "a"
+        val (_, answer) = nextSongAsk()
+        // ... liked on another device; Liked songs read at 3 000 has it, and is taken first.
+        wall = 3_000
+        val look = scope.launch { rig.keeping.look(likedSpec, "opened") }
+        listAnswers.send(Found(songs = listOf(a.copy(starred = "x"))))
+        rig.likes.waitFor(setOf("a"))
+        // The old song answer comes last: the heart stays filled and the row stays.
+        answer.complete(a.copy(starred = null))
+        withTimeout(never) { rig.keeping.heartsRead.first { it >= 1 } }
+        assertTrue(rig.likes.isLiked("a"))
+        assertEquals(listOf("a"), rig.likes.songsOf(rig.pages.kept(likedSpec))?.map { it.id })
+        look.cancelAndJoin()
+    }
+
     @Test
     fun signedOutBetweenAskAndAnswerNothingIsTakenOrDrawn() = runBlocking {
         val rig = rig()
@@ -208,6 +233,63 @@ class KeepingUpTest {
         assertTrue(songAsks.isEmpty)
         rig.keeping.front.value = true
         assertEquals("a", nextSongAsk().first)
+    }
+
+    /** F5: a list left and opened again while its reading is out is not left asleep until that
+     *  reading's lost-read deadline: when the reading settles, the look now open takes its pace
+     *  from then. */
+    @Test
+    fun aListReopenedWhileItsReadingIsOutTakesItsPaceFromWhenThatReadingSettles() = runBlocking {
+        val rig = rig()
+        val first = scope.launch { rig.keeping.look(likedSpec, "opened") }
+        withTimeout(never) { while (rig.pages.inFlightFor("liked") == 0) kotlinx.coroutines.delay(5) }
+        val asked = listsAsked
+        first.cancelAndJoin()
+        // Opened again with the reading still out: nothing more is asked meanwhile.
+        val again = scope.launch { rig.keeping.look(likedSpec, "front") }
+        kotlinx.coroutines.delay(200)
+        assertEquals(asked, listsAsked)
+        // It comes back 31 s after it was asked: the look open now is due its next at once (30 s
+        // from that reading), not a minute on.
+        mono += 31_000
+        listAnswers.send(Found(songs = listOf(a)))
+        withTimeout(5_000) { while (listsAsked == asked) kotlinx.coroutines.delay(5) }
+        again.cancelAndJoin()
+    }
+
+    /** F4: an own list looked at again whose answer is byte for byte the one that made the page
+     *  is not decoded, kept again (drawn again) or written to disk again; after a change made
+     *  here it is, as one that differs is. */
+    @Test
+    fun anAnswerTheSameAsTheOneKeptIsNotDecodedDrawnOrWrittenAgain() = runBlocking {
+        val pages = PageCache(folder.root, scope, Dispatchers.IO, clock = { wall })
+        val bodies = Channel<String>(Channel.UNLIMITED)
+        var decoded = 0
+        val spec = PageSpec("same", Found.serializer()) {
+            val same = kotlin.coroutines.coroutineContext[org.medianexus.music.net.SameBody]
+            val body = bodies.receive()
+            same?.seen = org.medianexus.music.net.SameBody.hash(body.toByteArray())
+            if (same != null && same.seen == same.kept) throw org.medianexus.music.net.SameBody.Same()
+            decoded++
+            Found(songs = body.split(",").map { Song(id = it) })
+        }
+        bodies.send("a,b")
+        val made = pages.freshChange(spec, sameBody = true)
+        assertEquals(1, decoded)
+        bodies.send("a,b")
+        val again = pages.freshChange(spec, sameBody = true)
+        assertEquals(1, decoded)
+        assertEquals(-1L, again.revision)
+        assertTrue(again.value === pages.kept(spec))
+        assertEquals(listOf("a", "b"), again.value.songs.map { it.id })
+        // A change made here: the next answer is not the page as it stands, whatever its bytes.
+        pages.update(spec) { it.copy(songs = it.songs.take(1)) }
+        bodies.send("a,b")
+        assertTrue(pages.freshChange(spec, sameBody = true).revision > made.revision)
+        assertEquals(2, decoded)
+        bodies.send("a,b,c")
+        pages.freshChange(spec, sameBody = true)
+        assertEquals(3, decoded)
     }
 
     @Test

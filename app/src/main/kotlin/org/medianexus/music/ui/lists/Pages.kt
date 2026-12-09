@@ -128,7 +128,9 @@ fun AlbumPage(route: Route.Album) {
 @Composable
 fun PlaylistPage(route: Route.Playlist) {
     val res = LocalResources.current
-    val feed = rememberPageFeed(route.key, own = true) { it.playlist(route.id) }
+    // (Looked at by itself only once known to be the account's own: see `mine` below.)
+    val mineNow = remember { androidx.compose.runtime.mutableStateOf(false) }
+    val feed = rememberPageFeed(route.key, own = { mineNow.value }) { it.playlist(route.id) }
     if (fromDownloads(route.key, feed, feed.value?.songs)) {
         org.medianexus.music.ui.downloads.DownloadedListPage(Route.Downloaded(route.key, route.name))
         return
@@ -155,6 +157,7 @@ fun PlaylistPage(route: Route.Playlist) {
     // it can't be changed. And only with the server there: changes are never kept for later,
     // so without it the menus' changes say why, and there is nothing to drag.
     val mine = kept != null && playlists?.canEdit(kept) == true
+    androidx.compose.runtime.SideEffect { mineNow.value = mine }
     val online = !org.medianexus.music.ui.downloads.reachNow().let { it.offline || !it.sure }
     // Holding songs missing from the library: nothing is taken out or moved (its handles dimmed,
     // and it says why); songs can still be added.
@@ -184,7 +187,7 @@ fun PlaylistPage(route: Route.Playlist) {
 @Composable
 fun LikedPage() {
     val res = LocalResources.current
-    val feed = rememberPageFeed(Route.Liked.key, own = true) { it.liked() }
+    val feed = rememberPageFeed(Route.Liked.key, own = { true }) { it.liked() }
     if (fromDownloads(Route.Liked.key, feed, feed.value?.songs)) {
         org.medianexus.music.ui.downloads.DownloadedListPage(Route.Downloaded(Route.Liked.key))
         return

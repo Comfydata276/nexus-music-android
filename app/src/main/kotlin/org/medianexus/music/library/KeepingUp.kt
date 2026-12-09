@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -55,6 +56,12 @@ class KeepingUp(
 
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
+    /** Bumped as each own-list reading settles, answered or failed (F5). */
+    private val listsSettled = MutableStateFlow(0)
+
+    /** How many heart readings have been answered and dealt with (for tests). */
+    internal val heartsRead = MutableStateFlow(0)
+
     private fun ask(given: Core.OwnIn): Core.OwnOut =
         if (closed) Core.OwnOut() else Core.own(given)
 
@@ -94,6 +101,7 @@ class KeepingUp(
             ask(Core.OwnIn(own = own, call = "bar_look", now = now, song = song.value, shown = front.value, offline = offline.value)).read?.let(::readHeart)
             val take = ask(Core.OwnIn(own = own, call = "bar_answered", now = now, number = read.number, liked = found?.let { it.starred != null })).take
             if (take != null && found != null) likes.heardSong(found, take.liked, askedAt)
+            heartsRead.update { it + 1 }
             wake.trySend(Unit)
         }
     }
@@ -109,7 +117,9 @@ class KeepingUp(
             val seen = Core.OwnSeen(onScreen = true, windowShown = true, offline = offline.value)
             val ticket = ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = next, now = clock(), seen = seen)).ticket
             next = "tick"
-            if (ticket != null) {
+            // The reading is the account's, not this screen's: a page left (or covered) with it
+            // out still tells core how it went, and a look waiting on it wakes (F5).
+            if (ticket != null) scope.launch {
                 var told = false
                 val answered = {
                     told = true
@@ -118,13 +128,16 @@ class KeepingUp(
                     ask(Core.OwnIn(own = own, call = "list_answered", key = spec.key, ticket = ticket)).yes
                 }
                 try {
-                    pages.freshChange(spec, answered)
+                    pages.freshChange(spec, answered, sameBody = true)
                     // (Joined to a reading the page itself had begun: that one's answer is this one's.)
                     if (!told) answered()
                 } catch (_: ApiError) {
                     ask(Core.OwnIn(own = own, call = "list_failed", key = spec.key, ticket = ticket, now = clock()))
+                } finally {
+                    listsSettled.update { it + 1 }
                 }
-            }
+            }.join()
+            val settled = listsSettled.value
             val now = clock()
             val at = ask(Core.OwnIn(own = own, call = "list_next", key = spec.key, now = now, seen = seen.copy(offline = offline.value))).at
             if (at == null) {
@@ -132,7 +145,9 @@ class KeepingUp(
                 offline.first { !it }
                 next = "front"
             } else {
-                kotlinx.coroutines.delay((at - now).coerceAtLeast(1))
+                // (Or sooner, when a reading out under an earlier look settles: the pace is
+                // taken from then, not from that reading's lost-read deadline.)
+                withTimeoutOrNull((at - now).coerceAtLeast(1)) { listsSettled.first { it != settled } }
             }
         }
     }
