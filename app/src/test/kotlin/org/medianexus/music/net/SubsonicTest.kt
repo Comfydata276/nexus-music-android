@@ -503,4 +503,58 @@ class SubsonicTest {
         assertEquals(listOf("s2"), withContext(third) { client().starred() }.songs.map { it.id })
         assertFalse(third.seen == first.seen)
     }
+
+    /** O3: TLS reset/closed counts as DROPPED (not reached), while certificate failures and
+     *  real TLS alerts keep their exact existing meaning, words, and answeredOverTls = true. */
+    @Test
+    fun tlsResetOrClosedCountsAsDroppedWhileCertificateErrorsStayAnswered() {
+        val closedPeer = javax.net.ssl.SSLHandshakeException("Connection closed by peer")
+        val resetPeer = javax.net.ssl.SSLException("Read error: ssl=0x0: I/O error during system call, Connection reset by peer")
+        assertEquals(NetTrouble.DROPPED, netTrouble(closedPeer))
+        assertEquals(NetTrouble.DROPPED, netTrouble(resetPeer))
+        assertEquals("The connection dropped.", networkHint(closedPeer))
+        assertEquals("The connection dropped.", networkHint(resetPeer))
+        assertFalse(answeredOverTls(closedPeer))
+        assertFalse(answeredOverTls(resetPeer))
+
+        val wrongHost = javax.net.ssl.SSLPeerUnverifiedException("Hostname music.example.org not verified")
+        val untrusted = javax.net.ssl.SSLHandshakeException("Trust anchor for certification path not found")
+        val alert = javax.net.ssl.SSLHandshakeException("Received fatal alert for music.example.org")
+        assertEquals(NetTrouble.CERTIFICATE_FOR_ANOTHER, netTrouble(wrongHost))
+        assertEquals(NetTrouble.CERTIFICATE_NOT_TRUSTED, netTrouble(untrusted))
+        assertEquals(NetTrouble.SECURE_CONNECTION, netTrouble(alert))
+        assertEquals("The server's certificate is for a different address. Check the address.", networkHint(wrongHost))
+        assertEquals("The server's certificate isn't one this phone trusts.", networkHint(untrusted))
+        assertEquals("The secure connection failed.", networkHint(alert))
+        assertTrue(answeredOverTls(wrongHost) && answeredOverTls(untrusted) && answeredOverTls(alert))
+    }
+
+    /** O3: HTTP 5xx and non-Subsonic answers report onReached(false), never onReached(true). */
+    @Test
+    fun http5xxAndNotSubsonicDoNotCountAsReached() = runBlocking {
+        val api = client()
+        val heard = mutableListOf<Boolean>()
+        api.onReached = { heard += it }
+
+        // 502 HTML page on API call.
+        answer("<html><body>502 Bad Gateway</body></html>", code = 502, type = "text/html")
+        expect<ApiError.NotSubsonic> { api.album("a1") }
+        // 503 with JSON.
+        answer("""{"subsonic-response":{"status":"failed","error":{"code":0,"message":"down"}}}""", code = 503)
+        expect<ApiError.Server> { api.album("a1") }
+        // 200 non-Subsonic JSON.
+        answer("""{"message":"not subsonic"}""", code = 200)
+        expect<ApiError.NotSubsonic> { api.album("a1") }
+        // 502 on cover art fetchBytes.
+        server.enqueue(MockResponse.Builder().code(502).body("502").build())
+        expect<ApiError.Network> { api.fetchBytes(api.coverUrl("c1", 300), 1024) }
+        // 200 HTML page on cover art fetchBytes.
+        server.enqueue(MockResponse.Builder().code(200).setHeader("Content-Type", "text/html").body("<html>nope</html>").build())
+        expect<ApiError.NotSubsonic> { api.fetchBytes(api.coverUrl("c1", 300), 1024) }
+        // Valid 200 Subsonic answer counts as reached.
+        ok()
+        api.ping()
+
+        assertEquals(listOf(false, false, false, false, false, true), heard)
+    }
 }

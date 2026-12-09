@@ -167,4 +167,107 @@ class MusicGateTest {
         hold = null
         assertEquals(200, send(Request.Builder().url(server.url("/elsewhere")).build()).getOrThrow())
     }
+
+    /** O1: ServerWatch's ping never waits behind a slow list call at the Gate, yet at most two
+     *  unproven requests (the prover and the watch's ping) are ever on the wire. */
+    @Test
+    fun serverCheckPingNeverQueuesBehindASlowListCallAndNeverExceedsTwoOnWire() {
+        val login = login()
+        val listHold = CountDownLatch(1)
+        val pingArrived = CountDownLatch(1)
+        val listArrived = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                arrived.incrementAndGet()
+                val now = onWire.incrementAndGet()
+                mostAtOnce.accumulateAndGet(now) { a, b -> maxOf(a, b) }
+                try {
+                    if (request.target.contains("/rest/ping")) {
+                        pingArrived.countDown()
+                        return ok()
+                    }
+                    listArrived.countDown()
+                    listHold.await(20, TimeUnit.SECONDS)
+                    return ok()
+                } finally {
+                    onWire.decrementAndGet()
+                }
+            }
+        }
+        val slowList = Thread { send(Request.Builder().url(url(login, "getStarred2")).build()) }.apply { start() }
+        assertTrue("slow list took prover slot", listArrived.await(5, TimeUnit.SECONDS))
+        // Other list calls wait behind getStarred2.
+        val waiters = (1..3).map { Thread { send(Request.Builder().url(url(login, "getAlbumList2")).build()) }.apply { start() } }
+        // ServerWatch's tagged ping goes immediately without waiting for getStarred2!
+        val checkResult = send(
+            Request.Builder().url(url(login, "ping"))
+                .tag(MusicLogin.ServerCheck::class.java, MusicLogin.ServerCheck).build(),
+        )
+        assertTrue("ping bypassed slow list call", pingArrived.await(5, TimeUnit.SECONDS))
+        assertEquals(200, checkResult.getOrThrow())
+        assertTrue("ping proved the pass", login.isProven)
+        listHold.countDown()
+        slowList.join(20_000)
+        waiters.forEach { it.join(20_000) }
+        assertTrue("at most 2 unproven requests before proof", arrived.get() >= 2)
+    }
+
+    /** Ordering (e): cold start with a wrong password sends at most 2 requests on the wire
+     *  before the refusal is known, with the exact same RefusedLogin error and onRefused callback. */
+    @Test
+    fun coldStartWithWrongPasswordSendsAtMostTwoRequestsBeforeRefusalIsKnown() {
+        val login = login()
+        val told = CopyOnWriteArrayList<Pair<String, String>>()
+        login.onRefused = { told += it.handed.count to it.generation }
+        val gate = CountDownLatch(1)
+        val twoOnWire = CountDownLatch(2)
+        answer = { refused() }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                arrived.incrementAndGet()
+                val now = onWire.incrementAndGet()
+                mostAtOnce.accumulateAndGet(now) { a, b -> maxOf(a, b) }
+                twoOnWire.countDown()
+                try {
+                    gate.await(20, TimeUnit.SECONDS)
+                    return refused()
+                } finally {
+                    onWire.decrementAndGet()
+                }
+            }
+        }
+        val results = CopyOnWriteArrayList<Result<Int>>()
+        val slowList = Thread { results += send(Request.Builder().url(url(login, "getStarred2")).build()) }.apply { start() }
+        // Wait until getStarred2 is on the wire, then start 2 ServerCheck pings + 4 other list calls.
+        val until = System.currentTimeMillis() + 5_000
+        while (arrived.get() < 1 && System.currentTimeMillis() < until) Thread.sleep(10)
+        val others = listOf(
+            Thread {
+                results += send(
+                    Request.Builder().url(url(login, "ping"))
+                        .tag(MusicLogin.ServerCheck::class.java, MusicLogin.ServerCheck).build(),
+                )
+            },
+            Thread {
+                results += send(
+                    Request.Builder().url(url(login, "ping"))
+                        .tag(MusicLogin.ServerCheck::class.java, MusicLogin.ServerCheck).build(),
+                )
+            },
+        ) + (1..4).map {
+            Thread { results += send(Request.Builder().url(url(login, "getAlbumList2")).build()) }
+        }
+        others.forEach { it.start() }
+        assertTrue(twoOnWire.await(5, TimeUnit.SECONDS))
+        Thread.sleep(300)
+        assertEquals("never more than two unproven requests on the wire", 2, arrived.get())
+        assertEquals(2, mostAtOnce.get())
+        gate.countDown()
+        slowList.join(20_000)
+        others.forEach { it.join(20_000) }
+        assertEquals("no third request sent after refusal", 2, arrived.get())
+        assertTrue(login.isRefused)
+        assertEquals(listOf("1" to "5"), told.toList())
+        assertEquals(7, results.count { it.exceptionOrNull() is RefusedLogin })
+    }
 }

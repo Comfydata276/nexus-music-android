@@ -80,9 +80,12 @@ class ServerWatch(
     /** The first ask after an account is taken on: the same question, given up on sooner
      *  (see [begin]). */
     private val firstPing: suspend () -> Unit = ping,
-    /** How long the first ask is waited for before it is given up (0: as long as the request
-     *  itself may take). Given up, its answer is still listened for: see [firstAsk]. */
+    /** How long the first ask is waited for before it is given up (0: falls back to
+     *  [givesUpAfter]). Given up, its answer is still listened for: see [boundedAsk]. */
     private val firstGivesUpAfter: Long = 0L,
+    /** How long every other ask is waited for before it is given up (0: as long as the
+     *  request itself may take). Given up, its late yes still brings the app online at once. */
+    private val givesUpAfter: Long = GIVE_UP_MILLIS,
     /** Whether there is a reason to know now whether the server is back (see the class). */
     private val wanted: () -> Boolean = { true },
     /** The clock the time out of reach is counted on (milliseconds). */
@@ -112,8 +115,8 @@ class ServerWatch(
     private val turns = java.util.concurrent.atomic.AtomicLong()
     private var applied = 0L
 
-    /** When the ask now in flight began (by [clock]). */
-    @Volatile private var askedAt = 0L
+    /** When the ask now in flight (or most recently begun) began (by [clock]); -1 before any. */
+    @Volatile private var askedAt = -1L
 
     /**
      * Asks, unless an ask is already in flight. `afresh`: something has just happened that
@@ -125,7 +128,7 @@ class ServerWatch(
         synchronized(lock) {
             val out = asking
             if (out?.isActive == true) {
-                if (!afresh || clock() - askedAt < STALE_ASK_MILLIS) return
+                if (!afresh || (askedAt >= 0L && clock() - askedAt < STALE_ASK_MILLIS)) return
                 out.cancel()
             }
             askedAt = clock()
@@ -220,6 +223,18 @@ class ServerWatch(
         if (now.value.unreachable && !now.value.manual) ask(afresh = true)
     }
 
+    /** While out of reach (never in manual offline mode), a car browse asks for a check if the
+     *  last ping began more than [BROWSE_PROBE_MILLIS] ago. */
+    fun browseCheck() {
+        synchronized(lock) {
+            if (!now.value.unreachable || now.value.manual) return
+            if (askedAt >= 0L && clock() - askedAt <= BROWSE_PROBE_MILLIS) return
+            if (asking?.isActive == true) return
+            askedAt = clock()
+            asking = scope.launch { askOnce(first = false) }
+        }
+    }
+
     /** The phone has a network again, or may now reach the home network: worth asking. */
     fun networkBack() {
         if (now.value.unreachable && !now.value.manual) ask(afresh = true)
@@ -233,6 +248,7 @@ class ServerWatch(
             loop = null
             asking?.cancel()
             asking = null
+            askedAt = -1L
             assumed = false
             now.value = now.value.copy(unreachable = false, sure = true)
         }
@@ -242,15 +258,16 @@ class ServerWatch(
         val asked = generation.get()
         val turn = turns.incrementAndGet()
         // (May not be asked: the same as no answer.)
+        val limit = if (first && firstGivesUpAfter > 0) firstGivesUpAfter else givesUpAfter
         val error: ApiError? = if (!mayAsk()) {
             NOT_ASKED
-        } else {
-            if (first && firstGivesUpAfter > 0) firstAsk(asked) else try {
-                if (first) firstPing() else ping()
-                null
-            } catch (e: ApiError) {
-                e
-            }
+        } else if (limit > 0) {
+            boundedAsk(first, asked, limit)
+        } else try {
+            if (first) firstPing() else ping()
+            null
+        } catch (e: ApiError) {
+            e
         }
         val tell: (() -> Unit)? = synchronized(lock) {
             // The account this was asked for has gone meanwhile: its answer is nobody's.
@@ -281,42 +298,43 @@ class ServerWatch(
     }
 
     /**
-     * The first ask after an account is taken on, given up after [firstGivesUpAfter] (the car,
-     * started in a dead spot, is shown what is on the phone without waiting longer), **but not
-     * thrown away**: a slow first connection that answers a moment after it was given up is the
-     * server there, and the watch takes its next turn at once ([lateAnswer]) rather than leave
-     * the app out of reach until its own turn fifteen seconds on. (A late answer used to be
-     * dropped with the ask: with only the car browsing, the server was heard from about 19 s
-     * after the car's first request, P74 R16.) The answer is asked after again rather than taken
-     * as it stands, so it goes through the one way of asking and the newest answer still wins.
+     * An ask given up after `limit` milliseconds (so a black hole flips the app offline promptly),
+     * **but not thrown away**: a slow connection that answers after the limit is the server there
+     * now, and brings the app online at once with no second ping ([lateYes]). A late error changes
+     * nothing.
      */
-    private suspend fun firstAsk(asked: Long): ApiError? {
+    private suspend fun boundedAsk(first: Boolean, asked: Long, limit: Long): ApiError? {
         val reply = scope.async {
             try {
-                firstPing()
+                if (first) firstPing() else ping()
                 null
             } catch (e: ApiError) {
                 e
             }
         }
         val inTime = try {
-            withTimeoutOrNull(firstGivesUpAfter) { reply.join(); true } == true
+            withTimeoutOrNull(limit) { reply.join(); true } == true
         } catch (e: CancellationException) {
             // This ask was given up for a newer one, or the account has gone: so is its reply.
             reply.cancel()
             throw e
         }
         if (inTime) return reply.await()
-        scope.launch { if (reply.await() == null) lateAnswer(asked) }
+        scope.launch { if (reply.await() == null) lateYes(asked) }
         return TOO_SLOW
     }
 
-    /** The server answered an ask that had been given up (see [firstAsk]): if it is still taken
-     *  to be out of reach, for the same account, it is asked again now, if something wants to
-     *  know (as every other ask; else when that changes: see [nudge]). */
-    private fun lateAnswer(asked: Long) {
-        if (generation.get() != asked) return
-        if (now.value.unreachable && !now.value.manual && wanted()) ask(afresh = true)
+    /** A ping answered after its give-up limit: a yes that arrives is the freshest fact for this
+     *  account and is believed at once (no second ping), unless offline mode is on by hand. */
+    private fun lateYes(asked: Long) {
+        val tell: (() -> Unit)? = synchronized(lock) {
+            if (generation.get() != asked || now.value.manual) return
+            applied = turns.incrementAndGet()
+            asking?.cancel()
+            asking = null
+            answered()
+        }
+        tell?.invoke()
     }
 
     /** The server answered a ping: back, if it was out of reach; caught up with, if offline
@@ -379,6 +397,12 @@ class ServerWatch(
         /** How often the server is asked again when it has just gone out of reach, as on
          *  Windows. */
         const val AGAIN_MILLIS = 15_000L
+
+        /** How long every non-first ping waits before giving up (listening for a late yes). */
+        const val GIVE_UP_MILLIS = 5_000L
+
+        /** How long after the last ping began before a car browse while out of reach probes again. */
+        const val BROWSE_PROBE_MILLIS = 5_000L
 
         /** How long an ask may have been out before something wanting an answer now gives
          *  it up for a new one. */

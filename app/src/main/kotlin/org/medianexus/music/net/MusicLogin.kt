@@ -53,6 +53,11 @@ class Pass internal constructor(val handed: Handed, val generation: String, inte
     /** The one request with this pass on the wire while it is not yet proven, if any. */
     internal var prover: Call? = null
 
+    /** The server-check ping let onto the wire beside a slow [prover] while the pass is
+     *  unproven, so [org.medianexus.music.ServerWatch] never queues behind a list call
+     *  (never more than two unproven requests on the wire at once). */
+    internal var pingProver: Call? = null
+
     internal val lock = java.util.concurrent.locks.ReentrantLock()
     internal val changed: java.util.concurrent.locks.Condition = lock.newCondition()
 
@@ -214,6 +219,10 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
         sending -= call
     }
 
+    /** Request tag marking a [org.medianexus.music.ServerWatch] ping that may go beside a
+     *  slow unproven prover (at most two requests on the wire before the pass is proven). */
+    internal object ServerCheck
+
     /**
      * **The one check every request of the app's HTTP client makes at the send** (a network
      * interceptor: each attempt, after its connection is ready and before a byte of it is
@@ -262,30 +271,32 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
                 }
                 return response
             } finally {
-                if (proving) release(pass)
+                if (proving) release(pass, chain.call())
                 pass.owner.finishedSending(chain.call())
             }
         }
 
-        /** Lets the request go, now or once the pass is proven; true if it goes as the one
-         *  request proving it. */
+        /** Lets the request go, now or once the pass is proven; true if it goes in one of the
+         *  unproven slots (the prover, or the server check's ping beside it). */
         private fun admit(pass: Pass, chain: Interceptor.Chain): Boolean {
+            val check = chain.request().tag(ServerCheck::class.java) != null
             val until = System.currentTimeMillis() + WAIT_MILLIS
             pass.lock.lock()
             try {
                 while (true) {
                     if (pass.refused || pass.retired) throw RefusedLogin()
-                    val proving = !pass.proven && pass.prover == null
-                    if (pass.proven || proving) {
-                        val call = chain.call()
+                    val call = chain.call()
+                    val asCheck = !pass.proven && check && pass.pingProver == null
+                    val asProver = !pass.proven && !check && pass.prover == null && pass.pingProver == null
+                    if (pass.proven || asCheck || asProver) {
                         if (!pass.owner.beginSending(call)) throw RefusedLogin()
-                        if (proving) pass.prover = call
-                        return proving
+                        if (asCheck) pass.pingProver = call else if (asProver) pass.prover = call
+                        return asCheck || asProver
                     }
-                    if (chain.call().isCanceled()) throw IOException("Canceled")
+                    if (call.isCanceled()) throw IOException("Canceled")
                     val left = until - System.currentTimeMillis()
                     if (left <= 0) throw NotSentYet()
-                    MusicCalls.waitingBehind(chain.call(), pass.prover)
+                    MusicCalls.waitingBehind(call, pass.prover ?: pass.pingProver)
                     pass.changed.await(minOf(left, 100L), java.util.concurrent.TimeUnit.MILLISECONDS)
                 }
             } finally {
@@ -295,7 +306,10 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
 
         private fun prove(pass: Pass) = pass.changing { pass.proven = true }
 
-        private fun release(pass: Pass) = pass.changing { pass.prover = null }
+        private fun release(pass: Pass, call: Call) = pass.changing {
+            if (pass.prover === call) pass.prover = null
+            if (pass.pingProver === call) pass.pingProver = null
+        }
 
         /** The token of a long Subsonic call sent as a form (`t=` in its body), if it is one. */
         private fun formToken(request: okhttp3.Request): String? {

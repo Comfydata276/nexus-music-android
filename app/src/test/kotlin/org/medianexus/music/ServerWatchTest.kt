@@ -379,8 +379,8 @@ class ServerWatchTest {
     }
 
     /** A slow first connection: the first ask is given up at four seconds (out of reach, and
-     *  sure of it), and its answer two seconds later is the server there: asked again at once,
-     *  not at the watch's turn fifteen seconds on. It used to be thrown away with the ask. */
+     *  sure of it), and its answer two seconds later brings the app online at once with no
+     *  second ping (P75 O1). */
     @Test
     fun aFirstAskGivenUpAndAnsweredLateIsAskedAgainAtOnce() = runTest {
         var asked = 0
@@ -394,7 +394,7 @@ class ServerWatchTest {
         assertEquals(1, pings)
         advanceTimeBy(2_000)
         runCurrent()
-        assertEquals("its answer came: asked again at once", 2, pings)
+        assertEquals("its answer came: online at once with no second ping", 1, pings)
         assertFalse(watch.state.value.unreachable)
         assertEquals(1, online)
         assertEquals(0, signedOut)
@@ -627,5 +627,241 @@ class ServerWatchTest {
                 scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
             }
         }
+    }
+
+    // ---- P75 O1, O2, O6 & hostile orderings (a, b, g, h, i) ------------------------------------
+
+    /** Ordering (a): a non-first ping gives up at 5 s; a late yes at 8 s brings it online at once
+     *  with no second ping; a late no changes nothing and leaves it offline. */
+    @Test
+    fun pingGivesUpAtFiveSecondsAndLateYesBringsItOnlineWithNoSecondPing() = runTest {
+        answer = { kotlinx.coroutines.delay(8_000) }
+        val watch = watch()
+        watch.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue("given up at 5 s", watch.state.value.unreachable)
+        assertEquals(1, pings)
+        advanceTimeBy(3_000)
+        runCurrent()
+        assertFalse("late yes at 8 s brings it online", watch.state.value.unreachable)
+        assertEquals("no second ping", 1, pings)
+        assertEquals(1, online)
+
+        // Late no: stays offline, no extra ping before AGAIN_MILLIS.
+        pings = 0
+        online = 0
+        answer = { kotlinx.coroutines.delay(8_000); throw ApiError.Network("gone") }
+        val watch2 = watch()
+        watch2.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue(watch2.state.value.unreachable)
+        assertEquals(1, pings)
+        advanceTimeBy(3_000)
+        runCurrent()
+        assertTrue("late no leaves it offline", watch2.state.value.unreachable)
+        assertEquals(1, pings)
+        assertEquals(0, online)
+    }
+
+    /** Ordering (b): a ping that gave up, a newer ping started later; the older one's yes arrives
+     *  after the newer one's give-up or failure (or while the newer one is still out and later
+     *  fails). Rule: a yes that arrives is the freshest fact and is believed. */
+    @Test
+    fun olderLateYesIsBelievedAfterNewerGiveUpOrFailure() = runTest {
+        // Order 1: ping 1 gives up at 5 s; ping 2 starts at 6 s and gives up at 11 s; ping 1's yes arrives at 12 s.
+        val firstGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var n = 0
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = {
+                pings++
+                if (++n == 1) firstGate.await() else kotlinx.coroutines.delay(30_000)
+            },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        watch.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue(watch.state.value.unreachable)
+        advanceTimeBy(1_000)
+        watch.browseCheck()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertEquals(2, pings)
+        assertTrue(watch.state.value.unreachable)
+        firstGate.complete(Unit)
+        runCurrent()
+        assertFalse("older yes after newer give-up is believed", watch.state.value.unreachable)
+        assertEquals(1, online)
+
+        // Order 2: ping 1 gives up at 5 s; ping 2 starts at 6 s and fails immediately (refused); ping 1's yes arrives at 8 s.
+        pings = 0
+        online = 0
+        n = 0
+        val firstGate2 = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val watch2 = ServerWatch(
+            backgroundScope,
+            ping = {
+                pings++
+                if (++n == 1) firstGate2.await() else throw ApiError.Network("The connection was refused.")
+            },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        watch2.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue(watch2.state.value.unreachable)
+        advanceTimeBy(1_000)
+        watch2.browseCheck()
+        runCurrent()
+        assertEquals(2, pings)
+        assertTrue(watch2.state.value.unreachable)
+        firstGate2.complete(Unit)
+        runCurrent()
+        assertFalse("older yes after newer refusal is believed", watch2.state.value.unreachable)
+        assertEquals(1, online)
+
+        // Order 3: ping 1 gives up at 5 s; ping 2 starts at 6 s and is in flight when ping 1's yes arrives at 8 s;
+        // ping 2 later fails (NonCancellable) at 9 s and must NOT knock it back offline.
+        pings = 0
+        online = 0
+        n = 0
+        val firstGate3 = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val secondFail = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val watch3 = ServerWatch(
+            backgroundScope,
+            ping = {
+                pings++
+                if (++n == 1) firstGate3.await()
+                else {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { secondFail.await() }
+                    throw ApiError.Network("gone")
+                }
+            },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        watch3.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        advanceTimeBy(1_000)
+        watch3.browseCheck()
+        runCurrent()
+        assertEquals(2, pings)
+        firstGate3.complete(Unit)
+        runCurrent()
+        assertFalse(watch3.state.value.unreachable)
+        secondFail.complete(Unit)
+        runCurrent()
+        assertFalse("stale in-flight failure after late yes changes nothing", watch3.state.value.unreachable)
+    }
+
+    /** Ordering (g): losing the network flips offline immediately and networkBack recovers on first ping. */
+    @Test
+    fun networkLostIsOfflineAtOnceAndNetworkBackRecoversOnFirstPing() = runTest {
+        val watch = ServerWatch(
+            backgroundScope, ping = { pings++; answer() }, cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        watch.noNetwork()
+        assertTrue(watch.state.value.unreachable)
+        assertEquals(0, pings)
+        answer = {}
+        watch.networkBack()
+        runCurrent()
+        assertFalse(watch.state.value.unreachable)
+        assertEquals(1, pings)
+        assertEquals(1, online)
+    }
+
+    /** Ordering (h): manual offline mode never pings or probes from a browse, ever. */
+    @Test
+    fun manualOfflineModeNeverPingsOrProbesFromBrowse() = runTest {
+        val watch = ServerWatch(
+            backgroundScope, ping = { pings++; answer() }, cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        watch.manual(true)
+        watch.begin(networkThere = true)
+        watch.check()
+        watch.reached(false)
+        watch.nudge()
+        watch.networkBack()
+        watch.browseCheck()
+        advanceTimeBy(60_000)
+        watch.browseCheck()
+        runCurrent()
+        assertEquals(0, pings)
+        assertTrue(watch.offline)
+    }
+
+    /** Ordering (i): sign-out or account switch while a ping is out ignores its late yes on the next account. */
+    @Test
+    fun signOutOrAccountSwitchWhilePingIsOutIgnoresLateYes() = runTest {
+        val account1Reply = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var call = 0
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = {
+                pings++
+                if (++call == 1) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { account1Reply.await() }
+                else throw ApiError.Network("account 2 server down")
+            },
+            cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        // Account 1 ping gives up at 5 s.
+        watch.check()
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertTrue(watch.state.value.unreachable)
+        // Account switch to Account 2 whose server is down.
+        watch.reset()
+        watch.begin(networkThere = true)
+        runCurrent()
+        assertTrue(watch.state.value.unreachable)
+        // Account 1's late yes arrives: must NOT flip Account 2 online.
+        account1Reply.complete(Unit)
+        runCurrent()
+        assertTrue("account 1 late yes changed account 2", watch.state.value.unreachable)
+        assertEquals(0, online)
+    }
+
+    /** O6: while out of reach, a car browse probes only when the last ping began > 5 s ago. */
+    @Test
+    fun browseCheckWhileUnreachableProbesOnlyWhenLastPingBeganOverFiveSecondsAgo() = runTest {
+        val watch = ServerWatch(
+            backgroundScope, ping = { pings++; answer() }, cameOnline = { online++ }, signInGone = { signedOut++ },
+            clock = { testScheduler.currentTime },
+        )
+        // Online: browseCheck does nothing.
+        watch.browseCheck()
+        runCurrent()
+        assertEquals(0, pings)
+        // Go offline at t=0.
+        answer = { throw ApiError.Network("gone") }
+        watch.check()
+        runCurrent()
+        assertEquals(1, pings)
+        assertTrue(watch.state.value.unreachable)
+        // At t=3 s and t=5 s (<= 5 s since last ping began): browseCheck does nothing.
+        advanceTimeBy(3_000)
+        watch.browseCheck()
+        advanceTimeBy(2_000)
+        watch.browseCheck()
+        runCurrent()
+        assertEquals(1, pings)
+        // At t=5.001 s (> 5 s) and server back: browseCheck probes once and recovers!
+        answer = {}
+        advanceTimeBy(1)
+        repeat(5) { watch.browseCheck() }
+        runCurrent()
+        assertEquals("five rapid browseChecks sent one ping", 2, pings)
+        assertFalse(watch.state.value.unreachable)
+        assertEquals(1, online)
     }
 }
