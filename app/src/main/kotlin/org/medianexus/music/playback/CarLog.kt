@@ -183,6 +183,15 @@ internal object CarRecordWords {
         return worst.words(at) + if (begun.size > 1) " (the slowest of ${begun.size})" else ""
     }
 
+    /** Whether a caller counts as a car app for the car record: Android Auto, a car's own media
+     *  centre, or the debug stand-in, and never this app itself (same uid). */
+    fun isCarApp(packageName: String?, uid: Int, ownUid: Int): Boolean =
+        uid != ownUid && (
+            packageName == CarPresence.ANDROID_AUTO ||
+                packageName == "com.android.car.media" ||
+                CarPresence.isAndroidAuto(packageName)
+            )
+
     /** A folder answered only after the car's `limit` with a lone "Tap to try again" (`onlyId`). */
     fun gaveUp(ms: Long, limit: Long, onlyId: String?): Boolean = ms >= limit && onlyId?.let { CarIds.retryOf(it) } != null
 

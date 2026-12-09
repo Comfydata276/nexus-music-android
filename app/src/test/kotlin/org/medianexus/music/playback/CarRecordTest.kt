@@ -105,6 +105,155 @@ class CarRecordTest {
     }
 
     @Test
+    fun aCarAppConnectedOneSecondBeforeTheSessionBeginsCounts() {
+        // The X-ray of P81's fault (r13, Session 18): a car app connects a moment before the
+        // session begins; the session names it, never says NONE connected, and writes no 30 s silence.
+        val log = log()
+        log.client("com.google.android.projection.gearhead", "let in", car = true, refused = false)
+        pass(1_000)
+        log.car(true)
+        repeat(4) { pass(10_000); log.tick() }
+        val said = text(log)
+        assertTrue(said, said.contains("Car apps: connected, and did not ask for the library"))
+        assertTrue(said, said.contains("com.google.android.projection.gearhead"))
+        assertFalse(said, said.contains("NONE connected"))
+        assertFalse(said, said.contains("no car app has connected"))
+
+        // And with a top-folder ask a moment before the session began too: both connected and asked.
+        val asked = CarLog(File(folder.root, "car-record-preask.json"), wall = { wall }, since = { since }, awake = { awake }, run = { it.run() }, every = { _, _ -> null })
+        asked.client("com.google.android.projection.gearhead", "let in", car = true, refused = false)
+        asked.root("com.google.android.projection.gearhead", car = true)
+        pass(1_000)
+        asked.car(true)
+        repeat(4) { pass(10_000); asked.tick() }
+        val askedText = text(asked)
+        assertTrue(askedText, askedText.contains("Car apps: connected, and asked for the library"))
+        assertFalse(askedText, askedText.contains("NONE connected"))
+        assertFalse(askedText, askedText.contains("no car app has connected"))
+    }
+
+    @Test
+    fun aCarAppAskingForFoldersOrArtworkWithNoConnectionEventCounts() {
+        val log = log()
+        log.car(true)
+        pass(2_000)
+        log.folder("com.google.android.projection.gearhead", "Home", 25, 4, null, car = true)
+        repeat(4) { pass(10_000); log.tick() }
+        val said = text(log)
+        assertTrue(said, said.contains("Car apps: connected, and asked for the library"))
+        assertTrue(said, said.contains("first car app to connect or ask: com.google.android.projection.gearhead, 2 s into the session"))
+        assertFalse(said, said.contains("NONE connected"))
+        assertFalse(said, said.contains("no car app has connected"))
+
+        // Artwork asked during a session with no connection event counts as well.
+        val art = CarLog(File(folder.root, "car-record-art.json"), wall = { wall }, since = { since }, awake = { awake }, run = { it.run() }, every = { _, _ -> null })
+        art.car(true)
+        pass(3_000)
+        art.artwork("com.google.android.projection.gearhead", 40, given = true) { null }
+        repeat(4) { pass(10_000); art.tick() }
+        val artText = text(art)
+        assertTrue(artText, artText.contains("Car apps: connected, and asked for the library"))
+        assertTrue(artText, artText.contains("first car app to connect or ask: com.google.android.projection.gearhead, 3 s into the session"))
+        assertFalse(artText, artText.contains("NONE connected"))
+        assertFalse(artText, artText.contains("no car app has connected"))
+
+        // A folder ask 1 s before the session begins with no connection event also belongs to it.
+        val pre = CarLog(File(folder.root, "car-record-prefolder.json"), wall = { wall }, since = { since }, awake = { awake }, run = { it.run() }, every = { _, _ -> null })
+        pre.folder("com.google.android.projection.gearhead", "Home", 12, 4, null, car = true)
+        pass(1_000)
+        pre.car(true)
+        repeat(4) { pass(10_000); pre.tick() }
+        val preText = text(pre)
+        assertTrue(preText, preText.contains("Car apps: connected, and asked for the library"))
+        assertTrue(preText, preText.contains("first car app to connect or ask: com.google.android.projection.gearhead, 0 s into the session"))
+        assertFalse(preText, preText.contains("NONE connected"))
+        assertFalse(preText, preText.contains("no car app has connected"))
+    }
+
+    @Test
+    fun aCarAppThatDisconnectsBeforeTheSessionBeginsLeavesNoneConnected() {
+        val log = log()
+        log.client("com.google.android.projection.gearhead", "let in", car = true, refused = false)
+        log.root("com.google.android.projection.gearhead", car = true)
+        pass(500)
+        log.clientGone("com.google.android.projection.gearhead", car = true)
+        pass(500)
+        log.car(true)
+        repeat(4) { pass(10_000); log.tick() }
+        val said = text(log)
+        assertTrue(said, said.contains("Car apps: NONE connected to Nexus Music or asked for its library in this session"))
+        assertTrue(said, said.contains("in the car for 30 s and no car app has connected to Nexus Music or asked for its library in this session"))
+        assertFalse(said, said.contains("connected before it began"))
+    }
+
+    @Test
+    fun twoSessionsInARowDoNotLetTheSecondInheritTheFirstsCarApp() {
+        val log = log()
+        // First session: a car app connects and asks (and never sends disconnect, like Android Auto).
+        log.car(true)
+        pass(1_000)
+        log.client("com.google.android.projection.gearhead", "let in", car = true, refused = false)
+        log.root("com.google.android.projection.gearhead", car = true)
+        log.folder("com.google.android.projection.gearhead", "Home", 15, 4, null, car = true)
+        pass(2_000)
+        log.car(false)
+        // Second session begins only 2 s later with no car app connecting or asking.
+        pass(2_000)
+        log.car(true)
+        repeat(4) { pass(10_000); log.tick() }
+        log.car(false)
+        val said = text(log)
+        val session2 = said.substringAfter("  Session 2:").substringBefore("  Session 1:")
+        val session1 = said.substringAfter("  Session 1:")
+        assertTrue(session1, session1.contains("Car apps: connected, and asked for the library"))
+        assertFalse(session1, session1.contains("no car app has connected"))
+        assertTrue(session2, session2.contains("Car apps: NONE connected to Nexus Music or asked for its library in this session"))
+        assertTrue(session2, session2.contains("in the car for 30 s and no car app has connected to Nexus Music or asked for its library in this session"))
+
+        // Same when the car app connected 1 s before the first session rather than during it.
+        val pre = CarLog(File(folder.root, "car-record-two-pre.json"), wall = { wall }, since = { since }, awake = { awake }, run = { it.run() }, every = { _, _ -> null })
+        pre.client("com.google.android.projection.gearhead", "let in", car = true, refused = false)
+        pass(1_000)
+        pre.car(true)
+        pass(2_000)
+        pre.car(false)
+        pass(1_000)
+        pre.car(true)
+        repeat(4) { pass(10_000); pre.tick() }
+        val preText = text(pre)
+        val preSession2 = preText.substringAfter("  Session 2:").substringBefore("  Session 1:")
+        val preSession1 = preText.substringAfter("  Session 1:")
+        assertTrue(preSession1, preSession1.contains("Car apps: connected, and did not ask for the library"))
+        assertFalse(preSession1, preSession1.contains("no car app has connected"))
+        assertTrue(preSession2, preSession2.contains("Car apps: NONE connected to Nexus Music or asked for its library in this session"))
+        assertTrue(preSession2, preSession2.contains("in the car for 30 s and no car app has connected to Nexus Music or asked for its library in this session"))
+    }
+
+    @Test
+    fun thePhonesOwnAppAskingNeverCountsAsACarApp() {
+        val ownUid = 10_042
+        assertFalse(CarRecordWords.isCarApp("org.medianexus.music", ownUid, ownUid))
+        assertFalse(CarRecordWords.isCarApp("com.google.android.projection.gearhead", ownUid, ownUid))
+        assertTrue(CarRecordWords.isCarApp("com.google.android.projection.gearhead", ownUid + 1, ownUid))
+        assertTrue(CarRecordWords.isCarApp("com.android.car.media", ownUid + 1, ownUid))
+
+        val ownCar = CarRecordWords.isCarApp("org.medianexus.music", ownUid, ownUid)
+        val log = log()
+        log.client("org.medianexus.music", "let in as the app's own screens", car = ownCar, refused = false)
+        log.root("org.medianexus.music", car = ownCar)
+        log.folder("org.medianexus.music", "Home", 5, 4, null, car = ownCar)
+        pass(1_000)
+        log.car(true)
+        log.client("org.medianexus.music", "let in as the app's own screens", car = ownCar, refused = false)
+        log.root("org.medianexus.music", car = ownCar)
+        log.folder("org.medianexus.music", "Home", 5, 4, null, car = ownCar)
+        repeat(4) { pass(10_000); log.tick() }
+        val said = text(log)
+        assertTrue(said, said.contains("Car apps: NONE connected to Nexus Music or asked for its library in this session"))
+        assertTrue(said, said.contains("in the car for 30 s and no car app has connected to Nexus Music or asked for its library in this session"))
+    }
+
+    @Test
     fun anAppFrozenThroughTheSessionStillSaysSoAsItEnds() {
         val log = log()
         log.car(true)
@@ -215,6 +364,11 @@ class CarRecordTest {
         log.proof("a stream, 1520 ms from its start")
         log.folder("com.google.android.projection.gearhead", "albums in the server's order", 7_004, 1, null, car = true, gaveUp = true) { CarRecordWords.waits(listOf(call, call), call.began + 2_000) }
         log.artwork("com.google.android.projection.gearhead", 1_600, given = false) { CarRecordWords.waits(listOf(call), call.began + 1_600) }
+        log.car(false)
+        // P82: a car app connecting shortly before the next session begins.
+        log.client("com.google.android.projection.gearhead", "let in", car = true, refused = false)
+        pass(1_000)
+        log.car(true)
         val said = text(log)
         assertTrue(said.contains("folder Album asked for by"))
         assertTrue(said, said.contains("its slowest call: a list: queued 0 ms, connecting 3 ms, at the login Gate 1500 ms behind a stream; server had not answered after 497 ms (the slowest of 2)"))

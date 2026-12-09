@@ -77,6 +77,10 @@ internal class CarRecord(
     private var lastTick: Pair<Long, Long>? = null
     private var aliveSaved = 0L
     private val liveCarClients = HashMap<String, Int>()
+    /** Unattached car-app connections and asks seen outside a session: if a session begins within
+     *  [PRE_SESSION_MS], they belong to that session rather than to none. */
+    private val recentClients = HashMap<String, Long>()
+    private val recentAsks = HashMap<String, Long>()
     private var askedInProcess = false
     private var proofTold = false
 
@@ -118,20 +122,31 @@ internal class CarRecord(
         val current = open
         if (connected) {
             if (current != null) return false
-            sessionBeganSince = since()
-            lastTick = since() to awake()
+            val nowSince = since()
+            sessionBeganSince = nowSince
+            lastTick = nowSince to awake()
             val firsts = ArrayList<CarEvent>()
-            val running = processStartedSince?.let { since() - it }
+            val running = processStartedSince?.let { nowSince - it }
             firsts += CarEvent(now, "car session began" + (running?.let { "; the app's process had been running ${span(it)}" + (cause?.let { c -> ", started by $c" } ?: "") } ?: ""))
             if (book.replacedAt != null && book.openedAt == null) {
                 firsts += CarEvent(now, "the app has not been opened since Android put ${book.replacedTo ?: "an update"} in place at ${clock(book.replacedAt!!)}")
             }
-            // Connected before the session, as far as the player knows. Not counted as this
-            // session's: Android's older kind of connection (Android Auto's) never tells the
-            // player it has ended, so one from an earlier drive can look connected still.
+            // Connected before the session, as far as the player knows. A stale legacy connection
+            // from an earlier drive does not count as this session's, since older connections never
+            // report disconnect; one that connected or asked within PRE_SESSION_MS does.
+            val recent = recentClients.filterValues { nowSince - it <= PRE_SESSION_MS }.keys.sorted()
+            val asked = recentAsks.filterValues { nowSince - it <= PRE_SESSION_MS }.keys.sorted()
+            recentClients.clear()
+            recentAsks.clear()
             val already = liveCarClients.filterValues { it > 0 }.keys.sorted()
             if (already.isNotEmpty()) firsts += CarEvent(now, "connected before it began, and not known to have gone (an older connection may never say): ${already.joinToString()}")
-            val session = CarSession(began = now, events = firsts)
+            if (already.isEmpty() && asked.isNotEmpty()) firsts += CarEvent(now, "first car app to connect or ask: ${asked.first()}, 0 s into the session")
+            val session = CarSession(
+                began = now,
+                events = firsts,
+                clientSeen = recent.isNotEmpty() || asked.isNotEmpty(),
+                rootAsked = asked.isNotEmpty(),
+            )
             book = book.copy(sessions = (book.sessions + session).takeLast(SESSIONS), alive = now)
             return true
         }
@@ -149,7 +164,10 @@ internal class CarRecord(
      *  what it was told, in words ("let in", "refused: …"). */
     fun client(pkg: String, outcome: String, car: Boolean, refused: Boolean): Boolean {
         if (!car && !(refused || open != null)) return false
-        if (car && !refused) liveCarClients[pkg] = (liveCarClients[pkg] ?: 0) + 1
+        if (car && !refused) {
+            liveCarClients[pkg] = (liveCarClients[pkg] ?: 0) + 1
+            if (open == null) recentClients[pkg] = since()
+        }
         add("connection from $pkg: $outcome")
         if (car && !refused) firstClient(pkg)
         return true
@@ -157,7 +175,16 @@ internal class CarRecord(
 
     /** A connected app has gone. */
     fun clientGone(pkg: String, car: Boolean): Boolean {
-        if (car) liveCarClients[pkg]?.let { if (it <= 1) liveCarClients.remove(pkg) else liveCarClients[pkg] = it - 1 }
+        if (car) {
+            val left = (liveCarClients[pkg] ?: 0) - 1
+            if (left <= 0) {
+                liveCarClients.remove(pkg)
+                recentClients.remove(pkg)
+                recentAsks.remove(pkg)
+            } else {
+                liveCarClients[pkg] = left
+            }
+        }
         if (!car) return false
         if (open == null) return false
         add("$pkg disconnected")
@@ -169,7 +196,8 @@ internal class CarRecord(
         if (!car && open == null) return false
         add("the library's top folder asked for by $pkg: answered with it")
         val current = open
-        if (current != null && !current.rootAsked) replaceOpen(current.copy(rootAsked = true))
+        if (car && current == null) recentAsks[pkg] = since()
+        if (car && current != null && !current.rootAsked) replaceOpen(current.copy(rootAsked = true))
         if (car) firstClient(pkg)
         return true
     }
@@ -179,6 +207,7 @@ internal class CarRecord(
     fun folder(pkg: String, kind: String, ms: Long, items: Int?, error: String?, car: Boolean, gaveUp: Boolean = false, waits: String? = null): Boolean {
         val current = open
         if (current == null) {
+            if (car) recentAsks[pkg] = since()
             if (!car || (error == null && !gaveUp)) return false
             add("folder $kind asked for by $pkg: " + (if (gaveUp) GAVE_UP else "an error ($error)"))
             waits?.let { add("  its slowest call: $it", merge = false) }
@@ -191,21 +220,27 @@ internal class CarRecord(
         } else {
             add(if (error != null) "later folders answered with an error ($error)" else if (gaveUp) "later folders $GAVE_UP" else "later folders answered (each not kept)")
         }
-        open?.let { replaceOpen(it.copy(folders = it.folders + 1)) }
+        open?.let { replaceOpen(it.copy(folders = it.folders + 1, rootAsked = it.rootAsked || car)) }
+        if (car) firstClient(pkg)
         return true
     }
 
     /** A car's artwork asked for in a session: given or not after `ms`, and the fetch it waited
      *  on. The first [FIRST_FOLDERS] of a session one by one; later ones counted by what came of them. */
     fun artwork(pkg: String, ms: Long, given: Boolean, waits: String?): Boolean {
-        val current = open ?: return false
+        val current = open
+        if (current == null) {
+            recentAsks[pkg] = since()
+            return false
+        }
         if (current.artwork < FIRST_FOLDERS) {
             add("artwork asked for by $pkg: ${if (given) "given" else "not given"} in $ms ms", merge = false)
             waits?.let { add("  its fetch: $it", merge = false) }
         } else {
             add("later artwork ${if (given) "given" else "not given"} (each not kept)")
         }
-        open?.let { replaceOpen(it.copy(artwork = it.artwork + 1)) }
+        open?.let { replaceOpen(it.copy(artwork = it.artwork + 1, rootAsked = true)) }
+        firstClient(pkg)
         return true
     }
 
@@ -358,6 +393,7 @@ internal class CarRecord(
         const val GAVE_UP = "given up at the car's 7 s (shown as Tap to try again)"
         const val MOST_CHARS = 200
         const val SILENCE_MS = 30_000L
+        const val PRE_SESSION_MS = 10_000L
         const val COLD_MS = 3_000L
         const val TICK_MS = 10_000L
         const val GAP_MS = 30_000L

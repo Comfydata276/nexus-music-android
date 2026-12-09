@@ -2125,9 +2125,9 @@ class PlaybackService : MediaLibraryService() {
             controller?.packageName == "com.android.car.media"
 
     /** A car's app, for the car record: Android Auto, a car's own media centre, or the
-     *  debug build's stand-in for Android Auto. */
+     *  debug build's stand-in for Android Auto; never this app itself. */
     private fun carApp(controller: MediaSession.ControllerInfo): Boolean =
-        carController(controller) || CarPresence.isAndroidAuto(controller.packageName)
+        CarRecordWords.isCarApp(controller.packageName, controller.uid, android.os.Process.myUid())
 
     private fun observeTransport(command: Int) {
         if (linkSide?.applying != true) {
@@ -3191,7 +3191,7 @@ class PlaybackService : MediaLibraryService() {
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
             }
-            CarRecordWords.quietly { graph.carLog.root(browser.packageName, carApp(browser)) }
+            if (browser.uid != android.os.Process.myUid()) CarRecordWords.quietly { graph.carLog.root(browser.packageName, carApp(browser)) }
             graph.diagnostics.note("library opened by ${browser.packageName}" + (params?.let { " (recent: ${yes(it.isRecent)}; offline: ${yes(it.isOffline)}; suggested: ${yes(it.isSuggested)})" } ?: ""))
             val root = CarMedia.item(CarEntry(CarIds.ROOT, getString(R.string.app_name), browsable = true), "")
             return com.google.common.util.concurrent.Futures.immediateFuture(LibraryResult.ofItem(root, LibraryParams.Builder().setExtras(extras).build()))
