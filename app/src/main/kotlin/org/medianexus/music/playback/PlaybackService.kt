@@ -284,6 +284,9 @@ class PlaybackService : MediaLibraryService() {
     private val watcher = Watcher()
     private var linkSide: LinkSide? = null
     private var followCard: FollowCard? = null
+    private var spike: Spike? = null
+    private var spikeReceiver: android.content.BroadcastReceiver? = null
+    private val spikeSilent = true
     /** Cached foreground state updated on transitions instead of Binder IPC every turn (fix (j)). */
     @Volatile private var inForegroundNow = false
 
@@ -508,8 +511,17 @@ class PlaybackService : MediaLibraryService() {
                     if (followCard?.ownsFace != true) triggerNotificationUpdate()
                 }
             }
-            if (BuildConfig.NEXUS_ONE_HOST) setupFollowCard(link)
+            // SPIKE b1rs: no FollowCard; the spike's commands drive the tokens by hand.
         }
+        spike = Spike(this, main, exo, session, ::openApp, { foreground.enter(it) }, { foregroundServiceType })
+        spike?.mark("service created")
+        val spikeIn = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context, intent: Intent) {
+                spike?.run(intent.getStringExtra("cmd") ?: "", intent.getStringExtra("arg"))
+            }
+        }
+        spikeReceiver = spikeIn
+        registerReceiver(spikeIn, IntentFilter(Spike.ACTION), android.content.Context.RECEIVER_EXPORTED)
         // Media3's hook for a foreground start Android refuses (Android 12 and later): it
         // catches the exception and tells this, wherever in its own code the start was made.
         setListener(object : Listener {
@@ -591,7 +603,13 @@ class PlaybackService : MediaLibraryService() {
         CarRecordWords.quietly { graph.carLog.cause("$what, to the player") }
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        spike?.mark("onUnbind action=${intent?.action}")
+        return super.onUnbind(intent)
+    }
+
     override fun onBind(intent: Intent?): android.os.IBinder? {
+        spike?.mark("onBind action=${intent?.action}")
         noteStartedBy(
             when (intent?.action) {
                 SERVICE_INTERFACE, MediaSessionService.SERVICE_INTERFACE -> "a Media3 controller connecting"
@@ -623,6 +641,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onUpdateNotificationAsync(session: MediaSession, startInForegroundRequired: Boolean): ListenableFuture<Void?> {
+        // SPIKE b1rs: Media3's manager writes nothing, from service creation.
+        if (spikeSilent) { spike?.mark("media3 update asked (fg=$startInForegroundRequired): completed without super"); return com.google.common.util.concurrent.Futures.immediateVoidFuture() }
         if (followCard?.ownsFace == true) return com.google.common.util.concurrent.Futures.immediateVoidFuture()
         // While the foreground is held for a start (see holdForeground), Media3 is
         // not asked to update a notification it would take away: with nothing playing yet it
@@ -767,6 +787,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        spike?.mark("onStartCommand startId=$startId flags=$flags action=${intent?.action} arg=${intent?.getStringExtra("arg")}")
+        if (intent?.action == Spike.ACTION) return START_NOT_STICKY
         if (intent?.action == FollowCard.ACTION_FOLLOW_HOLD) {
             if (graph.followMark.isOn(intent.extras) && followCard?.ensureForegroundForStart() != true && !inForeground()) {
                 holdForeground(why = "for follower hold end")
@@ -1156,6 +1178,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        spike?.mark("onDestroy")
+        spikeReceiver?.let(::unregisterReceiver)
         if (::graph.isInitialized) graph.phoneLink?.cardRefusal = null
         followCard?.exit(keepForeground = false)
         followCard = null
