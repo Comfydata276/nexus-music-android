@@ -91,4 +91,20 @@ class LikeTargetTest {
         press.down(a, atMs = 10_000)
         assertEquals("song-201", press.take(b, nowMs = 20_000)?.id)
     }
+
+    /** P76 S3: a station playing on a followed device. Its linked Full says so only by the id
+     *  (`radio:…`); the song made of it has no radio address. No heart is drawn for it, a press
+     *  has no target, and the heart reader is never given it. */
+    @Test
+    fun aStationOnTheFollowedDeviceIsAStationHereToo() {
+        val text = checkNotNull(javaClass.getResource("/link/p74-followed-next.json")).readText().replace("\"song-184\"", "\"radio:st-7\"")
+        val states = Json.parseToJsonElement(text).jsonObject.getValue("one_host") as JsonArray
+        val station = states.map { PhoneLink.Snapshot(it.jsonObject.getValue("snapshot").jsonObject) }
+            .mapNotNull { it.remote?.song }.first { it.id == "radio:st-7" }
+        assertEquals("", station.radioUrl)
+        assertTrue(station.isStation)
+        assertNull(likeTarget(station, previewDrawn = false, previewEntry = null))
+        // Drawn ahead of its Full by the bridge's id for it: the same.
+        assertNull(likeTarget(Song(id = "song-201", title = "Harbour Road"), previewDrawn = true, previewEntry = "radio:st-7"))
+    }
 }

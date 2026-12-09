@@ -200,7 +200,7 @@ fun MiniPlayer(modifier: Modifier = Modifier) {
                 )
             }
             // (A radio station has no heart: it can't be liked, as its menu has no like.)
-            if (now != null && !awaitingFull && now.radioUrl.isEmpty()) IconButton(
+            if (now != null && !awaitingFull && !now.isStation) IconButton(
                 if (liked) R.drawable.ic_heart_fill else R.drawable.ic_heart,
                 stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
                 {

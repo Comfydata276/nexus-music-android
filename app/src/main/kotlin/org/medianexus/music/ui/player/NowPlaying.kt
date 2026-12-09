@@ -373,7 +373,7 @@ private fun ColumnScope.Controls(
         }
         // P76 F3: a radio station has no heart (as in its menu and the mini player): it can't
         // be liked, and a heart there would only pretend.
-        if (now.radioUrl.isEmpty()) IconButton(
+        if (!now.isStation) IconButton(
             if (liked) R.drawable.ic_heart_fill else R.drawable.ic_heart,
             stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
             {
@@ -673,9 +673,12 @@ internal class TakenAtPress<T> {
  *  known: the press then says so). A radio station: null. */
 internal fun likeTarget(now: org.medianexus.music.net.Song, previewDrawn: Boolean, previewEntry: String?): org.medianexus.music.net.Song? =
     // (A radio station is never one: no heart is drawn for it, and none is read for it.)
-    if (now.radioUrl.isNotEmpty()) null
-    else if (!previewDrawn) now.takeIf { it.id.isNotEmpty() }
-    else previewEntry?.let { id -> now.copy(id = id, coverArt = now.coverArt.ifEmpty { id }) }
+    (if (!previewDrawn) now.takeIf { it.id.isNotEmpty() }
+    else previewEntry?.let { id -> now.copy(id = id, coverArt = now.coverArt.ifEmpty { id }) })?.takeUnless { it.isStation }
+
+/** A radio station: played here (its stream's address), or on a followed device, whose linked
+ *  entry says so only by its id (`radio:…`, as Windows sends it). */
+internal val org.medianexus.music.net.Song.isStation: Boolean get() = radioUrl.isNotEmpty() || id.startsWith("radio:")
 
 /** A player surface's clock: position, length and entry. */
 internal data class Clock(val positionMs: Long, val durationMs: Long, val entry: Long)
