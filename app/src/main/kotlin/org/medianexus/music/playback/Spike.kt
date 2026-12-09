@@ -90,7 +90,9 @@ internal class Spike(
             "back" -> { write(FOLLOW, card(follower(playing = true), "PC song", "Made-up Band on Porch"), "follower card back")
                 pauseLocal(); main.postDelayed({ if (posted(LOCAL)) { nm.cancel(LOCAL); mark("cancel 1001 (still posted)") } else mark("1001 already gone") }, 500) }
             // E controls: today's line, no follower, a pending local start held 5 s.
-            "pending" -> { mark("holdForeground -> ${hold()}"); cardWhenPlaying = true; main.postDelayed({ startLocal(false) }, 5_000) }
+            // As the manager does after a pause: out of the foreground, the 1001 card left posted.
+            "detach" -> { ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_DETACH); fgId = 0; mark("stopForeground(DETACH) done (intended)") }
+            "pending" -> { selfStart(); mark("holdForeground -> ${hold()}"); cardWhenPlaying = true; main.postDelayed({ startLocal(false) }, 5_000) }
             "teardown" -> { cardWhenPlaying = false; releaseWhenPlaying = false; direct = false; exo.pause(); exo.stop(); release("teardown")
                 ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE); nm.cancel(LOCAL); nm.cancel(FOLLOW)
                 mark("stopForeground + cancels done"); service.stopSelf(); mark("stopSelf done") }
