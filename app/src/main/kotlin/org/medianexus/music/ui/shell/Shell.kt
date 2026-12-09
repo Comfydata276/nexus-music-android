@@ -154,6 +154,8 @@ fun Shell(graph: Graph) {
             if (org.medianexus.music.ui.link.oneHost) (graph.phoneLink as Any?) as? org.medianexus.music.ui.link.HostLink else null,
     ) {
       ui.askToDownload = org.medianexus.music.ui.downloads.rememberDownloadAsk()
+      // P76 R2: the heart drawn for the playing song follows the server by itself.
+      org.medianexus.music.ui.player.KeepHeartUp(account)
       WithOfflinePill {
         Box(Modifier.fillMaxSize().background(colors.base)) {
             // On its side, a cut-out or the navigation bar can be at either edge: nothing is

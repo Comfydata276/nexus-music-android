@@ -1,0 +1,167 @@
+package org.medianexus.music.library
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import org.medianexus.music.core.Core
+import org.medianexus.music.net.ApiError
+import org.medianexus.music.net.Song
+import org.medianexus.music.store.PageCache
+import org.medianexus.music.store.PageSpec
+
+/**
+ * P76: the hearts and the person's own lists keeping up with the server by themselves, at the
+ * pace core sets (`native/src/own.rs`: `likes::BarHeart`, `own_lists::Lists`). Nothing here
+ * decides when to ask or which answer counts; it asks core, does what it says, and hands the
+ * answers back.
+ *
+ * - **The heart of the song shown** on Now Playing and the mini player ([song]) is read with
+ *   the server while the app is in front ([front]) and not offline: at once when the song
+ *   changes, then every 30 s. What a reading says goes to [Likes] as the server's word of that
+ *   song, asked at the time it was asked, so a press made here meanwhile wins.
+ * - **An own list on screen** (Liked songs, a playlist, the list of playlists) is looked at
+ *   again every 30 s while its page is on screen in front ([look]).
+ *
+ * One per signed-in account; [close] at sign-out, after which no answer to anything asked under
+ * it is taken.
+ */
+class KeepingUp(
+    private val pages: PageCache,
+    private val likes: Likes,
+    /** Reads one song from the server (`getSong`). */
+    private val readSong: suspend (String) -> Song,
+    private val offline: StateFlow<Boolean>,
+    private val scope: CoroutineScope,
+    /** Core's clock: milliseconds that only go forward. */
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    /** The clock [Likes] orders what it hears by. */
+    private val wall: () -> Long = System::currentTimeMillis,
+) {
+    private val own = Core.ownOpen()
+    @Volatile private var closed = false
+
+    /** The id of the song whose heart Now Playing and the mini player draw; null when none is
+     *  drawn or its id is not known yet. */
+    val song = MutableStateFlow<String?>(null)
+
+    /** The app is in front with the screen on. */
+    val front = MutableStateFlow(false)
+
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+
+    /** Bumped as each own-list reading settles, answered or failed (F5). */
+    private val listsSettled = MutableStateFlow(0)
+
+    /** How many heart readings have been answered and dealt with (for tests). */
+    internal val heartsRead = MutableStateFlow(0)
+
+    /** Closed, or its account's work cancelled: nothing more is asked or looked at. */
+    private val over: Boolean get() = closed || !scope.isActive
+
+    private fun ask(given: Core.OwnIn): Core.OwnOut =
+        if (closed) Core.OwnOut() else Core.own(given)
+
+    /** Starts the bar heart's readings. */
+    fun start() {
+        scope.launch {
+            var wasOffline = offline.value
+            combine(song, front, offline) { _, _, off -> off }.collect { off ->
+                // Offline mode switched on: no answer to a look asked before now is taken.
+                if (off && !wasOffline) ask(Core.OwnIn(own = own, call = "offline", offline = true))
+                wasOffline = off
+                wake.trySend(Unit)
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                val now = clock()
+                val read = ask(Core.OwnIn(own = own, call = "bar_look", now = now, song = song.value, shown = front.value, offline = offline.value)).read
+                if (read != null) readHeart(read)
+                val at = ask(Core.OwnIn(own = own, call = "bar_next", now = now, shown = front.value, offline = offline.value)).at
+                withTimeoutOrNull(if (at == null) Long.MAX_VALUE else (at - now).coerceAtLeast(1)) { wake.receive() }
+            }
+        }
+    }
+
+    private fun readHeart(read: Core.OwnRead) {
+        val askedAt = wall()
+        scope.launch {
+            val found = try {
+                readSong(read.id)
+            } catch (_: ApiError) {
+                null
+            }
+            // How things stand as the answer comes (Offline mode switched on meanwhile, another
+            // song shown), then the answer: core says whether it counts.
+            val now = clock()
+            ask(Core.OwnIn(own = own, call = "bar_look", now = now, song = song.value, shown = front.value, offline = offline.value)).read?.let(::readHeart)
+            val take = ask(Core.OwnIn(own = own, call = "bar_answered", now = now, number = read.number, liked = found?.let { it.starred != null })).take
+            if (take != null && found != null) likes.heardSong(found, take.liked, askedAt)
+            heartsRead.update { it + 1 }
+            wake.trySend(Unit)
+        }
+    }
+
+    /**
+     * Keeps the own list `spec` up to date for as long as it is called (its page on screen,
+     * the app in front): a look on opening (`moment` "opened", "front" coming back to it, or
+     * "forced" for a pull-down), then every 30 s. Returns only when cancelled.
+     */
+    suspend fun look(spec: PageSpec<*>, moment: String) {
+        var next = moment
+        // (Signed out, or its account let go of: the look ends, never taken for Offline.)
+        while (!over) {
+            val seen = Core.OwnSeen(onScreen = true, windowShown = true, offline = offline.value)
+            val ticket = ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = next, now = clock(), seen = seen)).ticket
+            next = "tick"
+            // The reading is the account's, not this screen's: a page left (or covered) with it
+            // out still tells core how it went, and a look waiting on it wakes (F5).
+            if (ticket != null) scope.launch {
+                var told = false
+                val answered = {
+                    told = true
+                    // (Offline mode switched on meanwhile: core is told before it is asked.)
+                    if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true))
+                    ask(Core.OwnIn(own = own, call = "list_answered", key = spec.key, ticket = ticket)).yes
+                }
+                try {
+                    // (An open playlist's page is made of two answers, its songs and the list of
+                    // playlists: one the same as before says nothing of the other, so it is
+                    // always read whole. Liked songs and the playlists are one answer each.)
+                    pages.freshChange(spec, answered, sameBody = !spec.key.startsWith("playlist:"))
+                    // (Joined to a reading the page itself had begun: that one's answer is this one's.)
+                    if (!told) answered()
+                } catch (_: ApiError) {
+                    ask(Core.OwnIn(own = own, call = "list_failed", key = spec.key, ticket = ticket, now = clock()))
+                } finally {
+                    listsSettled.update { it + 1 }
+                }
+            }.join()
+            if (over) return
+            val settled = listsSettled.value
+            val now = clock()
+            val at = ask(Core.OwnIn(own = own, call = "list_next", key = spec.key, now = now, seen = seen.copy(offline = offline.value))).at
+            if (at == null) {
+                // Offline: looked at again once it is not.
+                offline.first { !it }
+                next = "front"
+            } else {
+                // (Or sooner, when a reading out under an earlier look settles: the pace is
+                // taken from then, not from that reading's lost-read deadline.)
+                withTimeoutOrNull((at - now).coerceAtLeast(1)) { listsSettled.first { it != settled } }
+            }
+        }
+    }
+
+    fun close() {
+        closed = true
+        Core.ownClose(own)
+    }
+}

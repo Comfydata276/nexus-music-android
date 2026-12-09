@@ -182,12 +182,20 @@ class Subsonic(
         } else {
             buildRequest(url) { get() }
         }
+        val same = kotlin.coroutines.coroutineContext[SameBody]
         // Read and decoded together, off the caller's thread: an answer can be megabytes.
         val (status, answer) = send(request, Http.API_TIMEOUT_SECONDS * 1000) { response ->
             val reading = Answer<T>()
             reading.date = response.header("Date")
             try {
-                response.body.byteStream().use { json.decodeFromStream(Envelope(field, serializer, reading), it) }
+                val body = if (same == null) response.body.byteStream() else {
+                    // (P76 F4: read whole and hashed; the same as the answer kept, not decoded.)
+                    val bytes = response.body.bytes()
+                    same.seen = SameBody.hash(bytes)
+                    if (same.seen == same.kept) return@send response.code to reading.also { it.same = true }
+                    bytes.inputStream()
+                }
+                body.use { json.decodeFromStream(Envelope(field, serializer, reading), it) }
             } catch (e: IllegalArgumentException) {
                 // Inside the section asked for: the server's answer is malformed. The
                 // decoder's message quotes what the server sent; only the place it went
@@ -197,6 +205,7 @@ class Subsonic(
             }
             response.code to reading
         }
+        if (answer.same) throw SameBody.Same()
         if (!answer.readable || !answer.subsonic) throw ApiError.NotSubsonic("Check the address (HTTP status $status).")
         if ((answer.status as? JsonPrimitive)?.takeIf { it.isString }?.content != "ok") {
             val error = answer.error as? JsonObject
@@ -731,6 +740,8 @@ private class Answer<T> {
     var inField = false
     /** The answer's `Date`, as the server wrote it. */
     var date: String? = null
+    /** Byte for byte the answer kept ([SameBody]): not read. */
+    var same = false
 }
 
 /** An HTTP date ("Tue, 24 Nov 2026 20:12:28 GMT") as seconds since 1970; null if it isn't one. */

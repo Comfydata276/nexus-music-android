@@ -29,6 +29,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import org.medianexus.music.net.ApiError
+import org.medianexus.music.net.SameBody
 
 /**
  * What a screen, or the car, is shown of one page: whatever there is to show, and how the
@@ -107,6 +108,10 @@ class PageCache(
         var refreshAfterNanos = Long.MIN_VALUE
         /** What its value weighs, while held. */
         var weight = 0L
+        /** P76 F4: the hash of the server's answer that made change `bodyAt`, while that is
+         *  still the page's newest (see [freshChange]'s `sameBody`). */
+        var body: String? = null
+        var bodyAt = -1L
         val current = MutableStateFlow(Current(0, held = false, value = null, fresh = false, at = 0))
         val disk = Mutex()
         /** Read-then-change edits ([update]) take turns, so none is lost. */
@@ -232,7 +237,12 @@ class PageCache(
      */
     suspend fun <T> fresh(spec: PageSpec<T>): T = freshChange(spec).value
 
-    internal suspend fun <T> freshChange(spec: PageSpec<T>): PageChange<T> {
+    /** `take`: asked as the answer comes, whether to keep it (P76: core's `Lists` says no to an
+     *  answer asked before Offline mode was switched on, or under an account signed out). Not
+     *  asked when this joins a request already out. `sameBody` (P76 F4, a page looked at again
+     *  and again): an answer byte for byte the one that made the page as it stands is not
+     *  decoded, kept again, drawn again or written to disk; it is only heard ([heard]). */
+    internal suspend fun <T> freshChange(spec: PageSpec<T>, take: () -> Boolean = { true }, sameBody: Boolean = false): PageChange<T> {
         val key = spec.key
         val shared = synchronized(state) {
             val slot = slotFor(key)
@@ -247,9 +257,23 @@ class PageCache(
                 val result = scope.async(io, start = CoroutineStart.LAZY) {
                     try {
                         val askedAt = clock()
-                        val value = spec.fetch()
-                        store(spec, value, since, askedAt, request)
-                            ?: PageChange(key, kept(spec) ?: value, beganAt)
+                        val same = if (sameBody) SameBody(synchronized(state) { slot.body.takeIf { slot.bodyAt == since } }) else null
+                        val value = try {
+                            if (same == null) spec.fetch() else withContext(same) { spec.fetch() }
+                        } catch (_: SameBody.Same) {
+                            null
+                        }
+                        val kept = if (value == null) kept(spec) else null
+                        if (kept != null) {
+                            if (take()) synchronized(state) { heardNow.tryEmit(Heard(key, kept, askedAt)) }
+                            return@async PageChange(key, kept, beganAt)
+                        }
+                        val got = value ?: spec.fetch()
+                        val stored = if (take()) store(spec, got, since, askedAt, request) else null
+                        if (stored != null && same?.seen != null) synchronized(state) {
+                            if (slot.version == stored.revision) { slot.body = same.seen; slot.bodyAt = stored.revision }
+                        }
+                        stored ?: PageChange(key, kept(spec) ?: got, beganAt)
                     } finally {
                         synchronized(state) { if (inFlight[key] === request) inFlight.remove(key) }
                     }
@@ -264,6 +288,9 @@ class PageCache(
         @Suppress("UNCHECKED_CAST")
         return shared.result.await() as PageChange<T>
     }
+
+    /** Whether a reading of `key` is out (for tests). */
+    internal fun inFlightFor(key: String): Int = synchronized(state) { if (inFlight[key] != null) 1 else 0 }
 
     /** The page as the server sent it within the last `withinMillis`, without asking again. */
     private fun recent(key: String, withinMillis: Long): Current? = synchronized(state) {

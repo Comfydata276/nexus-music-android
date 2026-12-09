@@ -694,6 +694,11 @@ class PlayerConnection(
         accounts.state.value?.likes?.toggle(song)
     }
 
+    /** Likes or unlikes `song`, as the heart pressed showed it. */
+    internal fun setLike(song: Song, liked: Boolean) {
+        accounts.state.value?.likes?.set(song, liked)
+    }
+
     internal fun linkedControl(press: JsonElement, aim: PlayerAim) {
         phoneLink?.control(press, aim)
     }
