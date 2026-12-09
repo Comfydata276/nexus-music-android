@@ -96,6 +96,15 @@ class Likes(
     /** When each item's last change was settled with the server (by `clock`): an answer
      *  asked for before then doesn't speak for it. */
     private val settledAt = HashMap<Item, Long>()
+    /** When the newest whole Liked songs taken was asked for: it is the server's word on every
+     *  song and album, so a reading asked before it says nothing of any (P76 F1). */
+    private var listAskedAt = Long.MIN_VALUE
+
+    /** Whether a reading of `item` asked at `askedAt` comes too late to change it. **One rule,
+     *  both ways:** a reading (a page, a song, the whole list) asked before the newest word on it
+     *  (its last change settled here or its own last reading, by then; the newest whole list)
+     *  does not change it; readings count in the order asked. */
+    private fun outdated(item: Item, askedAt: Long) = (settledAt[item] ?: Long.MIN_VALUE) >= askedAt || listAskedAt > askedAt
     /** Songs liked here, or found liked on another page, and not yet in the server's Liked
      *  songs as last heard: they head it meanwhile. */
     private val justLiked = LinkedHashMap<String, Song>()
@@ -187,6 +196,9 @@ class Likes(
      */
     fun heard(found: Found, askedAt: Long = clock()) {
         synchronized(lock) {
+            // (Asked before the whole list already taken: it says nothing.)
+            if (askedAt < listAskedAt) return
+            listAskedAt = askedAt
             val songs = found.songs.mapTo(HashSet()) { it.id }
             val albums = found.albums.mapTo(HashSet()) { it.id }
             server = Liked(
@@ -209,6 +221,17 @@ class Likes(
         publish()
     }
 
+    /** A reading of one song (the heart shown on Now Playing, P76), asked at `askedAt`: the
+     *  server has it `liked`. Taken as any page naming the song is (a change here settled since,
+     *  or one still on its way, wins), and from then it is the newest word on the song: a
+     *  reading of Liked songs asked before it does not undo it. */
+    fun heardSong(song: Song, liked: Boolean, askedAt: Long) = synchronized(lock) {
+        heardSongsLocked(listOf(song.copy(starred = if (liked) song.starred ?: "" else null)), askedAt)
+        val item = Item(StarTarget.SONG, song.id)
+        settledAt[item] = maxOf(settledAt[item] ?: Long.MIN_VALUE, askedAt)
+        publish()
+    }
+
     private fun heardSongs(songs: List<Song>, askedAt: Long) = synchronized(lock) {
         heardSongsLocked(songs, askedAt)
         publish()
@@ -224,7 +247,7 @@ class Likes(
         val now = server.songs.toMutableSet()
         for (song in songs) {
             if (song.id.isEmpty()) continue
-            if ((settledAt[Item(StarTarget.SONG, song.id)] ?: Long.MIN_VALUE) >= askedAt) continue
+            if (outdated(Item(StarTarget.SONG, song.id), askedAt)) continue
             if (song.starred != null) {
                 now += song.id
                 if (song.id !in listed && song.id !in justLiked) justLiked[song.id] = song.copy(queued = false)
@@ -245,7 +268,7 @@ class Likes(
     }
 
     private fun Set<String>.with(item: Item, liked: Boolean, askedAt: Long): Set<String> {
-        if ((settledAt[item] ?: Long.MIN_VALUE) >= askedAt) return this
+        if (outdated(item, askedAt)) return this
         return if (liked) this + item.id else this - item.id
     }
 

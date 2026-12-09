@@ -147,7 +147,13 @@ fun SongListPage(
     // device shared, or one this phone has just noted. Any other order has nothing to do
     // with the dates, and is left as it is.)
     val dated by (account?.added?.version ?: NO_DATES).collectAsStateWithLifecycle()
-    val arranged = rememberShown(songs, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { list -> account?.addedDates(key, list) ?: LongArray(list.size) }
+    val fresh = rememberShown(songs, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { list -> account?.addedDates(key, list) ?: LongArray(list.size) }
+    // P76 F2: while a long list is arranged again (it changed by itself), the arrangement before
+    // stays drawn, its rows, order, selection and place, until the new one is ready; then all
+    // of it changes in one frame (KeepPlace and the selection follow it there). Rows, taps and
+    // the selection's actions read that arrangement's own list, never `songs`.
+    val arranged = rememberHeld(fresh, songs)
+    val drawnSongs = arranged?.list
     val shown = arranged?.order
     // What a tap plays is the arrangement drawn, handed to the player as it is: while more
     // typing (or another order) is being worked out, the rows still shown, in their order.
@@ -156,13 +162,18 @@ fun SongListPage(
         ui.play(drawn.list, start, context, key, anyStart = anyStart, view = drawn.view, shown = drawn.order.takeIf { !drawn.view.isDefault })
     }
     val list = rememberLazyListState()
+    KeepPlace(list, arranged)
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     // Several songs chosen together (a long press starts it): by their places in the list.
-    val selection = rememberSelection(arranged)
+    val selection = rememberCarriedSelection(arranged)
     // A playlist's songs in its own order can be dragged by their handles (see PlaylistDrag).
     val drag = remember(key) { PlaylistDrag() }
     androidx.compose.runtime.LaunchedEffect(songs) { drag.reset() }
-    val canDrag = editable != null && draggable && view.isDefault && !selection.active
+    // P76 S2: what changes the playlist by row positions (Remove from playlist, the row menu's
+    // edits, a move) is offered only while the playlist given is the very list drawn: while an
+    // arrangement of an older copy is still drawn, the positions are that copy's, so none.
+    val positional = positionalPlaylist(editable, drawnSongs)
+    val canDrag = positional != null && draggable && view.isDefault && !selection.active
     // As the queue has it if this is the list playing, else as the list remembers it.
     val shuffle = if (from.isList(key)) playback.shuffle else settings.lists[key]?.shuffle ?: false
     val playingHere = from.isList(key) && !from.paused
@@ -172,7 +183,7 @@ fun SongListPage(
         // no header to show (nothing kept, and the server out of reach).
         val bare = songs == null && feed.page.error != null
         if (selection.active && songs != null) {
-            SelectionBar(selection, { selection.places.sorted().mapNotNull { songs.getOrNull(it) } }, inPlaylist = editable)
+            SelectionBar(selection, { selection.places.sorted().mapNotNull { drawnSongs?.getOrNull(it) } }, inPlaylist = positional)
         } else {
             TitleBar(if (scrolled || bare) hero.title else "", onBack = ui.navigator::backPressed)
         }
@@ -274,12 +285,13 @@ fun SongListPage(
                         shown.isEmpty() -> item(key = "nothing", contentType = "empty") {
                             Box(Modifier.fillMaxWidth().heightIn(min = 160.dp)) { PageStatus(PageState.Empty(stringResource(org.medianexus.music.R.string.nothing_matches_here, view.filter.trim()))) }
                         }
-                        else -> items(shown.size, key = { row -> drag.at(shown, row).let { "$it/${songs[it].id}" } }, contentType = { "song" }) { row ->
+                        drawnSongs == null -> {}
+                        else -> items(shown.size, key = { row -> drag.at(shown, row).let { "$it/${drawnSongs[it].id}" } }, contentType = { "song" }) { row ->
                             // Its place in the list itself: what plays, and what marks it playing.
                             // (While a song is dragged, the rows as they are being moved.)
                             val index = drag.at(shown, row)
-                            val song = songs[index]
-                            val heading = if (discs && view.isDefault && (index == 0 || songs[index - 1].discNumber != song.discNumber)) "$discWord ${song.discNumber.coerceAtLeast(1)}" else null
+                            val song = drawnSongs[index]
+                            val heading = if (discs && view.isDefault && (index == 0 || drawnSongs[index - 1].discNumber != song.discNumber)) "$discWord ${song.discNumber.coerceAtLeast(1)}" else null
                             val base = remember(song, row, look, added) {
                                 rowOf(song, row, look).let { r -> if (added != null) r.copy(duration = org.medianexus.music.library.Arrange.dateLabel(added[index], today, yesterday)) else r }
                             }
@@ -293,7 +305,7 @@ fun SongListPage(
                                     base.copy(liked = song.id in likedSet, current = current, paused = current && from.paused, selected = index in selection.places),
                                     onClick = { if (selection.active) selection.toggle(index) else play(index, anyStart = false) },
                                     queueSong = song.takeUnless { selection.active },
-                                    onMore = { ui.menu = SongMenu(song, inPlaylist = editable?.let { org.medianexus.music.ui.shell.InPlaylist(it, index) }) },
+                                    onMore = { ui.menu = SongMenu(song, inPlaylist = positional?.let { org.medianexus.music.ui.shell.InPlaylist(it, index) }) },
                                     onLongClick = { selection.toggle(index) },
                                     modifier = (if (lifted) Modifier.zIndex(1f).graphicsLayer { translationY = drag.offset }.background(Theme.colors.overlay) else Modifier)
                                         // A list long enough for the fast-scroll handle: the drag
@@ -305,12 +317,12 @@ fun SongListPage(
                                     mark = marks.rowMark(song),
                                     handle = if (!canDrag) null else ({
                                         // Busy: dimmed, and nothing to drag until the change on its way settles.
-                                        DragHandle(song.title, if (busy) Modifier.alpha(0.38f) else Modifier.dragRows(drag, list, index) { from, to -> editable?.let { ui.movePlaylistSong(it, from, to) } ?: false })
+                                        DragHandle(song.title, if (busy) Modifier.alpha(0.38f) else Modifier.dragRows(drag, list, index) { from, to -> positional?.let { ui.movePlaylistSong(it, from, to) } ?: false })
                                     }),
                                     actions = if (!canDrag) emptyList() else buildList {
-                                        val playlist = editable ?: return@buildList
+                                        val playlist = positional ?: return@buildList
                                         if (index > 0) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveUp) { ui.movePlaylistSong(playlist, index, index - 1); true })
-                                        if (index < songs.lastIndex) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveDown) { ui.movePlaylistSong(playlist, index, index + 1); true })
+                                        if (index < drawnSongs.lastIndex) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveDown) { ui.movePlaylistSong(playlist, index, index + 1); true })
                                     },
                                 )
                             }
@@ -320,12 +332,12 @@ fun SongListPage(
                 }
                 // A long list's handle: the bubble says where by what the list is sorted by.
                 val rows = shown
-                if (rows != null && songs != null && rows.size >= org.medianexus.music.ui.parts.FAST_SCROLL_FROM) {
+                if (rows != null && drawnSongs != null && rows.size >= org.medianexus.music.ui.parts.FAST_SCROLL_FROM) {
                     // (The rows follow the hero, the play button unless it sits beside the hero,
                     // a failure strip if any, and the find box if the list can be found in.)
                     val first = 1 + (if (!sideways) 1 else 0) + (if (error != null) 1 else 0) + (if (findable) 1 else 0)
                     FastScroll(list, first, rows.size) { row ->
-                        val song = songs[rows[row]]
+                        val song = drawnSongs[rows[row]]
                         when (arranged?.view?.sort ?: org.medianexus.music.library.ListView.OWN) {
                             org.medianexus.music.library.ListView.TITLE -> org.medianexus.music.ui.parts.initialOf(song.title)
                             org.medianexus.music.library.ListView.ARTIST -> org.medianexus.music.ui.parts.initialOf(song.artistLabel)
@@ -369,6 +381,52 @@ fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListVie
     }
     return arranged?.takeIf { it.list === songs }
 }
+
+/**
+ * P76 R3: when the songs change under the view (Liked songs or a playlist looked at again by
+ * itself, a change made on another device), the song at the top of the view stays where it
+ * was, by core's `kept_place`, rather than every row moving by the rows that came or went above
+ * it. (Another order or find is a new view, and starts where it starts.)
+ */
+@Composable
+internal fun KeepPlace(list: androidx.compose.foundation.lazy.LazyListState, arranged: org.medianexus.music.library.Shown<List<Song>>?) {
+    val last = remember { arrayOfNulls<org.medianexus.music.library.Shown<List<Song>>>(1) }
+    val old = last[0]
+    if (arranged != null && old != null && old.list !== arranged.list && old.view == arranged.view) {
+        // Song rows' keys are "<place>/<id>" (PlaylistDrag).
+        fun placeOf(key: Any) = (key as? String)?.substringBefore('/', "")?.toIntOrNull()
+        // The first song row in view, unless the page is at its very top (rows coming in above
+        // then show where they come). Read without following it: the page is not drawn again
+        // for every scrolled pixel.
+        val top = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) null
+            else list.layoutInfo.visibleItemsInfo.firstOrNull { placeOf(it.key) != null }
+        }
+        val row = top?.let { old.order.indexOf(placeOf(it.key)!!) } ?: -1
+        if (top != null && row >= 0) {
+            val now = org.medianexus.music.core.Core.own(org.medianexus.music.core.Core.OwnIn(
+                call = "kept_place", old = old.order.map { old.list[it].id }, new = arranged.order.map { arranged.list[it].id }, first = row,
+            )).at?.toInt()
+            // (Its song where that row was on the screen, headers above it included.)
+            if (now != null && now != row) list.requestScrollToItem(top.index - row + now, -top.offset)
+        }
+    }
+    androidx.compose.runtime.SideEffect { if (arranged != null) last[0] = arranged }
+}
+
+/** P76 F2: the arrangement to draw: `fresh` once it is ready, and until then the one drawn
+ *  before (none while there are no songs). */
+@Composable
+internal fun rememberHeld(fresh: org.medianexus.music.library.Shown<List<Song>>?, songs: List<Song>?): org.medianexus.music.library.Shown<List<Song>>? {
+    val held = remember { arrayOfNulls<org.medianexus.music.library.Shown<List<Song>>>(1) }
+    val drawn = if (songs == null) null else fresh ?: held[0]
+    androidx.compose.runtime.SideEffect { held[0] = drawn }
+    return drawn
+}
+
+/** P76 S2: the playlist that row positions may be given with: `editable` while its own songs are
+ *  the very list drawn; none while an older copy's arrangement is drawn. */
+internal fun positionalPlaylist(editable: org.medianexus.music.net.Playlist?, drawn: List<Song>?) = editable?.takeIf { it.songs === drawn }
 
 /** Where no dates are kept (no account): they never change. */
 internal val NO_DATES = kotlinx.coroutines.flow.MutableStateFlow(0L)

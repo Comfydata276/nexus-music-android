@@ -208,6 +208,14 @@ class AccountGraph(
         press = recap::press,
     )
 
+    /** P76: the shown song's heart and the open own lists kept up with the server by
+     *  themselves, at core's pace. */
+    val keepingUp = org.medianexus.music.library.KeepingUp(
+        pages, likes, readSong = { api.song(it) },
+        offline = reach.map { it.offline }.stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, reach.value.offline),
+        scope = scope,
+    )
+
     /** A like takes effect once the server has it or it is held on the phone for sending; a
      *  replay of a held one offers the same press again, and the claim keeps it to one row. */
     private fun recordLike(change: Pending) {
@@ -690,6 +698,7 @@ class AccountGraph(
         library.likedShown = likes::songsOf
         library.playlistShown = playlists::fetched
         likes.load()
+        keepingUp.start()
         watchRecent()
         watchSharing()
         scope.launch {
@@ -947,6 +956,7 @@ class AccountGraph(
         keptSongs?.close()
         // Everything it holds written, then the file let go for whoever opens it next.
         val closing = playLog.close()
+        keepingUp.close()
         scope.cancel()
         return closing
     }

@@ -4499,6 +4499,28 @@ mod tests {
         }
 
         #[test]
+        fn a_start_named_here_for_under_two_seconds_then_lost_says_the_music_moved() {
+            // C62 (core 58fb264b): a deliberate start pressed here (the offer, a take) that the
+            // server named for under 2 s and then lost to the PC's start says so, in Windows'
+            // words. (A song tapped here is not a deliberate start in core: nothing is said, as
+            // on Windows.)
+            let mut phone = phone();
+            let script = Script::new(vec![1]);
+            let none = |_: LineId, _: Act, _: ClaimHold| None;
+            turn(&mut phone, 1_000, true, Some(990), &none, &script);
+            phone.device.activated(true, false, 1_050);
+            let act = phone.device.host_rule().unwrap().act().unwrap();
+            turn(&mut phone, 1_060, true, None, &none, &script);
+            phone.device.host_heard(word(2, Some((1, act.get())), 1), 1_100);
+            phone.device.host_heard(word(3, Some((2, 77)), 1), 1_900);
+            let claim = |_: LineId, asked: Act, _: ClaimHold| (asked == act).then_some(1);
+            let (staged, effects, playing) = turn(&mut phone, 2_000, true, None, &claim, &script);
+            assert!(!playing);
+            assert_eq!(stopped(&staged), vec![act.get()]);
+            assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if said == nexus_core::link::words::MOVED_ELSEWHERE)), "{effects:?}");
+        }
+
+        #[test]
         fn a_refused_stop_is_tried_again_on_the_next_turn_and_handed_on_only_once_stopped() {
             let mut phone = phone();
             let script = Script::new(vec![0, 1]);

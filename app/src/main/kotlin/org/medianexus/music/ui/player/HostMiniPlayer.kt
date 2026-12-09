@@ -110,7 +110,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
         host = host,
         status = if (follows) null else error ?: if (buffering) stringResource(R.string.buffering) else null,
         statusIsError = !follows && error != null,
-        liked = liked.takeIf { now != null && !follows },
+        liked = liked.takeIf { now != null && !follows && !now.isStation },
         onLike = {
             now?.let(player::toggleLike)
             ui.toast(res.getString(if (liked) R.string.removed_from_liked else R.string.added_to_liked))

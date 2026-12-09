@@ -914,6 +914,43 @@ object Core {
 
     internal fun updateOffers(given: UpdateOffersIn): UpdateOffersOut = across(given, UpdateOffersIn.serializer(), UpdateOffersOut.serializer(), ::updateOffers)
 
+    /** How things stand around one own list (`own_lists::Seen`): its page on screen, the app in
+     *  front with the screen on, Offline mode or no server. */
+    @Serializable
+    data class OwnSeen(val onScreen: Boolean = false, val windowShown: Boolean = false, val offline: Boolean = false)
+
+    /** One question to an account's hearts-and-lists pacing (`native/src/own.rs`), by name. */
+    @Serializable
+    internal class OwnIn(
+        val own: Long = 0, val call: String, val now: Long = 0, val song: String? = null, val shown: Boolean = false,
+        val offline: Boolean = false, val number: Long = 0, val liked: Boolean? = null, val key: String = "",
+        val moment: String = "", val seen: OwnSeen = OwnSeen(), val ticket: Long = 0,
+        val old: List<String> = emptyList(), val new: List<String> = emptyList(), val first: Int = 0, val places: List<Int> = emptyList(),
+    )
+
+    @Serializable
+    data class OwnRead(val number: Long, val id: String, val liked: Boolean)
+
+    @Serializable
+    internal data class OwnOut(
+        val read: OwnRead? = null, val take: OwnRead? = null, val at: Long? = null, val ticket: Long? = null,
+        val yes: Boolean = false, val places: List<Int> = emptyList(),
+    )
+
+    /** An account's `BarHeart` and `Lists` begin, under the number handed back. */
+    internal fun ownOpen(): Long = across(true, Boolean.serializer(), Long.serializer(), ::ownOpen)
+
+    /** Signed out: no answer to anything asked under it is taken from now. */
+    internal fun ownClose(own: Long) {
+        across(own, Long.serializer(), Boolean.serializer(), ::ownClose)
+    }
+
+    internal fun own(given: OwnIn): OwnOut = across(given, OwnIn.serializer(), OwnOut.serializer(), ::ownCall)
+
+    @JvmStatic private external fun ownOpen(input: ByteArray): ByteArray?
+    @JvmStatic private external fun ownClose(input: ByteArray): ByteArray?
+    @JvmStatic private external fun ownCall(input: ByteArray): ByteArray?
+
     @JvmStatic private external fun updateRules(input: ByteArray): ByteArray?
     @JvmStatic private external fun updateOpen(input: ByteArray): ByteArray?
     @JvmStatic private external fun updateClose(input: ByteArray): ByteArray?

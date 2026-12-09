@@ -11,6 +11,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import org.medianexus.music.ui.player.ListPlayback
 import org.medianexus.music.playback.PlayerAim
 import org.medianexus.music.AccountGraph
@@ -172,7 +174,16 @@ class PageFeed<T> {
  * `Graph.reconnects`).
  */
 @Composable
-fun <T> rememberPageFeed(key: String, spec: (org.medianexus.music.library.Library) -> PageSpec<T>): PageFeed<T> {
+fun <T> rememberPageFeed(
+    key: String,
+    /** Given for one of the person's own lists (Liked songs, a playlist, the playlists): other
+     *  devices change it, so while it is on screen and the app in front it is looked at again by
+     *  itself, at core's pace (P76 R3, `KeepingUp.look`), as long as this says it is (a playlist:
+     *  once known to be the account's own) and Now Playing is not over it (F4). Uncovered, it
+     *  catches up as coming to the front does. */
+    own: (() -> Boolean)? = null,
+    spec: (org.medianexus.music.library.Library) -> PageSpec<T>,
+): PageFeed<T> {
     val ui = LocalUi.current
     val account = ui.account
     val feed = remember(key, account) { PageFeed<T>() }
@@ -180,8 +191,19 @@ fun <T> rememberPageFeed(key: String, spec: (org.medianexus.music.library.Librar
     LaunchedEffect(feed, feed.asked, lifecycle) {
         val library = account?.library ?: return@LaunchedEffect
         val asked = feed.asked
+        val pageSpec = spec(library)
+        var moment = if (asked > 0) "forced" else "opened"
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            library.live(spec(library), if (asked > 0) 0 else PageCache.FRESH_FOR_MILLIS).collect { page ->
+            if (own != null) launch {
+                androidx.compose.runtime.snapshotFlow { own() && !ui.nowPlaying }.collectLatest { looks ->
+                    if (looks) {
+                        val first = moment
+                        moment = "front"
+                        account.keepingUp.look(pageSpec, first)
+                    }
+                }
+            }
+            library.live(pageSpec, if (asked > 0) 0 else PageCache.FRESH_FOR_MILLIS).collect { page ->
                 // A copy that's nothing yet (none kept) doesn't take away what's shown.
                 feed.page = if (page.value == null && feed.page.value != null) page.copy(value = feed.page.value) else page
                 if (!page.checking) feed.refreshing = false

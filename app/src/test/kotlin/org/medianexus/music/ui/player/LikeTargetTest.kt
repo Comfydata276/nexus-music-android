@@ -34,7 +34,7 @@ class LikeTargetTest {
                 // (As Now Playing paints it: the preview, else the Full's song.)
                 val now = checkNotNull(preview ?: snapshot.remote?.song) { name }
                 val previewing = preview != null && snapshot.remote != null
-                val target = likeTarget(now, previewing, snapshot.previewEntry)
+                val target = likeTarget(now, preview != null, snapshot.previewEntry)
                 val shownTitle = now.title
                 when (shownTitle) {
                     "North Arcade" -> assertEquals("$name: the song shown, A", "song-184", target?.id)
@@ -52,9 +52,19 @@ class LikeTargetTest {
         // (The app reads the song's ID from the player's facts for its cover; they may still be the
         // song before's. The like waits for the bridge's ID, and is said not to have been made.)
         val shown = Song(id = "song-184", title = "Harbour Road", artist = "Fable")
-        assertNull(likeTarget(shown, previewing = true, previewEntry = null))
-        assertEquals("song-201", likeTarget(shown, previewing = true, previewEntry = "song-201")?.id)
-        assertEquals("song-184", likeTarget(shown, previewing = false, previewEntry = null)?.id)
+        assertNull(likeTarget(shown, previewDrawn = true, previewEntry = null))
+        assertEquals("song-201", likeTarget(shown, previewDrawn = true, previewEntry = "song-201")?.id)
+        assertEquals("song-184", likeTarget(shown, previewDrawn = false, previewEntry = null)?.id)
+    }
+
+    @Test
+    fun aNewSongDrawnWithNoFullBeforeItIsNotLikedByTheIdItsFactsStillGive() {
+        // P76 R1: a followed player's new song drawn ahead of any Full (just linked): the press is
+        // for the bridge's id or refused in words, never the song's own field, which may still
+        // name the song before.
+        val drawn = Song(id = "song-184", title = "Harbour Road", artist = "Fable")
+        assertNull(likeTarget(drawn, previewDrawn = true, previewEntry = null))
+        assertEquals("song-201", likeTarget(drawn, previewDrawn = true, previewEntry = "song-201")?.id)
     }
 
     @Test
@@ -68,7 +78,7 @@ class LikeTargetTest {
             val snapshot = PhoneLink.Snapshot(state.getValue("snapshot").jsonObject)
             val preview = snapshot.previewSong
             val now = checkNotNull(preview ?: snapshot.remote?.song)
-            likeTarget(now, preview != null && snapshot.remote != null, snapshot.previewEntry)
+            likeTarget(now, preview != null, snapshot.previewEntry)
         }
         val a = shown.first { it?.id == "song-184" }
         val b = shown.first { it?.id == "song-201" }
@@ -80,5 +90,21 @@ class LikeTargetTest {
         // A touch that never became a press, long before: not this click's.
         press.down(a, atMs = 10_000)
         assertEquals("song-201", press.take(b, nowMs = 20_000)?.id)
+    }
+
+    /** P76 S3: a station playing on a followed device. Its linked Full says so only by the id
+     *  (`radio:…`); the song made of it has no radio address. No heart is drawn for it, a press
+     *  has no target, and the heart reader is never given it. */
+    @Test
+    fun aStationOnTheFollowedDeviceIsAStationHereToo() {
+        val text = checkNotNull(javaClass.getResource("/link/p74-followed-next.json")).readText().replace("\"song-184\"", "\"radio:st-7\"")
+        val states = Json.parseToJsonElement(text).jsonObject.getValue("one_host") as JsonArray
+        val station = states.map { PhoneLink.Snapshot(it.jsonObject.getValue("snapshot").jsonObject) }
+            .mapNotNull { it.remote?.song }.first { it.id == "radio:st-7" }
+        assertEquals("", station.radioUrl)
+        assertTrue(station.isStation)
+        assertNull(likeTarget(station, previewDrawn = false, previewEntry = null))
+        // Drawn ahead of its Full by the bridge's id for it: the same.
+        assertNull(likeTarget(Song(id = "song-201", title = "Harbour Road"), previewDrawn = true, previewEntry = "radio:st-7"))
     }
 }
