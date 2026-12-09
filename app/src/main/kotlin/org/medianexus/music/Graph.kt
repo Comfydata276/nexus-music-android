@@ -257,8 +257,13 @@ class Graph(
             car = { car.state.value.takeIf { BuildConfig.NEXUS_ONE_HOST } },
             speakTakeEnd = { words -> toasts.showTakeEnd(words) },
             playsHere = { toasts.playsHere() },
+            follow = { org.medianexus.music.nexus.FollowFacts(it.visible.value, interactive(), serviceForeground()) },
+            cardDecided = { card -> diagnostics.note(org.medianexus.music.nexus.FollowFacts.note(card)) },
         )
     }
+
+    /** The playback service's own reading of Android's foreground while it runs (P71). */
+    @Volatile internal var serviceForeground: () -> Boolean = { false }
 
     /** The visible activity can move the followed device by one hardware volume step. */
     internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> Boolean)? = null
@@ -745,6 +750,13 @@ class Graph(
         if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }
         scope.launch { front.collect { recording.diagnostics.visible(it) } }
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
+        // P71: the screen lit or dark changes what paints the followed player: a turn at once.
+        if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) androidx.core.content.ContextCompat.registerReceiver(app,
+            object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: android.content.Intent) = phoneLink.frontChanged()
+            },
+            android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_ON).apply { addAction(android.content.Intent.ACTION_SCREEN_OFF) },
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         scope.launch {
             session.state.map { (it as? SessionState.SignedIn)?.account?.key }.distinctUntilChanged()
                 .collect { toasts.accountChanged() }

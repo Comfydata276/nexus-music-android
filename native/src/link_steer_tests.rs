@@ -37,6 +37,9 @@ struct Rig {
     phone: Phone,
     den: line::Place,
     nonce: u16,
+    /// P71: what the app says of its screen and service, and the line client's status.
+    follow: Option<FollowSeen>,
+    line_status: Option<String>,
 }
 
 impl Rig {
@@ -56,7 +59,7 @@ impl Rig {
             places: PlaceList::new(vec![own, den.clone()]).unwrap(),
             revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
         } });
-        Self { machine, phone: Phone::new(one_host), den, nonce: 100 }
+        Self { machine, phone: Phone::new(one_host), den, nonce: 100, follow: None, line_status: None }
     }
 
     fn dispatch(&self, kind: PeerKind, nonce: Nonce, number: Option<RequestId>, payload: Payload) {
@@ -87,7 +90,7 @@ impl Rig {
         self.nonce += 4;
         let out = self.phone.turn_with_reply_read(Input {
             machine: self.machine, now_ms: at, event, player, nonces,
-            choices: vec![], car: None, line_status: None, forget_host: false, events: vec![],
+            choices: vec![], car: None, line_status: self.line_status.clone(), forget_host: false, events: vec![], follow: self.follow,
         }, &|command, _, who, _, _, _, reply_peer| Some(apply(command, who, reply_peer)), &|_, _| {}, read, &|_| {});
         assert!(!out.ingress_fault);
         assert!(out.contract_broken.is_empty());
@@ -4371,3 +4374,132 @@ fn a_lost_done_never_lets_a_second_seek_be_lost_in_silence() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+
+// ---- P71 slice A: the quiet cadence, and the follower card decided ----
+
+/// The app behind (or its screen off): nothing painting.
+fn painting(presenting: bool) -> Option<FollowSeen> {
+    Some(FollowSeen { visible: presenting, presenting, service_foreground: false, card_failed: false })
+}
+
+fn full_looks(out: &Output) -> Vec<ToPeer> {
+    sends(out).filter(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).collect()
+}
+
+/// Den followed and playing (its Full looked for at 200 and answered at 225).
+fn followed_playing() -> (Rig, Output) {
+    let mut applied = facts(1, "playing", "al-north");
+    applied["mask"] = 102.into();
+    followed_den(applied)
+}
+
+/// R3: on screen, a playing host's position turns every 250 ms; with nothing painting there is
+/// no position turn, and the next look at the host is 30 s after the last, not 5 s.
+#[test]
+fn a_followed_host_with_nothing_painting_takes_no_position_turns_and_is_looked_at_every_30_s() {
+    let (mut rig, _) = followed_playing();
+    rig.follow = painting(true);
+    assert_eq!(rig.turn(300, Event::Tick, stopped(), &no_command, &|| None).next_ms, Some(550));
+    rig.follow = painting(false);
+    // Driven by its own wakes: a one-shot or two (this phone's own sound settling), then the look.
+    let mut next = rig.turn(400, Event::Tick, stopped(), &no_command, &|| None).next_ms;
+    let (mut turns, mut looked) = (Vec::new(), None);
+    while let Some(due) = next.filter(|due| *due <= 30_200) {
+        let out = rig.turn(due, Event::Tick, stopped(), &no_command, &|| None);
+        turns.push(due);
+        if !full_looks(&out).is_empty() {
+            looked = Some(due);
+            break;
+        }
+        next = out.next_ms;
+    }
+    assert_eq!(looked, Some(30_200), "the look at 200, then 30 s: turns at {turns:?}");
+    assert!(turns.len() <= 3, "{turns:?}");
+}
+
+/// R3, the flip back: presenting again after a quiet stretch looks at once and paints at today's
+/// pace; a flip back inside one look interval keeps the look of under 5 s ago.
+#[test]
+fn presenting_again_looks_at_once_after_a_quiet_stretch_and_a_flip_inside_one_interval_keeps_todays_pace() {
+    let (mut rig, _) = followed_playing();
+    rig.follow = painting(false);
+    rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
+    rig.follow = painting(true);
+    let soon = rig.turn(2_000, Event::Tick, stopped(), &no_command, &|| None);
+    assert!(full_looks(&soon).is_empty(), "the look at 200 is under 5 s old");
+    assert_eq!(soon.next_ms, Some(2_250));
+    rig.follow = painting(false);
+    rig.turn(2_100, Event::Tick, stopped(), &no_command, &|| None);
+    rig.follow = painting(true);
+    let back = rig.turn(12_000, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(full_looks(&back).len(), 1, "looked at once: {:?}", back.effects);
+    assert_eq!(back.next_ms, Some(12_250));
+}
+
+/// R3: the host's news in the 30 s gap is a turn at once, painted, with its look; still no
+/// position turn.
+#[test]
+fn a_host_announcement_in_the_30_s_gap_is_a_turn_at_once_with_its_look() {
+    let (mut rig, _) = followed_playing();
+    rig.follow = painting(false);
+    rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
+    let b = harbour(&rig);
+    let mut notice = harbour_facts(true);
+    notice["mask"] = 102.into();
+    rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, measured(&b, notice));
+    let out = rig.turn(10_000, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(out.snapshot["remote_preview"]["title"], "Harbour Road", "{}", out.snapshot);
+    assert_eq!(full_looks(&out).len(), 1, "{:?}", out.effects);
+    assert_ne!(out.next_ms, Some(10_250));
+}
+
+/// R5: a press made with nothing painting, on a view 20 s old, is not sent on that view: core
+/// reads a Full after the press first, and the Next goes once it has come.
+#[test]
+fn a_press_with_nothing_painting_waits_for_a_full_read_after_it() {
+    let (mut rig, painted) = followed_playing();
+    let view = painted.snapshot["remote"]["handle"].as_u64().expect("the followed view");
+    rig.follow = painting(false);
+    rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
+    let pressed = rig.turn(20_000, host_press(rig.den.device.get(), view, json!("next")), stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&pressed]), 0, "{:?}", pressed.effects);
+    let looks = full_looks(&pressed);
+    assert_eq!(looks.len(), 1, "{:?}", pressed.effects);
+    let den = live_state! {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+        busy: false, playing: true, title: "North Arcade".into(), artist: "Fable".into(),
+        steering: String::new(), can_set_volume: true, full: Some(state(9, 1.0, true, true, true).full),
+        queue: None, can_start: None, intends: None, applied: None,
+    };
+    let mut applied = facts(2, "playing", "al-north");
+    applied["mask"] = 102.into();
+    rig.dispatch(PeerKind::Answer, looks[0].nonce, looks[0].number, measured(&den, applied));
+    let sent = rig.turn(20_100, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&sent]), 1, "{:?}", sent.effects);
+}
+
+/// R1/R2: the card is in the snapshot in one-host mode only, and the line down's two minutes
+/// are a wake of the turn's own.
+#[test]
+fn the_follower_card_is_decided_each_turn_and_the_line_downs_two_minutes_wake_the_turn() {
+    let (mut rig, _) = followed_playing();
+    rig.follow = painting(true);
+    let shown = rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(shown.snapshot["card"], json!({"face": "host", "hold": true, "may_begin": true, "controls": true,
+        "line": null, "ends_at_ms": null, "ended": null}));
+    rig.follow = painting(false);
+    assert!(crate::client::link_socket_lost(rig.machine, LINE, 1_000));
+    test_push_ingress(rig.machine, Ingress::Cancel { line: LINE });
+    rig.line_status = Some("reopening".into());
+    let down = rig.turn(1_000, Event::Ingress, stopped(), &no_command, &|| None);
+    let card = &down.snapshot["card"];
+    assert_eq!((&card["hold"], &card["line"], &card["ends_at_ms"], &card["controls"]),
+        (&json!(true), &json!("reconnecting"), &json!(121_000), &json!(false)), "{card}");
+    assert!(down.next_ms.is_some_and(|at| at <= 121_000), "{:?}", down.next_ms);
+    let over = rig.turn(121_000, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!((&over.snapshot["card"]["hold"], &over.snapshot["card"]["ended"]), (&json!(false), &json!("line_down")));
+
+    let (mut steer, _, _) = steered_den(facts(1, "playing", "al-north"));
+    steer.follow = painting(true);
+    assert!(steer.turn(1_100, Event::Tick, stopped(), &no_command, &|| None).snapshot["card"].is_null());
+}

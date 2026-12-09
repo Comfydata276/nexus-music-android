@@ -72,6 +72,12 @@ internal class PhoneLink(
     /** P74 (F16 M6): this phone now plays (its player started, or core said so): a take's end
      *  still shown or waiting is no longer true and goes. */
     private val playsHere: () -> Unit = {},
+    /** One-host mode (P71): the app on screen, its screen lit, the playback service in
+     *  Android's foreground; handed to the bridge each turn. */
+    private val follow: () -> FollowFacts? = { null },
+    /** One-host mode (P71 slice A): the follower card the bridge decided, each time it
+     *  changes. Only noted; nothing is drawn from it yet. */
+    private val cardDecided: (JsonObject) -> Unit = {},
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -249,6 +255,7 @@ internal class PhoneLink(
     private val fallbacks = MutableStateFlow(0L)
     val takeoverFallbacks = fallbacks.asStateFlow()
     private var lastChoice: LinkSide.ChoiceState? = null
+    private var lastCard: JsonObject? = null
 
     // One-host mode: what the screens read (P25's HostUi), filled from core's HostView.
     private val hostUi = MutableStateFlow<HostUi?>(null)
@@ -1083,6 +1090,14 @@ internal class PhoneLink(
                     put("changes", seen.changes)
                 })
             }
+            if (oneHost) follow()?.let { facts ->
+                put("follow", buildJsonObject {
+                    put("visible", facts.visible)
+                    put("presenting", facts.presenting)
+                    put("service_foreground", facts.serviceForeground)
+                    put("card_failed", facts.cardFailed)
+                })
+            }
             put("nonces", buildJsonArray { repeat(14) { add(JsonPrimitive(nonce())) } })
             put("choices", buildJsonArray {
                 // One-host mode: a press made before the first turn with a player (the line
@@ -1141,6 +1156,15 @@ internal class PhoneLink(
             if (org.medianexus.music.BuildConfig.DEBUG) error("port contract broken: $clause") else noteContract(clause)
         }
         check(!port.failed && ran)
+        if (oneHost) (out.obj("snapshot")?.get("card") as? JsonObject).let { card ->
+            if (card != lastCard) {
+                lastCard = card
+                if (card != null) {
+                    if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "card at=$drivenAt $card")
+                    cardDecided(card)
+                }
+            }
+        }
         // One-host mode: a turn without the player (the line away) has seen no choice; the last
         // one stands, so a press made meanwhile is told on the first turn with the player.
         lastChoice = port.appliedChoice ?: choice ?: lastChoice?.takeIf { oneHost }
@@ -1530,3 +1554,26 @@ internal class PhoneLink(
 
 private fun JsonObject.obj(key: String) = this[key] as? JsonObject
 private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
+
+/** One-host mode (P71): what the follower card's deciding needs from Android, each turn.
+ *  `cardFailed`: Android refused the card's foreground since the last turn (slice B). */
+internal data class FollowFacts(val visible: Boolean, val interactive: Boolean, val serviceForeground: Boolean,
+    val cardFailed: Boolean = false) {
+    /** Something paints the followed player: the app on screen, and its screen lit. */
+    val presenting get() = visible && interactive
+
+    companion object {
+        /** Diagnostics' line for a decision: its kinds only (no device, song or account). */
+        fun note(card: JsonObject): String {
+            fun on(key: String) = card[key]?.jsonPrimitive?.booleanOrNull == true
+            val line = card.text("line")
+            val ended = card.text("ended")
+            return "Follower card (decided, not shown): face ${card.text("face")}, " +
+                (if (on("hold")) "held" else "not held") + (if (on("may_begin")) ", may begin" else "") +
+                (if (on("controls")) ", controls on" else ", controls off") +
+                (line?.let { ", line $it" } ?: "") +
+                (if (card["ends_at_ms"]?.jsonPrimitive?.longOrNull != null) ", ends 2 minutes after the line went down" else "") +
+                (ended?.let { ", ended: $it" } ?: "")
+        }
+    }
+}
