@@ -672,7 +672,8 @@
     <string name="add_named_to_playlist">Add %1$s to this playlist</string>
     <string name="added_to_playlist_short">Added</string>
     <string name="popular">Popular</string>
-    <string name="fans_also_like">Fans also like</string>
+    <string name="all_songs">All songs</string>
+    <string name="artist_songs_empty">No songs by this artist in your library.</string>
     <string name="radio">Radio</string>
     <string name="live_streams">Live streams</string>
     <string name="stations_count_one">1 station</string>

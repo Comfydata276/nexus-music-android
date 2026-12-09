@@ -71,15 +71,17 @@ fun TitleBar(
     }
 }
 
-/** A shelf's name on a page, with "Show all" when there's more of it. */
+/** A shelf's name on a page, with "Show all" (or another label) when there's more of it. */
 @Composable
 fun SectionTitle(
     text: String,
     modifier: Modifier = Modifier,
     onShowAll: (() -> Unit)? = null,
+    showAllLabel: String = stringResource(R.string.show_all),
 ) {
     Row(
         modifier.fillMaxWidth().heightIn(min = Theme.dimens.touch).padding(start = Theme.dimens.pagePad, end = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         BasicText(
@@ -89,7 +91,7 @@ fun SectionTitle(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (onShowAll != null) LinkText(stringResource(R.string.show_all), onShowAll)
+        if (onShowAll != null) LinkText(showAllLabel, onShowAll)
     }
 }
 

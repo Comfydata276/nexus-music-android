@@ -828,6 +828,7 @@ class PlayerConnection(
          *  `Library.keptSongs`). */
         private fun keptPage(source: String): Boolean =
             source == "liked" || source.startsWith("album:") || source.startsWith("playlist:") || source == org.medianexus.music.library.Library.SONGS ||
+                source.startsWith(org.medianexus.music.library.Library.ARTIST_SONGS_PREFIX) ||
                 source == org.medianexus.music.downloads.DownloadedViews.SOURCE || source.startsWith("${org.medianexus.music.downloads.DownloadedViews.SOURCE}:")
     }
 }

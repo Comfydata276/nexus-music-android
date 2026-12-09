@@ -30,6 +30,7 @@ sealed interface Route {
     @Serializable data object ControlApps : Route
     @Serializable data class Album(val id: String, val title: String = "", val artist: String = "", val cover: String = "") : Route
     @Serializable data class Artist(val id: String, val name: String = "", val cover: String = "") : Route
+    @Serializable data class ArtistSongs(val id: String, val name: String = "", val cover: String = "") : Route
     @Serializable data class Playlist(val id: String, val name: String = "", val cover: String = "") : Route
     @Serializable data object Liked : Route
     @Serializable data class Genre(val name: String) : Route
@@ -68,6 +69,7 @@ sealed interface Route {
         get() = when (this) {
             is Album -> "album:$id"
             is Artist -> "artist:$id"
+            is ArtistSongs -> "${org.medianexus.music.library.Library.ARTIST_SONGS_PREFIX}$id"
             is Playlist -> "playlist:$id"
             Liked -> "liked"
             is Genre -> "genre:$name"

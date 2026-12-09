@@ -63,6 +63,7 @@ data class ListView(val sort: Int = OWN, val descending: Boolean = false, val fi
         fun opening(key: String, prefs: ListPrefs?): ListView {
             val p = prefs ?: ListPrefs()
             if (!p.sortChosen && p.sort == 0 && (key.startsWith("playlist:") || key == "liked")) return ListView(ADDED, true)
+            if (!p.sortChosen && p.sort == 0 && key.startsWith(Library.ARTIST_SONGS_PREFIX)) return ListView(TITLE, false)
             val sort = p.sort.coerceIn(0, SORTS - 1)
             return ListView(sort, sort != OWN && p.descending)
         }
@@ -82,7 +83,8 @@ data class ListView(val sort: Int = OWN, val descending: Boolean = false, val fi
             (if (findable(key)) opening(key, prefs) else ListView()).copy(filter = filter)
 
         /** Whether a list's key is one of the lists that can be found in and sorted. */
-        fun findable(key: String): Boolean = key.startsWith("playlist:") || key == "liked" || key == Library.SONGS
+        fun findable(key: String): Boolean =
+            key.startsWith("playlist:") || key == "liked" || key == Library.SONGS || key.startsWith(Library.ARTIST_SONGS_PREFIX)
     }
 }
 
@@ -101,7 +103,7 @@ object ListOrder {
     fun places(songs: List<Song>, view: ListView, dates: (List<Song>) -> LongArray, cancelled: () -> Boolean = { false }): IntArray? {
         if (view.isDefault) return null
         val added = if (view.sort == ListView.ADDED) dates(songs) else null
-        return Arrange.arrange(songs.columns(), view, cancelled) { added?.get(it) ?: 0 }
+        return Arrange.arrange(songs.arrangeable(), view, cancelled) { added?.get(it) ?: 0 }
     }
 
     /** The list under `key` in the order chosen for it (`prefs`, the list's own in
@@ -126,9 +128,9 @@ object ListOrder {
                 LongArray(songs.size) { if (notes[it] > 0) notes[it] else day(songs[it]) }
             }
             key == "liked" -> LongArray(songs.size) { Arrange.parseTime(songs[it].starred) }
-            // (The Songs page's list is places in the copy: read without making each a song.)
-            key == Library.SONGS && songs is PlacedSongs -> LongArray(songs.size) { Arrange.dayStart(songs.createdSeconds(it)) }
-            key == Library.SONGS -> LongArray(songs.size) { day(songs[it]) }
+            // (The Songs and artist-songs lists are places in the copy: read without making each a song.)
+            (key == Library.SONGS || key.startsWith(Library.ARTIST_SONGS_PREFIX)) && songs is PlacedSongs -> LongArray(songs.size) { Arrange.dayStart(songs.createdSeconds(it)) }
+            key == Library.SONGS || key.startsWith(Library.ARTIST_SONGS_PREFIX) -> LongArray(songs.size) { day(songs[it]) }
             else -> LongArray(songs.size)
         }
     }

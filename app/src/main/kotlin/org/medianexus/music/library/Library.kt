@@ -145,6 +145,7 @@ class Library(
         // Every song, newest first, from the phone's copy of the library (the Songs page): as
         // places in it, not 50,000 songs (see PlacedSongs).
         source == SONGS -> copy?.state?.value?.let { copy -> PlacedSongs.of(copy.songs, copy.newestFirst) }
+        source.startsWith(ARTIST_SONGS_PREFIX) -> copy?.state?.value?.let { ArtistSongs.of(it, source.removePrefix(ARTIST_SONGS_PREFIX)) }
         // As the page shows it: with the likes and unlikes still being sent (see [likedShown]).
         source == "liked" -> likedShown(pages.kept(liked()))
         source.startsWith("album:") -> pages.kept(album(source.removePrefix("album:")))?.songs
@@ -168,9 +169,6 @@ class Library(
     /** An artist's most popular songs that the library has, by the server's word (Last.fm). */
     suspend fun topSongs(artistName: String, count: Int): List<Song> = api.topSongs(artistName, count)
 
-    /** What the server knows about an artist besides their albums: similar artists above all. */
-    suspend fun artistInfo(id: String): org.medianexus.music.net.ArtistInfo = api.artistInfo(id)
-
     /** Random songs, optionally of one genre: never kept, as they're different each time. */
     suspend fun randomSongs(count: Int, genre: String? = null): List<Song> = api.randomSongs(count, genre)
 
@@ -184,6 +182,9 @@ class Library(
         /** The Songs page's key: every song in the library, as the copy on the phone has
          *  them (Windows' route key for its Songs page). */
         const val SONGS = "songs"
+
+        /** Route-key prefix for an artist's "All songs" page (`artist-songs:<id>`). */
+        const val ARTIST_SONGS_PREFIX = "artist-songs:"
 
         /** A list is fetched no further than this. */
         const val MOST_ALBUMS = 20_000
