@@ -169,7 +169,11 @@ fun SongListPage(
     // A playlist's songs in its own order can be dragged by their handles (see PlaylistDrag).
     val drag = remember(key) { PlaylistDrag() }
     androidx.compose.runtime.LaunchedEffect(songs) { drag.reset() }
-    val canDrag = editable != null && draggable && view.isDefault && !selection.active
+    // P76 S2: what changes the playlist by row positions (Remove from playlist, the row menu's
+    // edits, a move) is offered only while the playlist given is the very list drawn: while an
+    // arrangement of an older copy is still drawn, the positions are that copy's, so none.
+    val positional = positionalPlaylist(editable, drawnSongs)
+    val canDrag = positional != null && draggable && view.isDefault && !selection.active
     // As the queue has it if this is the list playing, else as the list remembers it.
     val shuffle = if (from.isList(key)) playback.shuffle else settings.lists[key]?.shuffle ?: false
     val playingHere = from.isList(key) && !from.paused
@@ -179,7 +183,7 @@ fun SongListPage(
         // no header to show (nothing kept, and the server out of reach).
         val bare = songs == null && feed.page.error != null
         if (selection.active && songs != null) {
-            SelectionBar(selection, { selection.places.sorted().mapNotNull { drawnSongs?.getOrNull(it) } }, inPlaylist = editable)
+            SelectionBar(selection, { selection.places.sorted().mapNotNull { drawnSongs?.getOrNull(it) } }, inPlaylist = positional)
         } else {
             TitleBar(if (scrolled || bare) hero.title else "", onBack = ui.navigator::backPressed)
         }
@@ -301,7 +305,7 @@ fun SongListPage(
                                     base.copy(liked = song.id in likedSet, current = current, paused = current && from.paused, selected = index in selection.places),
                                     onClick = { if (selection.active) selection.toggle(index) else play(index, anyStart = false) },
                                     queueSong = song.takeUnless { selection.active },
-                                    onMore = { ui.menu = SongMenu(song, inPlaylist = editable?.let { org.medianexus.music.ui.shell.InPlaylist(it, index) }) },
+                                    onMore = { ui.menu = SongMenu(song, inPlaylist = positional?.let { org.medianexus.music.ui.shell.InPlaylist(it, index) }) },
                                     onLongClick = { selection.toggle(index) },
                                     modifier = (if (lifted) Modifier.zIndex(1f).graphicsLayer { translationY = drag.offset }.background(Theme.colors.overlay) else Modifier)
                                         // A list long enough for the fast-scroll handle: the drag
@@ -313,10 +317,10 @@ fun SongListPage(
                                     mark = marks.rowMark(song),
                                     handle = if (!canDrag) null else ({
                                         // Busy: dimmed, and nothing to drag until the change on its way settles.
-                                        DragHandle(song.title, if (busy) Modifier.alpha(0.38f) else Modifier.dragRows(drag, list, index) { from, to -> editable?.let { ui.movePlaylistSong(it, from, to) } ?: false })
+                                        DragHandle(song.title, if (busy) Modifier.alpha(0.38f) else Modifier.dragRows(drag, list, index) { from, to -> positional?.let { ui.movePlaylistSong(it, from, to) } ?: false })
                                     }),
                                     actions = if (!canDrag) emptyList() else buildList {
-                                        val playlist = editable ?: return@buildList
+                                        val playlist = positional ?: return@buildList
                                         if (index > 0) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveUp) { ui.movePlaylistSong(playlist, index, index - 1); true })
                                         if (index < drawnSongs.lastIndex) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveDown) { ui.movePlaylistSong(playlist, index, index + 1); true })
                                     },
@@ -419,6 +423,10 @@ internal fun rememberHeld(fresh: org.medianexus.music.library.Shown<List<Song>>?
     androidx.compose.runtime.SideEffect { held[0] = drawn }
     return drawn
 }
+
+/** P76 S2: the playlist that row positions may be given with: `editable` while its own songs are
+ *  the very list drawn; none while an older copy's arrangement is drawn. */
+internal fun positionalPlaylist(editable: org.medianexus.music.net.Playlist?, drawn: List<Song>?) = editable?.takeIf { it.songs === drawn }
 
 /** Where no dates are kept (no account): they never change. */
 internal val NO_DATES = kotlinx.coroutines.flow.MutableStateFlow(0L)

@@ -130,6 +130,47 @@ class HeldArrangementTest {
         assertFalse(rowsDrawn.drop(1).any { it == 0 })
     }
 
+    /** P76 S2: an own playlist sorted, long, one song chosen; an earlier entry removed on another
+     *  device. While the arrangement of the older copy is still drawn, nothing that changes the
+     *  playlist by row positions is offered (the selection menu has no Remove from playlist: the
+     *  page gives it no playlist); once the new one is drawn, the positions chosen are the chosen
+     *  song's in the new copy, so Remove from playlist removes that song. */
+    @Test
+    fun whileAnOlderCopyIsDrawnNoRowPositionsGoOutWithTheNewPlaylist() {
+        val first = org.medianexus.music.net.Playlist(id = "p1", name = "Long Walk", songs = List(3_000) { Song(id = "s$it", title = "Song $it") })
+        var playlist by mutableStateOf(first)
+        var drawn: Shown<List<Song>>? = null
+        var positional: org.medianexus.music.net.Playlist? = null
+        lateinit var selection: Selection
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        activity.setContent {
+            val view = ListView(ListView.ADDED, descending = true)
+            val songs = playlist.songs
+            val arranged = rememberHeld(rememberShown(songs, view) { dates(it) }, songs)
+            drawn = arranged
+            selection = rememberCarriedSelection(arranged)
+            // As SongListPage gives the selection bar, its menu and the row menus their playlist.
+            positional = positionalPlaylist(playlist, arranged?.list)
+        }
+        until("the first arrangement") { drawn != null }
+        selection.toggle(1_500)
+        frames()
+        assertTrue(positional === first)
+        assertEquals(listOf("s1500"), selection.places.map { positional!!.songs[it].id })
+        hold = true
+        playlist = first.copy(songs = first.songs.filter { it.id != "s10" })
+        repeat(10) {
+            frames()
+            assertTrue(drawn!!.list === first.songs)
+            assertEquals(null, positional)
+        }
+        release.countDown()
+        until("the new arrangement") { drawn!!.list !== first.songs }
+        frames()
+        assertTrue(positional === playlist)
+        assertEquals(listOf("s1500"), selection.places.map { positional!!.songs[it].id })
+    }
+
     private companion object {
         const val ROW = 60
     }
