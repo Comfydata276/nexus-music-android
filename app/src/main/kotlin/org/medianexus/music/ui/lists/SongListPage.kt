@@ -382,18 +382,22 @@ private fun KeepPlace(list: androidx.compose.foundation.lazy.LazyListState, arra
     val last = remember { arrayOfNulls<org.medianexus.music.library.Shown<List<Song>>>(1) }
     val old = last[0]
     if (arranged != null && old != null && old.list !== arranged.list && old.view == arranged.view) {
-        // (Read without following it: the page is not drawn again for every scrolled pixel.)
-        val (top, offset) = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
-            list.layoutInfo.visibleItemsInfo.firstOrNull() to list.firstVisibleItemScrollOffset
-        }
         // Song rows' keys are "<place>/<id>" (PlaylistDrag).
-        val place = (top?.key as? String)?.substringBefore('/', "")?.toIntOrNull()
-        val row = if (place == null) -1 else old.order.indexOf(place)
+        fun placeOf(key: Any) = (key as? String)?.substringBefore('/', "")?.toIntOrNull()
+        // The first song row in view, unless the page is at its very top (rows coming in above
+        // then show where they come). Read without following it: the page is not drawn again
+        // for every scrolled pixel.
+        val top = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) null
+            else list.layoutInfo.visibleItemsInfo.firstOrNull { placeOf(it.key) != null }
+        }
+        val row = top?.let { old.order.indexOf(placeOf(it.key)!!) } ?: -1
         if (top != null && row >= 0) {
             val now = org.medianexus.music.core.Core.own(org.medianexus.music.core.Core.OwnIn(
                 call = "kept_place", old = old.order.map { old.list[it].id }, new = arranged.order.map { arranged.list[it].id }, first = row,
             )).at?.toInt()
-            if (now != null && now != row) list.requestScrollToItem(top.index - row + now, offset)
+            // (Its song where that row was on the screen, headers above it included.)
+            if (now != null && now != row) list.requestScrollToItem(top.index - row + now, -top.offset)
         }
     }
     androidx.compose.runtime.SideEffect { if (arranged != null) last[0] = arranged }
