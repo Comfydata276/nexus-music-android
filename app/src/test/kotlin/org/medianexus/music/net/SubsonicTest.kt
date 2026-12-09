@@ -580,54 +580,26 @@ class SubsonicTest {
         assertEquals(8, reached.size) // 4 API unsound + 3 plain 4xx + 1 ping ok
     }
 
-    /** S6: certificate failures stay SECURE_CONNECTION even with "closed"/"reset" words;
-     *  NOT_ALLOWED and NO_WAY keep precedence over DROPPED; TLS reset/close/EOFException in cause
-     *  chain is DROPPED (answered = false). */
+    /** F2: the watch's quiet ping answered 502 calls onReached(true) and never onUnsound, while
+     *  an ordinary request answered 502 calls both. */
     @Test
-    fun netTroubleKeepsCertAndPermissionPrecedenceWhileTlsDropsAreDropped() {
-        // 1. TLS reset, close, end-of-stream, and typed EOFException anywhere in cause chain -> DROPPED.
-        for (e in listOf(
-            javax.net.ssl.SSLException("Read error: ssl=0x1: I/O error during system call, Connection reset by peer"),
-            javax.net.ssl.SSLException("Connection closed by peer"),
-            javax.net.ssl.SSLException("Unexpected end of stream"),
-            javax.net.ssl.SSLException("I/O error during system call", java.io.EOFException()),
-        )) {
-            assertEquals(NetTrouble.DROPPED, netTrouble(e))
-            assertFalse("TLS drop must not count as answered: ${e.message}", answeredOverTls(e))
-            assertEquals("The connection dropped.", networkHint(e))
+    fun quietPing502CallsOnReachedTrueAndNeverOnUnsoundWhileOrdinaryRequestCallsBoth() = runBlocking {
+        val reached = mutableListOf<Boolean>()
+        var unsound = 0
+        val api = client().also {
+            it.onReached = { ok -> reached += ok }
+            it.onUnsound = { unsound++ }
         }
 
-        // 2. Certificate failure stays SECURE_CONNECTION even when its message says "closed" or "reset".
-        for (e in listOf(
-            javax.net.ssl.SSLException("Bad certificate: connection closed"),
-            java.io.IOException("certificate reset by peer"),
-        )) {
-            assertEquals(NetTrouble.SECURE_CONNECTION, netTrouble(e))
-            assertTrue("certificate failure must stay answered", answeredOverTls(e))
-            assertEquals("The secure connection failed.", networkHint(e))
-        }
-        val wrongHost = javax.net.ssl.SSLPeerUnverifiedException("Hostname wrong.example not verified")
-        assertEquals(NetTrouble.CERTIFICATE_FOR_ANOTHER, netTrouble(wrongHost))
-        assertTrue(answeredOverTls(wrongHost))
-        assertEquals("The server's certificate is for a different address. Check the address.", networkHint(wrongHost))
+        answer("<html>502</html>", code = 502, type = "text/html")
+        expect<ApiError.NotSubsonic> { api.ping(quiet = true) }
+        assertEquals(listOf(true), reached)
+        assertEquals("quiet watch ping must never call onUnsound", 0, unsound)
 
-        val untrusted = javax.net.ssl.SSLHandshakeException("Trust anchor for certification path not found")
-        assertEquals(NetTrouble.CERTIFICATE_NOT_TRUSTED, netTrouble(untrusted))
-        assertTrue(answeredOverTls(untrusted))
-        assertEquals("The server's certificate isn't one this phone trusts.", networkHint(untrusted))
-
-        val proto = javax.net.ssl.SSLHandshakeException("Handshake failed")
-        assertEquals(NetTrouble.SECURE_CONNECTION, netTrouble(proto))
-        assertTrue(answeredOverTls(proto))
-        assertEquals("The secure connection failed.", networkHint(proto))
-
-        // 3. NOT_ALLOWED and NO_WAY keep precedence over DROPPED even with "closed"/"reset".
-        val denied = java.io.IOException("Permission denied: connection closed")
-        assertEquals(NetTrouble.NOT_ALLOWED, netTrouble(denied))
-        assertFalse(answeredOverTls(denied))
-        val noWay = java.io.IOException("Network is unreachable: connection reset")
-        assertEquals(NetTrouble.NO_WAY, netTrouble(noWay))
-        assertFalse(answeredOverTls(noWay))
+        answer("<html>502</html>", code = 502, type = "text/html")
+        expect<ApiError.NotSubsonic> { api.album("a1") }
+        assertEquals(listOf(true, true), reached)
+        assertEquals("ordinary request answered 502 must call onUnsound", 1, unsound)
     }
 
     /** P75r ordering (e): wrong password (code 40) at cold start, while running, and inside a

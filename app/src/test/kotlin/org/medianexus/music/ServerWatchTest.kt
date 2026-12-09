@@ -652,12 +652,13 @@ class ServerWatchTest {
             )
             val localAccess = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
             val pings = java.util.concurrent.atomic.AtomicInteger()
+            val unsound = java.util.concurrent.atomic.AtomicInteger()
             lateinit var watch: ServerWatch
             watch = ServerWatch(
                 scope,
                 ping = {
                     pings.incrementAndGet()
-                    api.ping()
+                    api.ping(quiet = true)
                 },
                 cameOnline = {},
                 signInGone = {},
@@ -668,7 +669,10 @@ class ServerWatchTest {
                 localAccess += ok
                 watch.reached(ok)
             }
-            api.onUnsound = { watch.reached(false) }
+            api.onUnsound = {
+                unsound.incrementAndGet()
+                watch.reached(false)
+            }
 
             server.enqueue(mockwebserver3.MockResponse(code = 502, headers = okhttp3.Headers.headersOf("Content-Type", "text/html"), body = "<html>502</html>"))
             watch.check()
@@ -676,6 +680,7 @@ class ServerWatchTest {
             kotlinx.coroutines.delay(50)
             assertEquals("ping 502 must not trigger a second ping", 1, pings.get())
             assertEquals(1, server.requestCount)
+            assertEquals("watch's own ping must never invoke onUnsound", 0, unsound.get())
             assertEquals("LocalAccess must hear true on HTTP answer as on the line", listOf(true), localAccess.toList())
 
             // Recovery ping succeeds: LocalAccess told true, no extra ping.
@@ -685,8 +690,89 @@ class ServerWatchTest {
             kotlinx.coroutines.delay(50)
             assertEquals("recovery ping must not trigger an extra ping", 2, pings.get())
             assertEquals(2, server.requestCount)
+            assertEquals(0, unsound.get())
             assertEquals(listOf(true, true), localAccess.toList())
         } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            server.close()
+        }
+    }
+
+    /** P75r step 3 F2: first ping's 502 arriving AFTER the 4 s give-up and AFTER a later check
+     *  has brought the watch back in reach starts no further ping and keeps the watch online. */
+    @Test
+    fun staleFirstPing502AfterRecoveryStartsNoFurtherPing() = kotlinx.coroutines.runBlocking {
+        val loopback = java.net.InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
+        val firstPingArrived = java.util.concurrent.CountDownLatch(1)
+        val releaseFirst502 = java.util.concurrent.CountDownLatch(1)
+        val reqNum = java.util.concurrent.atomic.AtomicInteger()
+        val server = mockwebserver3.MockWebServer()
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest): mockwebserver3.MockResponse {
+                return if (reqNum.incrementAndGet() == 1) {
+                    firstPingArrived.countDown()
+                    releaseFirst502.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    mockwebserver3.MockResponse(code = 502, headers = okhttp3.Headers.headersOf("Content-Type", "text/html"), body = "<html>502</html>")
+                } else {
+                    mockwebserver3.MockResponse(code = 200, headers = okhttp3.Headers.headersOf("Content-Type", "application/json"), body = """{"subsonic-response":{"status":"ok","serverVersion":"0.55"}}""")
+                }
+            }
+        }
+        server.start(loopback, 0)
+        val client = org.medianexus.music.net.Http.client("test", dns = { listOf(loopback) })
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        try {
+            // Proven login so the second ping is not held behind the first at MusicLogin.Gate.
+            val api = org.medianexus.music.net.Subsonic(
+                server.url("").toString().trimEnd('/'),
+                "alice",
+                org.medianexus.music.net.MusicLogin(org.medianexus.music.net.Handed("salt", "tok"), proven = true),
+                client,
+                org.medianexus.music.net.OfflineSwitch(),
+                kotlinx.coroutines.Dispatchers.IO,
+            )
+            val pings = java.util.concurrent.atomic.AtomicInteger()
+            val unsound = java.util.concurrent.atomic.AtomicInteger()
+            lateinit var watch: ServerWatch
+            watch = ServerWatch(
+                scope,
+                ping = {
+                    pings.incrementAndGet()
+                    api.ping(quiet = true)
+                },
+                cameOnline = {},
+                signInGone = {},
+                firstGivesUpAfter = 100L,
+                againMillis = 60_000L,
+            )
+            api.onReached = { ok -> watch.reached(ok) }
+            api.onUnsound = {
+                unsound.incrementAndGet()
+                watch.reached(false)
+            }
+
+            // 1. Cold start: first ping held on the server; gives up after 100 ms -> offline.
+            watch.begin(networkThere = true)
+            assertTrue(firstPingArrived.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            kotlinx.coroutines.withTimeout(3_000) { watch.state.first { it.unreachable } }
+            assertEquals(1, pings.get())
+
+            // 2. Later check brings the watch back online while the first ping is still out.
+            watch.nudge()
+            kotlinx.coroutines.withTimeout(3_000) { watch.state.first { !it.unreachable } }
+            assertEquals(2, pings.get())
+
+            // 3. Stale first ping's 502 now lands -> must NOT invoke onUnsound or start a 3rd ping.
+            releaseFirst502.countDown()
+            kotlinx.coroutines.delay(150)
+            assertEquals("stale first ping 502 must not call onUnsound", 0, unsound.get())
+            assertEquals("stale first ping 502 after recovery must start no further ping", 2, pings.get())
+            assertEquals(2, server.requestCount)
+            assertFalse("watch must stay online", watch.state.value.unreachable)
+        } finally {
+            releaseFirst502.countDown()
             scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
             client.dispatcher.executorService.shutdown()
             client.connectionPool.evictAll()

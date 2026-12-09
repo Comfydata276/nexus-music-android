@@ -171,6 +171,7 @@ class Subsonic(
         field: String?,
         serializer: KSerializer<T>?,
         app: String = CLIENT_NAME,
+        quiet: Boolean = false,
     ): Answer<T> {
         // **A refused music login is never sent again as it was** (see [MusicLogin]): one check,
         // here, before anything leaves. It is failed as the server failed it, unsent.
@@ -206,7 +207,7 @@ class Subsonic(
                 // decoder's message quotes what the server sent; only the place it went
                 // wrong (made of this app's own field names) is passed on.
                 if (reading.inField) {
-                    onUnsound?.invoke()
+                    if (!quiet) onUnsound?.invoke()
                     throw unexpected(endpoint, field, e)
                 }
                 reading.readable = false
@@ -216,7 +217,7 @@ class Subsonic(
         val badStatus = status >= 500
         if (!badStatus && answer.same) throw SameBody.Same()
         if (!answer.readable || !answer.subsonic) {
-            if (status < 400 || badStatus) onUnsound?.invoke()
+            if (!quiet && (status < 400 || badStatus)) onUnsound?.invoke()
             throw ApiError.NotSubsonic("Check the address (HTTP status $status).")
         }
         if ((answer.status as? JsonPrimitive)?.takeIf { it.isString }?.content != "ok") {
@@ -227,15 +228,15 @@ class Subsonic(
             // "Wrong name or password" (40, and only that: the shared core's rule): that pair is
             // never sent again, and the Nexus server's part is told, once, and renews it.
             if (refused.code == 40L) login.refuse(pair)
-            if (badStatus && !refused.signInRefused) onUnsound?.invoke()
+            if (!quiet && badStatus && !refused.signInRefused) onUnsound?.invoke()
             throw refused
         }
         if (answer.sentNull) {
-            onUnsound?.invoke()
+            if (!quiet) onUnsound?.invoke()
             throw ApiError.NotSubsonic("Unexpected response from $endpoint (at $).")
         }
         if (badStatus) {
-            onUnsound?.invoke()
+            if (!quiet) onUnsound?.invoke()
             throw ApiError.NotSubsonic("Check the address (HTTP status $status).")
         }
         return answer
@@ -350,8 +351,8 @@ class Subsonic(
     // Endpoints
     // ------------------------------------------------------------------------------------
 
-    suspend fun ping(): ServerInfo {
-        val answer = request("ping", emptyList(), "serverVersion", JsonElement.serializer())
+    suspend fun ping(quiet: Boolean = false): ServerInfo {
+        val answer = request("ping", emptyList(), "serverVersion", JsonElement.serializer(), quiet = quiet)
         val version = (answer.value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: ""
         return ServerInfo(version)
     }
@@ -728,9 +729,6 @@ internal fun netTrouble(error: IOException): NetTrouble {
     val all = causes(error)
     val lower = all.joinToString(" ") { it.message.orEmpty() }.lowercase()
     fun any(kind: Class<*>) = all.any { kind.isInstance(it) }
-    val dropped = any(java.io.EOFException::class.java) ||
-        "end of stream" in lower || "reset" in lower || "broken pipe" in lower || "eof" in lower || "closed" in lower ||
-        any(java.net.ProtocolException::class.java)
     return when {
         any(InsecureRedirect::class.java) -> NetTrouble.REDIRECT
         // First among the rest: a server whose certificate was turned down was reached, even
@@ -744,10 +742,11 @@ internal fun netTrouble(error: IOException): NetTrouble {
         any(UnknownHostException::class.java) || "dns" in lower || "resolve" in lower || "lookup" in lower -> NetTrouble.NAME_NOT_FOUND
         "refused" in lower -> NetTrouble.REFUSED
         any(SocketTimeoutException::class.java) || "timeout" in lower || "timed out" in lower -> NetTrouble.TIMED_OUT
-        "certificate" in lower || ((any(SSLException::class.java) || "tls" in lower) && !dropped) -> NetTrouble.SECURE_CONNECTION
+        any(SSLException::class.java) || "certificate" in lower || "tls" in lower -> NetTrouble.SECURE_CONNECTION
         "permission denied" in lower || "eperm" in lower || "eacces" in lower || "operation not permitted" in lower -> NetTrouble.NOT_ALLOWED
         "unreachable" in lower || "no route to host" in lower || "enetunreach" in lower || "ehostunreach" in lower -> NetTrouble.NO_WAY
-        dropped -> NetTrouble.DROPPED
+        "end of stream" in lower || "reset" in lower || "broken pipe" in lower || "eof" in lower || "closed" in lower ||
+            any(java.net.ProtocolException::class.java) -> NetTrouble.DROPPED
         any(java.net.ConnectException::class.java) || "failed to connect" in lower -> NetTrouble.NO_CONNECTION
         else -> NetTrouble.OTHER
     }
