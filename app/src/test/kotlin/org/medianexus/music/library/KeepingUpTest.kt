@@ -242,8 +242,10 @@ class KeepingUpTest {
     @Test
     fun aListReopenedWhileItsReadingIsOutTakesItsPaceFromWhenThatReadingSettles() = runBlocking {
         val rig = rig()
+        val before = listsAsked
         val first = scope.launch { rig.keeping.look(likedSpec, "opened") }
-        withTimeout(never) { while (rig.pages.inFlightFor("liked") == 0) kotlinx.coroutines.delay(5) }
+        // (Its reading begun, not only admitted: the count goes up as the fetch itself starts.)
+        withTimeout(never) { while (listsAsked == before) kotlinx.coroutines.delay(5) }
         val asked = listsAsked
         first.cancelAndJoin()
         // Opened again with the reading still out: nothing more is asked meanwhile.
