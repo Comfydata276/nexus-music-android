@@ -3,7 +3,9 @@ package org.medianexus.music.playback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -16,6 +18,7 @@ import org.junit.Test
 import org.medianexus.music.store.ListPrefs
 import org.medianexus.music.store.Settings
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class CarWorkTest {
     // ---- A list's own shuffle ---------------------------------------------------------------
 
@@ -96,5 +99,132 @@ class CarWorkTest {
         // on a real thread it would be racing a limit that takes no real time to pass.)
         assertEquals("the songs", OffMain.within(scope, limitMs = 5_000, on = StandardTestDispatcher(testScheduler)) { "the songs" })
         scope.cancel()
+    }
+
+    // ---- P75 hostile orderings (c, f, j) ---------------------------------------------------------
+
+    /** Ordering (c): a car browse giving up while a check is already running sends one ping, not
+     *  two; five folders giving up together send one ping. */
+    @Test
+    fun carBrowseGivingUpWhileCheckRunsOrFiveFoldersTogetherSendsOnePing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var pings = 0
+        val watch = org.medianexus.music.ServerWatch(
+            backgroundScope,
+            ping = { pings++; kotlinx.coroutines.delay(10_000) },
+            cameOnline = {}, signInGone = {},
+            clock = { testScheduler.currentTime },
+        )
+        // A check is already running when a car browse gives up at 7 s: still one ping.
+        val browse = async {
+            runCatching {
+                OffMain.forCar(backgroundScope, limitMs = 7_000, on = dispatcher, onTimeout = watch::check) {
+                    kotlinx.coroutines.delay(30_000)
+                }
+            }
+        }
+        testScheduler.advanceTimeBy(5_000)
+        watch.check()
+        testScheduler.runCurrent()
+        assertEquals(1, pings)
+        testScheduler.advanceTimeBy(2_001)
+        testScheduler.runCurrent()
+        assertTrue(browse.await().exceptionOrNull() is org.medianexus.music.net.ApiError.Network)
+        assertEquals("browse giving up while a check is running sends one ping, not two", 1, pings)
+
+        pings = 0
+        val watch5 = org.medianexus.music.ServerWatch(
+            backgroundScope,
+            ping = { pings++; kotlinx.coroutines.delay(10_000) },
+            cameOnline = {}, signInGone = {},
+            clock = { testScheduler.currentTime },
+        )
+        val five = (1..5).map {
+            async {
+                runCatching {
+                    OffMain.forCar(backgroundScope, limitMs = 7_000, on = dispatcher, onTimeout = watch5::check) {
+                        kotlinx.coroutines.delay(30_000)
+                    }
+                }
+            }
+        }
+        testScheduler.advanceTimeBy(7_001)
+        testScheduler.runCurrent()
+        five.forEach { assertTrue(it.await().exceptionOrNull() is org.medianexus.music.net.ApiError.Network) }
+        assertEquals("five folders giving up together sent one ping", 1, pings)
+    }
+
+    /** Ordering (f): every request takes 8 s, warm, driver opens an uncached folder:
+     *  give-up at 7 s -> check -> offline at 12 s -> back online at 15 s by the late yes (1 ping). */
+    @Test
+    fun warmEightSecondServerGivesUpAtSevenOfflineAtTwelveAndBackAtFifteen() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var pings = 0
+        var online = 0
+        val watch = org.medianexus.music.ServerWatch(
+            backgroundScope,
+            ping = { pings++; kotlinx.coroutines.delay(8_000) },
+            cameOnline = { online++ }, signInGone = {},
+            clock = { testScheduler.currentTime },
+        )
+        val browse = async {
+            runCatching {
+                OffMain.forCar(backgroundScope, limitMs = 7_000, on = dispatcher, onTimeout = watch::check) {
+                    kotlinx.coroutines.delay(8_000)
+                    "rows"
+                }
+            }
+        }
+        // t = 7 s: browse gives up, triggers watch.check().
+        testScheduler.advanceTimeBy(7_001)
+        testScheduler.runCurrent()
+        assertTrue(browse.await().exceptionOrNull() is org.medianexus.music.net.ApiError.Network)
+        assertEquals(1, pings)
+        assertFalse("not offline yet at 7 s", watch.state.value.unreachable)
+        // t = 12 s (7 s + 5 s): ping gives up -> offline.
+        testScheduler.advanceTimeBy(5_000)
+        testScheduler.runCurrent()
+        assertTrue("offline at ~12 s", watch.state.value.unreachable)
+        assertEquals(1, pings)
+        // t = 15 s (7 s + 8 s): late yes arrives -> back online with no second ping.
+        testScheduler.advanceTimeBy(3_000)
+        testScheduler.runCurrent()
+        assertFalse("back online by late yes at ~15 s", watch.state.value.unreachable)
+        assertEquals("no second ping", 1, pings)
+        assertEquals(1, online)
+    }
+
+    /** Ordering (j): car disconnects while a browse wait is pending: cancels cleanly, nothing
+     *  thrown, and no check storm. */
+    @Test
+    fun carDisconnectWhileBrowseWaitIsPendingCancelsCleanlyWithNoCheck() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var checks = 0
+        var unexpected: Throwable? = null
+        var workCancelled = false
+        val pending = launch {
+            try {
+                OffMain.forCar(backgroundScope, limitMs = 7_000, on = dispatcher, onTimeout = { checks++ }) {
+                    try {
+                        kotlinx.coroutines.delay(30_000)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        workCancelled = true
+                        throw e
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                unexpected = e
+            }
+        }
+        testScheduler.advanceTimeBy(2_000)
+        testScheduler.runCurrent()
+        pending.cancel()
+        testScheduler.advanceTimeBy(10_000)
+        testScheduler.runCurrent()
+        assertEquals("nothing thrown", null, unexpected)
+        assertTrue("background work was cancelled", workCancelled)
+        assertEquals("no check triggered on disconnect", 0, checks)
     }
 }

@@ -20,4 +20,16 @@ class CarTroubleTest {
         // A server that answered is not "out of reach", allowed to reach the home network or not.
         assertEquals(CarTrouble.REFUSED, CarTrouble.of(ApiError.Server(10, "Required parameter is missing"), blocked = true))
     }
+
+    /** O4: failed car browse shows "Tap to try again" for 5xx/NotSubsonic and network errors
+     *  (unless local-network blocked), never ERROR_IO or session.sendError. */
+    @Test
+    fun retryableCoversNotSubsonicAndUnblockedNetworkErrors() {
+        org.junit.Assert.assertTrue(CarTree.retryable(ApiError.Network("timed out"), blocked = false))
+        org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Network("timed out"), blocked = true))
+        org.junit.Assert.assertTrue(CarTree.retryable(ApiError.NotSubsonic("Check the address (HTTP status 502)."), blocked = false))
+        org.junit.Assert.assertTrue(CarTree.retryable(ApiError.NotSubsonic("Check the address (HTTP status 502)."), blocked = true))
+        org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Server(40, "Wrong username or password"), blocked = false))
+        org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Server(70, "not found"), blocked = false))
+    }
 }

@@ -474,4 +474,51 @@ class CarColdTest {
         // "Shuffle" on the album downloaded whole.
         assertEquals(setOf("t1", "t2"), fromThePhone { tree.shuffled(ListRef.Album("al-2")) }!!.songs.map { it.id }.toSet())
     }
+
+    /** Ordering (d): HTTP 502 on a car browse is retryable ("Tap to try again", no session error),
+     *  does not count as reached, flips ServerWatch offline, and Home switches to offline rows. */
+    @Test
+    fun http502OnCarBrowseFlipsHomeToOfflineRowsAndIsRetryable() = runBlocking {
+        val bad = mockwebserver3.MockWebServer()
+        bad.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest) =
+                mockwebserver3.MockResponse.Builder().code(502).setHeader("Content-Type", "text/html").body("<html>502</html>").build()
+        }
+        bad.start()
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val api = Subsonic(bad.url("/").toString(), "ada", "sesame", org.medianexus.music.net.Http.client("test"))
+            val watch = org.medianexus.music.ServerWatch(
+                testScope,
+                ping = { api.ping(serverCheck = true) },
+                cameOnline = {}, signInGone = {},
+            )
+            api.onReached = { watch.reached(it) }
+            val lib = Library(api, PageCache(folder.newFolder("pages-502"), testScope, Dispatchers.IO))
+            val availability = Availability(catalogue, kept, quality = StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
+            val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
+            val carTree = CarTree(lib, CarWords(), CarOffline(reach = { watch.state.value }, availability = availability, downloads = state))
+
+            // Online warm start: car opens an uncached album -> 502 -> NotSubsonic (retryable, no session error).
+            val error = try {
+                carTree.children(CarNode.Album("al-uncached"))
+                null
+            } catch (e: org.medianexus.music.net.ApiError) {
+                e
+            }
+            assertTrue("expected NotSubsonic, got $error", error is org.medianexus.music.net.ApiError.NotSubsonic)
+            assertTrue("502 browse error must be retryable (no ERROR_IO / no sendError)", CarTree.retryable(error!!, blocked = false))
+
+            // onReached(false) triggered ServerWatch.check(), whose ping also got 502 -> offline!
+            withTimeout(5_000) {
+                while (!watch.state.value.unreachable) kotlinx.coroutines.delay(20)
+            }
+            assertTrue(watch.offline)
+            // Home now answers from the phone's offline rows (Liked songs + downloaded album First Light).
+            assertEquals(listOf("Liked songs", "First Light"), titles(carTree.children(CarNode.Home)))
+        } finally {
+            testScope.cancel()
+            bad.close()
+        }
+    }
 }
