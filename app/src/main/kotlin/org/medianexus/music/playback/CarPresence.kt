@@ -43,26 +43,37 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         answer?.let { it == PROJECTION } ?: true.takeIf { controllers.isNotEmpty() }
     }
 
+    /** Real provider answers taken (plus controller-only disconnects when no provider answered). */
+    @Volatile internal var answerReads = 0
+        private set
+    @Volatile internal var onReading: ((Boolean, Int) -> Unit)? = null
+
     /** Android Auto's answer: [PROJECTION] is the car. */
-    fun answered(type: Int) = synchronized(lock) {
-        answer = type
-        settle()
-    }
+    fun answered(type: Int) = synchronized(lock) { answer = type; answerReads++; settle(); seen.value.connected to answerReads }
+        .let { (c, r) -> onReading?.invoke(c, r) }
 
     /** An Android Auto controller connected to, or gone from, the media session. Android Auto
      *  is asked again: a controller coming or going is a sign its state may have changed. */
     fun controller(key: Any, connected: Boolean) {
-        synchronized(lock) {
+        val gone = synchronized(lock) {
+            val was = seen.value.connected
             if (connected) controllers += key else controllers -= key
             settle()
+            if (answer == null && was && !seen.value.connected) ++answerReads else null
         }
+        if (gone != null) onReading?.invoke(false, gone)
         ask?.invoke()
     }
 
     /** The media session is gone, and every controller with it. */
-    fun controllersGone() = synchronized(lock) {
-        controllers.clear()
-        settle()
+    fun controllersGone() {
+        val gone = synchronized(lock) {
+            val was = seen.value.connected
+            controllers.clear()
+            settle()
+            if (answer == null && was && !seen.value.connected) ++answerReads else null
+        }
+        if (gone != null) onReading?.invoke(false, gone)
     }
 
     /** Asks Android Auto now, off the caller's thread, once [listen] has started. */
@@ -77,24 +88,30 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
      *  cached app, so "in the car" must not go stale), every thirty while an Android Auto
      *  controller is bound out of the car, a few seconds after a failed read (twice), and
      *  otherwise none. */
-    private fun asked(value: Int?, later: (Long, Runnable) -> java.util.concurrent.Future<*>, again: Runnable) = synchronized(lock) {
-        retry?.cancel(false)
-        retry = null
-        if (value != null) {
-            failures = 0
-            answer = value
-            settle()
-        } else {
-            failures++
+    private fun asked(value: Int?, later: (Long, Runnable) -> java.util.concurrent.Future<*>, again: Runnable) {
+        var reading: Pair<Boolean, Int>? = null
+        synchronized(lock) {
+            retry?.cancel(false)
+            retry = null
+            if (value != null) {
+                failures = 0
+                answer = value
+                answerReads++
+                settle()
+                reading = seen.value.connected to answerReads
+            } else {
+                failures++
+            }
+            val next = when {
+                seen.value.connected -> IN_CAR_BEAT_MILLIS
+                controllers.isNotEmpty() -> CONTROLLER_BEAT_MILLIS
+                value == null && failures <= RETRIES -> RETRY_MILLIS
+                else -> null
+            }
+            retry = next?.let { later(it, again) }
+            reads++
         }
-        val next = when {
-            seen.value.connected -> IN_CAR_BEAT_MILLIS
-            controllers.isNotEmpty() -> CONTROLLER_BEAT_MILLIS
-            value == null && failures <= RETRIES -> RETRY_MILLIS
-            else -> null
-        }
-        retry = next?.let { later(it, again) }
-        reads++
+        reading?.let { (c, r) -> onReading?.invoke(c, r) }
     }
 
     /** Reads whose outcome has been taken, and the next planned (for the tests). */

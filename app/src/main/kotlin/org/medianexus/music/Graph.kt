@@ -232,8 +232,9 @@ class Graph(
         failed = { diagnostics.note(org.medianexus.music.nexus.LinkRefusals.WRITE_FAILED_NOTE) },
     )
 
-    /** Process-scoped mark for internal follower-hold and Android 12 card button intents (P71). */
+    /** Process-scoped mark for internal follower-hold intents (P71). */
     internal val followMark = org.medianexus.music.playback.OwnMark()
+    internal val followFence = org.medianexus.music.playback.FollowFence()
     internal val followHolding = kotlinx.coroutines.flow.MutableStateFlow(false)
     internal val cardFailed = java.util.concurrent.atomic.AtomicBoolean(false)
     /** Cached screen lit state updated from callbacks instead of querying PowerManager each turn (fix (j)). */
@@ -267,6 +268,9 @@ class Graph(
             playsHere = { toasts.playsHere() },
             follow = { org.medianexus.music.nexus.FollowFacts(it.visible.value, screenLit, serviceForeground(), cardFailed.getAndSet(false)) },
             cardDecided = { card -> diagnostics.note(org.medianexus.music.nexus.FollowFacts.note(card)) },
+            carAnswerReads = { car.answerReads },
+            followFence = followFence,
+            signingOut = ::signingOut,
         )
     }
 
@@ -539,6 +543,7 @@ class Graph(
     fun signOutPressed() {
         // Signing out is a choice about where sound should be: nowhere (rule D).
         org.medianexus.music.playback.Choices.chooseWhere()
+        followFence.cut()
         signOutTapped = android.os.SystemClock.elapsedRealtime() to session.state.value
         session.fenceMusicForSignOut()
         stopForSignOut?.invoke()
@@ -756,9 +761,12 @@ class Graph(
         carLog.processBegan(android.os.Process.getStartElapsedRealtime())
         car.listen(context)
         scope.launch { car.state.collect { if (it.changes > 0) carLog.car(it.connected) } }
-        if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }
+        if (BuildConfig.NEXUS_ONE_HOST) {
+            car.onReading = { connected, reads -> followFence.carReading(connected, reads) }
+            scope.launch { car.state.collect { phoneLink?.carChanged() } }
+        }
         scope.launch { front.collect { if (it) screenLit = interactive(); recording.diagnostics.visible(it) } }
-        liveForeground?.visible?.let { visible -> scope.launch { visible.collect { if (it) screenLit = interactive(); phoneLink?.frontChanged() } } }
+        liveForeground?.visible?.let { visible -> scope.launch { visible.collect { if (it) { screenLit = interactive(); followFence.appOpened() }; phoneLink?.frontChanged() } } }
         // P71 (fixes (e), (j)): cache screen lit state on every edge; wake a link turn only while
         // signed in, not Offline, and following or holding (zero extra turns in other roles).
         if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) {

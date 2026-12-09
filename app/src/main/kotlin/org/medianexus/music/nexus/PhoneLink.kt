@@ -78,6 +78,10 @@ internal class PhoneLink(
     /** One-host mode (P71 slice A): the follower card the bridge decided, each time it
      *  changes. Only noted; nothing is drawn from it yet. */
     private val cardDecided: (JsonObject) -> Unit = {},
+    /** One-host mode (P71 M3): count of real CarPresence provider answers, fence, and sign-out tap check. */
+    private val carAnswerReads: () -> Int = { 0 },
+    private val followFence: org.medianexus.music.playback.FollowFence = org.medianexus.music.playback.FollowFence(),
+    private val signingOut: () -> Boolean = { false },
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -257,17 +261,23 @@ internal class PhoneLink(
     private var lastChoice: LinkSide.ChoiceState? = null
     private var lastCard: JsonObject? = null
     private var lastNoted: List<String?>? = null
-    private val cardState = MutableStateFlow<JsonObject?>(null)
+    private val cardState = MutableStateFlow<org.medianexus.music.playback.StampedCard?>(null)
     val card = cardState.asStateFlow()
-    /** P71: refusal words from core while the follower card is held (ruling 5). */
-    @Volatile var cardRefusal: ((String) -> Unit)? = null
+    /** P71 (M4): refusal words from core while the follower card is held, tagged with the song before the turn. */
+    @Volatile var cardRefusal: ((String, String?) -> Unit)? = null
     /** False after sign-out until the next account signs in (fix (e): no screen-edge turns signed out). */
     @Volatile private var signedIn = true
 
+    val followPermitted: Boolean get() = signedIn && wanted() && !signingOut()
+
+    init {
+        followFence.onCut = { cardState.value = null }
+    }
+
     /** Whether this phone is currently following another device or holding the follower card. */
     val followingOrHolding: Boolean
-        get() = oneHost && signedIn && wanted() && (
-            cardState.value?.get("hold")?.jsonPrimitive?.booleanOrNull == true ||
+        get() = oneHost && followPermitted && (
+            cardState.value?.card?.get("hold")?.jsonPrimitive?.booleanOrNull == true ||
                 hostUi.value?.shown.let { it == HostUi.Shown.THERE || it == HostUi.Shown.HELD }
             )
 
@@ -433,9 +443,9 @@ internal class PhoneLink(
         detaching.set(null)
         shown.value = null
         clearHost()
-        cardState.value = null
-        HostNames.forget()
         if (next == null) signedIn = false
+        followFence.cut()
+        HostNames.forget()
         if (oneHost) forgetHost.set(true)
         // One-host mode: the bridge is told on a turn of its own even with no line to leave;
         // with the switch off a turn is needed only to leave the line (P28 LATER 4).
@@ -472,7 +482,7 @@ internal class PhoneLink(
         detaching.set(null)
         shown.value = null
         clearHost()
-        cardState.value = null
+        followFence.cut()
         HostNames.forget()
         settings.value = ""
         shownStatus = null
@@ -647,6 +657,7 @@ internal class PhoneLink(
             return
         }
         if (wanted()) return wake()
+        followFence.cut()
         val current = door ?: return
         lineAway = false
         fence.incrementAndGet()
@@ -1143,6 +1154,8 @@ internal class PhoneLink(
             android.util.Log.d("NexusHost", "turn playing=${snapshot["playing"]} sounding=${snapshot["sounding_queue"]} " +
                 "queue=${snapshot["queue_number"]} choices=${input["choices"]} car=${input["car"]}")
         }
+        val cardEpoch = if (oneHost) followFence.sample(inCar, carAnswerReads()) else 0L
+        val beforeSong = before?.previewSong?.id?.ifEmpty { null } ?: before?.remote?.song?.id?.ifEmpty { null }
         val out = nativeTurn(input, port)
         val effects = (out["effects"] as? JsonArray).orEmpty()
         // Terminal results survive a discarded view or a fault on the same turn.
@@ -1175,7 +1188,9 @@ internal class PhoneLink(
         }
         check(!port.failed && ran)
         if (oneHost) (out.obj("snapshot")?.get("card") as? JsonObject).let { card ->
-            cardState.value = card
+            val held = card?.get("hold")?.jsonPrimitive?.booleanOrNull == true
+            val allowed = followFence.allowsHold(cardEpoch, inCar, followPermitted)
+            cardState.value = if (card != null && (!held || allowed)) org.medianexus.music.playback.StampedCard(cardEpoch, card) else null
             if (card != lastCard) {
                 lastCard = card
                 if (card != null) {
@@ -1244,7 +1259,7 @@ internal class PhoneLink(
             notice.text("say")?.let {
                 if (notice["plays_here"] == JsonPrimitive(true)) playsHere()
                 if (notice["take_end"] == JsonPrimitive(true)) speakTakeEnd(it) else speak(it)
-                cardRefusal?.invoke(it)
+                cardRefusal?.invoke(it, beforeSong)
                 said = true
                 // A later answer ends the immediate indication for the tapped row.
                 val hint = moving.get()
@@ -1370,10 +1385,10 @@ internal class PhoneLink(
         if (turn.appTransport) {
             when {
                 event != turn.event || transportResult?.text("app_transport") == "changed" ->
-                    heldTransportWords(null).let { speak(it); cardRefusal?.invoke(it) }
+                    heldTransportWords(null).let { speak(it); cardRefusal?.invoke(it, beforeSong) }
                 transportResult?.text("app_transport") == "held" -> {
                     val name = transportResult?.text("host_name") ?: out.obj("snapshot")?.obj("host")?.text("host_name")
-                    heldTransportWords(name.orEmpty()).let { speak(it); cardRefusal?.invoke(it) }
+                    heldTransportWords(name.orEmpty()).let { speak(it); cardRefusal?.invoke(it, beforeSong) }
                 }
                 transportResult?.text("app_transport") == "queue_lookup" -> turn.queueLookup?.invoke()
                 transportResult?.text("app_transport") == "list_lapsed" -> turn.lapsed?.let { instead ->

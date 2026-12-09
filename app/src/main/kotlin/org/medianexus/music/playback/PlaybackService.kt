@@ -499,13 +499,13 @@ class PlaybackService : MediaLibraryService() {
                     }
                     press(action)
                 }, note = { graph.diagnostics.note(it) },
-                suppressUpdates = { followCard?.ownsFace == true },
+                suppressUpdates = { followCard?.ownsFace == true || holding },
             ),
         )
         graph.phoneLink?.let { link ->
             scope.launch {
                 link.state.map { it?.steering }.distinctUntilChanged().drop(1).collect {
-                    triggerNotificationUpdate()
+                    if (followCard?.ownsFace != true) triggerNotificationUpdate()
                 }
             }
             if (BuildConfig.NEXUS_ONE_HOST) setupFollowCard(link)
@@ -675,8 +675,9 @@ class PlaybackService : MediaLibraryService() {
             graph.phoneLink?.detachLocal()
             return pauseAndStop()
         }
-        // P71: drop the follower hold before leaveNow so LiveUse.eligible does not clear stayAway.
-        followCard?.exit(keepForeground = false)
+        // P71 (M3): fence stale turns and drop the follower hold before leaveNow so LiveUse.eligible does not clear stayAway.
+        graph.followFence.taskRemoved()
+        runCatching { followCard?.exit(keepForeground = false) }
         val nexus = graph.nexus ?: return pauseAndStop()
         // One-host mode: paused at once; the line says this phone is leaving (bounded to two
         // seconds) before the service stops (review MUST 4).
@@ -738,7 +739,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 // Media3 takes it when it next brings its notification up to date with a
                 // player that is playing: asked to now, and looked at again later.
-                triggerNotificationUpdate()
+                if (followCard?.ownsFace != true) triggerNotificationUpdate()
                 deadlineSet = true
                 main.postDelayed(deadlineAgain, HOLD_MILLIS)
             }
@@ -822,9 +823,13 @@ class PlaybackService : MediaLibraryService() {
      * How long the foreground is held with nothing playing is bounded once, from the first
      * request: later ones don't push the limit back. When it runs out, see [deadline].
      */
-    private fun holdForeground(why: String): Boolean {
-        if (inForeground()) return true
-        if (!holding) {
+    private fun holdForeground(why: String, replaceCard: Boolean = false): Boolean {
+        if (followCard?.ownsFace == true && !replaceCard) {
+            runCatching { followCard?.exit(keepForeground = true) }
+            return inForegroundNow
+        }
+        if (!replaceCard && inForeground()) return true
+        if (!holding || replaceCard) {
             try {
                 val manager = getSystemService(NotificationManager::class.java)
                 val channel = DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID
@@ -840,18 +845,22 @@ class PlaybackService : MediaLibraryService() {
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                     .setOnlyAlertOnce(true)
                     .setOngoing(true)
-                    .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+                    .setForegroundServiceBehavior(
+                        if (replaceCard) NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE else NotificationCompat.FOREGROUND_SERVICE_DEFERRED,
+                    )
+                    .apply { if (replaceCard) setStyle(androidx.media3.session.MediaStyleNotificationHelper.MediaStyle(session)) }
                     .build()
                 foreground.enter(notification)
                 noteForeground(true)
-                graph.recording.diagnostics.note(DiagnosticNote.FOREGROUND_ENTERED)
+                val wasHolding = holding
                 holding = true
+                if (!wasHolding) graph.recording.diagnostics.note(DiagnosticNote.FOREGROUND_ENTERED)
                 // (Said once for each life of the service, with how soon; then only counted.)
                 if (!holdNoted) {
                     holdNoted = true
                     graph.recording.diagnostics.foreground(clock() - madeAt)
                     graph.diagnostics.note("foreground: entered at once $why, ${android.os.SystemClock.elapsedRealtime() - madeAt} ms after the player was made", now = true)
-                } else {
+                } else if (!wasHolding) {
                     graph.diagnostics.note("foreground: entered at once $why")
                 }
             } catch (e: RuntimeException) {
@@ -898,8 +907,6 @@ class PlaybackService : MediaLibraryService() {
             cannotStart("Android would not let the player into the foreground")
             return false
         }
-        // Local playback takes the notification face from any active follower card in place.
-        if (followCard?.ownsFace == true) followCard?.exit(keepForeground = true)
         // Started: whatever was said about not being able to is taken back.
         cantStart = false
         return true
@@ -1008,16 +1015,20 @@ class PlaybackService : MediaLibraryService() {
                 val known = controller.uid != android.os.Process.myUid() && !controller.isTrusted && graph.callers.knownHost(controller.packageName, controller.uid)
                 return FollowCard.isCallerAllowed(controller.packageName, controller.uid, pkgs, trusted, known, !trusted && !known && graph.controlApps.allowed(controller.packageName, controller.uid))
             }
-            override fun enterForeground(notification: android.app.Notification) {
-                if (!inForegroundNow) foreground.startForHold()
+            override fun enterForeground(notification: android.app.Notification, starting: Boolean) {
+                if (starting) foreground.startForHold()
                 foreground.enter(notification); noteForeground(true)
             }
             override fun leaveForeground() {
                 runCatching { foreground.leave() }; runCatching { foreground.cancelNotification() }; noteForeground(false)
                 if (!busy() && !exo.playWhenReady) foreground.stopForHold()
             }
-            override fun handToMedia3() { triggerNotificationUpdate() }
-            override fun localBusy() = busy() || exo.playWhenReady || holding
+            override fun handToMedia3() {
+                holdForeground(why = "from follower card", replaceCard = true)
+                if (busy()) main.post { if (followCard?.ownsFace != true && busy()) triggerNotificationUpdate() }
+            }
+            override fun localBusy() = busy() || exo.playWhenReady || holding || requests.waiting > 0
+            override fun allowsHold(epoch: Long) = graph.followFence.allowsHold(epoch, link.inCar, link.followPermitted)
             override fun onHoldingChanged(holding: Boolean) { graph.followHolding.value = holding }
             override fun onRefused(error: RuntimeException) {
                 noteForeground(inForeground()); graph.cardFailed.set(true)
@@ -1026,7 +1037,7 @@ class PlaybackService : MediaLibraryService() {
             }
         })
         followCard = card
-        link.cardRefusal = { words -> main.post { card.showRefusal(words) } }
+        link.cardRefusal = { words, song -> main.post { card.showRefusal(words, song) } }
         scope.launch {
             kotlinx.coroutines.flow.combine(link.card, link.state, link.host) { d, s, h -> Triple(d, s, h) }
                 .collect { (d, s, h) -> card.apply(d, s, h) }
@@ -1055,6 +1066,7 @@ class PlaybackService : MediaLibraryService() {
         overdue = false
         main.removeCallbacks(deadline)
         main.removeCallbacks(deadlineAgain)
+        runCatching { followCard?.releaseRetired() }
     }
 
     /** The button a media button intent carries: one of the keys a player answers to, by
@@ -1077,6 +1089,8 @@ class PlaybackService : MediaLibraryService() {
         // deadline hands it to Media3, or keeps it).
         if (busy()) return
         val was = holding
+        if (followCard?.ownsFace == true) { heldLongEnough(); return }
+        if (followCard?.restoreIfHeld() == true) { heldLongEnough(); return }
         heldLongEnough()
         runCatching { foreground.leave() }
         noteForeground(false)
@@ -1253,6 +1267,7 @@ class PlaybackService : MediaLibraryService() {
      *  "Link my devices" is on, and a Play asked for during a call is let go (brief P34, R5). */
     private fun signOutTapped() {
         waitingForCall = null
+        runCatching { followCard?.exit(keepForeground = false) }
         if (exo.playWhenReady) player.pause()
     }
 
@@ -3083,8 +3098,9 @@ class PlaybackService : MediaLibraryService() {
             // its controller connected here counts as the car (design D2 4.9). Here and not
             // after connecting: Media3 tells nothing after a car's browser has connected.
             if (CarPresence.isAndroidAuto(controller.packageName)) {
-                // P71 ruling 8: release the follower session synchronously before onConnect returns.
-                followCard?.exit(keepForeground = false)
+                // P71 ruling 8 + M3: fence stale decisions and release follower session before onConnect returns.
+                graph.followFence.carConnected(graph.car.answerReads)
+                runCatching { followCard?.exit(keepForeground = false) }
                 org.medianexus.music.update.CarControllers.connected(controller)
                 graph.car.controller(controller, true)
             }

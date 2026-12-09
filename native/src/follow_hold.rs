@@ -239,6 +239,16 @@ mod tests {
     }
 
     #[test]
+    fn first_turn_after_clock_jump_past_two_minutes_ends_the_hold() {
+        let mut hold = holding();
+        let down = hold.turn(Seen { line: Line::Down, host: Host::Held, ..behind(10_000) });
+        assert!(down.hold && down.ends_at_ms == Some(130_000));
+        // CPU slept past two minutes with no intermediate ticks: the very first wake ends the hold.
+        let woke = hold.turn(Seen { line: Line::Down, host: Host::Nobody, ..behind(600_000) });
+        assert_eq!((woke.hold, woke.face, woke.ended, woke.ends_at_ms), (false, Face::Own, Some(Ended::LineDown), None));
+    }
+
+    #[test]
     fn the_link_comes_back_at_1_59_with_the_host_still_there_and_the_hold_goes_on() {
         let mut hold = holding();
         hold.turn(Seen { line: Line::Down, ..behind(10_000) });

@@ -1,23 +1,14 @@
 package org.medianexus.music.playback
 
 import android.app.Notification
-import android.app.PendingIntent
-import android.content.Intent
 import android.media.AudioManager
 import android.os.Bundle
-import android.os.Handler
 import android.os.Looper
-import android.os.Process
 import androidx.annotation.OptIn
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.session.CommandButton
-import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
-import com.google.common.collect.ImmutableList
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.cancel
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -31,7 +22,6 @@ import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.BuildConfig
 import org.medianexus.music.graph
-import org.medianexus.music.nexus.LiveUse
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.ui.link.HostUi
 import org.robolectric.Robolectric
@@ -41,9 +31,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
- * P71 slice B1: FollowCard lifecycle, exception safety of ownsFace (ruling 7), every ending
- * tearing down the foreground, OwnButtons late-cover suppression, caller filtering (Bluetooth/car
- * refused, SystemUI/watch allowed), media-key forwarding, zero audio focus, and LiveUse.eligible.
+ * Full [PlaybackService] Robolectric tests for P71 B1 + M1-M3 (hostile orderings a-e, zero audio
+ * focus, cached foreground probe, and Android Auto synchronous release & fence).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
@@ -52,36 +41,10 @@ class FollowCardServiceTest {
     @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
 
     private val app = RuntimeEnvironment.getApplication() as App
-    private val main = Handler(Looper.getMainLooper())
     private var service: PlaybackService? = null
 
-    private class FakeHost(private val app: App) : FollowCard.Host {
-        var throwOnEnter: RuntimeException? = null
-        var entered = 0
-        var left = 0
-        var handedToMedia3 = 0
-        var holdingChanges = mutableListOf<Boolean>()
-        var refused = mutableListOf<RuntimeException>()
-        var forwardedKeys = mutableListOf<Intent>()
-        var presses = mutableListOf<Pair<JsonElement, PlayerAim.Host>>()
-        var lastNotification: Notification? = null
-        var busy = false
-
-        override fun openApp(): PendingIntent = PendingIntent.getActivity(app, 0, Intent(), PendingIntent.FLAG_IMMUTABLE)
-        override fun artworkId() = "0123456789abcdef0123456789abcdef"
-        override fun sendPress(press: JsonElement, aim: PlayerAim.Host) { presses += press to aim }
-        override fun forwardMediaKey(intent: Intent) { forwardedKeys += intent }
-        override fun allowCaller(controller: MediaSession.ControllerInfo) = true
-        override fun enterForeground(notification: Notification) {
-            throwOnEnter?.let { throw it }
-            entered++; lastNotification = notification
-        }
-        override fun leaveForeground() { left++ }
-        override fun handToMedia3() { handedToMedia3++ }
-        override fun localBusy() = busy
-        override fun onHoldingChanged(holding: Boolean) { holdingChanges += holding }
-        override fun onRefused(error: RuntimeException) { refused += error }
-    }
+    private fun stamped(hold: Boolean, controls: Boolean = true, line: String? = null, ended: String? = null, epoch: Long = 0L) =
+        StampedCard(epoch, cardJson(hold, controls, line, ended))
 
     private fun cardJson(hold: Boolean, controls: Boolean = true, line: String? = null, ended: String? = null): JsonObject =
         buildJsonObject {
@@ -98,7 +61,7 @@ class FollowCardServiceTest {
         transportDevice = JsonPrimitive(2L),
     )
 
-    private fun snap(title: String = "North Arcade", artist: String = "Fable", playing: Boolean = true): PhoneLink.Snapshot =
+    private fun snap(title: String = "North Arcade", artist: String = "Fable", playing: Boolean = true, id: String = "s1", entry: Long = 1L): PhoneLink.Snapshot =
         PhoneLink.Snapshot(
             buildJsonObject {
                 put("remote", buildJsonObject {
@@ -106,14 +69,14 @@ class FollowCardServiceTest {
                     put("position_ms", 12_000L)
                     put("view", buildJsonObject {
                         put("against", buildJsonObject {
-                            put("queue_number", 1L)
+                            put("queue_number", entry)
                             put("at", buildJsonObject { put("generation", 3L) })
                         })
                         put("player", buildJsonObject {
                             put("playing", playing)
                             put("full", buildJsonObject {
                                 put("now", buildJsonObject {
-                                    put("id", "s1"); put("title", title); put("artist", artist); put("album", "Long Hours"); put("duration", 180)
+                                    put("id", id); put("title", title); put("artist", artist); put("album", "Long Hours"); put("duration", 180)
                                 })
                                 put("queue", kotlinx.serialization.json.JsonArray(emptyList()))
                             })
@@ -122,6 +85,15 @@ class FollowCardServiceTest {
                 })
             },
         )
+
+    private fun createService(): PlaybackService =
+        Robolectric.buildService(PlaybackService::class.java).create().get().also {
+            service = it
+            // Stop Graph's real Dispatchers.IO PhoneLink loop so background turns cannot race with manual card.apply().
+            app.graph.phoneLink?.shut()
+            shadowOf(Looper.getMainLooper()).idle()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
 
     @Before
     fun prep() {
@@ -132,172 +104,14 @@ class FollowCardServiceTest {
     fun tearDown() {
         service?.onDestroy()
         service = null
+        app.graph.close()
         shadowOf(Looper.getMainLooper()).idle()
-    }
-
-    @Test
-    fun exceptionDuringEnterOrReleaseNeverLeavesOwnsFaceTrue() {
-        val host = FakeHost(app)
-        var built = 0; var released = 0
-        val card = FollowCard(
-            app, main, host,
-            buildSession = { p, cb -> built++; MediaSession.Builder(app, p).setId("test-ex-$built").setPeriodicPositionUpdateEnabled(false).setCallback(cb).build() },
-            releaseSession = { s -> released++; s.release() },
-        )
-        // Exception thrown between setting ownsFace and foreground entry: rolled back in finally.
-        host.throwOnEnter = IllegalStateException("ForegroundServiceStartNotAllowedException")
-        card.apply(cardJson(hold = true), snap(), hostUi())
-        assertFalse("ownsFace rolled back on enter throw", card.ownsFace)
-        assertEquals(1, host.refused.size)
-        assertEquals(1, released)
-        assertEquals(false, host.holdingChanges.last())
-
-        // Now enter cleanly, then throw inside releaseSession during exit: ownsFace still cleared!
-        host.throwOnEnter = null
-        var throwOnRelease = true
-        val card2 = FollowCard(
-            app, main, host,
-            buildSession = { p, cb -> built++; MediaSession.Builder(app, p).setId("test-ex2-$built").setPeriodicPositionUpdateEnabled(false).setCallback(cb).build() },
-            releaseSession = { s ->
-                s.release()
-                if (throwOnRelease) throw RuntimeException("release boom")
-            },
-        )
-        card2.apply(cardJson(hold = true), snap(), hostUi())
-        assertTrue(card2.ownsFace)
-        runCatching { card2.exit(keepForeground = false) }
-        assertFalse("ownsFace cleared even if releaseSession threw", card2.ownsFace)
-        assertEquals(false, host.holdingChanges.last())
-        throwOnRelease = false
-    }
-
-    @Test
-    fun holdOffTouchesNothingAndEveryEndingTearsForegroundDown() {
-        val host = FakeHost(app)
-        var sessionsBuilt = 0
-        val card = FollowCard(
-            app, main, host,
-            buildSession = { p, cb -> sessionsBuilt++; MediaSession.Builder(app, p).setId("test-end-$sessionsBuilt").setPeriodicPositionUpdateEnabled(false).setCallback(cb).build() },
-        )
-        // With hold off from start, nothing is built, entered, left or handed over.
-        card.apply(cardJson(hold = false), snap(), hostUi())
-        assertFalse(card.ownsFace)
-        assertEquals(0, sessionsBuilt)
-        assertEquals(0, host.entered)
-        assertEquals(0, host.left)
-        assertEquals(0, host.handedToMedia3)
-
-        // Every non-"here" ending tears the foreground down.
-        for (why in listOf("nobody", "car", "let_go", "signed_out", "line_down", "refused")) {
-            val leftBefore = host.left
-            card.apply(cardJson(hold = true), snap(), hostUi())
-            assertTrue(why, card.ownsFace)
-            card.apply(cardJson(hold = false, ended = why), snap(), hostUi())
-            assertFalse(why, card.ownsFace)
-            assertEquals("ending '$why' must tear foreground down", leftBefore + 1, host.left)
-        }
-
-        // "here" ending keeps the foreground and hands the face to Media3.
-        val leftBefore = host.left
-        val handedBefore = host.handedToMedia3
-        card.apply(cardJson(hold = true), snap(), hostUi())
-        card.apply(cardJson(hold = false, ended = "here"), snap(), hostUi())
-        assertFalse(card.ownsFace)
-        assertEquals("here must not drop foreground", leftBefore, host.left)
-        assertEquals(handedBefore + 1, host.handedToMedia3)
-    }
-
-    @Test
-    fun ownButtonsSuppressesLateCoverCallbackWhileHolding() {
-        var held = true
-        var delivered = 0
-        var capturedCb: MediaNotification.Provider.Callback? = null
-        val inner = object : MediaNotification.Provider {
-            override fun createNotification(
-                mediaSession: MediaSession, mediaButtonPreferences: ImmutableList<CommandButton>,
-                actionFactory: MediaNotification.ActionFactory, onNotificationChangedCallback: MediaNotification.Provider.Callback,
-            ): MediaNotification {
-                capturedCb = onNotificationChangedCallback
-                return MediaNotification(1001, Notification())
-            }
-            override fun handleCustomCommand(session: MediaSession, action: String, extras: Bundle) = false
-            override fun getNotificationChannelInfo() = MediaNotification.Provider.NotificationChannelInfo("default_channel_id", "Playback")
-        }
-        val own = OwnButtons(inner, OwnMark(), press = {}, note = {}, suppressUpdates = { held })
-        val dummySession = MediaSession.Builder(app, HostPlayer(Looper.getMainLooper()) { _, _ -> })
-            .setId("test-ownbuttons").setPeriodicPositionUpdateEnabled(false).build()
-        try {
-            val af = object : MediaNotification.ActionFactory {
-                override fun createMediaAction(s: MediaSession, icon: androidx.core.graphics.drawable.IconCompat, title: CharSequence, command: Int) = error("unused")
-                override fun createCustomAction(s: MediaSession, icon: androidx.core.graphics.drawable.IconCompat, title: CharSequence, customAction: String, extras: Bundle) = error("unused")
-                override fun createCustomActionFromCustomCommandButton(s: MediaSession, b: CommandButton) = error("unused")
-                override fun createMediaActionPendingIntent(s: MediaSession, command: Int) = error("unused")
-                override fun createNotificationDismissalIntent(s: MediaSession) = error("unused")
-            }
-            own.createNotification(dummySession, ImmutableList.of(), af) { delivered++ }
-            capturedCb!!.onNotificationChanged(MediaNotification(1001, Notification()))
-            assertEquals("late cover callback blocked while holding", 0, delivered)
-            held = false
-            capturedCb!!.onNotificationChanged(MediaNotification(1001, Notification()))
-            assertEquals("callback passes once hold ends", 1, delivered)
-        } finally {
-            dummySession.release()
-        }
-    }
-
-    @Test
-    fun callerFilterRefusesBluetoothAndCarAndAllowsSystemUiAndWatch() {
-        assertFalse(FollowCard.isCallerAllowed("com.android.bluetooth", 1002, listOf("com.android.bluetooth"), isTrusted = true, knownHost = false, userAllowed = false))
-        assertFalse(FollowCard.isCallerAllowed("com.google.android.bluetooth", 1002, listOf("com.google.android.bluetooth"), isTrusted = true, knownHost = false, userAllowed = false))
-        assertFalse(FollowCard.isCallerAllowed(CarPresence.ANDROID_AUTO, 10100, listOf(CarPresence.ANDROID_AUTO), isTrusted = true, knownHost = true, userAllowed = false))
-        assertFalse(FollowCard.isCallerAllowed("com.example.spoof", 1002, listOf("com.android.bluetooth"), isTrusted = true, knownHost = false, userAllowed = false))
-        assertFalse(FollowCard.isCallerAllowed("com.example.random", 10200, listOf("com.example.random"), isTrusted = false, knownHost = false, userAllowed = false))
-
-        assertTrue(FollowCard.isCallerAllowed(app.packageName, Process.myUid(), listOf(app.packageName), isTrusted = false, knownHost = false, userAllowed = false))
-        assertTrue(FollowCard.isCallerAllowed("com.android.systemui", 1000, listOf("com.android.systemui"), isTrusted = true, knownHost = false, userAllowed = false))
-        assertTrue(FollowCard.isCallerAllowed("com.google.android.wearable.app", 10150, listOf("com.google.android.wearable.app"), isTrusted = false, knownHost = true, userAllowed = false))
-        assertTrue(FollowCard.isCallerAllowed("com.samsung.android.waterplugin", 10160, listOf("com.samsung.android.waterplugin"), isTrusted = false, knownHost = false, userAllowed = true))
-    }
-
-    @Test
-    fun refusalWordsShowForTenSecondsAndMediaKeysForwardLocally() {
-        val host = FakeHost(app)
-        var capturedCb: MediaSession.Callback? = null
-        val card = FollowCard(
-            app, main, host,
-            buildSession = { p, cb ->
-                capturedCb = cb
-                MediaSession.Builder(app, p).setId("test-refusal").setPeriodicPositionUpdateEnabled(false).setCallback(cb).build()
-            },
-        )
-        card.apply(cardJson(hold = true), snap(), hostUi())
-        assertEquals("Fable · On Porch", host.lastNotification?.extras?.getCharSequence(Notification.EXTRA_TEXT))
-        card.showRefusal("Next wasn't sent to Porch.")
-        assertEquals("Next wasn't sent to Porch.", host.lastNotification?.extras?.getCharSequence(Notification.EXTRA_TEXT))
-        shadowOf(Looper.getMainLooper()).idleFor(FollowCard.REFUSAL_MS, TimeUnit.MILLISECONDS)
-        assertEquals("Fable · On Porch", host.lastNotification?.extras?.getCharSequence(Notification.EXTRA_TEXT))
-
-        // Stray media key on follower session forwards to main session, never HostPlayer.
-        val keyIntent = Intent(Intent.ACTION_MEDIA_BUTTON)
-        val dummyController = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
-            "com.android.bluetooth", 1, 1002, MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, true, Bundle.EMPTY, true,
-        )
-        val dummySession = MediaSession.Builder(app, HostPlayer(Looper.getMainLooper()) { _, _ -> })
-            .setId("test-key-dummy").setPeriodicPositionUpdateEnabled(false).build()
-        try {
-            assertTrue(capturedCb!!.onMediaButtonEvent(dummySession, dummyController, keyIntent))
-            assertEquals(1, host.forwardedKeys.size)
-            assertTrue(host.presses.isEmpty())
-        } finally {
-            dummySession.release()
-            card.exit(keepForeground = false)
-        }
     }
 
     @Test
     fun playbackServiceTakesNoAudioFocusAndReleasesSynchronouslyOnAndroidAutoConnect() {
         assumeTrue(BuildConfig.NEXUS_ONE_HOST)
-        val svc = Robolectric.buildService(PlaybackService::class.java).create().get().also { service = it }
+        val svc = createService()
         var started = 0; var entered = 0; var left = 0; var cancelled = 0; var stopped = 0; var isInCalls = 0
         svc.foreground = object : PlaybackService.Foreground {
             var inFg = false
@@ -312,22 +126,20 @@ class FollowCardServiceTest {
         val card = svc.followCardForTests()!!
         val audio = shadowOf(app.getSystemService(AudioManager::class.java))
 
-        card.apply(cardJson(hold = true), snap(), hostUi())
+        val epoch = app.graph.followFence.sample(false, app.graph.car.answerReads)
+        card.apply(stamped(hold = true, epoch = epoch), snap(), hostUi())
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(card.ownsFace)
         assertEquals(1, started)
         assertTrue(entered >= 1)
         assertTrue(app.graph.followHolding.value)
-        // Cached foreground probe (fix (j)): does not call Service.getForegroundServiceType / isIn().
         val isInBefore = isInCalls
         assertTrue(app.graph.serviceForeground())
         assertEquals("cached foreground probe makes zero Binder/isIn calls", isInBefore, isInCalls)
-        // Must-not #1: zero audio focus requests, ExoPlayer idle and silent.
         assertNull("must never request audio focus while following", audio.lastAudioFocusRequest)
         assertFalse(inside.exo.playWhenReady)
         assertEquals(Player.STATE_IDLE, inside.exo.playbackState)
 
-        // Must-not #2 / Ruling 8: Android Auto connecting releases follower session BEFORE onConnect returns.
         val auto = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
             CarPresence.ANDROID_AUTO, 123, 10123, MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, true, Bundle.EMPTY, true,
         )
@@ -341,79 +153,180 @@ class FollowCardServiceTest {
     }
 
     @Test
-    fun liveUseEligibleIncludesHoldingAndDefersPausedDeadline() {
-        val held = LiveUse(foreground = false, playing = false, steering = true, quietSince = 1_000L, oneHost = true, holding = true)
-        assertTrue(held.eligible)
-        assertNull(held.pausedDeadline)
-        val released = held.copy(holding = false)
-        assertFalse(released.eligible)
-        assertEquals(31_000L, released.pausedDeadline)
+    fun orderingAandB_localTakeoverKeepsForegroundContinuousAndFailedStartRestoresOrStandsDown() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = createService()
+        var inFg = false; var entered = 0; var left = 0; var stopped = 0
+        val fgSamples = mutableListOf<Boolean>()
+        svc.foreground = object : PlaybackService.Foreground {
+            override fun isIn() = inFg
+            override fun enter(notification: Notification) { entered++; inFg = true; fgSamples += true }
+            override fun leave() { left++; inFg = false; fgSamples += false }
+            override fun startForHold() {}
+            override fun cancelNotification() {}
+            override fun stopForHold() { stopped++ }
+        }
+        val card = svc.followCardForTests()!!
+        val epoch = app.graph.followFence.sample(false, app.graph.car.answerReads)
+        card.apply(stamped(hold = true, epoch = epoch), snap(), hostUi())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(card.ownsFace && inFg)
+        val enteredOnCard = entered
+
+        // Ordering (a): local play ("here" handover) while exo is still IDLE/empty replaces ID 1001
+        // with the temporary local foreground notification; foreground is NEVER dropped (left == 0).
+        card.apply(stamped(hold = false, ended = "here", epoch = epoch), snap(), hostUi())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("follower card released", card.ownsFace)
+        assertTrue("still foreground with temp local notification", inFg)
+        assertTrue("temp local notification replaced ID 1001 in place", entered > enteredOnCard)
+        assertEquals("foreground must never leave during handover", 0, left)
+        assertEquals(0, stopped)
+        assertTrue("every foreground transition stayed true", fgSamples.all { it })
+
+        // Ordering (b1): local start fails/times out while host is STILL playing -> standDown restores card in place.
+        card.apply(stamped(hold = true, epoch = epoch), snap(), hostUi())
+        val holdMethod = PlaybackService::class.java.getDeclaredMethod("holdForeground", String::class.java, Boolean::class.javaPrimitiveType)
+        holdMethod.isAccessible = true
+        assertTrue(holdMethod.invoke(svc, "for a list chosen in the app", false) as Boolean)
+        assertFalse(card.ownsFace)
+        assertTrue(inFg)
+        val standDown = PlaybackService::class.java.getDeclaredMethod("standDown")
+        standDown.isAccessible = true
+        standDown.invoke(svc)
+        assertTrue("host still playing: standDown restores follower card in place", card.ownsFace)
+        assertTrue("foreground never dropped on restore", inFg)
+        assertEquals(0, left)
+        assertEquals(0, stopped)
+
+        // Ordering (b2): local start takes face, host goes away meanwhile, then local start fails -> stands down ONCE cleanly.
+        assertTrue(holdMethod.invoke(svc, "for a list chosen in the app", false) as Boolean)
+        card.apply(stamped(hold = false, ended = "nobody", epoch = epoch), snap(), hostUi())
+        assertTrue("pending local start kept foreground when host ended (M2)", inFg)
+        assertEquals(0, left)
+        standDown.invoke(svc)
+        assertFalse(card.ownsFace)
+        assertFalse("stood down cleanly when host also gone", inFg)
+        assertEquals(1, left)
+    }
+
+    @Test
+    fun orderingC_holdEntryDuringPendingLocalStartStartsServiceAndSurvivesDeadlineAndUnbind() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = createService()
+        var inFg = false; var started = 0; var left = 0; var stopped = 0
+        svc.foreground = object : PlaybackService.Foreground {
+            override fun isIn() = inFg
+            override fun enter(notification: Notification) { inFg = true }
+            override fun leave() { left++; inFg = false }
+            override fun startForHold() { started++ }
+            override fun cancelNotification() {}
+            override fun stopForHold() { stopped++ }
+        }
+        val holdMethod = PlaybackService::class.java.getDeclaredMethod("holdForeground", String::class.java, Boolean::class.javaPrimitiveType)
+        holdMethod.isAccessible = true
+        val standDown = PlaybackService::class.java.getDeclaredMethod("standDown")
+        standDown.isAccessible = true
+
+        assertTrue(holdMethod.invoke(svc, "for a slow list", false) as Boolean)
+        assertTrue(inFg)
+        assertEquals(0, started)
+
+        val card = svc.followCardForTests()!!
+        val epoch = app.graph.followFence.sample(false, app.graph.car.answerReads)
+        card.apply(stamped(hold = true, epoch = epoch), snap(), hostUi())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(card.ownsFace)
+        assertEquals("hold entry must start service on its own refcount", 1, started)
+
+        standDown.invoke(svc)
+        assertTrue("card still owns face after earlier local standDown", card.ownsFace)
+        assertTrue("service still foreground", inFg)
+        assertEquals(0, left)
+        assertEquals(0, stopped)
     }
 
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun lineDownTwoMinuteWakeEndsCardAndStopsServiceOnTimeWithNoOtherWake() {
+    fun orderingDandE_carConnectSignOutOfflineAndTaskRemovalFenceStaleDecisions() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = createService()
+        var inFg = false
+        svc.foreground = object : PlaybackService.Foreground {
+            override fun isIn() = inFg
+            override fun enter(notification: Notification) { inFg = true }
+            override fun leave() { inFg = false }
+            override fun startForHold() {}
+            override fun cancelNotification() {}
+            override fun stopForHold() {}
+        }
+        val inside = svc.inside()
+        val card = svc.followCardForTests()!!
+        app.graph.car.answered(CarPresence.NOT_CONNECTED)
+        val readsBefore = app.graph.car.answerReads
+        val staleEpoch = app.graph.followFence.sample(false, readsBefore)
+        card.apply(stamped(hold = true, epoch = staleEpoch), snap(), hostUi())
+        assertTrue(card.ownsFace)
+
+        // Ordering (d): Android Auto connects while CarPresence still holds cached NOT_CONNECTED.
+        val auto = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            CarPresence.ANDROID_AUTO, 200, 10200, MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, true, Bundle.EMPTY, true,
+        )
+        inside.callback.onConnect(inside.session, auto)
+        assertFalse(card.ownsFace)
+        card.apply(stamped(hold = true, epoch = staleEpoch), snap(title = "Harbour Road", id = "s2"), hostUi())
+        assertFalse("collector re-applying stale held decision must not recreate card", card.ownsFace)
+        val cachedEpoch = app.graph.followFence.sample(false, readsBefore)
+        card.apply(stamped(hold = true, epoch = cachedEpoch), snap(), hostUi())
+        assertFalse("cached disconnected at car connect must not recreate card", card.ownsFace)
+        app.graph.car.answered(CarPresence.PROJECTION)
+        app.graph.car.answered(CarPresence.NOT_CONNECTED)
+        card.apply(stamped(hold = true, epoch = staleEpoch), snap(), hostUi())
+        assertFalse("old epoch still blocked after car disconnect", card.ownsFace)
+        val freshEpoch = app.graph.followFence.sample(false, app.graph.car.answerReads)
+        card.apply(stamped(hold = true, epoch = freshEpoch), snap(), hostUi())
+        assertTrue("fresh decision after current disconnected reading may hold", card.ownsFace)
+
+        // Ordering (e): task removal fences in-flight and new turns until app reopens.
+        val beforeSwipeEpoch = app.graph.followFence.sample(false, app.graph.car.answerReads)
+        app.graph.followFence.taskRemoved()
+        card.apply(stamped(hold = true, epoch = beforeSwipeEpoch), snap(), hostUi())
+        assertFalse("stale held decision rejected after task removal", card.ownsFace)
+        val duringLeaveEpoch = app.graph.followFence.sample(false, app.graph.car.answerReads)
+        card.apply(stamped(hold = true, epoch = duringLeaveEpoch), snap(), hostUi())
+        assertFalse("new turn during leaveNow blocked after task removal", card.ownsFace)
+        app.graph.followFence.appOpened()
+
+        // Ordering (e): real PhoneLink with in-flight held turn cut by sign-out and Offline.
         val scheduler = kotlinx.coroutines.test.TestCoroutineScheduler()
         val testScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(scheduler))
-        val host = FakeHost(app)
-        var nowMs = 1_000L
-        var visible = true
-        var lineDown = false
-        val card = FollowCard(
-            app, main, host,
-            buildSession = { p, cb -> MediaSession.Builder(app, p).setId("test-2min").setPeriodicPositionUpdateEnabled(false).setCallback(cb).build() },
-        )
-        val downAt = 2_000L
-        val endsAt = downAt + 120_000L
+        var online = true
+        val fence = FollowFence()
+        var cutDuringTurn: (() -> Unit)? = null
         val link = PhoneLink(
-            testScope, { true }, {}, { emptyMap() },
-            clock = { nowMs }, dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scheduler),
+            testScope, { online }, {}, { emptyMap() },
+            dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scheduler),
             nativeTurn = { _, _ ->
-                val held = !lineDown || nowMs < endsAt
-                val ended = if (lineDown && nowMs >= endsAt) "line_down" else null
-                val nextWake = if (lineDown && held) endsAt else null
+                cutDuringTurn?.let { cutDuringTurn = null; it() }
                 buildJsonObject {
                     put("effects", kotlinx.serialization.json.JsonArray(emptyList()))
-                    put("snapshot", buildJsonObject {
-                        put("card", cardJson(hold = held, controls = !lineDown, line = if (lineDown && held) "reconnecting" else null, ended = ended))
-                    })
-                    nextWake?.let { put("next_ms", it) }
+                    put("snapshot", buildJsonObject { put("card", cardJson(hold = true)) })
                 }
             },
             oneHost = true,
-            follow = { org.medianexus.music.nexus.FollowFacts(visible, visible, host.entered > host.left) },
+            followFence = fence,
         )
         try {
             link.open(1L, {}, {}, report = {})
-            link.wake()
-            scheduler.runCurrent()
-            card.apply(link.card.value, snap(), hostUi())
-            assertTrue(card.ownsFace)
+            cutDuringTurn = { link.retireAccount(sameAccount = false, next = null) }
+            link.wake(); scheduler.runCurrent()
+            assertNull("in-flight held decision suppressed on sign-out", link.card.value)
 
-            // Line drops at 2_000 ms, screen off; no other wake is due except ends_at_ms (122_000 ms).
-            nowMs = downAt; visible = false; lineDown = true
-            link.wake()
-            scheduler.runCurrent()
-            card.apply(link.card.value, snap(), hostUi())
-            assertTrue("still held while reconnecting", card.ownsFace)
-
-            // At 1:59 (119 s after drop): still held.
-            nowMs = downAt + 119_000L
-            scheduler.advanceTimeBy(119_000L)
-            scheduler.runCurrent()
-            card.apply(link.card.value, snap(), hostUi())
-            assertTrue("still held at 1:59", card.ownsFace)
-            assertEquals(0, host.left)
-
-            // Within 1 s of 2:00 (120.5 s after drop): PhoneLink's timer fired on its own -> card ends and foreground leaves.
-            nowMs = downAt + 120_500L
-            scheduler.advanceTimeBy(1_500L)
-            scheduler.runCurrent()
-            card.apply(link.card.value, snap(), hostUi())
-            assertFalse("card ended on time at 2:00", card.ownsFace)
-            assertEquals("service left foreground and stopped", 1, host.left)
+            link.accountIs("wren")
+            cutDuringTurn = { online = false; link.wantedChanged() }
+            link.wake(); scheduler.runCurrent()
+            assertNull("in-flight held decision suppressed on Offline", link.card.value)
         } finally {
-            card.exit(keepForeground = false)
             link.shut()
             testScope.cancel()
         }

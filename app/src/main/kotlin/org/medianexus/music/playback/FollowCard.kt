@@ -37,10 +37,11 @@ internal class FollowCard(
         fun sendPress(press: JsonElement, aim: PlayerAim.Host)
         fun forwardMediaKey(intent: Intent)
         fun allowCaller(controller: MediaSession.ControllerInfo): Boolean
-        fun enterForeground(notification: Notification)
+        fun enterForeground(notification: Notification, starting: Boolean = true)
         fun leaveForeground()
         fun handToMedia3()
         fun localBusy(): Boolean
+        fun allowsHold(epoch: Long): Boolean = true
         fun onHoldingChanged(holding: Boolean)
         fun onRefused(error: RuntimeException)
     }
@@ -48,12 +49,13 @@ internal class FollowCard(
     val ownsFace: Boolean get() = active
     private var active = false
     private var session: MediaSession? = null
+    private var retired: MediaSession? = null
     private val player = HostPlayer(main.looper, host::sendPress)
     private var lastFace: HostFace? = null
     private var lastHostName = ""
     private var lastKey: Any? = null
     private var refusal: String? = null
-    private var lastInput: Triple<JsonObject?, PhoneLink.Snapshot?, HostUi?> = Triple(null, null, null)
+    private var lastInput: Triple<StampedCard?, PhoneLink.Snapshot?, HostUi?> = Triple(null, null, null)
 
     private val clearRefusal = Runnable {
         if (refusal == null) return@Runnable
@@ -62,7 +64,7 @@ internal class FollowCard(
     }
     private val reconcile = Runnable {
         val s = session; val f = lastFace
-        if (active && s != null && f != null) runCatching { host.enterForeground(notification(s, f)) }
+        if (active && s != null && f != null) runCatching { host.enterForeground(notification(s, f), starting = false) }
     }
     private val sessionCallback = object : MediaSession.Callback {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo) =
@@ -73,17 +75,31 @@ internal class FollowCard(
             true.also { host.forwardMediaKey(intent) }
     }
 
-    fun apply(card: JsonObject?, snapshot: PhoneLink.Snapshot?, ui: HostUi?) {
-        lastInput = Triple(card, snapshot, ui)
-        if (card?.get("hold")?.jsonPrimitive?.booleanOrNull != true) {
-            return exit(keepForeground = (card?.get("ended") as? JsonPrimitive)?.contentOrNull == "here")
+    fun apply(stamped: StampedCard?, snapshot: PhoneLink.Snapshot?, ui: HostUi?) {
+        lastInput = Triple(stamped, snapshot, ui)
+        val card = stamped?.card
+        val allowed = stamped != null && host.allowsHold(stamped.epoch)
+        if (!allowed || card?.get("hold")?.jsonPrimitive?.booleanOrNull != true) {
+            return exit(
+                keepForeground = allowed && (card?.get("ended") as? JsonPrimitive)?.contentOrNull == "here",
+                releaseNow = !allowed,
+            )
         }
         val face = faceOf(card, snapshot, ui)
         if (!active) enterHold(face) else updateHold(face)
     }
 
-    fun showRefusal(words: String) {
+    /** M1: restores the follower card in place if a failed local start stood down while the host still holds. */
+    fun restoreIfHeld(): Boolean {
+        val (stamped, snap, ui) = lastInput
+        if (active || stamped == null || !host.allowsHold(stamped.epoch)) return false
+        if (stamped.card["hold"]?.jsonPrimitive?.booleanOrNull != true) return false
+        return enterHold(faceOf(stamped.card, snap, ui))
+    }
+
+    fun showRefusal(words: String, forSong: String? = null) {
         if (!active || words.isBlank()) return
+        if (forSong != null && lastFace?.mediaId?.isNotEmpty() == true && lastFace?.mediaId != forSong) return
         refusal = words
         main.removeCallbacks(clearRefusal)
         main.postDelayed(clearRefusal, REFUSAL_MS)
@@ -92,19 +108,20 @@ internal class FollowCard(
 
     fun ensureForegroundForStart(): Boolean {
         val s = session ?: return false; val f = lastFace ?: return false
-        return active && runCatching { host.enterForeground(notification(s, f)); true }.getOrDefault(false)
+        return active && runCatching { host.enterForeground(notification(s, f), starting = false); true }.getOrDefault(false)
     }
 
     /** One place sets [active] = true; any exception rolls back cleanly in finally (ruling 7). */
     private fun enterHold(face: HostFace): Boolean {
         var entered = false
         try {
-            val s = session ?: buildSession(player, sessionCallback).also { session = it }
+            val s = session ?: retired?.also { retired = null } ?: buildSession(player, sessionCallback).also { session = it }
+            session = s
             lastFace = face
             player.update(face)
             val n = notification(s, face)
             active = true
-            host.enterForeground(n)
+            host.enterForeground(n, starting = true)
             entered = true
             lastKey = keyOf(face)
             host.onHoldingChanged(true)
@@ -121,31 +138,45 @@ internal class FollowCard(
 
     private fun updateHold(face: HostFace) {
         val s = session ?: return
-        if (lastFace?.mediaId != null && lastFace?.mediaId != face.mediaId && refusal != null) {
-            refusal = null; main.removeCallbacks(clearRefusal)
-        }
         lastFace = face; player.update(face)
         val key = keyOf(face)
         if (key != lastKey) {
             lastKey = key
-            runCatching { host.enterForeground(notification(s, face)) }.onFailure {
+            runCatching { host.enterForeground(notification(s, face), starting = false) }.onFailure {
                 if (it is RuntimeException) { host.onRefused(it); exit(keepForeground = false) }
             }
         }
     }
 
-    /** One finally-style place clears [active] = false on every exit path (ruling 7). */
-    fun exit(keepForeground: Boolean) {
+    /** One finally-style place clears [active] = false and completes handover/teardown even on throw (M1, ruling 7). */
+    fun exit(keepForeground: Boolean, releaseNow: Boolean = !keepForeground) {
         val was = active
         refusal = null; main.removeCallbacks(clearRefusal); main.removeCallbacks(reconcile)
-        try { releaseSessionOnly() } finally {
-            active = false; lastFace = null; lastKey = null; host.onHoldingChanged(false)
+        val handOver = was && (keepForeground || host.localBusy())
+        if (handOver) {
+            // Defer destroying the follower token until Media3 owns notification 1001 (releaseRetired),
+            // so Android 17's MediaSessionService cannot fire setFgsInactiveLocked during the swap.
+            session?.let { s -> retired?.let { runCatching { releaseSession(it) } }; retired = s; session = null }
+            host.handToMedia3()
         }
-        if (!was) return
-        if (keepForeground || host.localBusy()) host.handToMedia3() else host.leaveForeground()
+        try {
+            if (!handOver && (releaseNow || !host.localBusy())) releaseAllSessions()
+        } finally {
+            active = false; lastFace = null; lastKey = null; host.onHoldingChanged(false)
+            if (was && !handOver) host.leaveForeground()
+        }
     }
 
+    /** Releases a follower token parked during M1 handover once Media3 owns notification 1001. */
+    fun releaseRetired() { retired?.let { retired = null; releaseSession(it) } }
+
     private fun releaseSessionOnly() { session?.let { session = null; releaseSession(it) } }
+
+    private fun releaseAllSessions() {
+        val err = runCatching { releaseSessionOnly() }.exceptionOrNull()
+        val err2 = runCatching { releaseRetired() }.exceptionOrNull()
+        (err ?: err2)?.let { throw it }
+    }
 
     private fun faceOf(card: JsonObject, snapshot: PhoneLink.Snapshot?, ui: HostUi?): HostFace {
         val preview = snapshot?.previewSong
@@ -164,6 +195,11 @@ internal class FollowCard(
         val positionMs = when { preview != null -> 0L; remote != null -> remote.positionMs; else -> prev?.positionMs ?: 0L }
         val aim = ui?.transportDevice?.let { PlayerAim.Host(it, remote?.handle, summary = snapshot?.summaryHandle?.takeIf { remote == null }) } ?: prev?.aim
         val moving = ui?.moving?.let { k -> if (k == HostUi.HERE) context.getString(R.string.link_this_phone) else (ui.playOn + listOfNotNull(ui.playingOn)).firstOrNull { it.key == k }?.name }
+        val mediaId = song?.id?.takeIf(String::isNotEmpty) ?: prev?.mediaId.orEmpty()
+        val entry = remote?.entry ?: prev?.entry ?: 0L
+        if (refusal != null && prev != null && (mediaId != prev.mediaId || (entry != 0L && prev.entry != 0L && entry != prev.entry))) {
+            refusal = null; main.removeCallbacks(clearRefusal)
+        }
         val subtitle = refusal ?: when ((card["line"] as? JsonPrimitive)?.contentOrNull) {
             "reconnecting" -> context.getString(R.string.host_reconnecting)
             "away" -> if (hostName.isNotEmpty()) context.getString(R.string.card_host_away, hostName) else context.getString(R.string.host_not_here)
@@ -175,8 +211,7 @@ internal class FollowCard(
             }
         }
         return HostFace(
-            song?.id?.takeIf(String::isNotEmpty) ?: prev?.mediaId.orEmpty(), remote?.entry ?: prev?.entry ?: 0L,
-            title, artist, song?.album ?: prev?.album.orEmpty(), subtitle, artwork, playing,
+            mediaId, entry, title, artist, song?.album ?: prev?.album.orEmpty(), subtitle, artwork, playing,
             words.startsWith("Starting") || words.startsWith("Buffering"),
             card["controls"]?.jsonPrimitive?.booleanOrNull == true, durationMs, positionMs, aim,
         )
