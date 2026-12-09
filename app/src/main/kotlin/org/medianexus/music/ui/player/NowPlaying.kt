@@ -371,7 +371,9 @@ private fun ColumnScope.Controls(
                 }
             }
         }
-        IconButton(
+        // P76 F3: a radio station has no heart (as in its menu and the mini player): it can't
+        // be liked, and a heart there would only pretend.
+        if (now.radioUrl.isEmpty()) IconButton(
             if (liked) R.drawable.ic_heart_fill else R.drawable.ic_heart,
             stringResource(if (liked) R.string.remove_from_liked else R.string.add_to_liked),
             {
@@ -668,9 +670,11 @@ internal class TakenAtPress<T> {
 
 /** The song a heart press is for: the song drawn, by its own id; or, while a followed player's
  *  new song is drawn ahead of its Full (`previewDrawn`), the bridge's id for it (null while not
- *  known: the press then says so). */
+ *  known: the press then says so). A radio station: null. */
 internal fun likeTarget(now: org.medianexus.music.net.Song, previewDrawn: Boolean, previewEntry: String?): org.medianexus.music.net.Song? =
-    if (!previewDrawn) now.takeIf { it.id.isNotEmpty() }
+    // (A radio station is never one: no heart is drawn for it, and none is read for it.)
+    if (now.radioUrl.isNotEmpty()) null
+    else if (!previewDrawn) now.takeIf { it.id.isNotEmpty() }
     else previewEntry?.let { id -> now.copy(id = id, coverArt = now.coverArt.ifEmpty { id }) }
 
 /** A player surface's clock: position, length and entry. */
