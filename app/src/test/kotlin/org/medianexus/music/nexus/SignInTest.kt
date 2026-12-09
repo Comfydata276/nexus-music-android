@@ -326,6 +326,10 @@ class SignInTest {
         assertEquals("7", parts.account?.account)
         val onDisk = Graph.signInFile(app).readBytes().toString(Charsets.UTF_8)
         assertFalse("the password typed was kept", PASSWORD in onDisk)
+        // Settle the graph's background writers (e.g. PlayLog.open() renaming .plays.log.*.tmp
+        // into plays.log) before walking the folders, so every file finishes into place and no
+        // temporary file disappears between listing and reading.
+        retire(app.graph)
         for (file in app.filesDir.walkTopDown().filter { it.isFile } + app.noBackupFilesDir.walkTopDown().filter { it.isFile }) {
             assertFalse("the password typed is in ${file.name}", PASSWORD in file.readBytes().toString(Charsets.ISO_8859_1))
         }
