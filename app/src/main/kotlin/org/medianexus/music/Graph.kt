@@ -751,12 +751,15 @@ class Graph(
         scope.launch { front.collect { recording.diagnostics.visible(it) } }
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
         // P71: the screen lit or dark changes what paints the followed player: a turn at once.
-        if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) androidx.core.content.ContextCompat.registerReceiver(app,
-            object : android.content.BroadcastReceiver() {
+        if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) {
+            val screen = object : android.content.BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: android.content.Intent) = phoneLink.frontChanged()
-            },
-            android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_ON).apply { addAction(android.content.Intent.ACTION_SCREEN_OFF) },
-            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            }
+            val lit = android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_ON).apply { addAction(android.content.Intent.ACTION_SCREEN_OFF) }
+            // (Protected system broadcasts; on 12 and 12L, without the compat library's permission.)
+            if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(screen, lit, Context.RECEIVER_NOT_EXPORTED)
+            else app.registerReceiver(screen, lit)
+        }
         scope.launch {
             session.state.map { (it as? SessionState.SignedIn)?.account?.key }.distinctUntilChanged()
                 .collect { toasts.accountChanged() }
