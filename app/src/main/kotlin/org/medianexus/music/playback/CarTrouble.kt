@@ -44,5 +44,9 @@ enum class CarTrouble {
                 else -> REFUSED
             }
         }
+
+        /** Whether a car browse failure sends a session message so the car shows a remedy:
+         *  only Android 17's local-network permission prompt (never a network or 5xx failure). */
+        fun sendsSessionErrorOnBrowse(kind: CarTrouble): Boolean = kind == LOCAL_NETWORK
     }
 }

@@ -2958,7 +2958,7 @@ class PlaybackService : MediaLibraryService() {
          *  server's return is wanted, and one starting to browse is as a screen coming to the
          *  front: an out-of-reach server is asked once now, then on the watch's own turn (P73). */
         private fun browsed(browser: MediaSession.ControllerInfo) {
-            if (graph.browsing.asked(browser)) graph.watch.nudge()
+            if (graph.browsing.asked(browser)) graph.watch.nudge() else graph.watch.browseCheck()
         }
 
         fun forgetPermission(controller: MediaSession.ControllerInfo) {
@@ -3274,10 +3274,10 @@ class PlaybackService : MediaLibraryService() {
                         for (who in era.searchedBy.of(again.query)) session.notifySearchResultChanged(who, again.query, found.size, null)
                         LibraryResult.ofItemList(ImmutableList.copyOf(slice(found, page, pageSize).map { carItem(it, era) }), params)
                     } catch (e: ApiError) {
-                        if (CarTree.unreachable(e)) {
+                        if (CarTree.retryable(e, graph.localAccess.blocked.value)) {
                             LibraryResult.ofItemList(ImmutableList.of(CarMedia.item(tryAgain(CarIds.retrySearch(again.query, retriesMade.incrementAndGet())), "")), params)
                         } else {
-                            LibraryResult.ofError(trouble(browser, e))
+                            LibraryResult.ofError(trouble(browser, e, tellSession = false))
                         }
                     }
                 }
@@ -3330,10 +3330,10 @@ class PlaybackService : MediaLibraryService() {
                     // so and offers to try again, not the car's own "Something went wrong".
                     // (Not when the phone isn't allowed to reach it: trying again can't help,
                     // and the error's button opens the app, where it can be allowed.)
-                    if (CarTree.unreachable(e) && !graph.localAccess.blocked.value) {
+                    if (CarTree.retryable(e, graph.localAccess.blocked.value)) {
                         LibraryResult.ofItemList(ImmutableList.of(CarMedia.item(tryAgain(CarIds.retryFolder(parentId, retriesMade.incrementAndGet())), "")), params)
                     } else {
-                        LibraryResult.ofError(trouble(browser, e))
+                        LibraryResult.ofError(trouble(browser, e, tellSession = false))
                     }
                 }
             }
@@ -3346,7 +3346,7 @@ class PlaybackService : MediaLibraryService() {
                 try {
                     fromTree(era) { it.item(node) }?.let { LibraryResult.ofItem(carItem(it, era), null) } ?: LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
                 } catch (e: ApiError) {
-                    LibraryResult.ofError(trouble(browser, e))
+                    LibraryResult.ofError(trouble(browser, e, tellSession = false))
                 }
             }
         }
@@ -3371,7 +3371,7 @@ class PlaybackService : MediaLibraryService() {
                     session.notifySearchResultChanged(browser, query, found.size, params)
                     LibraryResult.ofVoid()
                 } catch (e: ApiError) {
-                    if (CarTree.unreachable(e) && !graph.localAccess.blocked.value) {
+                    if (CarTree.retryable(e, graph.localAccess.blocked.value)) {
                         // Out of reach: the one entry that says so, and tries again when tapped.
                         val retry = listOf(tryAgain(CarIds.retrySearch(query, retriesMade.incrementAndGet())))
                         era.searches.put(query, retry)
@@ -3382,7 +3382,7 @@ class PlaybackService : MediaLibraryService() {
                     // nothing, rather than leave it waiting, and say why.
                     era.searches.put(query, emptyList())
                     session.notifySearchResultChanged(browser, query, 0, params)
-                    LibraryResult.ofError(trouble(browser, e))
+                    LibraryResult.ofError(trouble(browser, e, tellSession = false))
                 } finally {
                     graph.recording.found(search, count)
                 }
@@ -3407,10 +3407,10 @@ class PlaybackService : MediaLibraryService() {
                     }
                     LibraryResult.ofItemList(ImmutableList.copyOf(slice(found, page, pageSize).map { carItem(it, era) }), params)
                 } catch (e: ApiError) {
-                    if (CarTree.unreachable(e) && !graph.localAccess.blocked.value) {
+                    if (CarTree.retryable(e, graph.localAccess.blocked.value)) {
                         LibraryResult.ofItemList(ImmutableList.of(CarMedia.item(tryAgain(CarIds.retrySearch(query, retriesMade.incrementAndGet())), "")), params)
                     } else {
-                        LibraryResult.ofError(trouble(browser, e))
+                        LibraryResult.ofError(trouble(browser, e, tellSession = false))
                     }
                 }
             }
@@ -4011,11 +4011,8 @@ class PlaybackService : MediaLibraryService() {
      * limit only takes effect where the work pauses, and this work doesn't). Given up after a
      * few seconds, as [inTime], whatever the work is doing; it is then left to stop by itself.
      */
-    private suspend fun <T> fromTree(era: Era, work: suspend (CarTree) -> T): T = try {
-        OffMain.within(era.scope, CAR_WAIT_MILLIS) { work(era.tree) }
-    } catch (_: TimeoutCancellationException) {
-        throw ApiError.Network("(It didn't answer in time.)")
-    }
+    private suspend fun <T> fromTree(era: Era, work: suspend (CarTree) -> T): T =
+        OffMain.forCar(era.scope, CAR_WAIT_MILLIS, onTimeout = { graph.watch.check() }) { work(era.tree) }
 
     /** A folder's kept copy turned out to differ from the server's: the car is told to ask
      *  for it again. (Called from wherever the folder was being worked out.) */
@@ -4056,7 +4053,7 @@ class PlaybackService : MediaLibraryService() {
      * screen and every app with a controller can read. Those words are the person's, and
      * are kept for the phone's own screens ([org.medianexus.music.Refusals]).
      */
-    private fun trouble(controller: MediaSession.ControllerInfo, error: ApiError): SessionError {
+    private fun trouble(controller: MediaSession.ControllerInfo, error: ApiError, tellSession: Boolean = true): SessionError {
         val kind = CarTrouble.of(error, graph.localAccess.blocked.value)
         CarRecordWords.quietly { graph.carLog.errorGiven(controller.packageName, CarRecordWords.troubleWords(kind)) }
         if (error is ApiError.Server) graph.refusals.said(error.message.orEmpty())
@@ -4076,8 +4073,9 @@ class PlaybackService : MediaLibraryService() {
             CarTrouble.LOCAL_NETWORK, CarTrouble.SIGN_IN -> SessionError(SessionError.ERROR_IO, message, openAppButton())
             else -> SessionError(SessionError.ERROR_IO, message)
         }
-        // Said on the car's screen too, not only in the list that failed.
-        session.sendError(controller, sessionError)
+        // Said on the car's screen too, not only in the list that failed (for browse failures,
+        // only Android 17's local-network permission remedy sends a session error).
+        if (tellSession || CarTrouble.sendsSessionErrorOnBrowse(kind)) session.sendError(controller, sessionError)
         return sessionError
     }
 

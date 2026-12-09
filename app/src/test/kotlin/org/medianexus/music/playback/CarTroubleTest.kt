@@ -20,4 +20,24 @@ class CarTroubleTest {
         // A server that answered is not "out of reach", allowed to reach the home network or not.
         assertEquals(CarTrouble.REFUSED, CarTrouble.of(ApiError.Server(10, "Required parameter is missing"), blocked = true))
     }
+
+    /** P75r R4: failed car browse shows "Tap to try again" for 5xx (including structured Subsonic
+     *  5xx envelopes), NotSubsonic, and unblocked network errors. Only Android 17's local-network
+     *  permission remedy sends a session error on a browse. */
+    @Test
+    fun retryableAndSessionErrorRulesForCarBrowse() {
+        org.junit.Assert.assertTrue(CarTree.retryable(ApiError.Network("timed out"), blocked = false))
+        org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Network("timed out"), blocked = true))
+        org.junit.Assert.assertTrue(CarTree.retryable(ApiError.NotSubsonic("Check the address (HTTP status 502)."), blocked = false))
+        org.junit.Assert.assertTrue(CarTree.retryable(ApiError.NotSubsonic("Check the address (HTTP status 502)."), blocked = true))
+        org.junit.Assert.assertTrue(CarTree.retryable(ApiError.Server(0, "down", httpStatus = 503), blocked = false))
+        org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Server(40, "Wrong username or password", httpStatus = 503), blocked = false))
+        org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Server(40, "Wrong username or password"), blocked = false))
+        org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Server(70, "not found"), blocked = false))
+
+        org.junit.Assert.assertTrue(CarTrouble.sendsSessionErrorOnBrowse(CarTrouble.LOCAL_NETWORK))
+        for (kind in CarTrouble.entries.filter { it != CarTrouble.LOCAL_NETWORK }) {
+            org.junit.Assert.assertFalse("$kind must not send session error on browse", CarTrouble.sendsSessionErrorOnBrowse(kind))
+        }
+    }
 }

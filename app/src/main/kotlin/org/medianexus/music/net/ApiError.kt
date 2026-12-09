@@ -24,7 +24,7 @@ sealed class ApiError(message: String) : Exception(message) {
     /** The server understood the request and refused it. `serverMessage` is its own words,
      *  or empty when they were withheld because they could give something away (see
      *  `Subsonic.safeServerMessage`). */
-    class Server(val code: Long, val serverMessage: String) : ApiError(
+    class Server(val code: Long, val serverMessage: String, val httpStatus: Int = 200) : ApiError(
         when (code) {
             40L -> "Wrong username or password."
             50L -> "This account isn't allowed to do that."

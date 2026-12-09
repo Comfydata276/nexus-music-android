@@ -10,12 +10,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import org.medianexus.music.Reach
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -473,5 +475,135 @@ class CarColdTest {
         assertEquals("s2", fromThePhone { tree.play(CarNode.Track("s2", ListRef.Album(""), -1)) }!!.songs.single().id)
         // "Shuffle" on the album downloaded whole.
         assertEquals(setOf("t1", "t2"), fromThePhone { tree.shuffled(ListRef.Album("al-2")) }!!.songs.map { it.id }.toSet())
+    }
+
+    // ---- P75r orderings (a, d) & R1/R4 end-to-end with Subsonic + ServerWatch + CarTree --------
+
+    /** P75r ordering (a): 502 on a list call while ping succeeds (one endpoint broken, server
+     *  fine) -> stays online and the folder error is retryable ("Tap to try again"). */
+    @Test
+    fun http502OnListCallWhilePingSucceedsStaysOnlineWithRetryRow() = runBlocking {
+        val server = mockwebserver3.MockWebServer()
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest) = when {
+                request.url.encodedPath.endsWith("/ping") -> mockwebserver3.MockResponse(
+                    code = 200,
+                    headers = okhttp3.Headers.headersOf("Content-Type", "application/json"),
+                    body = """{"subsonic-response":{"status":"ok","serverVersion":"0.55"}}""",
+                )
+                else -> mockwebserver3.MockResponse(
+                    code = 502,
+                    headers = okhttp3.Headers.headersOf("Content-Type", "text/html"),
+                    body = "<html>502 Bad Gateway</html>",
+                )
+            }
+        }
+        val loopback = InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
+        server.start(loopback, 0)
+        val client = org.medianexus.music.net.Http.client("test", dns = { listOf(loopback) })
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        try {
+            val api = org.medianexus.music.net.Subsonic(
+                server.url("").toString().trimEnd('/'),
+                "alice",
+                org.medianexus.music.net.MusicLogin(org.medianexus.music.net.Handed("salt", "tok")),
+                client,
+                org.medianexus.music.net.OfflineSwitch(),
+                kotlinx.coroutines.Dispatchers.IO,
+            )
+            var pings = 0
+            val watch = org.medianexus.music.ServerWatch(
+                scope,
+                ping = {
+                    pings++
+                    api.ping()
+                },
+                cameOnline = {},
+                signInGone = {},
+            )
+            api.onReached = { ok -> watch.reached(ok) }
+
+            val err = try {
+                api.album("al-broken")
+                null
+            } catch (e: org.medianexus.music.net.ApiError) {
+                e
+            }
+            assertTrue("502 HTML must be NotSubsonic", err is org.medianexus.music.net.ApiError.NotSubsonic)
+            assertTrue("502 folder error shows Tap to try again row", CarTree.retryable(err!!, blocked = false))
+            assertFalse("502 must not send a session error", CarTrouble.sendsSessionErrorOnBrowse(CarTrouble.of(err, blocked = false)))
+            kotlinx.coroutines.withTimeout(3_000) {
+                while (pings < 1) kotlinx.coroutines.delay(10)
+            }
+            kotlinx.coroutines.delay(50)
+            assertEquals(1, pings)
+            assertFalse("healthy ping keeps app online", watch.state.value.unreachable)
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            server.close()
+        }
+    }
+
+    /** P75r ordering (d) & R4: 502 (and structured 503) on a car browse flips Home to the offline
+     *  rows when the ping fails too, keeps the error retryable, and sends no session error. */
+    @Test
+    fun http502AndStructured503OnCarBrowseFlipHomeToOfflineRowsWhenPingFailsToo() = runBlocking {
+        for ((code, type, body) in listOf(
+            Triple(502, "text/html", "<html>502 Bad Gateway</html>"),
+            Triple(503, "application/json", """{"subsonic-response":{"status":"failed","error":{"code":0,"message":"down"}}}"""),
+        )) {
+            val server = mockwebserver3.MockWebServer()
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest) = mockwebserver3.MockResponse(
+                    code = code,
+                    headers = okhttp3.Headers.headersOf("Content-Type", type),
+                    body = body,
+                )
+            }
+            val loopback = InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
+            server.start(loopback, 0)
+            val client = org.medianexus.music.net.Http.client("test", dns = { listOf(loopback) })
+            val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+            try {
+                val api = org.medianexus.music.net.Subsonic(
+                    server.url("").toString().trimEnd('/'),
+                    "alice",
+                    org.medianexus.music.net.MusicLogin(org.medianexus.music.net.Handed("salt", "tok")),
+                    client,
+                    org.medianexus.music.net.OfflineSwitch(),
+                    kotlinx.coroutines.Dispatchers.IO,
+                )
+                val watch = org.medianexus.music.ServerWatch(
+                    scope,
+                    ping = { api.ping() },
+                    cameOnline = {},
+                    signInGone = {},
+                    againMillis = 60_000L,
+                )
+                api.onReached = { ok -> watch.reached(ok) }
+
+                val err = try {
+                    api.album("al-down")
+                    null
+                } catch (e: org.medianexus.music.net.ApiError) {
+                    e
+                }
+                assertTrue("HTTP $code must be retryable on car browse", CarTree.retryable(err!!, blocked = false))
+                assertFalse("HTTP $code must not send session error", CarTrouble.sendsSessionErrorOnBrowse(CarTrouble.of(err, blocked = false)))
+                kotlinx.coroutines.withTimeout(3_000) {
+                    watch.state.first { it.unreachable }
+                }
+                offline = watch.state.value.offline
+                unsure = false
+                assertEquals(listOf("Liked songs", "First Light"), atOnce { titles(tree().children(CarNode.Home)) })
+            } finally {
+                scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+                client.dispatcher.executorService.shutdown()
+                client.connectionPool.evictAll()
+                server.close()
+            }
+        }
     }
 }

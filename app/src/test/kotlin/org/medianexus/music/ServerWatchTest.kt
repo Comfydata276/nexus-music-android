@@ -628,4 +628,176 @@ class ServerWatchTest {
             }
         }
     }
+
+    // ---- P75r: R2 (no ping re-entrancy + LocalAccess), R5 (browseCheck), orderings (b, f, g) ----
+
+    /** P75r ordering (b) & R2: a 502 on the ping itself flips out of reach once, asks no second
+     *  ping from its own reach callback, and tells LocalAccess once; recovery tells LocalAccess
+     *  once with no second ping either. */
+    @Test
+    fun http502OnPingMarksOutOfReachOnceWithNoReentrantPingAndTellsLocalAccessOnce() = kotlinx.coroutines.runBlocking {
+        val loopback = java.net.InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
+        val server = mockwebserver3.MockWebServer()
+        server.start(loopback, 0)
+        val client = org.medianexus.music.net.Http.client("test", dns = { listOf(loopback) })
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        try {
+            val api = org.medianexus.music.net.Subsonic(
+                server.url("").toString().trimEnd('/'),
+                "alice",
+                org.medianexus.music.net.MusicLogin(org.medianexus.music.net.Handed("salt", "tok")),
+                client,
+                org.medianexus.music.net.OfflineSwitch(),
+                kotlinx.coroutines.Dispatchers.IO,
+            )
+            val localAccess = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+            val pings = java.util.concurrent.atomic.AtomicInteger()
+            lateinit var watch: ServerWatch
+            watch = ServerWatch(
+                scope,
+                ping = {
+                    pings.incrementAndGet()
+                    api.ping()
+                },
+                cameOnline = {},
+                signInGone = {},
+                againMillis = 60_000L,
+            )
+            // Exact wiring of Graph.reached: LocalAccess first, then watch.reached.
+            api.onReached = { ok ->
+                localAccess += ok
+                watch.reached(ok)
+            }
+
+            server.enqueue(mockwebserver3.MockResponse(code = 502, headers = okhttp3.Headers.headersOf("Content-Type", "text/html"), body = "<html>502</html>"))
+            watch.check()
+            watch.state.first { it.unreachable }
+            kotlinx.coroutines.delay(50)
+            assertEquals("ping 502 must not trigger a re-entrant second ping", 1, pings.get())
+            assertEquals(1, server.requestCount)
+            assertEquals("LocalAccess must be told false once", listOf(false), localAccess.toList())
+
+            // Recovery ping succeeds: LocalAccess told true once, no extra ping.
+            server.enqueue(mockwebserver3.MockResponse(code = 200, headers = okhttp3.Headers.headersOf("Content-Type", "application/json"), body = """{"subsonic-response":{"status":"ok","serverVersion":"0.55"}}"""))
+            watch.nudge()
+            watch.state.first { !it.unreachable }
+            kotlinx.coroutines.delay(50)
+            assertEquals("recovery ping must not trigger a re-entrant extra ping", 2, pings.get())
+            assertEquals(2, server.requestCount)
+            assertEquals(listOf(false, true), localAccess.toList())
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            server.close()
+        }
+    }
+
+    /** P75r R5: while out of reach, browseCheck probes only if the last ping began more than 5 s
+     *  ago, and never probes while online. */
+    @Test
+    fun browseCheckWhileUnreachableProbesOnlyAfterFiveSeconds() = runTest {
+        var pings = 0
+        var fail = true
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = {
+                pings++
+                if (fail) throw ApiError.Network("refused")
+            },
+            cameOnline = {},
+            signInGone = {},
+            againMillis = 60_000L,
+            clock = { testScheduler.currentTime },
+        )
+        // Online: browseCheck does nothing.
+        watch.browseCheck()
+        runCurrent()
+        assertEquals(0, pings)
+
+        // Go out of reach at t=0.
+        watch.check()
+        runCurrent()
+        assertEquals(1, pings)
+        assertTrue(watch.state.value.unreachable)
+
+        // At 3 s and 5.000 s (not > 5 s): no probe.
+        advanceTimeBy(3_000)
+        watch.browseCheck()
+        runCurrent()
+        assertEquals(1, pings)
+
+        advanceTimeBy(2_000)
+        watch.browseCheck()
+        runCurrent()
+        assertEquals(1, pings)
+
+        // At 5.001 s (> 5 s): 5 rapid browses produce exactly 1 ping and bring it online.
+        fail = false
+        advanceTimeBy(1)
+        repeat(5) { watch.browseCheck() }
+        runCurrent()
+        assertEquals(2, pings)
+        assertFalse(watch.state.value.unreachable)
+    }
+
+    /** P75r ordering (f): with the person's own Offline mode on, R1 (reached), R3 (check), and
+     *  R5 (browseCheck) send zero pings. */
+    @Test
+    fun manualOfflineModeNeverChecksFromR1R3OrR5() = runTest {
+        var pings = 0
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = { pings++ },
+            cameOnline = {},
+            signInGone = {},
+            clock = { testScheduler.currentTime },
+        )
+        watch.manual(true)
+        watch.reached(false)
+        watch.reached(true)
+        watch.check()
+        watch.browseCheck()
+        advanceTimeBy(60_000)
+        watch.browseCheck()
+        runCurrent()
+        assertEquals(0, pings)
+        assertTrue(watch.state.value.manual)
+    }
+
+    /** P75r ordering (g): sign-out (reset) while a check asked by R1/R3 is in flight changes
+     *  nothing for the next account (the line's generation fence still holds). */
+    @Test
+    fun signOutWhileR1OrR3CheckIsOutChangesNothingForNextAccount() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var pings = 0
+        var came = 0
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = {
+                if (++pings == 1) {
+                    gate.await()
+                    throw ApiError.Network("account 1 down")
+                }
+            },
+            cameOnline = { came++ },
+            signInGone = {},
+            clock = { testScheduler.currentTime },
+        )
+        // Account 1: R1/R3 triggers a check that stays in flight.
+        watch.reached(false)
+        runCurrent()
+        assertEquals(1, pings)
+        // Sign out and switch to Account 2 (healthy).
+        watch.reset()
+        watch.begin(networkThere = true)
+        runCurrent()
+        assertEquals(2, pings)
+        assertFalse(watch.state.value.unreachable)
+        // Account 1's check completes with failure -> must not knock Account 2 offline.
+        gate.complete(Unit)
+        runCurrent()
+        assertFalse("account 1 failure must not touch account 2", watch.state.value.unreachable)
+        assertEquals(0, came)
+    }
 }

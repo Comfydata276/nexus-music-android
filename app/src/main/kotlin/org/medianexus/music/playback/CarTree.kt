@@ -1467,5 +1467,13 @@ class CarTree(
 
         /** Whether an error means the server couldn't be reached at all. */
         fun unreachable(error: Throwable): Boolean = error is ApiError.Network
+
+        /** Whether a failed car browse shows "Can't reach the server / Tap to try again"
+         *  instead of a browse error: any 5xx / non-Subsonic answer or anything the network did
+         *  (unless the phone's local-network permission is blocking it). */
+        fun retryable(error: Throwable, blocked: Boolean): Boolean =
+            error is ApiError.NotSubsonic ||
+                (error is ApiError.Server && error.httpStatus >= 500 && !error.signInRefused) ||
+                (error is ApiError.Network && !blocked)
     }
 }
