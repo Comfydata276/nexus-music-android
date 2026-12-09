@@ -227,7 +227,7 @@ class Subsonic(
             val error = answer.error as? JsonObject
             val code = (error?.get("code") as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: 0
             val message = (error?.get("message") as? JsonPrimitive)?.takeIf { it.isString }?.content ?: "unknown error"
-            val refused = ApiError.Server(code, safeServerMessage(message))
+            val refused = ApiError.Server(code, safeServerMessage(message), status)
             // "Wrong name or password" (40, and only that: the shared core's rule): that pair is
             // never sent again, and the Nexus server's part is told, once, and renews it.
             if (refused.code == 40L) login.refuse(pair)

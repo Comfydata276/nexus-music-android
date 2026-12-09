@@ -521,4 +521,50 @@ class CarColdTest {
             bad.close()
         }
     }
+
+    /** M3: HTTP 503 carrying a Subsonic failure envelope is retryable on a car folder ("Tap to try
+     *  again"), asks for a check, and flips ServerWatch confirmed offline. */
+    @Test
+    fun structured503OnCarBrowseIsRetryableAndFlipsOffline() = runBlocking {
+        val bad = mockwebserver3.MockWebServer()
+        bad.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest) =
+                mockwebserver3.MockResponse.Builder()
+                    .code(503)
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":0,"message":"maintenance"}}}""")
+                    .build()
+        }
+        bad.start()
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val api = Subsonic(bad.url("/").toString(), "ada", "sesame", org.medianexus.music.net.Http.client("test"))
+            val watch = org.medianexus.music.ServerWatch(
+                testScope,
+                ping = { api.ping(serverCheck = true) },
+                cameOnline = {}, signInGone = {},
+            )
+            api.onReached = { watch.reached(it) }
+            val lib = Library(api, PageCache(folder.newFolder("pages-503"), testScope, Dispatchers.IO))
+            val availability = Availability(catalogue, kept, quality = StreamQuality(kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.store.Settings())), keeping = { true })
+            val state = { DownloadsState(downloaded = catalogue.state.value.songs, collections = catalogue.state.value.collections) }
+            val carTree = CarTree(lib, CarWords(), CarOffline(reach = { watch.state.value }, availability = availability, downloads = state))
+
+            val error = try {
+                carTree.children(CarNode.Album("al-uncached"))
+                null
+            } catch (e: org.medianexus.music.net.ApiError) {
+                e
+            }
+            assertTrue("expected ApiError.Server(503), got $error", error is org.medianexus.music.net.ApiError.Server && error.httpStatus == 503)
+            assertTrue("structured 503 must be retryable on a car folder", CarTree.retryable(error!!, blocked = false))
+            withTimeout(5_000) {
+                while (!watch.state.value.confirmedUnreachable) kotlinx.coroutines.delay(20)
+            }
+            assertTrue(watch.state.value.confirmedOffline)
+        } finally {
+            testScope.cancel()
+            bad.close()
+        }
+    }
 }

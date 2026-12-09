@@ -563,9 +563,10 @@ class SubsonicTest {
         // 502 HTML page on API call.
         answer("<html><body>502 Bad Gateway</body></html>", code = 502, type = "text/html")
         expect<ApiError.NotSubsonic> { api.album("a1") }
-        // 503 with JSON.
+        // 503 with JSON carries httpStatus = 503 and does not count as reached.
         answer("""{"subsonic-response":{"status":"failed","error":{"code":0,"message":"down"}}}""", code = 503)
-        expect<ApiError.Server> { api.album("a1") }
+        val structured503 = expect<ApiError.Server> { api.album("a1") }
+        assertEquals(503, structured503.httpStatus)
         // 200 non-Subsonic JSON.
         answer("""{"message":"not subsonic"}""", code = 200)
         expect<ApiError.NotSubsonic> { api.album("a1") }

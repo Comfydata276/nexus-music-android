@@ -1472,6 +1472,8 @@ class CarTree(
          *  instead of a browse error: any 5xx / non-Subsonic answer or anything the network did
          *  (unless the phone's local-network permission is blocking it). */
         fun retryable(error: Throwable, blocked: Boolean): Boolean =
-            error is ApiError.NotSubsonic || (error is ApiError.Network && !blocked)
+            error is ApiError.NotSubsonic ||
+                (error is ApiError.Server && error.httpStatus >= 500 && !error.signInRefused) ||
+                (error is ApiError.Network && !blocked)
     }
 }
