@@ -68,6 +68,7 @@ class WhereSoundChoicesTest {
         "playerCommandFence", "transportLost", "whenReaderHasRoom", "ingress", "wake", "lineStatus",
         "frontChanged", "carChanged", "displayedMuted", "displayedVolume", "hardwareVolume",
         "queueViewChanged", "target", "clearTrouble", "anotherPlayerForScreen", "appTransportChanged",
+        "likeSettled",
     )
 
     /** `PhoneLink`'s own entries (members at the class's indent that are not private). */
