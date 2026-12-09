@@ -304,13 +304,21 @@ class ServerWatch(
      * nothing.
      */
     private suspend fun boundedAsk(first: Boolean, asked: Long, limit: Long): ApiError? {
+        var givenUp = false
+        var succeeded = false
         val reply = scope.async {
-            try {
+            val result = try {
                 if (first) firstPing() else ping()
                 null
             } catch (e: ApiError) {
                 e
             }
+            val tellLate = result == null && synchronized(lock) {
+                succeeded = true
+                givenUp
+            }
+            if (tellLate) lateYes(asked)
+            result
         }
         val inTime = try {
             withTimeoutOrNull(limit) { reply.join(); true } == true
@@ -320,7 +328,14 @@ class ServerWatch(
             throw e
         }
         if (inTime) return reply.await()
-        scope.launch { if (reply.await() == null) lateYes(asked) }
+        val alreadyYes = synchronized(lock) {
+            givenUp = true
+            succeeded
+        }
+        if (alreadyYes) {
+            lateYes(asked)
+            return null
+        }
         return TOO_SLOW
     }
 

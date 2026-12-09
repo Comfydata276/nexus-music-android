@@ -671,12 +671,10 @@ class CarListStartTest {
     }
 
     /**
-     * P74 4a and R16(c). The first ask out when the car's first request comes, given up at four
-     * seconds (out of reach), and answered at six (a slow first connection). The car is shown
-     * what the phone has of Home meanwhile, and the server's lists **when that late answer
-     * comes**: the watch asks again at once. It used to throw the late answer away and be heard
-     * from only at its own turn, fifteen seconds after giving up (about 18.4 s from the car's
-     * first request).
+     * P74 4a / R16(c), updated for P75 O1. The first ask out when the car's first request comes,
+     * given up at four seconds (out of reach), and answered at six (a slow first connection). The
+     * car is shown what the phone has of Home meanwhile, and the server's lists **when that late
+     * answer comes**, directly with no second ping.
      */
     @Test
     fun theCarsFirstRequestWhileTheFirstAskIsOutAndGivenUpGetsTheServersListsWhenItsLateAnswerComes() {
@@ -684,7 +682,7 @@ class CarListStartTest {
         assertTrue("the first ask was given up meanwhile (out of reach)", wentOutOfReach)
         assertTrue("heard from when the late answer came (at ${server.secondPingAfterMillis} ms), not at the watch's turn: $heardAfter ms",
             heardAfter < server.secondPingAfterMillis + 2_500)
-        assertTrue("asked again once the late answer came: ${pings()} pings", pings() >= 3)
+        assertEquals("online at once from the late answer with no second ping", 2, pings())
     }
 
     /**

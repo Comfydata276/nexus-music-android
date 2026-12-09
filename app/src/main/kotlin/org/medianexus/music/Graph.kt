@@ -197,7 +197,7 @@ class Graph(
      */
     val watch: ServerWatch = ServerWatch(
         scope,
-        ping = { accounts.state.value?.api?.ping(serverCheck = true) },
+        ping = { accounts.state.value?.api?.ping(serverCheck = true)?.also { localAccess.reached(true) } },
         // The first ask after start-up is given a few seconds, not the half minute a request
         // may take: on a link that swallows everything, the car must not wait that long to
         // be shown what is on the phone. (Its answer, if it comes later, is still heard.)

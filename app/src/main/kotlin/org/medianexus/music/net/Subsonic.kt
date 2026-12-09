@@ -188,8 +188,9 @@ class Subsonic(
             }
         }
         val same = kotlin.coroutines.coroutineContext[SameBody]
+        val notify = !serverCheck
         // Read and decoded together, off the caller's thread: an answer can be megabytes.
-        val (status, answer) = send(request, Http.API_TIMEOUT_SECONDS * 1000, notifyReached = false) { response ->
+        val (status, answer) = send(request, Http.API_TIMEOUT_SECONDS * 1000, notifyReached = false, notifyFailed = notify) { response ->
             val reading = Answer<T>()
             reading.date = response.header("Date")
             try {
@@ -206,7 +207,7 @@ class Subsonic(
                 // decoder's message quotes what the server sent; only the place it went
                 // wrong (made of this app's own field names) is passed on.
                 if (reading.inField) {
-                    onReached?.invoke(false)
+                    if (notify) onReached?.invoke(false)
                     throw unexpected(endpoint, field, e)
                 }
                 reading.readable = false
@@ -215,11 +216,11 @@ class Subsonic(
         }
         val badStatus = status >= 500
         if (!badStatus && answer.same) {
-            onReached?.invoke(true)
+            if (notify) onReached?.invoke(true)
             throw SameBody.Same()
         }
         if (!answer.readable || !answer.subsonic) {
-            onReached?.invoke(false)
+            if (notify) onReached?.invoke(false)
             throw ApiError.NotSubsonic("Check the address (HTTP status $status).")
         }
         if ((answer.status as? JsonPrimitive)?.takeIf { it.isString }?.content != "ok") {
@@ -230,14 +231,14 @@ class Subsonic(
             // "Wrong name or password" (40, and only that: the shared core's rule): that pair is
             // never sent again, and the Nexus server's part is told, once, and renews it.
             if (refused.code == 40L) login.refuse(pair)
-            onReached?.invoke(!badStatus)
+            if (notify) onReached?.invoke(!badStatus)
             throw refused
         }
         if (answer.sentNull) {
-            onReached?.invoke(false)
+            if (notify) onReached?.invoke(false)
             throw ApiError.NotSubsonic("Unexpected response from $endpoint (at $).")
         }
-        onReached?.invoke(!badStatus)
+        if (notify) onReached?.invoke(!badStatus)
         return answer
     }
 
@@ -289,20 +290,20 @@ class Subsonic(
 
     /** Sends a request, giving up after `limitMillis` overall (none if null), and returns
      *  what `read` makes of the answer; `read` runs off the caller's thread. */
-    private suspend fun <T> send(request: Request, limitMillis: Long?, notifyReached: Boolean = true, read: (Response) -> T): T {
+    private suspend fun <T> send(request: Request, limitMillis: Long?, notifyReached: Boolean = true, notifyFailed: Boolean = true, read: (Response) -> T): T {
         checkOnline()
         val call = http.newCall(request)
         if (limitMillis != null) call.timeout().timeout(limitMillis, TimeUnit.MILLISECONDS)
         return try {
             call.fetch(io, read).also { if (notifyReached) onReached?.invoke(true) }
         } catch (e: IOException) {
-            throw failed(e)
+            throw failed(e, notifyFailed)
         }
     }
 
     /** A request that failed on its way: said to whoever follows whether the server answers
      *  (a secure connection it turned down means it did), and made the error to throw. */
-    private fun failed(e: IOException): ApiError {
+    private fun failed(e: IOException, notify: Boolean = true): ApiError {
         // Set aside at the send, or refused in the answer: the music server's "wrong name or
         // password", as it would have said it (the core has been told).
         if (e is RefusedLogin) return ApiError.Server(40L, "")
@@ -310,11 +311,11 @@ class Subsonic(
         if (e is NotSentYet) return ApiError.Network("The music server hasn't answered yet.", unsent = true)
         // Inside the house, without the permission: never connected (the screens ask for it).
         if (e is LocalNetworkBlocked) {
-            onReached?.invoke(false)
+            if (notify) onReached?.invoke(false)
             return ApiError.Network("Nexus Music isn't allowed to reach devices on your home network.", unsent = true)
         }
         val answered = answeredOverTls(e)
-        onReached?.invoke(answered)
+        if (notify) onReached?.invoke(answered)
         return ApiError.Network(networkHint(e), answered, unsent = neverLeft(e))
     }
 
