@@ -2958,7 +2958,7 @@ class PlaybackService : MediaLibraryService() {
          *  server's return is wanted, and one starting to browse is as a screen coming to the
          *  front: an out-of-reach server is asked once now, then on the watch's own turn (P73). */
         private fun browsed(browser: MediaSession.ControllerInfo) {
-            if (graph.browsing.asked(browser)) graph.watch.nudge() else graph.watch.browseCheck()
+            if (graph.browsing.asked(browser)) graph.watch.nudge()
         }
 
         fun forgetPermission(controller: MediaSession.ControllerInfo) {
@@ -4011,8 +4011,11 @@ class PlaybackService : MediaLibraryService() {
      * limit only takes effect where the work pauses, and this work doesn't). Given up after a
      * few seconds, as [inTime], whatever the work is doing; it is then left to stop by itself.
      */
-    private suspend fun <T> fromTree(era: Era, work: suspend (CarTree) -> T): T =
-        OffMain.forCar(era.scope, CAR_WAIT_MILLIS, onTimeout = { graph.watch.check() }) { work(era.tree) }
+    private suspend fun <T> fromTree(era: Era, work: suspend (CarTree) -> T): T = try {
+        OffMain.within(era.scope, CAR_WAIT_MILLIS) { work(era.tree) }
+    } catch (_: TimeoutCancellationException) {
+        throw ApiError.Network("(It didn't answer in time.)")
+    }
 
     /** A folder's kept copy turned out to differ from the server's: the car is told to ask
      *  for it again. (Called from wherever the folder was being worked out.) */
@@ -4074,7 +4077,7 @@ class PlaybackService : MediaLibraryService() {
             else -> SessionError(SessionError.ERROR_IO, message)
         }
         // Said on the car's screen too, not only in the list that failed (for browse failures,
-        // only Android 17's local-network permission remedy sends a session error).
+        // only Android 17's local-network permission and sign-in remedies send a session error).
         if (tellSession || CarTrouble.sendsSessionErrorOnBrowse(kind)) session.sendError(controller, sessionError)
         return sessionError
     }

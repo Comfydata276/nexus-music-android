@@ -36,7 +36,8 @@ class CarTroubleTest {
         org.junit.Assert.assertFalse(CarTree.retryable(ApiError.Server(70, "not found"), blocked = false))
 
         org.junit.Assert.assertTrue(CarTrouble.sendsSessionErrorOnBrowse(CarTrouble.LOCAL_NETWORK))
-        for (kind in CarTrouble.entries.filter { it != CarTrouble.LOCAL_NETWORK }) {
+        org.junit.Assert.assertTrue(CarTrouble.sendsSessionErrorOnBrowse(CarTrouble.SIGN_IN))
+        for (kind in CarTrouble.entries.filter { it != CarTrouble.LOCAL_NETWORK && it != CarTrouble.SIGN_IN }) {
             org.junit.Assert.assertFalse("$kind must not send session error on browse", CarTrouble.sendsSessionErrorOnBrowse(kind))
         }
     }

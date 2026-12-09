@@ -853,6 +853,7 @@ class Graph(
                 // (What one account's server said is not the next account's to be shown.)
                 refusals.clear()
                 account?.api?.onReached = ::reached
+                account?.api?.onUnsound = { watch.reached(false) }
                 // Is its server there? With no network, no: from this instant. Otherwise it
                 // is asked at once (see ServerWatch.begin).
                 if (account != null) watch.begin(networkThere = network.state.value.connected)

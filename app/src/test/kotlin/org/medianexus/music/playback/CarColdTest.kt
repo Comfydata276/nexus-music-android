@@ -522,6 +522,7 @@ class CarColdTest {
                 signInGone = {},
             )
             api.onReached = { ok -> watch.reached(ok) }
+            api.onUnsound = { watch.reached(false) }
 
             val err = try {
                 api.album("al-broken")
@@ -583,6 +584,7 @@ class CarColdTest {
                     againMillis = 60_000L,
                 )
                 api.onReached = { ok -> watch.reached(ok) }
+            api.onUnsound = { watch.reached(false) }
 
                 val err = try {
                     api.album("al-down")

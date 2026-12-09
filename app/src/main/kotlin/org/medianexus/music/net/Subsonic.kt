@@ -66,6 +66,11 @@ class Subsonic(
      *  all (false): how the app notices it has come back. Not told about offline mode. */
     @Volatile var onReached: ((Boolean) -> Unit)? = null
 
+    /** Told when an HTTP answer arrived that is not the music server's own (5xx without a
+     *  sign-in refusal, a proxy/captive-portal page, a malformed answer): asks the watch to
+     *  check without changing what [onReached] tells LocalAccess. */
+    @Volatile var onUnsound: (() -> Unit)? = null
+
     /** The same sign-in, under another offline switch. */
     fun sharing(offline: OfflineSwitch): Subsonic = Subsonic(server, username, login, http, offline, io)
 
@@ -184,7 +189,7 @@ class Subsonic(
         }
         val same = kotlin.coroutines.coroutineContext[SameBody]
         // Read and decoded together, off the caller's thread: an answer can be megabytes.
-        val (status, answer) = send(request, Http.API_TIMEOUT_SECONDS * 1000, notifyReached = false) { response ->
+        val (status, answer) = send(request, Http.API_TIMEOUT_SECONDS * 1000) { response ->
             val reading = Answer<T>()
             reading.date = response.header("Date")
             try {
@@ -201,7 +206,7 @@ class Subsonic(
                 // decoder's message quotes what the server sent; only the place it went
                 // wrong (made of this app's own field names) is passed on.
                 if (reading.inField) {
-                    onReached?.invoke(false)
+                    onUnsound?.invoke()
                     throw unexpected(endpoint, field, e)
                 }
                 reading.readable = false
@@ -209,12 +214,9 @@ class Subsonic(
             response.code to reading
         }
         val badStatus = status >= 500
-        if (!badStatus && answer.same) {
-            onReached?.invoke(true)
-            throw SameBody.Same()
-        }
+        if (!badStatus && answer.same) throw SameBody.Same()
         if (!answer.readable || !answer.subsonic) {
-            onReached?.invoke(false)
+            if (status < 400 || badStatus) onUnsound?.invoke()
             throw ApiError.NotSubsonic("Check the address (HTTP status $status).")
         }
         if ((answer.status as? JsonPrimitive)?.takeIf { it.isString }?.content != "ok") {
@@ -225,18 +227,17 @@ class Subsonic(
             // "Wrong name or password" (40, and only that: the shared core's rule): that pair is
             // never sent again, and the Nexus server's part is told, once, and renews it.
             if (refused.code == 40L) login.refuse(pair)
-            onReached?.invoke(!badStatus || refused.signInRefused)
+            if (badStatus && !refused.signInRefused) onUnsound?.invoke()
             throw refused
         }
         if (answer.sentNull) {
-            onReached?.invoke(false)
+            onUnsound?.invoke()
             throw ApiError.NotSubsonic("Unexpected response from $endpoint (at $).")
         }
         if (badStatus) {
-            onReached?.invoke(false)
+            onUnsound?.invoke()
             throw ApiError.NotSubsonic("Check the address (HTTP status $status).")
         }
-        onReached?.invoke(true)
         return answer
     }
 
@@ -288,12 +289,12 @@ class Subsonic(
 
     /** Sends a request, giving up after `limitMillis` overall (none if null), and returns
      *  what `read` makes of the answer; `read` runs off the caller's thread. */
-    private suspend fun <T> send(request: Request, limitMillis: Long?, notifyReached: Boolean = true, read: (Response) -> T): T {
+    private suspend fun <T> send(request: Request, limitMillis: Long?, read: (Response) -> T): T {
         checkOnline()
         val call = http.newCall(request)
         if (limitMillis != null) call.timeout().timeout(limitMillis, TimeUnit.MILLISECONDS)
         return try {
-            call.fetch(io, read).also { if (notifyReached) onReached?.invoke(true) }
+            call.fetch(io, read).also { onReached?.invoke(true) }
         } catch (e: IOException) {
             throw failed(e)
         }
@@ -583,7 +584,7 @@ class Subsonic(
         return try {
             call.fetch(io) {
                 if (!it.isSuccessful) {
-                    if (it.code >= 500) onReached?.invoke(false)
+                    if (it.code >= 500) onUnsound?.invoke()
                     throw ApiError.Network("HTTP status ${it.code}.")
                 }
                 // A page in place of the picture (the server's own error, a proxy's page): not
@@ -591,7 +592,7 @@ class Subsonic(
                 // the send: `MusicLogin.Gate`.)
                 val type = it.body.contentType()
                 if (type != null && (type.type == "text" || "json" in type.subtype || "xml" in type.subtype)) {
-                    onReached?.invoke(false)
+                    onUnsound?.invoke()
                     throw ApiError.NotSubsonic("(No picture was sent.)")
                 }
                 val source = it.body.source()
@@ -727,6 +728,9 @@ internal fun netTrouble(error: IOException): NetTrouble {
     val all = causes(error)
     val lower = all.joinToString(" ") { it.message.orEmpty() }.lowercase()
     fun any(kind: Class<*>) = all.any { kind.isInstance(it) }
+    val dropped = any(java.io.EOFException::class.java) ||
+        "end of stream" in lower || "reset" in lower || "broken pipe" in lower || "eof" in lower || "closed" in lower ||
+        any(java.net.ProtocolException::class.java)
     return when {
         any(InsecureRedirect::class.java) -> NetTrouble.REDIRECT
         // First among the rest: a server whose certificate was turned down was reached, even
@@ -740,11 +744,10 @@ internal fun netTrouble(error: IOException): NetTrouble {
         any(UnknownHostException::class.java) || "dns" in lower || "resolve" in lower || "lookup" in lower -> NetTrouble.NAME_NOT_FOUND
         "refused" in lower -> NetTrouble.REFUSED
         any(SocketTimeoutException::class.java) || "timeout" in lower || "timed out" in lower -> NetTrouble.TIMED_OUT
-        "end of stream" in lower || "reset" in lower || "broken pipe" in lower || "eof" in lower || "closed" in lower ||
-            any(java.net.ProtocolException::class.java) -> NetTrouble.DROPPED
-        any(SSLException::class.java) || "certificate" in lower || "tls" in lower -> NetTrouble.SECURE_CONNECTION
+        "certificate" in lower || ((any(SSLException::class.java) || "tls" in lower) && !dropped) -> NetTrouble.SECURE_CONNECTION
         "permission denied" in lower || "eperm" in lower || "eacces" in lower || "operation not permitted" in lower -> NetTrouble.NOT_ALLOWED
         "unreachable" in lower || "no route to host" in lower || "enetunreach" in lower || "ehostunreach" in lower -> NetTrouble.NO_WAY
+        dropped -> NetTrouble.DROPPED
         any(java.net.ConnectException::class.java) || "failed to connect" in lower -> NetTrouble.NO_CONNECTION
         else -> NetTrouble.OTHER
     }

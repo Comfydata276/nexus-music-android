@@ -528,51 +528,83 @@ class SubsonicTest {
         assertFalse(third.seen == first.seen)
     }
 
-    /** R1: HTTP 5xx, non-Subsonic HTML/JSON, and cover 5xx/HTML do not count as reached. */
+    /** S4: HTTP 5xx, non-Subsonic <400/5xx answers, and cover 5xx/HTML invoke onUnsound while
+     *  onReached stays true on HTTP answers (LocalAccess unchanged from the line). Plain 4xx
+     *  does not invoke onUnsound. */
     @Test
-    fun http5xxAndNotSubsonicDoNotCountAsReached() = runBlocking {
+    fun http5xxAndNotSubsonicSignalUnsoundWithoutChangingOnReached() = runBlocking {
         val reached = mutableListOf<Boolean>()
-        val api = client().also { it.onReached = { ok -> reached += ok } }
+        var unsound = 0
+        val api = client().also {
+            it.onReached = { ok -> reached += ok }
+            it.onUnsound = { unsound++ }
+        }
 
-        // 502 HTML page on API call.
+        // 502 HTML page on API call -> reached true (HTTP answered), unsound 1.
         answer("<html><body>502 Bad Gateway</body></html>", code = 502, type = "text/html")
         expect<ApiError.NotSubsonic> { api.album("a1") }
-        // 503 with structured Subsonic error envelope carries httpStatus = 503 and is not reached.
+        assertEquals(1, unsound)
+        // 503 with structured Subsonic error envelope carries httpStatus = 503 -> unsound 2.
         answer("""{"subsonic-response":{"status":"failed","error":{"code":0,"message":"down"}}}""", code = 503)
         val structured503 = expect<ApiError.Server> { api.album("a1") }
         assertEquals(503, structured503.httpStatus)
-        // 200 non-Subsonic JSON.
+        assertEquals(2, unsound)
+        // 200 non-Subsonic JSON -> unsound 3.
         answer("""{"message":"not subsonic"}""", code = 200)
         expect<ApiError.NotSubsonic> { api.album("a1") }
-        // 500 with status ok.
+        assertEquals(3, unsound)
+        // 500 with status ok -> unsound 4.
         answer("""{"subsonic-response":{"status":"ok"}}""", code = 500)
         expect<ApiError.NotSubsonic> { api.ping() }
-        // Cover 502 and 200 HTML.
+        assertEquals(4, unsound)
+        // Cover 502 and 200 HTML -> unsound 5, 6 (fetchBytes never fires onReached(false)).
         answer("<html>502</html>", code = 502, type = "text/html")
         expect<ApiError.Network> { api.fetchBytes(api.coverUrl("c1", 256), 1024) }
+        assertEquals(5, unsound)
         answer("<html>login</html>", code = 200, type = "text/html")
         expect<ApiError.NotSubsonic> { api.fetchBytes(api.coverUrl("c1", 256), 1024) }
+        assertEquals(6, unsound)
 
-        assertEquals(listOf(false, false, false, false, false, false), reached)
+        // Plain 4xx (404, 429, 401): keeps line's meaning (reached true, NOT unsound).
+        for (code in listOf(404, 429, 401)) {
+            answer("plain $code", code = code, type = "text/plain")
+            expect<ApiError.NotSubsonic> { api.album("a1") }
+        }
+        assertEquals("plain 4xx must not invoke onUnsound", 6, unsound)
 
-        // Normal 200 Subsonic ok still counts as reached.
+        // Normal 200 Subsonic ok: reached true, NOT unsound.
         ok()
         api.ping()
-        assertEquals(true, reached.last())
+        assertEquals(6, unsound)
+        assertTrue("HTTP answers never report onReached(false)", reached.all { it })
+        assertEquals(8, reached.size) // 4 API unsound + 3 plain 4xx + 1 ping ok
     }
 
-    /** R1: TLS reset / closed counts as DROPPED (answered = false), while certificate and TLS
-     *  handshake/protocol errors keep answered = true and the line's words. */
+    /** S6: certificate failures stay SECURE_CONNECTION even with "closed"/"reset" words;
+     *  NOT_ALLOWED and NO_WAY keep precedence over DROPPED; TLS reset/close/EOFException in cause
+     *  chain is DROPPED (answered = false). */
     @Test
-    fun tlsResetOrClosedCountsAsDroppedWhileCertificateErrorsStayAnswered() {
+    fun netTroubleKeepsCertAndPermissionPrecedenceWhileTlsDropsAreDropped() {
+        // 1. TLS reset, close, end-of-stream, and typed EOFException anywhere in cause chain -> DROPPED.
         for (e in listOf(
             javax.net.ssl.SSLException("Read error: ssl=0x1: I/O error during system call, Connection reset by peer"),
             javax.net.ssl.SSLException("Connection closed by peer"),
             javax.net.ssl.SSLException("Unexpected end of stream"),
+            javax.net.ssl.SSLException("I/O error during system call", java.io.EOFException()),
         )) {
             assertEquals(NetTrouble.DROPPED, netTrouble(e))
-            assertFalse("reset/closed must not count as answered: ${e.message}", answeredOverTls(e))
+            assertFalse("TLS drop must not count as answered: ${e.message}", answeredOverTls(e))
             assertEquals("The connection dropped.", networkHint(e))
+        }
+
+        // 2. Certificate failure stays SECURE_CONNECTION even when its message says "closed" or "reset".
+        for (e in listOf(
+            javax.net.ssl.SSLException("Bad certificate: connection closed"),
+            java.io.IOException("certificate reset by peer"),
+        )) {
+            assertEquals(NetTrouble.SECURE_CONNECTION, netTrouble(e))
+            assertTrue("certificate failure must stay answered", answeredOverTls(e))
+            assertEquals("The secure connection failed.", networkHint(e))
         }
         val wrongHost = javax.net.ssl.SSLPeerUnverifiedException("Hostname wrong.example not verified")
         assertEquals(NetTrouble.CERTIFICATE_FOR_ANOTHER, netTrouble(wrongHost))
@@ -588,6 +620,14 @@ class SubsonicTest {
         assertEquals(NetTrouble.SECURE_CONNECTION, netTrouble(proto))
         assertTrue(answeredOverTls(proto))
         assertEquals("The secure connection failed.", networkHint(proto))
+
+        // 3. NOT_ALLOWED and NO_WAY keep precedence over DROPPED even with "closed"/"reset".
+        val denied = java.io.IOException("Permission denied: connection closed")
+        assertEquals(NetTrouble.NOT_ALLOWED, netTrouble(denied))
+        assertFalse(answeredOverTls(denied))
+        val noWay = java.io.IOException("Network is unreachable: connection reset")
+        assertEquals(NetTrouble.NO_WAY, netTrouble(noWay))
+        assertFalse(answeredOverTls(noWay))
     }
 
     /** P75r ordering (e): wrong password (code 40) at cold start, while running, and inside a
@@ -596,12 +636,15 @@ class SubsonicTest {
     fun wrongPasswordAtColdStartRunningAndStructured503KeepsLineAuthHandling() = runBlocking {
         val gateHttp = Http.client("test", dns = { listOf(loopback) })
         try {
-            // 1. Cold start: one request on the wire, refused once, exact words, never flips watch offline.
+            // 1. Cold start: one request on the wire, refused once, exact words, never unsound.
             var refusedCold = 0
+            var unsoundCold = 0
             val reachedCold = mutableListOf<Boolean>()
             val coldLogin = MusicLogin(Handed("salt", "bad")).also { it.onRefused = { refusedCold++ } }
-            val coldApi = Subsonic(server.url("").toString().trimEnd('/'), "alice", coldLogin, gateHttp, OfflineSwitch(), Dispatchers.IO)
-                .also { it.onReached = { ok -> reachedCold += ok } }
+            val coldApi = Subsonic(server.url("").toString().trimEnd('/'), "alice", coldLogin, gateHttp, OfflineSwitch(), Dispatchers.IO).also {
+                it.onReached = { ok -> reachedCold += ok }
+                it.onUnsound = { unsoundCold++ }
+            }
             val beforeCold = server.requestCount
             answer("""{"subsonic-response":{"status":"failed","error":{"code":40,"message":"Wrong username or password"}}}""", code = 200)
             val e1 = expect<ApiError.Server> { coldApi.ping() }
@@ -610,19 +653,21 @@ class SubsonicTest {
             assertTrue(e1.signInRefused)
             assertEquals(1, refusedCold)
             assertEquals(1, server.requestCount - beforeCold)
-            // Second call never leaves the phone (same refused login).
             val e2 = expect<ApiError.Server> { coldApi.album("a1") }
             assertEquals(40L, e2.code)
             assertEquals(1, server.requestCount - beforeCold)
+            assertEquals(0, unsoundCold)
             assertFalse("code 40 must never report unreachable", false in reachedCold)
 
-            // 2. While running, a 503 carrying a Subsonic code-40 envelope keeps the line's auth handling
-            //    (Gate intercepts code 40 on the wire before Subsonic sees the body).
+            // 2. While running, a 503 carrying a Subsonic code-40 envelope keeps the line's auth handling.
             var refusedRun = 0
+            var unsoundRun = 0
             val reachedRun = mutableListOf<Boolean>()
             val runLogin = MusicLogin(Handed("salt", "ok")).also { it.onRefused = { refusedRun++ } }
-            val runApi = Subsonic(server.url("").toString().trimEnd('/'), "alice", runLogin, gateHttp, OfflineSwitch(), Dispatchers.IO)
-                .also { it.onReached = { ok -> reachedRun += ok } }
+            val runApi = Subsonic(server.url("").toString().trimEnd('/'), "alice", runLogin, gateHttp, OfflineSwitch(), Dispatchers.IO).also {
+                it.onReached = { ok -> reachedRun += ok }
+                it.onUnsound = { unsoundRun++ }
+            }
             ok()
             runApi.ping()
             answer("""{"subsonic-response":{"status":"failed","error":{"code":40,"message":"Wrong username or password"}}}""", code = 503)
@@ -631,17 +676,23 @@ class SubsonicTest {
             assertTrue(e3.signInRefused)
             assertEquals("Wrong username or password.", e3.message)
             assertEquals(1, refusedRun)
+            assertEquals(0, unsoundRun)
             assertFalse("503 with auth refusal must not report unreachable", false in reachedRun)
 
             // 3. A 503 carrying another auth-refusal code (41, not intercepted by Gate) reaches
-            //    Subsonic directly, keeps httpStatus = 503 and signInRefused = true, and stays reached.
+            //    Subsonic directly, keeps httpStatus = 503 and signInRefused = true, and is not unsound.
+            var unsound41 = 0
             val reached41 = mutableListOf<Boolean>()
-            val api41 = client().also { it.onReached = { ok -> reached41 += ok } }
+            val api41 = client().also {
+                it.onReached = { ok -> reached41 += ok }
+                it.onUnsound = { unsound41++ }
+            }
             answer("""{"subsonic-response":{"status":"failed","error":{"code":41,"message":"Token auth not supported"}}}""", code = 503)
             val e4 = expect<ApiError.Server> { api41.album("a1") }
             assertEquals(41L, e4.code)
             assertEquals(503, e4.httpStatus)
             assertTrue(e4.signInRefused)
+            assertEquals(0, unsound41)
             assertEquals(listOf(true), reached41)
         } finally {
             closeHttp(gateHttp)
@@ -649,7 +700,7 @@ class SubsonicTest {
     }
 
     /** P75r ordering (h): cover or lyrics answered with 404 or HTML at 200 never sends a working
-     *  app out of reach when the server's ping is healthy. */
+     *  app out of reach when the server's ping is healthy (and plain 404 asks 0 pings). */
     @Test
     fun coverAndLyrics404OrHtml200NeverFlipWorkingAppOffline() = runBlocking {
         val reached = mutableListOf<Boolean>()
@@ -669,11 +720,11 @@ class SubsonicTest {
             reached += ok
             watch.reached(ok)
         }
+        api.onUnsound = { watch.reached(false) }
         try {
-            // 1. Cover 404: does NOT report unreachable, asks 0 pings, stays online.
+            // 1. Cover 404: asks 0 pings, stays online.
             answer("not found", code = 404, type = "text/plain")
             expect<ApiError.Network> { api.fetchBytes(api.coverUrl("c1", 256), 1024) }
-            assertEquals(emptyList<Boolean>(), reached)
             assertEquals(0, pings)
             assertFalse(watch.state.value.unreachable)
 
@@ -682,35 +733,29 @@ class SubsonicTest {
             ok()
             expect<ApiError.NotSubsonic> { api.fetchBytes(api.coverUrl("c1", 256), 1024) }
             kotlinx.coroutines.withTimeout(3_000) {
-                while (pings < 1 || reached.size < 2) kotlinx.coroutines.delay(10)
+                while (pings < 1 || reached.isEmpty()) kotlinx.coroutines.delay(10)
             }
             assertEquals(1, pings)
             assertFalse(watch.state.value.unreachable)
 
-            // 3. Lyrics 404 with Subsonic code 70: counts as reached (0 extra pings), stays online.
+            // 3. Lyrics 404 (Subsonic code 70 AND plain 404): 0 extra pings, stays online.
             answer("""{"subsonic-response":{"status":"failed","error":{"code":70,"message":"not found"}}}""", code = 404)
             expect<ApiError.Server> { api.lyrics("s1") }
+            answer("404 Not Found", code = 404, type = "text/plain")
+            expect<ApiError.NotSubsonic> { api.lyrics("s1") }
             assertEquals(1, pings)
             assertFalse(watch.state.value.unreachable)
 
-            // 4. Lyrics plain 404 and 200 HTML: each asks a ping, healthy ping keeps app online.
-            val beforePlain404 = reached.size
-            answer("404 Not Found", code = 404, type = "text/plain")
-            ok()
-            expect<ApiError.NotSubsonic> { api.lyrics("s1") }
-            kotlinx.coroutines.withTimeout(3_000) {
-                while (pings < 2 || reached.size < beforePlain404 + 2) kotlinx.coroutines.delay(10)
-            }
-            assertFalse(watch.state.value.unreachable)
-
+            // 4. Lyrics 200 HTML: asks 1 ping, healthy ping keeps app online.
             val beforeHtml200 = reached.size
             answer("<html>hello</html>", code = 200, type = "text/html")
             ok()
             expect<ApiError.NotSubsonic> { api.lyrics("s1") }
             kotlinx.coroutines.withTimeout(3_000) {
-                while (pings < 3 || reached.size < beforeHtml200 + 2) kotlinx.coroutines.delay(10)
+                while (pings < 2 || reached.size < beforeHtml200 + 2) kotlinx.coroutines.delay(10)
             }
             assertFalse(watch.state.value.unreachable)
+            assertTrue("HTTP answers never tell LocalAccess false", reached.all { it })
         } finally {
             scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
         }

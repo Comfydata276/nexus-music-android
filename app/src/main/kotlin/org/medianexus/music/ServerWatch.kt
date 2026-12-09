@@ -3,14 +3,12 @@ package org.medianexus.music
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.medianexus.music.net.ApiError
 
@@ -116,11 +114,6 @@ class ServerWatch(
 
     /** When the ask now in flight began (by [clock]). */
     @Volatile private var askedAt = 0L
-    private var hasAsked = false
-
-    /** True on the thread running this watch's own ping, so its Subsonic reach callback still
-     *  reaches LocalAccess without feeding back into this watch as a new check request. */
-    private val inPing = ThreadLocal<Boolean>()
 
     /**
      * Asks, unless an ask is already in flight. `afresh`: something has just happened that
@@ -136,7 +129,6 @@ class ServerWatch(
                 out.cancel()
             }
             askedAt = clock()
-            hasAsked = true
             asking = scope.launch { askOnce(first) }
         }
     }
@@ -213,7 +205,6 @@ class ServerWatch(
      * has gone.
      */
     fun reached(ok: Boolean) {
-        if (inPing.get() == true) return
         if (ok == now.value.unreachable) check()
     }
 
@@ -221,15 +212,6 @@ class ServerWatch(
     fun check() {
         if (now.value.manual) return
         ask()
-    }
-
-    /** A car browse while out of reach: asks for a check if the last ping began more than
-     *  [BROWSE_CHECK_MILLIS] ago. Never probes when manual Offline mode is on. */
-    fun browseCheck() {
-        val go = synchronized(lock) {
-            now.value.unreachable && !now.value.manual && (!hasAsked || clock() - askedAt > BROWSE_CHECK_MILLIS)
-        }
-        if (go) ask(afresh = true)
     }
 
     /** Something now wants to know (the app has come to the front, Play was pressed): if the
@@ -264,7 +246,7 @@ class ServerWatch(
             NOT_ASKED
         } else {
             if (first && firstGivesUpAfter > 0) firstAsk(asked) else try {
-                withContext(inPing.asContextElement(true)) { if (first) firstPing() else ping() }
+                if (first) firstPing() else ping()
                 null
             } catch (e: ApiError) {
                 e
@@ -309,7 +291,7 @@ class ServerWatch(
      * as it stands, so it goes through the one way of asking and the newest answer still wins.
      */
     private suspend fun firstAsk(asked: Long): ApiError? {
-        val reply = scope.async(inPing.asContextElement(true)) {
+        val reply = scope.async {
             try {
                 firstPing()
                 null
@@ -401,10 +383,6 @@ class ServerWatch(
         /** How long an ask may have been out before something wanting an answer now gives
          *  it up for a new one. */
         const val STALE_ASK_MILLIS = 4_000L
-
-        /** Minimum gap since the last ping began before a car browse while out of reach asks
-         *  for another check. */
-        const val BROWSE_CHECK_MILLIS = 5_000L
 
         /**
          * How long to wait before asking again, the server having been out of reach for

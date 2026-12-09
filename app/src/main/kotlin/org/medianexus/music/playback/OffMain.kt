@@ -27,21 +27,6 @@ object OffMain {
             doing.cancel()
         }
     }
-
-    /** As [within], turning a timeout (never a caller disconnect) into [onTimeout] and an
-     *  unreachable network error. */
-    suspend fun <T> forCar(
-        scope: CoroutineScope,
-        limitMs: Long,
-        on: CoroutineDispatcher = Dispatchers.Default,
-        onTimeout: () -> Unit,
-        work: suspend () -> T,
-    ): T = try {
-        within(scope, limitMs, on, work)
-    } catch (_: TimeoutCancellationException) {
-        onTimeout()
-        throw org.medianexus.music.net.ApiError.Network("(It didn't answer in time.)")
-    }
 }
 
 /** What Settings remembers of how the queue plays: shuffle and repeat, and for the list the

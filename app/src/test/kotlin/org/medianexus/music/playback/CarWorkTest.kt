@@ -4,11 +4,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -99,71 +96,5 @@ class CarWorkTest {
         // on a real thread it would be racing a limit that takes no real time to pass.)
         assertEquals("the songs", OffMain.within(scope, limitMs = 5_000, on = StandardTestDispatcher(testScheduler)) { "the songs" })
         scope.cancel()
-    }
-
-    /** P75r ordering (c) & R3: five car folders giving up together at 7 s, plus one more giving
-     *  up while the check is already running, send exactly one ping. */
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    @Test
-    fun fiveCarFoldersGivingUpTogetherAndOneMoreWhileCheckRunsSendsOnePing() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val pingGate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        var pings = 0
-        val watch = org.medianexus.music.ServerWatch(
-            backgroundScope,
-            ping = {
-                pings++
-                pingGate.await()
-            },
-            cameOnline = {},
-            signInGone = {},
-            clock = { testScheduler.currentTime },
-        )
-        val jobs = List(5) {
-            launch(dispatcher) {
-                try {
-                    OffMain.forCar(backgroundScope, limitMs = 7_000, on = dispatcher, onTimeout = { watch.check() }) {
-                        kotlinx.coroutines.delay(60_000)
-                    }
-                    fail("expected timeout")
-                } catch (_: org.medianexus.music.net.ApiError.Network) {
-                }
-            }
-        }
-        advanceTimeBy(7_001)
-        runCurrent()
-        jobs.forEach { it.join() }
-        assertEquals("five simultaneous browse timeouts must coalesce to 1 ping", 1, pings)
-
-        // One more folder gives up while that check is still running -> still 1 ping.
-        try {
-            OffMain.forCar(backgroundScope, limitMs = 7_000, on = dispatcher, onTimeout = { watch.check() }) {
-                kotlinx.coroutines.delay(60_000)
-            }
-            fail("expected timeout")
-        } catch (_: org.medianexus.music.net.ApiError.Network) {
-        }
-        runCurrent()
-        assertEquals("timeout while check is already running must not start a second ping", 1, pings)
-        pingGate.complete(Unit)
-        runCurrent()
-    }
-
-    /** Car disconnect (caller cancellation) while browse wait is pending cancels cleanly with 0 checks. */
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    @Test
-    fun carDisconnectWhileBrowseWaitIsPendingCancelsCleanlyWithNoCheck() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        var checks = 0
-        val caller = launch(dispatcher) {
-            OffMain.forCar(backgroundScope, limitMs = 7_000, on = dispatcher, onTimeout = { checks++ }) {
-                kotlinx.coroutines.delay(60_000)
-            }
-        }
-        advanceTimeBy(2_000)
-        caller.cancel()
-        advanceTimeBy(10_000)
-        runCurrent()
-        assertEquals(0, checks)
     }
 }
