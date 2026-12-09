@@ -1,5 +1,6 @@
 package org.medianexus.music.net
 
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -23,18 +24,37 @@ import org.junit.Test
 
 /** The client against a stand-in server: what it sends, and how it reads what comes back. */
 class SubsonicTest {
+    private val loopback = InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
     private lateinit var server: MockWebServer
-    private val http = OkHttpClient()
+    private lateinit var http: OkHttpClient
+
+    private fun testHttp(): OkHttpClient = OkHttpClient.Builder()
+        // Pin directly to the server's IPv4 loopback address with Happy Eyeballs off, so
+        // dual-stack "localhost" ([127.0.0.1, ::1]) cannot race IPv6 under load, and match the
+        // app's bounded 30 s read/write limits (Http.kt) instead of OkHttp's bare 10 s default.
+        .dns { listOf(loopback) }
+        .fastFallback(false)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private fun closeHttp(client: OkHttpClient) {
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
 
     @Before
     fun start() {
         server = MockWebServer()
-        server.start()
+        server.start(loopback, 0)
+        http = testHttp()
     }
 
     @After
     fun stop() {
         server.close()
+        closeHttp(http)
         // (A login one test's server refused is not another test's.)
         MusicLogin.Gate.forgetForTests()
     }
@@ -390,12 +410,16 @@ class SubsonicTest {
 
     @Test(timeout = 30_000)
     fun aRequestCancelledMidAnswerLetsGoOfItsConnection() {
-        val http = OkHttpClient()
-        val api = Subsonic(server.url("/").toString(), "ada", "sesame", http)
-        slowAnswer("{\"subsonic-response\":{\"status\":\"ok\",\"padding\":\"")
-        cancelsMidBody(http) { api.ping() }
-        slowAnswer(type = "image/jpeg")
-        cancelsMidBody(http) { api.fetchBytes(api.coverUrl("c1", 300), 10_000_000) }
+        val http = testHttp()
+        try {
+            val api = Subsonic(server.url("/").toString(), "ada", "sesame", http)
+            slowAnswer("{\"subsonic-response\":{\"status\":\"ok\",\"padding\":\"")
+            cancelsMidBody(http) { api.ping() }
+            slowAnswer(type = "image/jpeg")
+            cancelsMidBody(http) { api.fetchBytes(api.coverUrl("c1", 300), 10_000_000) }
+        } finally {
+            closeHttp(http)
+        }
     }
 
     /** Nothing private in an error's words: not the host, the token, its salt, or `also`. */

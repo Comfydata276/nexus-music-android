@@ -3,15 +3,7 @@ package org.medianexus.music.playback
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
-import mockwebserver3.Dispatcher
-import mockwebserver3.MockResponse
-import mockwebserver3.MockWebServer
-import mockwebserver3.RecordedRequest
-import mockwebserver3.SocketEffect
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okio.Buffer
-import org.junit.After
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,7 +11,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
-import org.junit.Before
 import org.junit.Test
 
 /**
@@ -29,17 +20,8 @@ import org.junit.Test
  * and a tag before the audio.
  */
 class SongReaderTest {
-    private lateinit var server: MockWebServer
-    /** With no limit of its own on how long the server may take. The stand-in server makes
-     *  each answer in full before it sends any of it (for the hour-long song of one test
-     *  here, 58 MB a time), and OkHttp's ten seconds for an answer to begin were ten seconds
-     *  of a machine that may be busy with something else: nothing here is about how long
-     *  that takes. */
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(java.time.Duration.ZERO).readTimeout(java.time.Duration.ZERO).writeTimeout(java.time.Duration.ZERO).build()
-
     /** Only so that a read which will never end fails its test and does not hang the build. */
-    @get:org.junit.Rule val notForEver: org.junit.rules.Timeout = org.junit.rules.Timeout.seconds(600)
+    @get:org.junit.Rule val notForEver: org.junit.rules.Timeout = org.junit.rules.Timeout.seconds(30)
     private val asked = CopyOnWriteArrayList<String>()
 
     // ---- The stand-in server ------------------------------------------------------------------
@@ -97,48 +79,6 @@ class SongReaderTest {
     /** The file as it is on the server: any bytes will do. */
     private val original = ByteArray(300_000) { (it * 31 + it / 251).toByte() }
 
-    @Before
-    fun start() {
-        server = MockWebServer()
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                val url = request.url
-                val range = request.headers["Range"]
-                asked += url.query.orEmpty() + (range?.let { " [$it]" } ?: "")
-                val from = range?.removePrefix("bytes=")?.substringBefore('-')?.toLongOrNull() ?: 0
-                if (url.queryParameter("format") == "raw") {
-                    val body = Buffer().write(original, from.toInt(), original.size - from.toInt())
-                    return MockResponse.Builder().code(if (range != null) 206 else 200).setHeader("Accept-Ranges", "bytes").body(body).build()
-                }
-                val rate = givenKbps.takeIf { it > 0 } ?: url.queryParameter("maxBitRate")!!.toInt()
-                val offset = url.queryParameter("timeOffset")?.toInt() ?: 0
-                // A stream that drops every time sends a little and no more, so only that much
-                // is made: made whole, an hour-long song was 58 MB (and several copies of it)
-                // for every answer, and on a busy machine whose test JVM ran out of heap the
-                // stand-in's own thread died making it, left the socket open, and the read,
-                // which has no limit of its own here, waited out the test's ten minutes.
-                var bytes = conversion(rate, if (sendsTheFile) 0 else offset, upTo = if (alwaysDrops) A_LITTLE else Int.MAX_VALUE)
-                if ((offset == 0 && warm) || sendsTheFile) {
-                    val body = Buffer().write(bytes, from.toInt(), bytes.size - from.toInt())
-                    return MockResponse.Builder().code(if (range != null) 206 else 200).setHeader("Accept-Ranges", "bytes").body(body).build()
-                }
-                // Fresh: from its own start whatever range was asked for, in chunks, with no
-                // length.
-                if (endsAfter >= 0) bytes = bytes.copyOf(minOf(endsAfter, bytes.size.toLong()).toInt())
-                val response = MockResponse.Builder().setHeader("Accept-Ranges", "none")
-                if ((offset == 0 && drops) || alwaysDrops) {
-                    // Some of it is sent, and the line goes dead.
-                    return response.chunkedBody(Buffer().write(bytes), 8_192).onResponseBody(SocketEffect.CloseSocket()).build()
-                }
-                return response.chunkedBody(Buffer().write(bytes), 8_192).build()
-            }
-        }
-        server.start()
-    }
-
-    @After
-    fun stop() = server.close()
-
     // ---- The stand-in for Media3's data sources -------------------------------------------------
 
     /** The kept songs: what the cache data source does, in a map. It keeps what goes by,
@@ -152,24 +92,46 @@ class SongReaderTest {
          *  was asked for: read only to be thrown away. */
         var discarded = 0L
 
+        private fun bytesSource(bytes: ByteArray, from: Int, failAt: Int = -1, honoured: Boolean = true): ByteSource {
+            var at = from
+            return object : ByteSource {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (failAt in 0..at) throw IOException("connection closed")
+                    val limit = if (failAt >= 0) minOf(bytes.size, failAt) else bytes.size
+                    if (at >= limit) return -1
+                    val n = minOf(length, limit - at)
+                    bytes.copyInto(buffer, offset, at, at + n)
+                    at += n
+                    if (!honoured && n > 0) discarded += n
+                    return n
+                }
+                override fun close() {}
+            }
+        }
+
         override fun server(url: String, position: Long): Opened {
-            val request = Request.Builder().url(url)
-            if (position > 0) request.header("Range", "bytes=$position-")
-            val response = http.newCall(request.build()).execute()
-            // A server that ignores the range answers from the song's start. Nothing is read
-            // here to make up for that (the real data source is kept from doing so too: see
-            // RangedAnswerTest); whatever the reader then reads of it was read for nothing.
-            val honoured = position == 0L || response.code == 206
-            val stream = response.body.byteStream()
-            return Opened(
-                object : ByteSource {
-                    override fun read(buffer: ByteArray, offset: Int, length: Int) = stream.read(buffer, offset, length).also { if (!honoured && it > 0) discarded += it }
-                    override fun close() = response.close()
-                },
-                response.header("Content-Length")?.toLongOrNull() ?: -1,
-                response.header("Accept-Ranges") == "bytes",
-                honoured,
-            )
+            val parsed = url.toHttpUrl()
+            val range = if (position > 0) "bytes=$position-" else null
+            asked += parsed.query.orEmpty() + (range?.let { " [$it]" } ?: "")
+            val from = position.toInt()
+            if (parsed.queryParameter("format") == "raw") {
+                return Opened(bytesSource(original, from), (original.size - from).toLong(), ranged = true, honoured = true)
+            }
+            val rate = givenKbps.takeIf { it > 0 } ?: parsed.queryParameter("maxBitRate")!!.toInt()
+            val offset = parsed.queryParameter("timeOffset")?.toInt() ?: 0
+            // A stream that drops every time sends a little and no more, so only that much
+            // is made (not 58 MB for an hour-long song).
+            var bytes = conversion(rate, if (sendsTheFile) 0 else offset, upTo = if (alwaysDrops) A_LITTLE else Int.MAX_VALUE)
+            if ((offset == 0 && warm) || sendsTheFile) {
+                return Opened(bytesSource(bytes, from), (bytes.size - from).toLong(), ranged = true, honoured = true)
+            }
+            // Fresh: from its own start whatever range was asked for, with no length. Nothing is
+            // read here to make up for an ignored range (the real data source is kept from doing
+            // so too: see RangedAnswerTest); whatever the reader reads of it was read for nothing.
+            if (endsAfter >= 0) bytes = bytes.copyOf(minOf(endsAfter, bytes.size.toLong()).toInt())
+            val honoured = position == 0L
+            val failAt = if ((offset == 0 && drops) || alwaysDrops) minOf(A_LITTLE, bytes.size) else -1
+            return Opened(bytesSource(bytes, 0, failAt = failAt, honoured = honoured), -1, ranged = false, honoured = honoured)
         }
 
         override fun kept(url: String, key: String, position: Long): Opened? {
@@ -258,9 +220,9 @@ class SongReaderTest {
     /** A song converted to MP3 at `kbps` (as asked; the server may give another rate). */
     private fun converted(kbps: Int = 128, catalogueSeconds: Int = seconds, fileKbps: Int = 0) = SongWhere(
         StreamForm(kbps, "mp3"), "song:s1:$kbps", leastBytes(catalogueSeconds, kbps, fileKbps),
-    ) { offset -> server.url("/rest/stream?id=s1&format=mp3&maxBitRate=$kbps" + if (offset > 0) "&timeOffset=$offset" else "").toString() }
+    ) { offset -> "http://stand-in.test/rest/stream?id=s1&format=mp3&maxBitRate=$kbps" + if (offset > 0) "&timeOffset=$offset" else "" }
 
-    private fun asItIs() = SongWhere(StreamForm(0, "flac"), "song:s1:0") { server.url("/rest/stream?id=s1&format=raw").toString() }
+    private fun asItIs() = SongWhere(StreamForm(0, "flac"), "song:s1:0") { "http://stand-in.test/rest/stream?id=s1&format=raw" }
 
     /** Reads up to `most` bytes (all of it by default) from where the reader is. */
     private fun SongReader.take(most: Int = Int.MAX_VALUE): ByteArray {
