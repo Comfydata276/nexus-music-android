@@ -101,7 +101,7 @@ branch="$(git symbolic-ref --quiet --short HEAD)" || fail "This checkout isn't o
 commit="$(git rev-parse HEAD)"
 
 # The command chooses the one-host setting and the updater stays on. Refuse property overrides.
-for property in nexusOneHost nexusUpdater nexusChannel versionName versionCode; do
+for property in nexusOneHost nexusUpdater nexusChannel nexusMinifiedDebug versionName versionCode; do
   if git show "$commit:gradle.properties" 2>/dev/null | grep -q "^[[:space:]]*$property[[:space:]]*="; then
     fail "gradle.properties sets $property; a beta is built with this script's own. Remove it."
   fi

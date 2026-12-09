@@ -131,6 +131,19 @@ android {
             // an update signed with the key the installed app was signed with.
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
+        // The walk kit's car record build (K1): -PnexusMinifiedDebug=true gives the debug type
+        // the release's R8 renaming and shrinking and takes its debuggable flag off, so the
+        // car record is read as a release writes it, while the debug sources (the rig's car
+        // stand-in) are kept. Only the debug type changes: the release type, and so every
+        // published build, is the same with or without it.
+        if (providers.gradleProperty("nexusMinifiedDebug").orNull == "true") {
+            debug {
+                isMinifyEnabled = true
+                isShrinkResources = true
+                isDebuggable = false
+                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            }
+        }
     }
 
     compileOptions {
