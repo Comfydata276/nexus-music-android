@@ -309,7 +309,7 @@ struct Input {
     events: Vec<HostEvent>,
     /// One-host mode (P71): the app on screen, its screen lit as well (`presenting`), the
     /// playback service in Android's foreground, and Android refusing the card since the last
-    /// turn. Absent: today's cadence, and no card decided.
+    /// turn. Absent: no card decided. (The turn's own pace does not read them.)
     #[serde(default)]
     follow: Option<FollowSeen>,
 }

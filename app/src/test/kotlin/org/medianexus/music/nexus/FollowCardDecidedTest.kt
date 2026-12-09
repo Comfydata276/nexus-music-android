@@ -85,13 +85,16 @@ class FollowCardDecidedTest {
         assertEquals(JsonPrimitive(false), decided.last()["hold"])
         turn()
         assertEquals("the same decision is not noted again", 1, decided.size)
-        // The screen goes dark: nothing paints, and no hold may begin.
+        // The screen goes dark: nothing paints, and no hold may begin. Only "may begin" changed,
+        // so Diagnostics is not written again (it would be at every screen edge).
         facts = facts.copy(visible = false, interactive = false)
         turn()
         assertEquals(buildJsonObject { put("visible", false); put("presenting", false); put("service_foreground", false); put("card_failed", false) },
             inputs.last()["follow"])
-        assertEquals(2, decided.size)
-        assertEquals(JsonPrimitive(false), decided.last()["may_begin"])
+        assertEquals(1, decided.size)
+        facts = facts.copy(visible = true, interactive = true)
+        turn()
+        assertEquals(1, decided.size)
         // On screen with the screen dark (shown when locked) is not presenting either.
         assertFalse(FollowFacts(visible = true, interactive = false, serviceForeground = true).presenting)
     }
@@ -103,14 +106,16 @@ class FollowCardDecidedTest {
             put("line", "reconnecting"); put("ends_at_ms", 121_000); put("ended", null as String?)
         }
         assertEquals(
-            "Follower card (decided, not shown): face host, held, controls off, line reconnecting, ends 2 minutes after the line went down",
+            "Follower card (decided, not shown): face host, held, line reconnecting, ends 2 minutes after the line went down",
             FollowFacts.note(card),
         )
         val ended = buildJsonObject {
             put("face", "own"); put("hold", false); put("may_begin", true); put("controls", false)
             put("line", null as String?); put("ends_at_ms", null as Long?); put("ended", "car")
         }
-        assertEquals("Follower card (decided, not shown): face own, not held, may begin, controls off, ended: car", FollowFacts.note(ended))
+        assertEquals("Follower card (decided, not shown): face own, not held, ended: car", FollowFacts.note(ended))
+        // A change of "may begin" or the controls alone is the same kinds: not noted again.
+        assertEquals(FollowFacts.kinds(ended), FollowFacts.kinds(JsonObject(ended + ("may_begin" to JsonPrimitive(false)) + ("controls" to JsonPrimitive(true)))))
     }
 
     @Test

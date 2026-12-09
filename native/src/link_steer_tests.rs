@@ -4446,8 +4446,9 @@ fn a_host_announcement_while_holding_dark_is_a_turn_at_once_with_its_look() {
     assert_ne!(out.next_ms, Some(10_250));
 }
 
-/// R5: a press made with nothing painting, on a view 20 s old, is not sent on that view: core
-/// reads a Full after the press first, and the Next goes once it has come.
+/// R5: a press made with nothing painting, on a view 20 s old (a phone frozen behind and back),
+/// is not sent on that view: core reads a Full after the press first, and the Next goes once it
+/// has come.
 #[test]
 fn a_press_with_nothing_painting_waits_for_a_full_read_after_it() {
     let (mut rig, painted) = followed_playing();
@@ -4471,8 +4472,9 @@ fn a_press_with_nothing_painting_waits_for_a_full_read_after_it() {
     assert_eq!(nexts([&sent]), 1, "{:?}", sent.effects);
 }
 
-/// R1/R2: the card is in the snapshot in one-host mode only, and the line down's two minutes
-/// are a wake of the turn's own.
+/// R1/R2 + B1 2-minute wake: the card is in the snapshot in one-host mode only; while a hold
+/// stands with the line down and no other wake due, next_ms wakes the turn right at ends_at_ms
+/// (2 minutes) and stops waking once the hold ends.
 #[test]
 fn the_follower_card_is_decided_each_turn_and_the_line_downs_two_minutes_wake_the_turn() {
     let (mut rig, _) = followed_playing();
@@ -4488,9 +4490,16 @@ fn the_follower_card_is_decided_each_turn_and_the_line_downs_two_minutes_wake_th
     let card = &down.snapshot["card"];
     assert_eq!((&card["hold"], &card["line"], &card["ends_at_ms"], &card["controls"]),
         (&json!(true), &json!("reconnecting"), &json!(121_000), &json!(false)), "{card}");
-    assert!(down.next_ms.is_some_and(|at| at <= 121_000), "{:?}", down.next_ms);
+    // Past core's 10 s HELD_MS: no core deadline or look is due, yet next_ms wakes at 121_000.
+    let quiet = rig.turn(15_000, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(quiet.snapshot["card"]["hold"], json!(true));
+    assert_eq!(quiet.next_ms, Some(121_000), "2-minute wake stands alone while holding");
+    let before = rig.turn(120_999, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(before.snapshot["card"]["hold"], json!(true));
+    assert_eq!(before.next_ms, Some(121_000));
     let over = rig.turn(121_000, Event::Tick, stopped(), &no_command, &|| None);
     assert_eq!((&over.snapshot["card"]["hold"], &over.snapshot["card"]["ended"]), (&json!(false), &json!("line_down")));
+    assert_eq!(over.next_ms, None, "no wake once hold ended");
 
     let (mut steer, _, _) = steered_den(facts(1, "playing", "al-north"));
     steer.follow = painting(true);
