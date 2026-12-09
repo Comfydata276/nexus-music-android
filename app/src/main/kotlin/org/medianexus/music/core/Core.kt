@@ -926,6 +926,8 @@ object Core {
         val offline: Boolean = false, val number: Long = 0, val liked: Boolean? = null, val key: String = "",
         val moment: String = "", val seen: OwnSeen = OwnSeen(), val ticket: Long = 0,
         val old: List<String> = emptyList(), val new: List<String> = emptyList(), val first: Int = 0, val places: List<Int> = emptyList(),
+        val ids: List<String> = emptyList(), val all: Boolean = false, val pending: List<String> = emptyList(),
+        @kotlinx.serialization.SerialName("list_wanted") val listWanted: Boolean = false,
     )
 
     @Serializable
@@ -934,7 +936,7 @@ object Core {
     @Serializable
     internal data class OwnOut(
         val read: OwnRead? = null, val take: OwnRead? = null, val at: Long? = null, val ticket: Long? = null,
-        val yes: Boolean = false, val places: List<Int> = emptyList(),
+        val yes: Boolean = false, val places: List<Int> = emptyList(), val songs: List<String> = emptyList(),
     )
 
     /** An account's `BarHeart` and `Lists` begin, under the number handed back. */

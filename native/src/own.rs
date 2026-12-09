@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::jbyteArray;
-use nexus_core::likes::BarHeart;
+use nexus_core::likes::{BULK_HINT_PACE_MS, BarHeart, HintWork, LikeInbox};
+use nexus_core::link::message::LikeHint;
 use nexus_core::own_lists::{self, Lists, Moment, Seen, Ticket};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,8 @@ use crate::call;
 struct Own {
     bar: BarHeart,
     lists: Lists,
+    inbox: LikeInbox,
+    like_list_at: Option<u64>,
     /// Core's tickets (opaque) by the number Kotlin was given.
     tickets: HashMap<u64, Ticket>,
     next_ticket: u64,
@@ -103,26 +106,29 @@ struct OwnIn {
     new: Vec<String>,
     first: usize,
     places: Vec<usize>,
+    ids: Vec<String>, all: bool, pending: Vec<String>, list_wanted: bool,
 }
 
 #[derive(Serialize, Default)]
 struct OwnOut {
-    /// `bar_look`: the reading to ask now.
+    /// `bar_look`, `like_drain`: the bar reading to ask now.
     #[serde(skip_serializing_if = "Option::is_none")]
     read: Option<Read>,
     /// `bar_answered`: the song and its like to take.
     #[serde(skip_serializing_if = "Option::is_none")]
     take: Option<Read>,
-    /// `bar_next`, `list_next`: when to look again; `kept_place`: the new top row.
+    /// `bar_next`, `list_next`, `like_drain`: when to look again; `kept_place`: the new top row.
     #[serde(skip_serializing_if = "Option::is_none")]
     at: Option<u64>,
-    /// `list_ask`: the ask made now.
+    /// `list_ask`, `like_drain`: the ask made now.
     #[serde(skip_serializing_if = "Option::is_none")]
     ticket: Option<u64>,
     /// `list_answered`, `list_gone`, `list_failed`, `list_owed`.
     yes: bool,
     /// `carry`: the chosen rows' places in the new list.
     places: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    songs: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -139,6 +145,7 @@ fn moment(name: &str) -> Result<Moment, String> {
         "tick" => Moment::Tick,
         "forced" => Moment::Forced,
         "changed" => Moment::Changed,
+        "playing" => Moment::Playing,
         other => return Err(format!("No moment {other}.")),
     })
 }
@@ -168,6 +175,7 @@ fn ask(given: &OwnIn) -> Result<OwnOut, String> {
         }
         "bar_answered" => {
             out.take = own.bar.answered(given.now, given.number, given.liked).map(|(id, liked)| Read { number: given.number, id, liked });
+            own.inbox.bar_done();
         }
         "bar_next" => out.at = own.bar.next_ms(given.now, given.shown, given.offline),
         "list_ask" => {
@@ -182,11 +190,13 @@ fn ask(given: &OwnIn) -> Result<OwnOut, String> {
             if let Some(ticket) = own.tickets.remove(&given.ticket) {
                 out.yes = own.lists.answered(&given.key, ticket);
             }
+            if given.key == "liked" { own.inbox.list_done(); }
         }
         "list_failed" => {
             if let Some(ticket) = own.tickets.remove(&given.ticket) {
                 out.yes = own.lists.failed(&given.key, ticket, given.now);
             }
+            if given.key == "liked" { own.inbox.list_done(); }
         }
         "list_gone" => {
             if let Some(ticket) = own.tickets.remove(&given.ticket) {
@@ -199,8 +209,42 @@ fn ask(given: &OwnIn) -> Result<OwnOut, String> {
             own.lists.offline(given.offline);
             if given.offline {
                 own.tickets.clear();
+                own.inbox.forget();
+                own.like_list_at = None;
             }
         }
+        "like_hint" => {
+            let hint = if given.all { LikeHint::All } else { LikeHint::Songs(given.ids.clone()) };
+            own.inbox.receive(hint, given.shown, given.offline, &|id| given.pending.iter().any(|p| p == id));
+        }
+        "like_drain" => {
+            let work = own.inbox.drain(given.now, given.shown, given.offline, own.lists.reading("liked", given.now),
+                given.list_wanted, own.bar.reading(given.now), given.song.as_deref(), &|id| given.pending.iter().any(|p| p == id));
+            for item in work {
+                match item {
+                    HintWork::ReadSong(id) => out.songs.push(id),
+                    HintWork::ReadList => {
+                        let m = if seen.on_screen { Moment::Changed } else { Moment::Playing };
+                        if let Some(ticket) = own.lists.ask("liked", m, given.now, seen) {
+                            own.next_ticket += 1; own.tickets.insert(own.next_ticket, ticket);
+                            own.lists.started("liked", ticket, given.now); own.like_list_at = Some(given.now);
+                            out.ticket = Some(own.next_ticket);
+                        } else { own.inbox.list_done(); }
+                    }
+                    HintWork::ReadBar => {
+                        own.bar.wake();
+                        out.read = own.bar.look(given.now, given.song.as_deref(), given.shown, given.offline)
+                            .map(|ask| Read { number: ask.number, id: ask.id, liked: false });
+                        if out.read.is_none() { own.inbox.bar_done(); }
+                    }
+                }
+            }
+            if given.shown && !given.offline && own.inbox.has_owed() {
+                out.at = own.like_list_at.map(|t| t.saturating_add(BULK_HINT_PACE_MS)).filter(|&due| due > given.now);
+            }
+        }
+        "like_song_done" => own.inbox.song_done(&given.key, given.shown && !given.offline && !given.pending.iter().any(|p| p == &given.key)),
+        "like_line_lost" => own.inbox.clear_pending(),
         other => return Err(format!("No call {other}.")),
     }
     Ok(out)
@@ -279,5 +323,68 @@ mod tests {
         assert_eq!(at, Some(2));
         let places = run(0, "carry", |g| { g.old = old.clone(); g.new = new.clone(); g.places = vec![1, 2, 3] }).places;
         assert_eq!(places, vec![2, 3]);
+    }
+
+    #[test]
+    fn p84_like_hint_bulk_trailing_refresh_cap_pending_and_clears_on_offline_signout_and_behind() {
+        let own = open();
+        // Ordering (e): `all` 3 times inside 5 s -> 1 read immediately, then 1 trailing read after 5 s gate, none after.
+        run(own, "like_hint", |g| { g.all = true; g.shown = true });
+        let d1 = run(own, "like_drain", |g| { g.now = 1_000; g.shown = true; g.list_wanted = true; g.seen = front() });
+        let t1 = d1.ticket.expect("first bulk Liked read starts");
+        assert!(d1.at.is_none());
+        for at in [1_500, 2_000, 2_500] {
+            run(own, "like_hint", |g| { g.all = true; g.shown = true });
+            let d = run(own, "like_drain", |g| { g.now = at; g.shown = true; g.list_wanted = true; g.seen = front() });
+            assert!(d.ticket.is_none(), "no second read while first out/inside gate");
+            assert_eq!(d.at, Some(1_000 + BULK_HINT_PACE_MS));
+        }
+        assert!(run(own, "list_answered", |g| { g.key = "liked".into(); g.ticket = t1 }).yes);
+        let before_gate = run(own, "like_drain", |g| { g.now = 5_999; g.shown = true; g.list_wanted = true; g.seen = front() });
+        assert!(before_gate.ticket.is_none());
+        assert_eq!(before_gate.at, Some(6_000));
+        let trailing = run(own, "like_drain", |g| { g.now = 6_000; g.shown = true; g.list_wanted = true; g.seen = front() });
+        let t2 = trailing.ticket.expect("exactly one trailing bulk read after 5 s gate");
+        assert!(run(own, "list_answered", |g| { g.key = "liked".into(); g.ticket = t2 }).yes);
+        let after = run(own, "like_drain", |g| { g.now = 12_000; g.shown = true; g.list_wanted = true; g.seen = front() });
+        assert!(after.ticket.is_none() && after.at.is_none(), "no further read after trailing refresh");
+
+        // Ordering (b): hint arrives, app goes behind before read starts -> nothing started, no wake timer.
+        run(own, "like_hint", |g| { g.ids = vec!["s1".into()]; g.shown = true });
+        let hidden = run(own, "like_drain", |g| { g.now = 13_000; g.shown = false; g.list_wanted = true; g.seen = front() });
+        assert!(hidden.songs.is_empty() && hidden.ticket.is_none() && hidden.read.is_none() && hidden.at.is_none());
+        let back = run(own, "like_drain", |g| { g.now = 14_000; g.shown = true; g.list_wanted = true; g.seen = front() });
+        assert!(back.songs.is_empty(), "cleared when app went behind, not replayed on return");
+
+        // Ordering (d) + P5 cap of 2: pending song ignored; 3 songs start at most 2 at once.
+        run(own, "like_hint", |g| { g.ids = vec!["p1".into(), "s1".into(), "s2".into(), "s3".into()]; g.shown = true; g.pending = vec!["p1".into()] });
+        let batch1 = run(own, "like_drain", |g| { g.now = 15_000; g.shown = true; g.list_wanted = true; g.seen = front(); g.pending = vec!["p1".into()] });
+        assert_eq!(batch1.songs, vec!["s1", "s2"]);
+        run(own, "like_song_done", |g| { g.key = "s1".into(); g.shown = true });
+        let batch2 = run(own, "like_drain", |g| { g.now = 15_100; g.shown = true; g.list_wanted = true; g.seen = front() });
+        assert_eq!(batch2.songs, vec!["s3"]);
+        run(own, "like_song_done", |g| { g.key = "s2".into(); g.shown = true });
+        run(own, "like_song_done", |g| { g.key = "s3".into(); g.shown = true });
+
+        // Ordering (f): Offline clears owed mark and rejects in-flight read; line_lost clears owed mark; close rejects in-flight read.
+        run(own, "like_hint", |g| { g.all = true; g.shown = true });
+        let t3 = run(own, "like_drain", |g| { g.now = 20_000; g.shown = true; g.list_wanted = true; g.seen = front() }).ticket.unwrap();
+        run(own, "like_hint", |g| { g.all = true; g.shown = true });
+        run(own, "offline", |g| g.offline = true);
+        assert!(!run(own, "list_answered", |g| { g.key = "liked".into(); g.ticket = t3 }).yes, "in-flight read rejected after Offline");
+        let after_off = run(own, "like_drain", |g| { g.now = 26_000; g.shown = true; g.list_wanted = true; g.seen = front() });
+        assert!(after_off.ticket.is_none() && after_off.at.is_none(), "owed mark cleared by Offline");
+
+        run(own, "like_hint", |g| { g.all = true; g.shown = true });
+        let t4 = run(own, "like_drain", |g| { g.now = 30_000; g.shown = true; g.list_wanted = true; g.seen = front() }).ticket.unwrap();
+        run(own, "like_hint", |g| { g.all = true; g.shown = true });
+        run(own, "like_line_lost", |_| {});
+        assert!(run(own, "list_answered", |g| { g.key = "liked".into(); g.ticket = t4 }).yes);
+        let after_loss = run(own, "like_drain", |g| { g.now = 36_000; g.shown = true; g.list_wanted = true; g.seen = front() });
+        assert!(after_loss.ticket.is_none() && after_loss.at.is_none(), "owed mark cleared by line loss");
+
+        let t5 = run(own, "list_ask", |g| { g.now = 40_000; g.key = "liked".into(); g.moment = "opened".into(); g.seen = front() }).ticket.unwrap();
+        close(own);
+        assert!(!run(own, "list_answered", |g| { g.key = "liked".into(); g.ticket = t5 }).yes, "closed account takes nothing");
     }
 }
