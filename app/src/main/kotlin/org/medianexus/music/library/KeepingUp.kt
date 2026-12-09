@@ -47,9 +47,13 @@ class KeepingUp(
     private val likedSpec: PageSpec<*>? = null,
     /** Bounded worker pool for hint-started reads so playback/steering workers stay free (P5). */
     private val hintIo: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
+    /** Additional foreground check for hints (resumed and screen interactive). */
+    private val hintActive: () -> Boolean = { true },
 ) {
     private val own = Core.ownOpen()
     @Volatile private var closed = false
+    private val hintLock = Any()
+    private var hintListAfterNanos = Long.MIN_VALUE
 
     /** The id of the song whose heart Now Playing and the mini player draw; null when none is
      *  drawn or its id is not known yet. */
@@ -71,6 +75,8 @@ class KeepingUp(
     /** Closed, or its account's work cancelled: nothing more is asked or looked at. */
     private val over: Boolean get() = closed || !scope.isActive
 
+    private fun hintShown(): Boolean = front.value && hintActive()
+
     private fun ask(given: Core.OwnIn): Core.OwnOut =
         if (closed) Core.OwnOut() else Core.own(given)
 
@@ -78,12 +84,15 @@ class KeepingUp(
     fun start() {
         scope.launch {
             var wasOffline = offline.value
-            combine(song, front, offline) { _, _, off -> off }.collect { off ->
+            var wasFront = front.value
+            combine(song, front, offline) { _, f, off -> f to off }.collect { (f, off) ->
                 // Offline mode switched on: no answer to a look asked before now is taken.
-                if (off && !wasOffline) ask(Core.OwnIn(own = own, call = "offline", offline = true))
+                if (off && !wasOffline) synchronized(hintLock) { ask(Core.OwnIn(own = own, call = "offline", offline = true)) }
+                if (!f && wasFront) synchronized(hintLock) { if (!hintShown()) ask(Core.OwnIn(own = own, call = "like_line_lost")) }
                 wasOffline = off
+                wasFront = f
                 wake.trySend(Unit)
-                hintWake.trySend(Unit)
+                if (f && !off) hintWake.trySend(Unit)
             }
         }
         scope.launch {
@@ -98,15 +107,19 @@ class KeepingUp(
         scope.launch {
             while (isActive) {
                 val now = clock()
-                val onLiked = "liked" in onScreen
-                val out = ask(Core.OwnIn(
-                    own = own, call = "like_drain", now = now, song = song.value, shown = front.value, offline = offline.value,
-                    seen = Core.OwnSeen(onScreen = onLiked, windowShown = front.value, offline = offline.value),
-                    pending = likes.pendingSongIds(), listWanted = likedSpec != null && (onLiked || likes.known.value),
-                ))
-                for (id in out.songs) readHintSong(id)
-                out.ticket?.let { ticket -> likedSpec?.let { spec -> readListTicket(spec, ticket, hintIo) } }
-                out.read?.let(::readHeart)
+                val (out, listAfter) = synchronized(hintLock) {
+                    val shown = hintShown()
+                    val off = offline.value
+                    val onLiked = "liked" in onScreen
+                    ask(Core.OwnIn(
+                        own = own, call = "like_drain", now = now, song = song.value, shown = shown, offline = off,
+                        seen = Core.OwnSeen(onScreen = onLiked, windowShown = shown, offline = off),
+                        pending = likes.pendingSongIds(), listWanted = likedSpec != null && (onLiked || likes.known.value),
+                    )) to hintListAfterNanos
+                }
+                for (id in out.songs) readHintSong(id, out.number)
+                out.ticket?.let { ticket -> likedSpec?.let { spec -> readListTicket(spec, ticket, hintIo, fromHint = true, afterNanos = listAfter) } }
+                out.read?.let { readHeart(it, fromHint = true) }
                 val at = out.at
                 withTimeoutOrNull(if (at == null) Long.MAX_VALUE else (at - now).coerceAtLeast(1)) { hintWake.receive() }
             }
@@ -114,63 +127,106 @@ class KeepingUp(
     }
 
     fun likeHintReceived(ids: List<String>?, all: Boolean) {
-        if (over) return
-        ask(Core.OwnIn(own = own, call = "like_hint", ids = ids.orEmpty(), all = all, shown = front.value, offline = offline.value, pending = likes.pendingSongIds()))
-        hintWake.trySend(Unit)
+        val wakeHint = synchronized(hintLock) {
+            if (over) return
+            val shown = hintShown()
+            val off = offline.value
+            val owed = ask(Core.OwnIn(own = own, call = "like_hint", ids = ids.orEmpty(), all = all, shown = shown, offline = off, pending = likes.pendingSongIds())).yes
+            if (owed) hintListAfterNanos = maxOf(hintListAfterNanos, System.nanoTime())
+            owed
+        }
+        if (wakeHint) hintWake.trySend(Unit)
     }
 
     fun likeLineLost() {
-        if (over) return
-        ask(Core.OwnIn(own = own, call = "like_line_lost"))
-        hintWake.trySend(Unit)
-    }
-
-    private fun readHintSong(id: String) {
-        val askedAt = wall()
-        scope.launch(hintIo) {
-            val result = try { readSong(id) to true } catch (e: ApiError.Server) { if (e.code == 70L) Song(id = id) to false else null } catch (_: ApiError) { null }
-            if (!over && !offline.value && result != null) likes.heardSong(result.first, result.second && result.first.starred != null, askedAt)
-            ask(Core.OwnIn(own = own, call = "like_song_done", key = id, shown = front.value, offline = offline.value, pending = likes.pendingSongIds()))
-            hintWake.trySend(Unit)
+        synchronized(hintLock) {
+            if (over) return
+            ask(Core.OwnIn(own = own, call = "like_line_lost"))
         }
     }
 
-    private fun readListTicket(spec: PageSpec<*>, ticket: Long, context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext) =
-        scope.launch(context) {
-            var told = false
-            val answered = {
-                told = true
+    private fun readHintSong(id: String, epoch: Long) {
+        scope.launch(hintIo) {
+            var settled = false
+            try {
+                if (over || offline.value || !hintShown()) return@launch
+                val askedAt = wall()
+                val result = try { readSong(id) to true } catch (e: ApiError.Server) { if (e.code == 70L) Song(id = id) to false else null } catch (_: ApiError) { null }
+                val take = synchronized(hintLock) {
+                    settled = true
+                    ask(Core.OwnIn(own = own, call = "like_song_done", key = id, number = epoch, shown = hintShown(), offline = offline.value, pending = likes.pendingSongIds())).yes
+                }
+                if (take && !over && !offline.value && result != null) {
+                    likes.heardSong(result.first, result.second && result.first.starred != null, askedAt)
+                }
+            } finally {
+                if (!settled) synchronized(hintLock) {
+                    ask(Core.OwnIn(own = own, call = "like_song_done", key = id, number = epoch, shown = hintShown(), offline = offline.value, pending = likes.pendingSongIds()))
+                }
+                hintWake.trySend(Unit)
+            }
+        }
+    }
+
+    private fun readListTicket(
+        spec: PageSpec<*>,
+        ticket: Long,
+        context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+        fromHint: Boolean = false,
+        afterNanos: Long = Long.MIN_VALUE,
+    ) = scope.launch(context) {
+        var settled = false
+        val answered = {
+            settled = true
+            synchronized(hintLock) {
                 if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true))
                 ask(Core.OwnIn(own = own, call = "list_answered", key = spec.key, ticket = ticket)).yes
             }
-            try {
-                pages.freshChange(spec, answered, sameBody = !spec.key.startsWith("playlist:"))
-                if (!told) answered()
-            } catch (_: ApiError) {
-                ask(Core.OwnIn(own = own, call = "list_failed", key = spec.key, ticket = ticket, now = clock()))
-            } finally {
-                listsSettled.update { it + 1 }
-                if (spec.key == "liked") hintWake.trySend(Unit)
-            }
         }
-
-    private fun readHeart(read: Core.OwnRead) {
-        val askedAt = wall()
-        scope.launch {
-            val found = try {
-                readSong(read.id)
-            } catch (_: ApiError) {
-                null
+        try {
+            if (fromHint && (over || offline.value || !hintShown())) return@launch
+            pages.freshChange(spec, answered, sameBody = !spec.key.startsWith("playlist:"), afterNanos = afterNanos)
+            if (!settled) answered()
+        } catch (_: ApiError) {
+            settled = true
+            synchronized(hintLock) {
+                ask(Core.OwnIn(own = own, call = "list_failed", key = spec.key, ticket = ticket, now = clock()))
             }
-            // How things stand as the answer comes (Offline mode switched on meanwhile, another
-            // song shown), then the answer: core says whether it counts.
-            val now = clock()
-            ask(Core.OwnIn(own = own, call = "bar_look", now = now, song = song.value, shown = front.value, offline = offline.value)).read?.let(::readHeart)
-            val take = ask(Core.OwnIn(own = own, call = "bar_answered", now = now, number = read.number, liked = found?.let { it.starred != null })).take
-            if (take != null && found != null) likes.heardSong(found, take.liked, askedAt)
-            heartsRead.update { it + 1 }
-            wake.trySend(Unit)
-            hintWake.trySend(Unit)
+        } finally {
+            if (!settled) synchronized(hintLock) {
+                ask(Core.OwnIn(own = own, call = "list_skipped", key = spec.key, ticket = ticket, now = clock()))
+            }
+            listsSettled.update { it + 1 }
+            if (spec.key == "liked") hintWake.trySend(Unit)
+        }
+    }
+
+    private fun readHeart(read: Core.OwnRead, fromHint: Boolean = false) {
+        scope.launch {
+            var settled = false
+            try {
+                if (fromHint && (over || offline.value || !hintShown())) return@launch
+                val askedAt = wall()
+                val found = try {
+                    readSong(read.id)
+                } catch (_: ApiError) {
+                    null
+                }
+                // How things stand as the answer comes (Offline mode switched on meanwhile, another
+                // song shown), then the answer: core says whether it counts.
+                val now = clock()
+                ask(Core.OwnIn(own = own, call = "bar_look", now = now, song = song.value, shown = front.value, offline = offline.value)).read?.let(::readHeart)
+                settled = true
+                val take = ask(Core.OwnIn(own = own, call = "bar_answered", now = now, number = read.number, liked = found?.let { it.starred != null })).take
+                if (take != null && found != null) likes.heardSong(found, take.liked, askedAt)
+                heartsRead.update { it + 1 }
+            } finally {
+                if (fromHint && !settled) synchronized(hintLock) {
+                    ask(Core.OwnIn(own = own, call = "bar_skipped", now = clock(), song = song.value, number = read.number, offline = offline.value))
+                }
+                wake.trySend(Unit)
+                hintWake.trySend(Unit)
+            }
         }
     }
 

@@ -937,6 +937,7 @@ object Core {
     internal data class OwnOut(
         val read: OwnRead? = null, val take: OwnRead? = null, val at: Long? = null, val ticket: Long? = null,
         val yes: Boolean = false, val places: List<Int> = emptyList(), val songs: List<String> = emptyList(),
+        val number: Long = 0,
     )
 
     /** An account's `BarHeart` and `Lists` begin, under the number handed back. */

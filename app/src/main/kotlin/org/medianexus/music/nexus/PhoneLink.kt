@@ -512,6 +512,7 @@ internal class PhoneLink(
         }
         fadeDepartedView()
         drained()
+        onLikeLineLost()
         if (oneHost) wakeIngress()
     }
 
@@ -1000,7 +1001,7 @@ internal class PhoneLink(
     /** P84: a song like or unlike made on this phone was confirmed by the music server. */
     fun likeSettled(id: String) {
         val current = door ?: return
-        if (ready()) enqueue(Turn(effect("like_settled") { put("id", id) }, door = current))
+        if (wanted()) enqueue(Turn(effect("like_settled") { put("id", id) }, door = current))
     }
 
     /** Connect's "Stop steering": a choice about where sound should be (rule D), then the
@@ -1209,9 +1210,13 @@ internal class PhoneLink(
             if (effect["plays_here"] == JsonPrimitive(true) && "say" !in effect) started = true
             effect.obj("send")?.let(door.send)
             effect.obj("like_hint")?.let { hint ->
-                val all = hint["all"] == JsonPrimitive(true)
-                val ids = (hint["ids"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                onLikeHint(ids, all)
+                val hintLine = effect.obj("line")
+                val live = hintLine != null && synchronized(playerApply) { authority?.line == hintLine }
+                if (live) {
+                    val all = hint["all"] == JsonPrimitive(true)
+                    val ids = (hint["ids"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                    onLikeHint(ids, all)
+                }
             }
             if (turn.appTransport && "app_transport" in effect) transportResult = effect
             effect.obj("host_report")?.let { report ->

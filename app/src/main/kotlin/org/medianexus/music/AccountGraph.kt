@@ -81,6 +81,8 @@ class AccountWiring(
     val recap: org.medianexus.music.nexus.ActionRecorder = org.medianexus.music.nexus.ActionRecorder.NONE,
     /** P84: called only after the music server confirms a song like or unlike made here. */
     val onLikeSettled: (String) -> Unit = {},
+    /** P84b: additional resumed+interactive check for peer like hints. */
+    val hintActive: () -> Boolean = { true },
 ) {
     internal var sharing: SharingWiring? = null
 }
@@ -221,6 +223,7 @@ class AccountGraph(
         pages, likes, readSong = { api.song(it) },
         offline = reach.map { it.offline }.stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, reach.value.offline),
         scope = scope, likedSpec = library.liked(), hintIo = io.limitedParallelism(2),
+        hintActive = wiring?.hintActive ?: { true },
     )
 
     /** A like takes effect once the server has it or it is held on the phone for sending; a

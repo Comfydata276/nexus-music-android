@@ -242,12 +242,17 @@ class PageCache(
      *  asked when this joins a request already out. `sameBody` (P76 F4, a page looked at again
      *  and again): an answer byte for byte the one that made the page as it stands is not
      *  decoded, kept again, drawn again or written to disk; it is only heard ([heard]). */
-    internal suspend fun <T> freshChange(spec: PageSpec<T>, take: () -> Boolean = { true }, sameBody: Boolean = false): PageChange<T> {
+    internal suspend fun <T> freshChange(
+        spec: PageSpec<T>,
+        take: () -> Boolean = { true },
+        sameBody: Boolean = false,
+        afterNanos: Long = Long.MIN_VALUE,
+    ): PageChange<T> {
         val key = spec.key
         val shared = synchronized(state) {
             val slot = slotFor(key)
             inFlight[key]?.takeIf {
-                it.version == slot.version && it.beganAtNanos > slot.refreshAfterNanos
+                it.version == slot.version && it.beganAtNanos > slot.refreshAfterNanos && it.beganAtNanos > afterNanos
             } ?: run {
                 // Take the page's turn at admission. A request that predates an edit or a
                 // later wish can neither be joined nor publish over the new request.

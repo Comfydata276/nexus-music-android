@@ -60,7 +60,7 @@ class LikeHintsTest {
 
     private class Rig(val keeping: KeepingUp, val likes: Likes, val pages: PageCache, val sends: Channel<Pair<String, CompletableDeferred<Unit>>>)
 
-    private suspend fun rig(): Rig {
+    private suspend fun rig(hintActive: () -> Boolean = { true }): Rig {
         val pages = PageCache(folder.newFolder(), scope, Dispatchers.IO, clock = { wall })
         val sends = Channel<Pair<String, CompletableDeferred<Unit>>>(Channel.UNLIMITED)
         val likes = Likes(pages, likedSpec, { _: StarTarget, id: String, liked: Boolean, _: Song?, _: org.medianexus.music.nexus.ActionPress? ->
@@ -80,6 +80,7 @@ class LikeHintsTest {
             },
             offline = offline, scope = scope, clock = { mono }, wall = { wall },
             likedSpec = likedSpec, hintIo = Dispatchers.IO.limitedParallelism(2),
+            hintActive = hintActive,
         )
         keeping.start()
         return Rig(keeping, likes, pages, sends)
@@ -311,5 +312,175 @@ class LikeHintsTest {
         failNext = false
         val ok = held.submit(Pending.Star("song", "s-ok", true, at = 3L))
         assertEquals(HeldChanges.Outcome.TAKEN, ok)
+    }
+
+    @Test
+    fun p84bFrontTransitionAtInstantOfHintNeverDropsShownHint() = runBlocking {
+        // Forces the exact P84b race: keeping.start() runs like_drain on Dispatchers.IO while front=false;
+        // caller flips front=true and delivers a hint immediately on the next line, repeated 50 times.
+        repeat(50) { i ->
+            val rig = rig()
+            rig.keeping.front.value = true
+            rig.keeping.likeHintReceived(listOf("a"), all = false)
+            val (id, ans) = withTimeout(5_000) { songAsks.receive() }
+            assertEquals("iteration $i", "a", id)
+            ans.complete(a.copy(starred = "2026-12-10"))
+            withTimeout(5_000) { rig.likes.liked.first { "a" in it } }
+            rig.keeping.close()
+        }
+    }
+
+    @Test
+    fun p84bForegroundRecheckedAtRequestStartAndReleasesSlot() = runBlocking {
+        var interactive = false
+        val rig = rig(hintActive = { interactive })
+        rig.keeping.front.value = true
+        // Screen locked (interactive=false): hint is rejected immediately and never starts a read.
+        rig.keeping.likeHintReceived(listOf("a"), all = false)
+        kotlinx.coroutines.delay(100)
+        assertTrue("screen-off hint must not start getSong", songAsks.tryReceive().isFailure)
+        // Screen unlocks -> subsequent hint runs immediately (no leaked slot).
+        interactive = true
+        rig.keeping.likeHintReceived(listOf("a"), all = false)
+        val (id, ans) = nextSongAsk()
+        assertEquals("a", id)
+        ans.complete(a.copy(starred = "2026-12-10"))
+        withTimeout(never) { rig.likes.liked.first { "a" in it } }
+        rig.keeping.close()
+    }
+
+    @Test
+    fun p84bOfflineOnAndOffAroundHintsKeepsSlotsAndFencesStaleAnswer() = runBlocking {
+        val rig = rig()
+        rig.keeping.front.value = true
+        rig.keeping.likeHintReceived(listOf("a", "b"), all = false)
+        val (id1, ans1) = nextSongAsk()
+        val (id2, ans2) = nextSongAsk()
+        assertEquals(setOf("a", "b"), setOf(id1, id2))
+        // Toggle Offline ON and back OFF while both requests are still in flight.
+        offline.value = true
+        kotlinx.coroutines.delay(60)
+        offline.value = false
+        kotlinx.coroutines.delay(60)
+        // New hint for c arrives: must wait because the two pre-Offline calls still occupy capacity.
+        rig.keeping.likeHintReceived(listOf("c"), all = false)
+        kotlinx.coroutines.delay(100)
+        assertTrue("3rd read must wait while pre-Offline calls are still in flight", songAsks.tryReceive().isFailure)
+        // Stale pre-Offline answers finish: must NOT paint likes, and must free slots for c.
+        ans1.complete(a.copy(starred = "2026-12-10"))
+        ans2.complete(b.copy(starred = "2026-12-10"))
+        val (id3, ans3) = nextSongAsk()
+        assertEquals("c", id3)
+        assertFalse("stale pre-Offline answer for a must not paint", rig.likes.isLiked("a"))
+        assertFalse("stale pre-Offline answer for b must not paint", rig.likes.isLiked("b"))
+        ans3.complete(c.copy(starred = "2026-12-10"))
+        withTimeout(never) { rig.likes.liked.first { it == setOf("c") } }
+        rig.keeping.close()
+    }
+
+    @Test
+    fun p84bTwoHintsForOneSongDuringOneReadAndBulkDuringSingles() = runBlocking {
+        val rig = rig()
+        rig.keeping.front.value = true
+        // Like hint starts read #1; while out, unlike hint arrives for the same song.
+        rig.keeping.likeHintReceived(listOf("a"), all = false)
+        val (id1, ans1) = nextSongAsk()
+        assertEquals("a", id1)
+        rig.keeping.likeHintReceived(listOf("a"), all = false)
+        wall = 2_000
+        ans1.complete(a.copy(starred = "2026-12-10"))
+        withTimeout(never) { rig.likes.liked.first { "a" in it } }
+        // Follow-up read #2 runs automatically and reflects the unlike.
+        val (id2, ans2) = nextSongAsk()
+        assertEquals("a", id2)
+        wall = 3_000
+        ans2.complete(a.copy(starred = null))
+        withTimeout(never) { rig.likes.liked.first { "a" !in it } }
+
+        // Bulk "all" hint arriving during an in-flight single hint triggers a bulk Liked read.
+        rig.keeping.likeHintReceived(listOf("b"), all = false)
+        val (id3, ans3) = nextSongAsk()
+        assertEquals("b", id3)
+        val before = listsAsked.get()
+        rig.keeping.likeHintReceived(null, all = true)
+        withTimeout(never) { while (listsAsked.get() < before + 1) kotlinx.coroutines.delay(10) }
+        wall = 4_000
+        listAnswers.send(Found(songs = listOf(b.copy(starred = "1"), c.copy(starred = "2"))))
+        ans3.complete(b.copy(starred = "1"))
+        withTimeout(never) { rig.likes.liked.first { it == setOf("b", "c") } }
+        rig.keeping.close()
+    }
+
+    @Test
+    fun p84bOlderLikedListDoesNotHideAlreadyListedSongProtectedByNewerHint() = runBlocking {
+        val rig = rig()
+        rig.keeping.front.value = true
+        // Song a is already in Liked songs (listed).
+        wall = 1_000
+        rig.likes.heard(Found(songs = listOf(a.copy(starred = "1"))), askedAt = 1_000)
+        assertEquals(listOf("a"), rig.likes.songsOf(Found(songs = listOf(a.copy(starred = "1"))))?.map { it.id })
+        // Newer per-song hint confirms a is still liked (at wall=2000) before an older list (askedAt=1500) without a arrives.
+        wall = 2_000
+        rig.likes.heardSong(a.copy(starred = "2"), liked = true, askedAt = 2_000)
+        val olderList = Found(songs = emptyList())
+        rig.likes.heard(olderList, askedAt = 1_500)
+        assertTrue("heart stays liked", rig.likes.isLiked("a"))
+        assertEquals("row stays visible on Liked songs", listOf("a"), rig.likes.songsOf(olderList)?.map { it.id })
+        // A newer whole-list answer (askedAt=3000) without a supersedes it and drops the saved row.
+        val newerList = Found(songs = emptyList())
+        rig.likes.heard(newerList, askedAt = 3_000)
+        assertFalse("newer list unlikes a", rig.likes.isLiked("a"))
+        assertEquals("saved row dropped", emptyList<String>(), rig.likes.songsOf(newerList)?.map { it.id })
+        rig.keeping.close()
+    }
+
+    @Test
+    fun p84bBulkHintDoesNotJoinOlderInFlightPageCacheFetch() = runBlocking {
+        val rig = rig()
+        rig.keeping.front.value = true
+        val before = listsAsked.get()
+        // An older PageCache fetch for Liked (outside Rust Lists) starts before the hint.
+        val olderFetch = scope.launch { rig.pages.fresh(likedSpec) }
+        withTimeout(never) { while (listsAsked.get() < before + 1) kotlinx.coroutines.delay(10) }
+        // Bulk hint arrives while olderFetch is still waiting on the server.
+        rig.keeping.likeHintReceived(null, all = true)
+        withTimeout(never) { while (listsAsked.get() < before + 2) kotlinx.coroutines.delay(10) }
+        assertEquals("bulk hint started a fresh fetch instead of joining older one", before + 2, listsAsked.get())
+        // Answer older fetch (empty) and newer hint fetch (has song a).
+        listAnswers.send(Found(songs = emptyList()))
+        listAnswers.send(Found(songs = listOf(a.copy(starred = "1"))))
+        withTimeout(never) { rig.likes.liked.first { it == setOf("a") } }
+        olderFetch.join()
+        rig.keeping.close()
+    }
+
+    @Test
+    fun p84bLinkDropClearsOwedWorkAndAccountSwitchIsolatesInFlightHint() = runBlocking {
+        val rig1 = rig()
+        rig1.keeping.front.value = true
+        val before = listsAsked.get()
+        rig1.keeping.likeHintReceived(null, all = true)
+        withTimeout(never) { while (listsAsked.get() < before + 1) kotlinx.coroutines.delay(10) }
+        // Second bulk hint owes a trailing read, then link drops before first answer returns.
+        rig1.keeping.likeHintReceived(null, all = true)
+        rig1.keeping.likeLineLost()
+        listAnswers.send(Found(songs = listOf(a.copy(starred = "1"))))
+        withTimeout(never) { rig1.likes.liked.first { it == setOf("a") } }
+        mono += 6_000
+        kotlinx.coroutines.delay(100)
+        assertEquals("owed trailing refresh cleared on link drop", before + 1, listsAsked.get())
+
+        // Account switch while rig1 has a song hint in flight: late answer on rig1 never touches rig2.
+        rig1.keeping.likeHintReceived(listOf("b"), all = false)
+        val (id, ans) = nextSongAsk()
+        assertEquals("b", id)
+        rig1.keeping.close()
+        val rig2 = rig()
+        rig2.keeping.front.value = true
+        ans.complete(b.copy(starred = "2026-12-10"))
+        kotlinx.coroutines.delay(100)
+        assertFalse("closed account 1 hint never mutates account 1", rig1.likes.isLiked("b"))
+        assertFalse("closed account 1 hint never mutates account 2", rig2.likes.isLiked("b"))
+        rig2.keeping.close()
     }
 }

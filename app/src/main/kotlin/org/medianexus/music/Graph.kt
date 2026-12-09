@@ -340,6 +340,7 @@ class Graph(
                 cacheDatabase = database,
                 recap = recording.actions(signedIn.account.nexusPerson),
                 onLikeSettled = { id -> if (!settings.value.offline) phoneLink?.likeSettled(id) },
+                hintActive = { resumed.value && interactive() },
             ).also { wiring ->
                 nexus?.let { driver ->
                     wiring.sharing = SharingWiring(driver, recording, queueSaver) {

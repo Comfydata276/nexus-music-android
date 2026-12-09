@@ -212,9 +212,10 @@ class Likes(
             )
             listed = songs
             wholeHeard.value = true
-            // A song with a change still on its way keeps its place at the head: what the
-            // server listed was asked for before that change is settled.
-            justLiked.keys.retainAll { it !in songs || Item(StarTarget.SONG, it) in unsent }
+            // A song with a change still on its way, or a newer per-song reading that outranks
+            // this whole-list answer, keeps its row until a whole-list answer supersedes it.
+            val pending = waiting()
+            justLiked.keys.retainAll { (it !in songs && it in server.songs) || Item(StarTarget.SONG, it) in unsent || Item(StarTarget.SONG, it) in pending }
             publish()
         }
     }
@@ -231,9 +232,13 @@ class Likes(
      *  or one still on its way, wins), and from then it is the newest word on the song: a
      *  reading of Liked songs asked before it does not undo it. */
     fun heardSong(song: Song, liked: Boolean, askedAt: Long) = synchronized(lock) {
-        heardSongsLocked(listOf(song.copy(starred = if (liked) song.starred ?: "" else null)), askedAt)
         val item = Item(StarTarget.SONG, song.id)
-        settledAt[item] = maxOf(settledAt[item] ?: Long.MIN_VALUE, askedAt)
+        if (!outdated(item, askedAt)) {
+            val kept = song.copy(starred = if (liked) song.starred ?: "" else null, queued = false)
+            heardSongsLocked(listOf(kept), askedAt)
+            if (liked) justLiked[song.id] = kept
+            settledAt[item] = maxOf(settledAt[item] ?: Long.MIN_VALUE, askedAt)
+        }
         publish()
     }
 
