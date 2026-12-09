@@ -61,7 +61,7 @@ class LikeHintsTest {
     private class Rig(val keeping: KeepingUp, val likes: Likes, val pages: PageCache, val sends: Channel<Pair<String, CompletableDeferred<Unit>>>)
 
     private suspend fun rig(): Rig {
-        val pages = PageCache(folder.root, scope, Dispatchers.IO, clock = { wall })
+        val pages = PageCache(folder.newFolder(), scope, Dispatchers.IO, clock = { wall })
         val sends = Channel<Pair<String, CompletableDeferred<Unit>>>(Channel.UNLIMITED)
         val likes = Likes(pages, likedSpec, { _: StarTarget, id: String, liked: Boolean, _: Song?, _: org.medianexus.music.nexus.ActionPress? ->
             val done = CompletableDeferred<Unit>()
@@ -177,8 +177,8 @@ class LikeHintsTest {
         val lookJob = scope.launch { rig.keeping.look(likedSpec, "opened") }
         // Let initial opened read complete (listsAsked == 2).
         listAnswers.send(Found())
-        withTimeout(never) { while (listsAsked.get() < 2) kotlinx.coroutines.delay(10) }
-        kotlinx.coroutines.delay(50)
+        withTimeout(never) { while (listsAsked.get() < 2 || !listAnswers.isEmpty) kotlinx.coroutines.delay(10) }
+        kotlinx.coroutines.delay(100)
         val before = listsAsked.get()
 
         mono += 1_000
@@ -226,13 +226,15 @@ class LikeHintsTest {
         val rig2 = rig()
         rig2.keeping.front.value = true
         val before = listsAsked.get()
+        assertEquals(2, before)
         rig2.keeping.likeHintReceived(null, all = true)
         withTimeout(never) { while (listsAsked.get() < before + 1) kotlinx.coroutines.delay(10) }
         rig2.keeping.likeHintReceived(null, all = true) // sets owed mark
         offline.value = true
         kotlinx.coroutines.delay(50)
         listAnswers.send(Found(songs = listOf(b.copy(starred = "1"))))
-        kotlinx.coroutines.delay(100)
+        withTimeout(never) { while (!listAnswers.isEmpty) kotlinx.coroutines.delay(10) }
+        kotlinx.coroutines.delay(150)
         assertFalse("answer arriving after Offline must be refused", rig2.likes.isLiked("b"))
         mono += 6_000
         offline.value = false
