@@ -1014,7 +1014,7 @@ class DownloadsTest {
         assertEquals("The server refused it (HTTP 404).", Catalogue(catalogue.dir).state.value.failed["s1"]?.reason)
         missing = emptySet()
         run { engine.retryFailed() }
-        until("retried") { catalogue.has("s1") }
+        until("retried") { engine.state.value.downloaded.containsKey("s1") && !engine.state.value.busy }
         assertTrue(engine.state.value.failed.isEmpty())
     }
 
@@ -1060,7 +1060,7 @@ class DownloadsTest {
         until("ready") { engine.state.value.settled }
         val first = listOf(song("s1"), song("s2"), song("s3"))
         run { engine.download(first, DownloadedList("playlist:p1", "Mix", songs = first.map { it.id })) }
-        until("three") { engine.state.value.downloaded.size == 3 }
+        until("three") { engine.state.value.downloaded.size == 3 && !engine.state.value.busy }
         // Downloading is no removal.
         assertEquals(emptyList<org.medianexus.music.nexus.RecapAction>(), recap.actions())
         // The person removes one downloaded song and one never downloaded: one removal.
@@ -1082,11 +1082,11 @@ class DownloadsTest {
         until("ready") { engine.state.value.settled }
         val first = listOf(song("s1"), song("s2"))
         run { engine.download(first, DownloadedList("playlist:p1", "Mix", songs = first.map { it.id })) }
-        until("two") { engine.state.value.downloaded.size == 2 }
+        until("two") { engine.state.value.downloaded.size == 2 && !engine.state.value.busy }
         // The playlist gained a song, and its order changed, on the server.
         val now = listOf(song("s3"), song("s2"), song("s1"))
         run { engine.follow(DownloadedList("playlist:p1", "Mix", songs = emptyList()), now) }
-        until("three") { engine.state.value.downloaded.containsKey("s3") }
+        until("three") { engine.state.value.downloaded.containsKey("s3") && !engine.state.value.busy }
         assertEquals(listOf("s3", "s2", "s1"), catalogue.collection("playlist:p1")!!.songs)
         assertEquals(listOf("s3", "s2", "s1"), DownloadedViews.playlist(engine.state.value, "playlist:p1")!!.songs.map { it.id })
         // One of its songs removed by hand: the list is no longer downloaded whole, so the
