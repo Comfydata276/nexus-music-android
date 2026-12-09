@@ -79,6 +79,8 @@ class AccountWiring(
     val cacheDatabase: androidx.media3.database.DatabaseProvider? = null,
     /** The person's actions for the yearly recap (likes, playlists, downloads). */
     val recap: org.medianexus.music.nexus.ActionRecorder = org.medianexus.music.nexus.ActionRecorder.NONE,
+    /** P84: called only after the music server confirms a song like or unlike made here. */
+    val onLikeSettled: (String) -> Unit = {},
 ) {
     internal var sharing: SharingWiring? = null
 }
@@ -170,7 +172,12 @@ class AccountGraph(
         // A change that had been held has had its answer, however long after it was made:
         // whoever made it is told, as a change sent straight away tells its maker on return.
         answered = { change, refusal ->
-            if (refusal == null) recordLike(change)
+            if (refusal == null) {
+                recordLike(change)
+                if (change is Pending.Star && change.kind.equals("song", ignoreCase = true) && !reach.value.offline) {
+                    wiring?.onLikeSettled?.invoke(change.id)
+                }
+            }
             likes.answered(change, refusal == null)
             freshest.settled(change, refusal == null)
             ratings.answered(change, refusal)
@@ -213,7 +220,7 @@ class AccountGraph(
     val keepingUp = org.medianexus.music.library.KeepingUp(
         pages, likes, readSong = { api.song(it) },
         offline = reach.map { it.offline }.stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, reach.value.offline),
-        scope = scope,
+        scope = scope, likedSpec = library.liked(), hintIo = io.limitedParallelism(2),
     )
 
     /** A like takes effect once the server has it or it is held on the phone for sending; a
@@ -870,7 +877,12 @@ class AccountGraph(
             freshest.settled(change, taken = false)
             throw e
         }
-        if (outcome == org.medianexus.music.store.HeldChanges.Outcome.TAKEN) freshest.settled(change, taken = true)
+        if (outcome == org.medianexus.music.store.HeldChanges.Outcome.TAKEN) {
+            freshest.settled(change, taken = true)
+            if (change is Pending.Star && change.kind.equals("song", ignoreCase = true) && !reach.value.offline) {
+                wiring?.onLikeSettled?.invoke(change.id)
+            }
+        }
         recordLike(change)
     }
 

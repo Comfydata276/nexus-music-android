@@ -137,6 +137,11 @@ class Likes(
 
     fun isAlbumLiked(id: String): Boolean = id in current.value.albums
 
+    /** Song ids whose heart has a press still waiting on the server (in flight or held offline). */
+    fun pendingSongIds(): List<String> = synchronized(lock) {
+        (unsent.keys + waiting().keys).filter { it.target == StarTarget.SONG }.map { it.id }.distinct()
+    }
+
     /** Starts from the kept Liked songs, then the server's; and from then on follows every
      *  page the server sends. */
     fun load() {

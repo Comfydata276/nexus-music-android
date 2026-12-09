@@ -59,6 +59,12 @@ pub(crate) fn take_link_ingress(machine: u64) -> Result<VecDeque<Ingress>, ()> {
     machines().lock().map_err(|_| ())?.get_mut(&machine).ok_or(())?.link.as_mut().ok_or(())?.inbox.take()
 }
 
+pub(crate) fn take_link_like_hints(machine: u64) -> Vec<(LineId, nexus_core::link::device::LivePeer, nexus_core::link::message::LikeHint)> {
+    machines().lock().ok()
+        .and_then(|mut all| all.get_mut(&machine)?.link.as_mut().map(|link| link.inbox.take_like_hints()))
+        .unwrap_or_default()
+}
+
 pub(crate) fn link_socket_lost(machine: u64, line: LineId, at_ms: u64) -> bool {
     machines().lock().ok().and_then(|mut all|
         all.get_mut(&machine)?.link.as_mut().map(|link| link.inbox.socket_lost(line, at_ms))

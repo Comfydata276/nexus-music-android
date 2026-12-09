@@ -29,7 +29,7 @@ use nexus_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{call_private, client::{link_authorized, link_claim_for_stop, link_phone, take_link_ingress}, link_ingress::{FullVolume, Ingress}};
+use crate::{call_private, client::{link_authorized, link_claim_for_stop, link_phone, take_link_ingress, take_link_like_hints}, link_ingress::{FullVolume, Ingress}};
 
 #[path = "link_volume_keys.rs"]
 mod volume_keys;
@@ -257,6 +257,8 @@ enum Event {
     TakeOffer { press: String },
     /// One-host mode: the words for a press that did not get through were seen.
     ClearTrouble,
+    /// P84: a song like or unlike made on this phone was confirmed by the music server.
+    LikeSettled { id: String },
 }
 
 #[derive(Deserialize)]
@@ -845,6 +847,8 @@ pub(crate) struct Phone {
     /// One-host mode (P71): the follower card's hold, and the line client's status last given.
     follow_hold: follow_hold::FollowHold,
     follow_line: Option<nexus_core::nexus::client::LineStatus>,
+    /// P84: coalesces and paces outgoing like hints after the music server confirms writes.
+    like_outbox: nexus_core::likes::LikeOutbox,
     /// Tests (the search): a move to this phone carried out on the next turn, as a carried
     /// `adopt` (or a paused one) makes core's own activation inside the turn.
     #[cfg(test)]
@@ -892,6 +896,7 @@ impl Phone {
             offer: None,
             follow_hold: follow_hold::FollowHold::default(),
             follow_line: None,
+            like_outbox: nexus_core::likes::LikeOutbox::default(),
             #[cfg(test)]
             test_adopt: None,
             #[cfg(test)]
@@ -1441,6 +1446,7 @@ impl Phone {
                         self.told = None;
                         self.telling.clear();
                         self.looked.clear();
+                        self.like_outbox.clear();
                         self.device.ready(line, ready, now_ms)
                     }
                     Ingress::Places { line, places } => {
@@ -1506,6 +1512,7 @@ impl Phone {
             },
             Err(()) => {
                 ingress_fault = true;
+                self.like_outbox.clear();
                 self.device.let_go();
                 effects.extend(self.press_effects(Vec::new()));
             }
@@ -1513,7 +1520,17 @@ impl Phone {
         // The rest of the turn speaks on the current line.
         withheld.set(self.place_kinds.as_ref().is_some_and(|(line, _)| foreign(*line)));
         let mut staged = Vec::new();
+        let like_hints = take_link_like_hints(machine);
         if !ingress_fault {
+            for (line, peer, hint) in like_hints {
+                if !foreign(line) && self.place_kinds.as_ref().is_some_and(|(cur, _)| *cur == line) && authorized(peer, now_ms) {
+                    let body = match hint {
+                        nexus_core::link::message::LikeHint::All => json!({"all": true}),
+                        nexus_core::link::message::LikeHint::Songs(ids) => json!({"ids": ids}),
+                    };
+                    staged.push(json!({"like_hint": body}));
+                }
+            }
             if let Some(pending) = self.legacy_keys.retain_peer(self.device.selected_peer()) {
                 self.end_legacy_run(pending, VolumeEnd::Obsolete);
             }
@@ -1864,6 +1881,13 @@ impl Phone {
         let sound_wake = if ingress_fault { None } else {
             let pending = self.ordinary_pending(&rows, &turn, steer_audio);
             effects.extend(self.device.publish_sound(|| nonces.next(), &pending, &mut turn));
+            if !rows.is_empty() && let Some(hint) = self.like_outbox.take(now_ms, rows.len()) {
+                for row in &rows {
+                    if let Some(nonce) = nonces.next() {
+                        effects.extend(self.device.send_like_hint(row.peer, nonce, &hint, &turn));
+                    }
+                }
+            }
             self.sound_wake(turn.player.applied_sound().map(|sample| sample.status), now_ms)
         };
         for effect in &effects {
@@ -1903,7 +1927,8 @@ impl Phone {
             });
             // (P74b F1: a waiting seek is dropped on time even with nothing else due.)
             let seek_due = self.seek_wanted.as_ref().map(|wanted| wanted.at_ms.saturating_add(SEEK_WAITS_MS + 1));
-            wake_at([look, news, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due],
+            let like_due = self.like_outbox.next_ms(now_ms).filter(|_| !rows.is_empty());
+            wake_at([look, news, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due, like_due],
                 [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
         presentation.set(false);
@@ -2333,6 +2358,7 @@ impl Phone {
     /// offer go with it. The player goes on being handed over, so whatever starts after this is
     /// a new start.
     fn forget_host(&mut self) {
+        self.like_outbox.clear();
         if let Some(side) = self.host.as_mut() {
             side.offer_taken = None;
             side.last_press = None;
@@ -2713,6 +2739,7 @@ impl Phone {
     }
 
     fn close_player_line(&mut self, line: LineId, at_ms: u64) -> Vec<LiveEffect> {
+        self.like_outbox.clear();
         if self.incoming_mark.is_some_and(|(key, _)| key.line == line) {
             self.incoming_mark = None;
         }
@@ -2846,7 +2873,8 @@ impl Phone {
             Event::QueueViewChanged => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
             // (One-host mode hands the line no "leaving" from here: core's line writes it from the
             // paused phone's deadline, and the line driver's leave-now for sign-out and closing.)
-            Event::Leave => { self.device.let_go(); Vec::new() }
+            Event::Leave => { self.like_outbox.clear(); self.device.let_go(); Vec::new() }
+            Event::LikeSettled { id } => { self.like_outbox.note(&id, turn.now_ms); Vec::new() }
             Event::Takeover { routing, stale, origin, input } => {
                 if let (Some(route), Some(&origin), Some(&input)) =
                     (self.routes.get(routing), ORIGINS.get(origin), INPUTS.get(input))
@@ -3086,7 +3114,7 @@ impl Phone {
             }
             LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => return None,
             LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
-                | LiveEffect::VolumeApplied { .. } => return None,
+                | LiveEffect::VolumeApplied { .. } | LiveEffect::LikeHint { .. } => return None,
         })
     }
 }
@@ -5194,6 +5222,82 @@ mod tests {
             assert_eq!(view["this_name"], "This phone");
             assert_eq!(view["this_about"], "North Arcade \u{2014} Pine Atlas");
             assert_eq!(view["may_take"], true);
+        }
+
+        #[test]
+        fn p84_like_hint_outbox_sends_when_behind_clears_on_line_loss_and_receives_without_loop() {
+            use crate::client::{test_close_machine, test_dispatch, test_link_machine, test_push_ingress};
+            use nexus_core::link::message::LikeHint;
+            use nexus_core::nexus::line::{FromPeer, PeerKind, ServerFrame};
+
+            let machine = test_link_machine(Some(7));
+            let mut phone = Phone::new(Some(7));
+            let line1 = LineId { account_generation: 1, line_generation: 1 };
+            let line2 = LineId { account_generation: 1, line_generation: 2 };
+            let pc_place = PlaceId::from_bytes([2; 16]);
+            let pc_dev = DeviceId::new(2).unwrap();
+            let make_ready = |line| {
+                let body = json!({"ready": {
+                    "place": "01010101010101010101010101010101",
+                    "places": [
+                        {"place": "01010101010101010101010101010101", "device": 1, "name": "Phone", "kind": "phone", "speaks": [1, 1]},
+                        {"place": "02020202020202020202020202020202", "device": 2, "name": "Den", "kind": "pc", "speaks": [1, 1]}
+                    ],
+                    "revisions": {"record": 0, "queue": 0, "recent": 0}
+                }});
+                let Ok(ServerFrame::Ready(ready)) = ServerFrame::read(body.to_string().as_bytes()) else { panic!("ready") };
+                Ingress::Ready { line, ready }
+            };
+            let run_turn = |phone: &mut Phone, now_ms: u64, event: Event, visible: bool| {
+                let nonces = (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect();
+                let input = Input {
+                    machine, now_ms, event,
+                    player: PlayerState { account: Some(1), ..PlayerState::default() },
+                    nonces, choices: Vec::new(), car: None, line_status: None, forget_host: false,
+                    events: Vec::new(),
+                    follow: Some(FollowSeen { visible, presenting: visible, service_foreground: false, card_failed: false }),
+                };
+                phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
+            };
+            let like_sends = |out: &Output| -> Vec<LikeHint> {
+                out.effects.iter().filter_map(|e| {
+                    let frame = e.get("send")?.get("frame")?.as_str()?;
+                    let ClientFrame::Peer(peer) = ClientFrame::read(frame.as_bytes()).ok()? else { return None };
+                    LikeHint::read(&peer.payload)
+                }).collect()
+            };
+
+            // Bring line1 up and authorise Den via test_dispatch helper.
+            let peer1 = LivePeer { line: line1, place: pc_place, device: pc_dev };
+            test_push_ingress(machine, make_ready(line1));
+            // Seed test_peer authorization in client.rs by sending a single harmless like hint on line1.
+            let init_hint = FromPeer {
+                from: pc_place, device: pc_dev, nonce: Nonce::from_bytes([30; 16]),
+                kind: PeerKind::State, number: None,
+                payload: LikeHint::Songs(vec!["init".into()]).payload().unwrap(),
+            };
+            test_dispatch(machine, peer1, &init_hint);
+            let out0 = run_turn(&mut phone, 1_000, Event::Ingress, true);
+            assert!(out0.effects.iter().any(|e| e.get("like_hint") == Some(&json!({"ids": ["init"]}))));
+            assert!(like_sends(&out0).is_empty(), "receiving a hint must never send a hint");
+
+            // Ordering (a): app goes behind (visible=false) before server's yes -> hint IS sent after 150 ms.
+            let out1 = run_turn(&mut phone, 2_000, Event::LikeSettled { id: "s1".into() }, false);
+            assert!(like_sends(&out1).is_empty(), "inside 150 ms coalesce window");
+            assert!(out1.next_ms.is_some_and(|at| at <= 2_150), "wakes at 150 ms coalesce deadline");
+            let out2 = run_turn(&mut phone, 2_150, Event::Tick, false);
+            assert_eq!(like_sends(&out2), vec![LikeHint::Songs(vec!["s1".into()])]);
+
+            // Ordering (g): LikeSettled queued, line drops (Cancel) and returns (Ready on line2) -> cleared, nothing sent late.
+            run_turn(&mut phone, 3_000, Event::LikeSettled { id: "s2".into() }, true);
+            test_push_ingress(machine, Ingress::Cancel { line: line1 });
+            test_push_ingress(machine, make_ready(line2));
+            let out_re = run_turn(&mut phone, 3_050, Event::Ingress, true);
+            assert!(like_sends(&out_re).is_empty());
+            let out_late = run_turn(&mut phone, 3_200, Event::Tick, true);
+            assert!(like_sends(&out_late).is_empty(), "queued hint before drop must not send on new line");
+
+            test_close_machine(machine);
         }
     }
 }

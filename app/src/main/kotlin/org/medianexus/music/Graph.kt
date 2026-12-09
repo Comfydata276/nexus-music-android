@@ -241,7 +241,7 @@ class Graph(
     @Volatile private var screenLit = interactive()
     private var screenReceiver: android.content.BroadcastReceiver? = null
 
-    internal val phoneLink = liveForeground?.let {
+    internal val phoneLink: org.medianexus.music.nexus.PhoneLink? = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
             // One-host mode: the removed "Link my devices" preference is not consulted; wanted
@@ -271,6 +271,8 @@ class Graph(
             carAnswerReads = { car.answerReads },
             followFence = followFence,
             signingOut = ::signingOut,
+            onLikeHint = { ids, all -> accounts.state.value?.keepingUp?.likeHintReceived(ids, all) },
+            onLikeLineLost = { accounts.state.value?.keepingUp?.likeLineLost() },
         )
     }
 
@@ -349,6 +351,7 @@ class Graph(
                 quality = quality,
                 cacheDatabase = database,
                 recap = recording.actions(signedIn.account.nexusPerson),
+                onLikeSettled = { id -> if (!settings.value.offline) phoneLink?.likeSettled(id) },
             ).also { wiring ->
                 nexus?.let { driver ->
                     wiring.sharing = SharingWiring(driver, recording, queueSaver) {
