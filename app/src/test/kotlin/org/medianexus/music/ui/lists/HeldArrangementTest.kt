@@ -1,0 +1,136 @@
+package org.medianexus.music.ui.lists
+
+import android.app.Application
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.library.ListView
+import org.medianexus.music.library.Shown
+import org.medianexus.music.net.Song
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/**
+ * P76 F2: a long sorted list that changes by itself (Liked songs looked at again, a like made on
+ * another device) is never drawn empty or half arranged while its new order is worked out: the
+ * arrangement before stays drawn, with its selection and place, until the new one, its carried
+ * selection and its place are ready, and then all three change together. The page's own pieces
+ * (rememberShown, rememberHeld, KeepPlace, rememberCarriedSelection) on a real Compose list, rows
+ * keyed as SongListPage keys them; the new order's sort is held until the test lets it go.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
+class HeldArrangementTest {
+    private fun frames(millis: Long = 50) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+
+    private var songs by mutableStateOf<List<Song>?>(null)
+    @Volatile private var hold = false
+    private val release = CountDownLatch(1)
+
+    /** When each song was added: by its number, the newest the highest. Held, once asked to. */
+    private fun dates(list: List<Song>): LongArray {
+        if (hold) release.await(60, TimeUnit.SECONDS)
+        return LongArray(list.size) { list[it].id.removePrefix("s").toLong() }
+    }
+
+    private fun until(what: String, test: () -> Boolean) {
+        repeat(600) {
+            if (test()) return
+            frames()
+            Thread.sleep(5)
+        }
+        throw AssertionError("never: $what")
+    }
+
+    @Test
+    fun aLongSortedListChangedByItselfIsNeverDrawnEmptyAndKeepsItsPlaceAndSelection() {
+        val first = List(3_000) { Song(id = "s$it", title = "Song $it") }
+        songs = first
+        var drawn: Shown<List<Song>>? = null
+        lateinit var list: LazyListState
+        lateinit var selection: Selection
+        // The song rows each composition draws, from the first that drew any.
+        val rowsDrawn = ArrayList<Int>()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        activity.setContent {
+            val view = ListView(ListView.ADDED, descending = true)
+            val arranged = rememberHeld(rememberShown(songs, view) { dates(it) }, songs)
+            drawn = arranged
+            list = rememberLazyListState()
+            KeepPlace(list, arranged)
+            selection = rememberCarriedSelection(arranged)
+            val shown = arranged?.order
+            SideEffect { if (shown != null || rowsDrawn.isNotEmpty()) rowsDrawn += shown?.size ?: 0 }
+            LazyColumn(Modifier.fillMaxSize(), state = list) {
+                item(key = "hero") { Spacer(Modifier.fillMaxWidth().height(200.dp)) }
+                if (arranged != null && shown != null) {
+                    items(shown.size, key = { row -> "${shown[row]}/${arranged.list[shown[row]].id}" }) {
+                        Box(Modifier.fillMaxWidth().height(ROW.dp))
+                    }
+                }
+            }
+        }
+        until("the first arrangement") { drawn != null }
+        // Scrolled well down, two rows chosen.
+        list.requestScrollToItem(1_501)
+        frames()
+        val before = drawn!!
+        selection.toggle(before.order[1_502])
+        selection.toggle(before.order[1_503])
+        frames()
+        fun songRows() = list.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.substringAfter('/', "")?.ifEmpty { null } }
+        fun chosen() = selection.places.sorted().map { drawn!!.list[it].id }.toSet()
+        val top = songRows().first()
+        val picked = chosen()
+        assertEquals(setOf("s1497", "s1496"), picked)
+
+        // Liked on another device: the list comes again with one more song, and its new order
+        // (by date added) takes a while.
+        hold = true
+        songs = listOf(Song(id = "s3000", title = "Song 3000")) + first
+        repeat(10) {
+            frames()
+            // The arrangement before, still whole: its rows, its place, its selection, and what
+            // an action on the selection acts on.
+            assertTrue(songRows().isNotEmpty())
+            assertEquals(top, songRows().first())
+            assertTrue(drawn!!.list === first)
+            assertEquals(picked, chosen())
+        }
+        release.countDown()
+        until("the new arrangement") { drawn!!.list !== first }
+        frames()
+        // All three changed together: the new order drawn, the same song at the top of the view,
+        // the same songs chosen.
+        assertEquals(top, songRows().first())
+        assertEquals(picked, chosen())
+        assertFalse(rowsDrawn.drop(1).any { it == 0 })
+    }
+
+    private companion object {
+        const val ROW = 60
+    }
+}

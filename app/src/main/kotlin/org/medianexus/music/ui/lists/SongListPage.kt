@@ -147,7 +147,13 @@ fun SongListPage(
     // device shared, or one this phone has just noted. Any other order has nothing to do
     // with the dates, and is left as it is.)
     val dated by (account?.added?.version ?: NO_DATES).collectAsStateWithLifecycle()
-    val arranged = rememberShown(songs, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { list -> account?.addedDates(key, list) ?: LongArray(list.size) }
+    val fresh = rememberShown(songs, view, org.medianexus.music.library.ListView.datesKey(view, dated)) { list -> account?.addedDates(key, list) ?: LongArray(list.size) }
+    // P76 F2: while a long list is arranged again (it changed by itself), the arrangement before
+    // stays drawn, its rows, order, selection and place, until the new one is ready; then all
+    // of it changes in one frame (KeepPlace and the selection follow it there). Rows, taps and
+    // the selection's actions read that arrangement's own list, never `songs`.
+    val arranged = rememberHeld(fresh, songs)
+    val drawnSongs = arranged?.list
     val shown = arranged?.order
     // What a tap plays is the arrangement drawn, handed to the player as it is: while more
     // typing (or another order) is being worked out, the rows still shown, in their order.
@@ -173,7 +179,7 @@ fun SongListPage(
         // no header to show (nothing kept, and the server out of reach).
         val bare = songs == null && feed.page.error != null
         if (selection.active && songs != null) {
-            SelectionBar(selection, { selection.places.sorted().mapNotNull { songs.getOrNull(it) } }, inPlaylist = editable)
+            SelectionBar(selection, { selection.places.sorted().mapNotNull { drawnSongs?.getOrNull(it) } }, inPlaylist = editable)
         } else {
             TitleBar(if (scrolled || bare) hero.title else "", onBack = ui.navigator::backPressed)
         }
@@ -275,12 +281,13 @@ fun SongListPage(
                         shown.isEmpty() -> item(key = "nothing", contentType = "empty") {
                             Box(Modifier.fillMaxWidth().heightIn(min = 160.dp)) { PageStatus(PageState.Empty(stringResource(org.medianexus.music.R.string.nothing_matches_here, view.filter.trim()))) }
                         }
-                        else -> items(shown.size, key = { row -> drag.at(shown, row).let { "$it/${songs[it].id}" } }, contentType = { "song" }) { row ->
+                        drawnSongs == null -> {}
+                        else -> items(shown.size, key = { row -> drag.at(shown, row).let { "$it/${drawnSongs[it].id}" } }, contentType = { "song" }) { row ->
                             // Its place in the list itself: what plays, and what marks it playing.
                             // (While a song is dragged, the rows as they are being moved.)
                             val index = drag.at(shown, row)
-                            val song = songs[index]
-                            val heading = if (discs && view.isDefault && (index == 0 || songs[index - 1].discNumber != song.discNumber)) "$discWord ${song.discNumber.coerceAtLeast(1)}" else null
+                            val song = drawnSongs[index]
+                            val heading = if (discs && view.isDefault && (index == 0 || drawnSongs[index - 1].discNumber != song.discNumber)) "$discWord ${song.discNumber.coerceAtLeast(1)}" else null
                             val base = remember(song, row, look, added) {
                                 rowOf(song, row, look).let { r -> if (added != null) r.copy(duration = org.medianexus.music.library.Arrange.dateLabel(added[index], today, yesterday)) else r }
                             }
@@ -311,7 +318,7 @@ fun SongListPage(
                                     actions = if (!canDrag) emptyList() else buildList {
                                         val playlist = editable ?: return@buildList
                                         if (index > 0) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveUp) { ui.movePlaylistSong(playlist, index, index - 1); true })
-                                        if (index < songs.lastIndex) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveDown) { ui.movePlaylistSong(playlist, index, index + 1); true })
+                                        if (index < drawnSongs.lastIndex) add(androidx.compose.ui.semantics.CustomAccessibilityAction(moveDown) { ui.movePlaylistSong(playlist, index, index + 1); true })
                                     },
                                 )
                             }
@@ -321,12 +328,12 @@ fun SongListPage(
                 }
                 // A long list's handle: the bubble says where by what the list is sorted by.
                 val rows = shown
-                if (rows != null && songs != null && rows.size >= org.medianexus.music.ui.parts.FAST_SCROLL_FROM) {
+                if (rows != null && drawnSongs != null && rows.size >= org.medianexus.music.ui.parts.FAST_SCROLL_FROM) {
                     // (The rows follow the hero, the play button unless it sits beside the hero,
                     // a failure strip if any, and the find box if the list can be found in.)
                     val first = 1 + (if (!sideways) 1 else 0) + (if (error != null) 1 else 0) + (if (findable) 1 else 0)
                     FastScroll(list, first, rows.size) { row ->
-                        val song = songs[rows[row]]
+                        val song = drawnSongs[rows[row]]
                         when (arranged?.view?.sort ?: org.medianexus.music.library.ListView.OWN) {
                             org.medianexus.music.library.ListView.TITLE -> org.medianexus.music.ui.parts.initialOf(song.title)
                             org.medianexus.music.library.ListView.ARTIST -> org.medianexus.music.ui.parts.initialOf(song.artistLabel)
@@ -378,7 +385,7 @@ fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListVie
  * it. (Another order or find is a new view, and starts where it starts.)
  */
 @Composable
-private fun KeepPlace(list: androidx.compose.foundation.lazy.LazyListState, arranged: org.medianexus.music.library.Shown<List<Song>>?) {
+internal fun KeepPlace(list: androidx.compose.foundation.lazy.LazyListState, arranged: org.medianexus.music.library.Shown<List<Song>>?) {
     val last = remember { arrayOfNulls<org.medianexus.music.library.Shown<List<Song>>>(1) }
     val old = last[0]
     if (arranged != null && old != null && old.list !== arranged.list && old.view == arranged.view) {
@@ -401,6 +408,16 @@ private fun KeepPlace(list: androidx.compose.foundation.lazy.LazyListState, arra
         }
     }
     androidx.compose.runtime.SideEffect { if (arranged != null) last[0] = arranged }
+}
+
+/** P76 F2: the arrangement to draw: `fresh` once it is ready, and until then the one drawn
+ *  before (none while there are no songs). */
+@Composable
+internal fun rememberHeld(fresh: org.medianexus.music.library.Shown<List<Song>>?, songs: List<Song>?): org.medianexus.music.library.Shown<List<Song>>? {
+    val held = remember { arrayOfNulls<org.medianexus.music.library.Shown<List<Song>>>(1) }
+    val drawn = if (songs == null) null else fresh ?: held[0]
+    androidx.compose.runtime.SideEffect { held[0] = drawn }
+    return drawn
 }
 
 /** Where no dates are kept (no account): they never change. */
