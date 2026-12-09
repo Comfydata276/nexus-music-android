@@ -1365,8 +1365,9 @@ impl Phone {
         other_host_named: &dyn Fn(u64),
     ) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events, follow } = input;
-        // P71 R3: with nothing painting (the app behind, or its screen off), no position turns and
-        // a look at the followed host only every 30 s; the host's own news still turns at once.
+        let leaving = matches!(&event, Event::Leave);
+        // P71 B1 ruling 2: while holding and nothing is presenting, no 250 ms position turns;
+        // looks stay at today's 5 s cadence (full quiet cadence is B2).
         let presenting = follow.is_none_or(|follow| follow.presenting);
         let mut contract_broken = Vec::new();
         // C6: with the switch off nothing of the port's events is sent.
@@ -1889,7 +1890,7 @@ impl Phone {
             // Steer discovery, including paced Busy probes, has its own core deadline.
             let look = (!steer).then(|| {
                 rows.iter().filter(|row| authorized(row.peer, now_ms)).filter_map(|row| {
-                    let every = if selected == Some(row.peer) && presenting { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
+                    let every = if selected == Some(row.peer) { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
                     self.looked.get(&row.peer.place).map(|at| at.saturating_add(every))
                 }).filter(|at| *at > now_ms).min()
             }).flatten();
@@ -1900,10 +1901,9 @@ impl Phone {
                     _ => Some(now_ms),
                 }.map(|at| at.max(now_ms.saturating_add(250)))
             });
-            let position = (presenting && routing.displayed_playing()).then(|| now_ms.saturating_add(250));
             // (P74b F1: a waiting seek is dropped on time even with nothing else due.)
             let seek_due = self.seek_wanted.as_ref().map(|wanted| wanted.at_ms.saturating_add(SEEK_WAITS_MS + 1));
-            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due],
+            wake_at([look, news, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due],
                 [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
         presentation.set(false);
@@ -2142,10 +2142,15 @@ impl Phone {
         let brief = turn.player.brief();
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words, waiting_about.as_deref()));
         // P71: the follower card, decided once a turn from core's view and the app's facts.
+        let host_moving = host.as_ref().is_some_and(|h| {
+            h["playing_on"]["moving"] == true
+                || h["play_on"].as_array().is_some_and(|rows| rows.iter().any(|row| row["moving"] == true))
+        });
         let card = follow.filter(|_| self.host.is_some()).map(|follow| {
             use follow_hold::{Host, Line};
-            use nexus_core::{link::host::Shown, nexus::client::LineStatus};
+            use nexus_core::{link::host::{Judging, Shown}, nexus::client::LineStatus};
             let rule = self.device.host_rule();
+            let waiting_word = rule.is_some_and(|rule| rule.authority() == Authority::Unknown && rule.judging() != Judging::No);
             self.follow_hold.turn(follow_hold::Seen {
                 now_ms, visible: follow.visible, service_foreground: follow.service_foreground, card_failed: follow.card_failed,
                 host: match rule.map(|rule| rule.shown()) {
@@ -2155,12 +2160,18 @@ impl Phone {
                     Some(Shown::Nobody) | None => Host::Nobody,
                 },
                 in_car: rule.is_some_and(|rule| rule.in_car()),
-                line: match self.follow_line {
-                    None | Some(LineStatus::Ready) => Line::Up,
-                    Some(LineStatus::Opening | LineStatus::Reopening | LineStatus::Unavailable) => Line::Down,
-                    Some(LineStatus::Away | LineStatus::Offline | LineStatus::Disabled | LineStatus::Unsupported) => Line::Gone,
+                line: if leaving {
+                    Line::Gone
+                } else {
+                    match self.follow_line {
+                        None => Line::Up,
+                        Some(LineStatus::Ready) if waiting_word => Line::Down,
+                        Some(LineStatus::Ready) => Line::Up,
+                        Some(LineStatus::Opening | LineStatus::Reopening | LineStatus::Unavailable) => Line::Down,
+                        Some(LineStatus::Away | LineStatus::Offline | LineStatus::Disabled | LineStatus::Unsupported) => Line::Gone,
+                    }
                 },
-                moving: offer || play_here_waiting || self.device.take_under_way(),
+                moving: offer || play_here_waiting || self.device.take_under_way() || host_moving,
                 signed_out: forget_host,
             })
         });
@@ -2210,7 +2221,11 @@ impl Phone {
             "away": words::NOT_HERE,
         });
         let mut snapshot = snapshot;
-        let next_ms = next_ms.into_iter().chain(self.legacy_keys.deadline()).chain(card.and_then(|card| card.ends_at_ms)).min();
+        let position = (self.place_kinds.is_some()
+            && !(card.is_some_and(|card| card.hold) && !presenting)
+            && routing.displayed_playing()).then(|| now_ms.saturating_add(250));
+        let next_ms = next_ms.into_iter().chain(position).chain(self.legacy_keys.deadline())
+            .chain(card.filter(|card| card.hold).and_then(|card| card.ends_at_ms)).min();
         if let Some(card) = card {
             snapshot["card"] = serde_json::to_value(card).unwrap_or(Value::Null);
         }

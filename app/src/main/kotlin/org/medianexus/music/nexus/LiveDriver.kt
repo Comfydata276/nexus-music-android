@@ -42,9 +42,11 @@ internal data class LiveUse(
      */
     val quietSince: Long? = null,
     val oneHost: Boolean = false,
+    /** P71: the follower card holds the foreground while following another host. */
+    val holding: Boolean = false,
 ) {
-    /** May hold a line without a deadline: in front, or the player means to play (as today). */
-    val eligible get() = foreground || playing
+    /** May hold a line without a deadline: in front, playing, or holding the follower card. */
+    val eligible get() = foreground || playing || holding
 
     /** One-host mode: the one deadline for a paused phone not in front; null in steer mode or
      * while there is no deadline to keep. */

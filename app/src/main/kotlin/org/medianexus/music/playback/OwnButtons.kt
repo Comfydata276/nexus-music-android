@@ -62,13 +62,21 @@ class OwnButtons(
     private val press: (action: String) -> Unit,
     /** Notes something for Diagnostics. */
     private val note: (String) -> Unit,
+    /** P71: while the follower card owns notification ID 1001, drop Media3's late cover callbacks
+     *  so MediaNotificationManager.onNotificationUpdated cannot overwrite the card or call stopForeground. */
+    private val suppressUpdates: () -> Boolean = { false },
 ) : MediaNotification.Provider {
     override fun createNotification(
         mediaSession: MediaSession,
         mediaButtonPreferences: ImmutableList<CommandButton>,
         actionFactory: MediaNotification.ActionFactory,
         onNotificationChangedCallback: MediaNotification.Provider.Callback,
-    ): MediaNotification = media3.createNotification(mediaSession, ImmutableList.copyOf(mediaButtonPreferences.map(::marked)), actionFactory, onNotificationChangedCallback)
+    ): MediaNotification {
+        val guarded = MediaNotification.Provider.Callback { updated ->
+            if (!suppressUpdates()) onNotificationChangedCallback.onNotificationChanged(updated)
+        }
+        return media3.createNotification(mediaSession, ImmutableList.copyOf(mediaButtonPreferences.map(::marked)), actionFactory, guarded)
+    }
 
     /** The same button, its command carrying the mark: only in the notification, never in
      *  what is sent to the car or any other controller. */

@@ -232,6 +232,14 @@ class Graph(
         failed = { diagnostics.note(org.medianexus.music.nexus.LinkRefusals.WRITE_FAILED_NOTE) },
     )
 
+    /** Process-scoped mark for internal follower-hold and Android 12 card button intents (P71). */
+    internal val followMark = org.medianexus.music.playback.OwnMark()
+    internal val followHolding = kotlinx.coroutines.flow.MutableStateFlow(false)
+    internal val cardFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Cached screen lit state updated from callbacks instead of querying PowerManager each turn (fix (j)). */
+    @Volatile private var screenLit = interactive()
+    private var screenReceiver: android.content.BroadcastReceiver? = null
+
     internal val phoneLink = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
@@ -257,7 +265,7 @@ class Graph(
             car = { car.state.value.takeIf { BuildConfig.NEXUS_ONE_HOST } },
             speakTakeEnd = { words -> toasts.showTakeEnd(words) },
             playsHere = { toasts.playsHere() },
-            follow = { org.medianexus.music.nexus.FollowFacts(it.visible.value, interactive(), serviceForeground()) },
+            follow = { org.medianexus.music.nexus.FollowFacts(it.visible.value, screenLit, serviceForeground(), cardFailed.getAndSet(false)) },
             cardDecided = { card -> diagnostics.note(org.medianexus.music.nexus.FollowFacts.note(card)) },
         )
     }
@@ -448,6 +456,7 @@ class Graph(
                         visible.value, playing, BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices,
                         network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
                         quietSince = liveQuietSince, oneHost = BuildConfig.NEXUS_ONE_HOST,
+                        holding = followHolding.value,
                     )
                 }
             },
@@ -459,11 +468,11 @@ class Graph(
             scope.launch {
                 val link = if (BuildConfig.NEXUS_ONE_HOST) kotlinx.coroutines.flow.flowOf(true)
                     else settings.state.map { it.linkMyDevices }.distinctUntilChanged()
-                combine(liveVisibility, playingForLive, link) { front, playing, linked ->
-                    Triple(front, playing, linked)
-                }.distinctUntilChanged().collect { (front, playing) ->
+                combine(liveVisibility, playingForLive, followHolding, link) { front, playing, holding, linked ->
+                    listOf(front, playing, holding, linked)
+                }.distinctUntilChanged().collect { (front, playing, holding) ->
                     // One-host mode's one deadline counts from when the phone went quiet (4.8).
-                    liveQuietSince = if (front || playing) null
+                    liveQuietSince = if (front || playing || holding) null
                         else liveQuietSince ?: android.os.SystemClock.elapsedRealtime()
                     made.liveUseChanged()
                 }
@@ -748,13 +757,18 @@ class Graph(
         car.listen(context)
         scope.launch { car.state.collect { if (it.changes > 0) carLog.car(it.connected) } }
         if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }
-        scope.launch { front.collect { recording.diagnostics.visible(it) } }
-        liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
-        // P71: the screen lit or dark changes what paints the followed player: a turn at once.
+        scope.launch { front.collect { if (it) screenLit = interactive(); recording.diagnostics.visible(it) } }
+        liveForeground?.visible?.let { visible -> scope.launch { visible.collect { if (it) screenLit = interactive(); phoneLink?.frontChanged() } } }
+        // P71 (fixes (e), (j)): cache screen lit state on every edge; wake a link turn only while
+        // signed in, not Offline, and following or holding (zero extra turns in other roles).
         if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) {
             val screen = object : android.content.BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: android.content.Intent) = phoneLink.frontChanged()
+                override fun onReceive(context: Context, intent: android.content.Intent) {
+                    screenLit = intent.action != android.content.Intent.ACTION_SCREEN_OFF
+                    if (phoneLink.followingOrHolding) phoneLink.frontChanged()
+                }
             }
+            screenReceiver = screen
             val lit = android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_ON).apply { addAction(android.content.Intent.ACTION_SCREEN_OFF) }
             // (Protected system broadcasts; on 12 and 12L, without the compat library's permission.)
             if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(screen, lit, Context.RECEIVER_NOT_EXPORTED)
@@ -920,6 +934,11 @@ class Graph(
                 phoneLink?.wantedChanged()
             }
         }
+    }
+
+    /** Releases process-scoped receivers (used by multi-Graph JVM tests; fix (e)). */
+    internal fun close() {
+        screenReceiver?.let { screenReceiver = null; runCatching { app.unregisterReceiver(it) } }
     }
 }
 

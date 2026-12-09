@@ -4393,18 +4393,22 @@ fn followed_playing() -> (Rig, Output) {
     followed_den(applied)
 }
 
-/// R3: on screen, a playing host's position turns every 250 ms; with nothing painting there is
-/// no position turn, and the next look at the host is 30 s after the last, not 5 s.
+/// B1 ruling 2: on screen, a playing host's position turns every 250 ms; while holding with
+/// nothing presenting, there is no 250 ms position wake while the 5 s look stays as on base;
+/// on return, 250 ms turns resume immediately and the first turn recomputes the position.
 #[test]
-fn a_followed_host_with_nothing_painting_takes_no_position_turns_and_is_looked_at_every_30_s() {
+fn holding_with_nothing_presenting_drops_position_turns_while_keeping_5_s_looks() {
     let (mut rig, _) = followed_playing();
     rig.follow = painting(true);
-    assert_eq!(rig.turn(300, Event::Tick, stopped(), &no_command, &|| None).next_ms, Some(550));
+    let shown = rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(shown.snapshot["card"]["hold"], true);
+    assert_eq!(shown.next_ms, Some(550));
+    let pos_before = shown.snapshot["remote"]["position_ms"].as_u64().unwrap();
     rig.follow = painting(false);
-    // Driven by its own wakes: a one-shot or two (this phone's own sound settling), then the look.
     let mut next = rig.turn(400, Event::Tick, stopped(), &no_command, &|| None).next_ms;
+    assert_ne!(next, Some(650), "no 250 ms position wake while holding and dark");
     let (mut turns, mut looked) = (Vec::new(), None);
-    while let Some(due) = next.filter(|due| *due <= 30_200) {
+    while let Some(due) = next.filter(|due| *due <= 5_200) {
         let out = rig.turn(due, Event::Tick, stopped(), &no_command, &|| None);
         turns.push(due);
         if !full_looks(&out).is_empty() {
@@ -4413,34 +4417,23 @@ fn a_followed_host_with_nothing_painting_takes_no_position_turns_and_is_looked_a
         }
         next = out.next_ms;
     }
-    assert_eq!(looked, Some(30_200), "the look at 200, then 30 s: turns at {turns:?}");
+    assert_eq!(looked, Some(5_200), "5 s look kept as on base: turns at {turns:?}");
     assert!(turns.len() <= 3, "{turns:?}");
+    // Returning to presenting resumes 250 ms turns at once and recomputes position on the first turn.
+    rig.follow = painting(true);
+    let back = rig.turn(4_300, Event::Tick, stopped(), &no_command, &|| None);
+    assert_eq!(back.next_ms, Some(4_550));
+    let pos_after = back.snapshot["remote"]["position_ms"].as_u64().unwrap();
+    assert!(pos_after >= pos_before + 3_500, "recomputed on return: {pos_before} -> {pos_after}");
 }
 
-/// R3, the flip back: presenting again after a quiet stretch looks at once and paints at today's
-/// pace; a flip back inside one look interval keeps the look of under 5 s ago.
+/// R3: the host's news while holding and dark is a turn at once, painted, with its look; still no
+/// 250 ms position wake.
 #[test]
-fn presenting_again_looks_at_once_after_a_quiet_stretch_and_a_flip_inside_one_interval_keeps_todays_pace() {
+fn a_host_announcement_while_holding_dark_is_a_turn_at_once_with_its_look() {
     let (mut rig, _) = followed_playing();
-    rig.follow = painting(false);
-    rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
     rig.follow = painting(true);
-    let soon = rig.turn(2_000, Event::Tick, stopped(), &no_command, &|| None);
-    assert!(full_looks(&soon).is_empty(), "the look at 200 is under 5 s old");
-    assert_eq!(soon.next_ms, Some(2_250));
-    rig.follow = painting(false);
-    rig.turn(2_100, Event::Tick, stopped(), &no_command, &|| None);
-    rig.follow = painting(true);
-    let back = rig.turn(12_000, Event::Tick, stopped(), &no_command, &|| None);
-    assert_eq!(full_looks(&back).len(), 1, "looked at once: {:?}", back.effects);
-    assert_eq!(back.next_ms, Some(12_250));
-}
-
-/// R3: the host's news in the 30 s gap is a turn at once, painted, with its look; still no
-/// position turn.
-#[test]
-fn a_host_announcement_in_the_30_s_gap_is_a_turn_at_once_with_its_look() {
-    let (mut rig, _) = followed_playing();
+    rig.turn(250, Event::Tick, stopped(), &no_command, &|| None);
     rig.follow = painting(false);
     rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
     let b = harbour(&rig);
@@ -4502,4 +4495,78 @@ fn the_follower_card_is_decided_each_turn_and_the_line_downs_two_minutes_wake_th
     let (mut steer, _, _) = steered_den(facts(1, "playing", "al-north"));
     steer.follow = painting(true);
     assert!(steer.turn(1_100, Event::Tick, stopped(), &no_command, &|| None).snapshot["card"].is_null());
+}
+
+/// B1 fix (a): after a >10 s line drop, ServerFrame::Ready arrives before ServerFrame::Host(word)
+/// while authority is Unknown; Ready keeps the hold in Line::Down inside the 2-minute clock until
+/// the Host word restores Line::Up.
+#[test]
+fn reconnect_after_ten_seconds_keeps_hold_across_ready_until_host_word() {
+    let (mut rig, _) = followed_playing();
+    rig.follow = painting(true);
+    assert_eq!(rig.turn(300, Event::Tick, stopped(), &no_command, &|| None).snapshot["card"]["hold"], true);
+    rig.follow = painting(false);
+    assert!(crate::client::link_socket_lost(rig.machine, LINE, 1_000));
+    test_push_ingress(rig.machine, Ingress::Cancel { line: LINE });
+    rig.line_status = Some("reopening".into());
+    assert_eq!(rig.turn(1_000, Event::Ingress, stopped(), &no_command, &|| None).snapshot["card"]["hold"], true);
+    // Past 10 s HELD_MS: core clears dropped, so authority is Unknown and shown is Nobody.
+    assert_eq!(rig.turn(20_000, Event::Tick, stopped(), &no_command, &|| None).snapshot["card"]["hold"], true);
+    // Reconnect at 1:59 (120_000 ms, 1 s before 121_000 expiry): Ready arrives before Host(word).
+    let line2 = LineId { account_generation: 1, line_generation: 2 };
+    let phone_place = line::Place {
+        place: PlaceId::from_bytes([1; 16]), device: DeviceId::new(1).unwrap(),
+        name: Name::new("Phone").unwrap(), kind: DeviceKind::Phone, speaks: Speaks::new(1, 1).unwrap(),
+    };
+    test_push_ingress(rig.machine, Ingress::Ready { line: line2, ready: line::Ready {
+        place: phone_place.place, places: PlaceList::new(vec![phone_place, rig.den.clone()]).unwrap(),
+        revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+    } });
+    rig.line_status = Some("ready".into());
+    let ready = rig.turn(120_000, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!((&ready.snapshot["card"]["hold"], &ready.snapshot["card"]["line"], &ready.snapshot["card"]["ended"]),
+        (&json!(true), &json!("reconnecting"), &Value::Null), "{}", ready.snapshot["card"]);
+    // Milliseconds later Host(word) arrives with Den still hosting: hold continues with controls on.
+    use nexus_core::link::host::Heard;
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: line2, word: line::Word { n: 2, device: Some(rig.den.device), act: Some(Act::new(1).unwrap()), away: false, car: false, seen: 0 },
+    }));
+    let back = rig.turn(120_050, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!((&back.snapshot["card"]["hold"], &back.snapshot["card"]["controls"], &back.snapshot["card"]["line"]),
+        (&json!(true), &json!(true), &Value::Null), "{}", back.snapshot["card"]);
+}
+
+/// B1 fix (d): Offline (Event::Leave) ends the hold on the same turn without waiting for
+/// line_status="offline", and a host-to-host move disables card controls with line="moving".
+#[test]
+fn offline_leave_ends_hold_immediately_and_host_to_host_move_marks_moving() {
+    let (mut rig, _) = followed_playing();
+    rig.follow = painting(true);
+    assert_eq!(rig.turn(250, Event::Tick, stopped(), &no_command, &|| None).snapshot["card"]["hold"], true);
+    let annex_dev = annex_joins(&rig);
+    let annex_place = PlaceId::from_bytes([3; 16]);
+    let annex_peer = LivePeer { line: LINE, place: annex_place, device: annex_dev };
+    let looked = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    let brief = sends(&looked).find(|f| f.to == annex_place && matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Brief), _)))).unwrap();
+    let annex_state = live_state! {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 1 },
+        busy: false, playing: false, title: String::new(), artist: String::new(),
+        steering: String::new(), can_set_volume: true, full: None,
+        queue: None, can_start: Some(true), intends: Some(false), applied: None,
+    };
+    test_dispatch(rig.machine, annex_peer, &FromPeer {
+        from: annex_place, device: annex_dev, kind: PeerKind::Answer,
+        nonce: brief.nonce, number: brief.number, payload: annex_state.payload().unwrap(),
+    });
+    let shown = rig.turn(350, Event::Ingress, stopped(), &no_command, &|| None);
+    let annex_row = shown.snapshot["host"]["play_on"].as_array().unwrap().iter()
+        .find(|row| row["name"] == "Annex").unwrap()["handle"].as_u64().unwrap();
+    let moving = rig.turn(400, serde_json::from_value(json!({"choose": {"row": annex_row}})).unwrap(),
+        stopped(), &no_command, &|| None);
+    assert_eq!((&moving.snapshot["card"]["hold"], &moving.snapshot["card"]["controls"], &moving.snapshot["card"]["line"]),
+        (&json!(true), &json!(false), &json!("moving")), "{}", moving.snapshot["card"]);
+    // Offline: Event::Leave arrives one turn before line_status="offline", and ends the hold at once.
+    let left = rig.turn(500, Event::Leave, stopped(), &no_command, &|| None);
+    assert_eq!((&left.snapshot["card"]["hold"], &left.snapshot["card"]["face"], &left.snapshot["card"]["ended"]),
+        (&json!(false), &json!("own"), &json!("let_go")), "{}", left.snapshot["card"]);
 }

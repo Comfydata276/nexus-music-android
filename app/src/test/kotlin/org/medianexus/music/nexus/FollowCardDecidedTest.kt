@@ -112,4 +112,22 @@ class FollowCardDecidedTest {
         }
         assertEquals("Follower card (decided, not shown): face own, not held, may begin, controls off, ended: car", FollowFacts.note(ended))
     }
+
+    @Test
+    fun frontChangedDoesNothingAfterSignOut() {
+        Core.warm()
+        link.open(Core.nexusMachine(link = true, oneHost = true), {}, {}, report = {})
+        link.accountIs("wren")
+        link.attach(side)
+        turn()
+        link.retireAccount(sameAccount = false, next = null)
+        shadowOf(Looper.getMainLooper()).idle()
+        scheduler.runCurrent()
+        val turnsAfterSignOut = inputs.size
+        link.frontChanged()
+        shadowOf(Looper.getMainLooper()).idle()
+        scheduler.runCurrent()
+        assertEquals("screen/visibility edge after sign-out queues zero turns", turnsAfterSignOut, inputs.size)
+        assertFalse(link.followingOrHolding)
+    }
 }

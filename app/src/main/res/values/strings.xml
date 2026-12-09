@@ -868,6 +868,10 @@
     <string name="host_song_by">%1$s • %2$s</string>
     <string name="host_last_played_on">Last played on %1$s</string>
     <string name="host_last_played_elsewhere">Last played on another device</string>
+    <string name="card_on_host">On %1$s</string>
+    <string name="card_artist_on_host">%1$s · On %2$s</string>
+    <string name="card_host_away">%1$s isn\'t answering</string>
+    <string name="card_moving">Moving…</string>
 
     <!-- The app's own updater (update/; Settings, About). Windows' words where it has them. -->
     <string name="updates">Updates</string>

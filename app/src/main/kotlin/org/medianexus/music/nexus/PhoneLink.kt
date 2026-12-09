@@ -256,6 +256,19 @@ internal class PhoneLink(
     val takeoverFallbacks = fallbacks.asStateFlow()
     private var lastChoice: LinkSide.ChoiceState? = null
     private var lastCard: JsonObject? = null
+    private val cardState = MutableStateFlow<JsonObject?>(null)
+    val card = cardState.asStateFlow()
+    /** P71: refusal words from core while the follower card is held (ruling 5). */
+    @Volatile var cardRefusal: ((String) -> Unit)? = null
+    /** False after sign-out until the next account signs in (fix (e): no screen-edge turns signed out). */
+    @Volatile private var signedIn = true
+
+    /** Whether this phone is currently following another device or holding the follower card. */
+    val followingOrHolding: Boolean
+        get() = oneHost && signedIn && wanted() && (
+            cardState.value?.get("hold")?.jsonPrimitive?.booleanOrNull == true ||
+                hostUi.value?.shown.let { it == HostUi.Shown.THERE || it == HostUi.Shown.HELD }
+            )
 
     // One-host mode: what the screens read (P25's HostUi), filled from core's HostView.
     private val hostUi = MutableStateFlow<HostUi?>(null)
@@ -419,7 +432,9 @@ internal class PhoneLink(
         detaching.set(null)
         shown.value = null
         clearHost()
+        cardState.value = null
         HostNames.forget()
+        if (next == null) signedIn = false
         if (oneHost) forgetHost.set(true)
         // One-host mode: the bridge is told on a turn of its own even with no line to leave;
         // with the switch off a turn is needed only to leave the line (P28 LATER 4).
@@ -440,6 +455,7 @@ internal class PhoneLink(
 
     fun accountIs(person: String?) {
         owner = person
+        signedIn = person != null
     }
 
     fun shut() {
@@ -455,6 +471,7 @@ internal class PhoneLink(
         detaching.set(null)
         shown.value = null
         clearHost()
+        cardState.value = null
         HostNames.forget()
         settings.value = ""
         shownStatus = null
@@ -641,7 +658,7 @@ internal class PhoneLink(
     /** One-host mode: the app came to the front or left it, which changes whether this phone
      *  may be started from elsewhere; the others are told at once (X6 fault 4). */
     fun frontChanged() {
-        if (oneHost) wake()
+        if (oneHost && signedIn && wanted()) wake()
     }
 
     /** One-host mode: the car connected or went; a turn hands it to core at once. */
@@ -1157,6 +1174,7 @@ internal class PhoneLink(
         }
         check(!port.failed && ran)
         if (oneHost) (out.obj("snapshot")?.get("card") as? JsonObject).let { card ->
+            cardState.value = card
             if (card != lastCard) {
                 lastCard = card
                 if (card != null) {
@@ -1220,6 +1238,7 @@ internal class PhoneLink(
             notice.text("say")?.let {
                 if (notice["plays_here"] == JsonPrimitive(true)) playsHere()
                 if (notice["take_end"] == JsonPrimitive(true)) speakTakeEnd(it) else speak(it)
+                cardRefusal?.invoke(it)
                 said = true
                 // A later answer ends the immediate indication for the tapped row.
                 val hint = moving.get()
@@ -1344,10 +1363,11 @@ internal class PhoneLink(
         offerStart?.invoke()
         if (turn.appTransport) {
             when {
-                event != turn.event || transportResult?.text("app_transport") == "changed" -> speak(heldTransportWords(null))
+                event != turn.event || transportResult?.text("app_transport") == "changed" ->
+                    heldTransportWords(null).let { speak(it); cardRefusal?.invoke(it) }
                 transportResult?.text("app_transport") == "held" -> {
                     val name = transportResult?.text("host_name") ?: out.obj("snapshot")?.obj("host")?.text("host_name")
-                    speak(heldTransportWords(name.orEmpty()))
+                    heldTransportWords(name.orEmpty()).let { speak(it); cardRefusal?.invoke(it) }
                 }
                 transportResult?.text("app_transport") == "queue_lookup" -> turn.queueLookup?.invoke()
                 transportResult?.text("app_transport") == "list_lapsed" -> turn.lapsed?.let { instead ->

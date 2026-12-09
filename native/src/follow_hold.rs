@@ -107,7 +107,7 @@ impl FollowHold {
         if ended.is_none() && !self.held && may_begin && !down && seen.host == Host::There {
             self.held = true;
         }
-        let following = self.held || ended.is_none() && !down && matches!(seen.host, Host::There | Host::Held);
+        let following = self.held;
         Card {
             face: if following { Face::Host } else { Face::Own },
             hold: self.held,
@@ -192,7 +192,7 @@ mod tests {
         let mut hold = FollowHold::default();
         let card = hold.turn(behind(0));
         assert!(!card.hold && !card.may_begin, "{card:?}");
-        assert_eq!(card.face, Face::Host);
+        assert_eq!((card.face, card.controls, card.line), (Face::Own, false, None));
         // It begins when the app is next opened.
         assert!(hold.turn(there(9_000)).hold);
     }
@@ -348,8 +348,9 @@ mod tests {
         assert!(hold.turn(there(0)).hold);
         let failed = hold.turn(Seen { card_failed: true, ..there(100) });
         assert_eq!((failed.hold, failed.may_begin, failed.ended), (false, false, Some(Ended::Refused)));
-        // Still on screen: not tried again on every turn.
-        assert!(!hold.turn(there(200)).hold);
+        // Still on screen: not tried again on every turn, and face/controls stay off.
+        let again = hold.turn(there(200));
+        assert_eq!((again.hold, again.face, again.controls), (false, Face::Own, false));
         assert!(!hold.turn(Seen { service_foreground: true, ..behind(300) }).hold);
         assert!(hold.turn(there(5_000)).hold, "shown again");
     }
@@ -363,7 +364,7 @@ mod tests {
             ("S0 nothing anywhere", Seen { host: Host::Nobody, ..base }, Face::Own, false, false),
             ("S1 this phone plays", Seen { host: Host::Here, ..base }, Face::Own, false, false),
             ("S2/S3 follows a host", base, Face::Host, true, true),
-            ("S4 host unreachable", Seen { host: Host::Held, ..base }, Face::Host, false, false),
+            ("S4 host unreachable (not held)", Seen { host: Host::Held, ..base }, Face::Own, false, false),
             ("S5 hand-over", Seen { moving: true, ..base }, Face::Host, true, false),
             ("S6 Android Auto", Seen { in_car: true, host: Host::Nobody, ..base }, Face::Own, false, false),
             ("S7 Offline", Seen { line: Line::Gone, ..base }, Face::Own, false, false),
@@ -373,8 +374,9 @@ mod tests {
             let card = FollowHold::default().turn(seen);
             assert_eq!((card.face, card.hold, card.controls), (face, hold, controls), "{name}");
         }
-        // S4 reached from S2 keeps the hold, controls off.
+        // S4 reached from S2 keeps the hold, controls off, face host.
         let mut held = holding();
-        assert!(held.turn(Seen { host: Host::Held, ..behind(2_000) }).hold);
+        let s4 = held.turn(Seen { host: Host::Held, ..behind(2_000) });
+        assert_eq!((s4.face, s4.hold, s4.controls, s4.line), (Face::Host, true, false, Some(Says::Away)));
     }
 }
