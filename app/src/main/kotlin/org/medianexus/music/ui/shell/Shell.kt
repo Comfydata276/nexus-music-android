@@ -271,6 +271,7 @@ private fun Page(graph: Graph, navigator: Navigator, route: Route) {
         Route.Diagnostics -> DiagnosticsPage(graph, onBack = navigator::backPressed)
         is Route.Album -> AlbumPage(route)
         is Route.Artist -> ArtistPage(route)
+        is Route.ArtistSongs -> org.medianexus.music.ui.lists.ArtistSongsPage(route)
         is Route.Playlist -> PlaylistPage(route)
         Route.Liked -> LikedPage()
         is Route.Genre -> GenrePage(route)

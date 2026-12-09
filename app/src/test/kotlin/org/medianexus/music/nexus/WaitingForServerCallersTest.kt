@@ -64,7 +64,7 @@ class WaitingForServerCallersTest {
         "ui/downloads/DownloadsPage.kt" to 2,
         "ui/home/HomePage.kt" to 8,
         "ui/library/LibraryPage.kt" to 12,
-        "ui/lists/Pages.kt" to 8,
+        "ui/lists/Pages.kt" to 9,
         "ui/lists/SongListPage.kt" to 1,
         "ui/lists/SongsPage.kt" to 3,
         "ui/menu/SongMenuSheet.kt" to 3,

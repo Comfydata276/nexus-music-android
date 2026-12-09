@@ -30,7 +30,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
 import org.medianexus.music.net.Album
@@ -255,28 +254,32 @@ fun ArtistPage(route: Route.Artist) {
     )
     val groups = remember(artist) { artist?.let(::grouped).orEmpty() }
     val scope = rememberCoroutineScope()
-    // "Popular" and "Fans also like", when the server can say (it asks Last.fm): nothing in
-    // their place when it can't, or offline. Asked once the artist's name is known.
+    // "Popular", when the server can say (it asks Last.fm): absent when it can't, or offline.
+    // Asked once the artist's name is known.
     val name = artist?.name.orEmpty()
-    val extras by androidx.compose.runtime.produceState<Pair<List<org.medianexus.music.net.Song>, List<Artist>>?>(null, route.id, name, phone == null) {
+    val popular by androidx.compose.runtime.produceState<List<org.medianexus.music.net.Song>>(emptyList(), route.id, name, phone == null) {
         val library = ui.account?.library ?: return@produceState
-        if (phone != null || name.isEmpty()) return@produceState
-        value = kotlinx.coroutines.coroutineScope {
-            val top = async { runCatching { library.topSongs(name, 5) }.getOrDefault(emptyList()) }
-            val info = async { runCatching { library.artistInfo(route.id) }.getOrNull() }
-            top.await() to info.await()?.similar.orEmpty().filter { it.id.isNotEmpty() && !it.id.startsWith('-') }
+        if (phone != null || name.isEmpty()) {
+            value = emptyList()
+            return@produceState
         }
+        value = loadArtistPopular(library, name)
     }
+    val allSongsRoute = Route.ArtistSongs(
+        route.id,
+        artist?.name?.ifEmpty { null } ?: route.name,
+        artist?.coverArt?.ifEmpty { null } ?: route.cover,
+    )
     ArtistLayout(
         key = route.key,
         hero = hero,
         artist = artist,
         feed = feed,
-        groups = remember(groups, res, extras) {
-            groups.map { (titleRes, albums) -> res.getString(titleRes) to albums.map { it.card(albumByYear(res, it)) } } +
-                listOfNotNull(extras?.second?.takeIf { it.isNotEmpty() }?.let { res.getString(R.string.fans_also_like) to it.map { a -> CardData(org.medianexus.music.ui.parts.CardKind.ARTIST, a.id, a.name, res.getString(R.string.kind_artist), a.coverArt) } })
+        groups = remember(groups, res) {
+            groups.map { (titleRes, albums) -> res.getString(titleRes) to albums.map { it.card(albumByYear(res, it)) } }
         },
-        popular = extras?.first.orEmpty(),
+        popular = popular,
+        onAllSongs = { ui.open(allSongsRoute) },
         onPlay = { shuffle ->
             val library = ui.account?.library ?: return@ArtistLayout
             val name = artist?.name.orEmpty()
@@ -330,6 +333,15 @@ private fun grouped(artist: Artist): List<Pair<Int, List<Album>>> {
     )
 }
 
+/** The heading for an artist page's songs section: "Popular" when the server gave popular
+ *  songs, and "Songs" when none came so the "All songs" control is still there (R4). */
+internal fun artistSongsHeading(hasPopular: Boolean): Int = if (hasPopular) R.string.popular else R.string.songs
+
+/** What the artist page asks the server for beside the artist's albums: only their popular
+ *  songs (never `getArtistInfo2` / "Fans also like", R1). */
+internal suspend fun loadArtistPopular(library: org.medianexus.music.library.Library, name: String): List<org.medianexus.music.net.Song> =
+    if (name.isEmpty()) emptyList() else runCatching { library.topSongs(name, 5) }.getOrDefault(emptyList())
+
 @Composable
 private fun ArtistLayout(
     key: String,
@@ -338,6 +350,7 @@ private fun ArtistLayout(
     feed: org.medianexus.music.ui.shell.PageFeed<Artist>,
     groups: List<Pair<String, List<CardData>>>,
     onPlay: (shuffle: Boolean?) -> Unit,
+    onAllSongs: () -> Unit,
     res: android.content.res.Resources,
     popular: List<org.medianexus.music.net.Song> = emptyList(),
 ) {
@@ -346,9 +359,11 @@ private fun ArtistLayout(
         key = key,
         hero = hero,
         // The header's play button plays the albums; the songs listed are their most popular,
-        // when the server can say (Windows' "Popular").
+        // when the server can say (Windows' "Popular"). Without them, the heading is "Songs"
+        // with the same "All songs" button and no empty rows.
         songs = if (artist == null) null else popular,
-        songsTitle = stringResource(R.string.popular),
+        songsTitle = stringResource(artistSongsHeading(popular.isNotEmpty())),
+        songsAction = if (artist == null) null else (stringResource(R.string.all_songs) to onAllSongs),
         context = hero.title,
         feed = feed,
         empty = if (artist != null && artist.albums.isEmpty()) stringResource(R.string.artist_empty) else "",
@@ -357,6 +372,69 @@ private fun ArtistLayout(
         below = { columns ->
             for ((title, cards) in groups) gridSection(title, cards, { ui.open(it) }, columns)
         },
+    )
+}
+
+/**
+ * Every song in the library credited to one artist, reached from "All songs" on their page:
+ * an ordinary song list (rows, hearts, menus, multi-select, Play/Shuffle, Find & Sort starting
+ * at Title A to Z, FastScroll, offline handling), built off the main thread from the phone's
+ * copy of the library so artists with thousands of songs open without a stall.
+ */
+@Composable
+fun ArtistSongsPage(route: Route.ArtistSongs) {
+    val ui = LocalUi.current
+    val res = LocalResources.current
+    val account = ui.account
+    val copy by (account?.copy?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsStateWithLifecycle()
+    val fetching by (account?.copy?.fetching ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsStateWithLifecycle()
+    val read by (account?.copy?.read ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
+    val phone = org.medianexus.music.ui.downloads.playableOffline()
+    val loaded by androidx.compose.runtime.produceState<Pair<List<org.medianexus.music.net.Song>, Int>?>(null, copy, route.id, phone, read, fetching != null) {
+        val snap = copy
+        if (snap != null) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val places = org.medianexus.music.library.ArtistSongs.places(snap, route.id)
+                val table = snap.songs
+                var secs = 0
+                for (i in places) secs += table.duration(i)
+                org.medianexus.music.library.PlacedSongs.of(table, places) to secs
+            }
+        } else if (read && fetching == null) {
+            val fallback = if (phone != null) org.medianexus.music.library.ArtistSongs.of(phone, route.id) else emptyList()
+            value = fallback to fallback.sumOf { it.duration }
+        } else {
+            value = null
+        }
+    }
+    val songs = loaded?.first
+    val title = remember(copy, route.id, route.name) {
+        route.name.ifEmpty { copy?.artists?.firstOrNull { it.id == route.id }?.name.orEmpty() }
+    }
+    val cover = remember(copy, route.id, route.cover) {
+        route.cover.ifEmpty { copy?.artists?.firstOrNull { it.id == route.id }?.coverArt.orEmpty() }
+    }
+    val meta = remember(loaded, res) {
+        loaded?.let { (list, secs) ->
+            if (list.isEmpty()) "" else "${songCount(res, list.size)}, ${org.medianexus.music.ui.parts.length(res, secs)}"
+        }.orEmpty()
+    }
+    val hero = HeroData(
+        label = stringResource(R.string.all_songs),
+        title = title,
+        meta = meta,
+        cover = cover,
+        round = true,
+    )
+    val feed = remember { org.medianexus.music.ui.shell.PageFeed<Unit>() }
+    LaunchedEffect(feed.refreshCount) { feed.refreshing = false }
+    SongListPage(
+        key = route.key,
+        hero = hero,
+        songs = songs,
+        context = title,
+        feed = feed,
+        empty = stringResource(R.string.artist_songs_empty),
     )
 }
 

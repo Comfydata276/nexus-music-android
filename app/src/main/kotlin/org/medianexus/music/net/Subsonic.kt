@@ -375,9 +375,6 @@ class Subsonic(
 
     suspend fun artist(id: String): Artist = call("getArtist", listOf("id" to id), "artist", Artist.serializer(), ::Artist)
 
-    suspend fun artistInfo(id: String): ArtistInfo =
-        call("getArtistInfo2", listOf("id" to id, "count" to "12"), "artistInfo2", ArtistInfo.serializer(), ::ArtistInfo)
-
     /** The names of artists like this one that the library doesn't have. The server asks
      *  whatever it's been set up with (Last.fm, Deezer), so this can take seconds, and comes
      *  back empty if it has nowhere to ask. */

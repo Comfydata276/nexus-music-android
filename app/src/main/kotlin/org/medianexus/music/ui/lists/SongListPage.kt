@@ -24,6 +24,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.medianexus.music.library.columns
+import org.medianexus.music.library.idAt
 import org.medianexus.music.net.Song
 import org.medianexus.music.ui.parts.ActionBar
 import org.medianexus.music.ui.parts.FailedStrip
@@ -105,8 +106,11 @@ fun SongListPage(
     onMore: ((org.medianexus.music.ui.menu.FromPage) -> Unit)? = null,
     /** Said under the header (a playlist that is someone else's). */
     note: String? = null,
-    /** A heading over the songs (an artist's "Popular"). */
+    /** A heading over the songs (an artist's "Popular" or "Songs"). */
     songsTitle: String? = null,
+    /** An action beside [songsTitle] (an artist's "All songs"): label and tap handler. When
+     *  set and [songs] has loaded, the heading is shown even if [songs] is empty (no rows). */
+    songsAction: Pair<String, () -> Unit>? = null,
 ) {
     val ui = LocalUi.current
     val android = androidx.compose.ui.platform.LocalContext.current
@@ -115,7 +119,7 @@ fun SongListPage(
     // its own mark, and the download button its list's, so a song arriving redraws its row
     // and the button, not the page.
     val marks = rememberDownloadMarks()
-    val ids = remember(songs) { songs?.mapTo(HashSet()) { it.id } ?: emptySet<String>() }
+    val ids = remember(songs, downloadable) { if (!downloadable || songs == null) emptySet() else songs.mapTo(HashSet()) { it.id } }
     val listDownload by remember(marks, ids, key) { derivedStateOf { ListDownload.of(marks.now, ids, key) } }
     val offline by remember(marks) { derivedStateOf { marks.offline } }
     val player = ui.player
@@ -275,7 +279,15 @@ fun SongListPage(
                             ui.rememberSort(key, view.sortedBy(choice))
                         })
                     }
-                    if (songsTitle != null && !songs.isNullOrEmpty()) item(key = "songs-title", contentType = "title") { org.medianexus.music.ui.parts.SectionTitle(songsTitle) }
+                    if (songsTitle != null && songs != null && (songs.isNotEmpty() || songsAction != null)) {
+                        item(key = "songs-title", contentType = "title") {
+                            org.medianexus.music.ui.parts.SectionTitle(
+                                songsTitle,
+                                onShowAll = songsAction?.second,
+                                showAllLabel = songsAction?.first ?: stringResource(org.medianexus.music.R.string.show_all),
+                            )
+                        }
+                    }
                     when {
                         songs == null -> item(key = "loading", contentType = "loading") { SkeletonRows() }
                         songs.isEmpty() -> if (empty.isNotEmpty()) item(key = "empty", contentType = "empty") {
@@ -286,7 +298,7 @@ fun SongListPage(
                             Box(Modifier.fillMaxWidth().heightIn(min = 160.dp)) { PageStatus(PageState.Empty(stringResource(org.medianexus.music.R.string.nothing_matches_here, view.filter.trim()))) }
                         }
                         drawnSongs == null -> {}
-                        else -> items(shown.size, key = { row -> drag.at(shown, row).let { "$it/${drawnSongs[it].id}" } }, contentType = { "song" }) { row ->
+                        else -> items(shown.size, key = { row -> drag.at(shown, row).let { "$it/${drawnSongs.idAt(it)}" } }, contentType = { "song" }) { row ->
                             // Its place in the list itself: what plays, and what marks it playing.
                             // (While a song is dragged, the rows as they are being moved.)
                             val index = drag.at(shown, row)

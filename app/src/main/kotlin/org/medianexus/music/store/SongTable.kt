@@ -88,6 +88,8 @@ class SongTable private constructor(
 
     // What the mixes and "Your stats" read of every song, without making one (see `Mixes`).
     fun artistId(i: Int): String = texts[textRefs[i * TEXTS + ARTIST_ID]]
+    fun credits(i: Int): List<Credit> = credits[textRefs[i * TEXTS + CREDITS]]
+    fun albumArtists(i: Int): List<Credit> = recap[i]?.albumArtists.orEmpty()
     fun genre(i: Int): String = texts[textRefs[i * TEXTS + GENRE]]
     fun year(i: Int): Int = numbers[i * NUMBERS + YEAR]
     fun playCount(i: Int): Int = numbers[i * NUMBERS + PLAY_COUNT]
