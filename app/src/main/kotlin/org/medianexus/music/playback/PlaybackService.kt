@@ -2538,7 +2538,7 @@ class PlaybackService : MediaLibraryService() {
             // "Play" with nothing to play is not playing: Media3 presses play all the same
             // when there was nothing to resume, and left like that the next queue to arrive
             // would start by itself.
-            if (playWhenReady && player.queue.isEmpty) {
+            if (playWhenReady && player.queue.isEmpty && spike?.direct != true) {
                 exo.pause()
                 if (holding) standDown()
             }

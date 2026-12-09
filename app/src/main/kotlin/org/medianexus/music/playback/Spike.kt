@@ -29,7 +29,7 @@ internal class Spike(
     private val enter: (Notification) -> Unit, private val type: () -> Int,
 ) {
     private var follower: MediaSession? = null
-    private var releaseOn: Int? = null   // release the follower when exo reaches this state
+    var direct = false                  // the app's empty-queue guard lets the spike's own play stand
     private var ticking = false
 
     fun mark(what: String) = Log.i(TAG, "MARK $what up=${SystemClock.uptimeMillis()} svc=${System.identityHashCode(service)} type=${type()}")
@@ -37,8 +37,10 @@ internal class Spike(
     init {
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                mark("exo_state=${stateName(state)} items=${exo.mediaItemCount}")
-                if (releaseOn == state) { releaseOn = null; release("on ${stateName(state)}") }
+                mark("exo_state=${stateName(state)} items=${exo.mediaItemCount} pwr=${exo.playWhenReady}")
+            }
+            override fun onIsPlayingChanged(playing: Boolean) { mark("exo_isPlaying=$playing position=${exo.currentPosition}") }
+            override fun onPlayWhenReadyChanged(pwr: Boolean, reason: Int) { mark("exo_playWhenReady=$pwr reason=$reason")
             }
         })
     }
@@ -54,7 +56,7 @@ internal class Spike(
             "takeover" -> takeover(arg ?: "buffer")
             // B: a simulated hand-over answered in the dark: the local card and a ready stream.
             "handover" -> takeover("ready")
-            "teardown" -> { releaseOn = null; exo.stop(); exo.clearMediaItems(); release("teardown")
+            "teardown" -> { direct = false; exo.stop(); exo.clearMediaItems(); release("teardown")
                 androidx.core.app.ServiceCompat.stopForeground(service, androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE)
                 mark("stopForeground done"); service.stopSelf(); mark("stopSelf done") }
         }
@@ -78,14 +80,28 @@ internal class Spike(
         mark("bridge write local starting card on 1001 (receipt: startForeground returned) mode=$mode")
         val url = if (mode == "ready") READY_URL else SLOW_URL
         when (mode) {
-            "buffer" -> { releaseOn = Player.STATE_BUFFERING; play(url) }
+            "buffer" -> { play(url); releaseWhen("held in BUFFERING") { exo.playbackState == Player.STATE_BUFFERING && exo.playWhenReady } }
             "empty" -> { release("before any item (forced cut)"); main.postDelayed({ play(url) }, 3_000) }
-            "ready" -> { releaseOn = Player.STATE_READY; play(url) }
+            "ready" -> { play(url); releaseWhen("local playing") { exo.isPlaying } }
         }
         tick()
     }
 
+    /** Releases the follower 2 s after the local play, once the precondition holds (checked every 100 ms). */
+    private fun releaseWhen(what: String, holds: () -> Boolean) {
+        val since = SystemClock.uptimeMillis()
+        main.postDelayed(object : Runnable {
+            override fun run() {
+                if (follower == null) return
+                if (holds()) release("$what: state=${stateName(exo.playbackState)} pwr=${exo.playWhenReady} playing=${exo.isPlaying}")
+                else if (SystemClock.uptimeMillis() - since > 20_000) mark("PRECONDITION NOT MET ($what) state=${stateName(exo.playbackState)} pwr=${exo.playWhenReady}")
+                else main.postDelayed(this, 100)
+            }
+        }, 2_000)
+    }
+
     private fun play(url: String) {
+        direct = true
         exo.setMediaItem(MediaItem.fromUri(url)); exo.prepare(); exo.play()
         mark("local item set and play asked url=$url")
     }
