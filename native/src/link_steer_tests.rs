@@ -4393,68 +4393,34 @@ fn followed_playing() -> (Rig, Output) {
     followed_den(applied)
 }
 
-/// R3: on screen, a playing host's position turns every 250 ms; with nothing painting there is
-/// no position turn, and the next look at the host is 30 s after the last, not 5 s.
+/// P71 after the second read: nothing painting changes nothing in the turn's pace. A playing
+/// followed host still has its position turn every 250 ms and its look every 5 s, as on screen.
 #[test]
-fn a_followed_host_with_nothing_painting_takes_no_position_turns_and_is_looked_at_every_30_s() {
-    let (mut rig, _) = followed_playing();
-    rig.follow = painting(true);
-    assert_eq!(rig.turn(300, Event::Tick, stopped(), &no_command, &|| None).next_ms, Some(550));
-    rig.follow = painting(false);
-    // Driven by its own wakes: a one-shot or two (this phone's own sound settling), then the look.
-    let mut next = rig.turn(400, Event::Tick, stopped(), &no_command, &|| None).next_ms;
-    let (mut turns, mut looked) = (Vec::new(), None);
-    while let Some(due) = next.filter(|due| *due <= 30_200) {
-        let out = rig.turn(due, Event::Tick, stopped(), &no_command, &|| None);
-        turns.push(due);
-        if !full_looks(&out).is_empty() {
-            looked = Some(due);
-            break;
+fn a_followed_host_with_nothing_painting_keeps_its_250_ms_position_turns_and_5_s_looks() {
+    for presenting in [true, false] {
+        let (mut rig, _) = followed_playing();
+        rig.follow = painting(presenting);
+        assert_eq!(rig.turn(300, Event::Tick, stopped(), &no_command, &|| None).next_ms, Some(550), "presenting {presenting}");
+        // Driven by its own wakes: never more than 250 ms apart, and the look 5 s after the last.
+        let mut next = rig.turn(400, Event::Tick, stopped(), &no_command, &|| None).next_ms;
+        let (mut at, mut looked) = (400, None);
+        while let Some(due) = next.filter(|due| *due <= 6_000) {
+            assert!(due - at <= 250, "presenting {presenting}: a gap from {at} to {due}");
+            let out = rig.turn(due, Event::Tick, stopped(), &no_command, &|| None);
+            at = due;
+            if !full_looks(&out).is_empty() {
+                looked = Some(due);
+                break;
+            }
+            next = out.next_ms;
         }
-        next = out.next_ms;
+        assert!(looked.is_some_and(|at| (5_200..5_450).contains(&at)), "presenting {presenting}: looked at {looked:?}");
     }
-    assert_eq!(looked, Some(30_200), "the look at 200, then 30 s: turns at {turns:?}");
-    assert!(turns.len() <= 3, "{turns:?}");
 }
 
-/// R3, the flip back: presenting again after a quiet stretch looks at once and paints at today's
-/// pace; a flip back inside one look interval keeps the look of under 5 s ago.
-#[test]
-fn presenting_again_looks_at_once_after_a_quiet_stretch_and_a_flip_inside_one_interval_keeps_todays_pace() {
-    let (mut rig, _) = followed_playing();
-    rig.follow = painting(false);
-    rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
-    rig.follow = painting(true);
-    let soon = rig.turn(2_000, Event::Tick, stopped(), &no_command, &|| None);
-    assert!(full_looks(&soon).is_empty(), "the look at 200 is under 5 s old");
-    assert_eq!(soon.next_ms, Some(2_250));
-    rig.follow = painting(false);
-    rig.turn(2_100, Event::Tick, stopped(), &no_command, &|| None);
-    rig.follow = painting(true);
-    let back = rig.turn(12_000, Event::Tick, stopped(), &no_command, &|| None);
-    assert_eq!(full_looks(&back).len(), 1, "looked at once: {:?}", back.effects);
-    assert_eq!(back.next_ms, Some(12_250));
-}
-
-/// R3: the host's news in the 30 s gap is a turn at once, painted, with its look; still no
-/// position turn.
-#[test]
-fn a_host_announcement_in_the_30_s_gap_is_a_turn_at_once_with_its_look() {
-    let (mut rig, _) = followed_playing();
-    rig.follow = painting(false);
-    rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
-    let b = harbour(&rig);
-    let mut notice = harbour_facts(true);
-    notice["mask"] = 102.into();
-    rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, measured(&b, notice));
-    let out = rig.turn(10_000, Event::Ingress, stopped(), &no_command, &|| None);
-    assert_eq!(out.snapshot["remote_preview"]["title"], "Harbour Road", "{}", out.snapshot);
-    assert_eq!(full_looks(&out).len(), 1, "{:?}", out.effects);
-    assert_ne!(out.next_ms, Some(10_250));
-}
-
-/// R5: a press made with nothing painting, on a view 20 s old, is not sent on that view: core
-/// reads a Full after the press first, and the Next goes once it has come.
+/// R5: a press made with nothing painting, on a view 20 s old (a phone frozen behind and back),
+/// is not sent on that view: core reads a Full after the press first, and the Next goes once it
+/// has come.
 #[test]
 fn a_press_with_nothing_painting_waits_for_a_full_read_after_it() {
     let (mut rig, painted) = followed_playing();
@@ -4478,10 +4444,10 @@ fn a_press_with_nothing_painting_waits_for_a_full_read_after_it() {
     assert_eq!(nexts([&sent]), 1, "{:?}", sent.effects);
 }
 
-/// R1/R2: the card is in the snapshot in one-host mode only, and the line down's two minutes
-/// are a wake of the turn's own.
+/// R1/R2: the card is in the snapshot in one-host mode only; the line down's two minutes are
+/// decided on the first turn at or after them (no wake of their own: the base's pace).
 #[test]
-fn the_follower_card_is_decided_each_turn_and_the_line_downs_two_minutes_wake_the_turn() {
+fn the_follower_card_is_decided_each_turn_and_the_line_downs_two_minutes_end_it_on_the_next_turn() {
     let (mut rig, _) = followed_playing();
     rig.follow = painting(true);
     let shown = rig.turn(300, Event::Tick, stopped(), &no_command, &|| None);
@@ -4495,7 +4461,7 @@ fn the_follower_card_is_decided_each_turn_and_the_line_downs_two_minutes_wake_th
     let card = &down.snapshot["card"];
     assert_eq!((&card["hold"], &card["line"], &card["ends_at_ms"], &card["controls"]),
         (&json!(true), &json!("reconnecting"), &json!(121_000), &json!(false)), "{card}");
-    assert!(down.next_ms.is_some_and(|at| at <= 121_000), "{:?}", down.next_ms);
+    assert_eq!(rig.turn(120_999, Event::Tick, stopped(), &no_command, &|| None).snapshot["card"]["hold"], json!(true));
     let over = rig.turn(121_000, Event::Tick, stopped(), &no_command, &|| None);
     assert_eq!((&over.snapshot["card"]["hold"], &over.snapshot["card"]["ended"]), (&json!(false), &json!("line_down")));
 

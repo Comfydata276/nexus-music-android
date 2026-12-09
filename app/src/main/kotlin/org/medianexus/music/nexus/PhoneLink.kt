@@ -256,6 +256,7 @@ internal class PhoneLink(
     val takeoverFallbacks = fallbacks.asStateFlow()
     private var lastChoice: LinkSide.ChoiceState? = null
     private var lastCard: JsonObject? = null
+    private var lastNoted: List<String?>? = null
 
     // One-host mode: what the screens read (P25's HostUi), filled from core's HostView.
     private val hostUi = MutableStateFlow<HostUi?>(null)
@@ -1161,7 +1162,12 @@ internal class PhoneLink(
                 lastCard = card
                 if (card != null) {
                     if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "card at=$drivenAt $card")
-                    cardDecided(card)
+                    // Noted only when the hold, face, line or end changes, not on each screen edge.
+                    val kinds = FollowFacts.kinds(card)
+                    if (kinds != lastNoted) {
+                        lastNoted = kinds
+                        cardDecided(card)
+                    }
                 }
             }
         }
@@ -1564,13 +1570,13 @@ internal data class FollowFacts(val visible: Boolean, val interactive: Boolean, 
 
     companion object {
         /** Diagnostics' line for a decision: its kinds only (no device, song or account). */
+        fun kinds(card: JsonObject): List<String?> = listOf("hold", "face", "line", "ended").map { card[it]?.jsonPrimitive?.contentOrNull }
+
         fun note(card: JsonObject): String {
-            fun on(key: String) = card[key]?.jsonPrimitive?.booleanOrNull == true
             val line = card.text("line")
             val ended = card.text("ended")
             return "Follower card (decided, not shown): face ${card.text("face")}, " +
-                (if (on("hold")) "held" else "not held") + (if (on("may_begin")) ", may begin" else "") +
-                (if (on("controls")) ", controls on" else ", controls off") +
+                (if (card["hold"]?.jsonPrimitive?.booleanOrNull == true) "held" else "not held") +
                 (line?.let { ", line $it" } ?: "") +
                 (if (card["ends_at_ms"]?.jsonPrimitive?.longOrNull != null) ", ends 2 minutes after the line went down" else "") +
                 (ended?.let { ", ended: $it" } ?: "")

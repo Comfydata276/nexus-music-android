@@ -309,7 +309,7 @@ struct Input {
     events: Vec<HostEvent>,
     /// One-host mode (P71): the app on screen, its screen lit as well (`presenting`), the
     /// playback service in Android's foreground, and Android refusing the card since the last
-    /// turn. Absent: today's cadence, and no card decided.
+    /// turn. Absent: no card decided. (The turn's own pace does not read them.)
     #[serde(default)]
     follow: Option<FollowSeen>,
 }
@@ -317,6 +317,8 @@ struct Input {
 #[derive(Clone, Copy, Deserialize)]
 struct FollowSeen {
     visible: bool,
+    // (P71 slice B paces the turns by it; slice A's quiet cadence was taken out.)
+    #[allow(dead_code)]
     presenting: bool,
     service_foreground: bool,
     #[serde(default)]
@@ -1365,9 +1367,6 @@ impl Phone {
         other_host_named: &dyn Fn(u64),
     ) -> Output {
         let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events, follow } = input;
-        // P71 R3: with nothing painting (the app behind, or its screen off), no position turns and
-        // a look at the followed host only every 30 s; the host's own news still turns at once.
-        let presenting = follow.is_none_or(|follow| follow.presenting);
         let mut contract_broken = Vec::new();
         // C6: with the switch off nothing of the port's events is sent.
         if self.host.is_none() && !events.is_empty() {
@@ -1889,7 +1888,7 @@ impl Phone {
             // Steer discovery, including paced Busy probes, has its own core deadline.
             let look = (!steer).then(|| {
                 rows.iter().filter(|row| authorized(row.peer, now_ms)).filter_map(|row| {
-                    let every = if selected == Some(row.peer) && presenting { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
+                    let every = if selected == Some(row.peer) { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
                     self.looked.get(&row.peer.place).map(|at| at.saturating_add(every))
                 }).filter(|at| *at > now_ms).min()
             }).flatten();
@@ -1900,7 +1899,7 @@ impl Phone {
                     _ => Some(now_ms),
                 }.map(|at| at.max(now_ms.saturating_add(250)))
             });
-            let position = (presenting && routing.displayed_playing()).then(|| now_ms.saturating_add(250));
+            let position = routing.displayed_playing().then(|| now_ms.saturating_add(250));
             // (P74b F1: a waiting seek is dropped on time even with nothing else due.)
             let seek_due = self.seek_wanted.as_ref().map(|wanted| wanted.at_ms.saturating_add(SEEK_WAITS_MS + 1));
             wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due],
@@ -2210,7 +2209,8 @@ impl Phone {
             "away": words::NOT_HERE,
         });
         let mut snapshot = snapshot;
-        let next_ms = next_ms.into_iter().chain(self.legacy_keys.deadline()).chain(card.and_then(|card| card.ends_at_ms)).min();
+        // (The card's two minutes are no wake of their own: the turn's pace is the base's.)
+        let next_ms = next_ms.into_iter().chain(self.legacy_keys.deadline()).min();
         if let Some(card) = card {
             snapshot["card"] = serde_json::to_value(card).unwrap_or(Value::Null);
         }
