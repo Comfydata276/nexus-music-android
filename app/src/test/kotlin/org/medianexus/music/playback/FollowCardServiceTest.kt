@@ -51,7 +51,7 @@ import org.robolectric.annotation.Config
 class FollowCardServiceTest {
     @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
 
-    private val app = RuntimeEnvironment.getApplication()
+    private val app = RuntimeEnvironment.getApplication() as App
     private val main = Handler(Looper.getMainLooper())
     private var service: PlaybackService? = null
 
@@ -221,6 +221,7 @@ class FollowCardServiceTest {
                 return MediaNotification(1001, Notification())
             }
             override fun handleCustomCommand(session: MediaSession, action: String, extras: Bundle) = false
+            override fun getNotificationChannelInfo() = MediaNotification.Provider.NotificationChannelInfo("default_channel_id", "Playback")
         }
         val own = OwnButtons(inner, OwnMark(), press = {}, note = {}, suppressUpdates = { held })
         val dummySession = MediaSession.Builder(app, HostPlayer(Looper.getMainLooper()) { _, _ -> })
@@ -228,10 +229,9 @@ class FollowCardServiceTest {
         try {
             val af = object : MediaNotification.ActionFactory {
                 override fun createMediaAction(s: MediaSession, icon: androidx.core.graphics.drawable.IconCompat, title: CharSequence, command: Int) = error("unused")
-                override fun createMediaActionFromCommandButton(s: MediaSession, b: CommandButton) = error("unused")
                 override fun createCustomAction(s: MediaSession, icon: androidx.core.graphics.drawable.IconCompat, title: CharSequence, customAction: String, extras: Bundle) = error("unused")
                 override fun createCustomActionFromCustomCommandButton(s: MediaSession, b: CommandButton) = error("unused")
-                override fun createMediaActionPendingIntent(s: MediaSession, command: Long) = error("unused")
+                override fun createMediaActionPendingIntent(s: MediaSession, command: Int) = error("unused")
                 override fun createNotificationDismissalIntent(s: MediaSession) = error("unused")
             }
             own.createNotification(dummySession, ImmutableList.of(), af) { delivered++ }

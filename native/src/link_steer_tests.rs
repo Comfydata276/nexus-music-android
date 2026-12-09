@@ -4546,16 +4546,29 @@ fn reconnect_after_ten_seconds_keeps_hold_across_ready_until_host_word() {
 }
 
 /// B1 fix (d): Offline (Event::Leave) ends the hold on the same turn without waiting for
-/// line_status="offline", and a host-to-host move disables card controls with line="moving".
+/// line_status="offline", and both a take-here and an active `HostSide.moving_to` row disable
+/// card controls with line="moving".
 #[test]
 fn offline_leave_ends_hold_immediately_and_host_to_host_move_marks_moving() {
     let (mut rig, _) = followed_playing();
     rig.follow = painting(true);
     assert_eq!(rig.turn(250, Event::Tick, stopped(), &no_command, &|| None).snapshot["card"]["hold"], true);
+    // Phone takes music from Den: card controls disable with line="moving".
+    let taking = rig.turn(300, Event::HostControl {
+        view: None, device: Some(rig.den.device.get()), action: ScreenAction::TakeHere, list: None, summary: None,
+    }, stopped(), &no_command, &|| None);
+    assert_eq!((&taking.snapshot["card"]["hold"], &taking.snapshot["card"]["controls"], &taking.snapshot["card"]["line"]),
+        (&json!(true), &json!(false), &json!("moving")), "{}", taking.snapshot["card"]);
+    // Also exercise `host_moving` (`HostSide.moving_to` on a `play_on` row): with nobody hosting,
+    // choose Annex (sets `moving_to = Annex`), then Den claims while Annex's move is still pending.
     let annex_dev = annex_joins(&rig);
     let annex_place = PlaceId::from_bytes([3; 16]);
     let annex_peer = LivePeer { line: LINE, place: annex_place, device: annex_dev };
-    let looked = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    use nexus_core::link::host::Heard;
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: LINE, word: line::Word { n: 2, device: None, act: None, away: false, car: false, seen: 0 },
+    }));
+    let looked = rig.turn(350, Event::Ingress, stopped(), &no_command, &|| None);
     let brief = sends(&looked).find(|f| f.to == annex_place && matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Brief), _)))).unwrap();
     let annex_state = live_state! {
         speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 1 },
@@ -4567,15 +4580,18 @@ fn offline_leave_ends_hold_immediately_and_host_to_host_move_marks_moving() {
         from: annex_place, device: annex_dev, kind: PeerKind::Answer,
         nonce: brief.nonce, number: brief.number, payload: annex_state.payload().unwrap(),
     });
-    let shown = rig.turn(350, Event::Ingress, stopped(), &no_command, &|| None);
+    let shown = rig.turn(400, Event::Ingress, stopped(), &no_command, &|| None);
     let annex_row = shown.snapshot["host"]["play_on"].as_array().unwrap().iter()
         .find(|row| row["name"] == "Annex").unwrap()["handle"].as_u64().unwrap();
-    let moving = rig.turn(400, serde_json::from_value(json!({"choose": {"row": annex_row}})).unwrap(),
-        stopped(), &no_command, &|| None);
+    let _chose = rig.turn(450, Event::Choose { row: annex_row }, stopped(), &no_command, &|| None);
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: LINE, word: line::Word { n: 3, device: Some(rig.den.device), act: Some(Act::new(2).unwrap()), away: false, car: false, seen: 0 },
+    }));
+    let moving = rig.turn(500, Event::Ingress, stopped(), &no_command, &|| None);
     assert_eq!((&moving.snapshot["card"]["hold"], &moving.snapshot["card"]["controls"], &moving.snapshot["card"]["line"]),
         (&json!(true), &json!(false), &json!("moving")), "{}", moving.snapshot["card"]);
     // Offline: Event::Leave arrives one turn before line_status="offline", and ends the hold at once.
-    let left = rig.turn(500, Event::Leave, stopped(), &no_command, &|| None);
+    let left = rig.turn(550, Event::Leave, stopped(), &no_command, &|| None);
     assert_eq!((&left.snapshot["card"]["hold"], &left.snapshot["card"]["face"], &left.snapshot["card"]["ended"]),
         (&json!(false), &json!("own"), &json!("let_go")), "{}", left.snapshot["card"]);
 }

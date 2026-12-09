@@ -631,7 +631,7 @@ class PlaybackService : MediaLibraryService() {
         if (holding && !startInForegroundRequired) return com.google.common.util.concurrent.Futures.immediateVoidFuture()
         val updated = super.onUpdateNotificationAsync(session, startInForegroundRequired)
         if (!startInForegroundRequired) {
-            updated.addListener({ if (runCatching { updated.get() }.isSuccess) noteForeground(false) }, androidx.core.content.ContextCompat.getMainExecutor(this))
+            updated.addListener({ if (runCatching { updated.get() }.isSuccess) noteForeground(inForeground()) }, androidx.core.content.ContextCompat.getMainExecutor(this))
         }
         if (startInForegroundRequired) {
             updated.addListener({
@@ -1009,7 +1009,8 @@ class PlaybackService : MediaLibraryService() {
                 return FollowCard.isCallerAllowed(controller.packageName, controller.uid, pkgs, trusted, known, !trusted && !known && graph.controlApps.allowed(controller.packageName, controller.uid))
             }
             override fun enterForeground(notification: android.app.Notification) {
-                foreground.startForHold(); foreground.enter(notification); noteForeground(true)
+                if (!inForegroundNow) foreground.startForHold()
+                foreground.enter(notification); noteForeground(true)
             }
             override fun leaveForeground() {
                 runCatching { foreground.leave() }; runCatching { foreground.cancelNotification() }; noteForeground(false)
