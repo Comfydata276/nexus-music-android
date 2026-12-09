@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -290,6 +291,52 @@ class KeepingUpTest {
         bodies.send("a,b,c")
         pages.freshChange(spec, sameBody = true)
         assertEquals(3, decoded)
+    }
+
+    /** S1: signed out (from elsewhere, or a forced sign-out) with Liked songs still composed and
+     *  its reading out: the account is closed and its work cancelled. The page's look ends, not
+     *  taking the closed account for Offline, and leaves its thread (the UI's) free. */
+    @Test
+    fun aLookWhoseAccountIsLetGoOfMidReadEndsAndFreesItsThread() = runBlocking {
+        val rig = rig()
+        val ui = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } }
+        val uiDispatcher = ui.asCoroutineDispatcher()
+        try {
+            val look = CoroutineScope(uiDispatcher).launch { rig.keeping.look(likedSpec, "opened") }
+            withTimeout(never) { while (rig.pages.inFlightFor("liked") == 0) kotlinx.coroutines.delay(5) }
+            rig.keeping.close()
+            scope.cancel()
+            withTimeout(5_000) { look.join() }
+            assertEquals(1, withTimeout(5_000) { kotlinx.coroutines.withContext(uiDispatcher) { 1 } })
+        } finally {
+            ui.shutdownNow()
+        }
+    }
+
+    /** S4: an open playlist's page is made of two answers (its songs, and the list of playlists).
+     *  The list of playlists coming back the same says nothing of its songs: songs changed
+     *  elsewhere are shown. */
+    @Test
+    fun anOpenPlaylistWhoseSongsChangedWhileTheListOfPlaylistsDidNotIsShownChanged() = runBlocking {
+        val rig = rig()
+        val details = Channel<List<String>>(Channel.UNLIMITED)
+        val spec = PageSpec("playlist:p1", Found.serializer()) {
+            // As playlistCounted: both answers read under the one body check given, the list of
+            // playlists the same each time.
+            val same = kotlin.coroutines.coroutineContext[org.medianexus.music.net.SameBody]
+            same?.seen = org.medianexus.music.net.SameBody.hash("the same playlists".toByteArray())
+            if (same != null && same.seen == same.kept) throw org.medianexus.music.net.SameBody.Same()
+            Found(songs = details.receive().map { Song(id = it) })
+        }
+        suspend fun shown() = rig.pages.kept(spec)?.songs?.map { it.id }
+        details.send(listOf("a"))
+        val first = scope.launch { rig.keeping.look(spec, "opened") }
+        withTimeout(never) { while (shown() != listOf("a")) kotlinx.coroutines.delay(5) }
+        first.cancelAndJoin()
+        details.send(listOf("a", "b"))
+        val again = scope.launch { rig.keeping.look(spec, "forced") }
+        withTimeout(never) { while (shown() != listOf("a", "b")) kotlinx.coroutines.delay(5) }
+        again.cancelAndJoin()
     }
 
     @Test

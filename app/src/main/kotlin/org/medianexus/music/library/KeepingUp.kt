@@ -62,6 +62,9 @@ class KeepingUp(
     /** How many heart readings have been answered and dealt with (for tests). */
     internal val heartsRead = MutableStateFlow(0)
 
+    /** Closed, or its account's work cancelled: nothing more is asked or looked at. */
+    private val over: Boolean get() = closed || !scope.isActive
+
     private fun ask(given: Core.OwnIn): Core.OwnOut =
         if (closed) Core.OwnOut() else Core.own(given)
 
@@ -113,7 +116,8 @@ class KeepingUp(
      */
     suspend fun look(spec: PageSpec<*>, moment: String) {
         var next = moment
-        while (true) {
+        // (Signed out, or its account let go of: the look ends, never taken for Offline.)
+        while (!over) {
             val seen = Core.OwnSeen(onScreen = true, windowShown = true, offline = offline.value)
             val ticket = ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = next, now = clock(), seen = seen)).ticket
             next = "tick"
@@ -128,7 +132,10 @@ class KeepingUp(
                     ask(Core.OwnIn(own = own, call = "list_answered", key = spec.key, ticket = ticket)).yes
                 }
                 try {
-                    pages.freshChange(spec, answered, sameBody = true)
+                    // (An open playlist's page is made of two answers, its songs and the list of
+                    // playlists: one the same as before says nothing of the other, so it is
+                    // always read whole. Liked songs and the playlists are one answer each.)
+                    pages.freshChange(spec, answered, sameBody = !spec.key.startsWith("playlist:"))
                     // (Joined to a reading the page itself had begun: that one's answer is this one's.)
                     if (!told) answered()
                 } catch (_: ApiError) {
@@ -137,6 +144,7 @@ class KeepingUp(
                     listsSettled.update { it + 1 }
                 }
             }.join()
+            if (over) return
             val settled = listsSettled.value
             val now = clock()
             val at = ask(Core.OwnIn(own = own, call = "list_next", key = spec.key, now = now, seen = seen.copy(offline = offline.value))).at
