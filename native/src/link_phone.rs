@@ -29,7 +29,7 @@ use nexus_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{call_private, client::{link_authorized, link_claim_for_stop, link_phone, take_link_ingress, take_link_like_hints}, link_ingress::{FullVolume, Ingress}};
+use crate::{call_private, client::{link_authorized, link_claim_for_stop, link_phone, take_link_batch}, link_ingress::{FullVolume, Ingress}};
 
 #[path = "link_volume_keys.rs"]
 mod volume_keys;
@@ -1428,8 +1428,11 @@ impl Phone {
         self.drain_press_outcomes();
         let mut effects = Vec::new();
         let mut ingress_fault = false;
-        match take_link_ingress(machine) {
-            Ok(inputs) => for input in inputs {
+        let mut like_hints = Vec::new();
+        match take_link_batch(machine) {
+            Ok((inputs, hints)) => {
+                like_hints = hints;
+                for input in inputs {
                 // (Judged by the line each input came over: a player of account 1 is not told
                 // on account 2's line, and is told again on its own.)
                 if let Some(line) = input.line() {
@@ -1507,6 +1510,7 @@ impl Phone {
                     }
                 }
                 effects.extend(received);
+                }
             },
             Err(()) => {
                 ingress_fault = true;
@@ -1518,7 +1522,6 @@ impl Phone {
         // The rest of the turn speaks on the current line.
         withheld.set(self.place_kinds.as_ref().is_some_and(|(line, _)| foreign(*line)));
         let mut staged = Vec::new();
-        let like_hints = take_link_like_hints(machine);
         if !ingress_fault {
             for (line, peer, hint) in like_hints {
                 if !foreign(line) && self.place_kinds.as_ref().is_some_and(|(cur, _)| *cur == line) && authorized(peer, now_ms) {
@@ -5281,6 +5284,28 @@ mod tests {
             assert!(like_sends(&out_re).is_empty());
             let out_late = run_turn(&mut phone, 3_200, Event::Tick, true);
             assert!(like_sends(&out_late).is_empty(), "queued hint before drop must not send on new line");
+
+            // P84b-min: single-lock take_link_batch drains Ready and a same-line like hint together.
+            let line3 = LineId { account_generation: 1, line_generation: 3 };
+            let peer3 = LivePeer { line: line3, place: pc_place, device: pc_dev };
+            let hint3 = FromPeer {
+                from: pc_place, device: pc_dev, nonce: Nonce::from_bytes([31; 16]),
+                kind: PeerKind::State, number: None,
+                payload: LikeHint::Songs(vec!["batch-one".into()]).payload().unwrap(),
+            };
+            test_push_ingress(machine, make_ready(line3));
+            test_dispatch(machine, peer3, &hint3);
+            let (batch_inputs, batch_hints) = take_link_batch(machine).expect("batch ok");
+            assert_eq!(batch_inputs.len(), 1);
+            assert_eq!(batch_hints.len(), 1);
+            let (empty_inputs, empty_hints) = take_link_batch(machine).expect("batch drained");
+            assert!(empty_inputs.is_empty() && empty_hints.is_empty());
+
+            // And a single turn delivers Ready + first hint from that batch together.
+            test_push_ingress(machine, make_ready(line3));
+            test_dispatch(machine, peer3, &hint3);
+            let out_batch = run_turn(&mut phone, 4_100, Event::Ingress, true);
+            assert!(out_batch.effects.iter().any(|e| e.get("like_hint") == Some(&json!({"ids": ["batch-one"]}))));
 
             test_close_machine(machine);
         }

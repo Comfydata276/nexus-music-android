@@ -312,4 +312,20 @@ class LikeHintsTest {
         val ok = held.submit(Pending.Star("song", "s-ok", true, at = 3L))
         assertEquals(HeldChanges.Outcome.TAKEN, ok)
     }
+
+    @Test
+    fun p84bFrontTransitionAtInstantOfHintNeverDropsShownHint() = runBlocking {
+        // Forces the exact P84b race: keeping.start() runs like_drain on Dispatchers.IO while front=false;
+        // caller flips front=true and delivers a hint immediately on the next line, repeated 50 times.
+        repeat(50) { i ->
+            val rig = rig()
+            rig.keeping.front.value = true
+            rig.keeping.likeHintReceived(listOf("a"), all = false)
+            val (id, ans) = withTimeout(5_000) { songAsks.receive() }
+            assertEquals("iteration $i", "a", id)
+            ans.complete(a.copy(starred = "2026-12-10"))
+            withTimeout(5_000) { rig.likes.liked.first { "a" in it } }
+            rig.keeping.close()
+        }
+    }
 }

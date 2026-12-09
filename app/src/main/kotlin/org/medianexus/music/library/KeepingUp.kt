@@ -60,6 +60,7 @@ class KeepingUp(
 
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val hintWake = Channel<Unit>(Channel.CONFLATED)
+    private val hintLock = Any()
     private val onScreen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** Bumped as each own-list reading settles, answered or failed (F5). */
@@ -80,7 +81,7 @@ class KeepingUp(
             var wasOffline = offline.value
             combine(song, front, offline) { _, _, off -> off }.collect { off ->
                 // Offline mode switched on: no answer to a look asked before now is taken.
-                if (off && !wasOffline) ask(Core.OwnIn(own = own, call = "offline", offline = true))
+                if (off && !wasOffline) synchronized(hintLock) { ask(Core.OwnIn(own = own, call = "offline", offline = true)) }
                 wasOffline = off
                 wake.trySend(Unit)
                 hintWake.trySend(Unit)
@@ -98,12 +99,16 @@ class KeepingUp(
         scope.launch {
             while (isActive) {
                 val now = clock()
-                val onLiked = "liked" in onScreen
-                val out = ask(Core.OwnIn(
-                    own = own, call = "like_drain", now = now, song = song.value, shown = front.value, offline = offline.value,
-                    seen = Core.OwnSeen(onScreen = onLiked, windowShown = front.value, offline = offline.value),
-                    pending = likes.pendingSongIds(), listWanted = likedSpec != null && (onLiked || likes.known.value),
-                ))
+                val out = synchronized(hintLock) {
+                    val onLiked = "liked" in onScreen
+                    val shown = front.value
+                    val off = offline.value
+                    ask(Core.OwnIn(
+                        own = own, call = "like_drain", now = now, song = song.value, shown = shown, offline = off,
+                        seen = Core.OwnSeen(onScreen = onLiked, windowShown = shown, offline = off),
+                        pending = likes.pendingSongIds(), listWanted = likedSpec != null && (onLiked || likes.known.value),
+                    ))
+                }
                 for (id in out.songs) readHintSong(id)
                 out.ticket?.let { ticket -> likedSpec?.let { spec -> readListTicket(spec, ticket, hintIo) } }
                 out.read?.let(::readHeart)
@@ -115,22 +120,22 @@ class KeepingUp(
 
     fun likeHintReceived(ids: List<String>?, all: Boolean) {
         if (over) return
-        ask(Core.OwnIn(own = own, call = "like_hint", ids = ids.orEmpty(), all = all, shown = front.value, offline = offline.value, pending = likes.pendingSongIds()))
+        synchronized(hintLock) { ask(Core.OwnIn(own = own, call = "like_hint", ids = ids.orEmpty(), all = all, shown = front.value, offline = offline.value, pending = likes.pendingSongIds())) }
         hintWake.trySend(Unit)
     }
 
     fun likeLineLost() {
         if (over) return
-        ask(Core.OwnIn(own = own, call = "like_line_lost"))
+        synchronized(hintLock) { ask(Core.OwnIn(own = own, call = "like_line_lost")) }
         hintWake.trySend(Unit)
     }
 
     private fun readHintSong(id: String) {
-        val askedAt = wall()
         scope.launch(hintIo) {
+            val askedAt = wall()
             val result = try { readSong(id) to true } catch (e: ApiError.Server) { if (e.code == 70L) Song(id = id) to false else null } catch (_: ApiError) { null }
             if (!over && !offline.value && result != null) likes.heardSong(result.first, result.second && result.first.starred != null, askedAt)
-            ask(Core.OwnIn(own = own, call = "like_song_done", key = id, shown = front.value, offline = offline.value, pending = likes.pendingSongIds()))
+            synchronized(hintLock) { ask(Core.OwnIn(own = own, call = "like_song_done", key = id, shown = front.value, offline = offline.value, pending = likes.pendingSongIds())) }
             hintWake.trySend(Unit)
         }
     }
@@ -140,7 +145,7 @@ class KeepingUp(
             var told = false
             val answered = {
                 told = true
-                if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true))
+                synchronized(hintLock) { if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true)) }
                 ask(Core.OwnIn(own = own, call = "list_answered", key = spec.key, ticket = ticket)).yes
             }
             try {
