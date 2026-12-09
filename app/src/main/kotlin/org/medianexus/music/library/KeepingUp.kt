@@ -43,6 +43,10 @@ class KeepingUp(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     /** The clock [Likes] orders what it hears by. */
     private val wall: () -> Long = System::currentTimeMillis,
+    /** Liked songs page spec for bulk peer hints (P84). */
+    private val likedSpec: PageSpec<*>? = null,
+    /** Bounded worker pool for hint-started reads so playback/steering workers stay free (P5). */
+    private val hintIo: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
 ) {
     private val own = Core.ownOpen()
     @Volatile private var closed = false
@@ -55,6 +59,8 @@ class KeepingUp(
     val front = MutableStateFlow(false)
 
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val hintWake = Channel<Unit>(Channel.CONFLATED)
+    private val onScreen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** Bumped as each own-list reading settles, answered or failed (F5). */
     private val listsSettled = MutableStateFlow(0)
@@ -77,6 +83,7 @@ class KeepingUp(
                 if (off && !wasOffline) ask(Core.OwnIn(own = own, call = "offline", offline = true))
                 wasOffline = off
                 wake.trySend(Unit)
+                hintWake.trySend(Unit)
             }
         }
         scope.launch {
@@ -88,7 +95,64 @@ class KeepingUp(
                 withTimeoutOrNull(if (at == null) Long.MAX_VALUE else (at - now).coerceAtLeast(1)) { wake.receive() }
             }
         }
+        scope.launch {
+            while (isActive) {
+                val now = clock()
+                val onLiked = "liked" in onScreen
+                val out = ask(Core.OwnIn(
+                    own = own, call = "like_drain", now = now, song = song.value, shown = front.value, offline = offline.value,
+                    seen = Core.OwnSeen(onScreen = onLiked, windowShown = front.value, offline = offline.value),
+                    pending = likes.pendingSongIds(), listWanted = likedSpec != null && (onLiked || likes.known.value),
+                ))
+                for (id in out.songs) readHintSong(id)
+                out.ticket?.let { ticket -> likedSpec?.let { spec -> readListTicket(spec, ticket, hintIo) } }
+                out.read?.let(::readHeart)
+                val at = out.at
+                withTimeoutOrNull(if (at == null) Long.MAX_VALUE else (at - now).coerceAtLeast(1)) { hintWake.receive() }
+            }
+        }
     }
+
+    fun likeHintReceived(ids: List<String>?, all: Boolean) {
+        if (over) return
+        ask(Core.OwnIn(own = own, call = "like_hint", ids = ids.orEmpty(), all = all, shown = front.value, offline = offline.value, pending = likes.pendingSongIds()))
+        hintWake.trySend(Unit)
+    }
+
+    fun likeLineLost() {
+        if (over) return
+        ask(Core.OwnIn(own = own, call = "like_line_lost"))
+        hintWake.trySend(Unit)
+    }
+
+    private fun readHintSong(id: String) {
+        val askedAt = wall()
+        scope.launch(hintIo) {
+            val result = try { readSong(id) to true } catch (e: ApiError.Server) { if (e.code == 70L) Song(id = id) to false else null } catch (_: ApiError) { null }
+            if (!over && !offline.value && result != null) likes.heardSong(result.first, result.second && result.first.starred != null, askedAt)
+            ask(Core.OwnIn(own = own, call = "like_song_done", key = id, shown = front.value, offline = offline.value, pending = likes.pendingSongIds()))
+            hintWake.trySend(Unit)
+        }
+    }
+
+    private fun readListTicket(spec: PageSpec<*>, ticket: Long, context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext) =
+        scope.launch(context) {
+            var told = false
+            val answered = {
+                told = true
+                if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true))
+                ask(Core.OwnIn(own = own, call = "list_answered", key = spec.key, ticket = ticket)).yes
+            }
+            try {
+                pages.freshChange(spec, answered, sameBody = !spec.key.startsWith("playlist:"))
+                if (!told) answered()
+            } catch (_: ApiError) {
+                ask(Core.OwnIn(own = own, call = "list_failed", key = spec.key, ticket = ticket, now = clock()))
+            } finally {
+                listsSettled.update { it + 1 }
+                if (spec.key == "liked") hintWake.trySend(Unit)
+            }
+        }
 
     private fun readHeart(read: Core.OwnRead) {
         val askedAt = wall()
@@ -106,6 +170,7 @@ class KeepingUp(
             if (take != null && found != null) likes.heardSong(found, take.liked, askedAt)
             heartsRead.update { it + 1 }
             wake.trySend(Unit)
+            hintWake.trySend(Unit)
         }
     }
 
@@ -115,48 +180,33 @@ class KeepingUp(
      * "forced" for a pull-down), then every 30 s. Returns only when cancelled.
      */
     suspend fun look(spec: PageSpec<*>, moment: String) {
-        var next = moment
-        // (Signed out, or its account let go of: the look ends, never taken for Offline.)
-        while (!over) {
-            val seen = Core.OwnSeen(onScreen = true, windowShown = true, offline = offline.value)
-            val ticket = ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = next, now = clock(), seen = seen)).ticket
-            next = "tick"
-            // The reading is the account's, not this screen's: a page left (or covered) with it
-            // out still tells core how it went, and a look waiting on it wakes (F5).
-            if (ticket != null) scope.launch {
-                var told = false
-                val answered = {
-                    told = true
-                    // (Offline mode switched on meanwhile: core is told before it is asked.)
-                    if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true))
-                    ask(Core.OwnIn(own = own, call = "list_answered", key = spec.key, ticket = ticket)).yes
+        onScreen.add(spec.key)
+        try {
+            var next = moment
+            // (Signed out, or its account let go of: the look ends, never taken for Offline.)
+            while (!over) {
+                val seen = Core.OwnSeen(onScreen = true, windowShown = true, offline = offline.value)
+                val ticket = ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = next, now = clock(), seen = seen)).ticket
+                next = "tick"
+                // The reading is the account's, not this screen's: a page left (or covered) with it
+                // out still tells core how it went, and a look waiting on it wakes (F5).
+                if (ticket != null) readListTicket(spec, ticket).join()
+                if (over) return
+                val settled = listsSettled.value
+                val now = clock()
+                val at = ask(Core.OwnIn(own = own, call = "list_next", key = spec.key, now = now, seen = seen.copy(offline = offline.value))).at
+                if (at == null) {
+                    // Offline: looked at again once it is not.
+                    offline.first { !it }
+                    next = "front"
+                } else {
+                    // (Or sooner, when a reading out under an earlier look settles: the pace is
+                    // taken from then, not from that reading's lost-read deadline.)
+                    withTimeoutOrNull((at - now).coerceAtLeast(1)) { listsSettled.first { it != settled } }
                 }
-                try {
-                    // (An open playlist's page is made of two answers, its songs and the list of
-                    // playlists: one the same as before says nothing of the other, so it is
-                    // always read whole. Liked songs and the playlists are one answer each.)
-                    pages.freshChange(spec, answered, sameBody = !spec.key.startsWith("playlist:"))
-                    // (Joined to a reading the page itself had begun: that one's answer is this one's.)
-                    if (!told) answered()
-                } catch (_: ApiError) {
-                    ask(Core.OwnIn(own = own, call = "list_failed", key = spec.key, ticket = ticket, now = clock()))
-                } finally {
-                    listsSettled.update { it + 1 }
-                }
-            }.join()
-            if (over) return
-            val settled = listsSettled.value
-            val now = clock()
-            val at = ask(Core.OwnIn(own = own, call = "list_next", key = spec.key, now = now, seen = seen.copy(offline = offline.value))).at
-            if (at == null) {
-                // Offline: looked at again once it is not.
-                offline.first { !it }
-                next = "front"
-            } else {
-                // (Or sooner, when a reading out under an earlier look settles: the pace is
-                // taken from then, not from that reading's lost-read deadline.)
-                withTimeoutOrNull((at - now).coerceAtLeast(1)) { listsSettled.first { it != settled } }
             }
+        } finally {
+            onScreen.remove(spec.key)
         }
     }
 

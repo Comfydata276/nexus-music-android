@@ -78,6 +78,9 @@ internal class PhoneLink(
     /** One-host mode (P71 slice A): the follower card the bridge decided, each time it
      *  changes. Only noted; nothing is drawn from it yet. */
     private val cardDecided: (JsonObject) -> Unit = {},
+    /** P84: peer like hint received over the live line, and line loss clearing owed hint marks. */
+    private val onLikeHint: (ids: List<String>?, all: Boolean) -> Unit = { _, _ -> },
+    private val onLikeLineLost: () -> Unit = {},
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -420,6 +423,7 @@ internal class PhoneLink(
         detaching.set(null)
         shown.value = null
         clearHost()
+        onLikeLineLost()
         HostNames.forget()
         if (oneHost) forgetHost.set(true)
         // One-host mode: the bridge is told on a turn of its own even with no line to leave;
@@ -456,6 +460,7 @@ internal class PhoneLink(
         detaching.set(null)
         shown.value = null
         clearHost()
+        onLikeLineLost()
         HostNames.forget()
         settings.value = ""
         shownStatus = null
@@ -583,7 +588,10 @@ internal class PhoneLink(
             }
         }
         fadeDepartedView()
-        if (closedActiveLine) drained()
+        if (closedActiveLine) {
+            drained()
+            onLikeLineLost()
+        }
         if (ready() && out["link_pause_reader"] == JsonPrimitive(true)) {
             synchronized(room) {
                 roomEpoch++
@@ -620,7 +628,10 @@ internal class PhoneLink(
     fun wantedChanged() {
         // Offline switched on (this phone's counterpart of "Link my devices" off) is a choice
         // about where sound should be: here only (rule D).
-        if (!wanted()) org.medianexus.music.playback.Choices.chooseWhere()
+        if (!wanted()) {
+            onLikeLineLost()
+            org.medianexus.music.playback.Choices.chooseWhere()
+        }
         if (!oneHost) {
             // Steer mode: Offline switched on while this phone steers another device lets go
             // of it at once, as Stop steering does (W28, P40 item 2). Read from the choice this
@@ -986,6 +997,12 @@ internal class PhoneLink(
         if (ready() || event == LEAVE) enqueue(Turn(event, door = current))
     }
 
+    /** P84: a song like or unlike made on this phone was confirmed by the music server. */
+    fun likeSettled(id: String) {
+        val current = door ?: return
+        if (ready()) enqueue(Turn(effect("like_settled") { put("id", id) }, door = current))
+    }
+
     /** Connect's "Stop steering": a choice about where sound should be (rule D), then the
      *  steered player let go as [detachLocal] does. */
     fun stopSteering() {
@@ -1191,6 +1208,11 @@ internal class PhoneLink(
             // (The bridge's own: this phone's player started this turn.)
             if (effect["plays_here"] == JsonPrimitive(true) && "say" !in effect) started = true
             effect.obj("send")?.let(door.send)
+            effect.obj("like_hint")?.let { hint ->
+                val all = hint["all"] == JsonPrimitive(true)
+                val ids = (hint["ids"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                onLikeHint(ids, all)
+            }
             if (turn.appTransport && "app_transport" in effect) transportResult = effect
             effect.obj("host_report")?.let { report ->
                 if (org.medianexus.music.BuildConfig.DEBUG) android.util.Log.d("NexusHost", "report $report")

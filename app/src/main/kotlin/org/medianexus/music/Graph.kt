@@ -232,7 +232,7 @@ class Graph(
         failed = { diagnostics.note(org.medianexus.music.nexus.LinkRefusals.WRITE_FAILED_NOTE) },
     )
 
-    internal val phoneLink = liveForeground?.let {
+    internal val phoneLink: org.medianexus.music.nexus.PhoneLink? = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
             // One-host mode: the removed "Link my devices" preference is not consulted; wanted
@@ -259,6 +259,8 @@ class Graph(
             playsHere = { toasts.playsHere() },
             follow = { org.medianexus.music.nexus.FollowFacts(it.visible.value, interactive(), serviceForeground()) },
             cardDecided = { card -> diagnostics.note(org.medianexus.music.nexus.FollowFacts.note(card)) },
+            onLikeHint = { ids, all -> accounts.state.value?.keepingUp?.likeHintReceived(ids, all) },
+            onLikeLineLost = { accounts.state.value?.keepingUp?.likeLineLost() },
         )
     }
 
@@ -337,6 +339,7 @@ class Graph(
                 quality = quality,
                 cacheDatabase = database,
                 recap = recording.actions(signedIn.account.nexusPerson),
+                onLikeSettled = { id -> if (!settings.value.offline) phoneLink?.likeSettled(id) },
             ).also { wiring ->
                 nexus?.let { driver ->
                     wiring.sharing = SharingWiring(driver, recording, queueSaver) {
