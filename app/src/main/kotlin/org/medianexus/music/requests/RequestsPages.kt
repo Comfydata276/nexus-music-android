@@ -9,8 +9,13 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -53,8 +58,18 @@ class RequestsPages internal constructor(
     private val similar: suspend (String) -> List<String>,
     note: (String) -> Unit = {},
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
+    underWayGoing: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
 ) {
     internal val serverBatch = ServerBatch(dir)
+    internal val queue = RequestsQueue(
+        person, scope,
+        liveTarget = router.liveEndpoint.map { it?.let(::EndpointQueueTarget) }.stateIn(scope, SharingStarted.Eagerly, router.liveEndpoint.value?.let(::EndpointQueueTarget)),
+        currentScope = router.access.map { it.scope }.stateIn(scope, SharingStarted.Eagerly, router.access.value.scope),
+        front = router.front, interactive = router.interactive, requestsPage = router.requestsPage,
+        ownWork = combine(underWayGoing, serverBatch.state) { going, batch -> going.isNotEmpty() || batch.working },
+        read = { target -> parseQueueReply(Core.nexusRequestsQueue((target as EndpointQueueTarget).endpoint)) },
+        onRecovered = router::refresh,
+    )
     private val suggestionsFile = Kept(File(dir, "nexus-requests-suggestions.json"), KeptSuggestions.serializer(), KeptSuggestions(), note)
     private var suggested: KeptSuggestions? = null
     private val turn = Mutex()

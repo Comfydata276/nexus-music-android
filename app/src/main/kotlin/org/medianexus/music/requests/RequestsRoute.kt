@@ -38,8 +38,8 @@ internal data class RequestsAccess(
 /** Each probe belongs to the foreground and the current Nexus session. The core interprets
  * failures against the last checked decision for that session. */
 class RequestsRouter internal constructor(
-    private val front: StateFlow<Boolean>,
-    private val interactive: () -> Boolean,
+    internal val front: StateFlow<Boolean>,
+    internal val interactive: () -> Boolean,
     private val requestsInterval: Long = 30_000,
     private val otherInterval: Long = 300_000,
 ) {
@@ -47,6 +47,8 @@ class RequestsRouter internal constructor(
     val requestsPage = MutableStateFlow(false)
     private val selected = MutableStateFlow(RequestsAccess())
     internal val access: StateFlow<RequestsAccess> = selected
+    private val usable = MutableStateFlow<FeatureEndpoint?>(null)
+    internal val liveEndpoint: StateFlow<FeatureEndpoint?> = usable
 
     fun refresh() = refresh.update { it + 1 }
 
@@ -69,6 +71,7 @@ class RequestsRouter internal constructor(
         }.distinctUntilChanged().collectLatest { (scope, session, visible, onPage, forced) ->
             if (scope == null) {
                 selected.value = RequestsAccess()
+                usable.value = null
                 uponReturn = true
                 return@collectLatest
             }
@@ -76,6 +79,7 @@ class RequestsRouter internal constructor(
             val prior = selected.value.takeIf { it.scope?.sameSession(scope) == true }
             selected.value = RequestsAccess(scope, prior?.decision, prior?.observation, prior?.endpoint?.takeIf { it.scope == scope })
             if (session == null || session.scope != scope || !visible || !interactive() || session.offline || !session.verified) {
+                usable.value = null
                 uponReturn = true
                 return@collectLatest
             }
@@ -97,10 +101,15 @@ class RequestsRouter internal constructor(
                 } catch (_: Exception) {
                     failed(previous)
                 }
-                if (!probe.active()) return@collectLatest
+                if (!probe.active()) {
+                    usable.value = null
+                    return@collectLatest
+                }
                 val decision = reply["decision"]?.jsonPrimitive?.contentOrNull
+                val state = reply["state"]?.jsonPrimitive?.contentOrNull
                 val endpoint = if (decision == "server") selected.value.endpoint ?: endpoint(nexus, scope) else null
-                selected.value = RequestsAccess(scope, decision, reply["state"]?.jsonPrimitive?.contentOrNull, endpoint)
+                selected.value = RequestsAccess(scope, decision, state, endpoint)
+                usable.value = endpoint?.takeIf { state == "server" }
                 delay((lastProbe + interval - now()).coerceAtLeast(1))
             }
         }
@@ -111,6 +120,7 @@ class RequestsRouter internal constructor(
             if (current.endpoint === endpoint && current.reachable) current.copy(observation = "unavailable")
             else current
         }
+        usable.update { current -> if (current === endpoint) null else current }
     }
 
     private fun endpoint(nexus: Nexus, scope: AppScope): FeatureEndpoint {

@@ -811,6 +811,9 @@
     <string name="nexus_history_delete">Delete history</string>
     <string name="nexus_history_deleting">Deleting…</string>
     <string name="nexus_batch_open">Request a batch…</string>
+    <string name="nexus_batch_wait_for_current">Wait for this list to finish before starting another.</string>
+    <string name="requests_in_progress">In progress</string>
+    <string name="requests_didnt_go_through">Didn\'t go through</string>
     <string name="nexus_batch_request">Request a batch</string>
     <string name="nexus_batch_lines">Songs to request</string>
     <string name="nexus_batch_detail">Enter each song on its own line as Artist | Album | Song. Leave Album empty if you only know the song.</string>

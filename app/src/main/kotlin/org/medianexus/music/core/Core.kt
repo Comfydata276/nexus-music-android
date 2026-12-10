@@ -480,6 +480,9 @@ object Core {
     internal suspend fun nexusRequestsStatus(endpoint: org.medianexus.music.nexus.FeatureEndpoint, previous: String?): JsonObject =
         nexusRequest(endpoint, "status") { previous?.let { put("previous", it) } }
 
+    internal suspend fun nexusRequestsQueue(endpoint: org.medianexus.music.nexus.FeatureEndpoint): JsonObject =
+        nexusRequest(endpoint, "queue") {}
+
     internal suspend fun nexusRequest(
         endpoint: org.medianexus.music.nexus.FeatureEndpoint,
         step: String,

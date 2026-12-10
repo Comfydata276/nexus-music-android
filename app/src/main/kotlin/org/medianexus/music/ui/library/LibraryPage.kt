@@ -161,7 +161,8 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
             ?.sortedWith(compareBy<Playlist> { pinned.indexOf(it.id).let { at -> if (at < 0) Int.MAX_VALUE else at } }.thenBy { it.name.lowercase() })
     }
     // (Or kept while this account's session is still being checked: P43.)
-    val requestsOn = org.medianexus.music.ui.requests.requestsHere() != null || org.medianexus.music.ui.requests.requestsKept()
+    val requestsHere = org.medianexus.music.ui.requests.requestsHere()
+    val requestsOn = requestsHere != null || org.medianexus.music.ui.requests.requestsKept()
     Refreshable(feed.refreshing, feed::refresh) {
         // Offline, a failure to reach the server is what offline is: the title bar's pill
         // says it once.
@@ -205,7 +206,10 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
             // Requests (Windows' sidebar has it after Your stats): what was asked of Lidarr, and
             // what is on its way. Only while requests are switched on.
             if (requestsOn) item(key = "requests", contentType = "row") {
-                ListRow(stringResource(R.string.requests), "", onClick = { ui.open(Route.Requests) }) {
+                val access by ui.graph.requestsRouter.access.collectAsStateWithLifecycle()
+                val queue = requestsHere?.pages?.queue?.state?.collectAsStateWithLifecycle()?.value?.forScope(access.scope)
+                val label = queue?.sidebar?.takeIf { it.isNotEmpty() } ?: stringResource(R.string.requests)
+                ListRow(label, "", onClick = { ui.open(Route.Requests) }) {
                     Box(
                         Modifier.size(56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.rowCoverRadius)).background(Theme.colors.raised),
                         contentAlignment = Alignment.Center,

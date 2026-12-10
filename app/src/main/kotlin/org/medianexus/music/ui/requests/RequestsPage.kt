@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,6 +68,9 @@ fun RequestsPage() {
 
     val pages = here.pages
     val batch by pages.serverBatch.state.collectAsStateWithLifecycle()
+    val queueRaw by pages.queue.state.collectAsStateWithLifecycle()
+    val queue = remember(queueRaw, access.scope) { queueRaw.forScope(access.scope) }
+    val liveChanges by pages.queue.liveChanges.collectAsStateWithLifecycle()
     val resources = LocalResources.current
     val upgrade = ui.graph.requestsUpgrade
     val preferences by upgrade.batchSingles.collectAsStateWithLifecycle()
@@ -113,6 +117,9 @@ fun RequestsPage() {
     }
     val model = remember(here.key) { PageLoad { pages.onTheirWay() } }
     Running(here, model, model::run, model::again)
+    LaunchedEffect(here.key, liveChanges) {
+        if (liveChanges > 0L && here.connected) model.again()
+    }
     LaunchedEffect(model, here.connected, visible) {
         if (!here.connected || !visible) return@LaunchedEffect
         while (true) {
@@ -144,7 +151,7 @@ fun RequestsPage() {
 
     Column(Modifier.fillMaxSize()) {
         TitleBar(stringResource(R.string.requests), onBack = ui.navigator::backPressed)
-        Refreshable(state.asking && waiting != null, { router.refresh(); if (here.connected) model.again() }) {
+        Refreshable(state.asking && waiting != null, { router.refresh(); pages.queue.refresh(); if (here.connected) model.again() }) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
                 if (!here.connected) {
                     val words = RequestsWords[if (here.offline) "offline" else "unavailable"]
@@ -152,10 +159,17 @@ fun RequestsPage() {
                 }
                 run {
                     val current = batch.takeIf { pages.batchVisible(it.scope) }
+                    val ownListWorking = current?.working == true
                     item(key = "batch-action") {
-                        TextButton(stringResource(R.string.nexus_batch_open), onClick = { batchEntry = true },
-                            modifier = Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp),
-                            enabled = preferences != null && here.connected && batchInput == null && current?.working != true)
+                        BatchActionBlock(
+                            enabled = preferences != null && here.connected && batchInput == null && !ownListWorking,
+                            showOwnListWait = here.connected && ownListWorking,
+                            onOpen = { batchEntry = true },
+                        )
+                    }
+                    if (here.connected && (queue.inProgress.isNotEmpty() || queue.failed.isNotEmpty() || queue.error != null)) {
+                        val pageError = state.why ?: waiting?.empty?.takeIf { it.isNotEmpty() }
+                        item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
                     }
                     val notice = if (here.connected) batchWords ?: current?.notice else null
                     if (!notice.isNullOrEmpty()) item(key = "batch-notice") { Warning(notice) }
@@ -202,7 +216,7 @@ fun RequestsPage() {
                     }
                     // Nothing on its way, or why Lidarr couldn't say (which is said under what has
                     // arrived, too: that much is known on the phone).
-                    if (waiting.empty.isNotEmpty() && pending.isEmpty() && (waiting.arrived.isEmpty() || waiting.failed)) {
+                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue)) {
                         item(key = "empty", contentType = "said") { Said(waiting.empty, onRetry = if (waiting.failed) model::again else null) }
                     }
                 }
@@ -377,4 +391,42 @@ internal fun requestsWaitingWords(disabled: Boolean, observed: Boolean, session:
     session != null && !session.verified && !session.offline -> RequestsWords[if (session.checking) "checking" else "unavailable"]
     observed -> RequestsWords["unavailable"]
     else -> RequestsWords["checking"]
+}
+
+@Composable
+internal fun BatchActionBlock(enabled: Boolean, showOwnListWait: Boolean, onOpen: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        TextButton(stringResource(R.string.nexus_batch_open), onClick = onOpen, enabled = enabled, maxLines = 2)
+        if (showOwnListWait) BasicText(stringResource(R.string.nexus_batch_wait_for_current), style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
+    }
+}
+
+@Composable
+internal fun RequestsQueueBlocks(queue: org.medianexus.music.requests.QueueView, pageError: String?) {
+    val error = queue.error?.takeIf { it.isNotEmpty() && it != pageError }
+    if (error == null && queue.inProgress.isEmpty() && queue.failed.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+        if (error != null) BasicText(error, Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp), style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
+        if (queue.inProgress.isNotEmpty()) {
+            QueueSectionHeading(stringResource(R.string.requests_in_progress))
+            for (row in queue.inProgress) QueueRowItem(row)
+        }
+        if (queue.failed.isNotEmpty()) {
+            QueueSectionHeading(stringResource(R.string.requests_didnt_go_through), topPad = if (queue.inProgress.isNotEmpty()) 12.dp else 4.dp)
+            for (row in queue.failed) QueueRowItem(row)
+        }
+    }
+}
+
+@Composable
+private fun QueueSectionHeading(text: String, topPad: androidx.compose.ui.unit.Dp = 8.dp) {
+    BasicText(text, Modifier.fillMaxWidth().padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = topPad, bottom = 4.dp).semantics { heading() }, style = Theme.type.section.copy(color = Theme.colors.text))
+}
+
+@Composable
+private fun QueueRowItem(row: org.medianexus.music.requests.QueueRow) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        BasicText(row.title, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
+        BasicText(row.detail, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
+    }
 }

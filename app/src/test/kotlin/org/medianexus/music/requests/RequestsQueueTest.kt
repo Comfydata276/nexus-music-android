@@ -1,0 +1,480 @@
+package org.medianexus.music.requests
+
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.medianexus.music.nexus.AppScope
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RequestsQueueTest {
+    private fun scope(account: Long, session: Long = account, restore: Long = 1, life: Long = 1) = AppScope(
+        buildJsonObject {
+            put("backend", "backend-one")
+            put("generation", 1)
+            put("account", account)
+            put("session", session)
+            put("restore", restore)
+            put("life", life)
+        },
+    )
+
+    private class FakeTarget(override val scope: AppScope, var isActive: Boolean = true) : QueueTarget {
+        override fun active(): Boolean = isActive
+    }
+
+    private fun row(job: Long, title: String, detail: String) = QueueRow(job, title, detail)
+
+    @Test
+    fun cadenceDecidesZeroReadsWhenHiddenLockedUnusableOrIdle() {
+        // Behind another app, locked, car-only, Offline/signed-out: 0 reads even if everything is active.
+        assertNull(queuePollDelayMillis(inFront = false, interactive = true, usable = true, onRequestsPage = true, hasLive = true, ownWorkInFlight = true, hasError = true))
+        assertNull(queuePollDelayMillis(inFront = true, interactive = false, usable = true, onRequestsPage = true, hasLive = true, ownWorkInFlight = true, hasError = true))
+        assertNull(queuePollDelayMillis(inFront = false, interactive = false, usable = true, onRequestsPage = true, hasLive = true, ownWorkInFlight = true, hasError = true))
+        assertNull(queuePollDelayMillis(inFront = true, interactive = true, usable = false, onRequestsPage = true, hasLive = true, ownWorkInFlight = true, hasError = true))
+        // Idle in front: 0 reads on Requests and elsewhere.
+        assertNull(queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = true, hasLive = false, ownWorkInFlight = false, hasError = false))
+        assertNull(queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = false, hasLive = false, ownWorkInFlight = false, hasError = false))
+    }
+
+    @Test
+    fun cadenceDecidesThreeSecondsOnRequestsAndTenSecondsElsewhereOrOnError() {
+        assertEquals(QUEUE_ON_PAGE_MILLIS, queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = true, hasLive = true, ownWorkInFlight = false, hasError = false))
+        assertEquals(QUEUE_ON_PAGE_MILLIS, queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = true, hasLive = false, ownWorkInFlight = true, hasError = false))
+        assertEquals(QUEUE_ELSEWHERE_MILLIS, queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = false, hasLive = true, ownWorkInFlight = false, hasError = false))
+        assertEquals(QUEUE_ELSEWHERE_MILLIS, queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = false, hasLive = false, ownWorkInFlight = true, hasError = false))
+        assertEquals(QUEUE_ELSEWHERE_MILLIS, queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = true, hasLive = false, ownWorkInFlight = false, hasError = true))
+        assertEquals(QUEUE_ELSEWHERE_MILLIS, queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = true, hasLive = true, ownWorkInFlight = false, hasError = true))
+        assertEquals(QUEUE_ELSEWHERE_MILLIS, queuePollDelayMillis(inFront = true, interactive = true, usable = true, onRequestsPage = false, hasLive = false, ownWorkInFlight = false, hasError = true))
+    }
+
+    @Test
+    fun applyChecksAccountAndSessionAndPreservesRowsAcrossErrors() {
+        val a1 = scope(account = 1, session = 10, life = 1)
+        val a1NewLife = scope(account = 1, session = 10, life = 2)
+        val a1NewSession = scope(account = 1, session = 11, life = 1)
+        val b = scope(account = 2, session = 20, life = 1)
+        val personA = checkNotNull(a1.person)
+
+        val live = listOf(row(1, "List of albums", "3 of 6 added"))
+        val failed = listOf(row(2, "Iron Kite", "Alder Shore · Requests couldn't be reached in time. Request it again."))
+
+        val first = applyQueueReply(QueueView(), personA, a1, a1, QueueReply.Got(live, failed, "Requests (1)"))
+        assertEquals(live, first.view.inProgress)
+        assertEquals(failed, first.view.failed)
+        assertEquals("Requests (1)", first.view.sidebar)
+        assertNull(first.view.error)
+        assertTrue(first.liveChanged)
+        assertFalse(first.recovered)
+
+        // Same live rows with updated life (same session): accepted, liveChanged false.
+        val same = applyQueueReply(first.view, personA, a1NewLife, a1NewLife, QueueReply.Got(live, failed, "Requests (1)"))
+        assertFalse(same.liveChanged)
+        assertFalse(same.recovered)
+
+        // Error keeps existing rows and sets error.
+        val err = applyQueueReply(first.view, personA, a1, a1, QueueReply.Failed("Requests can't be reached right now. Nexus Music will retry."))
+        assertEquals(live, err.view.inProgress)
+        assertEquals(failed, err.view.failed)
+        assertEquals("Requests can't be reached right now. Nexus Music will retry.", err.view.error)
+        assertFalse(err.liveChanged)
+        assertFalse(err.recovered)
+
+        // Next good read recovers.
+        val rec = applyQueueReply(err.view, personA, a1, a1, QueueReply.Got(emptyList(), failed, "Requests"))
+        assertTrue(rec.liveChanged)
+        assertTrue(rec.recovered)
+        assertNull(rec.view.error)
+        assertEquals("Requests", rec.view.sidebar)
+
+        // Cross-session reply is dropped and clears stale rows.
+        val staleSession = applyQueueReply(first.view, personA, a1NewSession, a1, QueueReply.Got(live, emptyList(), "Requests (1)"))
+        assertTrue(staleSession.view.inProgress.isEmpty())
+        assertTrue(staleSession.view.failed.isEmpty())
+
+        // Cross-account reply is dropped and never leaks into forScope(b).
+        val wrongAccount = applyQueueReply(first.view, personA, b, b, QueueReply.Got(live, emptyList(), "Requests (1)"))
+        assertTrue(wrongAccount.view.inProgress.isEmpty())
+        assertTrue(first.view.forScope(b).inProgress.isEmpty())
+        assertTrue(first.view.forScope(a1NewSession).inProgress.isEmpty())
+        assertEquals(live, first.view.forScope(a1NewLife).inProgress)
+    }
+
+    @Test
+    fun parseQueueReplyDecodesRowsSidebarErrorAndStopped() {
+        val got = parseQueueReply(buildJsonObject {
+            put("in_progress", buildJsonArray {
+                add(buildJsonObject { put("job", 7); put("title", "List of albums"); put("detail", "2 of 6 added") })
+            })
+            put("failed", buildJsonArray {
+                add(buildJsonObject { put("job", 8); put("title", "Glass Tide"); put("detail", "Quillon Vane · That album isn't listed among the artist's releases.") })
+            })
+            put("sidebar", "Requests (1)")
+        })
+        assertEquals(
+            QueueReply.Got(
+                inProgress = listOf(row(7, "List of albums", "2 of 6 added")),
+                failed = listOf(row(8, "Glass Tide", "Quillon Vane · That album isn't listed among the artist's releases.")),
+                sidebar = "Requests (1)",
+            ),
+            got,
+        )
+        assertEquals(QueueReply.Stopped, parseQueueReply(buildJsonObject { put("stopped", true) }))
+        assertEquals(QueueReply.Failed("Requests can't be reached right now."), parseQueueReply(buildJsonObject { put("error", "Requests can't be reached right now.") }))
+    }
+
+    @Test
+    fun emptyNoticeHiddenWhenQueueHasLiveOrFailedRowsButGenuineFailureStillShown() {
+        val emptyMsg = "You haven't asked for any music yet. Search for something that isn't in your library to make a request."
+        val live = QueueView(inProgress = listOf(row(1, "List of albums", "0 of 6 added")))
+        val failed = QueueView(failed = listOf(row(2, "Glass Tide", "Not found")))
+        assertTrue(showEmptyRequestsNotice(emptyMsg, waitingFailed = false, pendingEmpty = true, arrivedEmpty = true, queue = QueueView()))
+        assertFalse(showEmptyRequestsNotice(emptyMsg, waitingFailed = false, pendingEmpty = true, arrivedEmpty = true, queue = live))
+        assertFalse(showEmptyRequestsNotice(emptyMsg, waitingFailed = false, pendingEmpty = true, arrivedEmpty = true, queue = failed))
+        assertTrue(showEmptyRequestsNotice("Requests can't be reached right now.", waitingFailed = true, pendingEmpty = true, arrivedEmpty = true, queue = live))
+    }
+
+    @Test
+    fun idleSignInReadsOnceThenZeroOverFiveMinutesAndEnteringRequestsReadsOnce() = runTest {
+        val a = scope(1)
+        val target = MutableStateFlow<QueueTarget?>(FakeTarget(a))
+        val curScope = MutableStateFlow<AppScope?>(a)
+        val front = MutableStateFlow(true)
+        val onPage = MutableStateFlow(false)
+        val ownWork = MutableStateFlow(false)
+        val reads = AtomicInteger(0)
+
+        val q = RequestsQueue(
+            person = checkNotNull(a.person),
+            scope = backgroundScope,
+            liveTarget = target,
+            currentScope = curScope,
+            front = front,
+            interactive = { true },
+            requestsPage = onPage,
+            ownWork = ownWork,
+            read = {
+                reads.incrementAndGet()
+                QueueReply.Got(emptyList(), emptyList(), "Requests")
+            },
+        )
+        runCurrent()
+        assertEquals("sign-in triggers one immediate read", 1, reads.get())
+        advanceTimeBy(300_000)
+        runCurrent()
+        assertEquals("idle makes zero further reads over 5 minutes", 1, reads.get())
+
+        // Entering Requests page triggers one immediate read.
+        onPage.value = true
+        runCurrent()
+        assertEquals("entering Requests triggers one read", 2, reads.get())
+        advanceTimeBy(300_000)
+        runCurrent()
+        assertEquals("idle on Requests still makes zero further reads", 2, reads.get())
+
+        // Leaving Requests while idle makes zero reads.
+        onPage.value = false
+        runCurrent()
+        assertEquals("leaving Requests triggers zero reads", 2, reads.get())
+        assertEquals("Requests", q.state.value.sidebar)
+    }
+
+    @Test
+    fun liveQueuePollsAtThreeSecondsOnRequestsTenSecondsElsewhereAndStopsWhenDone() = runTest {
+        val a = scope(1)
+        val target = MutableStateFlow<QueueTarget?>(FakeTarget(a))
+        val curScope = MutableStateFlow<AppScope?>(a)
+        val front = MutableStateFlow(true)
+        val onPage = MutableStateFlow(true)
+        val ownWork = MutableStateFlow(false)
+        val reads = AtomicInteger(0)
+        var live = listOf(row(1, "List of albums", "1 of 6 added"))
+
+        val q = RequestsQueue(
+            person = checkNotNull(a.person),
+            scope = backgroundScope,
+            liveTarget = target,
+            currentScope = curScope,
+            front = front,
+            interactive = { true },
+            requestsPage = onPage,
+            ownWork = ownWork,
+            read = {
+                reads.incrementAndGet()
+                QueueReply.Got(live, emptyList(), if (live.isEmpty()) "Requests" else "Requests (${live.size})")
+            },
+        )
+        runCurrent()
+        assertEquals(1, reads.get())
+        assertEquals(1L, q.liveChanges.value)
+
+        // 9 s on Requests -> 3 more reads (at 3 s, 6 s, 9 s).
+        advanceTimeBy(9_000)
+        runCurrent()
+        assertEquals(4, reads.get())
+
+        // Leave Requests (still in front) -> 10 s cadence, no immediate read on leave.
+        onPage.value = false
+        runCurrent()
+        assertEquals(4, reads.get())
+        advanceTimeBy(20_000)
+        runCurrent()
+        assertEquals(6, reads.get())
+
+        // Finish on server -> next read sees empty, liveChanges increments, then 0 reads over 5 minutes.
+        live = emptyList()
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(7, reads.get())
+        assertEquals(2L, q.liveChanges.value)
+        assertTrue(q.state.value.inProgress.isEmpty())
+        advanceTimeBy(300_000)
+        runCurrent()
+        assertEquals("zero reads once idle", 7, reads.get())
+    }
+
+    @Test
+    fun ownWorkInFlightPollsWithEmptyQueueUntilWorkEnds() = runTest {
+        val a = scope(1)
+        val target = MutableStateFlow<QueueTarget?>(FakeTarget(a))
+        val curScope = MutableStateFlow<AppScope?>(a)
+        val front = MutableStateFlow(true)
+        val onPage = MutableStateFlow(true)
+        val ownWork = MutableStateFlow(false)
+        val reads = AtomicInteger(0)
+
+        RequestsQueue(
+            person = checkNotNull(a.person),
+            scope = backgroundScope,
+            liveTarget = target,
+            currentScope = curScope,
+            front = front,
+            interactive = { true },
+            requestsPage = onPage,
+            ownWork = ownWork,
+            read = {
+                reads.incrementAndGet()
+                QueueReply.Got(emptyList(), emptyList(), "Requests")
+            },
+        )
+        runCurrent()
+        assertEquals(1, reads.get())
+
+        ownWork.value = true
+        advanceTimeBy(9_000)
+        runCurrent()
+        assertEquals("polls every 3 s on Requests while own work in flight", 4, reads.get())
+
+        ownWork.value = false
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals("stops immediately when own work ends and queue empty", 4, reads.get())
+    }
+
+    @Test
+    fun backgroundLockAndOfflineMakeZeroReadsThenOneReadOnReturn() = runTest {
+        val a = scope(1)
+        val fake = FakeTarget(a)
+        val target = MutableStateFlow<QueueTarget?>(fake)
+        val curScope = MutableStateFlow<AppScope?>(a)
+        val front = MutableStateFlow(true)
+        var screenOn = true
+        val onPage = MutableStateFlow(true)
+        val ownWork = MutableStateFlow(false)
+        val reads = AtomicInteger(0)
+
+        RequestsQueue(
+            person = checkNotNull(a.person),
+            scope = backgroundScope,
+            liveTarget = target,
+            currentScope = curScope,
+            front = front,
+            interactive = { screenOn },
+            requestsPage = onPage,
+            ownWork = ownWork,
+            read = {
+                reads.incrementAndGet()
+                QueueReply.Got(listOf(row(1, "List of albums", "2 of 6 added")), emptyList(), "Requests (1)")
+            },
+        )
+        runCurrent()
+        assertEquals(1, reads.get())
+
+        // Leave app (Home) for 2 minutes: 0 reads.
+        front.value = false
+        target.value = null
+        advanceTimeBy(120_000)
+        runCurrent()
+        assertEquals("0 reads while behind another app", 1, reads.get())
+
+        // Return to front: 1 immediate read.
+        front.value = true
+        target.value = fake
+        runCurrent()
+        assertEquals("1 immediate read on return from Home", 2, reads.get())
+
+        // Lock screen for 2 minutes: 0 reads.
+        screenOn = false
+        front.value = false
+        target.value = null
+        advanceTimeBy(120_000)
+        runCurrent()
+        assertEquals("0 reads while locked", 2, reads.get())
+
+        // Unlock and return: 1 immediate read.
+        screenOn = true
+        front.value = true
+        target.value = fake
+        runCurrent()
+        assertEquals("1 immediate read on unlock", 3, reads.get())
+
+        // Offline mode for 2 minutes (still in front, screen on): 0 reads.
+        fake.isActive = false
+        target.value = null
+        advanceTimeBy(120_000)
+        runCurrent()
+        assertEquals("0 reads in Offline mode", 3, reads.get())
+
+        // Online again: 1 immediate read.
+        fake.isActive = true
+        target.value = fake
+        runCurrent()
+        assertEquals("1 immediate read back online", 4, reads.get())
+    }
+
+    @Test
+    fun serializedSingleWriterNeverOverlapsAndDiscardsStaleAccountReply() = runTest {
+        val a = scope(1)
+        val b = scope(2)
+        val target = MutableStateFlow<QueueTarget?>(FakeTarget(a))
+        val curScope = MutableStateFlow<AppScope?>(a)
+        val front = MutableStateFlow(true)
+        val onPage = MutableStateFlow(true)
+        val ownWork = MutableStateFlow(false)
+        val inFlight = AtomicInteger(0)
+        val maxInFlight = AtomicInteger(0)
+        val calls = AtomicInteger(0)
+        val firstGate = CompletableDeferred<Unit>()
+
+        val q = RequestsQueue(
+            person = checkNotNull(a.person),
+            scope = backgroundScope,
+            liveTarget = target,
+            currentScope = curScope,
+            front = front,
+            interactive = { true },
+            requestsPage = onPage,
+            ownWork = ownWork,
+            read = {
+                val now = inFlight.incrementAndGet()
+                maxInFlight.updateAndGet { prev -> maxOf(prev, now) }
+                val n = calls.incrementAndGet()
+                try {
+                    if (n == 1) firstGate.await()
+                    QueueReply.Got(listOf(row(n.toLong(), "Album $n", "Queued")), emptyList(), "Requests (1)")
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            },
+        )
+        runCurrent()
+        assertEquals(1, calls.get())
+        // Multiple refreshes while read 1 is slow coalesce into a single follow-up read, never overlapping.
+        q.refresh()
+        q.refresh()
+        runCurrent()
+        assertEquals(1, calls.get())
+        firstGate.complete(Unit)
+        runCurrent()
+        assertEquals(1, maxInFlight.get())
+        assertEquals(2, calls.get())
+        assertEquals("Album 2", q.state.value.inProgress.single().title)
+
+        // Switching scope to account B clears account A's rows immediately.
+        curScope.value = b
+        target.value = FakeTarget(b)
+        runCurrent()
+        assertTrue(q.state.value.inProgress.isEmpty())
+        assertTrue(q.state.value.forScope(b).inProgress.isEmpty())
+    }
+
+    @Test
+    fun readErrorRetriesEveryTenSecondsWhileInFrontThenRecoversAndStops() = runTest {
+        val a = scope(1)
+        val target = MutableStateFlow<QueueTarget?>(FakeTarget(a))
+        val curScope = MutableStateFlow<AppScope?>(a)
+        val front = MutableStateFlow(true)
+        val onPage = MutableStateFlow(true)
+        val ownWork = MutableStateFlow(false)
+        var down = true
+        val reads = AtomicInteger(0)
+        val recovered = AtomicInteger(0)
+
+        val q = RequestsQueue(
+            person = checkNotNull(a.person),
+            scope = backgroundScope,
+            liveTarget = target,
+            currentScope = curScope,
+            front = front,
+            interactive = { true },
+            requestsPage = onPage,
+            ownWork = ownWork,
+            read = {
+                reads.incrementAndGet()
+                if (down) QueueReply.Failed("Requests can't be reached right now. Nexus Music will retry.")
+                else QueueReply.Got(emptyList(), emptyList(), "Requests")
+            },
+            onRecovered = { recovered.incrementAndGet() },
+        )
+        runCurrent()
+        assertEquals(1, reads.get())
+        assertEquals("Requests can't be reached right now. Nexus Music will retry.", q.state.value.error)
+
+        // Retries at 10 s (not 3 s) while down.
+        advanceTimeBy(9_000)
+        runCurrent()
+        assertEquals(1, reads.get())
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(2, reads.get())
+
+        // Server recovers at next 10 s retry -> clears error, fires onRecovered, then goes idle.
+        down = false
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(3, reads.get())
+        assertNull(q.state.value.error)
+        assertEquals(1, recovered.get())
+
+        advanceTimeBy(120_000)
+        runCurrent()
+        assertEquals("zero reads after idle recovery", 3, reads.get())
+    }
+
+    @Test
+    fun playbackContainsZeroReferencesToRequests() {
+        val playbackDir = File("src/main/kotlin/org/medianexus/music/playback")
+        assertTrue(playbackDir.isDirectory)
+        val hits = playbackDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.flatMap { file ->
+            file.readLines().mapIndexedNotNull { idx, line ->
+                if (line.contains("RequestsQueue") || line.contains("RequestsRouter") || line.contains("RequestsPages") || line.contains("org.medianexus.music.requests")) {
+                    "${file.name}:${idx + 1}: $line"
+                } else null
+            }
+        }.toList()
+        assertEquals("playback/ must not reference requests", emptyList<String>(), hits)
+    }
+}

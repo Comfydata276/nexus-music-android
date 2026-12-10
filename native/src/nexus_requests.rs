@@ -100,6 +100,7 @@ enum In {
     BatchProgress { scope: FeatureScope, operation: u64, job: JobId },
     BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId> },
     BatchLookup { operation: u64, line: BatchLine, singles: bool },
+    Queue { scope: FeatureScope, operation: u64 },
 
 }
 
@@ -227,7 +228,22 @@ fn run(given: In) -> Result<Value, RequestError> {
             );
             json!({"release": line.resolve_on_device(&musicbrainz, singles).ok().flatten()})
         }
+        In::Queue { scope, operation } => match backend(&scope, operation).queue() {
+            Ok(items) => queue_projection_json(&items),
+            Err(error) => queue_error_json(error),
+        },
     })
+}
+
+fn queue_projection_json(items: &[requests::QueuedItem]) -> Value {
+    let proj = requests::project_queue(items);
+    let rows = |list: Vec<requests::QueueRow>| list.into_iter().map(|r| json!({"job": r.job.0.get(), "title": r.title, "detail": r.detail})).collect::<Vec<_>>();
+    json!({"in_progress": rows(proj.in_progress), "failed": rows(proj.failed), "sidebar": proj.sidebar})
+}
+
+fn queue_error_json(error: RequestError) -> Value {
+    if matches!(error, RequestError::Transport(TransportError::Stopped)) { json!({"stopped": true}) }
+    else { json!({"error": if error.temporarily_unreachable() { requests::APP_UNAVAILABLE.to_owned() } else { error.to_string() }}) }
 }
 
 #[cfg(test)]
@@ -326,6 +342,41 @@ mod tests {
         assert_eq!(route(outage, Some(AppDecision::Server))["state"], "unavailable");
         let disabled = requests::app_route(&Ok(Availability::Unconfigured));
         assert_eq!(route(disabled, Some(AppDecision::Server))["decision"], "disabled");
+    }
+
+    #[test]
+    fn queue_projection_json_matches_core_and_error_mapping() {
+        use requests::{QueueState, QueuedItem, QueuedKind};
+        let empty = queue_projection_json(&[]);
+        assert_eq!(empty["in_progress"], json!([]));
+        assert_eq!(empty["failed"], json!([]));
+        assert_eq!(empty["sidebar"], json!("Requests"));
+
+        let job = |n| JobId(std::num::NonZeroU64::new(n).unwrap());
+        let out = queue_projection_json(&[
+            QueuedItem {
+                job: job(1), kind: QueuedKind::Batch, release: None, artist_id: None,
+                title: String::new(), artist: String::new(), cover: String::new(),
+                state: QueueState::BatchWorking { added: 3, total: 20 },
+            },
+            QueuedItem {
+                job: job(2), kind: QueuedKind::Album, release: None, artist_id: None,
+                title: "Glass Orchard".into(), artist: "Quillon Vane".into(), cover: String::new(),
+                state: QueueState::Queued,
+            },
+            QueuedItem {
+                job: job(3), kind: QueuedKind::Album, release: None, artist_id: None,
+                title: "Iron Kite".into(), artist: "Alder Shore".into(), cover: String::new(),
+                state: QueueState::Failed { reason: Refusal::LidarrUnavailable },
+            },
+        ]);
+        assert_eq!(out["sidebar"], json!("Requests (2)"));
+        assert_eq!(out["in_progress"][0], json!({"job": 1, "title": "List of albums", "detail": "3 of 20 added"}));
+        assert_eq!(out["in_progress"][1], json!({"job": 2, "title": "Glass Orchard", "detail": "Quillon Vane · Queued"}));
+        assert_eq!(out["failed"][0], json!({"job": 3, "title": "Iron Kite", "detail": "Alder Shore · Requests couldn't be reached in time. Request it again."}));
+
+        assert_eq!(queue_error_json(RequestError::Transport(TransportError::Stopped)), json!({"stopped": true}));
+        assert_eq!(queue_error_json(RequestError::Transport(TransportError::Unreachable)), json!({"error": requests::APP_UNAVAILABLE}));
     }
 }
 

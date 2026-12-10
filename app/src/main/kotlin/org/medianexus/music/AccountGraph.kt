@@ -456,6 +456,7 @@ class AccountGraph(
             },
             similar = api::similarOutside,
             note = wiring.note,
+            underWayGoing = org.medianexus.music.ui.requests.UnderWay.of(this).going,
         )
     }
 
