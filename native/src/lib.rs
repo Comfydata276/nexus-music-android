@@ -22,6 +22,7 @@
 //! of what it said goes anywhere.
 
 mod client;
+mod live_gate;
 mod link_ingress;
 mod link_contract;
 mod link_phone;
@@ -915,6 +916,12 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusHello<'l>(env: J
         };
         Ok(HelloOut { backend: why.is_empty(), why, backend_id, diagnostics_default })
     })
+}
+
+/// Pure open-vs-keep eligibility gate for the phone's live line (P86b).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusLiveGate<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
+    call(env, input, |given: live_gate::GateInput| Ok(live_gate::decide(&given)))
 }
 
 // ---- for the tests of the boundary itself ------------------------------------------------------

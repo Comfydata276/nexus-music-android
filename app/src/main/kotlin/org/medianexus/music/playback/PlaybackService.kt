@@ -1057,7 +1057,6 @@ class PlaybackService : MediaLibraryService() {
         if (::graph.isInitialized) {
             graph.playing = false
             graph.adjustFollowedVolume = null
-            graph.recording.diagnostics.playing(false)
         }
         if (::graph.isInitialized) graph.sleep.player = null
         if (::graph.isInitialized) graph.stopForSignOut = null
@@ -2385,7 +2384,6 @@ class PlaybackService : MediaLibraryService() {
             if (playWhenReady || !BuildConfig.NEXUS_ONE_HOST && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
                 forgetSteeredPause()
             }
-            graph.recording.diagnostics.playing(playWhenReady)
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 listening.pause(entryOf(exo.currentMediaItem), exo.currentPosition)
             }

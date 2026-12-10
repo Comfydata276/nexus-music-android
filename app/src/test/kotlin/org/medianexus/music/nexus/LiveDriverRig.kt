@@ -84,6 +84,8 @@ abstract class LiveDriverRig(internal val warp: Long) {
     internal val droppedAsks = LinkedBlockingQueue<JsonObject>()
     internal val answeredAsks = LinkedBlockingQueue<Pair<JsonPrimitive, Long>>()
     internal val heldHello = AtomicReference<HeldHello?>()
+    internal val heldUpgrade = AtomicReference<HeldHello?>()
+    internal val upgradedToCore = java.util.concurrent.atomic.AtomicInteger()
     internal val preparedPasswordWrite = AtomicReference<CountDownLatch?>()
     internal val continuePasswordWrite = CountDownLatch(1)
     internal val asleep = java.util.concurrent.atomic.AtomicLong()
@@ -127,11 +129,16 @@ abstract class LiveDriverRig(internal val warp: Long) {
                     }))
                     MockResponse.Builder().code(hello.status).body(capable.toString()).build()
                 }
-                "/nexus/api/live" -> if (refuseOpening) {
-                    refusedAt.add(elapsed())
-                    wire.add("refused")
-                    MockResponse.Builder().code(503).body("{}").build()
-                } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                "/nexus/api/live" -> {
+                    heldUpgrade.getAndSet(null)?.let { hold ->
+                        hold.entered.countDown()
+                        check(hold.release.await(9, TimeUnit.SECONDS)) { "test did not release the upgrade" }
+                    }
+                    if (refuseOpening) {
+                        refusedAt.add(elapsed())
+                        wire.add("refused")
+                        MockResponse.Builder().code(503).body("{}").build()
+                    } else MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
                     val number = sockets.incrementAndGet()
                     var words = 0
                     override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -160,6 +167,7 @@ abstract class LiveDriverRig(internal val warp: Long) {
                         wire.add("closed")
                     }
                 }).build()
+                }
                 "/nexus/api/requests" -> backend.feature("requests_ready")
                 else -> backend.there(request)
             }
@@ -482,6 +490,7 @@ abstract class LiveDriverRig(internal val warp: Long) {
                 }
             },
             lineEventForTests = { event ->
+                if ("upgraded" in event) upgradedToCore.incrementAndGet()
                 (event["host"] as? JsonObject)?.get("written")?.jsonObject
                     ?.get("permit")?.jsonObject?.let(writtenToCore::add)
                 if (manualWords) {

@@ -381,6 +381,13 @@ internal class CleanDiagnostics(
     fun playing(value: Boolean) = used(PLAYING, value)
     fun car(value: Boolean) = used(CAR, value)
 
+    fun use(visible: Boolean, playing: Boolean) {
+        val bits = (if (visible) VISIBLE else 0) or (if (playing) PLAYING else 0)
+        var after = 0
+        val previous = use.getAndUpdate { old -> ((old and (VISIBLE or PLAYING).inv()) or bits).also { after = it } }
+        if ((previous == 0) != (after == 0)) queueCheckpoint()
+    }
+
     private fun used(bit: Int, value: Boolean) {
         val previous = use.getAndUpdate { old -> if (value) old or bit else old and bit.inv() }
         if ((previous == 0) != (use.get() == 0)) queueCheckpoint()

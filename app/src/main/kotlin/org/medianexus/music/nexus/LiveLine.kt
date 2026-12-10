@@ -110,6 +110,13 @@ internal class LiveLine(
                     runCatching { socket.sink.close() }
                     throw ProtocolException("Unexpected live line negotiation.")
                 }
+                if (!allowed()) {
+                    socket.cancel()
+                    runCatching { response.close() }
+                    runCatching { socket.source.close() }
+                    runCatching { socket.sink.close() }
+                    throw NotWaited()
+                }
                 val wrapped = LineSocket(wireForTests?.invoke(socket) ?: socket, allowed)
                 wire = wrapped
                 response.newBuilder().socket(wrapped).build()
