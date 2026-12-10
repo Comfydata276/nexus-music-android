@@ -21,7 +21,7 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::jbyteArray;
 use nexus_core::likes::{BULK_HINT_PACE_MS, BarHeart, HintWork, LikeInbox};
-use nexus_core::link::message::LikeHint;
+use nexus_core::link::message::{LikeHint, PlaylistHint};
 use nexus_core::own_lists::{self, Lists, Moment, Seen, Ticket};
 use serde::{Deserialize, Serialize};
 
@@ -129,7 +129,12 @@ struct OwnOut {
     places: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     songs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tickets: Vec<ListTicket>,
 }
+
+#[derive(Serialize)]
+struct ListTicket { key: String, ticket: u64 }
 
 #[derive(Serialize)]
 struct Read {
@@ -146,6 +151,7 @@ fn moment(name: &str) -> Result<Moment, String> {
         "forced" => Moment::Forced,
         "changed" => Moment::Changed,
         "playing" => Moment::Playing,
+        "hint" => Moment::Hint,
         other => return Err(format!("No moment {other}.")),
     })
 }
@@ -205,6 +211,21 @@ fn ask(given: &OwnIn) -> Result<OwnOut, String> {
         }
         "list_next" => out.at = own.lists.next_check_ms(&given.key, given.now, seen),
         "list_owed" => out.yes = own.lists.owed_now(&given.key),
+        "list_editing" => out.yes = own.lists.in_flight(&given.key) > 0,
+        "list_changing" => own.lists.changing(&given.key),
+        "list_changed" => own.lists.changed(&given.key),
+        "playlist_hint" => {
+            let hint = if given.all { PlaylistHint::All } else { PlaylistHint::Ids(given.ids.clone()) };
+            let open = (!given.key.is_empty()).then_some(given.key.as_str());
+            let seen = Seen { on_screen: false, window_shown: given.shown, offline: given.offline };
+            for raw in own_lists::playlist_hint_keys(&hint, open, given.song.as_deref()) {
+                let key = if raw == own_lists::SIDEBAR { "playlists" } else { raw.as_str() };
+                if let Some(ticket) = own.lists.ask(key, Moment::Hint, given.now, seen) {
+                    own.next_ticket += 1; own.tickets.insert(own.next_ticket, ticket); own.lists.started(key, ticket, given.now);
+                    out.tickets.push(ListTicket { key: key.to_string(), ticket: own.next_ticket });
+                }
+            }
+        }
         "offline" => {
             own.lists.offline(given.offline);
             if given.offline {
@@ -386,5 +407,46 @@ mod tests {
         let t5 = run(own, "list_ask", |g| { g.now = 40_000; g.key = "liked".into(); g.moment = "opened".into(); g.seen = front() }).ticket.unwrap();
         close(own);
         assert!(!run(own, "list_answered", |g| { g.key = "liked".into(); g.ticket = t5 }).yes, "closed account takes nothing");
+    }
+
+    #[test]
+    fn p85_playlist_hint_maps_sidebar_fences_changing_and_defers_while_reading() {
+        let own = open();
+        // Targeted hint matching both open and playing playlists asks playlists + both matching keys.
+        let r1 = run(own, "playlist_hint", |g| {
+            g.now = 1_000; g.shown = true; g.ids = vec!["p1".into(), "p2".into()];
+            g.key = "playlist:p1".into(); g.song = Some("playlist:p2".into());
+        });
+        let keys: Vec<_> = r1.tickets.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, vec!["playlists", "playlist:p1", "playlist:p2"]);
+
+        // Second hint while reads are out starts nothing new, but marks owed on each key.
+        let r2 = run(own, "playlist_hint", |g| {
+            g.now = 1_200; g.shown = true; g.all = true;
+            g.key = "playlist:p1".into(); g.song = Some("playlist:p2".into());
+        });
+        assert!(r2.tickets.is_empty());
+        for t in &r1.tickets {
+            assert!(run(own, "list_answered", |g| { g.key = t.key.clone(); g.ticket = t.ticket }).yes);
+            assert!(run(own, "list_owed", |g| { g.key = t.key.clone() }).yes);
+        }
+
+        // Fence an own edit on playlist:p1: hint asks nothing for p1 and remembers nothing.
+        assert!(!run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes);
+        run(own, "list_changing", |g| { g.key = "playlist:p1".into() });
+        assert!(run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes);
+        run(own, "list_changing", |g| { g.key = "playlist:p1".into() });
+        let r3 = run(own, "playlist_hint", |g| {
+            g.now = 2_000; g.shown = true; g.ids = vec!["p1".into()]; g.key = "playlist:p1".into();
+        });
+        assert_eq!(r3.tickets.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), vec!["playlists"]);
+        run(own, "list_changed", |g| { g.key = "playlist:p1".into() });
+        assert!(run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes, "nested edit still in flight");
+        run(own, "list_changed", |g| { g.key = "playlist:p1".into() });
+        assert!(!run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes);
+        // Behind or offline asks nothing and remembers nothing.
+        let r_hidden = run(own, "playlist_hint", |g| { g.now = 3_000; g.shown = false; g.all = true; g.key = "playlist:p1".into() });
+        assert!(r_hidden.tickets.is_empty());
+        close(own);
     }
 }

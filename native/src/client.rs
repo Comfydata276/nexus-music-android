@@ -55,14 +55,19 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 const REFUSED: &str = "The shared library was handed something it doesn't take.";
 
-pub(crate) fn take_link_batch(
-    machine: u64,
-) -> Result<(VecDeque<Ingress>, Vec<(LineId, nexus_core::link::device::LivePeer, nexus_core::link::message::LikeHint)>), ()> {
+pub(crate) type LinkBatch = (
+    VecDeque<Ingress>,
+    Vec<(LineId, nexus_core::link::device::LivePeer, nexus_core::link::message::LikeHint)>,
+    Vec<(LineId, nexus_core::link::device::LivePeer, nexus_core::link::message::PlaylistHint)>,
+);
+
+pub(crate) fn take_link_batch(machine: u64) -> Result<LinkBatch, ()> {
     let mut all = machines().lock().map_err(|_| ())?;
     let link = all.get_mut(&machine).ok_or(())?.link.as_mut().ok_or(())?;
     let inputs = link.inbox.take();
-    let hints = link.inbox.take_like_hints();
-    Ok((inputs?, hints))
+    let likes = link.inbox.take_like_hints();
+    let playlists = link.inbox.take_playlist_hints();
+    Ok((inputs?, likes, playlists))
 }
 
 pub(crate) fn link_socket_lost(machine: u64, line: LineId, at_ms: u64) -> bool {

@@ -78,9 +78,10 @@ internal class PhoneLink(
     /** One-host mode (P71 slice A): the follower card the bridge decided, each time it
      *  changes. Only noted; nothing is drawn from it yet. */
     private val cardDecided: (JsonObject) -> Unit = {},
-    /** P84: peer like hint received over the live line, and line loss clearing owed hint marks. */
+    /** P84/P85: peer like & playlist hints received over the live line, and line loss clearing owed hint marks. */
     private val onLikeHint: (ids: List<String>?, all: Boolean) -> Unit = { _, _ -> },
     private val onLikeLineLost: () -> Unit = {},
+    private val onPlaylistHint: (ids: List<String>?, all: Boolean) -> Unit = { _, _ -> },
     private val linkLog: LinkLog? = null,
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
@@ -1004,6 +1005,12 @@ internal class PhoneLink(
         if (ready()) enqueue(Turn(effect("like_settled") { put("id", id) }, door = current))
     }
 
+    /** P85: a playlist write made on this phone was confirmed by the music server. */
+    fun playlistSettled(id: String?) {
+        val current = door ?: return
+        if (ready()) enqueue(Turn(effect("playlist_settled") { if (id != null) put("id", id) }, door = current))
+    }
+
     /** Connect's "Stop steering": a choice about where sound should be (rule D), then the
      *  steered player let go as [detachLocal] does. */
     fun stopSteering() {
@@ -1213,6 +1220,11 @@ internal class PhoneLink(
                 val all = hint["all"] == JsonPrimitive(true)
                 val ids = (hint["ids"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                 onLikeHint(ids, all)
+            }
+            effect.obj("playlist_hint")?.let { hint ->
+                val all = hint["all"] == JsonPrimitive(true)
+                val ids = (hint["ids"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                onPlaylistHint(ids, all)
             }
             if (linkLog != null) effect.obj("peer_ask")?.let { ask ->
                 val gen = (ask["line"] as? JsonPrimitive)?.longOrNull ?: 0L

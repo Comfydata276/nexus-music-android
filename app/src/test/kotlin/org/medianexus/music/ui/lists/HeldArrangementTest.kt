@@ -171,6 +171,27 @@ class HeldArrangementTest {
         assertEquals(listOf("s1500"), selection.places.map { positional!!.songs[it].id })
     }
 
+    @Test
+    fun equalSongsNewListInstanceKeepsPositionalPlaylistOffered() {
+        val initial = org.medianexus.music.net.Playlist(id = "p1", name = "Ten", songs = List(11) { Song(id = "s$it", title = "Song $it") })
+        var playlist by mutableStateOf(initial)
+        var positional: org.medianexus.music.net.Playlist? = null
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        activity.setContent {
+            val songs = playlist.songs
+            val arranged = rememberHeld(rememberShown(songs, ListView()) { dates(it) }, songs)
+            positional = positionalPlaylist(playlist, arranged?.list)
+        }
+        frames()
+        assertTrue(positional === initial)
+        // As when Playlists.remove settles from optimistic applied() to PageCache.keep(after): equal songs, new List instance.
+        val settled = initial.copy(songs = initial.songs.toList(), held = 11)
+        assertTrue(settled.songs !== initial.songs && settled.songs == initial.songs)
+        playlist = settled
+        frames()
+        assertTrue("positional playlist must stay offered after edit settles", positional === settled)
+    }
+
     private companion object {
         const val ROW = 60
     }

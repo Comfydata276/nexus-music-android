@@ -259,6 +259,8 @@ enum Event {
     ClearTrouble,
     /// P84: a song like or unlike made on this phone was confirmed by the music server.
     LikeSettled { id: String },
+    /// P85: a playlist write made on this phone was confirmed by the music server.
+    PlaylistSettled { #[serde(default)] id: Option<String> },
 }
 
 #[derive(Deserialize)]
@@ -849,8 +851,9 @@ pub(crate) struct Phone {
     /// One-host mode (P71): the follower card's hold, and the line client's status last given.
     follow_hold: follow_hold::FollowHold,
     follow_line: Option<nexus_core::nexus::client::LineStatus>,
-    /// P84: coalesces and paces outgoing like hints after the music server confirms writes.
+    /// P84/P85: coalesce and pace outgoing like and playlist hints after server confirmation.
     like_outbox: nexus_core::likes::LikeOutbox,
+    playlist_outbox: nexus_core::own_lists::PlaylistOutbox,
     /// P86a: peer ask kinds kept across turns by (sender, nonce), bounded.
     ask_kinds: VecDeque<((PlaceId, Nonce), &'static str)>,
     /// Tests (the search): a move to this phone carried out on the next turn, as a carried
@@ -901,6 +904,7 @@ impl Phone {
             follow_hold: follow_hold::FollowHold::default(),
             follow_line: None,
             like_outbox: nexus_core::likes::LikeOutbox::default(),
+            playlist_outbox: nexus_core::own_lists::PlaylistOutbox::default(),
             ask_kinds: VecDeque::new(),
             #[cfg(test)]
             test_adopt: None,
@@ -1431,11 +1435,12 @@ impl Phone {
         self.drain_press_outcomes();
         let mut effects = Vec::new();
         let mut ingress_fault = false;
-        let mut like_hints = Vec::new();
+        let (mut like_hints, mut playlist_hints) = (Vec::new(), Vec::new());
         let mut peer_asks: Vec<Value> = Vec::new();
         match take_link_batch(machine) {
-            Ok((inputs, hints)) => {
-                like_hints = hints;
+            Ok((inputs, likes, playlists)) => {
+                like_hints = likes;
+                playlist_hints = playlists;
                 for input in inputs {
                 // (Judged by the line each input came over: a player of account 1 is not told
                 // on account 2's line, and is told again on its own.)
@@ -1452,6 +1457,7 @@ impl Phone {
                         self.telling.clear();
                         self.looked.clear();
                         self.like_outbox.clear();
+                        self.playlist_outbox.clear();
                         self.ask_kinds.clear();
                         self.device.ready(line, ready, now_ms)
                     }
@@ -1525,6 +1531,7 @@ impl Phone {
             Err(()) => {
                 ingress_fault = true;
                 self.like_outbox.clear();
+                self.playlist_outbox.clear();
                 self.device.let_go();
                 effects.extend(self.press_effects(Vec::new()));
             }
@@ -1540,6 +1547,12 @@ impl Phone {
                         nexus_core::link::message::LikeHint::Songs(ids) => json!({"ids": ids}),
                     };
                     staged.push(json!({"like_hint": body}));
+                }
+            }
+            for (line, peer, hint) in playlist_hints {
+                if !foreign(line) && self.place_kinds.as_ref().is_some_and(|(cur, _)| *cur == line) && authorized(peer, now_ms) {
+                    let body = match hint { nexus_core::link::message::PlaylistHint::All => json!({"all": true}), nexus_core::link::message::PlaylistHint::Ids(ids) => json!({"ids": ids}) };
+                    staged.push(json!({"playlist_hint": body}));
                 }
             }
             if let Some(pending) = self.legacy_keys.retain_peer(self.device.selected_peer()) {
@@ -1899,6 +1912,9 @@ impl Phone {
                     }
                 }
             }
+            if !rows.is_empty() && let Some(hint) = self.playlist_outbox.take(now_ms, rows.len()) {
+                for row in &rows { if let Some(nonce) = nonces.next() { effects.extend(self.device.send_playlist_hint(row.peer, nonce, &hint, &turn)); } }
+            }
             self.sound_wake(turn.player.applied_sound().map(|sample| sample.status), now_ms)
         };
         for effect in &effects {
@@ -1940,7 +1956,8 @@ impl Phone {
             // (P74b F1: a waiting seek is dropped on time even with nothing else due.)
             let seek_due = self.seek_wanted.as_ref().map(|wanted| wanted.at_ms.saturating_add(SEEK_WAITS_MS + 1));
             let like_due = self.like_outbox.next_ms(now_ms).filter(|_| !rows.is_empty());
-            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due, like_due],
+            let playlist_due = self.playlist_outbox.next_ms(now_ms).filter(|_| !rows.is_empty());
+            wake_at([look, news, position, self.preview.as_ref().map(|preview| preview.until_ms), sound_wake, seek_due, like_due, playlist_due],
                 [self.device.next_deadline_ms(), self.device.presentation_deadline_ms(now_ms)], now_ms)
         });
         presentation.set(false);
@@ -2369,6 +2386,7 @@ impl Phone {
     /// a new start.
     fn forget_host(&mut self) {
         self.like_outbox.clear();
+        self.playlist_outbox.clear();
         if let Some(side) = self.host.as_mut() {
             side.offer_taken = None;
             side.last_press = None;
@@ -2750,6 +2768,7 @@ impl Phone {
 
     fn close_player_line(&mut self, line: LineId, at_ms: u64) -> Vec<LiveEffect> {
         self.like_outbox.clear();
+        self.playlist_outbox.clear();
         if self.incoming_mark.is_some_and(|(key, _)| key.line == line) {
             self.incoming_mark = None;
         }
@@ -2883,8 +2902,9 @@ impl Phone {
             Event::QueueViewChanged => vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())],
             // (One-host mode hands the line no "leaving" from here: core's line writes it from the
             // paused phone's deadline, and the line driver's leave-now for sign-out and closing.)
-            Event::Leave => { self.like_outbox.clear(); self.device.let_go(); Vec::new() }
+            Event::Leave => { self.like_outbox.clear(); self.playlist_outbox.clear(); self.device.let_go(); Vec::new() }
             Event::LikeSettled { id } => { self.like_outbox.note(&id, turn.now_ms); Vec::new() }
+            Event::PlaylistSettled { id } => { self.playlist_outbox.note(id.as_deref(), turn.now_ms); Vec::new() }
             Event::Takeover { routing, stale, origin, input } => {
                 if let (Some(route), Some(&origin), Some(&input)) =
                     (self.routes.get(routing), ORIGINS.get(origin), INPUTS.get(input))
@@ -3124,7 +3144,7 @@ impl Phone {
             }
             LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => return None,
             LiveEffect::PauseMarked(_) | LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
-                | LiveEffect::VolumeApplied { .. } | LiveEffect::LikeHint { .. } => return None,
+                | LiveEffect::VolumeApplied { .. } | LiveEffect::LikeHint { .. } | LiveEffect::PlaylistHint { .. } => return None,
         })
     }
 }
@@ -5317,11 +5337,12 @@ mod tests {
             };
             test_push_ingress(machine, make_ready(line3));
             test_dispatch(machine, peer3, &hint3);
-            let (batch_inputs, batch_hints) = take_link_batch(machine).expect("batch ok");
+            let (batch_inputs, batch_hints, batch_playlists) = take_link_batch(machine).expect("batch ok");
             assert_eq!(batch_inputs.len(), 1);
             assert_eq!(batch_hints.len(), 1);
-            let (empty_inputs, empty_hints) = take_link_batch(machine).expect("batch drained");
-            assert!(empty_inputs.is_empty() && empty_hints.is_empty());
+            assert!(batch_playlists.is_empty());
+            let (empty_inputs, empty_hints, empty_playlists) = take_link_batch(machine).expect("batch drained");
+            assert!(empty_inputs.is_empty() && empty_hints.is_empty() && empty_playlists.is_empty());
 
             // And a single turn delivers Ready + first hint from that batch together.
             test_push_ingress(machine, make_ready(line3));
@@ -5384,6 +5405,90 @@ mod tests {
             let start_asks: Vec<_> = out_start.effects.iter().filter_map(|e| e.get("peer_ask")).collect();
             assert!(start_asks.iter().any(|a| a["stage"] == "handed" && a["kind"] == "start"), "wrong sender kind collided: {start_asks:?}");
             assert!(phone.ask_kinds.iter().any(|((p, n), k)| *p == other_place && *n == shared_nonce && *k == "volume"));
+
+            test_close_machine(machine);
+        }
+
+        #[test]
+        fn p85_burst_of_ten_removes_paces_at_one_per_second_clears_on_drop_and_delivers_ready_with_first_hint() {
+            use nexus_core::link::message::PlaylistHint;
+            use nexus_core::nexus::line::{FromPeer, ServerFrame};
+            use crate::client::{test_close_machine, test_dispatch, test_link_machine, test_push_ingress};
+
+            let machine = test_link_machine(Some(0x1122334455667788));
+            let mut phone = Phone::new(Some(0x1122334455667788));
+            let line1 = LineId { account_generation: 1, line_generation: 1 };
+            let line2 = LineId { account_generation: 1, line_generation: 2 };
+            let pc_place = PlaceId::from_bytes([2; 16]);
+            let pc_dev = DeviceId::new(2).unwrap();
+            let make_ready = |line| {
+                let body = json!({"ready": {
+                    "place": "01010101010101010101010101010101",
+                    "places": [
+                        {"place": "01010101010101010101010101010101", "device": 1, "name": "Phone", "kind": "phone", "speaks": [1, 1]},
+                        {"place": "02020202020202020202020202020202", "device": 2, "name": "Den", "kind": "pc", "speaks": [1, 1]}
+                    ],
+                    "revisions": {"record": 0, "queue": 0, "recent": 0}
+                }});
+                let Ok(ServerFrame::Ready(ready)) = ServerFrame::read(body.to_string().as_bytes()) else { panic!("ready") };
+                Ingress::Ready { line, ready }
+            };
+            let run_turn = |phone: &mut Phone, now_ms: u64, event: Event| {
+                let nonces = (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect();
+                let input = Input {
+                    machine, now_ms, event,
+                    player: PlayerState { account: Some(1), ..PlayerState::default() },
+                    nonces, choices: Vec::new(), car: None, line_status: None, forget_host: false,
+                    events: Vec::new(),
+                    follow: Some(FollowSeen { visible: true, presenting: true, service_foreground: false, card_failed: false }),
+                };
+                phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
+            };
+            let playlist_sends = |out: &Output| -> Vec<PlaylistHint> {
+                out.effects.iter().filter_map(|e| {
+                    let frame = e.get("send")?.get("frame")?.as_str()?;
+                    let ClientFrame::Peer(peer) = ClientFrame::read(frame.as_bytes()).ok()? else { return None };
+                    PlaylistHint::read(&peer.payload)
+                }).collect()
+            };
+
+            // A playlist hint arriving between Ready and the first batch is delivered in the same turn.
+            let peer1 = LivePeer { line: line1, place: pc_place, device: pc_dev };
+            let first_hint = FromPeer {
+                from: pc_place, device: pc_dev, nonce: Nonce::from_bytes([40; 16]),
+                kind: PeerKind::State, number: None,
+                payload: PlaylistHint::Ids(vec!["pl-1".into()]).payload().unwrap(),
+            };
+            test_push_ingress(machine, make_ready(line1));
+            test_dispatch(machine, peer1, &first_hint);
+            let out0 = run_turn(&mut phone, 1_000, Event::Ingress);
+            assert!(out0.effects.iter().any(|e| e.get("playlist_hint") == Some(&json!({"ids": ["pl-1"]}))));
+            assert!(playlist_sends(&out0).is_empty(), "receiving a playlist hint must never echo");
+
+            // Burst of 10 removes on one playlist (every 400 ms over 3.6 s): paced at 1 frame/s (4 frames total).
+            let mut sent_at = Vec::new();
+            for i in 0..10u64 {
+                let t = 2_000 + i * 400;
+                let out = run_turn(&mut phone, t, Event::PlaylistSettled { id: Some("pl-1".into()) });
+                if !playlist_sends(&out).is_empty() { sent_at.push(t); }
+                if let Some(due) = out.next_ms.filter(|&d| d < t + 400) {
+                    let tick = run_turn(&mut phone, due, Event::Tick);
+                    if !playlist_sends(&tick).is_empty() { sent_at.push(due); }
+                }
+            }
+            let tail = run_turn(&mut phone, 6_500, Event::Tick);
+            if !playlist_sends(&tail).is_empty() { sent_at.push(6_500); }
+            assert_eq!(sent_at.len(), 5, "10 removes over 3.6 s coalesce and pace to 5 frames at >=1 s gaps: {sent_at:?}");
+            for pair in sent_at.windows(2) {
+                assert!(pair[1] - pair[0] >= 1_000, "frames must be >=1 s apart: {sent_at:?}");
+            }
+
+            // Line drop (Cancel + Ready on line2) clears queued playlist outbox so nothing sends late.
+            run_turn(&mut phone, 8_000, Event::PlaylistSettled { id: Some("pl-drop".into()) });
+            test_push_ingress(machine, Ingress::Cancel { line: line1 });
+            test_push_ingress(machine, make_ready(line2));
+            assert!(playlist_sends(&run_turn(&mut phone, 8_050, Event::Ingress)).is_empty());
+            assert!(playlist_sends(&run_turn(&mut phone, 9_500, Event::Tick)).is_empty());
 
             test_close_machine(machine);
         }

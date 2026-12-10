@@ -81,6 +81,10 @@ class AccountWiring(
     val recap: org.medianexus.music.nexus.ActionRecorder = org.medianexus.music.nexus.ActionRecorder.NONE,
     /** P84: called only after the music server confirms a song like or unlike made here. */
     val onLikeSettled: (String) -> Unit = {},
+    /** P85: called only after the music server confirms a playlist write made here. */
+    val onPlaylistSettled: (String?) -> Unit = {},
+    /** P85: current playing playlist route key ("playlist:<id>"), if any. */
+    val playingPlaylist: () -> String? = { null },
 ) {
     internal var sharing: SharingWiring? = null
 }
@@ -221,6 +225,8 @@ class AccountGraph(
         pages, likes, readSong = { api.song(it) },
         offline = reach.map { it.offline }.stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, reach.value.offline),
         scope = scope, likedSpec = library.liked(), hintIo = io.limitedParallelism(2),
+        playlistsSpec = { library.playlists() }, playlistSpec = { library.playlist(it) },
+        playingPlaylist = wiring?.playingPlaylist ?: { null },
     )
 
     /** A like takes effect once the server has it or it is held on the phone for sending; a
@@ -260,6 +266,9 @@ class AccountGraph(
         added = added,
         prepareDates = sharingProfile?.let { profile -> profile::open },
         recap = recap,
+        onSettled = { id -> if (!reach.value.offline) wiring?.onPlaylistSettled?.invoke(id) },
+        onEditing = keepingUp::playlistChanging,
+        refreshList = keepingUp::playlistsChanged,
     )
 
     /** The newest the app has seen of each song's plays and rating (a song's details). */

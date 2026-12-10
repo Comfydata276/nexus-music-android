@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nexus_core::{
-    link::{bind::MarkedPeer, device::{AskId, LivePeer}, host::Heard, message::{Against, LikeHint, LiveAsk, LiveState}},
+    link::{bind::MarkedPeer, device::{AskId, LivePeer}, host::Heard, message::{Against, LikeHint, LiveAsk, LiveState, PlaylistHint}},
     nexus::{
         client::{HostLineEffect, LineId, LineJudging},
         line::{Nonce, Payload, PeerKind, PlaceId, PlaceList, Ready, Reply, ServerFrame},
@@ -122,7 +122,7 @@ struct LineOutput<'a> {
 }
 
 impl WireEffect<'_> {
-    fn marked(self, one_host: bool, like: &mut Option<(LineId, LivePeer, LikeHint)>) -> Result<Option<Ingress>, ()> {
+    fn marked(self, one_host: bool, like: &mut Option<(LineId, LivePeer, LikeHint)>, playlist: &mut Option<(LineId, LivePeer, PlaylistHint)>) -> Result<Option<Ingress>, ()> {
         use ServerFrame as Frame;
 
         fn frame(kind: &str, body: &RawValue) -> Result<Frame, ()> {
@@ -143,11 +143,10 @@ impl WireEffect<'_> {
             }
             Self::Dispatch { line, peer } => match frame("peer", peer)? {
                 Frame::Peer(peer) => {
-                    if peer.kind == PeerKind::State && peer.number.is_none()
-                        && let Some(hint) = LikeHint::read(&peer.payload)
-                    {
-                        *like = Some((line, LivePeer { line, place: peer.from, device: peer.device }, hint));
-                        return Ok(None);
+                    if peer.kind == PeerKind::State && peer.number.is_none() {
+                        let from = LivePeer { line, place: peer.from, device: peer.device };
+                        if let Some(hint) = LikeHint::read(&peer.payload) { *like = Some((line, from, hint)); return Ok(None); }
+                        if let Some(hint) = PlaylistHint::read(&peer.payload) { *playlist = Some((line, from, hint)); return Ok(None); }
                     }
                     // A push may name the new track before the correlated Full reply.
                     let preview = (peer.kind == PeerKind::State && peer.number.is_none())
@@ -207,8 +206,9 @@ fn classify_ask(payload: &Payload) -> &'static str {
 #[derive(Default)]
 pub(crate) struct Inbox {
     marked: VecDeque<Ingress>,
-    /// Like hints stripped before `marked` (P3): never count toward pause/fault limits.
+    /// Like and playlist hints stripped before `marked` (P84/P85): never count toward pause/fault limits.
     like_hints: Vec<(LineId, LivePeer, LikeHint)>,
+    playlist_hints: Vec<(LineId, LivePeer, PlaylistHint)>,
     fault: bool,
     /// One-host mode: the line's host effects are taken, strictly. In steer mode they are
     /// passed over as every other effect this inbox does not carry (core sends none there).
@@ -253,6 +253,7 @@ impl Inbox {
         if result.is_err() {
             self.marked.clear();
             self.like_hints.clear();
+            self.playlist_hints.clear();
             self.fault = true;
         }
         result.unwrap_or(true)
@@ -264,6 +265,12 @@ impl Inbox {
         } else if self.like_hints.len() < Self::CAPACITY {
             self.like_hints.push((line, peer, hint));
         }
+    }
+
+    fn note_playlist_hint(&mut self, line: LineId, peer: LivePeer, hint: PlaylistHint) {
+        if let Some((_, _, existing)) = self.playlist_hints.iter_mut().find(|(l, p, _)| *l == line && *p == peer) {
+            *existing = std::mem::replace(existing, PlaylistHint::All).merge(hint);
+        } else if self.playlist_hints.len() < Self::CAPACITY { self.playlist_hints.push((line, peer, hint)); }
     }
 
     fn mark_checked(&mut self, output: &[u8]) -> Result<bool, ()> {
@@ -283,11 +290,12 @@ impl Inbox {
                 }
             } else {
                 let effect = format!(r#"{{"{kind}":{}}}"#, body.get());
-                let mut like = None;
-                match serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked(self.one_host, &mut like)? {
+                let (mut like, mut playlist) = (None, None);
+                match serde_json::from_str::<WireEffect>(&effect).map_err(|_| ())?.marked(self.one_host, &mut like, &mut playlist)? {
                     Some(ingress) => ingress,
                     None => {
                         if let Some((l, p, h)) = like { self.note_like_hint(l, p, h); }
+                        if let Some((l, p, h)) = playlist { self.note_playlist_hint(l, p, h); }
                         changed = true;
                         continue;
                     }
@@ -295,6 +303,7 @@ impl Inbox {
             };
             if matches!(marked, Ingress::Ready { .. } | Ingress::Cancel { .. }) {
                 self.like_hints.clear();
+                self.playlist_hints.clear();
             }
             if matches!((&marked, self.marked.back()),
                 (Ingress::Places { line: next, .. }, Some(Ingress::Places { line: previous, .. })) if next == previous)
@@ -313,6 +322,8 @@ impl Inbox {
     pub(crate) fn take_like_hints(&mut self) -> Vec<(LineId, LivePeer, LikeHint)> {
         std::mem::take(&mut self.like_hints)
     }
+
+    pub(crate) fn take_playlist_hints(&mut self) -> Vec<(LineId, LivePeer, PlaylistHint)> { std::mem::take(&mut self.playlist_hints) }
 
     /// Tests: a line effect put straight in, as a C12 turn would have marked it.
     #[cfg(test)]
@@ -476,5 +487,39 @@ mod tests {
         let hints = inbox.take_like_hints();
         assert_eq!(hints.len(), 1, "20 hints from same peer coalesced into 1");
         assert_eq!(hints[0].2, LikeHint::All);
+    }
+
+    #[test]
+    fn p85_twenty_playlist_hints_beside_playback_news_never_pause_or_fault_ingress() {
+        use nexus_core::nexus::{account::DeviceId, line::{FromPeer, Nonce, PlaceId}};
+
+        let line = LineId { account_generation: 1, line_generation: 2 };
+        let peer_id = PlaceId::from_bytes([8; 16]);
+        let device = DeviceId::new(5).unwrap();
+        let mut effects = Vec::new();
+        for i in 0..20u8 {
+            let hint = FromPeer {
+                from: peer_id, device, nonce: Nonce::from_bytes([i; 16]),
+                kind: PeerKind::State, number: None,
+                payload: PlaylistHint::Ids(vec![format!("pl-{i}")]).payload().unwrap(),
+            };
+            effects.push(serde_json::json!({"dispatch": {"line": line, "peer": hint}}));
+        }
+        let playback = FromPeer {
+            from: peer_id, device, nonce: Nonce::from_bytes([99; 16]),
+            kind: PeerKind::State, number: None,
+            payload: Payload::read(br#"{"speaks":2,"at":[1,0],"queue_number":1,"can_set_volume":true,"busy":false,"playing":true,"title":"Harbour","artist":"Artist","steering":""}"#).unwrap(),
+        };
+        effects.push(serde_json::json!({"dispatch": {"line": line, "peer": playback}}));
+        let output = serde_json::to_vec(&serde_json::json!({"line": {"effects": effects}})).unwrap();
+
+        let mut inbox = Inbox::new(true);
+        assert!(inbox.mark(&output));
+        assert!(!inbox.pause_reader(), "20 playlist hints must never pause the reader");
+        let marked = inbox.take().expect("20 playlist hints must never fault the inbox");
+        assert_eq!(marked.len(), 1, "only the 1 playback notice entered marked");
+        let hints = inbox.take_playlist_hints();
+        assert_eq!(hints.len(), 1, "20 playlist hints from same peer coalesced into 1");
+        assert_eq!(hints[0].2, PlaylistHint::All);
     }
 }
