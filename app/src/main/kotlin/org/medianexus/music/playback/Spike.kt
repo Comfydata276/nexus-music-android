@@ -40,6 +40,10 @@ internal class Spike(
     private var ticking = false
     private var cardWhenPlaying = false   // write the local media card on 1001 once local audio plays
     private var releaseWhenPlaying = false
+    private var gen = 0                   // step 0c: one generation per face swap; actions carry it
+    private var pending = false           // a held local lookup is under way
+    private var curPlay: PendingIntent? = null; private var curDel: PendingIntent? = null
+    private var oldPlay: PendingIntent? = null; private var oldDel: PendingIntent? = null
     private val nm get() = service.getSystemService(NotificationManager::class.java)
 
     fun mark(what: String) = Log.i(TAG, "MARK $what up=${SystemClock.uptimeMillis()} svc=${System.identityHashCode(service)} type=${type()} fgid=${fgId}")
@@ -81,7 +85,7 @@ internal class Spike(
             "cut" -> { write(LOCAL, notice("Starting playback"), "token-free starting notice (H/P)"); release("forced cut, at once")
                 cardWhenPlaying = true; heldStart() }
             // C (c), D and E hand-over: token-free notice, start now, card when playing, then release.
-            "takeover" -> { write(LOCAL, notice("Starting playback"), "token-free starting notice (H)")
+            "takeover" -> { write(LOCAL, notice("Starting playback"), "token-free starting notice (H)"); cleanup(LOCAL)
                 cardWhenPlaying = true; releaseWhenPlaying = follower != null; startLocal(false) }
             // C (e): the old shared-id case, the local MediaStyle starting card on 1001, release 2 s later, lookup held.
             "shared_delay" -> { write(LOCAL, card(local, "Starting playback", "On this phone"), "local MediaStyle starting card (shared id)")
@@ -93,24 +97,67 @@ internal class Spike(
             // As the manager does after a pause: out of the foreground, the 1001 card left posted.
             "detach" -> { ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_DETACH); fgId = 0; mark("stopForeground(DETACH) done (intended)") }
             "pending" -> { selfStart(); mark("holdForeground -> ${hold()}"); cardWhenPlaying = true; main.postDelayed({ startLocal(false) }, 5_000) }
-            "teardown" -> { cardWhenPlaying = false; releaseWhenPlaying = false; direct = false; exo.pause(); exo.stop(); release("teardown")
+            // Step 0c, the combined shape: 1002 = the PC's media card while playing, 1003 = token-free "on PC" while paused.
+            "fenter" -> { selfStart(); if (arg?.contains("paused") == true) toPaused("entry paused") else toCard("entry playing") }
+            "fpause" -> toPaused("PC paused")
+            "fresume" -> toCard("PC resumed")
+            // F4: ten pause/resume pairs, `arg` ms apart (0 = each on its own main-loop turn, back to back).
+            "flap" -> { val d = arg?.toLongOrNull() ?: 0L
+                for (i in 0 until 20) main.postDelayed({ if (i % 2 == 0) toPaused("flap ${i / 2 + 1}") else toCard("flap ${i / 2 + 1}") }, d * i) }
+            // F5 local start pending: token-free 1001 first, the follower released, lookup held 15 s.
+            "handheld" -> { write(LOCAL, notice("Starting playback"), "token-free starting notice (hand-over, lookup held)")
+                release("hand-over, 1001 current"); cleanup(LOCAL); cardWhenPlaying = true; heldStart() }
+            // F5: a car connect's forced cut. 1001 token-free first, follower released before admission, leftovers cancelled;
+            // the car's local request (or the one already pending) plays.
+            "car" -> { if (fgId != LOCAL) write(LOCAL, notice("Starting playback"), "token-free 1001 (car)")
+                release("car, before admission"); cleanup(LOCAL); mark("car admitted")
+                if (!pending && !exo.isPlaying) { cardWhenPlaying = true; heldStart() } else mark("car: the pending local start stands") }
+            // F6: actions and delete intents carry their generation; old ones are fired late by hand.
+            "fireold" -> { val p = if (arg == "del") oldDel else oldPlay; mark("firing the old ${arg ?: "play"} intent"); p?.send() ?: mark("no old intent") }
+            "act" -> { val what = arg?.substringBefore(" "); val g = arg?.substringAfter("gen=")?.toIntOrNull()
+                if (g != gen) mark("ACTION $what gen=$g landed: stale (current gen=$gen fgid=$fgId), ignored")
+                else { mark("ACTION $what gen=$g landed: current (fgid=$fgId)"); if (what == "play" && fgId == PAUSED) toCard("Play pressed") } }
+            "teardown" -> { gen++; nm.cancel(PAUSED); cardWhenPlaying = false; releaseWhenPlaying = false; direct = false; exo.pause(); exo.stop(); release("teardown")
                 ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE); nm.cancel(LOCAL); nm.cancel(FOLLOW)
                 mark("stopForeground + cancels done"); service.stopSelf(); mark("stopSelf done") }
         }
     }
 
-    private fun heldStart() { mark("local lookup held ${HOLD_MS} ms"); main.postDelayed({ mark("local lookup let go"); startLocal(false) }, HOLD_MS) }
+    private fun heldStart() { pending = true; mark("local lookup held ${HOLD_MS} ms")
+        main.postDelayed({ pending = false; mark("local lookup let go"); startLocal(false) }, HOLD_MS) }
+
+    private fun toPaused(why: String) {
+        if (fgId == PAUSED) { mark("repeat pause ignored ($why)"); return }
+        gen++; oldPlay = curPlay; oldDel = curDel; curPlay = act("play"); curDel = act("del")
+        val n = noticeB("PC song · On Porch").addAction(0, "Play", curPlay).addAction(0, "Next", act("next")).setDeleteIntent(curDel).build()
+        if (!write(PAUSED, n, "token-free on-PC notice gen=$gen ($why)")) return
+        release("paused, 1003 current"); cleanup(PAUSED)
+    }
+
+    private fun toCard(why: String) {
+        if (fgId == FOLLOW && follower != null) { mark("repeat resume ignored ($why)"); return }
+        gen++
+        val s = follower(playing = true)
+        if (!write(FOLLOW, card(s, "PC song", "Made-up Band on Porch"), "PC media card gen=$gen ($why)")) { release("refused write, unused token"); return }
+        cleanup(FOLLOW)
+    }
+
+    private fun cleanup(keep: Int) { for (id in intArrayOf(LOCAL, FOLLOW, PAUSED)) if (id != keep && posted(id)) { nm.cancel(id); mark("cancel leftover $id") } }
+
+    private fun act(what: String): PendingIntent = PendingIntent.getBroadcast(service, gen * 4 + listOf("play", "del", "next").indexOf(what),
+        Intent(ACTION).setPackage(service.packageName).putExtra("cmd", "act").putExtra("arg", "$what gen=$gen"),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
     private fun selfStart() {
         val name = service.startService(Intent(service, PlaybackService::class.java).setAction(ACTION).putExtra("arg", "plain"))
         mark("self-start startService -> $name")
     }
 
-    private fun write(id: Int, n: Notification, what: String) {
+    private fun write(id: Int, n: Notification, what: String): Boolean = try {
         ServiceCompat.startForeground(service, id, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         fgId = id
-        mark("startForeground id=$id $what returned")
-    }
+        mark("startForeground id=$id $what returned"); true
+    } catch (e: Exception) { mark("startForeground id=$id $what REFUSED: $e"); false }
 
     private fun posted(id: Int) = nm.activeNotifications.any { it.id == id }
 
@@ -147,9 +194,10 @@ internal class Spike(
         return ch
     }
 
-    private fun notice(text: String): Notification = NotificationCompat.Builder(service, channel()).setSmallIcon(R.drawable.ic_bars)
+    private fun notice(text: String): Notification = noticeB(text).build()
+    private fun noticeB(text: String) = NotificationCompat.Builder(service, channel()).setSmallIcon(R.drawable.ic_bars)
         .setContentTitle("Nexus Music").setContentText(text).setContentIntent(openApp()).setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-        .setOnlyAlertOnce(true).setOngoing(true).setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE).build()
+        .setOnlyAlertOnce(true).setOngoing(true).setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
     private fun card(token: MediaSession, title: String, text: String): Notification =
         NotificationCompat.Builder(service, channel()).setSmallIcon(R.drawable.ic_bars).setContentTitle(title).setContentText(text)
@@ -162,6 +210,7 @@ internal class Spike(
         const val ACTION = "org.medianexus.music.SPIKE"
         const val LOCAL = 1001
         const val FOLLOW = 1002
+        const val PAUSED = 1003
         const val HOLD_MS = 15_000L
         fun stateName(s: Int) = when (s) { 1 -> "IDLE"; 2 -> "BUFFERING"; 3 -> "READY"; 4 -> "ENDED"; else -> "$s" }
     }
