@@ -951,6 +951,35 @@ object Core {
         across(own, Long.serializer(), Boolean.serializer(), ::ownClose)
     }
 
+    @Serializable
+    internal data class LiveGateInput(
+        val foreground: Boolean,
+        val playing: Boolean,
+        val holding: Boolean,
+        val pausedService: Boolean,
+        val oneHost: Boolean,
+        val stayAway: Boolean,
+        val hasOpenLine: Boolean,
+        val atMs: Long,
+        val leaveByMs: Long,
+        val quietDeadlineMs: Long?,
+        val replyUntilMs: Long?,
+        val sharing: Boolean,
+        val refresh: Boolean,
+        val retainedUntilMs: Long?,
+    )
+
+    @Serializable
+    internal data class LiveGateDecision(
+        val mayOpen: Boolean,
+        val keepUntilMs: Long?,
+        val unlimited: Boolean,
+    )
+
+    /** Pure open-vs-keep eligibility gate for the phone's live line (`native/src/live_gate.rs`). */
+    internal fun nexusLiveGate(given: LiveGateInput): LiveGateDecision =
+        across(given, LiveGateInput.serializer(), LiveGateDecision.serializer(), ::nexusLiveGate)
+
     internal fun own(given: OwnIn): OwnOut = across(given, OwnIn.serializer(), OwnOut.serializer(), ::ownCall)
 
     @JvmStatic private external fun ownOpen(input: ByteArray): ByteArray?
@@ -1028,6 +1057,7 @@ object Core {
     @JvmStatic private external fun nexusStandIn(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusCarriesOver(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusPortContract(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusLiveGate(input: ByteArray): ByteArray?
     @JvmStatic private external fun linkSound(input: ByteArray): ByteArray?
     @JvmStatic private external fun stop(input: ByteArray): ByteArray?
 }

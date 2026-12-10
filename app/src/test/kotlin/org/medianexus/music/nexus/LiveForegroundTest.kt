@@ -4,7 +4,10 @@ import android.app.Activity
 import android.app.Application
 import android.os.Looper
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.atomic.AtomicLong
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -54,6 +57,38 @@ class LiveForegroundTest {
         assertTrue(foreground.visible.value)
         clock.idleFor(1_000, MILLISECONDS)
         assertFalse(foreground.visible.value)
+    }
+
+    @Test
+    fun activityLifecycleUpdatesLiveUseStateSynchronouslyWithoutNoEligibilityGap() {
+        val now = AtomicLong(10_000L)
+        val useState = LiveUseState { now.get() }
+        val fg = LiveForeground(useState)
+        assertNull("cold start has no quietSince", useState.current.quietSince)
+
+        val act = activity()
+        fg.onActivityStarted(act)
+        assertTrue(useState.current.foreground)
+        assertNull(useState.current.quietSince)
+
+        now.set(25_000L)
+        fg.onActivityStopped(act)
+        assertFalse(useState.current.foreground)
+        assertEquals(25_000L, useState.current.quietSince)
+
+        // Configuration change keeps eligible until abandoned replacement fires.
+        fg.onActivityStarted(act)
+        assertNull(useState.current.quietSince)
+        act.changing = true
+        now.set(40_000L)
+        fg.onActivityStopped(act)
+        assertTrue(useState.current.foreground)
+        assertNull(useState.current.quietSince)
+
+        now.set(41_000L)
+        clock.idleFor(1_000, MILLISECONDS)
+        assertFalse(useState.current.foreground)
+        assertEquals(41_000L, useState.current.quietSince)
     }
 
     private fun activity() = Robolectric.buildActivity(TestActivity::class.java).get()

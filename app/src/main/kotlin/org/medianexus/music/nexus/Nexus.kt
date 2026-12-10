@@ -609,6 +609,7 @@ class Nexus internal constructor(
         clockNotBefore = elapsed()
         sharingClock = null
         live?.routeChanged()
+        configureLive()
         tellAccount(buildJsonObject { put("transport_changed", emptyLine) })
     }
 

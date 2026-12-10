@@ -214,7 +214,8 @@ class Graph(
         wanted = ::wantsToKnow,
     )
 
-    internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground() else null
+    internal val liveUseState = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveUseState() else null
+    internal val liveForeground = liveUseState?.let { org.medianexus.music.nexus.LiveForeground(it) }
 
     /** Recording, the updater and one-host linking sample the same Android Auto observer. */
     internal val car = org.medianexus.music.playback.CarPresence()
@@ -271,18 +272,14 @@ class Graph(
     /** The visible activity can move the followed device by one hardware volume step. */
     internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> Boolean)? = null
 
-    private val playingForLive = if (BuildConfig.NEXUS_LIVE) kotlinx.coroutines.flow.MutableStateFlow(false) else null
-    /** One-host mode: when the phone stopped being in front and meaning to play (4.8). */
-    @Volatile private var liveQuietSince: Long? = null
-
     @Volatile private var playingWithoutLive = false
 
     /** The playback service's existing state write. Connection work observes it off the player. */
     var playing: Boolean
-        get() = playingForLive?.value ?: playingWithoutLive
+        get() = liveUseState?.current?.playing ?: playingWithoutLive
         set(value) {
-            val observed = playingForLive
-            if (observed == null) playingWithoutLive = value else observed.value = value
+            val observed = liveUseState
+            if (observed == null) playingWithoutLive = value else observed.setPlaying(value)
         }
 
     /**
@@ -395,7 +392,6 @@ class Graph(
     private val startedOnce = java.util.concurrent.atomic.AtomicBoolean()
 
     private fun makeNexus() {
-        val liveVisibility = liveForeground?.visible
         val made = org.medianexus.music.nexus.Nexus(
             kept = nexusKept,
             side = object : org.medianexus.music.nexus.Nexus.Side {
@@ -448,12 +444,13 @@ class Graph(
                     if (resumed.value && interactive()) nexus?.listening?.prefetch(signedIn)
                 }
             },
-            liveUse = liveVisibility?.let { visible ->
+            liveUse = liveUseState?.let { state ->
                 {
+                    val use = state.current
                     org.medianexus.music.nexus.LiveUse(
-                        visible.value, playing, BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices,
+                        use.foreground, use.playing, BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices,
                         network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
-                        quietSince = liveQuietSince, oneHost = BuildConfig.NEXUS_ONE_HOST,
+                        quietSince = use.quietSince, oneHost = BuildConfig.NEXUS_ONE_HOST, holding = use.holding,
                     )
                 }
             },
@@ -461,16 +458,13 @@ class Graph(
         nexus = made
         network.watchDefaultRoute(scope, made::liveRouteChanged)
         made.start()
-        if (liveVisibility != null && playingForLive != null) {
+        if (liveUseState != null) {
             scope.launch {
                 val link = if (BuildConfig.NEXUS_ONE_HOST) kotlinx.coroutines.flow.flowOf(true)
                     else settings.state.map { it.linkMyDevices }.distinctUntilChanged()
-                combine(liveVisibility, playingForLive, link) { front, playing, linked ->
-                    Triple(front, playing, linked)
-                }.distinctUntilChanged().collect { (front, playing) ->
-                    // One-host mode's one deadline counts from when the phone went quiet (4.8).
-                    liveQuietSince = if (front || playing) null
-                        else liveQuietSince ?: android.os.SystemClock.elapsedRealtime()
+                combine(liveUseState.snapshots, link) { use, linked ->
+                    use to linked
+                }.distinctUntilChanged().collect {
                     made.liveUseChanged()
                 }
             }

@@ -624,10 +624,10 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
             assertFalse("steering" in first)
             assertEquals(JsonNull, first.getValue("report").jsonObject.getValue("act"))
 
-            // Paused and not in front: the one deadline, thirty seconds after it went quiet.
+            // Paused and not in front with no open line: quiet grace never authorizes opening one (P86b).
             uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 1_000, oneHost = true))
             live.configure(session, null)
-            assertEquals(JsonPrimitive(now - 1_000 + LiveUse.PAUSED_LINE_MILLIS), configured().getValue("eligible_until_ms"))
+            assertEquals(JsonNull, configured().getValue("eligible_until_ms"))
 
             // Every state the link hands over goes to the line as it is.
             val report = buildJsonObject {
@@ -1187,9 +1187,9 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         )
         fun until() = events.removeLast().getValue("host").jsonObject.getValue("configure").jsonObject.getValue("eligible_until_ms")
         try {
-            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 1_000, oneHost = true))
+            uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
             live.configure(session, null)
-            assertEquals(JsonPrimitive(now - 1_000 + LiveUse.PAUSED_LINE_MILLIS), until())
+            assertEquals("18446744073709551615", until().toString())
             // Swiped away: the paused phone's thirty seconds are not used to come back.
             var done = false
             live.leaveNow(2_000, closing = true) { done = true }
