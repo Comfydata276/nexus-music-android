@@ -46,7 +46,7 @@ class PlaybackNoticeWitnessTest {
         val rig = linePlaying()
         val s = rig.beginTurn()
         rig.during<StartSelf>({ true }, Blocked(Block.LINK_OFF, true))
-        rig.send(Away(5, 1, s))
+        rig.send(Away(5, 1, s, 7))
         rig.settle()
         assertTrue(rig.audible(1))
         assertEquals(Role.LINE, rig.shown().role)
@@ -60,7 +60,7 @@ class PlaybackNoticeWitnessTest {
     fun m1_aCutAfterThePortWasAllowedButBeforeItLetGoRevokesItAndKeepsLocal() {
         val rig = linePlaying()
         val s = rig.beginTurn()
-        rig.send(Away(5, 1, s))
+        rig.send(Away(5, 1, s, 7))
         rig.settle()
         assertEquals(5, rig.permit!!.port)
         rig.send(Blocked(Block.LINK_OFF, true))
@@ -76,7 +76,7 @@ class PlaybackNoticeWitnessTest {
     fun m1_aCutDuringThePcPromoteAfterLocalLetGoEndsCleanlyWithoutInventingALocalRestart() {
         val rig = linePlaying()
         val s = rig.beginTurn()
-        rig.send(Away(5, 1, s))
+        rig.send(Away(5, 1, s, 7))
         rig.settle()
         rig.send(PlayerObserved(1, false))
         rig.send(Relinquished(5))
@@ -95,7 +95,7 @@ class PlaybackNoticeWitnessTest {
     fun m1_aCompletedTransferAwayShowsThePcAndRemovesTheLocalCard() {
         val rig = linePlaying()
         val s = rig.beginTurn()
-        rig.send(Away(5, 1, s))
+        rig.send(Away(5, 1, s, 7))
         rig.settle()
         assertEquals(1, rig.count<StartSelf>())
         assertEquals(0, rig.count<Promote>())
@@ -382,6 +382,7 @@ class PlaybackNoticeWitnessTest {
         assertEquals(Notice.TRIES, rig.count<StopFg>())
         assertTrue(rig.count<StopSelf>() >= 1)
         assertEquals(1002, rig.fg)
+        assertEquals(listOf(7), rig.retires)
     }
 
     @Test
@@ -444,13 +445,13 @@ class PlaybackNoticeWitnessTest {
     fun aPressSteersTheEntryAndAimItWasMadeOn() {
         val rig = pcPlaying()
         rig.controlOk = false
-        rig.send(Pressed(1, Action.NEXT, 40, 7))
-        rig.send(Pressed(2, Action.NEXT, 39, 7))
+        rig.press(1, Action.NEXT, 40)
+        rig.press(2, Action.NEXT, 39)
         rig.settle()
         val control = rig.effects.filterIsInstance<Control>()
         assertEquals(listOf(Triple(1, 40, 7)), control.map { Triple(it.press, it.entry, it.aim) })
         assertTrue(rig.shown().look!!.refused.not())
-        rig.send(Pressed(3, Action.NEXT, 40, 7))
+        rig.press(3, Action.NEXT, 40)
         rig.settle()
         assertTrue(rig.shown().look!!.refused)
         rig.advance(Notice.REFUSAL_MS).settle()
@@ -497,7 +498,7 @@ class PlaybackNoticeWitnessTest {
     @Test
     fun q5_aProvisionalHereGivesWayAfterSevenSecondsAndNeverPlays() {
         val rig = pcPlaying()
-        rig.send(Here)
+        rig.here(1)
         rig.settle()
         assertEquals(Role.BRIDGE, rig.shown().role)
         rig.advance(Notice.FIRST_START_MS).settle()
@@ -513,7 +514,7 @@ class PlaybackNoticeWitnessTest {
         rig.fault<StartSelf>(Fault.DROP_CALLBACK)
         rig.turn(Play.PLAYING, rig.look(40)).settle()
         rig.turn(Play.END, rig.look(40)).settle()
-        rig.send(StartDelivered(1))
+        rig.send(StartDelivered(7, 1))
         rig.settle()
         assertEquals(listOf(1), rig.stopSelves)
         rig.fault<StartSelf>(Fault.DROP_CALLBACK)
@@ -521,7 +522,7 @@ class PlaybackNoticeWitnessTest {
         rig.turn(Play.END, rig.look(40)).settle()
         rig.send(Ask(1, "ada"))
         rig.settle()
-        rig.send(StartDelivered(2))
+        rig.send(StartDelivered(7, 2))
         rig.settle()
         assertEquals(listOf(1), rig.stopSelves)
         assertTrue(rig.trace.joinToString("\n"), rig.audible(1))

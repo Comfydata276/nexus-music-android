@@ -57,12 +57,16 @@ object NoticeRules {
         is CarConnect -> c.copy(asking = e.id, askGen = c.gen)
     }
 
-    /** A turn's stamp is taken at begin; only a newer completion can replace the one host record. */
+    /**
+     * A turn's stamp is taken at begin; only a newer completion can replace the one host record.
+     * An end withdraws authority, so it needs current authority as a grant does.
+     */
     fun recordTurn(t: Turns, e: LinkTurn, f: Facts): Turns = when (e) {
         is TurnBegun -> if (e.seq <= t.seq || e.seq in t.begun) t else t.copy(begun = t.begun + (e.seq to stamp(f)))
         is TurnDone -> {
             val s = t.begun[e.seq]
-            if (s == null || e.seq <= t.seq) t else t.copy(
+            val stale = e.play == Play.END && !(s?.allowed == true && s == stamp(f))
+            if (s == null || e.seq <= t.seq || stale) t else t.copy(
                 begun = t.begun.filterKeys { it > e.seq },
                 seq = e.seq,
                 host = if (e.play == Play.END) null else Host(e.seq, s, e.play, e.look, e.until),
@@ -70,27 +74,43 @@ object NoticeRules {
         }
     }
 
-    /** [bridged] is the dispatcher's stamp: the request arrived inside a follow ownership interval. */
+    /**
+     * [bridged] is the dispatcher's stamp: the request arrived inside a follow ownership interval.
+     * A "here" counts once per transfer: its first observation inside a running turn is stamped with
+     * that turn's fence and starts the one seven-second deadline; a repeat neither extends nor revives it.
+     */
     fun recordLocal(l: Local?, e: LocalChoiceChanged, f: Facts, bridged: Boolean, now: Long): Local? = when (e) {
         is Ask -> if (l != null && l.until == null && e.gen <= l.gen) l
-        else Local(e.gen, e.account, e.online, f.elig.accountRev, f.elig.offlineRev, bridged)
-        Here -> if (l == null || l.ended || l.until != null) {
-            Local(0, f.elig.account, false, f.elig.accountRev, f.elig.offlineRev, bridged = true, until = now + FIRST_START_MS)
-        } else l
+        else Local(e.gen, e.account, e.online, f.elig.accountRev, f.elig.offlineRev, bridged, here = l?.here ?: 0)
+        is Here -> {
+            val fence = f.turns.begun[e.seq]
+            when {
+                fence == null || e.ticket <= (l?.here ?: 0) -> l
+                l == null || l.ended || l.until != null -> Local(
+                    0, f.elig.account, false, f.elig.accountRev, f.elig.offlineRev,
+                    bridged = true, until = now + FIRST_START_MS, fence = fence, here = e.ticket,
+                )
+                else -> l.copy(here = e.ticket)
+            }
+        }
         is Ended -> if (l != null && l.gen == e.gen && l.until == null) l.copy(ended = true) else l
     }
 
-    fun recordPlayer(p: Player?, e: PlayerObserved) = Player(e.gen, e.playing, (p?.rev ?: 0) + 1)
+    /** An older selection's report takes the line's stock path without touching a newer one. */
+    fun recordPlayer(p: Player?, e: PlayerObserved) = if (p != null && e.gen < p.gen) p else Player(e.gen, e.playing, (p?.rev ?: 0) + 1)
 
     fun recordTransfer(t: Transfer?, e: TransferObserved, f: Facts, now: Long): Transfer? = when (e) {
-        is Away -> Transfer(e.ticket, e.source, e.seq, stamp(f), now + FIRST_START_MS)
+        is Away -> Transfer(e.ticket, e.source, e.seq, e.dest, stamp(f), now + FIRST_START_MS)
         is Relinquished -> if (t != null && t.ticket == e.ticket) t.copy(relinquished = true) else t
     }
 
     fun recordPress(p: Press?, e: PresentationObserved, now: Long): Press? = when (e) {
-        is Pressed -> if (p != null && e.id <= p.id) p else Press(e.id, e.action, e.entry, e.aim, now)
+        is Pressed -> if (p != null && e.id <= p.id) p else Press(e.id, e.action, e.entry, e.aim, e.instance, e.face, now)
         is PressAnswered -> if (p != null && p.id == e.id && p.ok == null) p.copy(ok = e.ok) else p
     }
+
+    /** A choice's identity: a request's generation, or minus the ticket of a provisional "here". */
+    fun choice(c: Local) = if (c.until != null) -c.here else c.gen
 
     /** The current local choice if the line still holds it valid; deadlines are expired at equality. */
     fun validLocal(f: Facts, now: Long): Local? = f.local?.takeIf { c ->
@@ -98,7 +118,8 @@ object NoticeRules {
         !c.ended && (c.until == null || now < c.until) &&
             c.account == f.elig.account && c.accountRev == f.elig.accountRev &&
             (!c.online || c.offlineRev == f.elig.offlineRev) &&
-            f.standing.bridgeRefused != c.gen &&
+            (c.fence == null || (c.fence.allowed && c.fence == stamp(f))) &&
+            f.standing.lost != choice(c) &&
             (t == null || !(t.relinquished && t.source == c.gen))
     }
 
@@ -108,7 +129,8 @@ object NoticeRules {
 
     /** A committed transfer away that is still lawful and still has its local source or let it go. */
     fun lawful(f: Facts, now: Long, c: Local?): Transfer? = f.transfer?.takeIf { t ->
-        now < t.until && t.stamp.allowed && t.stamp == stamp(f) && (t.relinquished || c?.gen == t.source)
+        now < t.until && t.stamp.allowed && t.stamp == stamp(f) && f.standing.lost != t.source &&
+            (t.relinquished || c?.gen == t.source)
     }
 
     private fun refused(f: Facts, look: Look, now: Long) = f.press?.let {
@@ -121,7 +143,8 @@ object NoticeRules {
         val c = validLocal(f, now)
         val h = validHost(f, now)
         val t = lawful(f, now, c)
-        if (t != null && !(t.relinquished && h != null && h.seq >= t.seq)) return Want(Role.BRIDGE)
+        // Only a newer report from the transfer's own destination confirms it.
+        if (t != null && !(t.relinquished && h != null && h.seq >= t.seq && h.look.aim == t.dest)) return Want(Role.BRIDGE)
         if (c != null) return Want(if (f.standing.lineGen == c.gen) Role.LINE else Role.BRIDGE)
         if (h != null) {
             val look = h.look.copy(refused = refused(f, h.look, now))

@@ -75,13 +75,13 @@ class PlaybackNoticeOwnerTest {
         Change("paused to nothing", ::pcPaused, { it.turn(Play.END, it.look(40)) }, listOf("stop", "cancel 1003", "stopSelf")),
         Change(
             "bridge to playing",
-            { pcPlaying(it); it.send(Here); it.settle() },
+            { pcPlaying(it); it.here(1); it.settle() },
             { it.advance(Notice.FIRST_START_MS) },
             listOf("token", "promote PLAYING", "cancel 1001"),
         ),
         Change(
             "bridge to paused",
-            { pcPaused(it); it.send(Here); it.settle() },
+            { pcPaused(it); it.here(1); it.settle() },
             { it.advance(Notice.FIRST_START_MS) },
             listOf("promote PAUSED 1003", "cancel 1001"),
         ),
@@ -93,10 +93,10 @@ class PlaybackNoticeOwnerTest {
         ),
         Change("bridge to line", { pcPlaying(it); it.autoPlay = false; it.send(Ask(1, "ada")); it.settle() }, { it.send(PlayerObserved(1, true)) }, listOf()),
         Change("nothing to line", { it.boot() }, { it.send(Ask(1, "ada")) }, listOf()),
-        Change("line to transfer reserve", ::linePlaying, { it.send(Away(5, 1, it.beginTurn())) }, listOf("start")),
+        Change("line to transfer reserve", ::linePlaying, { it.send(Away(5, 1, it.beginTurn(), 7)) }, listOf("start")),
         Change(
             "transfer reserve to playing",
-            { linePlaying(it); val s = it.beginTurn(); it.send(Away(5, 1, s)); it.settle(); it.send(PlayerObserved(1, false)); it.send(Relinquished(5)); it.settle() },
+            { linePlaying(it); val s = it.beginTurn(); it.send(Away(5, 1, s, 7)); it.settle(); it.send(PlayerObserved(1, false)); it.send(Relinquished(5)); it.settle() },
             { it.send(TurnDone(1, Play.PLAYING, it.look(40), it.now + 600_000)) },
             listOf("token", "promote PLAYING", "cancel 1001"),
         ),
@@ -127,16 +127,17 @@ class PlaybackNoticeOwnerTest {
         Base("resume", ::pcPaused, { it.turn(Play.PLAYING, it.look(41)) }),
         Base("takeover", ::pcPlaying, { it.send(Ask(1, "ada")) }),
         Base("exit", ::pcPlaying, { it.turn(Play.END, it.look(40)) }),
-        Base("here", ::pcPlaying, { it.send(Here) }),
+        Base("here", ::pcPlaying, { it.here(1) }),
         Base("transfer", ::linePlaying, {
             val s = it.beginTurn()
-            it.send(Away(5, 1, s)); it.deliverAll()
+            it.send(Away(5, 1, s, 7)); it.deliverAll()
             it.send(PlayerObserved(1, false)); it.send(Relinquished(5))
             it.send(TurnDone(s, Play.PLAYING, it.look(40), it.now + 600_000))
         }),
     )
 
-    private fun turn(seq: Int, play: Play, entry: Int) = listOf(TurnBegun(seq), TurnDone(seq, play, Look(entry, 7, 1, setOf(Action.PAUSE, Action.NEXT)), 1_600_000L))
+    private fun turn(seq: Int, play: Play, entry: Int, aim: Int = 7) =
+        listOf(TurnBegun(seq), TurnDone(seq, play, Look(entry, aim, 1, setOf(Action.PAUSE, Action.NEXT)), 1_600_000L))
 
     private val disruptions: List<Pair<String, List<Input>>> = listOf(
         "ask" to listOf(Ask(9, "ada")),
@@ -148,12 +149,13 @@ class PlaybackNoticeOwnerTest {
         "unplug" to listOf(CarEdge(false)),
         "signOut" to listOf(Account(null)),
         "dark" to listOf(Visible(false)),
-        "here" to listOf(Here),
+        "here" to listOf(TurnBegun(150), Here(150, 9)),
         "stopPlayer" to listOf(PlayerObserved(1, false)),
         "destroy" to listOf(Destroyed(7), Attached(8)),
         "turnPaused" to turn(101, Play.PAUSED, 41),
         "turnPlaying" to turn(102, Play.PLAYING, 42),
         "turnEnd" to turn(103, Play.END, 42),
+        "otherPc" to turn(104, Play.PLAYING, 43, aim = 8),
     )
 
     private fun runBase(b: Base, at: Int?, inputs: List<Input>, after: Boolean): NoticeRig {
@@ -196,15 +198,20 @@ class PlaybackNoticeOwnerTest {
 
     private sealed interface Move
     private data class Send(val inputs: List<Input>) : Move
-    private data class TurnRel(val seq: Int, val play: Play, val entry: Int, val ms: Long) : Move
-    private data class AwayRel(val ticket: Int, val source: Int) : Move
+    private data class TurnRel(val seq: Int, val play: Play, val entry: Int, val ms: Long, val aim: Int = 7) : Move
+    private data class AwayRel(val ticket: Int, val source: Int, val dest: Int) : Move
+    private data class HereRel(val seq: Int, val ticket: Int) : Move
+    private data class PressRel(val id: Int, val action: Action, val entry: Int, val stale: Boolean) : Move
     private data object DeliverOne : Move
     private data class Tick(val ms: Long) : Move
     private data class Arm(val kind: Fault, val target: String) : Move
     private data object Demote : Move
 
-    /** Physical calls and Media3's own work can fail or vanish; a caller's reply is a return value and cannot. */
-    private val targets = listOf("Promote", "Release", "Cancel", "StopFg", "MakeToken", "Render", "StartSelf", "Evaluate")
+    /** Physical calls and Media3's own work can fail or vanish, and since step 1c a caller reply can go undelivered. */
+    private val targets = listOf(
+        "Promote", "Release", "Cancel", "StopFg", "MakeToken", "Render", "StartSelf", "Evaluate",
+        "Admit", "CarReply", "Control", "Fail", "Permit", "Answer", "Revoke", "Retire", "StopSelf",
+    )
 
     private fun walk(seed: Long, length: Int): List<Move> {
         val r = Random(seed)
@@ -216,13 +223,14 @@ class PlaybackNoticeOwnerTest {
         var query = 1
         var press = 0
         var ticket = 0
+        var here = 0
         val moves = mutableListOf<Move>()
         repeat(length) {
             moves += when (r.nextInt(24)) {
-                0, 1, 2 -> TurnRel(++seq, Play.entries[r.nextInt(3)], 40 + r.nextInt(3), listOf(5_000L, 600_000L)[r.nextInt(2)])
+                0, 1, 2 -> TurnRel(++seq, Play.entries[r.nextInt(3)], 40 + r.nextInt(3), listOf(5_000L, 600_000L)[r.nextInt(2)], if (r.nextInt(5) == 0) 8 else 7)
                 3, 4 -> Send(listOf(Ask(++gen, "ada", online = r.nextBoolean())))
                 5 -> Send(listOf(Ended(gen)))
-                6 -> Send(listOf(Here))
+                6 -> HereRel(++seq, if (here > 0 && r.nextBoolean()) here else ++here)
                 7 -> Send(listOf(PlayerObserved(gen, r.nextBoolean())))
                 8 -> Send(listOf(Blocked(listOf(Block.LINK_OFF, Block.OFFLINE, Block.DRIVER)[r.nextInt(3)], r.nextBoolean())))
                 9 -> Send(listOf(Account(if (r.nextInt(3) == 0) null else "ada")))
@@ -231,9 +239,9 @@ class PlaybackNoticeOwnerTest {
                 12 -> { query++; Send(listOf(CarQuery(query), CarRead(carGen, query - r.nextInt(2), if (r.nextInt(4) == 0) null else r.nextBoolean()))) }
                 13 -> Send(listOf(Visible(r.nextBoolean())))
                 14 -> { inst++; Send(listOf(Destroyed(inst - 1), Attached(inst))) }
-                15 -> AwayRel(++ticket, gen)
+                15 -> AwayRel(++ticket, gen, if (r.nextInt(4) == 0) 8 else 7)
                 16 -> Send(listOf(Relinquished(ticket)))
-                17 -> Send(listOf(Pressed(++press, Action.entries[r.nextInt(4)], 40 + r.nextInt(3), 7)))
+                17 -> PressRel(++press, Action.entries[r.nextInt(4)], 40 + r.nextInt(3), r.nextInt(3) == 0)
                 18, 19 -> DeliverOne
                 20 -> Tick(listOf(1L, 500L, 1_000L, 3_000L, 7_000L, 10_000L)[r.nextInt(6)])
                 21 -> Arm(Fault.entries[r.nextInt(Fault.entries.size)], targets[r.nextInt(targets.size)])
@@ -253,9 +261,14 @@ class PlaybackNoticeOwnerTest {
             is TurnRel -> {
                 lastSeq = m.seq
                 rig.send(TurnBegun(m.seq))
-                rig.send(TurnDone(m.seq, m.play, rig.look(m.entry), rig.now + m.ms))
+                rig.send(TurnDone(m.seq, m.play, rig.look(m.entry).copy(aim = m.aim), rig.now + m.ms))
             }
-            is AwayRel -> rig.send(Away(m.ticket, m.source, lastSeq))
+            is AwayRel -> rig.send(Away(m.ticket, m.source, lastSeq, m.dest))
+            is HereRel -> { lastSeq = m.seq; rig.send(TurnBegun(m.seq)); rig.send(Here(m.seq, m.ticket)) }
+            is PressRel -> if (m.stale) {
+                // A tap on an older card: another service life or an earlier face.
+                rig.send(Pressed(m.id, m.action, m.entry, 7, (rig.instance ?: 0) - 1, (rig.fg?.let { rig.rows[it]?.face } ?: 0) - 1))
+            } else rig.press(m.id, m.action, m.entry)
             DeliverOne -> rig.deliverNext()
             is Tick -> rig.advance(m.ms)
             is Arm -> rig.faults += NoticeFault("walk ${m.kind}", m.kind, emptyList(), 1) { it::class.simpleName == m.target }

@@ -1,14 +1,15 @@
 package org.medianexus.music.playback
 
 /*
- * B1r follower card, step 1b: the pure owner's vocabulary. Nothing here touches Android and
+ * B1r follower card, step 1c: the pure owner's vocabulary. Nothing here touches Android and
  * nothing in the app calls it yet. Times are elapsed-realtime milliseconds that the dispatcher
  * samples afresh on every call, receipts and wakes included.
  *
  * Inputs come in nine fact families (each the sole writer of one fact) plus the physical evidence
  * the dispatcher feeds back: numbered receipts, start deliveries, Media3 write offers, scoped
  * platform loss and clock wakes. Every effect carries an operation number; at most one is on the
- * stack at a time and only the receipt with that number settles it.
+ * stack at a time and only the receipt with that number settles it. Physical evidence names the
+ * service instance it belongs to, and a receipt is read for the instance and choice that issued it.
  */
 class Notice private constructor() {
     companion object {
@@ -83,7 +84,10 @@ class Notice private constructor() {
     /** Fact 4: the one host record plus the stamps of turns still running. */
     data class Turns(val begun: Map<Int, Stamp> = emptyMap(), val seq: Int = 0, val host: Host? = null)
 
-    /** Fact 5. [until] marks a provisional "here"; [bridged] was stamped at arrival. */
+    /**
+     * Fact 5. [bridged] was stamped at arrival. [until] marks a provisional "here", stamped at its
+     * first observation with its turn's [fence]; [here] is the last "here" transfer ticket seen.
+     */
     data class Local(
         val gen: Int,
         val account: String?,
@@ -93,23 +97,35 @@ class Notice private constructor() {
         val bridged: Boolean,
         val until: Long? = null,
         val ended: Boolean = false,
+        val fence: Stamp? = null,
+        val here: Int = 0,
     )
 
     /** Fact 6. [rev] changes with every observation, so a pause withdraws an old qualification. */
     data class Player(val gen: Int, val playing: Boolean, val rev: Int)
 
-    /** Fact 7. */
+    /** Fact 7. [dest] is the aim of the PC that must confirm the transfer. */
     data class Transfer(
         val ticket: Int,
         val source: Int,
         val seq: Int,
+        val dest: Int,
         val stamp: Stamp,
         val until: Long,
         val relinquished: Boolean = false,
     )
 
-    /** Fact 8. */
-    data class Press(val id: Int, val action: Action, val entry: Int, val aim: Int, val at: Long, val ok: Boolean? = null)
+    /** Fact 8. [instance] and [face] name the card the press was made on. */
+    data class Press(
+        val id: Int,
+        val action: Action,
+        val entry: Int,
+        val aim: Int,
+        val instance: Int,
+        val face: Int,
+        val at: Long,
+        val ok: Boolean? = null,
+    )
 
     /** Fact 9: a read-only projection of the owner's ledger of verified effects. */
     data class Standing(
@@ -117,7 +133,7 @@ class Notice private constructor() {
         val lineGen: Int? = null,
         val floor: Int = 0,
         val refusedSerial: Int? = null,
-        val bridgeRefused: Int? = null,
+        val lost: Int? = null,
     )
 
     data class Facts(
@@ -158,24 +174,29 @@ class Notice private constructor() {
 
     sealed interface LocalChoiceChanged : Input
     data class Ask(val gen: Int, val account: String?, val online: Boolean = false) : LocalChoiceChanged
-    data object Here : LocalChoiceChanged
+    /** The PC reports, inside running turn [seq], that transfer [ticket] moved playback here. */
+    data class Here(val seq: Int, val ticket: Int) : LocalChoiceChanged
     data class Ended(val gen: Int) : LocalChoiceChanged
 
     data class PlayerObserved(val gen: Int, val playing: Boolean) : Input
 
     sealed interface TransferObserved : Input
-    data class Away(val ticket: Int, val source: Int, val seq: Int) : TransferObserved
+    data class Away(val ticket: Int, val source: Int, val seq: Int, val dest: Int) : TransferObserved
     data class Relinquished(val ticket: Int) : TransferObserved
 
     sealed interface PresentationObserved : Input
-    data class Pressed(val id: Int, val action: Action, val entry: Int, val aim: Int) : PresentationObserved
+    data class Pressed(val id: Int, val action: Action, val entry: Int, val aim: Int, val instance: Int, val face: Int) : PresentationObserved
     data class PressAnswered(val id: Int, val ok: Boolean) : PresentationObserved
 
-    /** The numbered result of the call on the stack, with foreground sampled after it. */
-    data class Receipt(val op: Int, val outcome: Outcome, val fg: Int?, val handle: Int? = null) : Input
-    data class StartDelivered(val startId: Int) : Input
+    /**
+     * The numbered result of the call on the stack, with the issuing service's foreground sampled
+     * after it and whether that row carries B1r's tag ([ours]). A caller reply (Permit, Admit,
+     * CarReply, Control, Fail) is OK once it reached its caller; FAILED and SUPERSEDED mean it did not.
+     */
+    data class Receipt(val op: Int, val outcome: Outcome, val fg: Int?, val handle: Int? = null, val ours: Boolean? = null) : Input
+    data class StartDelivered(val instance: Int, val startId: Int) : Input
     data class Offer(val id: Int, val instance: Int?, val era: Int, val ticket: Int?, val write: Write) : Input
-    data class Lost(val id: Int) : Input
+    data class Lost(val instance: Int, val id: Int) : Input
     data object Wake : Input
 
     // ---- effects ---------------------------------------------------------------------------
@@ -187,14 +208,18 @@ class Notice private constructor() {
     data class Answer(override val op: Int, val offer: Int, val run: Boolean) : Effect
     data class StartSelf(override val op: Int) : Effect
     data class MakeToken(override val op: Int, val id: Int) : Effect
-    data class Promote(override val op: Int, val id: Int, val role: Role, val look: Look?, val handle: Int?) : Effect
+    /** [choice] is the local choice a bridge was issued for; its failure is charged to that choice. */
+    data class Promote(override val op: Int, val id: Int, val role: Role, val look: Look?, val handle: Int?, val choice: Int? = null) : Effect
     data class Render(override val op: Int, val id: Int, val look: Look) : Effect
     data class Release(override val op: Int, val handle: Int) : Effect
+    data class Revoke(override val op: Int, val handle: Int) : Effect
     data class Cancel(override val op: Int, val id: Int) : Effect
     data class StopFg(override val op: Int) : Effect
     data class StopSelf(override val op: Int, val startId: Int) : Effect
+    data class Retire(override val op: Int, val instance: Int) : Effect
     data class Evaluate(override val op: Int, val gen: Int, val rev: Int) : Effect
     data class Control(override val op: Int, val press: Int, val action: Action, val entry: Int, val aim: Int) : Effect
+    data class Fail(override val op: Int, val gen: Int) : Effect
 
     /** What one dispatch hands back: at most one effect, the next deadline, and the wanted face. */
     data class Step(val effect: Effect?, val wake: Long?, val want: Want)
