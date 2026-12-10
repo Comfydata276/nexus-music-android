@@ -7,7 +7,7 @@ use nexus_core::{
     link::{bind::MarkedPeer, device::{AskId, LivePeer}, host::Heard, message::{Against, LikeHint, LiveAsk, LiveState}},
     nexus::{
         client::{HostLineEffect, LineId, LineJudging},
-        line::{Nonce, Payload, PeerKind, PlaceList, Ready, Reply, ServerFrame},
+        line::{Nonce, Payload, PeerKind, PlaceId, PlaceList, Ready, Reply, ServerFrame},
     },
 };
 use serde::Deserialize;
@@ -45,7 +45,7 @@ pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
     Dispatch { line: LineId, marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume>,
-        done: Option<Done>, ask: Option<(Nonce, &'static str)> },
+        done: Option<Done>, ask: Option<(PlaceId, Nonce, &'static str)> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
     /// The phone's socket closed before the account worker could mark its Cancel.
@@ -155,21 +155,9 @@ impl WireEffect<'_> {
                         .flatten()
                         .filter(|state| state.queue.is_none())
                         .map(|state| (LivePeer { line, place: peer.from, device: peer.device }, state));
-                    let ask_kind = (peer.kind == PeerKind::Ask).then(|| match LiveAsk::read(&peer.payload) {
-                        Some((LiveAsk::Look(_), _)) => "look",
-                        Some((LiveAsk::Do { command, .. }, _)) => match command {
-                            nexus_core::link::command::Command::Adopt(_) | nexus_core::link::command::Command::AdoptPaused(_) => "adopt",
-                            nexus_core::link::command::Command::PlayThis(_) => "play_this",
-                            nexus_core::link::command::Command::Start => "start",
-                            nexus_core::link::command::Command::Volume { .. } | nexus_core::link::command::Command::VolumeStep { .. } => "volume",
-                            nexus_core::link::command::Command::Play | nexus_core::link::command::Command::Pause | nexus_core::link::command::Command::Next
-                            | nexus_core::link::command::Command::Previous | nexus_core::link::command::Command::Seek { .. } | nexus_core::link::command::Command::Moved => "transport",
-                            _ => "queue",
-                        },
-                        None => "other",
-                    });
-                    let look = !one_host && ask_kind == Some("look");
-                    let ask = ask_kind.map(|k| (peer.nonce, k));
+                    let look = !one_host && peer.kind == PeerKind::Ask &&
+                        matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(_), _)));
+                    let ask = (peer.kind == PeerKind::Ask).then(|| (peer.from, peer.nonce, classify_ask(&peer.payload)));
                     let volume = peer.number.filter(|_| peer.kind == PeerKind::Answer).and_then(|number| {
                         let state = LiveState::read(&peer.payload)?;
                         let full = state.full?;
@@ -197,6 +185,20 @@ impl WireEffect<'_> {
             Self::Cancel { line } => Ingress::Cancel { line },
         };
         Ok(Some(effect))
+    }
+}
+
+#[derive(Deserialize)]
+struct AskVerb<'a> { t: Option<&'a str>, #[serde(rename = "do")] verb: Option<&'a str> }
+
+fn classify_ask(payload: &Payload) -> &'static str {
+    match serde_json::from_slice::<AskVerb<'_>>(payload.bytes()).ok().map(|v| (v.t, v.verb)) {
+        Some((Some("look"), _)) => "look",
+        Some((Some("do"), Some(v @ ("adopt" | "play_this" | "start")))) => match v { "adopt" => "adopt", "play_this" => "play_this", _ => "start" },
+        Some((Some("do"), Some("volume" | "volume_step"))) => "volume",
+        Some((Some("do"), Some("play" | "pause" | "next" | "previous" | "seek" | "moved"))) => "transport",
+        Some((Some("do"), Some("jump" | "move" | "remove" | "clear" | "shuffle" | "repeat" | "add"))) => "queue",
+        _ => "other",
     }
 }
 

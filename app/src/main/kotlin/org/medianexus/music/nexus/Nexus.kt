@@ -597,11 +597,11 @@ class Nexus internal constructor(
 
     internal fun liveRouteChanged() = onWorker {
         if (machine == 0L) return@onWorker
-        linkLog?.eligibility(LinkEligSource.ROUTE, true)
         // A handoff can also be the first observation after suspend. One
         // transport boundary accounts for both on this turn.
         resumeClock?.resumed()
         transportChanged()
+        linkLog?.eligibility(LinkEligSource.ROUTE, true)
     }
 
     private fun checkResume() {
@@ -1017,13 +1017,13 @@ class Nexus internal constructor(
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) {
             val before = liveApp
-            if (nextApp == null) linkLog?.eligibility(LinkEligSource.ACCOUNT, false)
             phoneLink?.retireAccount(sameAccount = nextApp != null && before != null && nextApp.scope.sameSession(before.scope),
                 next = nextApp?.scope?.person)
+            if (nextApp == null) linkLog?.eligibility(LinkEligSource.ACCOUNT, false)
         } else if (liveApp == null && nextApp != null) {
-            linkLog?.eligibility(LinkEligSource.ACCOUNT, true)
             // Signed in: the bridge drives this account's device (its refusals are its own).
             phoneLink?.accountIs(nextApp.scope.person)
+            linkLog?.eligibility(LinkEligSource.ACCOUNT, true)
         }
         if (wasSigningIn && !signingIn && nextApp?.scope != liveApp?.scope) statsSignIn = nextApp?.scope
         if (statsSignIn != nextApp?.scope) statsSignIn = null

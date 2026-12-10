@@ -1,67 +1,86 @@
 package org.medianexus.music.nexus
 
-import java.io.File
-import java.io.IOException
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.concurrent.*
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import org.medianexus.music.store.writeAtomically
+import java.io.File; import java.io.IOException; import java.time.*
+import java.time.format.DateTimeFormatter; import java.util.concurrent.*
+import java.util.concurrent.atomic.*; import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json; import org.medianexus.music.store.writeAtomically
 
-@Serializable internal data class LinkEvent(val at: Long, val proc: Int, val line: Long = 0L, val text: String, val count: Int = 1, val last: Long = at)
-@Serializable internal data class LinkBook(val form: Int = 1, val proc: Int = 0, val events: List<LinkEvent> = emptyList(), val dropped: Int = 0)
+@Serializable
+internal data class LinkEvent(val at: Long, val mono: Long = 0L, val seq: Long = 0L, val proc: Int, val line: Long = 0L, val text: String, val count: Int = 1, val last: Long = at)
 
-internal enum class LinkServiceEvent(val words: String) { CREATED("service created"), PLAYER_MADE("player made"), DESTROYED("service destroyed") }
-internal enum class LinkServiceCause(val words: String) { PERSON("person"), CONTROLLER("controller connecting"), BROWSER("media browser connecting"), MEDIA_BUTTON("media button"), NOTIFICATION_BUTTON("notification button"), START_REQUEST("start request"), BIND("bind"), OTHER("other") }
-internal enum class LinkEligSource(val words: String) { ACTIVITY("activity"), PLAY_INTENT("play intent"), PEER_PAUSE("peer-pause hold"), OFFLINE("offline"), ACCOUNT("account"), ROUTE("route"), PERMISSION("permission") }
-internal enum class LinkQuietEvent(val words: String) { ARMED("quiet armed"), KEPT("quiet kept"), CLEARED("quiet cleared"), FIRED("quiet fired") }
-internal enum class LinkOpenReason(val words: String) { ACTIVITY("activity"), PLAY("play"), PEER_PAUSE("peer-pause hold"), QUIET_GRACE("quiet grace"), SHARING_REFRESH("sharing refresh"), REPLY_HOLD("reply hold"), LEAVE_NOW("leave now"), OTHER("other") }
-internal enum class LinkCloseWho(val words: String) { CORE("core"), PHONE("phone"), TRANSPORT("transport") }
-internal enum class LinkCloseWhy(val words: String) { QUIET_EXPIRED("quiet expiry"), LEAVE_NOW("leave now"), INELIGIBLE("ineligible"), OFFLINE("offline"), NO_NETWORK("no network"), ROUTE("route"), PERMISSION("permission"), SESSION_FENCE("session fence"), PEER_CLOSE("socket end"), IO_RESET("socket reset"), PROTOCOL("malformed"), LOCAL_CANCEL("local cancel"), OPEN_TIMEOUT("open timeout"), SILENCE("silence"), CORE_CANCEL("core cancel") }
-internal enum class LinkLeaving(val words: String) { WRITTEN("written"), NOT_WRITTEN("not written"), FAILED("failed"), NONE("none") }
-internal enum class LinkRefuseWhy(val words: String) { OFFLINE("offline"), NO_NETWORK("no network"), LOCAL_PERMISSION("local permission"), NO_SESSION("no session"), STAY_AWAY("stay away"), RETIRED("retired"), INELIGIBLE("ineligible"), HTTP_REFUSED("http") }
-internal enum class LinkAskStage(val words: String) { RECEIVED("received"), APPLIED("applied"), REFUSED("refused"), ANSWERED("answered") }
-internal enum class LinkAskKind(val words: String) { LOOK("look"), ADOPT("adopt"), PLAY_THIS("play_this"), START("start"), TRANSPORT("transport"), VOLUME("volume"), QUEUE("queue"), OTHER("other") }
-internal enum class LinkAskRefusal(val words: String) { CHANGED("changed"), BUSY("busy"), LATE("late"), INVALID("invalid"), CANNOT("cannot"), NOTHING("nothing"), NOT_HOST("not_host"), EMPTY("empty"), OTHER("other") }
+@Serializable
+internal data class LinkBook(val form: Int = LinkRecord.FORM, val proc: Int = 0, val events: List<LinkEvent> = emptyList(), val dropped: Int = 0)
 
-internal class LinkRecord(stored: LinkBook?, since: Long, awake: Long) {
-    val proc: Int = (stored?.proc ?: 0) + 1
-    var book: LinkBook = (stored ?: LinkBook()).copy(proc = proc); private set
-    private var lastSince = since; private var lastAwake = awake
+internal enum class LinkBindKind(val words: String) { MEDIA3("media3"), BROWSER("browser"), OTHER("other") }
+internal enum class LinkStartKind(val words: String) { MEDIA_BUTTON("media button"), START_REQUEST("start request"), NOTIFICATION_BUTTON("notification button"), OTHER("other") }
+internal enum class LinkEligSource(val words: String) { PLAY_INTENT("play intent"), PEER_PAUSE("peer-pause hold"), OFFLINE("offline"), ACCOUNT("account"), ROUTE("route"), PERMISSION("permission") }
+internal enum class LinkCloseWho(val words: String) { CORE_CANCEL("core cancel"), LOCAL_CANCEL("local cancel"), TRANSPORT_END("transport end"), TRANSPORT_RESET("transport reset"), PROTOCOL("malformed") }
+internal enum class LinkWriteResult(val words: String) { WRITTEN("written"), NOT_ATTEMPTED("not attempted"), FAILED("failed"), NONE("none") }
+internal enum class LinkRefuseWhy(val words: String) { NO_NETWORK("no network"), LOCAL_PERMISSION("local permission"), NO_SESSION("no session"), STAY_AWAY("stay away"), RETIRED("retired"), NOT_ALLOWED("not allowed"), HTTP("http") }
 
-    fun record(line: Long, text: String, at: Long, since: Long, awake: Long) {
-        checkGap(at, since, awake); add(at, line, text)
-    }
+internal class LinkRecord(stored: LinkBook?) {
+    private val valid = stored?.takeIf { it.form == FORM }
+    val proc: Int = (valid?.proc ?: 0) + 1
+    private val events = ArrayList<LinkEvent>()
+    private var dropped: Int = valid?.dropped?.coerceAtLeast(0) ?: 0
+    private val openedAt = LinkedHashMap<Long, Long>()
+    private val leavingRes = LinkedHashMap<Long, LinkWriteResult>()
+    private var lastMono: Long? = null; private var lastAwake: Long? = null
 
-    fun wake(lateMs: Long, at: Long, since: Long, awake: Long): Boolean = checkGap(at, since, awake, lateMs)
-
-    private fun checkGap(at: Long, since: Long, awake: Long, lateMs: Long = 0L): Boolean {
-        val dSince = (since - lastSince).coerceAtLeast(0L); val dAwake = (awake - lastAwake).coerceAtLeast(0L)
-        lastSince = since; lastAwake = awake
-        val slept = (dSince - dAwake).coerceAtLeast(0L)
-        val msg = when {
-            lateMs >= GAP_LATE_MS && dAwake >= lateMs - GAP_SLACK_MS -> "gap: not run for ${span(dSince)} while phone awake (wake late ${span(lateMs)})"
-            lateMs >= GAP_LATE_MS -> "gap: phone slept ${span(slept)} (wake late ${span(lateMs)}, awake ${span(dAwake)})"
-            dSince >= GAP_SLEEP_MS && slept >= GAP_SLEEP_MS -> "gap: phone slept ${span(slept)} (awake ${span(dAwake)} in ${span(dSince)})"
-            else -> return false
+    init {
+        if (valid != null) {
+            for (e in valid.events) if (isValidRow(e)) events.add(e) else dropped++
+            while (events.size > MAX_ENTRIES) { events.removeAt(0); dropped++ }
         }
-        add(at, 0L, msg); return true
     }
 
-    private fun add(at: Long, line: Long, raw: String) {
-        val text = raw.take(MAX_CHARS); val events = book.events.toMutableList(); var dropped = book.dropped
-        val prev = events.lastOrNull()
-        if (prev != null && prev.proc == proc && prev.line == line && prev.text == text) events[events.lastIndex] = prev.copy(count = prev.count + 1, last = at)
-        else { events += LinkEvent(at, proc, line, text); while (events.size > MAX_ENTRIES) { events.removeAt(0); dropped++ } }
-        book = book.copy(events = events, dropped = dropped)
+    val book: LinkBook get() = LinkBook(FORM, proc, events.toList(), dropped)
+
+    fun record(line: Long, text: String, at: Long, mono: Long, seq: Long, awake: Long) {
+        insert(LinkEvent(at, mono, seq, proc, line, text.take(MAX_CHARS)))
+        advanceClock(mono, awake)
+    }
+    fun opened(line: Long, at: Long, mono: Long, seq: Long, awake: Long) { remember(openedAt, line, mono); record(line, "opened", at, mono, seq, awake) }
+    fun leavingWrite(line: Long, res: LinkWriteResult, at: Long, mono: Long, seq: Long, awake: Long) { remember(leavingRes, line, res); record(line, "leaving write: ${res.words}", at, mono, seq, awake) }
+
+    fun closed(line: Long, who: LinkCloseWho, at: Long, mono: Long, seq: Long, awake: Long) {
+        val tail = events.lastOrNull()
+        if (who == LinkCloseWho.LOCAL_CANCEL && tail != null && tail.proc == proc && tail.line == line && tail.text.startsWith("closed (core cancel,")) return
+        if (who == LinkCloseWho.CORE_CANCEL && tail != null && tail.proc == proc && tail.line == line && tail.text.startsWith("closed (local cancel,")) events.removeAt(events.lastIndex)
+        val openSpan = openedAt[line]?.let { ", open ${spanMs((mono - it).coerceAtLeast(0L))}" } ?: ""
+        val leaving = (leavingRes[line] ?: LinkWriteResult.NONE).words
+        val cause = if (who == LinkCloseWho.CORE_CANCEL) "core cancel, cause not known here" else who.words
+        record(line, "closed ($cause, leaving=$leaving$openSpan)", at, mono, seq, awake)
+    }
+
+    fun wake(lateMs: Long, replaced: Boolean, at: Long, mono: Long, seq: Long, awake: Long) {
+        if (lateMs < WAKE_LOG_MS) return
+        val dElapsed = lastMono?.let { (mono - it).coerceAtLeast(0L) } ?: 0L
+        val dAwake = lastAwake?.let { (awake - it).coerceAtLeast(0L) } ?: 0L
+        advanceClock(mono, awake)
+        insert(LinkEvent(at, mono, seq, proc, 0L, "${if (replaced) "wake replaced late" else "wake late"} ${spanMs(lateMs)} (since prev: elapsed ${spanMs(dElapsed)}, awake ${spanMs(dAwake)})"))
+    }
+
+    private fun advanceClock(mono: Long, awake: Long) { if (lastMono == null || mono >= lastMono!!) { lastMono = mono; lastAwake = awake } }
+    private fun <V> remember(map: LinkedHashMap<Long, V>, k: Long, v: V) { map[k] = v; while (map.size > 32) map.remove(map.keys.first()) }
+    private fun afterOrEq(a: LinkEvent, b: LinkEvent) = a.proc < b.proc || (a.proc == b.proc && (a.mono < b.mono || (a.mono == b.mono && a.seq <= b.seq)))
+
+    private fun insert(item: LinkEvent) {
+        var i = events.size
+        while (i > 0 && !afterOrEq(events[i - 1], item)) i--
+        if (i > 0 && events[i - 1].proc == item.proc && events[i - 1].line == item.line && events[i - 1].text == item.text) {
+            events[i - 1] = events[i - 1].copy(count = events[i - 1].count + 1, last = maxOf(events[i - 1].last, item.at))
+        } else {
+            events.add(i, item); while (events.size > MAX_ENTRIES) { events.removeAt(0); dropped++ }
+        }
     }
 
     companion object {
-        const val MAX_ENTRIES = 600; const val MAX_CHARS = 140
-        const val GAP_LATE_MS = 5_000L; const val GAP_SLACK_MS = 2_000L; const val GAP_SLEEP_MS = 5_000L
+        const val FORM = 2; const val MAX_ENTRIES = 600; const val MAX_CHARS = 140
+        const val WAKE_LOG_MS = 500L; const val QUEUE_CAPACITY = 256; const val SAVE_INTERVAL_MS = 30_000L
+        private val VALID_ROW = Regex("""^(activity |service |eligibility |quiet |asked |opened$|ready$|closed |leaving write: |open refused |status: |wake |ask reached the app |reply handed to send |frame write: |\d+ entries dropped$)[a-zA-Z0-9 _:,()=+\-.]*$""")
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+        fun isValidRow(e: LinkEvent): Boolean = e.proc >= 1 && e.line >= 0L && e.count >= 1 && e.text.length in 1..MAX_CHARS && VALID_ROW.matches(e.text)
         fun encode(book: LinkBook): String = json.encodeToString(LinkBook.serializer(), book)
         fun decode(text: String?): LinkBook? = if (text.isNullOrBlank()) null else runCatching { json.decodeFromString(LinkBook.serializer(), text) }.getOrNull()
         fun span(ms: Long): String { val s = (ms.coerceAtLeast(0L) + 500L) / 1000L; return when { s < 60 -> "$s s"; s < 3600 -> "${s / 60} min ${s % 60} s"; else -> "${s / 3600} h ${(s % 3600) / 60} min" } }
@@ -72,7 +91,7 @@ internal class LinkRecord(stored: LinkBook?, since: Long, awake: Long) {
             appendLine("Linking line (kept on this phone, not sent; the phone's local time):")
             if (book.dropped > 0) appendLine("  (${book.dropped} earlier lines not kept)")
             if (book.events.isEmpty()) appendLine("  (nothing yet)")
-            for (e in book.events) {
+            for (e in book.events.sortedWith(compareBy<LinkEvent> { it.proc }.thenBy { it.mono }.thenBy { it.seq })) {
                 append("  ").append(day.format(Instant.ofEpochMilli(e.at))).append(if (e.line > 0L) "  [p${e.proc} l${e.line}] " else "  [p${e.proc}] ").append(e.text)
                 if (e.count > 1) append("  (${e.count} times, last ").append(time.format(Instant.ofEpochMilli(e.last))).append(')')
                 appendLine()
@@ -81,47 +100,80 @@ internal class LinkRecord(stored: LinkBook?, since: Long, awake: Long) {
     }
 }
 
-internal class LinkLog(
-    private val file: File,
-    private val wall: () -> Long = System::currentTimeMillis,
-    private val since: () -> Long = android.os.SystemClock::elapsedRealtime,
-    private val awake: () -> Long = android.os.SystemClock::uptimeMillis,
-    run: ((Runnable) -> Unit)? = null,
+internal open class LinkLog(
+    private val file: File, private val wall: () -> Long = System::currentTimeMillis,
+    private val since: () -> Long = android.os.SystemClock::elapsedRealtime, private val awake: () -> Long = android.os.SystemClock::uptimeMillis,
+    private val screenState: () -> Pair<Boolean?, Boolean?> = { null to null }, private val inline: Boolean = false, private val onSave: () -> Unit = {},
 ) {
-    private val thread: ScheduledExecutorService? = if (run == null) Executors.newSingleThreadScheduledExecutor { Thread(it, "link-record").apply { isDaemon = true } } else null
-    private val submit: (Runnable) -> Unit = run ?: { task -> thread!!.execute(task) }
-    private lateinit var record: LinkRecord
-    private var pendingSave: ScheduledFuture<*>? = null; private var dirty = false
+    private val queue = ArrayBlockingQueue<() -> Unit>(LinkRecord.QUEUE_CAPACITY)
+    private val overflow = AtomicLong(0L); private val seqGen = AtomicLong(0L); private val started = AtomicBoolean(false)
+    private var record: LinkRecord? = null; private var dirty = false; private var lastSaveMono = Long.MIN_VALUE
 
-    init {
-        val s = since(); val a = awake()
-        post { record = LinkRecord(LinkRecord.decode(try { if (file.exists()) file.readText() else null } catch (_: IOException) { null }), s, a) }
+    private fun startIfNeeded() { if (!inline && started.compareAndSet(false, true)) Thread(::loop, "link-record").apply { isDaemon = true; uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, _ -> } }.start() }
+    private fun ensureLoaded(): LinkRecord = record ?: LinkRecord(LinkRecord.decode(try { if (file.exists()) file.readText() else null } catch (_: IOException) { null })).also { record = it }
+
+    private fun loop() {
+        while (true) {
+            try {
+                val wait = if (lastSaveMono == Long.MIN_VALUE) LinkRecord.SAVE_INTERVAL_MS else (LinkRecord.SAVE_INTERVAL_MS - (since() - lastSaveMono)).coerceAtLeast(1L)
+                val first = if (dirty) queue.poll(wait, TimeUnit.MILLISECONDS) else queue.take()
+                if (first != null) { safely(first); var n = 0; while (n++ < LinkRecord.QUEUE_CAPACITY) safely(queue.poll() ?: break) }
+                drainOverflow()
+                if (dirty && (lastSaveMono == Long.MIN_VALUE || since() - lastSaveMono >= LinkRecord.SAVE_INTERVAL_MS)) saveNow()
+            } catch (_: InterruptedException) { return } catch (_: Throwable) {}
+        }
     }
 
-    private fun post(task: () -> Unit) { try { submit(Runnable { try { task() } catch (_: Throwable) {} }) } catch (_: Throwable) {} }
-    private fun note(line: Long, text: String, flush: Boolean = false) {
-        val w = wall(); val s = since(); val a = awake()
-        post { record.record(line, text, w, s, a); markDirty(flush) }
-    }
-    private fun markDirty(flush: Boolean) {
-        dirty = true
-        if (flush || thread == null) { pendingSave?.cancel(false); pendingSave = null; flushNow() }
-        else if (pendingSave == null) pendingSave = thread.schedule({ pendingSave = null; try { flushNow() } catch (_: Throwable) {} }, 1_500L, TimeUnit.MILLISECONDS)
-    }
-    private fun flushNow() { if (!dirty) return; dirty = false; try { writeAtomically(file, LinkRecord.encode(record.book).toByteArray()) } catch (_: IOException) {} }
+    private fun drainOverflow() { val lost = overflow.getAndSet(0L); if (lost > 0L) { ensureLoaded().record(0L, "$lost entries dropped", wall(), since(), seqGen.incrementAndGet(), awake()); dirty = true } }
+    private fun saveNow() { val r = ensureLoaded(); try { writeAtomically(file, LinkRecord.encode(r.book).toByteArray()); dirty = false; lastSaveMono = since(); onSave() } catch (_: IOException) {} }
+    private inline fun safely(block: () -> Unit) { try { block() } catch (_: Throwable) {} }
 
-    fun activity(started: Boolean, screenOn: Boolean, locked: Boolean) = note(0L, "activity ${if (started) "started" else "stopped"} (screen ${if (screenOn) "on" else "off"}, locked ${if (locked) "yes" else "no"})")
-    fun service(event: LinkServiceEvent, cause: LinkServiceCause? = null) = note(0L, event.words + (cause?.let { " (${it.words})" } ?: ""), flush = event == LinkServiceEvent.DESTROYED)
-    fun eligibility(source: LinkEligSource, on: Boolean) = note(0L, "eligibility ${source.words}: ${if (on) "on" else "off"}", flush = (source == LinkEligSource.OFFLINE && on) || (source == LinkEligSource.ACCOUNT && !on))
-    fun quiet(event: LinkQuietEvent, source: LinkEligSource? = null, lateMs: Long? = null) = note(0L, event.words + (lateMs?.let { " (late ${LinkRecord.spanMs(it)})" } ?: source?.let { " (${it.words})" } ?: ""), flush = event == LinkQuietEvent.FIRED)
-    fun lineAsked(line: Long) = note(line, "asked")
-    fun lineOpened(line: Long, reason: LinkOpenReason) = note(line, "opened (by ${reason.words})")
-    fun lineReady(line: Long) = note(line, "ready")
-    fun lineClosed(line: Long, who: LinkCloseWho, why: LinkCloseWhy, leaving: LinkLeaving, silenceMs: Long? = null) = note(line, "closed (${who.words}: ${why.words}, leaving=${leaving.words}${silenceMs?.let { ", quiet ${LinkRecord.span(it)}" } ?: ""})", flush = true)
-    fun retryScheduled(line: Long, delayMs: Long) = note(line, "retry scheduled (next wake ${LinkRecord.spanMs(delayMs)})")
-    fun retryRefused(line: Long, why: LinkRefuseWhy, httpStatus: Int? = null) = note(line, "retry refused (${why.words}${httpStatus?.let { " $it" } ?: ""})")
-    fun peerAsk(line: Long, stage: LinkAskStage, kind: LinkAskKind, refusal: LinkAskRefusal? = null) = note(line, "peer ask ${stage.words} (${kind.words}${refusal?.let { ": ${it.words}" } ?: ""})")
-    fun wake(lateMs: Long) { val w = wall(); val s = since(); val a = awake(); post { if (record.wake(lateMs, w, s, a)) markDirty(flush = true) } }
-    fun section(): String { val done = CompletableFuture<String>(); post { flushNow(); done.complete(LinkRecord.section(record.book)) }; return try { done.get(2, TimeUnit.SECONDS) } catch (_: Exception) { "Linking line: the record could not be read just now." } }
-    internal fun book(): LinkBook { val done = CompletableFuture<LinkBook>(); post { done.complete(record.book) }; return done.get(2, TimeUnit.SECONDS) }
+    private fun stamp(op: (LinkRecord, Long, Long, Long, Long) -> Unit): Unit = safely {
+        val w = wall(); val m = since(); val a = awake(); val s = seqGen.incrementAndGet()
+        if (inline) { drainOverflow(); op(ensureLoaded(), w, m, s, a); dirty = true; if (lastSaveMono == Long.MIN_VALUE || since() - lastSaveMono >= LinkRecord.SAVE_INTERVAL_MS) saveNow(); return }
+        startIfNeeded()
+        if (!queue.offer { op(ensureLoaded(), w, m, s, a); dirty = true }) overflow.incrementAndGet()
+    }
+
+    private fun post(line: Long, text: () -> String) = stamp { r, w, m, s, a -> r.record(line, text(), w, m, s, a) }
+    private fun yn(v: Boolean) = if (v) "yes" else "no"
+    private fun askKind(s: String?) = when (s) { "look", "adopt", "play_this", "start", "transport", "volume", "queue" -> s; else -> "other" }
+    private fun refusalWord(s: String?) = when (s) { null -> null; "changed", "busy", "late", "invalid", "cannot", "nothing", "not_host", "empty" -> s; else -> "other" }
+
+    open fun activity(started: Boolean) = stamp { r, w, m, s, a ->
+        val (scr, lck) = try { screenState() } catch (_: Throwable) { null to null }
+        r.record(0L, "activity ${if (started) "started" else "stopped"} (screen ${when (scr) { true -> "on"; false -> "off"; null -> "unknown" }}, locked ${when (lck) { true -> "yes"; false -> "no"; null -> "unknown" }})", w, m, s, a)
+    }
+    open fun service(created: Boolean) = post(0L) { if (created) "service created" else "service destroyed" }
+    open fun serviceBound(front: Boolean, kind: LinkBindKind) = post(0L) { "service bound (front=${yn(front)}, ${kind.words})" }
+    open fun serviceStarted(kind: LinkStartKind) = post(0L) { "service started (${kind.words})" }
+    open fun eligibility(source: LinkEligSource, on: Boolean) = post(0L) { "eligibility ${source.words}: ${if (on) "on" else "off"}" }
+    open fun quiet(armed: Boolean) = post(0L) { if (armed) "quiet armed" else "quiet cleared" }
+    open fun lineAsked(line: Long, front: Boolean, playing: Boolean, quiet: Boolean, held: Boolean, paused: Boolean) = post(line) { "asked (front=${yn(front)}, playing=${yn(playing)}, quiet=${yn(quiet)}, held=${yn(held)}, paused=${yn(paused)})" }
+    open fun lineOpened(line: Long) = stamp { r, w, m, s, a -> r.opened(line, w, m, s, a) }
+    open fun lineReady(line: Long) = post(line) { "ready" }
+    open fun leavingWrite(line: Long, res: LinkWriteResult) = stamp { r, w, m, s, a -> r.leavingWrite(line, res, w, m, s, a) }
+    open fun lineClosed(line: Long, who: LinkCloseWho) = stamp { r, w, m, s, a -> r.closed(line, who, w, m, s, a) }
+    open fun openRefused(line: Long, why: LinkRefuseWhy, httpStatus: Int? = null) = post(line) { "open refused (${why.words}${httpStatus?.let { " $it" } ?: ""})" }
+    open fun lineStatus(raw: String?) = post(0L) { "status: ${when (raw) { "disabled", "unsupported", "offline", "away", "opening", "ready", "unavailable", "reopening" -> raw; else -> "other" }}" }
+    open fun wakeDeadline(inMs: Long) = post(0L) { "wake deadline in ${LinkRecord.spanMs(inMs)}" }
+    open fun wake(lateMs: Long, replaced: Boolean = false) = stamp { r, w, m, s, a -> r.wake(lateMs, replaced, w, m, s, a) }
+    open fun askReached(line: Long, kind: String?) = post(line) { "ask reached the app (${askKind(kind)})" }
+    open fun replyHanded(line: Long, kind: String?, outcome: String?, refusal: String? = null) = stamp { r, w, m, s, a ->
+        val out = when (outcome) { "applied", "look", "refused" -> outcome; else -> return@stamp }
+        r.record(line, "reply handed to send (${askKind(kind)}, $out${refusalWord(refusal)?.let { ": $it" } ?: ""})", w, m, s, a)
+    }
+    open fun frameWrite(line: Long, res: LinkWriteResult) = post(line) { "frame write: ${res.words}" }
+
+    open fun section(): String {
+        if (inline) { drainOverflow(); val r = ensureLoaded(); if (dirty) saveNow(); return LinkRecord.section(r.book) }
+        val done = CompletableFuture<String>(); startIfNeeded()
+        if (!queue.offer({ drainOverflow(); val r = ensureLoaded(); done.complete(LinkRecord.section(r.book)); if (dirty) saveNow() }, 2, TimeUnit.SECONDS)) return "Linking line: the record is busy just now."
+        return try { done.get(2, TimeUnit.SECONDS) } catch (_: Exception) { "Linking line: the record could not be read just now." }
+    }
+    internal fun book(): LinkBook {
+        if (inline) { drainOverflow(); return ensureLoaded().book }
+        val done = CompletableFuture<LinkBook>(); startIfNeeded()
+        return if (queue.offer({ drainOverflow(); done.complete(ensureLoaded().book) }, 2, TimeUnit.SECONDS)) try { done.get(2, TimeUnit.SECONDS) } catch (_: Exception) { LinkBook() } else LinkBook()
+    }
 }

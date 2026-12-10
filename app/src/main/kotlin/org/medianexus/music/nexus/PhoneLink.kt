@@ -1208,18 +1208,18 @@ internal class PhoneLink(
             }
             // (The bridge's own: this phone's player started this turn.)
             if (effect["plays_here"] == JsonPrimitive(true) && "say" !in effect) started = true
-            effect.obj("peer_ask")?.let { ask ->
-                val gen = (ask["line"] as? JsonPrimitive)?.longOrNull ?: 0L
-                val stage = LinkAskStage.entries.firstOrNull { it.words == ask.text("stage") } ?: return@let
-                val kind = LinkAskKind.entries.firstOrNull { it.words == ask.text("kind") } ?: LinkAskKind.OTHER
-                val why = ask.text("why")?.let { w -> LinkAskRefusal.entries.firstOrNull { it.words == w } ?: LinkAskRefusal.OTHER }
-                linkLog?.peerAsk(gen, stage, kind, why)
-            }
             effect.obj("send")?.let(door.send)
             effect.obj("like_hint")?.let { hint ->
                 val all = hint["all"] == JsonPrimitive(true)
                 val ids = (hint["ids"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                 onLikeHint(ids, all)
+            }
+            if (linkLog != null) effect.obj("peer_ask")?.let { ask ->
+                val gen = (ask["line"] as? JsonPrimitive)?.longOrNull ?: 0L
+                when (ask.text("stage")) {
+                    "reached" -> linkLog.askReached(gen, ask.text("kind"))
+                    "handed" -> linkLog.replyHanded(gen, ask.text("kind"), ask.text("outcome"), ask.text("why"))
+                }
             }
             if (turn.appTransport && "app_transport" in effect) transportResult = effect
             effect.obj("host_report")?.let { report ->

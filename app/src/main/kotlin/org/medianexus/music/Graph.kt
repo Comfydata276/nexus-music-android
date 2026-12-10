@@ -215,9 +215,9 @@ class Graph(
     )
 
     /** Bounded linking line record kept on this phone across updates for Diagnostics (P86a). */
-    internal val linkLog = org.medianexus.music.nexus.LinkLog(File(context.filesDir, "link-record.json"))
+    internal val linkLog = org.medianexus.music.nexus.LinkLog(File(context.filesDir, "link-record.json"), screenState = { interactive() to keyguardLocked() })
 
-    internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground(linkLog, ::interactive, ::keyguardLocked) else null
+    internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground(linkLog) else null
 
     /** Recording, the updater and one-host linking sample the same Android Auto observer. */
     internal val car = org.medianexus.music.playback.CarPresence()
@@ -474,9 +474,11 @@ class Graph(
                     Triple(front, playing, linked)
                 }.distinctUntilChanged().collect { (front, playing) ->
                     // One-host mode's one deadline counts from when the phone went quiet (4.8).
+                    val hadQuiet = liveQuietSince != null
                     liveQuietSince = if (front || playing) null
                         else liveQuietSince ?: android.os.SystemClock.elapsedRealtime()
                     made.liveUseChanged()
+                    if (hadQuiet != (liveQuietSince != null)) linkLog.quiet(liveQuietSince != null)
                 }
             }
             scope.launch { accounts.state.collect { made.sharingWaitingChanged() } }
@@ -905,10 +907,7 @@ class Graph(
                 if (it > 0) {
                     reconnected()
                     watch.networkBack()
-                    if (BuildConfig.NEXUS_LIVE) {
-                        linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.PERMISSION, true)
-                        nexus?.livePermissionGranted()
-                    }
+                    if (BuildConfig.NEXUS_LIVE) { nexus?.livePermissionGranted(); linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.PERMISSION, true) }
                 }
             }
         }
@@ -916,18 +915,15 @@ class Graph(
         network.onBack = {
             reconnected()
             watch.networkBack()
-            linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.ROUTE, true)
             // (The Nexus server's machine asks what it owes: a renewal, a sign-out to tell.)
             nexus?.network(true)
+            linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.ROUTE, true)
         }
         // No network at all: the server is out of reach until it answers again.
         scope.launch {
             network.state.collect {
                 if (!it.connected && accounts.state.value != null) watch.noNetwork()
-                if (!it.connected) {
-                    linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.ROUTE, false)
-                    nexus?.network(false)
-                }
+                if (!it.connected) { nexus?.network(false); linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.ROUTE, false) }
             }
         }
         // The switch in Settings and the one every request checks are the same.
@@ -935,9 +931,9 @@ class Graph(
             settings.state.map { it.offline }.distinctUntilChanged().collect {
                 offline.on = it
                 watch.manual(it)
-                linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.OFFLINE, it)
                 nexus?.offline(it)
                 phoneLink?.wantedChanged()
+                linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.OFFLINE, it)
             }
         }
     }

@@ -49,24 +49,25 @@ internal class WakeBackstop(private val held: () -> Unit = {}) {
 internal class WakeTimer(
     private val worker: ScheduledExecutorService,
     private val now: () -> Long,
-    private val onFire: ((Long) -> Unit)? = null,
+    private val onWake: ((Long, Boolean) -> Unit)? = null,
     heldBack: () -> Unit,
 ) {
     private val backstop = WakeBackstop(heldBack)
-    private var timer: ScheduledFuture<*>? = null
+    private var timer: ScheduledFuture<*>? = null; private var due: Long? = null; private var ran = true
 
     fun replace(next: Long?, at: Long, wake: (() -> Unit)?) {
+        val prevDue = due; val prevRan = ran
         timer?.cancel(false)
         if (next == null || wake == null) {
-            timer = null
-            backstop.clear()
+            timer = null; due = null; ran = true; backstop.clear()
         } else {
-            val wait = backstop.wait(next, at, now())
-            val expected = now() + wait
-            timer = worker.schedule({
-                onFire?.invoke((now() - expected).coerceAtLeast(0L))
-                wake()
-            }, wait, MILLISECONDS)
+            val t = now(); val wait = backstop.wait(next, at, t)
+            if (onWake == null) { due = null; ran = true; timer = worker.schedule(wake, wait, MILLISECONDS) }
+            else {
+                val expected = t + wait; due = expected; ran = false
+                timer = worker.schedule({ ran = true; try { onWake.invoke((now() - expected).coerceAtLeast(0L), false) } catch (_: Throwable) {}; wake() }, wait, MILLISECONDS)
+            }
         }
+        if (onWake != null && !prevRan && prevDue != null && at > prevDue) try { onWake.invoke(at - prevDue, true) } catch (_: Throwable) {}
     }
 }

@@ -11,8 +11,6 @@ import kotlinx.coroutines.flow.asStateFlow
 /** Process visibility for the live line. Android calls these methods on main. */
 internal class LiveForeground(
     private val linkLog: LinkLog? = null,
-    private val screenOn: () -> Boolean = { true },
-    private val locked: () -> Boolean = { false },
 ) : Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
     private val started = mutableSetOf<Activity>()
@@ -20,10 +18,8 @@ internal class LiveForeground(
     val visible = foreground.asStateFlow()
     private val replacementDidNotStart = Runnable {
         val vis = started.isNotEmpty()
-        if (foreground.value != vis) {
-            foreground.value = vis
-            linkLog?.activity(vis, screenOn(), locked())
-        }
+        foreground.value = vis
+        if (!vis) linkLog?.activity(false)
     }
 
     override fun onActivityStarted(activity: Activity) {
@@ -31,7 +27,7 @@ internal class LiveForeground(
         started.add(activity)
         main.removeCallbacks(replacementDidNotStart)
         foreground.value = true
-        if (!was) linkLog?.activity(true, screenOn(), locked())
+        if (!was) linkLog?.activity(true)
     }
 
     override fun onActivityStopped(activity: Activity) {
@@ -41,7 +37,7 @@ internal class LiveForeground(
             main.postDelayed(replacementDidNotStart, 1_000)
         } else {
             foreground.value = false
-            linkLog?.activity(false, screenOn(), locked())
+            linkLog?.activity(false)
         }
     }
 
