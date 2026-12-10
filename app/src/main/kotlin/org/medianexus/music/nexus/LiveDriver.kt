@@ -36,12 +36,6 @@ internal data class LiveUse(
     val route: Long? = null,
     val connected: Boolean = true,
     val localPermission: Boolean? = null,
-    /**
-     * One-host mode (design D2 4.8): when the phone stopped being in front and meaning to play,
-     * on the clock that counts through sleep; null while it is either. A paused phone not in
-     * front may keep its line until [PAUSED_LINE_MILLIS] after this.
-     */
-    val quietSince: Long? = null,
     val oneHost: Boolean = false,
     /** Constant `false` until a later slice (B1r) supplies a follower hold. */
     val holding: Boolean = false,
@@ -49,17 +43,7 @@ internal data class LiveUse(
     /** May hold a line without a deadline: in front, playing, or holding. */
     val eligible get() = foreground || playing || holding
 
-    /** One-host mode: the one deadline for a paused phone not in front; null in steer mode or
-     * while there is no deadline to keep. */
-    val pausedDeadline: Long? get() = quietSince?.takeIf { oneHost && !eligible }?.plus(PAUSED_LINE_MILLIS)
-
     fun recoverLink(liveSupported: Boolean): Boolean = !liveSupported && steering && eligible
-
-    companion object {
-        /** The one deadline (design D2 4.8): how long a paused phone not in front keeps its line.
-         * A guess at Android's freezer until it is measured on the owner's phone. */
-        const val PAUSED_LINE_MILLIS = 30_000L
-    }
 }
 
 /** The foreground-service term never opens a line and belongs to the pause that armed it. */
@@ -129,6 +113,8 @@ internal class LiveDriver(
     @Volatile private var stayAway = false
     /** One-host mode: the latest state the link has handed over, given to the line as it is. */
     private var hostReport: JsonObject = QUIET_REPORT
+    /** One-host mode: a peer command is mid-apply on the player thread (between `exo.pause()` and `peerPaused()`). */
+    private val applyingPeer = java.util.concurrent.atomic.AtomicInteger()
     @Volatile private var active: Attempt? = null
     @Volatile private var placed: Placed? = null
     private data class Placed(val attempt: Attempt, val place: String)
@@ -142,7 +128,17 @@ internal class LiveDriver(
      * loss and expiry can still prevent delivery. The hold starts no Android service.
      */
     fun withSteeredReply(line: JsonObject, changed: () -> Unit, apply: () -> Int): Int {
-        val attempt = active?.takeIf { !oneHost && it.id == line && allowed(it) } ?: return apply()
+        if (oneHost) {
+            if (active?.id != line) return apply()
+            applyingPeer.incrementAndGet()
+            return try {
+                apply()
+            } finally {
+                applyingPeer.decrementAndGet()
+                changed()
+            }
+        }
+        val attempt = active?.takeIf { it.id == line && allowed(it) } ?: return apply()
         val wasEligible = attempt.replies.begin(now()) { use().eligible } ?: return apply()
         return try {
             apply()
@@ -168,6 +164,8 @@ internal class LiveDriver(
                 ?: return false
             if (!sameSession(scope) || !serviceForeground() || inCall()) return false
             hostPause.set(HostPause(scope, playback))
+            leaveBy = 0
+            stayAway = false
         } else {
             val attempt = active?.takeIf { it.id == line } ?: return false
             if (!allowed(attempt) || inCall() || !serviceForeground()) return false
@@ -235,11 +233,8 @@ internal class LiveDriver(
         pause.ending.set(true)
         val current = use()
         val at = now()
-        // A quiet follower may still have time on its ordinary paused line (only while open).
-        // A destroyed service, or one that has lost the foreground, leaves while it can still write.
-        val ordinary = current.eligible ||
-            !serviceEnding && active?.line?.isOpen == true && current.pausedDeadline?.let { it > at } == true
-        if (!ordinary && sameSession(pause.scope) && active?.line?.isOpen == true && at >= leaveBy) {
+        // A destroyed service, or one that has lost its hold while not eligible, leaves while it can still write.
+        if (!current.eligible && sameSession(pause.scope) && active?.line?.isOpen == true && at >= leaveBy) {
             leaveNow(LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS, closing = true) {}
         } else {
             clearHostPause(pause)
@@ -328,7 +323,13 @@ internal class LiveDriver(
                 current, pausedService, hasOpenLine = open, at = at,
                 replyUntil = answering, sharing = sharing, refresh = refresh, retainedUntil = retained,
             )
-            val until = if (gate.unlimited) Long.MAX_VALUE else gate.keepUntilMs
+            // One-host mode has no quiet grace: when an open line loses eligibility, send "leaving" at once.
+            val until = when {
+                gate.unlimited -> Long.MAX_VALUE
+                gate.keepUntilMs != null -> gate.keepUntilMs
+                oneHost && open && !stayAway -> (at + LEAVE_BEFORE_MILLIS).also { stayAway = true; leaveBy = it }
+                else -> null
+            }
             val steer = oneHost || current.steering &&
                 (current.eligible || pausedService || answering != null || until == null)
             Policy(it.scope, steer, until, sharing, answering)
@@ -374,6 +375,7 @@ internal class LiveDriver(
         // Eligibility starting already prompts a read in core. On foreground entry
         // during playback, the policy was already eligible and needs an explicit read.
         if ((refresh || comingForward) && policy?.sharing == true && policy.until != null &&
+            (!oneHost || !stayAway) &&
             before?.scope == policy.scope && before.sharing && before.until?.let { it > at } == true
         ) {
             event(lineEvent("refresh") { put("scope", policy.scope.wire) })
@@ -619,9 +621,9 @@ internal class LiveDriver(
         current: LiveUse, pausedService: Boolean, hasOpenLine: Boolean, at: Long,
         replyUntil: Long? = null, sharing: Boolean = false, refresh: Boolean = false, retainedUntil: Long? = null,
     ): Core.LiveGateDecision = Core.nexusLiveGate(Core.LiveGateInput(
-        foreground = current.foreground, playing = current.playing, holding = current.holding,
+        foreground = current.foreground, playing = current.playing || (oneHost && applyingPeer.get() > 0), holding = current.holding,
         pausedService = pausedService, oneHost = oneHost, stayAway = stayAway, hasOpenLine = hasOpenLine,
-        atMs = at, leaveByMs = leaveBy, quietDeadlineMs = current.pausedDeadline, replyUntilMs = replyUntil,
+        atMs = at, leaveByMs = leaveBy, replyUntilMs = replyUntil,
         sharing = sharing, refresh = refresh, retainedUntilMs = retainedUntil,
     ))
 

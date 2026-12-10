@@ -624,8 +624,8 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
             assertFalse("steering" in first)
             assertEquals(JsonNull, first.getValue("report").jsonObject.getValue("act"))
 
-            // Paused and not in front with no open line: quiet grace never authorizes opening one (P86b).
-            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 1_000, oneHost = true))
+            // Paused and not in front with no open line: never authorizes opening one.
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
             live.configure(session, null)
             assertEquals(JsonNull, configured().getValue("eligible_until_ms"))
 
@@ -639,12 +639,12 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
             assertEquals(session.scope.wire, sent.getValue("scope"))
             assertEquals(report, sent.getValue("report"))
 
-            // Past the deadline the line is not wanted, and a new configuration carries the latest report.
-            now += LiveUse.PAUSED_LINE_MILLIS
+            // A new configuration carries the latest report, and leaving foreground with no open line sends null.
+            now += 30_000L
             uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
             live.configure(session, null)
             assertEquals(report, configured().getValue("report"))
-            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - LiveUse.PAUSED_LINE_MILLIS, oneHost = true))
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
             live.configure(session, null)
             assertEquals(JsonNull, configured().getValue("eligible_until_ms"))
         } finally {
@@ -981,11 +981,10 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         sound { it.long("act") == 77L }
         val line = checkNotNull(writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS)).getValue("line").jsonObject
 
-        uses.set(uses.get().copy(playing = false, quietSince = elapsed()))
         driver.peerPaused(line, { true }, { false })
+        uses.set(uses.get().copy(playing = false))
         driver.hostReport(report(77, sounding = false))
         sound { it.long("act") == 77L && it["sounding"] == JsonPrimitive(false) }
-        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
         driver.liveUseChanged()
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
         assertTrue(driver.canStartHostPause())
@@ -998,18 +997,17 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
     }
 
     @Test
-    fun aRivalHostEndsTheExtraAllowanceAndLeavesTheOrdinaryPausedDeadline() {
+    fun aRivalHostEndsTheExtraAllowanceAndLeavesImmediately() {
         ReplyWire(backend, oneHost = true).use { rig ->
             rig.open()
             rig.pause { true }
-            val pausedAt = rig.now
             rig.now += 22_000
 
             rig.live.hostNamedElsewhere(1uL)
             rig.configure()
             assertFalse(rig.live.canStartHostPause())
             assertFalse(rig.live.peerPauseForUpdate())
-            assertEquals(JsonPrimitive(pausedAt + LiveUse.PAUSED_LINE_MILLIS), rig.deadline())
+            assertEquals(JsonPrimitive(rig.now + 2_025L), rig.deadline())
             rig.sendReply()
             assertEquals(rig.answer, rig.heard.poll(EVENT_SECONDS, TimeUnit.SECONDS))
         }
@@ -1121,8 +1119,7 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         }
 
         fun playing(playing: Boolean) {
-            uses.set(LiveUse(foreground = false, playing = playing, steering = true, oneHost = oneHost,
-                quietSince = now.takeIf { !playing && oneHost }))
+            uses.set(LiveUse(foreground = false, playing = playing, steering = true, oneHost = oneHost))
         }
 
         fun pause(inCall: () -> Boolean = { false }, serviceForeground: (() -> Boolean)? = null) =
@@ -1194,7 +1191,7 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
             var done = false
             live.leaveNow(2_000, closing = true) { done = true }
             assertTrue(done)
-            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = now - 500, oneHost = true))
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
             live.configure(session, null)
             assertEquals(JsonNull, until())
             // Back in front: the line again.
@@ -1217,8 +1214,7 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
             now = { 0 }, whenReadable = { it() }, event = { events.add(it) }, grant = { null },
         )
         try {
-            // A deadline handed to a steer driver is not used: today's eligibility exactly.
-            uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = 0, oneHost = false))
+            uses.set(LiveUse(foreground = false, playing = false, steering = true, oneHost = false))
             live.configure(session, null)
             assertEquals(setOf("configure"), events.single().keys)
             assertEquals(JsonNull, events.single().getValue("configure").jsonObject.getValue("eligible_until_ms"))
@@ -1430,27 +1426,28 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         driver.hostReport(report(77, sounding = true))
         assertEquals(77L, sound { it.long("act") == 77L }.second.long("act"))
 
-        // (1) Paused and sent away: the deadline 2.5 s from now, "leaving" due in 0.5 s.
+        // (1) Paused and sent away while the worker is busy; playback resumes before the leave runs:
+        // no "leaving" is sent and the line stays.
         driver.hostReport(report(77, sounding = false))
-        uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = elapsed() - 27_500, oneHost = true))
-        driver.liveUseChanged()
         val gate = java.util.concurrent.CountDownLatch(1)
         driver.workers.first().submit { gate.await(5, TimeUnit.SECONDS) }
-        Thread.sleep(900)
+        uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
+        driver.liveUseChanged()
+        Thread.sleep(200)
         uses.set(LiveUse(foreground = false, playing = true, steering = false, oneHost = true))
         driver.liveUseChanged()
         driver.hostReport(report(78, sounding = true))
         gate.countDown()
         val resumed = sound { it.long("act") == 78L }
         assertEquals(1, resumed.first)
-        Thread.sleep(3_000)
+        Thread.sleep(2_500)
         val seen = generateSequence { frames.poll() }.mapNotNull { (line, frame) -> frame["sound"]?.jsonObject?.let { line to it } }.toList()
         assertTrue("no leaving was sent: $seen", seen.none { it.second["leaving"] == JsonPrimitive(true) })
         assertNull("the line stayed", wire.poll(100, TimeUnit.MILLISECONDS))
 
         // (2) Paused and away again; "leaving" is written, and then the new Play comes.
         driver.hostReport(report(78, sounding = false))
-        uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = elapsed() - 27_500, oneHost = true))
+        uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
         driver.liveUseChanged()
         val leaving = sound { it["leaving"] == JsonPrimitive(true) }
         assertEquals(1, leaving.first)
@@ -1495,7 +1492,7 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         assertEquals("opened", next())
         driver.hostReport(report(77, sounding = false))
         sound { it.long("act") == 77L }
-        uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = elapsed(), oneHost = true))
+        uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
         driver.liveUseChanged()
         driver.leaveNow(closing = true)
         Thread.sleep(300)

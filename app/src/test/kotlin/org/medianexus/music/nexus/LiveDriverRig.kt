@@ -60,6 +60,7 @@ abstract class LiveDriverRig(internal val warp: Long) {
     @Volatile internal var refuseOpening = false
     @Volatile internal var advertiseLinking = true
     @Volatile internal var sendReady = true
+    @Volatile internal var sharingEnabled = false
     /** The upgrade is accepted, then closed before Ready. */
     @Volatile internal var dropBeforeReady = false
     /** The whole server out: every call answered 503, the hello too. */
@@ -347,11 +348,10 @@ abstract class LiveDriverRig(internal val warp: Long) {
         val original = awaitLineText(READY)
         testScheduler.runCurrent()
 
-        uses.set(uses.get().copy(playing = false, quietSince = elapsed()))
         driver.peerPaused(original, { true }, { false })
+        uses.set(uses.get().copy(playing = false))
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
         assertTrue("the paused service initially keeps the allowance", driver.peerPauseForUpdate())
-        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
 
         assertTrue(socket.get()!!.close(1001, "replacement"))
         assertEquals("closed", next())
@@ -478,6 +478,7 @@ abstract class LiveDriverRig(internal val warp: Long) {
             appVersion = "0.8.0",
             deviceName = "Test phone",
             offlineNow = { offlineMode },
+            sharingUse = { sharingEnabled },
             liveUse = if (enabled) uses::get else null,
             elapsed = ::elapsed,
             phoneLink = link,

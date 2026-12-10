@@ -450,7 +450,7 @@ class Graph(
                     org.medianexus.music.nexus.LiveUse(
                         use.foreground, use.playing, BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices,
                         network.defaultRoute.value, network.state.value.connected, localAccess.permissionNow,
-                        quietSince = use.quietSince, oneHost = BuildConfig.NEXUS_ONE_HOST, holding = use.holding,
+                        oneHost = BuildConfig.NEXUS_ONE_HOST, holding = use.holding,
                     )
                 }
             },

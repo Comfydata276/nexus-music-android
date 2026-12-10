@@ -3,7 +3,6 @@ package org.medianexus.music.nexus
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,42 +23,37 @@ import org.junit.Test
 import org.medianexus.music.core.Core
 
 /**
- * Oracles for P86b:
+ * Oracles for P86b & P90:
  * 1. Gate table (all 64 combinations + X23 Part 1 askers) across JNI and LiveDriver.configure.
- * 2. Screen-off race: synchronous LiveUseState + every ordering of stop / quiet / configure / cut.
- * 3. Socket cut and route change inside the 30 s quiet grace: zero retry, zero reopen, place gone.
- * 4. Must-not-change: playing locked (obeys PC), peer pause, immediate unlock relist, prompt PC
- *    answer inside the first 30 s after locking.
+ * 2. Screen-off race: synchronous LiveUseState + every ordering of stop / configure / cut.
+ * 3. Socket cut and route change while locked: zero retry, zero reopen, place gone.
+ * 4. Must-not-change: playing locked (obeys PC), peer pause, immediate unlock relist.
+ * 5. Late-101 rejection after lock.
+ * 6. Stale peer-pause after foreground loss never reopens after cut.
  */
 class LiveGateOracleTest : LiveDriverRig(warp = 1) {
 
     @Test
     fun oracle1_gateTableAndX23AskersAcrossJniAndLiveDriver() {
         val at = 100_000L
-        val quietEnd = at + 25_000L
         var cases = 0
         for (foreground in listOf(false, true)) {
             for (playing in listOf(false, true)) {
                 for (holding in listOf(false, true)) {
                     for (pausedService in listOf(false, true)) {
                         val mayOpenExpected = foreground || playing || holding || pausedService
-                        for (quietRunning in listOf(false, true)) {
+                        for (sharingRefresh in listOf(false, true)) {
                             for (hasOpenLine in listOf(false, true)) {
                                 val decision = Core.nexusLiveGate(Core.LiveGateInput(
                                     foreground = foreground, playing = playing, holding = holding,
                                     pausedService = pausedService, oneHost = true, stayAway = false,
                                     hasOpenLine = hasOpenLine, atMs = at, leaveByMs = 0L,
-                                    quietDeadlineMs = if (quietRunning) quietEnd else null,
-                                    replyUntilMs = null, sharing = false, refresh = false, retainedUntilMs = null,
+                                    replyUntilMs = null, sharing = sharingRefresh, refresh = sharingRefresh,
+                                    retainedUntilMs = if (sharingRefresh) at + 20_000L else null,
                                 ))
                                 assertEquals(mayOpenExpected, decision.mayOpen)
                                 assertEquals(mayOpenExpected, decision.unlimited)
-                                val expectedKeep = when {
-                                    mayOpenExpected -> null
-                                    hasOpenLine && quietRunning -> quietEnd
-                                    else -> null
-                                }
-                                assertEquals(expectedKeep, decision.keepUntilMs)
+                                assertNull(decision.keepUntilMs)
                                 cases++
                             }
                         }
@@ -69,7 +63,7 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         }
         assertEquals(64, cases)
 
-        // X23 askers through LiveDriver.configure with no open line: quiet grace & one-host write refresh never open.
+        // X23 askers through LiveDriver.configure with no open line: never authorizes open.
         val worker = Executors.newSingleThreadScheduledExecutor()
         val events = mutableListOf<JsonObject>()
         val session = AppSession(AppScope(buildJsonObject { put("generation", 1) }), false, true)
@@ -79,18 +73,12 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         )
         fun lastUntil() = events.last().getValue("host").jsonObject.getValue("configure").jsonObject.getValue("eligible_until_ms")
         try {
-            // Cold headless start: all false, no quiet, no open line -> null.
-            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = null, oneHost = true))
+            // Cold headless start: all false, no open line -> null.
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
             live.configure(session, null)
             assertEquals(JsonNull, lastUntil())
 
-            // Quiet grace running, NO open line -> null (never authorizes open).
-            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = at - 1_000, oneHost = true))
-            live.configure(session, null)
-            assertEquals("quiet grace with no open line must not authorize open", JsonNull, lastUntil())
-
             // One-host sharing write-refresh, NO open line -> null.
-            uses.set(LiveUse(foreground = false, playing = false, steering = false, quietSince = null, oneHost = true))
             live.configure(session, null, sharing = true, refresh = true)
             assertEquals("one-host write refresh with no open line must not authorize open", JsonNull, lastUntil())
 
@@ -105,55 +93,23 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
     }
 
     @Test
-    fun oracle2_screenOffRaceIsImpossibleAcrossEveryOrderOfStopQuietConfigureAndCut() {
-        // (2a) Cold headless LiveUseState never arms quietSince without first being eligible.
-        val clock = AtomicLong(10_000L)
-        val state = LiveUseState { clock.get() }
-        assertNull(state.current.quietSince)
-        state.setForeground(false)
-        state.setPlaying(false)
-        assertNull("cold headless start must not arm quietSince", state.current.quietSince)
-
-        // (2b) Atomic transition: foreground true -> false sets quietSince in the exact same snapshot.
+    fun oracle2_screenOffRaceIsImpossibleAcrossEveryOrderOfStopConfigureAndCut() {
+        // (2a) Synchronous LiveUseState updates are atomic and immediately visible across threads.
+        val state = LiveUseState()
+        assertFalse(state.current.eligible)
         state.setForeground(true)
-        assertNull(state.current.quietSince)
-        clock.set(50_000L)
+        assertTrue(state.current.eligible)
         val afterStop = state.setForeground(false)
         assertFalse(afterStop.eligible)
-        assertEquals(50_000L, afterStop.quietSince)
 
-        // (2c) Concurrent stress: reader threads NEVER observe (!eligible && quietSince == null) after eligibility.
-        val stop = AtomicBoolean(false)
-        val violations = java.util.concurrent.atomic.AtomicInteger()
-        val reader = Thread {
-            while (!stop.get()) {
-                val snap = state.current
-                if (!snap.eligible && snap.quietSince == null) violations.incrementAndGet()
-            }
-        }
-        reader.start()
-        try {
-            repeat(10_000) { i ->
-                clock.set(50_000L + i)
-                state.setForeground(true)
-                state.setForeground(false)
-                state.setPlaying(true)
-                state.setPlaying(false)
-            }
-        } finally {
-            stop.set(true)
-            reader.join(5_000)
-        }
-        assertEquals("observed ineligible snapshot without quietSince!", 0, violations.get())
-
-        // (2d) Real LiveDriver orderings with LiveUseState wired directly as liveUse:
-        // Order A: open line -> stop activity -> configure -> NO close, NO reopen, line stays open for quiet grace.
+        // (2b) Real LiveDriver orderings with LiveUseState wired directly as liveUse:
+        // Order A: open line -> stop activity -> configure -> writes leaving and closes with zero reopen.
         judging = true
-        val liveState = LiveUseState { elapsed() }
+        val liveState = LiveUseState()
         liveState.setForeground(true)
         fun syncUse() {
             val s = liveState.current
-            uses.set(LiveUse(s.foreground, s.playing, steering = false, quietSince = s.quietSince, oneHost = true, holding = s.holding))
+            uses.set(LiveUse(s.foreground, s.playing, steering = false, oneHost = true, holding = s.holding))
         }
         syncUse()
         begin(enabled = true, oneHost = true)
@@ -163,65 +119,64 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         liveState.setForeground(false)
         syncUse()
         driver.liveUseChanged()
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        assertNull("synchronous stop must keep the open line without close/reopen", wire.poll(800, TimeUnit.MILLISECONDS))
+        sound { it["leaving"] == JsonPrimitive(true) }
+        assertEquals("closed", next())
+        assertNull("stop must close and never reopen", wire.poll(1_500, TimeUnit.MILLISECONDS))
         assertEquals(1, sockets.get())
 
         // Order B: open line -> stop + cut before configure runs -> zero reopen.
         liveState.setForeground(true)
         syncUse()
         driver.liveUseChanged()
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertEquals("opened", next())
+        assertEquals(2, sockets.get())
         liveState.setForeground(false)
         syncUse()
         assertTrue(socket.get()!!.close(1001, "cut right at stop"))
         driver.liveUseChanged()
         assertEquals("closed", next())
         assertNull("stop + cut must never reopen", wire.poll(2_500, TimeUnit.MILLISECONDS))
-        assertEquals(1, sockets.get())
+        assertEquals(2, sockets.get())
 
         // Order C: open line -> cut first -> stop before retry fires -> zero reopen.
         liveState.setForeground(true)
         syncUse()
         driver.liveUseChanged()
         assertEquals("opened", next())
-        assertEquals(2, sockets.get())
+        assertEquals(3, sockets.get())
         assertTrue(socket.get()!!.close(1001, "cut before stop"))
         liveState.setForeground(false)
         syncUse()
         driver.liveUseChanged()
         assertEquals("closed", next())
         assertNull("cut + stop must never reopen", wire.poll(2_500, TimeUnit.MILLISECONDS))
-        assertEquals(2, sockets.get())
+        assertEquals(3, sockets.get())
     }
 
     @Test
-    fun oracle3_socketCutAndRouteChangeInsideQuietGraceNeverReopen() {
+    fun oracle3_socketCutAndRouteChangeWhileLockedNeverReopen() {
         judging = true
-        val liveState = LiveUseState { elapsed() }
+        val liveState = LiveUseState()
         liveState.setForeground(true)
         fun syncUse(route: Long = 1L) {
             val s = liveState.current
-            uses.set(LiveUse(s.foreground, s.playing, steering = false, route = route, quietSince = s.quietSince, oneHost = true))
+            uses.set(LiveUse(s.foreground, s.playing, steering = false, route = route, oneHost = true))
         }
         syncUse(route = 1L)
         begin(enabled = true, oneHost = true)
         assertEquals("opened", next())
         sound { it["sounding"] == JsonPrimitive(false) }
 
-        // Lock the phone (quiet grace armed, 30 s remaining).
+        // (3a) Lock + socket cut -> zero reopen.
         liveState.setForeground(false)
         syncUse(route = 1L)
+        assertTrue(socket.get()!!.close(1001, "cut on lock"))
         driver.liveUseChanged()
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-
-        // (3a) Cut the socket inside the 30 s grace -> zero reopen.
-        assertTrue(socket.get()!!.close(1001, "cut inside quiet grace"))
         assertEquals("closed", next())
-        assertNull("locked phone reopened after socket cut inside quiet grace!", wire.poll(3_000, TimeUnit.MILLISECONDS))
+        assertNull("locked phone reopened after socket cut!", wire.poll(2_500, TimeUnit.MILLISECONDS))
         assertEquals("only the initial socket should have opened", 1, sockets.get())
 
-        // (3b) Unlock -> relist -> lock -> route change inside 30 s grace -> closed immediately, zero reopen.
+        // (3b) Unlock -> relist -> lock + route change -> closed immediately, zero reopen.
         liveState.setForeground(true)
         syncUse(route = 1L)
         driver.liveUseChanged()
@@ -229,14 +184,11 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         assertEquals(2, sockets.get())
 
         liveState.setForeground(false)
-        syncUse(route = 1L)
-        driver.liveUseChanged()
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-
         syncUse(route = 2L)
         driver.liveRouteChanged()
+        driver.liveUseChanged()
         assertEquals("closed", next())
-        assertNull("locked phone reopened after route change inside quiet grace!", wire.poll(3_000, TimeUnit.MILLISECONDS))
+        assertNull("locked phone reopened after route change!", wire.poll(2_500, TimeUnit.MILLISECONDS))
         assertEquals(2, sockets.get())
     }
 
@@ -284,12 +236,9 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
             awaitLineText(word(1, 0))
             assertTrue(firstLine != secondLine)
 
-            // (4b) Peer pause with foreground service alive keeps eligibility and reconnects on cut past 30 s quiet.
-            uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
+            // (4b) Peer pause with foreground service alive keeps eligibility and reconnects on cut.
             driver.peerPaused(secondLine, { true }, { false })
-            driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-            uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
-            driver.liveUseChanged()
+            uses.set(LiveUse(foreground = false, playing = false, steering = true, oneHost = true))
             driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
             assertTrue(socket.get()!!.close(1001, "cut while peer paused"))
             assertEquals("closed", next())
@@ -298,24 +247,13 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
             awaitLineText(readyFrame)
             awaitLineText(word(1, 0))
 
-            // (4d) Idle locked phone inside first 30 s keeps existing open line and answers PC promptly (no 30 s wait).
+            // (4c) Ending peer pause while locked leaves immediately; unlocking relists AT ONCE (no leftover backoff!).
             driver.forgetSteeredPause(serviceEnding = false)
-            uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
-            driver.liveUseChanged()
-            driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-            val probeAt = elapsed()
-            val probeNonce = askDen(3, Json.parseToJsonElement("""{"t":"look","want":"brief","speaks":2}""").jsonObject)
-            val probeAnswer = answerFor(probeNonce, 4_500)
-            assertNotNull("locked phone inside 30 s grace must answer PC promptly", probeAnswer)
-            assertTrue("answer took too long: ${elapsed() - probeAt} ms", elapsed() - probeAt < 4_500)
-
-            // (4c) After a cut while locked, unlocking relists AT ONCE (no leftover backoff!).
-            assertTrue(socket.get()!!.close(1001, "cut before unlock"))
+            sound { it["leaving"] == JsonPrimitive(true) }
             assertEquals("closed", next())
-            awaitClosedText()
             driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
-            uses.set(LiveUse(foreground = true, playing = false, steering = true, quietSince = null, oneHost = true))
+            uses.set(LiveUse(foreground = true, playing = false, steering = true, oneHost = true))
             val back = elapsed()
             driver.liveUseChanged()
             assertEquals("opened", next())
@@ -338,10 +276,10 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
     @Test
     fun oracle5_late101AfterLockNeverBecomesLineAndSchedulesNoRetry() {
         judging = true
-        val liveState = LiveUseState { elapsed() }
+        val liveState = LiveUseState()
         fun syncUse() {
             val s = liveState.current
-            uses.set(LiveUse(s.foreground, s.playing, steering = false, quietSince = s.quietSince, oneHost = true))
+            uses.set(LiveUse(s.foreground, s.playing, steering = false, oneHost = true))
         }
 
         // (5a) Foreground true at GET, locked before 101 arrives (without waiting for worker reconfigure):
@@ -393,12 +331,9 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         assertNotNull("initial sound report receipt did not arrive", writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS))
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
-        // Install peer-paused host hold, then expire quiet grace so only pausedService holds the line.
-        uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
+        // Install peer-paused host hold so only pausedService holds the line.
         driver.peerPaused(firstLine, { fgProbe.get() }, { false })
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
-        driver.liveUseChanged()
+        uses.set(LiveUse(foreground = false, playing = false, steering = true, oneHost = true))
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
         // (6a) Foreground probe turns false, then socket is cut BEFORE the next 1 s poll -> NO upgrade attempted!
@@ -413,7 +348,7 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
 
         // (6b) Control: with foreground probe still true, cutting the socket MUST reconnect.
         fgProbe.set(true)
-        uses.set(LiveUse(foreground = false, playing = true, steering = true, quietSince = null, oneHost = true))
+        uses.set(LiveUse(foreground = false, playing = true, steering = true, oneHost = true))
         driver.liveUseChanged()
         assertEquals("opened", next())
         val secondLine = awaitLineText(READY)
@@ -421,11 +356,8 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         assertNotNull("control sound report receipt did not arrive", writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS))
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
-        uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
         driver.peerPaused(secondLine, { fgProbe.get() }, { false })
-        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
-        driver.liveUseChanged()
+        uses.set(LiveUse(foreground = false, playing = false, steering = true, oneHost = true))
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
         assertTrue(socket.get()!!.close(1001, "cut while service still foreground"))

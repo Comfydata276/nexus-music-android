@@ -4,10 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.os.Looper
 import java.util.concurrent.TimeUnit.MILLISECONDS
-import java.util.concurrent.atomic.AtomicLong
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,34 +58,30 @@ class LiveForegroundTest {
 
     @Test
     fun activityLifecycleUpdatesLiveUseStateSynchronouslyWithoutNoEligibilityGap() {
-        val now = AtomicLong(10_000L)
-        val useState = LiveUseState { now.get() }
+        val useState = LiveUseState()
         val fg = LiveForeground(useState)
-        assertNull("cold start has no quietSince", useState.current.quietSince)
+        assertFalse("cold start is not eligible", useState.current.eligible)
 
         val act = activity()
         fg.onActivityStarted(act)
         assertTrue(useState.current.foreground)
-        assertNull(useState.current.quietSince)
+        assertTrue(useState.current.eligible)
 
-        now.set(25_000L)
         fg.onActivityStopped(act)
         assertFalse(useState.current.foreground)
-        assertEquals(25_000L, useState.current.quietSince)
+        assertFalse(useState.current.eligible)
 
         // Configuration change keeps eligible until abandoned replacement fires.
         fg.onActivityStarted(act)
-        assertNull(useState.current.quietSince)
+        assertTrue(useState.current.eligible)
         act.changing = true
-        now.set(40_000L)
         fg.onActivityStopped(act)
         assertTrue(useState.current.foreground)
-        assertNull(useState.current.quietSince)
+        assertTrue(useState.current.eligible)
 
-        now.set(41_000L)
         clock.idleFor(1_000, MILLISECONDS)
         assertFalse(useState.current.foreground)
-        assertEquals(41_000L, useState.current.quietSince)
+        assertFalse(useState.current.eligible)
     }
 
     private fun activity() = Robolectric.buildActivity(TestActivity::class.java).get()

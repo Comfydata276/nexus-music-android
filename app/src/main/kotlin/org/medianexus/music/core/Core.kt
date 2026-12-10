@@ -962,7 +962,6 @@ object Core {
         val hasOpenLine: Boolean,
         val atMs: Long,
         val leaveByMs: Long,
-        val quietDeadlineMs: Long?,
         val replyUntilMs: Long?,
         val sharing: Boolean,
         val refresh: Boolean,
