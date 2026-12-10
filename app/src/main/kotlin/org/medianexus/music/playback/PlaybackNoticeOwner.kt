@@ -1,553 +1,346 @@
 package org.medianexus.music.playback
 
+import org.medianexus.music.playback.Notice.*
+import org.medianexus.music.playback.Notice.Companion.EVALUATE_MS
+import org.medianexus.music.playback.Notice.Companion.LOCAL_ID
+import org.medianexus.music.playback.Notice.Companion.PAUSED_ID
+import org.medianexus.music.playback.Notice.Companion.REFUSAL_MS
+import org.medianexus.music.playback.Notice.Companion.RETRY_MS
+import org.medianexus.music.playback.Notice.Companion.TRIES
+
 /**
- * B1r step 1 (spec `nexus-b1r-spec.md` §2–3): the one owner of the playback notice while the phone
- * follows a PC. Faces: 1001 local, 1003 the PC paused (token-free), and for each playing PC token a
- * fresh id (1002 first, then the reserved range). Pure: no Android class, no clock but what an event
- * carries, no coroutine. The main-looper dispatcher feeds every [Event] to [reduce], runs the
- * [Decision]'s commands in order and feeds back an [Event.Receipt] for each command with `n > 0`;
- * only it reads [view]. Nothing calls this class yet. "Q<n>" marks a reading the spec leaves open.
+ * B1r's pure notice owner. One main-looper dispatcher calls [dispatch] for every input with a
+ * freshly sampled elapsed time. The input is recorded (a fact, or physical evidence in the "is"
+ * record below); then the step rule compares [NoticeRules.want] with what physically is and issues
+ * at most one effect. While that effect is on the stack nothing else is issued; its numbered
+ * receipt updates the evidence and the rule starts again from its first precedence. There is no
+ * saved plan: whatever arrived meanwhile is a fact the next run finds.
+ *
+ * Nothing calls this yet. Consumers get the effect, the deadline and the wanted face; Media3's
+ * write hook gets [lineTicket]. Nobody reads the state.
  */
-internal class PlaybackNoticeOwner {
-    enum class Mode { DETACHED, LINE, PLAYING, PAUSED, TAKEOVER, WRITING, ENDING }
-    enum class Shown { PLAYING, PAUSED, STARTING }
-    /** UNKNOWN: eligibility not read yet. CAR: set at car admission. ABORT: the owner's own, for a timed-out entry or a lost grant. */
-    enum class Block { UNKNOWN, SIGNED_OUT, OFFLINE, DRIVER, SERVER, LINK_OFF, RECENTS, DISMISSED, CAR, ABORT }
-    enum class Ctl { PLAY, PAUSE, NEXT, PREVIOUS }
-    enum class Why { BLOCKED, BACKGROUND, LOCAL_BUSY, INHIBITED, NO_ID, NOT_NOW }
-    enum class TurnKind { UPDATE, HERE, AWAY, END }
-    enum class LocalKind { ASK, ADOPT, LOOKUP, SUPERSEDE, CANCEL, FAIL, DEADLINE }
-    enum class PlayerKind { IDLE, BUFFERING, READY, PLAYING, ADVANCED, PAUSED, END, ERROR }
-    enum class ManagerKind { PROMOTE, POST, DETACH, REMOVE, COVER, SHUTDOWN, STOP_SELF, FAULT }
-    enum class CardKind { PRESS, MEDIA_KEY, DELETE, ARTWORK, REFUSAL }
-    enum class CarEdge { CONNECT, DISCONNECT, QUERY, REPLY }
-    enum class Result { OK, FAILED, SUPERSEDED, LOST }
+class PlaybackNoticeOwner(private val ids: PlayingIds) {
+    private class Row(val instance: Int?, val role: Role, val look: Look?)
+    private class Tok(val instance: Int?, val id: Int)
+    private class Try(val n: Int, val at: Long)
 
-    /** Stamped by [Event.BeginTurn] before any turn input is read; a turn is admitted only with a matching, newer one. */
-    data class Fence(val instance: Long, val door: Long, val epoch: Long, val allowed: Boolean, val car: Long, val seq: Long)
-    /** One host's facts. [key] is the song id, or title and artist for an id-less song. */
-    data class Host(val playing: Boolean, val pc: String, val key: String, val occurrence: Long, val words: String, val controls: Set<Ctl>)
-    data class Envelope(val fence: Fence, val now: Long, val deadline: Long, val entry: Long, val host: Host)
-    /** What a notice shows; [gen] goes on its action and delete intents. */
-    data class Face(val shown: Shown, val gen: Int, val host: Host?, val refusal: Ctl? = null)
+    private var facts = Facts()
 
-    sealed interface Event {
-        data class Attach(val instance: Long) : Event
-        data object Destroy : Event
-        data class Started(val startId: Int, val marked: Boolean) : Event
-        data class Bound(val bound: Boolean) : Event
-        data class Visible(val visible: Boolean) : Event
-        data class Door(val door: Long) : Event
-        data class Blocked(val block: Block, val on: Boolean) : Event
-        /** A provider read is stamped with [gen] at launch (QUERY); [connected] null = unreadable. */
-        data class Car(val edge: CarEdge, val gen: Long = 0, val connected: Boolean? = null) : Event
-        data object BeginTurn : Event
-        data class Turn(val kind: TurnKind, val env: Envelope) : Event
-        data class Local(val kind: LocalKind, val gen: Long) : Event
-        /** [qualifies]: nonempty, READY, playing, audio progress matching and the manager's view agreeing. */
-        data class Player(val kind: PlayerKind, val gen: Long, val qualifies: Boolean = false) : Event
-        /** [era] is the owner's era when the manager's work began (carried through its futures). */
-        data class Manager(val kind: ManagerKind, val era: Long) : Event
-        data class Card(val kind: CardKind, val instance: Long, val gen: Int, val entry: Long, val ctl: Ctl? = null, val key: String? = null) : Event
-        data class Timer(val ticket: Int) : Event
-        /** For command [n]; [fg] is the actual foreground after the call. n = 0 with LOST: the grant went by itself. */
-        data class Receipt(val n: Int, val result: Result, val fg: Boolean) : Event
-        data class Ids(val from: Int, val until: Int) : Event
-    }
+    // ---- the "is" record. Its one writer is this dispatcher: receipts and platform inputs
+    // update the evidence, issuing reserves the operation slot, and caller outcomes are kept
+    // beside the physical ones.
+    private var op = 0
+    private var call: Effect? = null
+    private var callInstance: Int? = null
+    private var fg: Int? = null
+    private var fgLine = false
+    private val rows = mutableMapOf<Int, Row>()
+    private val toks = mutableMapOf<Int, Tok>()
+    private var started: Int? = null
+    private val due = mutableListOf<Int>()
+    private val askers = linkedSetOf<Int>()
+    private val admitted = mutableSetOf<Int>()
+    private val cars = linkedSetOf<Int>()
+    private val offers = linkedMapOf<Int, Offer>()
+    private var pressDone = 0
+    private var eval: Evaluate? = null
+    private var evalAt = 0L
+    private var era = 0
+    private var holding = false
+    private var lineGen: Int? = null
+    private var floor = 0
+    private var refusedSerial: Int? = null
+    private var bridgeRefused: Int? = null
+    private var published: Permit? = null
+    private val tries = mutableMapOf<String, Try>()
+    private var again = false
 
-    sealed interface Command {
-        val n: Int get() = 0
-        data class SelfStart(override val n: Int) : Command
-        data class MakeToken(override val n: Int, val token: Int, val host: Host) : Command
-        data class Promote(override val n: Int, val id: Int, val face: Face, val token: Int?) : Command
-        data class Render(val id: Int, val face: Face, val token: Int?) : Command
-        data class Release(override val n: Int, val token: Int) : Command
-        data class Cancel(val id: Int) : Command
-        data class StopForeground(override val n: Int) : Command
-        data class StopSelf(val startId: Int) : Command
-        data class Local(val allow: Boolean, val gen: Long) : Command
-        data object StopLocal : Command
-        data object AskLocalPromotion : Command
-        data object RefreshLine : Command
-        data class Control(val ctl: Ctl, val entry: Long) : Command
-        data class StartTimer(val ticket: Int, val ms: Long) : Command
-        data object ReserveIds : Command
-        data class AdmitCar(val gen: Long) : Command
-        data class ReadCar(val gen: Long) : Command
-        data object WakeTurn : Command
-        data object Refused : Command
-    }
+    fun lineTicket() = LineTicket(facts.ctx.instance, era)
 
-    sealed interface Reply {
-        data object RunOriginal : Reply
-        /** Takeover's qualifying promotion: run it, then send receipt [n]. */
-        data class RunOriginalThen(val n: Int) : Reply
-        data object Consume : Reply
-        data object Accepted : Reply
-        data class Refused(val why: Why) : Reply
-        data object Ignored : Reply
-        data object Noted : Reply
-        data class Stamp(val fence: Fence) : Reply
-        data class CarTicket(val gen: Long, val admitted: Boolean) : Reply
-    }
-
-    data class Decision(val commands: List<Command>, val reply: Reply)
-    data class View(
-        val mode: Mode, val target: Mode, val instance: Long, val face: Face?, val faceId: Int, val live: Set<Int>, val debt: Set<Int>,
-        val rows: Set<Int>, val gen: Int, val era: Long, val entry: Long, val localGen: Long, val inflight: Int, val blocks: Set<Block>,
-        val epoch: Long, val car: Long, val inhibited: Boolean, val visible: Boolean, val localActive: Boolean, val lineFg: Boolean,
-        val lookup: Boolean, val askedPromotion: Boolean, val candidate: Boolean, val carIn: Boolean, val canPlay: Boolean, val refusal: Ctl?,
-    )
-
-    private class Candidate(val host: Host, val entry: Long, val epoch: Long, val car: Long)
-    /** The handback: Media3's own promotion of 1001, awaited like a command but never sent. */
-    private data class Handback(override val n: Int) : Command
-
-    // Every field is written only by reduce and read only through view(); one line per concern.
-    // Lifetime and the verified face (a write replaces it only on its receipt). era is odd while protected.
-    private var mode = Mode.DETACHED; private var target = Mode.LINE; private var instance = -1L; private var era = 0L
-    private var face: Face? = null; private var faceId = 0; private var faceToken: Int? = null; private var gen = 0
-    // Grants and rows: live tokens, tokens whose release failed, ids posted and not cancelled, marked starts still due.
-    private val live = mutableSetOf<Int>(); private val debt = mutableSetOf<Int>(); private val rows = mutableSetOf<Int>()
-    private val starts = mutableSetOf<Int>(); private var tokens = 0
-    // The host's facts, the refusal shown on them, and the recovery candidate held through a takeover.
-    private var host: Host? = null; private var entry = 0L; private var refusal: Ctl? = null; private var candidate: Candidate? = null
-    // The write: commands still to issue, the one awaiting its receipt, and a cut held for that receipt (why null: the host ended).
-    private val queue = ArrayDeque<Command>(); private var inflight: Command? = null; private var nextN = 1
-    private var cutOwed = false; private var cutWhy: Block? = null; private var retryHeld = false
-    // The local choice through a takeover, and the line's own local play and foreground.
-    private var localGen = NONE; private var lookup = false; private var askedPromotion = false; private var choiceEnded = false
-    private var pendingHere = false; private var localActive = false; private var lineFg = false
-    // Eligibility and the fence (§3).
-    private var visible = false; private var inhibited = false; private var door = 0L; private var epoch = 0L
-    private val blocks = mutableSetOf<Block>(); private var turnSeq = 0L; private var admitted = 0L
-    private var carGen = 0L; private var carIn = false; private var carWaiting = false
-    // Playing ids (the reservation is fed by Ids events) and timer tickets.
-    private var firstUsed = false; private var nextId = 0; private var idEnd = 0
-    private var tickets = 0; private var entryTicket = 0; private var hereTicket = 0; private var refusalTicket = 0
-    private val out = mutableListOf<Command>()
-
-    fun view() = View(
-        mode, target, instance, face, faceId, live.toSet(), debt.toSet(), rows.toSet(), gen, era, entry, localGen,
-        inflight?.n ?: 0, blocks.toSet(), epoch, carGen, inhibited, visible, localActive, lineFg, lookup, askedPromotion, candidate != null,
-        carIn, !firstUsed || nextId in RANGE_START until idEnd, refusal,
-    )
-
-    fun reduce(e: Event): Decision {
-        out.clear()
-        val reply = when {
-            e is Event.Attach -> attach(e.instance)
-            e === Event.Destroy -> destroy()
-            mode == Mode.DETACHED -> if (e is Event.Manager) Reply.RunOriginal else Reply.Ignored // Detached has no writer
-            else -> on(e)
-        }
-        return Decision(out.toList(), reply)
-    }
-
-    private fun n() = nextN++
-    private fun onFace() = mode == Mode.PLAYING || mode == Mode.PAUSED
-    private fun inTakeover() = mode == Mode.TAKEOVER || (mode == Mode.WRITING && target == Mode.TAKEOVER)
-
-    private fun on(e: Event): Reply = when (e) {
-        is Event.Started -> when {
-            !e.marked -> Reply.RunOriginal // a null or replayed start makes no grant
-            mode != Mode.LINE -> { starts += e.startId; Reply.Consume }
-            else -> { if (!localActive && !lineFg) out += Command.StopSelf(e.startId); Reply.Consume } // Q6
-        }
-        is Event.Bound -> Reply.Noted // home, screen-off and unbind keep the started standing
-        is Event.Visible -> { if (e.visible && !visible) inhibited = false; visible = e.visible; Reply.Noted }
-        is Event.Door -> { if (e.door != door) { door = e.door; epoch++ }; Reply.Noted }
-        is Event.Blocked -> { epoch++; if (e.on) { blocks += e.block; cut(e.block) } else { blocks -= e.block; Reply.Noted } }
-        is Event.Car -> car(e)
-        is Event.BeginTurn -> Reply.Stamp(Fence(instance, door, epoch, blocks.isEmpty(), carGen, ++turnSeq))
-        is Event.Turn -> turn(e.kind, e.env)
-        is Event.Local -> local(e)
-        is Event.Player -> player(e)
-        is Event.Manager -> manager(e)
-        is Event.Card -> card(e)
-        is Event.Timer -> timer(e.ticket)
-        is Event.Receipt -> receipt(e)
-        is Event.Ids -> { if (e.from >= maxOf(nextId, RANGE_START) && e.until > e.from) { nextId = e.from; idEnd = e.until }; Reply.Noted }
-        is Event.Attach, Event.Destroy -> Reply.Ignored
-    }
-
-    private fun attach(i: Long): Reply {
-        destroy()
-        mode = Mode.LINE; instance = i; blocks += Block.UNKNOWN; epoch++
-        firstUsed = false; nextId = 0; idEnd = 0 // Q1: 1002 once per service instance; a restart skips the unused range
-        out += Command.ReserveIds
-        return Reply.Noted
-    }
-
-    /** Detached first, then release-only cleanup; every later receipt, timer and card is stale. Q11: an uncancelled old row stays. */
-    private fun destroy(): Reply {
-        (live + debt).forEach { out += Command.Release(0, it) }
-        mode = Mode.DETACHED; instance = -1; if (era % 2 == 1L) era++
-        face = null; faceId = 0; faceToken = null; host = null; candidate = null; inflight = null; cutOwed = false; refusal = null
-        listOf(live, debt, rows, starts).forEach { it.clear() }; blocks.clear(); queue.clear()
-        localGen = NONE; askedPromotion = false; choiceEnded = false; pendingHere = false; localActive = false; lineFg = false
-        carIn = false; carWaiting = false; entryTicket = 0; hereTicket = 0; refusalTicket = 0
-        return Reply.Noted
-    }
-
-    private fun car(e: Event.Car): Reply {
-        when (e.edge) {
-            CarEdge.QUERY -> return Reply.CarTicket(carGen, carIn && !carWaiting)
-            CarEdge.DISCONNECT -> { carGen++; out += Command.ReadCar(carGen); return Reply.Noted } // an edge alone is not trusted
-            CarEdge.REPLY -> when {
-                e.gen != carGen -> return Reply.Ignored // a reply from before the last edge
-                e.connected == null -> { out += Command.ReadCar(carGen); return Reply.Noted }
-                !e.connected -> {
-                    carGen++; epoch++; carIn = false; carWaiting = false; blocks -= Block.CAR
-                    out += Command.WakeTurn // even false -> false
-                    return Reply.Noted
-                }
-                carIn -> return Reply.Noted
+    fun dispatch(input: Input, now: Long): Step {
+        when (input) {
+            is Receipt -> receipt(input, now)
+            is StartDelivered -> due += input.startId
+            is Offer -> offers[input.id] = input
+            is Lost -> if (fg == input.id) { fg = null; fgLine = false }
+            Wake -> Unit
+            is LifecycleObserved -> lifecycle(input)
+            is EligibilityChanged -> facts = facts.copy(elig = NoticeRules.recordElig(facts.elig, input))
+            is CarObserved -> {
+                facts = facts.copy(car = NoticeRules.recordCar(facts.car, input))
+                if (input is CarConnect) cars += input.id
             }
-            CarEdge.CONNECT -> {}
+            is LinkTurn -> facts = facts.copy(turns = NoticeRules.recordTurn(facts.turns, input, facts))
+            is LocalChoiceChanged -> local(input, now)
+            is PlayerObserved -> facts = facts.copy(player = NoticeRules.recordPlayer(facts.player, input))
+            is TransferObserved -> facts = facts.copy(transfer = NoticeRules.recordTransfer(facts.transfer, input, facts, now))
+            is PresentationObserved -> facts = facts.copy(press = NoticeRules.recordPress(facts.press, input, now))
         }
-        carGen++; epoch++; carIn = true; blocks += Block.CAR
-        cut(Block.CAR)
-        if ((mode == Mode.LINE || mode == Mode.TAKEOVER) && debt.isNotEmpty()) cleanUp(mode) // Q4: retry a failed release now
-        carWaiting = !admissible()
-        if (!carWaiting) out += Command.AdmitCar(carGen)
-        return Reply.CarTicket(carGen, !carWaiting)
+        return advance(now)
     }
 
-    private fun admissible() = (mode == Mode.LINE || mode == Mode.TAKEOVER) && live.isEmpty() && debt.isEmpty() && inflight == null
+    private fun lifecycle(e: LifecycleObserved) {
+        val was = facts.ctx.instance
+        facts = facts.copy(ctx = NoticeRules.recordCtx(facts.ctx, e))
+        if (e is Attached) e.residual.forEach { if (it !in rows) rows[it] = Row(null, Role.NOTHING, null) }
+        if (was != null && facts.ctx.instance != was) {
+            // Android takes the dying grant down. Which row that was is uncertain while a call is on
+            // the stack, so every row the instance may own stays owed; cancelling a removed row is harmless.
+            fg = null
+            fgLine = false
+            started = null
+            due.clear()
+        }
+    }
 
-    private fun turn(asked: TurnKind, env: Envelope): Reply {
-        val f = env.fence
-        if (f.instance != instance || f.door != door || f.epoch != epoch || f.car != carGen || f.seq <= admitted) return Reply.Ignored
-        admitted = f.seq
-        val kind = if (env.now > env.deadline) TurnKind.END else asked // a deadline elapsed in the dark is the host's end
-        if (kind == TurnKind.END) { candidate = null; return if (mode == Mode.LINE || inTakeover()) Reply.Noted else cut(null) }
-        if (!f.allowed || blocks.isNotEmpty()) return Reply.Refused(Why.BLOCKED)
-        if (inTakeover()) { candidate = Candidate(env.host, env.entry, epoch, carGen); return Reply.Noted } // recovery candidate only
-        return when (mode) {
-            Mode.LINE -> when {
-                kind == TurnKind.HERE -> Reply.Noted
-                inhibited -> Reply.Refused(Why.INHIBITED)
-                kind == TurnKind.AWAY -> if (localActive && lineFg) enter(env, transfer = true) else Reply.Refused(Why.NOT_NOW)
-                localActive -> Reply.Refused(Why.LOCAL_BUSY) // Q2: local play in the line is not displaced by a host turn
-                !visible && !lineFg -> Reply.Refused(Why.BACKGROUND)
-                else -> enter(env, transfer = false)
+    private fun local(e: LocalChoiceChanged, now: Long) {
+        val before = NoticeRules.want(facts, now).role
+        val bridged = (fg != null && !fgLine) || before == Role.PLAYING || before == Role.PAUSED || before == Role.BRIDGE
+        val old = facts.local
+        facts = facts.copy(local = NoticeRules.recordLocal(old, e, facts, bridged, now))
+        if (e is Ask) askers += e.gen
+        val c = facts.local
+        // An ordinary request in delegated Line runs stock: the line holds it from arrival.
+        if (e is Ask && c != old && c != null && !c.bridged) lineGen = c.gen
+    }
+
+    private fun standing(): Standing {
+        val role = when {
+            fg == null -> Role.NOTHING
+            fgLine -> Role.LINE
+            else -> rows[fg]?.role ?: Role.NOTHING
+        }
+        return Standing(role, lineGen, floor, refusedSerial, bridgeRefused)
+    }
+
+    private fun advance(now: Long): Step {
+        while (true) {
+            facts = facts.copy(standing = standing())
+            val w = NoticeRules.want(facts, now)
+            // The line generation advances whenever the owner takes or gives up foreground.
+            val held = fg != null && !fgLine
+            if (held != holding) { holding = held; era++ }
+            val e = if (call == null) next(w, now) else null
+            if (e == null && again) { again = false; continue }
+            return Step(e, wake(now), w)
+        }
+    }
+
+    private fun issue(make: (Int) -> Effect): Effect {
+        val e = make(++op)
+        call = e
+        callInstance = facts.ctx.instance
+        return e
+    }
+
+    // ---- receipts: only the number on the stack settles it ------------------------------------
+
+    private fun receipt(r: Receipt, now: Long) {
+        val e = call ?: return
+        if (r.op != e.op) return
+        call = null
+        val inst = callInstance
+        val wasFg = fg
+        val wasLine = fgLine
+        fg = r.fg
+        if (fg == null || fg != wasFg) fgLine = false
+        val ok = r.outcome == Outcome.OK
+        val bad = r.outcome == Outcome.FAILED
+        when (e) {
+            is Permit -> published = e
+            is Admit -> { askers.remove(e.gen); if (e.ok) admitted += e.gen }
+            is CarReply -> cars.remove(e.id)
+            is Answer -> answered(e, r)
+            is StartSelf -> if (ok) started = inst else if (bad) { retry("start", now, 0); refuse() }
+            is MakeToken -> {
+                // A returned handle is owned whatever the outcome; a failure still refuses this entry.
+                r.handle?.let { toks[it] = Tok(inst, e.id) }
+                if (bad) refuse()
             }
-            Mode.PLAYING, Mode.PAUSED -> if (kind == TurnKind.HERE) takeover(NONE) else update(env)
-            Mode.WRITING -> if (target == Mode.LINE) Reply.Refused(Why.NOT_NOW) else {
-                take(env); if (kind == TurnKind.HERE) pendingHere = true; Reply.Accepted
+            is Promote -> promoted(e, r, inst, wasFg, wasLine)
+            is Render -> {
+                val row = rows[e.id]
+                if (ok && row != null) rows[e.id] = Row(row.instance, row.role, e.look) else if (bad) retry("n${e.id}", now, 1)
             }
-            else -> Reply.Refused(Why.NOT_NOW)
+            is Release -> if (ok) {
+                // A released token's ID may be reposted, so it stays a possible residual row until cancelled.
+                val t = toks.remove(e.handle)
+                if (t != null && t.id !in rows) rows[t.id] = Row(t.instance, Role.NOTHING, null)
+            } else if (bad) retry("r${e.handle}", now, 1)
+            is Cancel -> if (ok) rows.remove(e.id) else if (bad) retry("c${e.id}", now, 1)
+            // A stopped row stays owed too: releasing its token can repost it, so it is cancelled explicitly.
+            is StopFg -> if (r.fg != null && r.outcome != Outcome.SUPERSEDED) retry("stop", now, 0)
+            is StopSelf -> { due.remove(e.startId); started = null }
+            is Evaluate -> { eval = e; evalAt = now }
+            is Control -> pressDone = e.press
+        }
+        if (ok) tries.remove(key(e))
+    }
+
+    private fun key(e: Effect) = when (e) {
+        is Release -> "r${e.handle}"
+        is Cancel -> "c${e.id}"
+        is Render -> "n${e.id}"
+        is StopFg -> "stop"
+        is StartSelf -> "start"
+        else -> ""
+    }
+
+    private fun refuse() { refusedSerial = facts.ctx.serial }
+
+    /** The first retry of a stop is immediate, of anything else the next turn; the second is deferred. */
+    private fun retry(key: String, now: Long, first: Long) {
+        val n = (tries[key]?.n ?: 0) + 1
+        tries[key] = Try(n, now + if (n == 1) first else RETRY_MS)
+    }
+
+    /** A row waits for its token's release, unless that release has become a retained debt. */
+    private fun tokened(id: Int) = toks.any { (h, k) -> k.id == id && !dead("r$h") }
+
+    private fun ready(key: String, now: Long) = tries[key]?.let { it.n < TRIES && now >= it.at } ?: true
+    private fun dead(key: String) = (tries[key]?.n ?: 0) >= TRIES
+
+    private fun promoted(e: Promote, r: Receipt, inst: Int?, wasFg: Int?, wasLine: Boolean) {
+        if (r.fg == e.id) {
+            rows[e.id] = Row(inst, e.role, e.look)
+            // The line's card this face displaced is now a residual row the owner must cancel.
+            if (wasLine && wasFg == LOCAL_ID && e.id != LOCAL_ID) rows[LOCAL_ID] = Row(inst, Role.LINE, null)
+            lineGen = null
+        } else if (r.outcome == Outcome.FAILED) {
+            if (e.role == Role.BRIDGE) bridgeRefused = facts.local?.gen else refuse()
+            if (e.id != LOCAL_ID || !fgLine) rows[e.id] = Row(inst, e.role, e.look)
         }
     }
 
-    /** Adopt a turn's facts; a changed host, occurrence or id-less title/artist retires the refusal and its timer. */
-    private fun take(env: Envelope) {
-        val old = host
-        if (old == null || old.pc != env.host.pc || old.key != env.host.key || old.occurrence != env.host.occurrence) { refusal = null; refusalTicket = 0 }
-        host = env.host; entry = env.entry; retryHeld = false
-    }
-
-    private fun playingId(): Int? {
-        val id = when {
-            !firstUsed -> FIRST_PLAYING.also { firstUsed = true }
-            nextId in RANGE_START until idEnd -> nextId++
-            else -> null // allocation failure is a refused entry
+    /** A Media3 write ran or was consumed; only the exact qualifying promotion hands back. */
+    private fun answered(e: Answer, r: Receipt) {
+        val o = offers.remove(e.offer) ?: return
+        if (!e.run) return
+        // Only the line's own write ran: whatever now holds 1001 is the line's card.
+        if (r.fg == LOCAL_ID) {
+            fgLine = true
+            rows.remove(LOCAL_ID)
         }
-        if (idEnd - nextId <= LOW_IDS) out += Command.ReserveIds
-        return id
+        val c = facts.local
+        if (r.fg == LOCAL_ID && c != null && qualifies(o, c)) {
+            lineGen = c.gen
+            floor = maxOf(facts.turns.seq, facts.turns.begun.keys.maxOrNull() ?: 0)
+            started = null
+            due.clear()
+            eval = null
+            era++
+        }
     }
 
-    private fun enter(env: Envelope, transfer: Boolean): Reply {
-        val id = if (env.host.playing) playingId() ?: return Reply.Refused(Why.NO_ID) else PAUSED_ID
-        take(env); gen++
-        entryTicket = ++tickets; out += Command.StartTimer(entryTicket, TURN_MS)
-        // A committed transfer away keeps the line's foreground until the PC face holds it, then stops local and cancels 1001.
-        moveTo(
-            if (env.host.playing) Mode.PLAYING else Mode.PAUSED, id,
-            pre = if (transfer) emptyList() else listOf(Command.SelfStart(n())),
-            post = if (transfer) listOf(Command.StopLocal, Command.Cancel(LOCAL_ID)) else emptyList(),
-        )
-        return Reply.Accepted
+    private fun qualifies(o: Offer, c: Local): Boolean {
+        val ev = eval ?: return false
+        val p = facts.player ?: return false
+        return o.write == Write.PROMOTE && o.ticket == ev.op && o.instance == facts.ctx.instance && o.era == era &&
+            ev.gen == c.gen && p.gen == c.gen && p.rev == ev.rev && p.playing
     }
 
-    /** One face change: a fresh token if playing, promote, release the old tokens, then cancel every other owned row. */
-    private fun moveTo(to: Mode, id: Int, pre: List<Command> = emptyList(), post: List<Command> = emptyList()) {
-        val h = if (to == Mode.TAKEOVER) null else host
-        val token = if (to == Mode.PLAYING) ++tokens else null
-        val shown = when (to) { Mode.PLAYING -> Shown.PLAYING; Mode.PAUSED -> Shown.PAUSED; else -> Shown.STARTING }
-        plan(to, buildList {
-            addAll(pre)
-            if (token != null) add(Command.MakeToken(n(), token, h!!))
-            add(Command.Promote(n(), id, Face(shown, gen, h, refusal.takeIf { h != null }), token))
-            (live + debt).forEach { add(Command.Release(n(), it)) }
-            (rows - id).forEach { add(Command.Cancel(it)) }
-            addAll(post)
-        })
-    }
+    // ---- the step rule: at most one effect, in precedence order ------------------------------
 
-    private fun update(env: Envelope): Reply {
-        take(env)
-        if (env.host.playing != (mode == Mode.PLAYING)) swap() else render()
-        return Reply.Accepted
-    }
+    private fun next(w: Want, now: Long): Effect? {
+        val f = facts
+        val cur = f.ctx.instance
+        val c = NoticeRules.validLocal(f, now)
+        val fgRow = fg?.takeIf { !fgLine }?.let { rows[it] }
 
-    /** Pause: revoke presses, promote 1003, release the token, cancel the old id. Resume: fresh token and id, then cancel 1003. */
-    private fun swap() {
-        gen++
-        if (host?.playing != true) return moveTo(Mode.PAUSED, PAUSED_ID)
-        val id = playingId() ?: run { out += Command.Refused; retryHeld = true; return render() }
-        moveTo(Mode.PLAYING, id)
-    }
+        // 1. Permissions first, then every displaced or invalid request settled exactly once.
+        val t = NoticeRules.lawful(f, now, c)
+        val port = t?.takeIf { !it.relinquished && started == cur && (fgLine || fgRow?.role == Role.BRIDGE) }?.ticket
+        val following = (w.role == Role.PLAYING || w.role == Role.PAUSED) && fgRow?.role == w.role
+        val permit = Permit(0, NoticeRules.stamp(f), f.car.evidence, following, port)
+        if (published?.copy(op = 0) != permit) return issue { permit.copy(op = it) }
+        askers.firstOrNull { it != c?.gen || c.until != null }?.let { g -> return issue { Admit(it, g, false) } }
+        cars.firstOrNull { it != f.car.asking || !NoticeRules.carAsking(f.car) }?.let { id -> return issue { CarReply(it, id, false) } }
+        // Media3 write offers: stock runs verbatim while nothing is protected; a protected interval
+        // consumes everything but the exact qualifying handback, which waits for rule 6.
+        val stock = !holding && w.role != Role.BRIDGE && w.role != Role.PLAYING && w.role != Role.PAUSED
+        for (o in offers.values) {
+            val current = o.instance == cur && o.era == era
+            if (current && stock) return issue { Answer(it, o.id, true) }
+            val handback = c != null && w.role == Role.BRIDGE && qualifies(o, c)
+            if (!handback) return issue { Answer(it, o.id, false) }
+        }
 
-    private fun render() {
-        val f = face ?: return
-        face = if (f.shown == Shown.STARTING) f.copy(gen = gen) else f.copy(gen = gen, host = host, refusal = refusal)
-        out += Command.Render(faceId, face!!, faceToken)
-    }
+        // 2. Resources of retired instances or processes, then the car's admission.
+        toks.entries.firstOrNull { (h, k) -> k.instance != cur && k.id != fg && ready("r$h", now) }?.let { (h, _) -> return issue { Release(it, h) } }
+        rows.entries.firstOrNull { (id, r) -> r.instance != cur && id != fg && !tokened(id) && ready("c$id", now) }
+            ?.let { (id, _) -> return issue { Cancel(it, id) } }
+        f.car.asking?.takeIf { it in cars }?.let { id ->
+            if (toks.keys.any { dead("r$it") }) return issue { CarReply(it, id, false) }
+            if (toks.isEmpty() && (c == null || fg == LOCAL_ID)) return issue { CarReply(it, id, true) }
+        }
 
-    /** Local ask, adopt or "here" in a PC face: 1001 first, release the follower, cancel the PC row, then allow local play. */
-    private fun takeover(g: Long): Reply {
-        gen++; localGen = g; lookup = true; choiceEnded = false
-        candidate = host?.let { Candidate(it, entry, epoch, carGen) }
-        if (g == NONE) { hereTicket = ++tickets; out += Command.StartTimer(hereTicket, TURN_MS) } // Q5: provisional "here" deadline
-        moveTo(Mode.TAKEOVER, LOCAL_ID, post = listOf(Command.Local(true, g)))
-        return Reply.Accepted
-    }
+        // 3. Lawful started standing before any follow face, the transfer reservation included.
+        val entering = w.role == Role.PLAYING || w.role == Role.PAUSED || (w.role == Role.BRIDGE && t != null)
+        if (entering && started != cur && ready("start", now)) return issue { StartSelf(it) }
 
-    private fun local(e: Event.Local): Reply {
-        val start = e.kind == LocalKind.ASK || e.kind == LocalKind.ADOPT
-        return when {
-            mode == Mode.LINE -> { if (start) localActive = true else if (e.kind in CHOICE_ENDS) localActive = false; Reply.RunOriginal }
-            start && localGen != NONE && e.gen <= localGen -> Reply.Ignored // an older ask
-            onFace() && start -> takeover(e.gen)
-            mode == Mode.WRITING && target != Mode.LINE && !inTakeover() && start -> { pendingHere = true; localGen = e.gen; Reply.Accepted }
-            !inTakeover() -> if (start) Reply.Refused(Why.NOT_NOW) else Reply.Ignored // Q7: no local start while the follow ends
-            (start || e.kind == LocalKind.SUPERSEDE) && (localGen == NONE || e.gen > localGen) -> {
-                localGen = e.gen; lookup = true; hereTicket = 0
-                if (mode == Mode.TAKEOVER) out += Command.Local(true, e.gen)
-                Reply.Accepted
+        // 4. Replace foreground before releasing a token or cancelling its row.
+        when (w.role) {
+            Role.PLAYING -> if (fgRow?.role != Role.PLAYING) {
+                val spare = toks.entries.firstOrNull { (_, k) -> k.instance == cur && k.id !in rows }
+                if (spare != null) return issue { Promote(it, spare.value.id, Role.PLAYING, w.look, spare.key) }
+                val id = ids.claim() ?: run { refuse(); again = true; return null }
+                return issue { MakeToken(it, id) }
             }
-            e.gen != localGen -> Reply.Ignored // an earlier ticket settles only itself
-            e.kind in CHOICE_ENDS -> ended()
-            else -> Reply.Noted
+            Role.PAUSED -> if (fgRow?.role != Role.PAUSED) return issue { Promote(it, PAUSED_ID, Role.PAUSED, w.look, null) }
+            Role.BRIDGE -> if (fgRow?.role != Role.BRIDGE && !fgLine) return issue { Promote(it, LOCAL_ID, Role.BRIDGE, null, null) }
+            else -> Unit
         }
-    }
 
-    private fun player(e: Event.Player): Reply {
-        if (mode == Mode.LINE) { localActive = e.kind !in PLAYER_ENDS && e.kind != PlayerKind.IDLE; return Reply.RunOriginal }
-        if (!inTakeover() || localGen == NONE || e.gen != localGen) return Reply.Ignored
-        return when (e.kind) {
-            PlayerKind.PLAYING, PlayerKind.ADVANCED -> {
-                lookup = false
-                if (mode == Mode.TAKEOVER && e.qualifies && !askedPromotion) { askedPromotion = true; out += Command.AskLocalPromotion }
-                Reply.Noted
-            }
-            PlayerKind.BUFFERING, PlayerKind.READY -> { lookup = false; Reply.Noted }
-            PlayerKind.IDLE, PlayerKind.PAUSED -> Reply.Noted // Q3: a local pause before the handback waits for the deadline
-            PlayerKind.END, PlayerKind.ERROR -> ended()
+        // 5. Release followers clear of foreground, cancel superseded rows, render the whole revision.
+        toks.entries.firstOrNull { (h, k) -> k.id != fg && ready("r$h", now) }?.let { (h, _) -> return issue { Release(it, h) } }
+        rows.entries.firstOrNull { (id, _) -> id != fg && !tokened(id) && ready("c$id", now) }
+            ?.let { (id, _) -> return issue { Cancel(it, id) } }
+        val look = w.look
+        if (fgRow != null && fgRow.role == w.role && look != null && fgRow.look != look && ready("n$fg", now)) {
+            return issue { Render(it, fg!!, look) }
         }
-    }
 
-    /** The last local choice failed or ended: restore a still-permitted host (promote, then cancel 1001), or end. */
-    private fun ended(): Reply {
-        if (mode != Mode.TAKEOVER) { choiceEnded = true; return Reply.Noted }
-        if (localGen != NONE) out += Command.Local(false, localGen)
-        localGen = NONE; hereTicket = 0
-        val c = candidate; candidate = null
-        if (c == null || blocks.isNotEmpty() || c.epoch != epoch || c.car != carGen) return end()
-        val id = if (c.host.playing) playingId() ?: return end() else PAUSED_ID
-        host = c.host; entry = c.entry; gen++
-        moveTo(if (c.host.playing) Mode.PLAYING else Mode.PAUSED, id)
-        return Reply.Noted
-    }
-
-    private fun manager(e: Event.Manager): Reply {
-        if (mode == Mode.LINE) {
-            if (e.era % 2 != 0L) return Reply.Consume // Q12: begun while protected (a late cover too): retired after handback
-            lineFg = when (e.kind) { ManagerKind.PROMOTE -> true; ManagerKind.POST, ManagerKind.COVER -> lineFg; else -> false }
-            return Reply.RunOriginal
+        // 6. Admit the current request once behind a verified 1001, then seek its exact handback.
+        if (c != null && c.until == null && c.gen in askers) {
+            val clean = toks.keys.all { dead("r$it") } &&
+                rows.none { (id, r) -> (r.role == Role.PLAYING || r.role == Role.PAUSED) && !dead("c$id") }
+            val bridge = w.role == Role.BRIDGE && (fgRow?.role == Role.BRIDGE || fgLine) && clean
+            if (lineGen == c.gen || bridge) return issue { Admit(it, c.gen, true) }
         }
-        if (mode == Mode.TAKEOVER && e.kind == ManagerKind.PROMOTE && askedPromotion && e.era == era) {
-            val h = Handback(n()); mode = Mode.WRITING; target = Mode.LINE; inflight = h; askedPromotion = false
-            return Reply.RunOriginalThen(h.n)
+        val p = f.player
+        if (w.role == Role.BRIDGE && c != null && c.gen in admitted && lineGen != c.gen && p != null && p.gen == c.gen && p.playing) {
+            val ev = eval
+            if (ev == null || ev.gen != c.gen || ev.rev != p.rev || now >= evalAt + EVALUATE_MS) return issue { Evaluate(it, c.gen, p.rev) }
+            offers.values.firstOrNull { qualifies(it, c) }?.let { o -> return issue { Answer(it, o.id, true) } }
         }
-        return Reply.Consume
-    }
-
-    private fun card(e: Event.Card): Reply {
-        if (e.kind == CardKind.MEDIA_KEY) return Reply.RunOriginal // media keys route to local
-        val h = host
-        if (e.instance != instance || h == null || e.entry != entry) return Reply.Ignored
-        val current = onFace() && e.gen == gen
-        return when (e.kind) {
-            CardKind.PRESS -> if (current && e.ctl != null && e.ctl in h.controls) { out += Command.Control(e.ctl, entry); Reply.Accepted } else Reply.Ignored
-            CardKind.DELETE -> if (current) { epoch++; blocks += Block.DISMISSED; cut(Block.DISMISSED) } else Reply.Ignored
-            CardKind.ARTWORK -> if (e.key == h.key && onFace()) { render(); Reply.Noted } else Reply.Ignored
-            // Q9: a refusal is bound to its entry and song, not the face generation, so it survives a swap.
-            else -> if (e.key == h.key && e.ctl != null && !inTakeover() && (onFace() || mode == Mode.WRITING && target != Mode.LINE)) {
-                refusal = e.ctl; refusalTicket = ++tickets; out += Command.StartTimer(refusalTicket, REFUSAL_MS)
-                if (onFace()) render()
-                Reply.Noted
-            } else Reply.Ignored
+        f.press?.takeIf { it.id > pressDone }?.let { pr ->
+            val shown = fgRow?.look
+            val live = shown != null && fgRow.role == w.role && pr.entry == shown.entry && pr.aim == shown.aim &&
+                pr.action in shown.controls && now < pr.at + REFUSAL_MS && NoticeRules.validHost(f, now) != null
+            if (live) return issue { Control(it, pr.id, pr.action, pr.entry, pr.aim) }
+            pressDone = pr.id
         }
-    }
 
-    private fun timer(t: Int): Reply = when {
-        t == 0 -> Reply.Ignored
-        t == entryTicket -> { entryTicket = 0; if (mode == Mode.WRITING) cut(Block.ABORT) else Reply.Noted }
-        t == hereTicket -> { hereTicket = 0; if (inTakeover() && localGen == NONE) ended() else Reply.Noted }
-        t == refusalTicket -> { refusalTicket = 0; refusal = null; if (onFace()) render(); Reply.Noted }
-        else -> Reply.Ignored
-    }
-
-    /** A cut or the host's end (null). During a write it waits for the in-flight receipt, then acts on the verified face. */
-    private fun cut(why: Block?): Reply {
-        if (mode == Mode.LINE || mode == Mode.ENDING) return Reply.Noted
-        gen++; refusal = null // revoke at once
-        if (mode == Mode.WRITING) { if (!cutOwed || why != null) cutWhy = why; cutOwed = true; queue.clear(); return Reply.Noted }
-        if (mode == Mode.TAKEOVER) {
-            candidate = null
-            // Q8: only sign-out, a timed-out or lost grant, and Offline over an online lookup end the local choice.
-            if (why == null || (why != Block.SIGNED_OUT && why != Block.ABORT && !(why == Block.OFFLINE && lookup))) {
-                cleanUp(Mode.TAKEOVER); return Reply.Noted
-            }
+        // 7. Exit: stop foreground (release and cancel follow above), then pay each due start.
+        if (w.role == Role.NOTHING && fg != null && !fgLine && ready("stop", now)) return issue { StopFg(it) }
+        if (w.role == Role.NOTHING && (fg == null || fgLine || dead("stop"))) due.firstOrNull()?.let { id -> return issue { StopSelf(it, id) } }
+        if (w.role == Role.LINE) {
+            // A surviving local owner takes over the started standing; late starts are its own.
+            started = null
+            due.clear()
         }
-        return end()
+        return null
     }
 
-    /** Release every token but the face's and cancel every owned row but the face's, staying in [to]. */
-    private fun cleanUp(to: Mode) = plan(to, buildList {
-        (live + debt - setOfNotNull(faceToken)).forEach { add(Command.Release(n(), it)) }
-        (rows - faceId).forEach { add(Command.Cancel(it)) }
-        if (to == Mode.TAKEOVER) add(Command.Local(true, localGen))
-    })
-
-    /** Final exit: stopForeground(REMOVE), release, cancel owned rows, stop owned starts still due, refresh the line. */
-    private fun end(): Reply {
-        if (localGen != NONE) out += Command.Local(false, localGen)
-        localGen = NONE; localActive = false
-        plan(Mode.LINE, buildList {
-            if (face != null) add(Command.StopForeground(n()))
-            (live + debt).forEach { add(Command.Release(n(), it)) }
-            rows.forEach { add(Command.Cancel(it)) }
-            starts.forEach { add(Command.StopSelf(it)) }
-            add(Command.RefreshLine)
-        }, ending = true)
-        return Reply.Noted
-    }
-
-    private fun plan(to: Mode, steps: List<Command>, ending: Boolean = false) {
-        era += if (era % 2 == 0L) 1 else 2
-        askedPromotion = false; cutOwed = false
-        target = to; queue.clear(); queue += steps
-        mode = if (ending) Mode.ENDING else Mode.WRITING
-        pump()
-    }
-
-    /** Issue commands up to and including the first that needs a receipt. */
-    private fun pump() {
-        while (queue.isNotEmpty()) {
-            val c = queue.removeFirst()
-            if (c is Command.Cancel && c.id == faceId) continue // ownership rechecked: never cancel the verified face
-            out += if (c is Command.Local && c.allow) Command.Local(true, localGen) else c
-            when (c) {
-                is Command.Cancel -> rows -= c.id
-                is Command.StopSelf -> starts -= c.startId
-                is Command.StopLocal -> localActive = false
-                else -> if (c.n > 0) { inflight = c; return }
-            }
-        }
-        inflight = null
-        commit()
-    }
-
-    private fun commit() {
-        mode = target; entryTicket = 0
-        if (mode == Mode.LINE) {
-            era++; face = null; faceId = 0; faceToken = null; host = null; candidate = null; refusal = null
-            localGen = NONE; pendingHere = false; choiceEnded = false; hereTicket = 0
-        }
-        if (carWaiting && admissible()) { carWaiting = false; out += Command.AdmitCar(carGen) }
-        val f = face
-        when {
-            onFace() && pendingHere -> { pendingHere = false; takeover(localGen) }
-            mode == Mode.TAKEOVER && choiceEnded -> { choiceEnded = false; ended() }
-            onFace() && !retryHeld && host?.playing != (mode == Mode.PLAYING) -> swap()
-            f != null && f.shown != Shown.STARTING && f.refusal != refusal -> render()
-        }
-    }
-
-    private fun receipt(e: Event.Receipt): Reply {
-        if (e.n == 0) return if (e.result == Result.LOST) lost() else Reply.Ignored
-        val c = inflight?.takeIf { it.n == e.n } ?: return Reply.Ignored // stale, superseded or from a voided plan
-        inflight = null
-        val ok = e.result == Result.OK
-        if (ok) reconcile(c) else if (c is Command.Release) { live -= c.token; debt += c.token } // Q4: debt; the car waits
-        if (!e.fg && (face != null || c is Handback)) return lost() // the actual grant is rechecked on every receipt
-        val plain = c !is Command.Release && c !is Command.StopForeground
-        if (!ok && plain && e.result != Result.SUPERSEDED) out += Command.Refused // once; Q13: superseded is not
-        if (cutOwed) {
-            val was = target; cutOwed = false; queue.clear(); mode = verified()
-            // A verified 1001 under a face target is a restore whose local choice already ended: nothing lawful is left.
-            return if (mode == Mode.LINE || (mode == Mode.TAKEOVER && was != Mode.TAKEOVER)) end() else cut(cutWhy)
-        }
-        if (!ok && plain) return failed(c)
-        if (!ok && c is Command.StopForeground && e.fg) queue.addFirst(Command.StopForeground(n())) // Q10: retried at once
-        pump()
-        return Reply.Noted
-    }
-
-    private fun reconcile(c: Command) {
-        when (c) {
-            is Handback -> { rows -= LOCAL_ID; face = null; faceId = 0; localGen = NONE; lineFg = true; localActive = true }
-            is Command.MakeToken -> live += c.token
-            is Command.Promote -> { face = c.face; faceId = c.id; faceToken = c.token; rows += c.id; lineFg = false }
-            is Command.Release -> { live -= c.token; debt -= c.token }
-            is Command.StopForeground -> { face = null; faceId = 0; faceToken = null }
-            else -> {}
-        }
-    }
-
-    private fun verified() = when (face?.shown) {
-        Shown.PLAYING -> Mode.PLAYING; Shown.PAUSED -> Mode.PAUSED; Shown.STARTING -> Mode.TAKEOVER; null -> Mode.LINE
-    }
-
-    /** A refused call with the grant still held: dispose the provisional token, then restore a lawful face or end. */
-    private fun failed(c: Command): Reply {
-        queue.clear()
-        if (c is Handback) { mode = Mode.TAKEOVER; return Reply.Noted } // 1001 still holds; the next qualifying fact asks again
-        val tried = (c as? Command.Promote)?.face?.shown ?: if (c is Command.MakeToken) Shown.PLAYING else null
-        if (tried == Shown.STARTING && localGen != NONE) { out += Command.Local(false, localGen); localGen = NONE }
-        mode = verified()
-        return when {
-            mode == Mode.LINE -> { inhibited = true; end() } // until the next visible edge
-            mode == Mode.PLAYING && tried == Shown.PAUSED -> end() // a failed pause ends the stale Playing
-            mode == Mode.TAKEOVER -> end() // the restore failed: 1001 has no lawful use left
-            else -> { retryHeld = true; gen++; render(); cleanUp(mode); Reply.Noted } // e.g. a failed resume keeps 1003
-        }
-    }
-
-    /** The grant went by itself: refuse unprotected local play and end without a stopForeground. */
-    private fun lost(): Reply {
-        if (mode == Mode.LINE) { lineFg = false; return Reply.Noted }
-        if (mode == Mode.ENDING) return Reply.Noted
-        face = null; faceId = 0; faceToken = null
-        if (inflight == null) return end()
-        cutOwed = true; cutWhy = Block.ABORT; queue.clear()
-        return Reply.Noted
-    }
-
-    companion object {
-        const val LOCAL_ID = 1001
-        const val FIRST_PLAYING = 1002
-        const val PAUSED_ID = 1003
-        const val RANGE_START = 0x40000000
-        const val TURN_MS = 7_000L
-        const val REFUSAL_MS = 10_000L
-        private const val LOW_IDS = 8
-        private const val NONE = -1L
-        private val CHOICE_ENDS = setOf(LocalKind.CANCEL, LocalKind.FAIL, LocalKind.DEADLINE)
-        private val PLAYER_ENDS = setOf(PlayerKind.END, PlayerKind.ERROR)
+    private fun wake(now: Long): Long? {
+        val f = facts
+        val times = mutableListOf<Long>()
+        NoticeRules.validHost(f, now)?.let { times += it.until }
+        f.transfer?.let { times += it.until }
+        f.local?.until?.let { times += it }
+        f.press?.let { if (it.ok == false) times += it.at + REFUSAL_MS }
+        tries.values.filter { it.n < TRIES }.forEach { times += it.at }
+        if (eval != null) times += evalAt + EVALUATE_MS
+        return times.filter { it > now }.minOrNull()
     }
 }
