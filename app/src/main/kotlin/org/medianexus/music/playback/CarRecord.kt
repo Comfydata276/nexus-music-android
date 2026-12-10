@@ -174,9 +174,10 @@ internal class CarRecord(
     }
 
     /** A connected app has gone. */
-    fun clientGone(pkg: String, car: Boolean): Boolean {
+    fun clientGone(pkg: String, car: Boolean, legacyTransport: Boolean = false): Boolean {
+        var left = 0
         if (car) {
-            val left = (liveCarClients[pkg] ?: 0) - 1
+            left = (liveCarClients[pkg] ?: 0) - 1
             if (left <= 0) {
                 liveCarClients.remove(pkg)
                 recentClients.remove(pkg)
@@ -187,7 +188,7 @@ internal class CarRecord(
         }
         if (!car) return false
         if (open == null) return false
-        add("$pkg disconnected")
+        add(if (legacyTransport && left > 0) "$pkg legacy transport controller removed ($left still connected)" else "$pkg disconnected")
         return true
     }
 

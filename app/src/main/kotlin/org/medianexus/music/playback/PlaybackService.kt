@@ -3591,7 +3591,10 @@ class PlaybackService : MediaLibraryService() {
             org.medianexus.music.update.CarControllers.disconnected(controller)
             graph.browsing.gone(controller)
             graph.car.controller(controller, false)
-            if (controller.uid != android.os.Process.myUid()) CarRecordWords.quietly { graph.carLog.clientGone(controller.packageName, carApp(controller)) }
+            if (controller.uid != android.os.Process.myUid()) CarRecordWords.quietly {
+                val legacy = controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
+                graph.carLog.clientGone(controller.packageName, carApp(controller), legacyTransport = legacy)
+            }
             forgetPermission(controller)
             requests.gone(controller)
             handedPlays.removeAll { it.from == controller }
