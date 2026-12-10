@@ -3,7 +3,8 @@ package org.medianexus.music
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -48,12 +49,33 @@ class GraphHandoffTest {
     }
 
     @Before
-    fun start() = server.start()
+    fun start() {
+        // Retire the Application's own Graph (started by App.onCreate) before this test makes
+        // graphs over the same app filesDir/settings.json and noBackupFilesDir/nexus-signin.sealed.
+        val appGraph = (app as App).graph
+        runBlocking { withTimeout(30_000) { appGraph.session.restored() } }
+        retire(appGraph)
+        server.start()
+    }
 
     @After
     fun stop() {
-        graphs.forEach { it.nexus?.stop(); it.scope.cancel() }
+        graphs.forEach(::retire)
         server.stop()
+    }
+
+    private fun retire(graph: Graph) {
+        graph.nexus?.stop()
+        graph.http.dispatcher.cancelAll()
+        val closing = graph.accounts.state.value?.close()
+        runBlocking {
+            withTimeout(30_000) {
+                graph.scope.coroutineContext[Job]?.cancelAndJoin()
+                closing?.join()
+            }
+        }
+        graph.nexus?.stop()
+        graph.http.connectionPool.evictAll()
     }
 
     private fun graph() = Graph(app, PlainBox).also { graphs += it }
@@ -162,7 +184,7 @@ class GraphHandoffTest {
         // not finish), and they can't be put away: the disk won't take the file.
         first.settings.update { it.copy(sharedFor = "someone-else", pinnedPlaylists = listOf("theirs")) }
         runBlocking { assertTrue(first.settings.flush()) }
-        first.scope.cancel()
+        retire(first)
         val away = File(dataOf("someone-else"), "in-step.json")
         away.mkdirs()
         // The app starts, with Ada's saved password. She is not signed in over them: the
@@ -172,7 +194,7 @@ class GraphHandoffTest {
         assertTrue(second.session.signIn.value.choicesNotPutAway)
         assertNull(second.accounts.state.value)
         assertEquals("someone-else" to listOf("theirs"), second.settings.value.let { it.sharedFor to it.pinnedPlaylists })
-        second.scope.cancel()
+        retire(second)
         // Once they can be put away, the next start signs her in, with the choices hers.
         away.delete()
         val third = graph().also { it.started() }
