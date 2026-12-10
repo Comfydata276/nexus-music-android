@@ -407,8 +407,7 @@ class Graph(
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
                 override fun checkMusic(count: String, generation: String, done: (String) -> Unit) {
                     scope.launch(Dispatchers.IO) {
-                        val outcome = accounts.state.value?.api?.checkLogin(count, generation) ?: return@launch
-                        done(outcome)
+                        done(accounts.state.value?.api?.checkLogin(count, generation) ?: "no_answer")
                     }
                 }
                 override fun signOutPressed() = this@Graph.signOutPressed()

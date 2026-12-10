@@ -203,8 +203,8 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
 
     /** Admission and retirement share a lock, so a retiring login cannot miss an active call. */
     @Synchronized
-    private fun beginSending(call: Call): Boolean {
-        if (retired) return false
+    private fun beginSending(call: Call, expected: Pass? = null): Boolean {
+        if (retired || (expected != null && current !== expected)) return false
         sending += call
         return true
     }
@@ -215,7 +215,7 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
     }
 
     /** Request tag for core's single-flight check of a refused login (P89). */
-    internal object CheckPass
+    internal class CheckPass(val pass: Pass, val offline: OfflineSwitch)
 
     /**
      * **The one check every request of the app's HTTP client makes at the send** (a network
@@ -248,21 +248,23 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
             val request = chain.request()
             val token = request.url.queryParameter("t") ?: formToken(request)
             val pass = token?.let(passes::get) ?: return chain.proceed(request)
-            val check = request.tag(CheckPass::class.java) != null
-            val proving = admit(pass, chain, check)
+            val checkTag = request.tag(CheckPass::class.java)
+            val proving = admit(pass, chain, request, checkTag)
             try {
                 val response = chain.proceed(request)
-                when (judge(response)) {
-                    Judged.REFUSED -> {
-                        response.close()
-                        if (!check) pass.owner.refuse(pass)
-                        throw RefusedLogin()
+                if (checkTag == null) {
+                    when (judge(response)) {
+                        Judged.REFUSED -> {
+                            response.close()
+                            pass.owner.refuse(pass)
+                            throw RefusedLogin()
+                        }
+                        Judged.ACCEPTED -> {
+                            if (!pass.proven) MusicCalls.proved(chain.call())
+                            prove(pass)
+                        }
+                        Judged.NOTHING -> Unit
                     }
-                    Judged.ACCEPTED -> if (!check) {
-                        if (!pass.proven) MusicCalls.proved(chain.call())
-                        prove(pass)
-                    }
-                    Judged.NOTHING -> Unit
                 }
                 return response
             } finally {
@@ -273,16 +275,19 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
 
         /** Lets the request go, now or once the pass is proven; true if it goes as the one
          *  request proving it. */
-        private fun admit(pass: Pass, chain: Interceptor.Chain, check: Boolean): Boolean {
+        private fun admit(pass: Pass, chain: Interceptor.Chain, request: okhttp3.Request, checkTag: CheckPass?): Boolean {
+            if (checkTag != null) {
+                if (request.method != "GET" || !request.url.encodedPath.endsWith("/rest/ping") ||
+                    checkTag.pass !== pass || checkTag.offline.on ||
+                    !pass.owner.beginSending(chain.call(), checkTag.pass)
+                ) throw NotSentYet()
+                return false
+            }
             val until = System.currentTimeMillis() + WAIT_MILLIS
             pass.lock.lock()
             try {
                 while (true) {
-                    if (pass.retired || (pass.refused && !check)) throw RefusedLogin()
-                    if (check) {
-                        if (!pass.owner.beginSending(chain.call())) throw RefusedLogin()
-                        return false
-                    }
+                    if (pass.retired || pass.refused) throw RefusedLogin()
                     val proving = !pass.proven && pass.prover == null
                     if (pass.proven || proving) {
                         val call = chain.call()

@@ -89,11 +89,15 @@ class Subsonic(
      * done" (a Subsonic answer, "ok" or the server's own error, always comes as a success).
      * Still told to [onReached].
      */
-    fun once(): Subsonic = Subsonic(
-        server, username, login,
-        http.newBuilder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).addNetworkInterceptor(AnswerOnce).build(),
-        offline, io,
-    ).also { it.onReached = onReached }
+    private val onceHttp: OkHttpClient by lazy {
+        http.newBuilder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).addNetworkInterceptor(AnswerOnce).build()
+    }
+
+    private val checkHttp: OkHttpClient by lazy {
+        onceHttp.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS)).build()
+    }
+
+    fun once(): Subsonic = Subsonic(server, username, login, onceHttp, offline, io).also { it.onReached = onReached }
 
     /** Ends a call at the first reply that isn't a success, so that OkHttp has nothing to
      *  follow up with another request: thrown as a failure after the request was sent. */
@@ -358,34 +362,36 @@ class Subsonic(
     }
 
     /** P89: one marked `ping` for a refused login; never writes reach state. */
-    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     suspend fun checkLogin(count: String, generation: String): String? {
         val pass = login.pass
         if (pass.retired || pass.handed.count != count || pass.generation != generation) return null
         if (offline.on) return "no_answer"
         val req = try {
             buildRequest(url("ping", emptyList(), CLIENT_NAME, pass.handed)) {
-                get().tag(MusicLogin.CheckPass::class.java, MusicLogin.CheckPass)
+                get().header("Connection", "close").tag(MusicLogin.CheckPass::class.java, MusicLogin.CheckPass(pass, offline))
             }
         } catch (_: ApiError) {
             return "no_answer"
         }
-        val call = http.newCall(req).apply { timeout().timeout(Http.API_TIMEOUT_SECONDS * 1000, TimeUnit.MILLISECONDS) }
+        val call = checkHttp.newCall(req).apply { timeout().timeout(Http.API_TIMEOUT_SECONDS * 1000, TimeUnit.MILLISECONDS) }
         return try {
             call.fetch(io) { response ->
                 val answer = Answer<Unit>()
-                runCatching { response.body.byteStream().use { json.decodeFromStream(Envelope<Unit>(null, null, answer), it) } }
+                val decoded = try {
+                    json.decodeFromString(Envelope<Unit>(null, null, answer), response.body.string())
+                    true
+                } catch (_: IllegalArgumentException) {
+                    false
+                }
                 when {
-                    !answer.readable || !answer.subsonic -> "no_answer"
-                    (answer.status as? JsonPrimitive)?.takeIf { it.isString }?.content == "ok" -> if (response.code < 500) "accepted" else "no_answer"
+                    !decoded || !answer.subsonic -> "no_answer"
+                    (answer.status as? JsonPrimitive)?.takeIf { it.isString }?.content == "ok" -> "accepted"
                     ((answer.error as? JsonObject)?.get("code") as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull == 40L -> "refused"
                     else -> "no_answer"
                 }
             }
-        } catch (_: RefusedLogin) {
-            if (pass.retired) null else "refused"
         } catch (_: IOException) {
-            if (pass.retired) null else "no_answer"
+            "no_answer"
         }
     }
 

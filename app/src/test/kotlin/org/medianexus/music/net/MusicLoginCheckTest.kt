@@ -1,11 +1,15 @@
 package org.medianexus.music.net
 
 import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.SocketEffect
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.After
@@ -132,5 +136,193 @@ class MusicLoginCheckTest {
         // Retired login blocks even marked check unsent
         login.retire()
         assertNull(api.checkLogin("4", "7"))
+    }
+
+    private fun refusedApi(
+        token: String,
+        count: String = "4",
+        client: OkHttpClient = http,
+        offline: OfflineSwitch = OfflineSwitch(),
+    ): Triple<MusicLogin, Subsonic, Handed> {
+        val handed = Handed(salt = "s89", token = token, count = count)
+        val login = MusicLogin(handed, generation = "7", proven = true)
+        login.refuseCount(count, "7")
+        assertTrue(login.isRefused)
+        val api = Subsonic(server.url("/").toString(), "wren", login, client, offline)
+        return Triple(login, api, handed)
+    }
+
+    @Test
+    fun retryAfterZero503SendsOneRequestAndReturnsNoAnswer() = runBlocking {
+        val (login, api) = refusedApi("tok89f1_503")
+        server.enqueue(MockResponse.Builder().code(503).addHeader("Retry-After", "0").body("busy").build())
+        ok()
+        assertEquals("no_answer", api.checkLogin("4", "7"))
+        assertEquals("exactly one request must reach the wire", 1, server.requestCount)
+        assertTrue(login.isRefused)
+    }
+
+    @Test
+    fun redirectOfPingSendsOneRequestNothingToTargetAndReturnsNoAnswer() = runBlocking {
+        val (login, api) = refusedApi("tok89f1_redir")
+        val target = MockWebServer().apply { start(loopback, 0) }
+        try {
+            target.enqueue(MockResponse.Builder().code(200).body("""{"subsonic-response":{"status":"ok"}}""").build())
+            server.enqueue(MockResponse.Builder().code(307).addHeader("Location", target.url("/rest/ping").toString()).build())
+            assertEquals("no_answer", api.checkLogin("4", "7"))
+            assertEquals("only the initial request may be sent", 1, server.requestCount)
+            assertEquals("nothing may be sent to the redirect target", 0, target.requestCount)
+            assertTrue(login.isRefused)
+        } finally {
+            target.close()
+        }
+    }
+
+    @Test
+    fun renewalWhileWaitingToConnectPreventsOldCheckFromBeingWritten() = runBlocking {
+        val atConnect = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val heldHttp = OkHttpClient.Builder()
+            .dns {
+                atConnect.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+                listOf(loopback)
+            }
+            .fastFallback(false)
+            .addNetworkInterceptor(MusicLogin.Gate)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .build()
+        try {
+            val (login, api) = refusedApi("tok89f2_old", client = heldHttp)
+            ok()
+            val pending = async(Dispatchers.IO) { api.checkLogin("4", "7") }
+            assertTrue("check must reach connect wait", atConnect.await(5, TimeUnit.SECONDS))
+            assertTrue(login.renew(Handed(salt = "s89b", token = "tok89f2_new", count = "5"), "7"))
+            release.countDown()
+            assertEquals("no_answer", pending.await())
+            assertEquals("old check must never be written after renewal", 0, server.requestCount)
+        } finally {
+            heldHttp.dispatcher.executorService.shutdown()
+            heldHttp.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun offlineSwitchedOnWhileWaitingToConnectPreventsCheckFromBeingWritten() = runBlocking {
+        val atConnect = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val heldHttp = OkHttpClient.Builder()
+            .dns {
+                atConnect.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+                listOf(loopback)
+            }
+            .fastFallback(false)
+            .addNetworkInterceptor(MusicLogin.Gate)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .build()
+        try {
+            val offline = OfflineSwitch(false)
+            val (_, api) = refusedApi("tok89f2_off", client = heldHttp, offline = offline)
+            ok()
+            val pending = async(Dispatchers.IO) { api.checkLogin("4", "7") }
+            assertTrue("check must reach connect wait", atConnect.await(5, TimeUnit.SECONDS))
+            offline.on = true
+            release.countDown()
+            assertEquals("no_answer", pending.await())
+            assertEquals("check must never be written once Offline is on", 0, server.requestCount)
+        } finally {
+            heldHttp.dispatcher.executorService.shutdown()
+            heldHttp.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun truncatedOkBodyReturnsNoAnswerAndKeepsRefusal() = runBlocking {
+        val (login, api) = refusedApi("tok89f3_cut")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .setHeader("Content-Type", "application/json")
+                .body("""{"subsonic-response":{"status":"ok"""")
+                .build()
+        )
+        assertEquals("no_answer", api.checkLogin("4", "7"))
+        assertEquals(1, server.requestCount)
+        assertTrue("refusal must remain in place", login.isRefused)
+    }
+
+    @Test
+    fun html502And200ContainingError40ReturnNoAnswerWithoutAdvancingSchedule() = runBlocking {
+        val (login, api) = refusedApi("tok89f3_html")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(502)
+                .setHeader("Content-Type", "text/html")
+                .body("""<html><body>Bad Gateway "error":{"code":40}</body></html>""")
+                .build()
+        )
+        assertEquals("no_answer", api.checkLogin("4", "7"))
+
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .setHeader("Content-Type", "text/html")
+                .body("""<html><body>Proxy page "error":{"code":40}</body></html>""")
+                .build()
+        )
+        assertEquals("no_answer", api.checkLogin("4", "7"))
+        assertEquals(2, server.requestCount)
+        assertTrue(login.isRefused)
+    }
+
+    @Test
+    fun checkPassExemptionRejectsNonPingNonGetAndSupersededSameTokenPassUnsent() = runBlocking {
+        val offline = OfflineSwitch(false)
+        val (login, api, handed) = refusedApi("tok89f2_bound", offline = offline)
+        val pass = login.pass
+        ok()
+        // Non-ping path carrying CheckPass must be rejected unsent
+        try {
+            http.newCall(
+                Request.Builder()
+                    .url(server.url("/rest/getPlaylists?u=wren&t=${handed.token}&s=${handed.salt}&v=1.16.1&c=NexusMusic&f=json"))
+                    .get()
+                    .tag(MusicLogin.CheckPass::class.java, MusicLogin.CheckPass(pass, offline))
+                    .build()
+            ).execute().close()
+            fail("non-ping path must not use CheckPass exemption")
+        } catch (_: NotSentYet) {
+        }
+        // POST /rest/ping carrying CheckPass must be rejected unsent
+        try {
+            http.newCall(
+                Request.Builder()
+                    .url(server.url("/rest/ping?u=wren&t=${handed.token}&s=${handed.salt}&v=1.16.1&c=NexusMusic&f=json"))
+                    .post(okhttp3.RequestBody.EMPTY)
+                    .tag(MusicLogin.CheckPass::class.java, MusicLogin.CheckPass(pass, offline))
+                    .build()
+            ).execute().close()
+            fail("POST ping must not use CheckPass exemption")
+        } catch (_: NotSentYet) {
+        }
+        // Same-token renewal replaces Pass -> old CheckPass tag must be rejected unsent
+        assertTrue(login.renew(handed, "7"))
+        try {
+            http.newCall(
+                Request.Builder()
+                    .url(server.url("/rest/ping?u=wren&t=${handed.token}&s=${handed.salt}&v=1.16.1&c=NexusMusic&f=json"))
+                    .get()
+                    .tag(MusicLogin.CheckPass::class.java, MusicLogin.CheckPass(pass, offline))
+                    .build()
+            ).execute().close()
+            fail("superseded same-token pass must not use CheckPass exemption")
+        } catch (_: NotSentYet) {
+        }
+        assertEquals("none of the rejected requests may hit the wire", 0, server.requestCount)
     }
 }
