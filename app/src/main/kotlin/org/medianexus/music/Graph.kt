@@ -287,8 +287,8 @@ class Graph(
         set(value) {
             val observed = playingForLive
             val before = if (observed == null) playingWithoutLive else observed.value
-            if (observed == null) playingWithoutLive = value else observed.value = value
             if (before != value) linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.PLAY_INTENT, value)
+            if (observed == null) playingWithoutLive = value else observed.value = value
         }
 
     /**
@@ -480,8 +480,8 @@ class Graph(
                     val hadQuiet = liveQuietSince != null
                     liveQuietSince = if (front || playing) null
                         else liveQuietSince ?: android.os.SystemClock.elapsedRealtime()
-                    made.liveUseChanged()
                     if (hadQuiet != (liveQuietSince != null)) linkLog.quiet(liveQuietSince != null)
+                    made.liveUseChanged()
                 }
             }
             scope.launch { accounts.state.collect { made.sharingWaitingChanged() } }

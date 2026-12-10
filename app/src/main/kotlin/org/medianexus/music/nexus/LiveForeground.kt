@@ -18,16 +18,16 @@ internal class LiveForeground(
     val visible = foreground.asStateFlow()
     private val replacementDidNotStart = Runnable {
         val vis = started.isNotEmpty()
-        foreground.value = vis
         if (!vis) linkLog?.activity(false)
+        foreground.value = vis
     }
 
     override fun onActivityStarted(activity: Activity) {
         val was = foreground.value
         started.add(activity)
         main.removeCallbacks(replacementDidNotStart)
-        foreground.value = true
         if (!was) linkLog?.activity(true)
+        foreground.value = true
     }
 
     override fun onActivityStopped(activity: Activity) {
@@ -36,8 +36,8 @@ internal class LiveForeground(
             // The replacement normally starts immediately. Bound the gap in case it never starts.
             main.postDelayed(replacementDidNotStart, 1_000)
         } else {
-            foreground.value = false
             linkLog?.activity(false)
+            foreground.value = false
         }
     }
 
