@@ -278,7 +278,7 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
 
             assertTrue(socket.get()!!.close(1001, "cut while playing locked"))
             assertEquals("closed", next())
-            while (lineTexts.poll(3, TimeUnit.SECONDS)?.first != "closed") {}
+            awaitClosedText()
             assertEquals("opened", next())
             val secondLine = awaitLineText(readyFrame)
             awaitLineText(word(1, 0))
@@ -293,7 +293,7 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
             driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
             assertTrue(socket.get()!!.close(1001, "cut while peer paused"))
             assertEquals("closed", next())
-            while (lineTexts.poll(3, TimeUnit.SECONDS)?.first != "closed") {}
+            awaitClosedText()
             assertEquals("opened", next())
             awaitLineText(readyFrame)
             awaitLineText(word(1, 0))
@@ -312,7 +312,7 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
             // (4c) After a cut while locked, unlocking relists AT ONCE (no leftover backoff!).
             assertTrue(socket.get()!!.close(1001, "cut before unlock"))
             assertEquals("closed", next())
-            while (lineTexts.poll(3, TimeUnit.SECONDS)?.first != "closed") {}
+            awaitClosedText()
             driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
             uses.set(LiveUse(foreground = true, playing = false, steering = true, quietSince = null, oneHost = true))
@@ -323,5 +323,108 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         } finally {
             scope.cancel()
         }
+    }
+
+    private fun awaitClosedText() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtLeast(1)
+            val item = lineTexts.poll(left, TimeUnit.MILLISECONDS) ?: break
+            if (item.first == "closed") return
+        }
+        error("Expected 'closed' line event within 5 s")
+    }
+
+    @Test
+    fun oracle5_late101AfterLockNeverBecomesLineAndSchedulesNoRetry() {
+        judging = true
+        val liveState = LiveUseState { elapsed() }
+        fun syncUse() {
+            val s = liveState.current
+            uses.set(LiveUse(s.foreground, s.playing, steering = false, quietSince = s.quietSince, oneHost = true))
+        }
+
+        // (5a) Foreground true at GET, locked before 101 arrives (without waiting for worker reconfigure):
+        // no line is ever reported open to core, the socket is closed, and no retry is scheduled.
+        val holdLock = HeldHello()
+        heldUpgrade.set(holdLock)
+        liveState.setForeground(true)
+        syncUse()
+        begin(enabled = true, oneHost = true)
+        assertTrue("upgrade GET did not reach TLS stand-in", holdLock.entered.await(5, TimeUnit.SECONDS))
+
+        // Lock while the 101 answer is still held by the server; release the 101 before liveUseChanged runs.
+        liveState.setForeground(false)
+        syncUse()
+        holdLock.release.countDown()
+
+        // The late 101 must be rejected before becoming an open line: server sees close, core sees 0 upgrades, 0 retries.
+        val firstEvent = next()
+        if (firstEvent == "opened") assertEquals("closed", next())
+        else assertEquals("closed", firstEvent)
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertEquals("late 101 after lock must never be reported upgraded to core", 0, upgradedToCore.get())
+        assertNull("late 101 rejection must not schedule a retry", wire.poll(2_500, TimeUnit.MILLISECONDS))
+        assertEquals("only the initial GET should have been sent", 1, backend.asked.count { it == "GET /nexus/api/live" })
+
+        // (5b) Control: same held 101 with playing = true -> the line MUST open.
+        val holdPlay = HeldHello()
+        heldUpgrade.set(holdPlay)
+        liveState.setPlaying(true)
+        syncUse()
+        driver.liveUseChanged()
+        assertTrue("playing upgrade GET did not reach TLS stand-in", holdPlay.entered.await(5, TimeUnit.SECONDS))
+        holdPlay.release.countDown()
+        assertEquals("opened", next())
+        state("ready")
+        assertEquals("playing line must report upgraded to core", 1, upgradedToCore.get())
+    }
+
+    @Test
+    fun oracle6_stalePeerPauseAfterForegroundLossNeverReopensAfterCut() {
+        manualWords = true
+        judging = true
+        val fgProbe = AtomicBoolean(true)
+        uses.set(LiveUse(foreground = false, playing = true, steering = true, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        val firstLine = awaitLineText(READY)
+        awaitLineText(word(1, 0))
+
+        // Install peer-paused host hold, then expire quiet grace so only pausedService holds the line.
+        uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
+        driver.peerPaused(firstLine, { fgProbe.get() }, { false })
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
+        driver.liveUseChanged()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+
+        // (6a) Foreground probe turns false, then socket is cut BEFORE the next 1 s poll -> NO upgrade attempted!
+        fgProbe.set(false)
+        assertTrue(socket.get()!!.close(1001, "cut right after service left foreground"))
+        assertEquals("closed", next())
+        awaitClosedText()
+        assertNull("ended peer-pause service must not attempt an upgrade", wire.poll(2_500, TimeUnit.MILLISECONDS))
+        assertEquals("no retry GET /nexus/api/live may be attempted", 1, backend.asked.count { it == "GET /nexus/api/live" })
+
+        // (6b) Control: with foreground probe still true, cutting the socket MUST reconnect.
+        fgProbe.set(true)
+        uses.set(LiveUse(foreground = false, playing = true, steering = true, quietSince = null, oneHost = true))
+        driver.liveUseChanged()
+        assertEquals("opened", next())
+        val secondLine = awaitLineText(READY)
+        awaitLineText(word(1, 0))
+
+        uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
+        driver.peerPaused(secondLine, { fgProbe.get() }, { false })
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        uses.set(uses.get().copy(quietSince = elapsed() - 65_000))
+        driver.liveUseChanged()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+
+        assertTrue(socket.get()!!.close(1001, "cut while service still foreground"))
+        assertEquals("closed", next())
+        awaitClosedText()
+        assertEquals("opened", next())
     }
 }

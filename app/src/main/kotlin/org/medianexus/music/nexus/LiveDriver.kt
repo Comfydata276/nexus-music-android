@@ -182,6 +182,14 @@ internal class LiveDriver(
         return if (oneHost) attempt.line.isOpen && canStartHostPause() else attempt.keepsSteeredPause(use())
     }
 
+    /** Full current check for whether the peer-pause record may authorize opening a line. */
+    private fun validHostPause(scope: AppScope, current: LiveUse): Boolean {
+        val pause = hostPause.get() ?: return false
+        return !pause.ending.get() && scope.sameSession(pause.scope) && sameSession(pause.scope) &&
+            !current.playing && pause.playback.serviceForeground() && !pause.playback.inCall() &&
+            hostPause.get() === pause
+    }
+
     /** The host publishes whether its own paused player can start. */
     fun canStartHostPause(): Boolean {
         val pause = hostPause.get() ?: return false
@@ -301,7 +309,10 @@ internal class LiveDriver(
         }
         val heldSteering = if (!oneHost && session != null) active?.takeIf { it.keepsSteeredPause(current) } else null
         if (oneHost) watchHostPause(heldHost) else watchSteeredPause(heldSteering)
-        val pausedService = heldHost != null || heldSteering != null
+        val open = active?.isOpen == true
+        val pausedService = if (oneHost) {
+            session != null && if (open) heldHost != null else validHostPause(session.scope, current)
+        } else heldSteering != null
         val policy = session?.let {
             val answering = if (!oneHost && current.steering && online()) active?.answerUntil(at) else null
             if (current.eligible) {
@@ -314,7 +325,7 @@ internal class LiveDriver(
                 before.until?.takeIf { end -> end > at && end != Long.MAX_VALUE && end != before.replyUntil }
             } else null
             val gate = decide(
-                current, pausedService, hasOpenLine = active?.line?.isOpen == true, at = at,
+                current, pausedService, hasOpenLine = open, at = at,
                 replyUntil = answering, sharing = sharing, refresh = refresh, retainedUntil = retained,
             )
             val until = if (gate.unlimited) Long.MAX_VALUE else gate.keepUntilMs
@@ -617,9 +628,10 @@ internal class LiveDriver(
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
         val at = now()
-        val held = if (oneHost) hostPause.get()?.scope?.sameSession(attempt.scope) == true
-            else attempt.keepsSteeredPause(current)
-        val open = attempt.line.isOpen
+        val open = attempt.isOpen
+        val held = if (oneHost) {
+            if (open) hostPause.get()?.scope?.sameSession(attempt.scope) == true else validHostPause(attempt.scope, current)
+        } else attempt.keepsSteeredPause(current)
         val gate = decide(current, held, open, at, replyUntil = if (!oneHost) attempt.answerUntil(at) else null)
         val eligible = if (open) gate.mayOpen || gate.unlimited || gate.keepUntilMs?.let { at < it } == true else gate.mayOpen
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
@@ -640,6 +652,8 @@ internal class LiveDriver(
 
     private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
         val line = LiveLine(this, clock, wireForTests)
+        @Volatile private var upgraded = false
+        val isOpen: Boolean get() = upgraded && line.isOpen
         val replies = CommandReplies()
         val pausedByPeer = AtomicReference<PausedPlayback?>(null)
 
@@ -718,6 +732,7 @@ internal class LiveDriver(
                         if (!received.isDone) {
                             val accepted = allowed(this)
                             if (accepted) {
+                                if (kind == "upgraded") upgraded = true
                                 if (kind == "text") LinkTrace.stamp("line to core")
                                 event(scoped(kind, fields))
                                 if (sample != null && active === this) heardClock(scope, sample)
