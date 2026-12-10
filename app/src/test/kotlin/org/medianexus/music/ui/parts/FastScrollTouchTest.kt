@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -30,6 +31,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 
 /**
@@ -41,6 +43,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class FastScrollTouchTest {
+    private lateinit var controller: ActivityController<ComponentActivity>
     private lateinit var view: View
     private lateinit var list: LazyListState
     private val menus = ArrayList<Int>()
@@ -48,7 +51,8 @@ class FastScrollTouchTest {
 
     @Before
     fun start() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
         activity.setContent {
             val state = rememberLazyListState().also { list = it }
             Box(Modifier.fillMaxSize()) {
@@ -66,6 +70,12 @@ class FastScrollTouchTest {
         }
         frames()
         view = (activity.findViewById<ViewGroup>(android.R.id.content)).getChildAt(0)
+    }
+
+    @After
+    fun end() {
+        if (::controller.isInitialized && !controller.get().isDestroyed) controller.pause().stop().destroy()
+        frames()
     }
 
     /** Lets Compose draw and handle what it has been given (a few frames). */

@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,11 +29,21 @@ import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, qualifiers = "w320dp-h640dp-mdpi")
 class RequestsQueueUiTest {
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun end() {
+        for (c in made) runCatching { if (!c.get().isDestroyed) c.pause().stop().destroy() }
+        made.clear()
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
     private fun roots(view: View): List<ViewRootForTest> = when {
         view is ViewRootForTest -> listOf(view)
         view is ViewGroup -> (0 until view.childCount).flatMap { roots(view.getChildAt(it)) }
@@ -42,7 +53,9 @@ class RequestsQueueUiTest {
     private fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
 
     private fun renderNodes(fontScale: Float = 1.0f, content: @Composable () -> Unit): List<SemanticsNode> {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        val activity = controller.get()
         activity.setContent {
             val base = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(base.density, fontScale)) {
