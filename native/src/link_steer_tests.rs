@@ -1709,7 +1709,7 @@ fn a_followed_hosts_row_says_the_waiting_press_not_the_old_sound() {
         // Den, so core's view has no command in flight yet; what every surface draws is `shown`.)
         assert_eq!(waiting.snapshot["shown"], json!({"playing": false, "waiting": true, "words": words}), "{}", waiting.snapshot);
         assert_eq!(host["sound_words"], words, "{host}");
-        assert_eq!(host["playing_on"]["about"], if cue { words } else { "Paused on North Arcade" }, "{host}");
+        assert_eq!(host["playing_on"]["about"], if cue { words } else { "Paused \u{b7} North Arcade \u{2014} Fable" }, "{host}");
         assert!(!host["line"].as_str().unwrap_or_default().contains("Buffering"), "{host}");
         assert_eq!(waiting.snapshot["remote_facts"]["words"], words);
         if !cue {
@@ -1841,14 +1841,14 @@ fn a_waiting_pause_on_one_song_is_never_drawn_on_the_next_one_host() {
         "device": rig.den.device.get(), "view": out.snapshot["remote"]["handle"], "action": {"transport": {"play": false}},
     }})).unwrap();
     let paused = rig.turn(250, pause, stopped(), &no_command, &|| None);
-    assert_eq!(paused.snapshot["host"]["playing_on"]["about"], "Paused on North Arcade");
+    assert_eq!(paused.snapshot["host"]["playing_on"]["about"], "Paused \u{b7} North Arcade \u{2014} Fable");
     rig.dispatch(PeerKind::State, Nonce::from_bytes([63; 16]), None, harbour_playing(&rig, 102));
     let moved = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
     // (P70 closing round: through core's host entry the Pause first looks at Den, so B can come
     // before it is sent; core then never sends it onto B. Either way B is drawn as reported.)
     let snapshot = &moved.snapshot;
     assert_eq!(snapshot["remote_preview"]["title"], "Harbour Road", "{snapshot}");
-    assert_eq!(snapshot["host"]["playing_on"]["about"], "Playing Harbour Road", "{snapshot}");
+    assert_eq!(snapshot["host"]["playing_on"]["about"], "Harbour Road \u{2014} Fable", "{snapshot}");
     assert_eq!(snapshot["shown"]["playing"], true, "{snapshot}");
     assert_eq!(snapshot["shown"]["words"], "", "{snapshot}");
     assert_eq!(paused.snapshot["shown"], json!({"playing": false, "waiting": true, "words": ""}), "{}", paused.snapshot);

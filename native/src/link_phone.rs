@@ -2184,7 +2184,7 @@ impl Phone {
         self.quiet_in_car();
         self.drain_press_outcomes();
         let brief = turn.player.brief();
-        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words, waiting_about.as_deref()));
+        let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words, waiting));
         // P71: the follower card, decided once a turn from core's view and the app's facts.
         let card = follow.filter(|_| self.host.is_some()).map(|follow| {
             use follow_hold::{Host, Line};
@@ -2550,7 +2550,7 @@ impl Phone {
     }
 
     fn host_snapshot(&mut self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool, brief: &Brief, sound_words: &str,
-        waiting_about: Option<&str>) -> Value {
+        waiting: PressWaiting) -> Value {
         let Some(view) = self.device.host_view(now_ms, authorized) else { return Value::Null };
         let mut wire = serde_json::to_value(&view).unwrap_or(Value::Null);
         let rows = std::iter::once(&view.playing_on).flatten().chain(&view.play_on).chain(&view.not_here);
@@ -2565,12 +2565,27 @@ impl Phone {
                 row["kind"] = serde_json::to_value(kind).unwrap_or(Value::Null);
             }
         };
+        let summary = self.shown_summary.clone().or_else(|| self.device.host_summary(now_ms, authorized));
+        let reported = summary.as_ref().map(|brief| (brief.playing, (brief.title.as_str(), brief.artist.as_str())))
+            .or_else(|| self.preview.as_ref().filter(|p| view.playing_on.as_ref().is_some_and(|r| r.peer == p.peer)).and_then(|p| {
+                Some((true, (p.song.get("title").and_then(Value::as_str)?, p.song.get("artist").and_then(Value::as_str).unwrap_or(""))))
+            }))
+            .or_else(|| view.host_player.as_ref().filter(|full| !full.stale).map(|full| (
+                full.confirmed_playing,
+                full.player.full.now.as_ref().map_or(("", ""), |song| (song.title.as_str(), song.artist.as_str())),
+            )));
+        let (playing, song) = reported.map_or((false, None), |(playing, song)| (waiting.playing.unwrap_or(playing), Some(song)));
+        let press_waiting = view.press_waiting.show_words || waiting.show_words;
         if let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
             mark(row);
+            row["about"] = host_row_about(true, view.dim, press_waiting, playing, song).into();
         }
         for key in ["play_on", "not_here"] {
             if let Some(rows) = wire.get_mut(key).and_then(Value::as_array_mut) {
-                rows.iter_mut().for_each(&mut mark);
+                for row in rows {
+                    mark(row);
+                    row["about"] = host_row_about(false, false, false, false, None).into();
+                }
             }
         }
         let rule = self.device.host_rule();
@@ -2587,16 +2602,9 @@ impl Phone {
         wire["sound_words"] = sound_words.into();
         if !sound_words.is_empty() && let Some(name) = view.host_name.as_deref() {
             wire["line"] = format!("{name} \u{b7} {sound_words}").into();
-            if let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
+            if !view.dim && let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
                 row["about"] = sound_words.into();
             }
-        }
-        // The one projection of a waiting press (built with the snapshot, rule C): core's row
-        // says the sound it measured, so while a press waits the host's row says the press.
-        if let Some(about) = waiting_about
-            && let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object())
-        {
-            row["about"] = about.into();
         }
         // (The held host's player goes to the screens as the remote view instead.)
         if let Some(object) = wire.as_object_mut() {
@@ -2605,11 +2613,8 @@ impl Phone {
         // This phone's own row in "Play on": a take is possible from the host shown.
         wire["this_name"] = Here::Phone.this().into();
         wire["may_take"] = rule.and_then(|rule| rule.may_take_from()).is_some().into();
-        wire["this_about"] = if brief.title.is_empty() { String::new() } else if brief.artist.is_empty() {
-            brief.title.clone()
-        } else {
-            format!("{} \u{2014} {}", brief.title, brief.artist)
-        }.into();
+        let here = matches!(view.shown, nexus_core::link::host::Shown::Here);
+        wire["this_about"] = host_row_about(here, view.dim, false, brief.playing, Some((&brief.title, &brief.artist))).into();
         let shown_host = match rule.map(|rule| rule.shown()) {
             Some(nexus_core::link::host::Shown::There { device, .. } | nexus_core::link::host::Shown::Held { device }) => Some(device),
             _ => None,
@@ -3219,6 +3224,25 @@ fn summary_names_the_full(view: &RemoteView, summary: &SteeringSummary) -> bool 
         && view.player.full.now.as_ref().is_some_and(|entry| summary.entry.as_deref().map_or_else(
             || entry.title == summary.title && entry.artist == summary.artist,
             |id| entry.id == id))
+}
+
+/// The one-host device list's second line for a row (P87, matching Windows C74): only the
+/// host carries a song line, in one format whichever device it is (`Title — Artist`, or
+/// `Paused · Title — Artist`).
+fn host_row_about(
+    is_host: bool, dimmed: bool, waiting: bool, playing: bool, song: Option<(&str, &str)>,
+) -> String {
+    if !is_host || dimmed {
+        return String::new();
+    }
+    if waiting {
+        return words::WAITING_FOR_DEVICE.into();
+    }
+    let Some((title, artist)) = song.filter(|(title, _)| !title.is_empty()) else {
+        return String::new();
+    };
+    let track = if artist.is_empty() { title.to_owned() } else { format!("{title} \u{2014} {artist}") };
+    if playing { track } else { format!("Paused \u{b7} {track}") }
 }
 
 /// When the bridge is to be woken next (P44): the app's own times while still ahead (a passed
@@ -5148,7 +5172,7 @@ mod tests {
             phone.quiet_in_car();
             assert_eq!(host_actions(&phone.device, false, false), [[0; INPUTS.len()]; ORIGINS.len()]);
             assert_eq!(host_actions(&phone.device, true, false)[0][0], 0, "nothing disabled in the car");
-            let view = phone.host_snapshot(300, &|_, _| true, &brief, "", None);
+            let view = phone.host_snapshot(300, &|_, _| true, &brief, "", PressWaiting::default());
             assert_eq!(view["shown"], "nobody");
             assert_eq!(view["line"], "");
             assert_eq!(view["dim"], false);
@@ -5218,7 +5242,7 @@ mod tests {
             let mut phone = phone();
             phone.place_kinds = Some((LINE, [(DeviceId::new(2).unwrap(), DeviceKind::Pc)].into_iter().collect()));
             phone.device.host_heard(word(1, Some((2, 77)), 0), 100);
-            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() }, "", None);
+            let view = phone.host_snapshot(200, &|_, _| true, &Brief { playing: false, title: "North Arcade".into(), artist: "Pine Atlas".into() }, "", PressWaiting::default());
             assert_eq!(view["host_name"], "Den");
             assert_eq!(view["line"], words::playing_on("Den"));
             let row = &view["playing_on"];
@@ -5228,7 +5252,7 @@ mod tests {
             assert_eq!(view["act"], Value::Null);
             assert_eq!(view["host_kind"], "pc");
             assert_eq!(view["this_name"], "This phone");
-            assert_eq!(view["this_about"], "North Arcade \u{2014} Pine Atlas");
+            assert_eq!(view["this_about"], "");
             assert_eq!(view["may_take"], true);
         }
 
@@ -5412,6 +5436,253 @@ mod tests {
             assert!(playlist_sends(&run_turn(&mut phone, 8_050, Event::Ingress)).is_empty());
             assert!(playlist_sends(&run_turn(&mut phone, 9_500, Event::Tick)).is_empty());
 
+            test_close_machine(machine);
+        }
+
+        #[test]
+        fn p87_host_row_about_table() {
+            let cases: &[(&str, bool, bool, bool, bool, Option<(&str, &str)>, &str)] = &[
+                ("host playing, title + artist", true, false, false, true, Some(("North Arcade", "Pine Atlas")), "North Arcade \u{2014} Pine Atlas"),
+                ("host playing, title only", true, false, false, true, Some(("North Arcade", "")), "North Arcade"),
+                ("host paused, title + artist", true, false, false, false, Some(("North Arcade", "Pine Atlas")), "Paused \u{b7} North Arcade \u{2014} Pine Atlas"),
+                ("host paused, title only", true, false, false, false, Some(("North Arcade", "")), "Paused \u{b7} North Arcade"),
+                ("host known, song not yet known (None)", true, false, false, false, None, ""),
+                ("host known, empty title", true, false, false, true, Some(("", "Pine Atlas")), ""),
+                ("host held/dimmed", true, true, false, true, Some(("North Arcade", "Pine Atlas")), ""),
+                ("host waiting on press", true, false, true, true, Some(("North Arcade", "Pine Atlas")), words::WAITING_FOR_DEVICE),
+                ("host dimmed overrides waiting", true, true, true, true, Some(("North Arcade", "Pine Atlas")), ""),
+                ("non-host playing", false, false, false, true, Some(("North Arcade", "Pine Atlas")), ""),
+                ("non-host paused", false, false, false, false, Some(("North Arcade", "Pine Atlas")), ""),
+                ("non-host waiting", false, false, true, false, Some(("North Arcade", "Pine Atlas")), ""),
+            ];
+            for &(label, is_host, dimmed, waiting, playing, song, want) in cases {
+                assert_eq!(host_row_about(is_host, dimmed, waiting, playing, song), want, "{label}");
+            }
+        }
+
+        #[test]
+        fn p87_one_host_sheet_rows_across_all_states() {
+            use crate::client::{test_close_machine, test_dispatch, test_link_machine, test_push_ingress};
+            use nexus_core::link::message::{At, Entry, Full, LiveState};
+            use nexus_core::nexus::line::{FromPeer, Payload, PeerKind, ServerFrame};
+
+            let machine = test_link_machine(Some(0x8701));
+            let mut phone = Phone::new(Some(0x8701));
+            let line = LineId { account_generation: 1, line_generation: 1 };
+            let den_place = PlaceId::from_bytes([2; 16]);
+            let den_dev = DeviceId::new(2).unwrap();
+            let pocket_place = PlaceId::from_bytes([3; 16]);
+            let pocket_dev = DeviceId::new(3).unwrap();
+            let den_peer = LivePeer { line, place: den_place, device: den_dev };
+            let pocket_peer = LivePeer { line, place: pocket_place, device: pocket_dev };
+            let ready_body = json!({"ready": {
+                "place": "01010101010101010101010101010101",
+                "places": [
+                    {"place": "01010101010101010101010101010101", "device": 1, "name": "Phone", "kind": "phone", "speaks": [1, 1]},
+                    {"place": "02020202020202020202020202020202", "device": 2, "name": "Den", "kind": "pc", "speaks": [1, 1]},
+                    {"place": "03030303030303030303030303030303", "device": 3, "name": "Pocket", "kind": "phone", "speaks": [1, 1]},
+                    {"place": "04040404040404040404040404040404", "device": 4, "name": "Study", "kind": "pc", "speaks": [1, 1]}
+                ],
+                "revisions": {"record": 0, "queue": 0, "recent": 0}
+            }});
+            let Ok(ServerFrame::Ready(ready)) = ServerFrame::read(ready_body.to_string().as_bytes()) else { panic!("ready") };
+            test_push_ingress(machine, Ingress::Ready { line, ready });
+            let local_player = |playing: bool, title: &str, artist: &str| {
+                let mut p = PlayerState { account: Some(1), playing, queue_number: 1, sounding_queue: playing.then_some(1), ..PlayerState::default() };
+                if !title.is_empty() {
+                    p.full.now = Some(Entry {
+                        id: "local-1".into(), title: title.into(), artist: artist.into(),
+                        album: String::new(), duration: 180, queued: false,
+                    });
+                }
+                p
+            };
+            let run_turn = |phone: &mut Phone, now_ms: u64, event: Event, player: PlayerState| {
+                let nonces = (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect();
+                let input = Input {
+                    machine, now_ms, event, player, nonces, choices: Vec::new(), car: None,
+                    line_status: None, forget_host: false, events: Vec::new(), follow: None,
+                };
+                phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
+            };
+            let send_brief = |peer: LivePeer, gen_n: u64, playing: bool, title: &str, artist: &str, with_full: bool| {
+                let blank = br#"{"speaks":3,"at":[0,0],"queue_number":0,"can_set_volume":true,"busy":false,"playing":false,"title":"","artist":"","steering":""}"#;
+                let mut st = LiveState::read(&Payload::read(blank).unwrap()).unwrap();
+                st.speaks = 3;
+                st.against = Against { at: At { generation: gen_n, minute: 1 }, queue_number: gen_n };
+                st.playing = playing;
+                st.title = title.into();
+                st.artist = artist.into();
+                st.full = with_full.then(|| Full {
+                    now: (!title.is_empty()).then(|| Entry {
+                        id: format!("s-{gen_n}"), title: title.into(), artist: artist.into(),
+                        album: String::new(), duration: 200, queued: false,
+                    }),
+                    position: 10.0, queue: Vec::new(), more: 0, context: String::new(),
+                    shuffle: false, repeat: 0, volume: 0.8,
+                });
+                let frame = FromPeer {
+                    from: peer.place, device: peer.device, nonce: Nonce::from_bytes([(gen_n as u8).wrapping_add(10); 16]),
+                    kind: PeerKind::State, number: None, payload: st.payload().unwrap(),
+                };
+                test_dispatch(machine, peer, &frame);
+            };
+            let row_abouts = |host: &Value, key: &str| -> Vec<(String, String)> {
+                let mut rows: Vec<_> = host[key].as_array().cloned().unwrap_or_default().into_iter().map(|r| {
+                    (r["name"].as_str().unwrap_or("").to_owned(), r["about"].as_str().unwrap_or("").to_owned())
+                }).collect();
+                rows.sort();
+                rows
+            };
+            let host_word = |n: u64, dev: Option<(u64, u64)>| Heard::Word {
+                line,
+                word: line::Word {
+                    n,
+                    device: dev.map(|(d, _)| DeviceId::new(d).unwrap()),
+                    act: dev.map(|(_, a)| Act::new(a).unwrap()),
+                    away: false,
+                    car: false,
+                    seen: 0,
+                },
+            };
+
+            // Bring peers up: Den reports paused song ("Paused on Glass Harbour" in core), Pocket empty.
+            run_turn(&mut phone, 1_000, Event::Ingress, local_player(false, "", ""));
+            send_brief(den_peer, 1, false, "Glass Harbour", "Juniper Static", false);
+            run_turn(&mut phone, 1_050, Event::Ingress, local_player(false, "", ""));
+            send_brief(pocket_peer, 1, false, "", "", false);
+            let out = run_turn(&mut phone, 1_100, Event::Ingress, local_player(false, "Old Local", "Old Artist"));
+
+            // 1. Nobody holds music: all play_on, not_here and this_about must be bare.
+            let host = &out.snapshot["host"];
+            assert_eq!(host["shown"], "nobody");
+            assert_eq!(host["this_about"], "", "nobody host: this_about bare");
+            assert!(row_abouts(host, "play_on").iter().all(|(_, a)| a.is_empty()), "nobody host: play_on bare");
+            assert!(row_abouts(host, "not_here").iter().all(|(_, a)| a.is_empty()), "nobody host: not_here bare");
+            // With Den and Pocket both authorized and Study unauthorized: play_on and not_here both bare.
+            let direct = phone.host_snapshot(1_150, &|peer, _| peer.device != DeviceId::new(4).unwrap(),
+                &Brief { playing: false, title: "Old Local".into(), artist: "Old Artist".into() }, "", PressWaiting::default());
+            assert_eq!(direct["this_about"], "");
+            assert_eq!(row_abouts(&direct, "play_on"), vec![("Den".into(), "".into()), ("Pocket".into(), "".into())]);
+            assert_eq!(row_abouts(&direct, "not_here"), vec![("Study".into(), "".into())]);
+
+            // 2. Phone is host (Shown::Here): playing / paused / no artist / no song; peers bare.
+            let mut gen_word = 1u64;
+            phone.device.host_heard(host_word(gen_word, Some((1, 11))), 1_200);
+            for (i, &(label, playing, title, artist, want)) in [
+                ("phone host playing + artist", true, "Copper One", "Slow Signal", "Copper One \u{2014} Slow Signal"),
+                ("phone host playing, no artist", true, "Copper One", "", "Copper One"),
+                ("phone host paused + artist", false, "Copper One", "Slow Signal", "Paused \u{b7} Copper One \u{2014} Slow Signal"),
+                ("phone host paused, no artist", false, "Copper One", "", "Paused \u{b7} Copper One"),
+                ("phone host no song", false, "", "", ""),
+            ].iter().enumerate() {
+                let out = run_turn(&mut phone, 1_300 + i as u64 * 10, Event::Tick, local_player(playing, title, artist));
+                let host = &out.snapshot["host"];
+                assert_eq!(host["this_about"], want, "{label}");
+                assert!(row_abouts(host, "play_on").iter().all(|(_, a)| a.is_empty()), "{label}: play_on bare");
+                assert!(row_abouts(host, "not_here").iter().all(|(_, a)| a.is_empty()), "{label}: not_here bare");
+            }
+
+            // 3. Remote PC (Den) and remote Phone (Pocket) as host: Brief and Full, playing and paused,
+            //    with and without artist; phone's own local paused song must NOT appear in this_about.
+            for &(host_dev, host_peer) in [(2u64, den_peer), (3u64, pocket_peer)].iter() {
+                gen_word += 1;
+                phone.device.host_heard(host_word(gen_word, Some((host_dev, 20 + host_dev))), 2_000 + host_dev * 500);
+                for (i, &(label, with_full, playing, title, artist, want)) in [
+                    ("host playing (brief, artist)", false, true, "North Arcade", "Pine Atlas", "North Arcade \u{2014} Pine Atlas"),
+                    ("host playing (brief, no artist)", false, true, "North Arcade", "", "North Arcade"),
+                    ("host paused (brief, artist)", false, false, "North Arcade", "Pine Atlas", "Paused \u{b7} North Arcade \u{2014} Pine Atlas"),
+                    ("host paused (brief, no artist)", false, false, "North Arcade", "", "Paused \u{b7} North Arcade"),
+                    ("host playing (full, artist)", true, true, "Harbour Lights", "Sea Glass", "Harbour Lights \u{2014} Sea Glass"),
+                    ("host paused (full, artist)", true, false, "Harbour Lights", "Sea Glass", "Paused \u{b7} Harbour Lights \u{2014} Sea Glass"),
+                    ("host empty title", false, false, "", "", ""),
+                ].iter().enumerate() {
+                    send_brief(host_peer, 10 + host_dev * 10 + i as u64, playing, title, artist, with_full);
+                    let out = run_turn(&mut phone, 2_100 + host_dev * 500 + i as u64 * 10, Event::Ingress, local_player(false, "Old Local", "Old Artist"));
+                    let host = &out.snapshot["host"];
+                    assert_eq!(host["playing_on"]["about"], want, "dev {host_dev} {label}");
+                    assert_eq!(host["this_about"], "", "dev {host_dev} {label}: non-host phone bare");
+                    assert!(row_abouts(host, "play_on").iter().all(|(_, a)| a.is_empty()), "dev {host_dev} {label}: play_on bare");
+                    assert!(row_abouts(host, "not_here").iter().all(|(_, a)| a.is_empty()), "dev {host_dev} {label}: not_here bare");
+                }
+            }
+
+            // 4. Device that held music a moment ago (Den -> Phone): Den keeps its paused song on the
+            //    wire, moves into play_on, and must immediately lose its song line.
+            gen_word += 1;
+            phone.device.host_heard(host_word(gen_word, Some((2, 40))), 5_000);
+            send_brief(den_peer, 90, true, "Glass Harbour", "Juniper Static", true);
+            run_turn(&mut phone, 5_050, Event::Ingress, local_player(false, "Old Local", "Old Artist"));
+            gen_word += 1;
+            phone.device.host_heard(host_word(gen_word, Some((1, 41))), 5_100);
+            send_brief(den_peer, 91, false, "Glass Harbour", "Juniper Static", false);
+            let taken = run_turn(&mut phone, 5_150, Event::Ingress, local_player(true, "Copper One", "Slow Signal"));
+            assert_eq!(taken.snapshot["host"]["this_about"], "Copper One \u{2014} Slow Signal");
+            assert_eq!(row_abouts(&taken.snapshot["host"], "play_on"), vec![("Den".into(), "".into())]);
+
+            // 5. Waiting for the device cue on host row stays intact, and dimmed host clears about.
+            gen_word += 1;
+            phone.device.host_heard(host_word(gen_word, Some((2, 50))), 5_200);
+            send_brief(den_peer, 95, true, "North Arcade", "Pine Atlas", true);
+            run_turn(&mut phone, 5_250, Event::Ingress, local_player(false, "", ""));
+            let cue = phone.host_snapshot(5_300, &|_, _| true,
+                &Brief { playing: false, title: String::new(), artist: String::new() }, "",
+                PressWaiting { pending: true, playing: None, show_words: true });
+            assert_eq!(cue["playing_on"]["about"], words::WAITING_FOR_DEVICE);
+            // Host marked away on the judge's word: dim = true while playing_on row is still present -> about = "".
+            gen_word += 1;
+            phone.device.host_heard(Heard::Word {
+                line,
+                word: line::Word {
+                    n: gen_word, device: Some(den_dev), act: Some(Act::new(50).unwrap()),
+                    away: true, car: false, seen: 0,
+                },
+            }, 5_350);
+            let away_held = run_turn(&mut phone, 5_400, Event::Tick, local_player(false, "", ""));
+            assert_eq!(away_held.snapshot["host"]["dim"], true);
+            assert!(away_held.snapshot["host"]["playing_on"].is_object());
+            assert_eq!(away_held.snapshot["host"]["playing_on"]["about"], "", "dimmed host row bare");
+            // Line cancel: dim = true and playing_on is null.
+            test_push_ingress(machine, Ingress::Cancel { line });
+            let held = run_turn(&mut phone, 5_500, Event::Ingress, local_player(false, "", ""));
+            assert_eq!(held.snapshot["host"]["dim"], true);
+            assert!(held.snapshot["host"]["playing_on"].is_null());
+
+            // 6. Steer mode (one-host OFF) is untouched: peer row still carries core's "Paused on ...".
+            let steer_machine = test_link_machine(None);
+            let mut steer_phone = Phone::new(None);
+            let Ok(ServerFrame::Ready(ready2)) = ServerFrame::read(ready_body.to_string().as_bytes()) else { panic!("ready") };
+            test_push_ingress(steer_machine, Ingress::Ready { line, ready: ready2 });
+            let steer_turn = |phone: &mut Phone, now_ms: u64| phone.turn_with_reply_read(Input {
+                machine: steer_machine, now_ms, event: Event::Ingress,
+                player: local_player(false, "", ""),
+                nonces: (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect(),
+                choices: Vec::new(), car: None, line_status: None, forget_host: false,
+                events: Vec::new(), follow: None,
+            }, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {});
+            steer_turn(&mut steer_phone, 1_000);
+            let blank = br#"{"speaks":2,"at":[1,1],"queue_number":1,"can_set_volume":true,"busy":false,"playing":false,"title":"North Arcade","artist":"Pine Atlas","steering":""}"#;
+            let st = LiveState::read(&Payload::read(blank).unwrap()).unwrap();
+            test_dispatch(steer_machine, den_peer, &FromPeer {
+                from: den_place, device: den_dev, nonce: Nonce::from_bytes([88; 16]),
+                kind: PeerKind::State, number: None, payload: st.payload().unwrap(),
+            });
+            let asked = steer_turn(&mut steer_phone, 1_050);
+            let (look_nonce, look_number) = asked.effects.iter().find_map(|e| {
+                let frame = e.get("send")?.get("frame")?.as_str()?;
+                let ClientFrame::Peer(peer) = ClientFrame::read(frame.as_bytes()).ok()? else { return None };
+                (peer.to == den_place).then_some((peer.nonce, peer.number))
+            }).expect("steer look sent to Den");
+            test_dispatch(steer_machine, den_peer, &FromPeer {
+                from: den_place, device: den_dev, nonce: look_nonce,
+                kind: PeerKind::Answer, number: look_number, payload: st.payload().unwrap(),
+            });
+            let steer_out = steer_turn(&mut steer_phone, 1_100);
+            let den_steer = steer_out.snapshot["rows"].as_array().unwrap().iter()
+                .find(|r| r["row"]["name"] == "Den").expect("Den in steer rows");
+            assert_eq!(den_steer["row"]["about"], "Paused on North Arcade");
+
+            test_close_machine(steer_machine);
             test_close_machine(machine);
         }
     }
