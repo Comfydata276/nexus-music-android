@@ -81,7 +81,7 @@ class KeepingUp(
             var wasOffline = offline.value
             combine(song, front, offline) { _, _, off -> off }.collect { off ->
                 // Offline mode switched on: no answer to a look asked before now is taken.
-                if (off && !wasOffline) synchronized(hintLock) { ask(Core.OwnIn(own = own, call = "offline", offline = true)) }
+                if (off && !wasOffline) synchronized(hintLock) { if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true)) }
                 wasOffline = off
                 wake.trySend(Unit)
                 hintWake.trySend(Unit)
