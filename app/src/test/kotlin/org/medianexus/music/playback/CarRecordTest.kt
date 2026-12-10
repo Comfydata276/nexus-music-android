@@ -378,4 +378,36 @@ class CarRecordTest {
         assertFalse(said, said.contains("al-made-up"))
         assertTrue(said, said.all { it.isLetterOrDigit() || it in " \n.,:;()'+-" })
     }
+
+    @Test
+    fun legacyTransportRemovalNamesRemainingConnectionsUntilLastDisconnects() {
+        val log = log()
+        val pkg = "com.google.android.projection.gearhead"
+        log.car(true)
+        // Browser connects, then legacy transport controller connects (count = 2).
+        log.client(pkg, "let in", car = true, refused = false)
+        log.client(pkg, "let in", car = true, refused = false)
+        pass(300_000)
+        // Legacy transport controller removed while browser connection still remains (count = 1).
+        log.clientGone(pkg, car = true, legacyTransport = true)
+        val mid = text(log)
+        assertTrue(mid, mid.contains("$pkg legacy transport controller removed (1 still connected)"))
+        assertFalse(mid, mid.contains("$pkg disconnected"))
+        // Last connection gone (count = 0): real disconnect.
+        pass(60_000)
+        log.clientGone(pkg, car = true)
+        val end = text(log)
+        assertTrue(end, end.contains("$pkg disconnected"))
+        assertTrue(end, end.all { it.isLetterOrDigit() || it in " \n.,:;()'+-" })
+
+        // Transport-only connection reaching count 0 still logs a real disconnect.
+        val solo = CarLog(File(folder.root, "car-record-solo.json"), wall = { wall }, since = { since }, awake = { awake }, run = { it.run() }, every = { _, _ -> null })
+        solo.car(true)
+        solo.client(pkg, "let in", car = true, refused = false)
+        pass(300_000)
+        solo.clientGone(pkg, car = true, legacyTransport = true)
+        val soloText = text(solo)
+        assertTrue(soloText, soloText.contains("$pkg disconnected"))
+        assertFalse(soloText, soloText.contains("still connected"))
+    }
 }

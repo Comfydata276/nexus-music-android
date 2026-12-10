@@ -62,7 +62,7 @@ internal class CarLog(
     fun processBegan(startedSince: Long) = change { processBegan(startedSince) }
     fun cause(by: String) = change { cause(by) }
     fun client(pkg: String, outcome: String, car: Boolean, refused: Boolean) = change { client(pkg, outcome, car, refused) }
-    fun clientGone(pkg: String, car: Boolean) = change { clientGone(pkg, car) }
+    fun clientGone(pkg: String, car: Boolean, legacyTransport: Boolean = false) = change { clientGone(pkg, car, legacyTransport) }
     fun root(pkg: String, car: Boolean) = change { root(pkg, car) }
     fun folder(pkg: String, kind: String, ms: Long, items: Int?, error: String?, car: Boolean, gaveUp: Boolean = false, waits: (() -> String?)? = null) =
         change { folder(pkg, kind, ms, items, error, car, gaveUp, waits?.invoke()) }
