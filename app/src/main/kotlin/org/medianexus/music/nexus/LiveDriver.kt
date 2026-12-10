@@ -290,6 +290,7 @@ internal class LiveDriver(
     ) {
         origin = address
         val current = use()
+        val applying = oneHost && applyingPeer.get() > 0
         val comingForward = current.foreground && !wasForeground
         wasForeground = current.foreground
         val before = configured
@@ -322,6 +323,7 @@ internal class LiveDriver(
             val gate = decide(
                 current, pausedService, hasOpenLine = open, at = at,
                 replyUntil = answering, sharing = sharing, refresh = refresh, retainedUntil = retained,
+                applying = applying,
             )
             // One-host mode has no quiet grace: when an open line loses eligibility, send "leaving" at once.
             val until = when {
@@ -621,8 +623,9 @@ internal class LiveDriver(
     private fun decide(
         current: LiveUse, pausedService: Boolean, hasOpenLine: Boolean, at: Long,
         replyUntil: Long? = null, sharing: Boolean = false, refresh: Boolean = false, retainedUntil: Long? = null,
+        applying: Boolean = false,
     ): Core.LiveGateDecision = Core.nexusLiveGate(Core.LiveGateInput(
-        foreground = current.foreground, playing = current.playing || (oneHost && applyingPeer.get() > 0), holding = current.holding,
+        foreground = current.foreground, playing = current.playing || applying, holding = current.holding,
         pausedService = pausedService, oneHost = oneHost, stayAway = stayAway, hasOpenLine = hasOpenLine,
         atMs = at, leaveByMs = leaveBy, replyUntilMs = replyUntil,
         sharing = sharing, refresh = refresh, retainedUntilMs = retainedUntil,
@@ -630,12 +633,13 @@ internal class LiveDriver(
 
     private fun allowed(attempt: Attempt): Boolean {
         val current = use()
+        val applying = oneHost && applyingPeer.get() > 0
         val at = now()
         val open = attempt.isOpen
         val held = if (oneHost) {
             if (open) hostPause.get()?.scope?.sameSession(attempt.scope) == true else validHostPause(attempt.scope, current)
         } else attempt.keepsSteeredPause(current)
-        val gate = decide(current, held, open, at, replyUntil = if (!oneHost) attempt.answerUntil(at) else null)
+        val gate = decide(current, held, open, at, replyUntil = if (!oneHost) attempt.answerUntil(at) else null, applying = applying)
         // An already-open one-host line whose leave has not started yet (`!stayAway`) is closed by
         // `configure()` writing "leaving", never cancelled silently by a reader/writer racing `liveUseChanged()`.
         val eligible = if (open) {

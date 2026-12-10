@@ -3,6 +3,7 @@ package org.medianexus.music.nexus
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.cancel
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -289,5 +290,149 @@ class P90NoGraceOracleTest : LiveDriverRig(warp = 1) {
         state("away")
         assertNull("no retry may be armed after leaving", wire.poll(2_500, TimeUnit.MILLISECONDS))
         assertEquals(1, backend.asked.count { it == "GET /nexus/api/live" })
+    }
+
+    @Test
+    fun oracle9_peerPauseRealOrderAndConcurrentConfigureNeverLeaves() {
+        judging = true
+        val fgProbe = AtomicBoolean(true)
+        uses.set(LiveUse(foreground = false, playing = true, steering = false, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        state("ready")
+        val firstLine = checkNotNull(writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS)).getValue("line").jsonObject
+
+        // (a) Real production order inside withSteeredReply: playing goes false FIRST,
+        // configure() runs between playing=false and peerPaused(), then peerPaused() runs.
+        driver.withSteeredReply(firstLine) {
+            uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
+            driver.liveUseChanged()
+            driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+            driver.peerPaused(firstLine, { fgProbe.get() }, { false })
+            1
+        }
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertNull("real-order peer pause must not leave", wire.poll(1_000, TimeUnit.MILLISECONDS))
+        assertEquals(1, sockets.get())
+
+        // (b) Concurrent straddle stress (Finding 1): race configure() against withSteeredReply's
+        // peerPaused() -> applyingPeer.decrementAndGet() boundary without flooding worker.
+        val stop = AtomicBoolean(false)
+        val workerDriver = Executors.newSingleThreadExecutor()
+        try {
+            val hammer = workerDriver.submit {
+                while (!stop.get()) {
+                    driver.liveUseChanged()
+                    driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+                }
+            }
+            repeat(150) {
+                uses.set(LiveUse(foreground = false, playing = true, steering = false, oneHost = true))
+                driver.forgetSteeredPause()
+                driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+                driver.withSteeredReply(firstLine) {
+                    uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
+                    driver.peerPaused(firstLine, { fgProbe.get() }, { false })
+                    1
+                }
+            }
+            stop.set(true)
+            hammer.get(5, TimeUnit.SECONDS)
+        } finally {
+            stop.set(true)
+            workerDriver.shutdownNow()
+        }
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        assertNull("concurrent configure during peer pause must never trigger a leave", wire.poll(1_500, TimeUnit.MILLISECONDS))
+        assertEquals("line must stay open across all peer pauses", 1, sockets.get())
+    }
+
+    @Test
+    fun oracle10_oneHostReadyTriggersOneCatchUpAllHintAndSteerUnchanged() {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        try {
+            val oneHostLikes = mutableListOf<Pair<List<String>?, Boolean>>()
+            val oneHostLists = mutableListOf<Pair<List<String>?, Boolean>>()
+            val oneHostLost = java.util.concurrent.atomic.AtomicInteger()
+            val oneHostLink = PhoneLink(
+                scope, { true }, {}, { emptyMap() }, clock = ::elapsed, oneHost = true,
+                onLikeHint = { ids, all -> oneHostLikes.add(ids to all) },
+                onLikeLineLost = { oneHostLost.incrementAndGet() },
+                onPlaylistHint = { ids, all -> oneHostLists.add(ids to all) },
+            )
+            fun readyOut(gen: Long) = buildJsonObject {
+                put("line", buildJsonObject {
+                    put("effects", kotlinx.serialization.json.buildJsonArray {
+                        add(buildJsonObject {
+                            put("ready", buildJsonObject {
+                                put("line", buildJsonObject { put("account_generation", 1); put("line_generation", gen) })
+                                put("ready", buildJsonObject { put("places", kotlinx.serialization.json.buildJsonArray {}) })
+                            })
+                        })
+                    })
+                })
+            }
+            fun placesOut(gen: Long) = buildJsonObject {
+                put("line", buildJsonObject {
+                    put("effects", kotlinx.serialization.json.buildJsonArray {
+                        add(buildJsonObject {
+                            put("places", buildJsonObject {
+                                put("line", buildJsonObject { put("account_generation", 1); put("line_generation", gen) })
+                                put("places", kotlinx.serialization.json.buildJsonArray {})
+                            })
+                        })
+                    })
+                })
+            }
+            fun cancelOut(gen: Long) = buildJsonObject {
+                put("line", buildJsonObject {
+                    put("effects", kotlinx.serialization.json.buildJsonArray {
+                        add(buildJsonObject {
+                            put("cancel", buildJsonObject {
+                                put("line", buildJsonObject { put("account_generation", 1); put("line_generation", gen) })
+                            })
+                        })
+                    })
+                })
+            }
+
+            // First open -> Ready: exactly one "all" catch-up for likes and playlists.
+            oneHostLink.ingress(readyOut(1))
+            assertEquals("first Ready must emit one like all-hint", listOf(null to true), oneHostLikes)
+            assertEquals("first Ready must emit one playlist all-hint", listOf(null to true), oneHostLists)
+
+            // Next frame on same line: NO second catch-up.
+            oneHostLink.ingress(placesOut(1))
+            assertEquals(1, oneHostLikes.size)
+            assertEquals(1, oneHostLists.size)
+
+            // Away (cancel) then back (Ready on line 2): exactly one more catch-up.
+            oneHostLink.ingress(cancelOut(1))
+            assertEquals(1, oneHostLost.get())
+            oneHostLink.ingress(readyOut(2))
+            assertEquals(2, oneHostLikes.size)
+            assertEquals(2, oneHostLists.size)
+            assertEquals(null to true, oneHostLikes.last())
+            assertEquals(null to true, oneHostLists.last())
+
+            // Next frame after reconnect: still no extra catch-up.
+            oneHostLink.ingress(placesOut(2))
+            assertEquals(2, oneHostLikes.size)
+            assertEquals(2, oneHostLists.size)
+
+            // Steer mode unchanged: Ready must NOT emit synthetic catch-up hints.
+            val steerLikes = mutableListOf<Pair<List<String>?, Boolean>>()
+            val steerLists = mutableListOf<Pair<List<String>?, Boolean>>()
+            val steerLink = PhoneLink(
+                scope, { true }, {}, { emptyMap() }, clock = ::elapsed, oneHost = false,
+                onLikeHint = { ids, all -> steerLikes.add(ids to all) },
+                onPlaylistHint = { ids, all -> steerLists.add(ids to all) },
+            )
+            steerLink.ingress(readyOut(1))
+            assertTrue("steer mode Ready must not trigger synthetic like hint", steerLikes.isEmpty())
+            assertTrue("steer mode Ready must not trigger synthetic playlist hint", steerLists.isEmpty())
+        } finally {
+            scope.cancel()
+        }
     }
 }

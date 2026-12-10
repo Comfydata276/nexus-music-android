@@ -167,13 +167,18 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         assertEquals("opened", next())
         sound { it["sounding"] == JsonPrimitive(false) }
 
-        // (3a) Lock + socket cut -> zero reopen.
+        // (3a) Lock -> configure (entering the 2 s leave) -> socket cut mid-leave -> zero reopen.
+        val gate = ReceiptGate()
+        receiptGate.set(gate)
         liveState.setForeground(false)
         syncUse(route = 1L)
-        assertTrue(socket.get()!!.close(1001, "cut on lock"))
         driver.liveUseChanged()
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        // Cut the socket while the 2 s leave is still in progress (receipt parked before finish_leave).
+        assertTrue(socket.get()!!.close(1001, "cut mid-leave"))
+        gate.release.countDown()
         assertEquals("closed", next())
-        assertNull("locked phone reopened after socket cut!", wire.poll(2_500, TimeUnit.MILLISECONDS))
+        assertNull("locked phone reopened after mid-leave socket cut!", wire.poll(2_500, TimeUnit.MILLISECONDS))
         assertEquals("only the initial socket should have opened", 1, sockets.get())
 
         // (3b) Unlock -> relist -> lock + route change -> closed immediately, zero reopen.
