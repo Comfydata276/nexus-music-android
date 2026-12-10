@@ -390,6 +390,8 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         assertEquals("opened", next())
         val firstLine = awaitLineText(READY)
         awaitLineText(word(1, 0))
+        assertNotNull("initial sound report receipt did not arrive", writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
         // Install peer-paused host hold, then expire quiet grace so only pausedService holds the line.
         uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
@@ -403,7 +405,9 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         fgProbe.set(false)
         assertTrue(socket.get()!!.close(1001, "cut right after service left foreground"))
         assertEquals("closed", next())
-        awaitClosedText()
+        state("away")
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
+        lineTexts.clear()
         assertNull("ended peer-pause service must not attempt an upgrade", wire.poll(2_500, TimeUnit.MILLISECONDS))
         assertEquals("no retry GET /nexus/api/live may be attempted", 1, backend.asked.count { it == "GET /nexus/api/live" })
 
@@ -414,6 +418,8 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         assertEquals("opened", next())
         val secondLine = awaitLineText(READY)
         awaitLineText(word(1, 0))
+        assertNotNull("control sound report receipt did not arrive", writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+        driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
 
         uses.set(LiveUse(foreground = false, playing = false, steering = true, quietSince = elapsed(), oneHost = true))
         driver.peerPaused(secondLine, { fgProbe.get() }, { false })
