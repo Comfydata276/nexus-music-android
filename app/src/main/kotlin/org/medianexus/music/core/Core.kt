@@ -934,9 +934,13 @@ object Core {
     data class OwnRead(val number: Long, val id: String, val liked: Boolean)
 
     @Serializable
+    internal data class OwnTicket(val key: String, val ticket: Long)
+
+    @Serializable
     internal data class OwnOut(
         val read: OwnRead? = null, val take: OwnRead? = null, val at: Long? = null, val ticket: Long? = null,
         val yes: Boolean = false, val places: List<Int> = emptyList(), val songs: List<String> = emptyList(),
+        val tickets: List<OwnTicket> = emptyList(),
     )
 
     /** An account's `BarHeart` and `Lists` begin, under the number handed back. */

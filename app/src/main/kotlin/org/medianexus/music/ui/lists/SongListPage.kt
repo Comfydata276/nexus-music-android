@@ -378,11 +378,11 @@ fun SongListPage(
 @Composable
 fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListView, dated: Long = 0, dates: (List<Song>) -> LongArray): org.medianexus.music.library.Shown<List<Song>>? {
     if (songs == null) return null
-    if (view.isDefault) return remember(songs, view) { org.medianexus.music.library.Shown(songs, view, IntArray(songs.size) { it }) }
+    if (view.isDefault) return remember(songs, view) { org.medianexus.music.library.Shown(songs, view, IntArray(songs.size) { it }) }.let { if (it.list === songs) it else org.medianexus.music.library.Shown(songs, it.view, it.order, it.added) }
     // (Ordered where every list is: ListOrder, which the car uses too.)
     val work = { cancelled: () -> Boolean -> org.medianexus.music.library.ListOrder.shown(songs, view, dates, cancelled) }
     // (`dated`: which reading of the dates this arrangement is for. See ListView.datesKey.)
-    if (songs.size <= ARRANGED_AT_ONCE) return remember(songs, view, dated) { work { false } }
+    if (songs.size <= ARRANGED_AT_ONCE) return remember(songs, view, dated) { work { false } }.let { if (it.list === songs) it else org.medianexus.music.library.Shown(songs, it.view, it.order, it.added) }
     val arranged by androidx.compose.runtime.produceState<org.medianexus.music.library.Shown<List<Song>>?>(null, songs, view, dated) {
         value = value?.takeIf { it.list === songs }
         // Stopped part-way when another keystroke or order replaces it.
@@ -391,7 +391,7 @@ fun rememberShown(songs: List<Song>?, view: org.medianexus.music.library.ListVie
             work { job?.isActive == false }
         }
     }
-    return arranged?.takeIf { it.list === songs }
+    return arranged?.let { if (it.list === songs) it else if (it.list == songs) org.medianexus.music.library.Shown(songs, it.view, it.order, it.added) else null }
 }
 
 /**

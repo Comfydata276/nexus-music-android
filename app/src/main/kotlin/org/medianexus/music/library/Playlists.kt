@@ -124,6 +124,10 @@ class Playlists(
     /** The person's changes for the yearly recap: pressed as the change is made, recorded only
      *  once the server has said yes (never a refusal, never an answer nobody knows). */
     private val recap: org.medianexus.music.nexus.ActionRecorder = org.medianexus.music.nexus.ActionRecorder.NONE,
+    /** P85: called only after the music server confirms a playlist write (null -> bulk All). */
+    private val onSettled: (String?) -> Unit = {},
+    /** P85: fences hint reads on keys while an own edit is on its way. */
+    private val onEditing: (List<String>, Boolean) -> Unit = { _, _ -> },
 ) {
     /** Why a change can't be made now. */
     enum class Unavailable {
@@ -271,6 +275,11 @@ class Playlists(
         if (change !is Change.Create && (drawn == null || !canEdit(drawn))) return Unavailable.NOT_YOURS
         if (byPosition(change) && drawn?.hidesSongs == true) return Unavailable.MISSING_SONGS
         val flight = Flight(drawn, change, undo, recap.press())
+        val fenceKeys = when (change) {
+            is Change.Create -> listOf("playlists")
+            is Change.Rename, Change.Delete -> listOf("playlist:$id", "playlists")
+            is Change.Append, is Change.Remove, is Change.Order -> listOf("playlist:$id")
+        }
         synchronized(lock) {
             if (id in flights) return Unavailable.BUSY
             flights = flights + (id to flight)
@@ -278,6 +287,7 @@ class Playlists(
             // An Undo is for the last change only: a new one, or the Undo itself, uses it up.
             if (lastUndo.value?.playlist == id) lastUndo.value = null
         }
+        onEditing(fenceKeys, true)
         scope.launch {
             val refusal = try {
                 send(id, flight)
@@ -287,6 +297,7 @@ class Playlists(
             } catch (e: Failed) {
                 e.refusal
             } finally {
+                onEditing(fenceKeys, false)
                 synchronized(lock) {
                     flights = flights - id
                     busyNow.value = flights.keys
@@ -357,6 +368,11 @@ class Playlists(
                 is Change.Order -> server.replacePlaylist(id, change.songs.map { it.id })
             }
             writing = false
+            when (change) {
+                is Change.Create -> onSettled(madeId.ifEmpty { null })
+                is Change.Append -> if (appended.isNotEmpty()) onSettled(id)
+                is Change.Rename, Change.Delete, is Change.Remove, is Change.Order -> onSettled(id)
+            }
             done(id, now, change, appended, madeId, flight.undo).takeIf { it.isNotEmpty() }?.let { recap.record(flight.press, it) }
             // Yes: the page is what was sent, at once (an add's, as read again).
             when (change) {

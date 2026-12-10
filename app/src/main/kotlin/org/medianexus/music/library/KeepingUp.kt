@@ -47,6 +47,10 @@ class KeepingUp(
     private val likedSpec: PageSpec<*>? = null,
     /** Bounded worker pool for hint-started reads so playback/steering workers stay free (P5). */
     private val hintIo: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
+    /** P85: playlists list and single-playlist page specs, plus playing playlist route key. */
+    private val playlistsSpec: (() -> PageSpec<*>)? = null,
+    private val playlistSpec: ((String) -> PageSpec<*>)? = null,
+    private val playingPlaylist: () -> String? = { null },
 ) {
     private val own = Core.ownOpen()
     @Volatile private var closed = false
@@ -130,6 +134,23 @@ class KeepingUp(
         hintWake.trySend(Unit)
     }
 
+    fun playlistChanging(keys: List<String>, active: Boolean) {
+        if (over || keys.isEmpty()) return
+        val call = if (active) "list_changing" else "list_changed"
+        synchronized(hintLock) { for (k in keys) ask(Core.OwnIn(own = own, call = call, key = k)) }
+    }
+
+    fun playlistHintReceived(ids: List<String>?, all: Boolean) {
+        if (over) return
+        val tickets = synchronized(hintLock) {
+            val open = onScreen.firstOrNull { it.startsWith("playlist:") }.orEmpty()
+            ask(Core.OwnIn(own = own, call = "playlist_hint", now = clock(), key = open, song = playingPlaylist(), ids = ids.orEmpty(), all = all, shown = front.value, offline = offline.value)).tickets
+        }
+        for (item in tickets) specFor(item.key)?.let { readListTicket(it, item.ticket, hintIo) }
+    }
+
+    private fun specFor(key: String): PageSpec<*>? = if (key == "playlists") playlistsSpec?.invoke() else key.removePrefix("playlist:").takeIf { it != key }?.let { playlistSpec?.invoke(it) }
+
     private fun readHintSong(id: String) {
         scope.launch(hintIo) {
             val askedAt = wall()
@@ -140,7 +161,7 @@ class KeepingUp(
         }
     }
 
-    private fun readListTicket(spec: PageSpec<*>, ticket: Long, context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext) =
+    private fun readListTicket(spec: PageSpec<*>, ticket: Long, context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext): kotlinx.coroutines.Job =
         scope.launch(context) {
             var told = false
             val answered = {
@@ -151,11 +172,20 @@ class KeepingUp(
             try {
                 pages.freshChange(spec, answered, sameBody = !spec.key.startsWith("playlist:"))
                 if (!told) answered()
-            } catch (_: ApiError) {
-                ask(Core.OwnIn(own = own, call = "list_failed", key = spec.key, ticket = ticket, now = clock()))
+            } catch (e: ApiError) {
+                val call = if (e is ApiError.Server && e.code == 70L) "list_gone" else "list_failed"
+                ask(Core.OwnIn(own = own, call = call, key = spec.key, ticket = ticket, now = clock()))
             } finally {
                 listsSettled.update { it + 1 }
                 if (spec.key == "liked") hintWake.trySend(Unit)
+                else if (!over && spec.key !in onScreen && (spec.key == "playlists" || spec.key.startsWith("playlist:"))) {
+                    synchronized(hintLock) {
+                        val shown = front.value; val off = offline.value
+                        if (shown && !off && ask(Core.OwnIn(own = own, call = "list_owed", key = spec.key)).yes)
+                            ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = "hint", now = clock(), seen = Core.OwnSeen(onScreen = false, windowShown = shown, offline = off))).ticket
+                        else null
+                    }?.let { readListTicket(spec, it, hintIo) }
+                }
             }
         }
 
@@ -199,11 +229,18 @@ class KeepingUp(
                 if (over) return
                 val settled = listsSettled.value
                 val now = clock()
-                val at = ask(Core.OwnIn(own = own, call = "list_next", key = spec.key, now = now, seen = seen.copy(offline = offline.value))).at
+                val off = offline.value
+                val at = ask(Core.OwnIn(own = own, call = "list_next", key = spec.key, now = now, seen = seen.copy(offline = off))).at
                 if (at == null) {
-                    // Offline: looked at again once it is not.
-                    offline.first { !it }
-                    next = "front"
+                    if (off) {
+                        // Offline: looked at again once it is not.
+                        offline.first { !it }
+                        next = "front"
+                    } else {
+                        // Gone (page closing) or another read for this key is still out: wait
+                        // for a read to settle rather than spinning on the UI thread.
+                        listsSettled.first { it != settled }
+                    }
                 } else {
                     // (Or sooner, when a reading out under an earlier look settles: the pace is
                     // taken from then, not from that reading's lost-read deadline.)

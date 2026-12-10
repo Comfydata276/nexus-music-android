@@ -261,6 +261,7 @@ class Graph(
             cardDecided = { card -> diagnostics.note(org.medianexus.music.nexus.FollowFacts.note(card)) },
             onLikeHint = { ids, all -> accounts.state.value?.keepingUp?.likeHintReceived(ids, all) },
             onLikeLineLost = { accounts.state.value?.keepingUp?.likeLineLost() },
+            onPlaylistHint = { ids, all -> accounts.state.value?.keepingUp?.playlistHintReceived(ids, all) },
         )
     }
 
@@ -340,6 +341,8 @@ class Graph(
                 cacheDatabase = database,
                 recap = recording.actions(signedIn.account.nexusPerson),
                 onLikeSettled = { id -> if (!settings.value.offline) phoneLink?.likeSettled(id) },
+                onPlaylistSettled = { id -> if (!settings.value.offline) phoneLink?.playlistSettled(id) },
+                playingPlaylist = { player.from.value.source.takeIf { it.startsWith("playlist:") } },
             ).also { wiring ->
                 nexus?.let { driver ->
                     wiring.sharing = SharingWiring(driver, recording, queueSaver) {
@@ -683,7 +686,7 @@ class Graph(
     }
 
     /** The screens' one way to the player (the playback service's session). */
-    val player = PlayerConnection(
+    val player: PlayerConnection = PlayerConnection(
         context.applicationContext, accounts, settings, scope,
         context.getString(R.string.live_stream), context.getString(R.string.lost_connection),
         quality = quality, screenWords = toasts::show,
