@@ -404,6 +404,12 @@ class Graph(
                 override fun started() = session.started()
                 override fun notKept() = session.notKept()
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
+                override fun checkMusic(count: String, generation: String, done: (String) -> Unit) {
+                    scope.launch(Dispatchers.IO) {
+                        val outcome = accounts.state.value?.api?.checkLogin(count, generation) ?: return@launch
+                        done(outcome)
+                    }
+                }
                 override fun signOutPressed() = this@Graph.signOutPressed()
                 override fun musicForgotten(account: org.medianexus.music.nexus.KeptAccount?, leaveOffline: Boolean) {
                     session.forgotten(leaveOffline, account) { accounts.state.first { it == null } }
@@ -755,6 +761,7 @@ class Graph(
         scope.launch { car.state.collect { if (it.changes > 0) carLog.car(it.connected) } }
         if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }
         scope.launch { front.collect { recording.diagnostics.visible(it) } }
+        scope.launch { car.state.collect { recording.diagnostics.car(it.connected) } }
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
         // P71: the screen lit or dark changes what paints the followed player: a turn at once.
         if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) {

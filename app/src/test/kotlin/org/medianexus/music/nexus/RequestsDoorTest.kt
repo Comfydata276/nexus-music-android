@@ -18,7 +18,7 @@ class RequestsDoorTest {
     fun everyCallCoreSendsIsAChangeOrAReadOnPurpose() {
         // Core's own list of what it sends (native: an exhaustive match over its `Call`).
         val core = Core.say("requests.calls").split(',').toSet()
-        assertEquals(17, core.size)
+        assertEquals(19, core.size)
         assertEquals("every call core sends is named in the door, and nothing else", core, RequestsDoor.CHANGES + RequestsDoor.READS)
         assertTrue(RequestsDoor.CHANGES.intersect(RequestsDoor.READS).isEmpty())
         for (ask in RequestsDoor.CHANGES) assertEquals(ask, RequestsDoor.Kind.CHANGE, RequestsDoor.kindOf(call(ask)))

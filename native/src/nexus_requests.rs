@@ -72,10 +72,10 @@ pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_>
 /// phone's door (`RequestsDoor`) holds each as a change or a read; its test checks that every
 /// one of these is named there. Kept true by `every_call_core_sends_is_named` (an exhaustive
 /// match: a call core adds does not build until it is named here).
-pub(crate) const ASK_NAMES: [&str; 17] = [
+pub(crate) const ASK_NAMES: [&str; 19] = [
     "status", "find_releases", "find_any", "find_artists", "tracked", "artist_numbers", "known_artist",
     "albums_of", "releases_of", "listed", "busy", "pending", "asked_history", "batch_lines",
-    "resolve_batch_line", "begin", "after",
+    "resolve_batch_line", "begin", "after", "queue", "cancel_queued",
 ];
 
 /// What a pause says once the operation's sends have ended: `Some(failure)` for a transport
@@ -256,6 +256,8 @@ mod tests {
             Call::ResolveBatchLine { .. } => "resolve_batch_line",
             Call::Begin { .. } => "begin",
             Call::After { .. } => "after",
+            Call::Queue { .. } => "queue",
+            Call::CancelQueued { .. } => "cancel_queued",
         }
     }
 
@@ -284,6 +286,8 @@ mod tests {
             Call::ResolveBatchLine { job: job(), index: 0, release: None },
             Call::Begin { request_id: RequestId::new(1).unwrap(), change: Change::Request { offer: OfferName(id()) } },
             Call::After { job: job() },
+            Call::Queue { after: None },
+            Call::CancelQueued { job: job() },
         ];
         let mut named = Vec::new();
         for call in calls {

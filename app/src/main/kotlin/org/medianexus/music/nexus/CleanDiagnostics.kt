@@ -379,6 +379,7 @@ internal class CleanDiagnostics(
 
     fun visible(value: Boolean) = used(VISIBLE, value)
     fun playing(value: Boolean) = used(PLAYING, value)
+    fun car(value: Boolean) = used(CAR, value)
 
     private fun used(bit: Int, value: Boolean) {
         val previous = use.getAndUpdate { old -> if (value) old or bit else old and bit.inv() }
@@ -542,5 +543,6 @@ internal class CleanDiagnostics(
         private const val CRASH_BYTES = 1_024
         private const val VISIBLE = 1
         private const val PLAYING = 2
+        private const val CAR = 4
     }
 }

@@ -78,14 +78,14 @@ internal class RequestsDoor(private val places: Int = PLACES) {
         const val CORE_APP_FLIGHT_MAX = 4
 
         /** The calls that change something, or follow a change: they go ahead of reads. */
-        val CHANGES = setOf("begin", "resolve_batch_line", "after")
+        val CHANGES = setOf("begin", "resolve_batch_line", "after", "cancel_queued")
 
         /** Every call core's requests client sends (`Call::read`'s names; the native
          *  `Core.requestsCalls` lists them from an exhaustive match): each is a change or a
          *  read on purpose. */
         val READS = setOf(
             "status", "find_releases", "find_any", "find_artists", "tracked", "artist_numbers", "known_artist",
-            "albums_of", "releases_of", "listed", "busy", "pending", "asked_history", "batch_lines",
+            "albums_of", "releases_of", "listed", "busy", "pending", "asked_history", "batch_lines", "queue",
         )
 
         /** A typed requests call's kind. One that can't be read, or that isn't named here, is

@@ -357,6 +357,38 @@ class Subsonic(
         return ServerInfo(version)
     }
 
+    /** P89: one marked `ping` for a refused login; never writes reach state. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    suspend fun checkLogin(count: String, generation: String): String? {
+        val pass = login.pass
+        if (pass.retired || pass.handed.count != count || pass.generation != generation) return null
+        if (offline.on) return "no_answer"
+        val req = try {
+            buildRequest(url("ping", emptyList(), CLIENT_NAME, pass.handed)) {
+                get().tag(MusicLogin.CheckPass::class.java, MusicLogin.CheckPass)
+            }
+        } catch (_: ApiError) {
+            return "no_answer"
+        }
+        val call = http.newCall(req).apply { timeout().timeout(Http.API_TIMEOUT_SECONDS * 1000, TimeUnit.MILLISECONDS) }
+        return try {
+            call.fetch(io) { response ->
+                val answer = Answer<Unit>()
+                runCatching { response.body.byteStream().use { json.decodeFromStream(Envelope<Unit>(null, null, answer), it) } }
+                when {
+                    !answer.readable || !answer.subsonic -> "no_answer"
+                    (answer.status as? JsonPrimitive)?.takeIf { it.isString }?.content == "ok" -> if (response.code < 500) "accepted" else "no_answer"
+                    ((answer.error as? JsonObject)?.get("code") as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull == 40L -> "refused"
+                    else -> "no_answer"
+                }
+            }
+        } catch (_: RefusedLogin) {
+            if (pass.retired) null else "refused"
+        } catch (_: IOException) {
+            if (pass.retired) null else "no_answer"
+        }
+    }
+
     suspend fun albumList(list: AlbumList, size: Int, offset: Int): List<Album> {
         val params = mutableListOf("size" to size.toString(), "offset" to offset.toString())
         val kind = when (list) {

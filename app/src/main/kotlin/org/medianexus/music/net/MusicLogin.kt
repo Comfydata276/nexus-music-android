@@ -214,6 +214,9 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
         sending -= call
     }
 
+    /** Request tag for core's single-flight check of a refused login (P89). */
+    internal object CheckPass
+
     /**
      * **The one check every request of the app's HTTP client makes at the send** (a network
      * interceptor: each attempt, after its connection is ready and before a byte of it is
@@ -245,16 +248,17 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
             val request = chain.request()
             val token = request.url.queryParameter("t") ?: formToken(request)
             val pass = token?.let(passes::get) ?: return chain.proceed(request)
-            val proving = admit(pass, chain)
+            val check = request.tag(CheckPass::class.java) != null
+            val proving = admit(pass, chain, check)
             try {
                 val response = chain.proceed(request)
                 when (judge(response)) {
                     Judged.REFUSED -> {
                         response.close()
-                        pass.owner.refuse(pass)
+                        if (!check) pass.owner.refuse(pass)
                         throw RefusedLogin()
                     }
-                    Judged.ACCEPTED -> {
+                    Judged.ACCEPTED -> if (!check) {
                         if (!pass.proven) MusicCalls.proved(chain.call())
                         prove(pass)
                     }
@@ -269,12 +273,16 @@ class MusicLogin(first: Handed, generation: String = "0", proven: Boolean = fals
 
         /** Lets the request go, now or once the pass is proven; true if it goes as the one
          *  request proving it. */
-        private fun admit(pass: Pass, chain: Interceptor.Chain): Boolean {
+        private fun admit(pass: Pass, chain: Interceptor.Chain, check: Boolean): Boolean {
             val until = System.currentTimeMillis() + WAIT_MILLIS
             pass.lock.lock()
             try {
                 while (true) {
-                    if (pass.refused || pass.retired) throw RefusedLogin()
+                    if (pass.retired || (pass.refused && !check)) throw RefusedLogin()
+                    if (check) {
+                        if (!pass.owner.beginSending(chain.call())) throw RefusedLogin()
+                        return false
+                    }
                     val proving = !pass.proven && pass.prover == null
                     if (pass.proven || proving) {
                         val call = chain.call()

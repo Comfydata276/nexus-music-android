@@ -124,6 +124,9 @@ class Nexus internal constructor(
 
         fun refused(count: String) {}
 
+        /** P89: probe the refused music login once and call `done` with "accepted", "refused" or "no_answer". */
+        fun checkMusic(count: String, generation: String, done: (String) -> Unit) {}
+
         /** Another account was signed in with no music login: the one before is not the player's
          *  any more (`Hand::NoLogin`). */
         fun noLogin() = musicForgotten(null, leaveOffline = false)
@@ -522,6 +525,11 @@ class Nexus internal constructor(
      *  (Subsonic's error 40). Both as the machine wrote them. */
     fun musicRefused(count: String, generation: String) = happened(buildJsonObject {
         put("music_refused", buildJsonObject { put("count", number(count)); put("generation", number(generation)) })
+    })
+
+    /** Reports the outcome of core's single-flight check of a refused music login (P89). */
+    fun musicChecked(count: String, generation: String, outcome: String) = happened(buildJsonObject {
+        put("music_checked", buildJsonObject { put("count", number(count)); put("generation", number(generation)); put("outcome", outcome) })
     })
 
     /** Where the music server's address handed over leads, and whether the permission is held
@@ -1281,6 +1289,7 @@ class Nexus internal constructor(
                     if (journal(change, batch.copy(items = does.subList(index + 1, does.size)))) return
                 }
                 "ask" -> (value as? JsonObject)?.let(::send)
+                "check_music" -> (value as? JsonObject)?.let(::checkMusic)
                 "app_result" -> (value as? JsonObject)?.let(::stageResult)
             }
         }
@@ -1322,6 +1331,12 @@ class Nexus internal constructor(
             // player's any more (what is on the phone stays).
             "no_login" -> side.noLogin()
         }
+    }
+
+    private fun checkMusic(body: JsonObject) {
+        val count = (body["count"] as? JsonPrimitive)?.content ?: return
+        val generation = (body["generation"] as? JsonPrimitive)?.content ?: return
+        side.checkMusic(count, generation) { outcome -> musicChecked(count, generation, outcome) }
     }
 
     /**
