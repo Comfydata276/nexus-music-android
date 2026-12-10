@@ -81,6 +81,7 @@ internal class PhoneLink(
     /** P84: peer like hint received over the live line, and line loss clearing owed hint marks. */
     private val onLikeHint: (ids: List<String>?, all: Boolean) -> Unit = { _, _ -> },
     private val onLikeLineLost: () -> Unit = {},
+    private val linkLog: LinkLog? = null,
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -1207,6 +1208,13 @@ internal class PhoneLink(
             }
             // (The bridge's own: this phone's player started this turn.)
             if (effect["plays_here"] == JsonPrimitive(true) && "say" !in effect) started = true
+            effect.obj("peer_ask")?.let { ask ->
+                val gen = (ask["line"] as? JsonPrimitive)?.longOrNull ?: 0L
+                val stage = LinkAskStage.entries.firstOrNull { it.words == ask.text("stage") } ?: return@let
+                val kind = LinkAskKind.entries.firstOrNull { it.words == ask.text("kind") } ?: LinkAskKind.OTHER
+                val why = ask.text("why")?.let { w -> LinkAskRefusal.entries.firstOrNull { it.words == w } ?: LinkAskRefusal.OTHER }
+                linkLog?.peerAsk(gen, stage, kind, why)
+            }
             effect.obj("send")?.let(door.send)
             effect.obj("like_hint")?.let { hint ->
                 val all = hint["all"] == JsonPrimitive(true)

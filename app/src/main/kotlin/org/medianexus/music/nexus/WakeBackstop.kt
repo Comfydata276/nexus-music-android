@@ -49,6 +49,7 @@ internal class WakeBackstop(private val held: () -> Unit = {}) {
 internal class WakeTimer(
     private val worker: ScheduledExecutorService,
     private val now: () -> Long,
+    private val onFire: ((Long) -> Unit)? = null,
     heldBack: () -> Unit,
 ) {
     private val backstop = WakeBackstop(heldBack)
@@ -60,7 +61,12 @@ internal class WakeTimer(
             timer = null
             backstop.clear()
         } else {
-            timer = worker.schedule(wake, backstop.wait(next, at, now()), MILLISECONDS)
+            val wait = backstop.wait(next, at, now())
+            val expected = now() + wait
+            timer = worker.schedule({
+                onFire?.invoke((now() - expected).coerceAtLeast(0L))
+                wake()
+            }, wait, MILLISECONDS)
         }
     }
 }

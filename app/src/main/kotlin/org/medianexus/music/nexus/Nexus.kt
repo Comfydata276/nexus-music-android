@@ -93,6 +93,7 @@ class Nexus internal constructor(
     peerPauseChanged: () -> Unit = {},
     beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
     private val lineEventForTests: ((JsonObject) -> Unit)? = null,
+    private val linkLog: LinkLog? = null,
     private val accountCallForTests: ((JsonObject) -> Unit)? = null,
     private val afterHttpPreparedForTests: ((String) -> Unit)? = null,
     private val awake: (() -> Long)? = null,
@@ -232,6 +233,7 @@ class Nexus internal constructor(
             reportReceipt = ::tellReportReceipt,
             beforeReportReceiptForTests = beforeReportReceiptForTests,
             timersForTests = timersForTests,
+            linkLog = linkLog,
             fetch = { wire ->
                 SharingFetch.read(wire)?.let { fetch ->
                     if (!sharingFetch(fetch)) sharingFetched(fetch, null)
@@ -595,6 +597,7 @@ class Nexus internal constructor(
 
     internal fun liveRouteChanged() = onWorker {
         if (machine == 0L) return@onWorker
+        linkLog?.eligibility(LinkEligSource.ROUTE, true)
         // A handoff can also be the first observation after suspend. One
         // transport boundary accounts for both on this turn.
         resumeClock?.resumed()
@@ -1014,9 +1017,11 @@ class Nexus internal constructor(
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) {
             val before = liveApp
+            if (nextApp == null) linkLog?.eligibility(LinkEligSource.ACCOUNT, false)
             phoneLink?.retireAccount(sameAccount = nextApp != null && before != null && nextApp.scope.sameSession(before.scope),
                 next = nextApp?.scope?.person)
         } else if (liveApp == null && nextApp != null) {
+            linkLog?.eligibility(LinkEligSource.ACCOUNT, true)
             // Signed in: the bridge drives this account's device (its refusals are its own).
             phoneLink?.accountIs(nextApp.scope.person)
         }

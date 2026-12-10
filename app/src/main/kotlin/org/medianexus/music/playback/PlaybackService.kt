@@ -335,6 +335,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         graph = applicationContext.graph
+        graph.linkLog.service(org.medianexus.music.nexus.LinkServiceEvent.CREATED)
         graph.serviceForeground = foregroundProbe
         val orderName = { view: org.medianexus.music.library.ListView, custom: Boolean ->
             val own = org.medianexus.music.ui.lists.sortWord(org.medianexus.music.library.ListView.OWN, custom)
@@ -571,23 +572,24 @@ class PlaybackService : MediaLibraryService() {
     private var startedBy: String? = null
     private var foregroundNoted = false
 
-    private fun noteStartedBy(what: String) {
+    private fun noteStartedBy(what: String, cause: org.medianexus.music.nexus.LinkServiceCause) {
         if (startedBy != null) return
         startedBy = what
         val cold = madeAt - android.os.Process.getStartElapsedRealtime() < COLD_START_MILLIS
         graph.recording.diagnostics.note(DiagnosticNote.PLAYER_STARTED)
         graph.diagnostics.note("player started by $what, with the app ${if (cold) "not running" else "already running"}", now = true)
         CarRecordWords.quietly { graph.carLog.cause("$what, to the player") }
+        graph.linkLog.service(org.medianexus.music.nexus.LinkServiceEvent.PLAYER_MADE, cause)
     }
 
     override fun onBind(intent: Intent?): android.os.IBinder? {
-        noteStartedBy(
-            when (intent?.action) {
-                SERVICE_INTERFACE, MediaSessionService.SERVICE_INTERFACE -> "a Media3 controller connecting"
-                "android.media.browse.MediaBrowserService" -> "a media browser connecting (a car, or the system)"
-                else -> "something binding to it"
-            },
-        )
+        val (what, cause) = when (intent?.action) {
+            SERVICE_INTERFACE, MediaSessionService.SERVICE_INTERFACE -> "a Media3 controller connecting" to
+                if (graph.front.value) org.medianexus.music.nexus.LinkServiceCause.PERSON else org.medianexus.music.nexus.LinkServiceCause.CONTROLLER
+            "android.media.browse.MediaBrowserService" -> "a media browser connecting (a car, or the system)" to org.medianexus.music.nexus.LinkServiceCause.BROWSER
+            else -> "something binding to it" to org.medianexus.music.nexus.LinkServiceCause.BIND
+        }
+        noteStartedBy(what, cause)
         return super.onBind(intent)
     }
 
@@ -748,14 +750,13 @@ class PlaybackService : MediaLibraryService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // In a fixed set of words: the action is whatever the sender wrote, and the service
         // is open to every app.
-        noteStartedBy(
-            when (intent?.action) {
-                Intent.ACTION_MEDIA_BUTTON -> "a media button" + (keyOf(intent)?.let { " ($it)" } ?: "")
-                null -> "a start request"
-                MEDIA3_BUTTON_ACTION -> "a start request (a notification button)"
-                else -> "a start request (other)"
-            },
-        )
+        val (what, cause) = when (intent?.action) {
+            Intent.ACTION_MEDIA_BUTTON -> ("a media button" + (keyOf(intent)?.let { " ($it)" } ?: "")) to org.medianexus.music.nexus.LinkServiceCause.MEDIA_BUTTON
+            null -> "a start request" to org.medianexus.music.nexus.LinkServiceCause.START_REQUEST
+            MEDIA3_BUTTON_ACTION -> "a start request (a notification button)" to org.medianexus.music.nexus.LinkServiceCause.NOTIFICATION_BUTTON
+            else -> "a start request (other)" to org.medianexus.music.nexus.LinkServiceCause.OTHER
+        }
+        noteStartedBy(what, cause)
         if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
             PlayButtonReceiver.takePlay(intent)?.let { token ->
                 releaseColdPlay()
@@ -1044,7 +1045,10 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
-        if (::graph.isInitialized) graph.nexus?.forgetSteeredPause(serviceEnding = true)
+        if (::graph.isInitialized) {
+            graph.linkLog.service(org.medianexus.music.nexus.LinkServiceEvent.DESTROYED)
+            graph.nexus?.forgetSteeredPause(serviceEnding = true)
+        }
         if (::graph.isInitialized && graph.serviceForeground === foregroundProbe) graph.serviceForeground = { false }
         linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }

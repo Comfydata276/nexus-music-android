@@ -45,7 +45,7 @@ pub(crate) enum Ingress {
     Ready { line: LineId, ready: Ready },
     Places { line: LineId, places: PlaceList },
     Dispatch { line: LineId, marked: MarkedPeer, preview: Option<(LivePeer, LiveState)>, look: bool, volume: Option<FullVolume>,
-        done: Option<Done> },
+        done: Option<Done>, ask: Option<(Nonce, &'static str)> },
     Delivery { line: LineId, reply: Reply },
     Cancel { line: LineId },
     /// The phone's socket closed before the account worker could mark its Cancel.
@@ -155,8 +155,21 @@ impl WireEffect<'_> {
                         .flatten()
                         .filter(|state| state.queue.is_none())
                         .map(|state| (LivePeer { line, place: peer.from, device: peer.device }, state));
-                    let look = !one_host && peer.kind == PeerKind::Ask &&
-                        matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(_), _)));
+                    let ask_kind = (peer.kind == PeerKind::Ask).then(|| match LiveAsk::read(&peer.payload) {
+                        Some((LiveAsk::Look(_), _)) => "look",
+                        Some((LiveAsk::Do { command, .. }, _)) => match command {
+                            nexus_core::link::command::Command::Adopt(_) | nexus_core::link::command::Command::AdoptPaused(_) => "adopt",
+                            nexus_core::link::command::Command::PlayThis(_) => "play_this",
+                            nexus_core::link::command::Command::Start => "start",
+                            nexus_core::link::command::Command::Volume { .. } | nexus_core::link::command::Command::VolumeStep { .. } => "volume",
+                            nexus_core::link::command::Command::Play | nexus_core::link::command::Command::Pause | nexus_core::link::command::Command::Next
+                            | nexus_core::link::command::Command::Previous | nexus_core::link::command::Command::Seek { .. } | nexus_core::link::command::Command::Moved => "transport",
+                            _ => "queue",
+                        },
+                        None => "other",
+                    });
+                    let look = !one_host && ask_kind == Some("look");
+                    let ask = ask_kind.map(|k| (peer.nonce, k));
                     let volume = peer.number.filter(|_| peer.kind == PeerKind::Answer).and_then(|number| {
                         let state = LiveState::read(&peer.payload)?;
                         let full = state.full?;
@@ -173,7 +186,7 @@ impl WireEffect<'_> {
                     // Paint ahead only from a push core takes as an ordinary state: a sound
                     // notice, or one core cannot read, is never shown here before core decides.
                     let preview = preview.filter(|_| marked.carries_ordinary_state_notice());
-                    Ingress::Dispatch { line, marked, preview, look, volume, done }
+                    Ingress::Dispatch { line, marked, preview, look, volume, done, ask }
                 },
                 _ => return Err(()),
             },

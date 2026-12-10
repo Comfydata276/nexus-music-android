@@ -42,7 +42,7 @@ internal fun keptOnPhone(heading: String, fallbacks: String?, refusalsHeading: S
  * the main thread.
  */
 internal fun carParts(graph: Graph): String =
-    graph.carLog.section() + "\n\n" + org.medianexus.music.KeptLines.section(graph.diagnostics.entries()) + "\n\n"
+    graph.carLog.section() + "\n\n" + graph.linkLog.section() + "\n\n" + org.medianexus.music.KeptLines.section(graph.diagnostics.entries()) + "\n\n"
 
 /** The canonical report stored on this phone, with an export of the same UTF-8 text. */
 @Composable

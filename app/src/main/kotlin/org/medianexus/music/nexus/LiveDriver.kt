@@ -100,8 +100,9 @@ internal class LiveDriver(
     private val beforeReportReceiptForTests: ((JsonObject) -> Unit)? = null,
     /** Tests only (PL1): see [Nexus]'s `timersForTests`. Null in the app. */
     timersForTests: ((ScheduledExecutorService) -> ScheduledExecutorService)? = null,
+    private val linkLog: LinkLog? = null,
 ) {
-    private val wakeTimer = WakeTimer(worker, now, heldBack)
+    private val wakeTimer = WakeTimer(worker, now, onFire = { late -> linkLog?.wake(late) }, heldBack = heldBack)
     private val reader = executor("nexus-live-reader", 1)
     private val writer = executor("nexus-live-writer", 16)
     /** A write's deadline is kept by its own timer, never by the account worker, whose
@@ -129,6 +130,9 @@ internal class LiveDriver(
     @Volatile private var active: Attempt? = null
     @Volatile private var placed: Placed? = null
     private data class Placed(val attempt: Attempt, val place: String)
+    @Volatile private var logOpenReason = LinkOpenReason.OTHER; private var logQuietDeadline: Long? = null; private var logQuietFired = false
+    @Volatile private var logLeaving = LinkLeaving.NONE; @Volatile private var logLocalClose: LinkCloseWhy? = null
+    @Volatile private var logLastRxAt = 0L; private var logLastStatus: String? = null
 
     internal fun sharingPlace(scope: AppScope): String? =
         placed?.takeIf { it.attempt.scope == scope && allowed(it.attempt) }?.place
@@ -171,6 +175,7 @@ internal class LiveDriver(
             attempt.pausedByPeer.set(playback)
         }
         peerPauseChanged()
+        linkLog?.eligibility(LinkEligSource.PEER_PAUSE, true)
         return true
     }
 
@@ -216,7 +221,7 @@ internal class LiveDriver(
     }
 
     private fun clearHostPause(pause: HostPause) {
-        if (hostPause.compareAndSet(pause, null)) peerPauseChanged()
+        if (hostPause.compareAndSet(pause, null)) { peerPauseChanged(); linkLog?.eligibility(LinkEligSource.PEER_PAUSE, false) }
     }
 
     private fun endHostPause(pause: HostPause, serviceEnding: Boolean) {
@@ -302,6 +307,7 @@ internal class LiveDriver(
             // An accepted write can finish after the phone parks. Give its follow-up
             // reads time to finish without leaving the five-minute timer running.
             val paused = current.pausedDeadline?.takeIf { end -> end > at }
+            noteQuiet(paused, current, pausedService, at)
             val answering = if (!oneHost && current.steering && online()) active?.answerUntil(at) else null
             if (current.eligible) {
                 // Back in front, or playing, after closing the app: its leave is over too (the
@@ -311,14 +317,17 @@ internal class LiveDriver(
             }
             val until = when {
                 // A leave-now (sign-out, the app closed) keeps its own deadline while it runs.
-                oneHost && at < leaveBy -> leaveBy
+                oneHost && at < leaveBy -> { logOpenReason = LinkOpenReason.LEAVE_NOW; leaveBy }
                 oneHost && stayAway -> null
-                current.eligible || pausedService -> Long.MAX_VALUE
+                current.eligible || pausedService -> {
+                    logOpenReason = if (current.foreground) LinkOpenReason.ACTIVITY else if (current.playing) LinkOpenReason.PLAY else LinkOpenReason.PEER_PAUSE
+                    Long.MAX_VALUE
+                }
                 // One-host mode: the line, the check before each send and the leaving notice
                 // all keep this one deadline (design D2 4.8).
-                paused != null -> paused
-                answering != null -> answering
-                sharing && refresh -> at + WRITE_REFRESH_MILLIS
+                paused != null -> { logOpenReason = LinkOpenReason.QUIET_GRACE; paused }
+                answering != null -> { logOpenReason = LinkOpenReason.REPLY_HOLD; answering }
+                sharing && refresh -> { logOpenReason = LinkOpenReason.SHARING_REFRESH; at + WRITE_REFRESH_MILLIS }
                 sharing && before?.scope == it.scope -> before.until?.takeIf { end ->
                     end > at && end != Long.MAX_VALUE && end != before.replyUntil
                 }
@@ -339,6 +348,9 @@ internal class LiveDriver(
             }
             configured = policy
             if (policy == null) {
+                if (logQuietDeadline != null && !logQuietFired) linkLog?.quiet(LinkQuietEvent.CLEARED, LinkEligSource.ACCOUNT)
+                logQuietDeadline = null; logQuietFired = false
+                logLocalClose = LinkCloseWhy.SESSION_FENCE
                 retire()
                 return
             }
@@ -410,6 +422,7 @@ internal class LiveDriver(
         // still to come: just after now.)
         val until = at + LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS
         leaveBy = until
+        logLocalClose = LinkCloseWhy.LEAVE_NOW
         hostPause.get()?.let(::clearHostPause)
         configured = policy.copy(until = until)
         event(hostEvent("configure") {
@@ -438,7 +451,7 @@ internal class LiveDriver(
 
     fun routeChanged() {
         val attempt = active ?: return
-        if (attempt.route != use().route) attempt.line.cancel()
+        if (attempt.route != use().route) { logLocalClose = LinkCloseWhy.ROUTE; attempt.line.cancel() }
     }
 
     /** A block core returned, numbered, and the line time of the step that produced it (`at`:
@@ -449,10 +462,30 @@ internal class LiveDriver(
     fun receive(line: JsonObject, at: Long = now()): Update {
         for (effect in effects(line)) {
             val id = effect.obj("cancel")?.obj("line") ?: continue
-            id.text("line_generation")?.toULongOrNull()?.let { retiredThrough = maxOf(retiredThrough, it) }
-            if (id == active?.id) retire()
+            val gen = id.text("line_generation")?.toULongOrNull()?.also { retiredThrough = maxOf(retiredThrough, it) }
+            val current = active
+            if (current != null && id == current.id) { noteCoreCancel(current, gen?.toLong() ?: 0L, at); retire() }
         }
         return Update(++updateSequence, line, at)
+    }
+
+    private fun noteQuiet(paused: Long?, current: LiveUse, pausedService: Boolean, at: Long) {
+        if (paused != null && logQuietDeadline != paused) { linkLog?.quiet(if (logQuietDeadline == null) LinkQuietEvent.ARMED else LinkQuietEvent.KEPT); logQuietDeadline = paused; logQuietFired = false }
+        else if (paused == null && logQuietDeadline != null) {
+            if (!logQuietFired) {
+                if (current.pausedDeadline?.let { at >= it } == true && !current.eligible && !pausedService) linkLog?.quiet(LinkQuietEvent.FIRED, lateMs = (at - logQuietDeadline!!).coerceAtLeast(0L))
+                else linkLog?.quiet(LinkQuietEvent.CLEARED, if (current.foreground) LinkEligSource.ACTIVITY else if (current.playing) LinkEligSource.PLAY_INTENT else if (pausedService) LinkEligSource.PEER_PAUSE else LinkEligSource.ACCOUNT)
+            }
+            logQuietDeadline = null; logQuietFired = false
+        }
+    }
+
+    private fun noteCoreCancel(current: Attempt, gen: Long, at: Long) {
+        if (current.loggedClose) return; current.loggedClose = true
+        val quietFor = if (logLastRxAt > 0L) (at - logLastRxAt).coerceAtLeast(0L) else null
+        val why = logLocalClose ?: when { logLeaving == LinkLeaving.WRITTEN && logQuietDeadline != null -> LinkCloseWhy.QUIET_EXPIRED; !online() -> LinkCloseWhy.OFFLINE; !use().connected -> LinkCloseWhy.NO_NETWORK; configured?.until == null -> LinkCloseWhy.INELIGIBLE; !current.line.isOpen -> LinkCloseWhy.OPEN_TIMEOUT; quietFor != null && quietFor >= 30_000L -> LinkCloseWhy.SILENCE; else -> LinkCloseWhy.CORE_CANCEL }
+        if (why == LinkCloseWhy.QUIET_EXPIRED && logQuietDeadline != null && !logQuietFired) { linkLog?.quiet(LinkQuietEvent.FIRED, lateMs = (at - logQuietDeadline!!).coerceAtLeast(0L)); logQuietFired = true }
+        linkLog?.lineClosed(gen, LinkCloseWho.CORE, why, logLeaving, quietFor.takeIf { why == LinkCloseWhy.SILENCE })
     }
 
     fun apply(update: Update) {
@@ -468,12 +501,19 @@ internal class LiveDriver(
                     val words = body.text("words") ?: continue
                     status.value = Status(state, words)
                     shown(state)
+                    if (state == "reopening" && logLastStatus != state) {
+                        val next = (line["next_ms"] as? JsonPrimitive)?.longOrNull
+                        linkLog?.retryScheduled(active?.gen ?: 0L, ((next ?: update.at) - update.at).coerceAtLeast(0L))
+                    }
+                    logLastStatus = state
                 }
                 "fetch" -> fetch(body)
                 "ready" -> {
                     val attempt = active?.takeIf { it.id == body.obj("line") } ?: continue
                     val place = body.obj("ready")?.text("place") ?: continue
                     placed = Placed(attempt, place)
+                    logLastRxAt = now()
+                    linkLog?.lineReady(attempt.gen)
                 }
                 // Places, Dispatch, Delivery and Cancel belong to P13's adapter.
             }
@@ -491,18 +531,23 @@ internal class LiveDriver(
         val permit = effect.obj("permit") ?: return
         val id = permit.obj("line") ?: return
         val generation = id.text("line_generation")?.toULongOrNull() ?: return
-        if (generation <= retiredThrough) return
-        val scope = configured?.scope ?: return
+        val gen = generation.toLong()
+        linkLog?.lineAsked(gen)
+        if (generation <= retiredThrough) { linkLog?.retryRefused(gen, LinkRefuseWhy.RETIRED); return }
+        val scope = configured?.scope ?: run { linkLog?.retryRefused(gen, LinkRefuseWhy.NO_SESSION); return }
         val url = origin?.newBuilder()?.encodedPath("/nexus/api/live")?.build() ?: return
         retire()
+        logLeaving = LinkLeaving.NONE; logLocalClose = null; logLastRxAt = 0L
         val current = use()
-        val attempt = Attempt(id, scope, current.route, current.localPermission)
+        val attempt = Attempt(id, scope, current.route, current.localPermission, gen)
         active = attempt
         // OkHttp bypasses its DNS hook for IP literals. Apply the same LOCAL decision
         // there before it can reach a socket, including when system routing would allow it.
         val localBlocked = current.localPermission == false &&
             LocalNetwork.judgeHost(url.host) == LocalNetwork.Nearness.LOCAL
         if (!allowed(attempt) || localBlocked) {
+            attempt.loggedClose = true
+            linkLog?.retryRefused(gen, if (localBlocked) LinkRefuseWhy.LOCAL_PERMISSION else if (!online()) LinkRefuseWhy.OFFLINE else if (!current.connected) LinkRefuseWhy.NO_NETWORK else if (stayAway) LinkRefuseWhy.STAY_AWAY else LinkRefuseWhy.INELIGIBLE)
             attempt.line.cancel()
             return
         }
@@ -592,6 +637,9 @@ internal class LiveDriver(
         LinkTrace.stamp("line wrote $sent")
         val write = report?.obj("write") ?: return
         val reportPermit = write.obj("permit") ?: return
+        if (write.obj("report")?.get("leaving") == JsonPrimitive(true)) {
+            logLeaving = when (sent) { LiveLine.Sent.WRITTEN -> LinkLeaving.WRITTEN; LiveLine.Sent.NOT_ATTEMPTED -> LinkLeaving.NOT_WRITTEN; LiveLine.Sent.FAILED -> LinkLeaving.FAILED }
+        }
         when (sent) {
             LiveLine.Sent.NOT_ATTEMPTED -> handBack("not_written", reportPermit)
             LiveLine.Sent.WRITTEN -> handBack("written", reportPermit)
@@ -632,10 +680,11 @@ internal class LiveDriver(
 
     private class CheckedPermit(val grant: JsonObject?)
 
-    private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?) : LiveLine.Listener {
+    private inner class Attempt(val id: JsonObject, val scope: AppScope, val route: Long?, val localPermission: Boolean?, val gen: Long) : LiveLine.Listener {
         val line = LiveLine(this, clock, wireForTests)
         val replies = CommandReplies()
         val pausedByPeer = AtomicReference<PausedPlayback?>(null)
+        @Volatile var loggedClose = false
 
         fun holdsPauseInMemory(current: LiveUse = use()): Boolean {
             val probe = pausedByPeer.get() ?: return false
@@ -647,6 +696,7 @@ internal class LiveDriver(
                 if (pausedByPeer.getAndSet(null) == null) return false
             } else if (!pausedByPeer.compareAndSet(expected, null)) return false
             peerPauseChanged()
+            linkLog?.eligibility(LinkEligSource.PEER_PAUSE, false)
             return true
         }
 
@@ -676,28 +726,30 @@ internal class LiveDriver(
         @Volatile private var receiving: CompletableFuture<Boolean>? = null
         @Volatile private var readerRoom: CompletableFuture<Unit>? = null
 
-        override fun opened() = read("upgraded")
-
-        override fun opened(sample: SharingClock.Sample?, backend: String?) = read("upgraded", sample) {
-            backend?.let { put("backend", it) }
+        override fun opened() { logLastRxAt = now(); linkLog?.lineOpened(gen, logOpenReason); read("upgraded") }
+        override fun opened(sample: SharingClock.Sample?, backend: String?) {
+            logLastRxAt = now(); linkLog?.lineOpened(gen, logOpenReason)
+            read("upgraded", sample) { backend?.let { put("backend", it) } }
         }
-
-        override fun text(text: String) {
-            LinkTrace.stamp("line read ${text.length} ${text.take(48).replace('\n', ' ')}")
-            read("text") { put("body", text) }
-        }
-
+        override fun text(text: String) { logLastRxAt = now(); LinkTrace.stamp("line read ${text.length} ${text.take(48).replace('\n', ' ')}"); read("text") { put("body", text) } }
         override fun rejected(status: Int, body: String) = rejected(status, body, null)
-
-        override fun rejected(status: Int, body: String, backend: String?) = terminal("rejected") {
-            put("status", status)
-            put("body", body)
-            backend?.let { put("backend", it) }
+        override fun rejected(status: Int, body: String, backend: String?) {
+            loggedClose = true; linkLog?.retryRefused(gen, LinkRefuseWhy.HTTP_REFUSED, status)
+            terminal("rejected") { put("status", status); put("body", body); backend?.let { put("backend", it) } }
         }
-
-        override fun malformed() = terminal("malformed")
-
-        override fun closed() = terminal("closed")
+        override fun malformed() {
+            if (!loggedClose) { loggedClose = true; linkLog?.lineClosed(gen, LinkCloseWho.TRANSPORT, LinkCloseWhy.PROTOCOL, logLeaving) }
+            terminal("malformed")
+        }
+        override fun closed() = closed(LiveLine.CloseCause.LOCAL_CANCEL)
+        override fun closed(cause: LiveLine.CloseCause) {
+            if (!loggedClose) {
+                loggedClose = true
+                val (who, why) = when (cause) { LiveLine.CloseCause.PEER_CLOSE -> LinkCloseWho.TRANSPORT to LinkCloseWhy.PEER_CLOSE; LiveLine.CloseCause.IO_RESET -> LinkCloseWho.TRANSPORT to LinkCloseWhy.IO_RESET; LiveLine.CloseCause.LOCAL_CANCEL -> LinkCloseWho.PHONE to (logLocalClose ?: LinkCloseWhy.LOCAL_CANCEL) }
+                linkLog?.lineClosed(gen, who, why, logLeaving)
+            }
+            terminal("closed")
+        }
 
         /** Backpressure includes a temporarily parked journal turn. At most one received
          * message is waiting, and its wait ends on cancellation or the handoff deadline. */

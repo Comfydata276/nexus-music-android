@@ -1429,6 +1429,8 @@ impl Phone {
         let mut effects = Vec::new();
         let mut ingress_fault = false;
         let mut like_hints = Vec::new();
+        let mut peer_asks: Vec<Value> = Vec::new();
+        let mut ask_kinds: Vec<(Nonce, &'static str)> = Vec::new();
         match take_link_batch(machine) {
             Ok((inputs, hints)) => {
                 like_hints = hints;
@@ -1456,7 +1458,11 @@ impl Phone {
                         }
                         self.device.places(line, places, now_ms)
                     }
-                    Ingress::Dispatch { line, marked, preview, look, volume, done } => {
+                    Ingress::Dispatch { line, marked, preview, look, volume, done, ask } => {
+                        if let Some((nonce, kind)) = ask {
+                            ask_kinds.push((nonce, kind));
+                            peer_asks.push(json!({"peer_ask": {"line": line.line_generation, "stage": "received", "kind": kind}}));
+                        }
                         if let Some(done) = done
                             && let Some(run) = self.seek_run.as_mut().filter(|run| run.peer == done.peer && run.nonces.contains(&done.nonce))
                         {
@@ -2270,6 +2276,21 @@ impl Phone {
             // held view a tapped song starts here (design D2 4.6).
             snapshot["routing"]["steering"] = (!offer && matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_)))).into();
         }
+        for effect in &effects {
+            if let LiveEffect::Send { line, peer, .. } = effect && peer.kind == PeerKind::Answer {
+                let (line_gen, kind) = (line.line_generation, ask_kinds.iter().find(|(n, _)| *n == peer.nonce).map(|(_, k)| *k));
+                let mut emit = |stage: &str, k: &str, why: Option<&str>| peer_asks.push(json!({"peer_ask": {"line": line_gen, "stage": stage, "kind": k, "why": why}}));
+                match LiveAnswer::read(&peer.payload) {
+                    Some(LiveAnswer::Refused(why)) => {
+                        let w = match why { Why::Changed => "changed", Why::Busy => "busy", Why::Late => "late", Why::Invalid => "invalid", Why::Cannot => "cannot", Why::Nothing => "nothing", Why::NotHost => "not_host", Why::Empty => "empty" };
+                        let k = kind.unwrap_or("other"); emit("refused", k, Some(w)); emit("answered", k, None);
+                    }
+                    Some(_) => { let k = kind.unwrap_or("other"); emit("applied", k, None); emit("answered", k, None); }
+                    None => emit("answered", kind.unwrap_or("look"), None),
+                }
+            }
+        }
+        staged.extend(peer_asks);
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         #[cfg(test)]
         if let Some(key) = self.volume_key_discarded.take() {
@@ -5306,6 +5327,38 @@ mod tests {
             test_dispatch(machine, peer3, &hint3);
             let out_batch = run_turn(&mut phone, 4_100, Event::Ingress, true);
             assert!(out_batch.effects.iter().any(|e| e.get("like_hint") == Some(&json!({"ids": ["batch-one"]}))));
+
+            // P86a: peer asks emit received/refused/answered with fixed kinds and zero private strings.
+            let look_ask = FromPeer {
+                from: pc_place, device: pc_dev, nonce: Nonce::from_bytes([41; 16]),
+                kind: PeerKind::Ask, number: nexus_core::nexus::account::RequestId::new(1),
+                payload: LiveAsk::Look(Want::Brief).payload().unwrap(),
+            };
+            test_dispatch(machine, peer3, &look_ask);
+            let out_look = run_turn(&mut phone, 4_200, Event::Ingress, true);
+            let look_asks: Vec<_> = out_look.effects.iter().filter_map(|e| e.get("peer_ask")).collect();
+            assert!(look_asks.iter().any(|a| a["stage"] == "received" && a["kind"] == "look"), "got {look_asks:?}");
+            assert!(look_asks.iter().any(|a| a["stage"] == "answered" && a["kind"] == "look"), "got {look_asks:?}");
+
+            let adopt_ask = FromPeer {
+                from: pc_place, device: pc_dev, nonce: Nonce::from_bytes([42; 16]),
+                kind: PeerKind::Ask, number: nexus_core::nexus::account::RequestId::new(2),
+                payload: LiveAsk::Do {
+                    command: nexus_core::link::command::Command::Adopt(nexus_core::link::command::Adopt {
+                        songs: vec!["SecretSongId".into()], index: 0, queued: 0, position: 0.0,
+                        context: "Midnight Train Secret Album".into(), list: None,
+                    }),
+                    against: Against { at: nexus_core::link::message::At { generation: 1, minute: 0 }, queue_number: 0 },
+                }.payload().unwrap(),
+            };
+            test_dispatch(machine, peer3, &adopt_ask);
+            let out_adopt = run_turn(&mut phone, 4_300, Event::Ingress, true);
+            let adopt_asks: Vec<_> = out_adopt.effects.iter().filter_map(|e| e.get("peer_ask")).collect();
+            let serialized = serde_json::to_string(&adopt_asks).unwrap();
+            assert!(adopt_asks.iter().any(|a| a["stage"] == "received" && a["kind"] == "adopt"), "got {adopt_asks:?}");
+            assert!(adopt_asks.iter().any(|a| a["stage"] == "refused" && a["kind"] == "adopt"), "got {adopt_asks:?}");
+            assert!(adopt_asks.iter().any(|a| a["stage"] == "answered" && a["kind"] == "adopt"), "got {adopt_asks:?}");
+            assert!(!serialized.contains("Midnight") && !serialized.contains("SecretSongId"), "leaked private text: {serialized}");
 
             test_close_machine(machine);
         }

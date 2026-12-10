@@ -53,6 +53,8 @@ internal class LiveLine(
     private val clock: SharingClock? = null,
     private val wireForTests: ((Socket) -> Socket)? = null,
 ) {
+    enum class CloseCause { PEER_CLOSE, IO_RESET, LOCAL_CANCEL }
+
     interface Listener {
         fun opened()
         fun opened(sample: SharingClock.Sample?, backend: String?) = opened()
@@ -61,6 +63,7 @@ internal class LiveLine(
         fun rejected(status: Int, body: String, backend: String?) = rejected(status, body)
         fun malformed()
         fun closed()
+        fun closed(cause: CloseCause) = closed()
     }
 
     private val done = AtomicBoolean()
@@ -141,7 +144,7 @@ internal class LiveLine(
     }
 
     fun cancel() {
-        finish { listener.closed() }
+        finish { listener.closed(CloseCause.LOCAL_CANCEL) }
     }
 
     private inline fun finish(report: () -> Unit) {
@@ -170,7 +173,7 @@ internal class LiveLine(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            cancel()
+            finish { listener.closed(CloseCause.PEER_CLOSE) }
             // We cancel instead of replying with an ungranted Close. Release OkHttp's
             // writer allocation even though its graceful-close path won't run.
             wire?.let { runCatching { it.sink.close() } }
@@ -183,7 +186,7 @@ internal class LiveLine(
             } else if (t is ProtocolException) {
                 finish { listener.malformed() }
             } else {
-                cancel()
+                finish { listener.closed(CloseCause.IO_RESET) }
             }
             // A cancellation can reach the call between receiving 101 and installing
             // the WebSocket reader. On this network thread it is safe to release both.

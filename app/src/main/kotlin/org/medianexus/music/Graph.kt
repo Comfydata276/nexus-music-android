@@ -214,7 +214,10 @@ class Graph(
         wanted = ::wantsToKnow,
     )
 
-    internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground() else null
+    /** Bounded linking line record kept on this phone across updates for Diagnostics (P86a). */
+    internal val linkLog = org.medianexus.music.nexus.LinkLog(File(context.filesDir, "link-record.json"))
+
+    internal val liveForeground = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveForeground(linkLog, ::interactive, ::keyguardLocked) else null
 
     /** Recording, the updater and one-host linking sample the same Android Auto observer. */
     internal val car = org.medianexus.music.playback.CarPresence()
@@ -261,6 +264,7 @@ class Graph(
             cardDecided = { card -> diagnostics.note(org.medianexus.music.nexus.FollowFacts.note(card)) },
             onLikeHint = { ids, all -> accounts.state.value?.keepingUp?.likeHintReceived(ids, all) },
             onLikeLineLost = { accounts.state.value?.keepingUp?.likeLineLost() },
+            linkLog = linkLog,
         )
     }
 
@@ -281,7 +285,9 @@ class Graph(
         get() = playingForLive?.value ?: playingWithoutLive
         set(value) {
             val observed = playingForLive
+            val before = if (observed == null) playingWithoutLive else observed.value
             if (observed == null) playingWithoutLive = value else observed.value = value
+            if (before != value) linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.PLAY_INTENT, value)
         }
 
     /**
@@ -309,6 +315,7 @@ class Graph(
     val resumed = kotlinx.coroutines.flow.MutableStateFlow(false)
 
     internal fun interactive(): Boolean = app.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
+    internal fun keyguardLocked(): Boolean = app.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true
 
     internal val requestsRouter = org.medianexus.music.requests.RequestsRouter(resumed, ::interactive)
 
@@ -454,6 +461,7 @@ class Graph(
                     )
                 }
             },
+            linkLog = linkLog,
         )
         nexus = made
         network.watchDefaultRoute(scope, made::liveRouteChanged)
@@ -897,7 +905,10 @@ class Graph(
                 if (it > 0) {
                     reconnected()
                     watch.networkBack()
-                    if (BuildConfig.NEXUS_LIVE) nexus?.livePermissionGranted()
+                    if (BuildConfig.NEXUS_LIVE) {
+                        linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.PERMISSION, true)
+                        nexus?.livePermissionGranted()
+                    }
                 }
             }
         }
@@ -905,6 +916,7 @@ class Graph(
         network.onBack = {
             reconnected()
             watch.networkBack()
+            linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.ROUTE, true)
             // (The Nexus server's machine asks what it owes: a renewal, a sign-out to tell.)
             nexus?.network(true)
         }
@@ -912,7 +924,10 @@ class Graph(
         scope.launch {
             network.state.collect {
                 if (!it.connected && accounts.state.value != null) watch.noNetwork()
-                if (!it.connected) nexus?.network(false)
+                if (!it.connected) {
+                    linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.ROUTE, false)
+                    nexus?.network(false)
+                }
             }
         }
         // The switch in Settings and the one every request checks are the same.
@@ -920,6 +935,7 @@ class Graph(
             settings.state.map { it.offline }.distinctUntilChanged().collect {
                 offline.on = it
                 watch.manual(it)
+                linkLog.eligibility(org.medianexus.music.nexus.LinkEligSource.OFFLINE, it)
                 nexus?.offline(it)
                 phoneLink?.wantedChanged()
             }
