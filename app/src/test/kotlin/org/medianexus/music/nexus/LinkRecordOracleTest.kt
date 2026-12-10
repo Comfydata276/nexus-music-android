@@ -118,7 +118,7 @@ class LinkRecordOracleTest {
                 )
                 val scope = AppScope(buildJsonObject { put("generation", 1) })
                 val session = AppSession(scope, verified = true, offline = false)
-                driver.configure(session, "https://example.invalid".toHttpUrl())
+                driver.configure(session, "https://127.0.0.1:1".toHttpUrl())
                 val lineId = buildJsonObject { put("account_generation", 1); put("line_generation", 2) }
                 driver.apply(driver.receive(buildJsonObject {
                     put("effects", JsonArray(listOf(
@@ -329,7 +329,7 @@ class LinkRecordOracleTest {
             )
             val scope = AppScope(buildJsonObject { put("generation", 1) })
             val session = AppSession(scope, verified = true, offline = false)
-            driver.configure(session, "https://example.invalid".toHttpUrl())
+            driver.configure(session, "https://127.0.0.1:1".toHttpUrl())
             val lineId = buildJsonObject { put("account_generation", 1); put("line_generation", 4) }
             driver.apply(driver.receive(buildJsonObject {
                 put("effects", JsonArray(listOf(buildJsonObject {

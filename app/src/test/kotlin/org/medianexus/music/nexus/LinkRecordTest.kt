@@ -180,7 +180,7 @@ class LinkRecordTest {
                 whenReadable = { it() }, event = {}, grant = { null }, oneHost = true, linkLog = log,
             )
             val scope = AppScope(buildJsonObject { put("generation", 1) })
-            driver.configure(AppSession(scope, verified = true, offline = false), "https://example.invalid".toHttpUrl())
+            driver.configure(AppSession(scope, verified = true, offline = false), "https://127.0.0.1:1".toHttpUrl())
             val reopening = buildJsonObject {
                 put("effects", JsonArray(listOf(buildJsonObject {
                     put("show", buildJsonObject { put("status", "reopening"); put("words", "Reconnecting") })
