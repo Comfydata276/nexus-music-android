@@ -327,7 +327,7 @@ internal class LiveDriver(
             val until = when {
                 gate.unlimited -> Long.MAX_VALUE
                 gate.keepUntilMs != null -> gate.keepUntilMs
-                oneHost && open && !stayAway -> (at + LEAVE_BEFORE_MILLIS).also { stayAway = true; leaveBy = it }
+                oneHost && open && !stayAway -> (at + LEAVE_BEFORE_MILLIS).also { leaveBy = it; stayAway = true }
                 else -> null
             }
             val steer = oneHost || current.steering &&
@@ -406,9 +406,9 @@ internal class LiveDriver(
      * meanwhile. The next configuration gives the line its ordinary deadline back.
      */
     fun leaveNow(within: Long, closing: Boolean = false, then: () -> Unit) {
-        if (oneHost && closing) stayAway = true
         val policy = configured
         if (!oneHost || policy == null || active == null) {
+            if (oneHost && closing) stayAway = true
             if (oneHost) hostPause.get()?.let(::clearHostPause)
             return then()
         }
@@ -417,6 +417,7 @@ internal class LiveDriver(
         // still to come: just after now.)
         val until = at + LEAVE_BEFORE_MILLIS + LEAVE_CHECK_MILLIS
         leaveBy = until
+        if (closing) stayAway = true
         hostPause.get()?.let(::clearHostPause)
         configured = policy.copy(until = until)
         event(hostEvent("configure") {
@@ -635,7 +636,11 @@ internal class LiveDriver(
             if (open) hostPause.get()?.scope?.sameSession(attempt.scope) == true else validHostPause(attempt.scope, current)
         } else attempt.keepsSteeredPause(current)
         val gate = decide(current, held, open, at, replyUntil = if (!oneHost) attempt.answerUntil(at) else null)
-        val eligible = if (open) gate.mayOpen || gate.unlimited || gate.keepUntilMs?.let { at < it } == true else gate.mayOpen
+        // An already-open one-host line whose leave has not started yet (`!stayAway`) is closed by
+        // `configure()` writing "leaving", never cancelled silently by a reader/writer racing `liveUseChanged()`.
+        val eligible = if (open) {
+            gate.mayOpen || gate.unlimited || gate.keepUntilMs?.let { at < it } == true || (oneHost && !stayAway)
+        } else gate.mayOpen
         return active === attempt && online() && current.connected && eligible && (oneHost || current.steering) &&
             current.route == attempt.route && current.localPermission == attempt.localPermission
     }

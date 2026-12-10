@@ -258,4 +258,36 @@ class P90NoGraceOracleTest : LiveDriverRig(warp = 1) {
         assertNull("finished HTTP write must not reopen locked live line", wire.poll(2_000, TimeUnit.MILLISECONDS))
         assertEquals(1, backend.asked.count { it == "GET /nexus/api/live" })
     }
+
+    @Test
+    fun oracle8_incomingFrameRacingLockStillSendsLeavingBeforeClosing() {
+        judging = true
+        uses.set(LiveUse(foreground = true, playing = false, steering = false, oneHost = true))
+        begin(enabled = true, oneHost = true)
+        assertEquals("opened", next())
+        state("ready")
+        assertNotNull(writtenToCore.poll(EVENT_SECONDS, TimeUnit.SECONDS))
+
+        // Force the exact interleaving hit under load: a server frame arrives and queues read("text")
+        // on the worker AFTER foreground flips false and BEFORE liveUseChanged() runs configure().
+        val workerHold = java.util.concurrent.CountDownLatch(1)
+        val workerEntered = java.util.concurrent.CountDownLatch(1)
+        driver.workers.first().submit {
+            workerEntered.countDown()
+            workerHold.await(5, TimeUnit.SECONDS)
+        }
+        assertTrue(workerEntered.await(5, TimeUnit.SECONDS))
+        assertTrue(socket.get()!!.send(word(99, 1)))
+        Thread.sleep(100)
+        uses.set(LiveUse(foreground = false, playing = false, steering = false, oneHost = true))
+        driver.liveUseChanged()
+        workerHold.countDown()
+
+        val leaving = awaitLeaving(2_000)
+        assertNotNull("frame racing foreground=false before configure() must not silently cancel before leaving", leaving)
+        assertEquals("closed", wire.poll(2_000, TimeUnit.MILLISECONDS))
+        state("away")
+        assertNull("no retry may be armed after leaving", wire.poll(2_500, TimeUnit.MILLISECONDS))
+        assertEquals(1, backend.asked.count { it == "GET /nexus/api/live" })
+    }
 }
