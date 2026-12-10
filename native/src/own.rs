@@ -211,6 +211,7 @@ fn ask(given: &OwnIn) -> Result<OwnOut, String> {
         }
         "list_next" => out.at = own.lists.next_check_ms(&given.key, given.now, seen),
         "list_owed" => out.yes = own.lists.owed_now(&given.key),
+        "list_editing" => out.yes = own.lists.in_flight(&given.key) > 0,
         "list_changing" => own.lists.changing(&given.key),
         "list_changed" => own.lists.changed(&given.key),
         "playlist_hint" => {
@@ -431,12 +432,18 @@ mod tests {
         }
 
         // Fence an own edit on playlist:p1: hint asks nothing for p1 and remembers nothing.
+        assert!(!run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes);
+        run(own, "list_changing", |g| { g.key = "playlist:p1".into() });
+        assert!(run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes);
         run(own, "list_changing", |g| { g.key = "playlist:p1".into() });
         let r3 = run(own, "playlist_hint", |g| {
             g.now = 2_000; g.shown = true; g.ids = vec!["p1".into()]; g.key = "playlist:p1".into();
         });
         assert_eq!(r3.tickets.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), vec!["playlists"]);
         run(own, "list_changed", |g| { g.key = "playlist:p1".into() });
+        assert!(run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes, "nested edit still in flight");
+        run(own, "list_changed", |g| { g.key = "playlist:p1".into() });
+        assert!(!run(own, "list_editing", |g| { g.key = "playlist:p1".into() }).yes);
         // Behind or offline asks nothing and remembers nothing.
         let r_hidden = run(own, "playlist_hint", |g| { g.now = 3_000; g.shown = false; g.all = true; g.key = "playlist:p1".into() });
         assert!(r_hidden.tickets.is_empty());

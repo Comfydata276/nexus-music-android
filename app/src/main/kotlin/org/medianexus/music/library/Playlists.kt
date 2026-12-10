@@ -128,6 +128,7 @@ class Playlists(
     private val onSettled: (String?) -> Unit = {},
     /** P85: fences hint reads on keys while an own edit is on its way. */
     private val onEditing: (List<String>, Boolean) -> Unit = { _, _ -> },
+    private val refreshList: () -> Unit = { scope.launch { runCatching { pages.fresh(listSpec()) } } },
 ) {
     /** Why a change can't be made now. */
     enum class Unavailable {
@@ -303,6 +304,7 @@ class Playlists(
                     busyNow.value = flights.keys
                 }
             }
+            if (refusal == null && (change is Change.Create || change is Change.Rename)) refreshList()
             done(refusal == null)
             // (Gone has been said where it was learnt.)
             if (refusal != null && refusal.outcome != PlaylistRefused.Outcome.GONE) refusals.emit(refusal)
@@ -411,7 +413,6 @@ class Playlists(
                     }
                 }
             }
-            if (change is Change.Create || change is Change.Rename) scope.launch { runCatching { pages.fresh(listSpec()) } }
         } catch (e: ApiError) {
             throw when {
                 e is ApiError.Server && e.code == 70L -> failed(PlaylistRefused.Outcome.GONE, e).also { gone(id, e) }

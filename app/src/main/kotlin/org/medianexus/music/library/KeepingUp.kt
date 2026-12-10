@@ -81,12 +81,14 @@ class KeepingUp(
 
     /** Starts the bar heart's readings. */
     fun start() {
+        var wasOffline = offline.value; var wasActive = front.value && !wasOffline
         scope.launch {
-            var wasOffline = offline.value
-            combine(song, front, offline) { _, _, off -> off }.collect { off ->
+            combine(song, front, offline) { _, inFront, off -> inFront to off }.collect { (inFront, off) ->
                 // Offline mode switched on: no answer to a look asked before now is taken.
                 if (off && !wasOffline) synchronized(hintLock) { if (offline.value) ask(Core.OwnIn(own = own, call = "offline", offline = true)) }
-                wasOffline = off
+                val active = inFront && !off
+                if (active && !wasActive) playingPlaylist()?.takeIf { it.startsWith("playlist:") }?.let { readPlaylistOnce(it, requireFront = true) }
+                wasOffline = off; wasActive = active
                 wake.trySend(Unit)
                 hintWake.trySend(Unit)
             }
@@ -138,6 +140,19 @@ class KeepingUp(
         if (over || keys.isEmpty()) return
         val call = if (active) "list_changing" else "list_changed"
         synchronized(hintLock) { for (k in keys) ask(Core.OwnIn(own = own, call = call, key = k)) }
+        if (!active) listsSettled.update { it + 1 }
+    }
+
+    fun playlistsChanged() = readPlaylistOnce("playlists")
+
+    private fun readPlaylistOnce(key: String, requireFront: Boolean = false) {
+        if (over) return
+        val ticket = synchronized(hintLock) {
+            val shown = front.value; val off = offline.value
+            if (off || (requireFront && !shown) || ask(Core.OwnIn(own = own, call = "list_editing", key = key)).yes) null
+            else ask(Core.OwnIn(own = own, call = "list_ask", key = key, moment = "playing", now = clock(), seen = Core.OwnSeen(onScreen = key in onScreen, windowShown = true, offline = false))).ticket
+        }
+        if (ticket != null) specFor(key)?.let { readListTicket(it, ticket, hintIo) }
     }
 
     fun playlistHintReceived(ids: List<String>?, all: Boolean) {
@@ -220,8 +235,14 @@ class KeepingUp(
             var next = moment
             // (Signed out, or its account let go of: the look ends, never taken for Offline.)
             while (!over) {
+                val settledBefore = listsSettled.value
                 val seen = Core.OwnSeen(onScreen = true, windowShown = true, offline = offline.value)
-                val ticket = ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = next, now = clock(), seen = seen)).ticket
+                var editing = false
+                val ticket = synchronized(hintLock) {
+                    editing = ask(Core.OwnIn(own = own, call = "list_editing", key = spec.key)).yes
+                    if (editing) null else ask(Core.OwnIn(own = own, call = "list_ask", key = spec.key, moment = next, now = clock(), seen = seen)).ticket
+                }
+                if (editing) { listsSettled.first { it != settledBefore }; continue }
                 next = "tick"
                 // The reading is the account's, not this screen's: a page left (or covered) with it
                 // out still tells core how it went, and a look waiting on it wakes (F5).

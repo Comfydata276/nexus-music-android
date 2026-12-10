@@ -109,6 +109,7 @@ class PlaylistHintsTest {
             reachable = { !offline.value }, username = "wren", scope = scope,
             onSettled = { id -> if (!offline.value) settled.add(id) },
             onEditing = keeping::playlistChanging,
+            refreshList = keeping::playlistsChanged,
         )
         plRef = playlists
         keeping.start()
@@ -119,6 +120,7 @@ class PlaylistHintsTest {
     fun p85HintUpdatesPlaylistsListOpenPlaylistAndPlayingPlaylistWithoutEcho() = runBlocking {
         val rig = rig()
         rig.keeping.front.value = true
+        kotlinx.coroutines.delay(50)
         playingKey = "playlist:p2"
         val lookOpen = scope.launch { rig.keeping.look(rig.playlistSpec("p1"), "opened") }
         val (openId, openInit) = withTimeout(never) { detailAsks.receive() }
@@ -406,5 +408,156 @@ class PlaylistHintsTest {
         rig.keeping.close()
         rigUndo.keeping.close()
         rigU.keeping.close()
+    }
+
+    /** P85 step 2 (F1): holding rename, create, or delete across two 30 s look times (60 s of the
+     *  test clock), with a peer hint arriving mid-hold, produces 0 list requests during the hold
+     *  and exactly 1 list request after the write settles. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun p85SlowRenameCreateDeleteHoldCutListPollsAndReadOnceAfterSettle() = kotlinx.coroutines.test.runTest {
+        for (op in listOf("rename", "create", "delete")) {
+            val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+            val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+            var t = 1_000_000L
+            val listCount = AtomicInteger(0)
+            val writeEntered = CompletableDeferred<Unit>()
+            val writeGate = CompletableDeferred<Unit>()
+            val p1 = Playlist(id = "p1", name = "Old", owner = "wren", songs = listOf(s1), songCount = 1)
+            val pages = PageCache(folder.newFolder(), testScope, dispatcher, clock = { t })
+            val likedSpec = PageSpec("liked", Found.serializer()) { Found() }
+            val likes = Likes(pages, likedSpec, { _, _, _, _, _ -> }, testScope, clock = { t })
+            val plSpec = PageSpec("playlists", ListSerializer(Playlist.serializer())) {
+                listCount.incrementAndGet()
+                listOf(p1)
+            }
+            val oneSpec: (String) -> PageSpec<Playlist> = { id -> PageSpec("playlist:$id", Playlist.serializer()) { p1 } }
+            val keeping = KeepingUp(
+                pages, likes, readSong = { Song(id = it) }, offline = MutableStateFlow(false),
+                scope = testScope, clock = { t }, wall = { t }, likedSpec = likedSpec, hintIo = dispatcher,
+                playlistsSpec = { plSpec }, playlistSpec = oneSpec,
+            )
+            val srv = object : PlaylistServer {
+                override suspend fun playlist(id: String) = p1
+                override suspend fun createPlaylist(name: String, songIds: List<String>): Playlist {
+                    writeEntered.complete(Unit); writeGate.await()
+                    return Playlist(id = "p-new", name = name, owner = "wren")
+                }
+                override suspend fun renamePlaylist(id: String, name: String) {
+                    writeEntered.complete(Unit); writeGate.await()
+                }
+                override suspend fun addToPlaylist(id: String, songIds: List<String>) {}
+                override suspend fun replacePlaylist(id: String, songIds: List<String>) {}
+                override suspend fun removeManyFromPlaylist(id: String, positions: List<Int>) {}
+                override suspend fun deletePlaylist(id: String) {
+                    writeEntered.complete(Unit); writeGate.await()
+                }
+            }
+            val playlists = Playlists(
+                srv, pages, listSpec = { plSpec }, playlistSpec = oneSpec,
+                reachable = { true }, username = "wren", scope = testScope,
+                onEditing = keeping::playlistChanging,
+                refreshList = keeping::playlistsChanged,
+            )
+            keeping.front.value = true
+            keeping.start()
+            val look = testScope.launch { keeping.look(plSpec, "opened") }
+            testScheduler.runCurrent()
+            assertEquals("$op: initial open look", 1, listCount.get())
+
+            val done = CompletableDeferred<Boolean>()
+            when (op) {
+                "rename" -> assertEquals(null, playlists.rename(p1, "Renamed") { done.complete(it) })
+                "create" -> assertEquals(null, playlists.create("Brand New", emptyList()) { done.complete(it) })
+                "delete" -> assertEquals(null, playlists.delete(p1) { done.complete(it) })
+            }
+            testScheduler.runCurrent()
+            assertTrue("$op: write must be held in flight", writeEntered.isCompleted)
+            val duringStart = listCount.get()
+
+            // Advance 60 s across two 30 s look times, with a peer hint arriving mid-hold.
+            t += 30_000; testScheduler.advanceTimeBy(30_000); testScheduler.runCurrent()
+            keeping.playlistHintReceived(listOf("p1"), all = false)
+            testScheduler.runCurrent()
+            t += 30_000; testScheduler.advanceTimeBy(30_000); testScheduler.runCurrent()
+            assertEquals("$op: zero list requests during 60 s hold across two looks + hint", duringStart, listCount.get())
+
+            // Release the held write: settle completes and triggers exactly 1 list request.
+            writeGate.complete(Unit)
+            testScheduler.runCurrent()
+            assertTrue("$op: write completed", done.isCompleted && done.await())
+            assertEquals("$op: exactly one list request after settle", duringStart + 1, listCount.get())
+
+            // No duplicate request for the next 20 s.
+            t += 20_000; testScheduler.advanceTimeBy(20_000); testScheduler.runCurrent()
+            assertEquals("$op: no duplicate list request within 20 s after settle", duringStart + 1, listCount.get())
+
+            look.cancel()
+            keeping.close()
+            testScope.cancel()
+        }
+    }
+
+    /** P85 step 2 (F5 first half): hints discarded while hidden; returning to the front reads the
+     *  playing playlist once so Up Next (pages.changes) follows the new order; nothing is read when
+     *  nothing from a playlist is playing or while offline. */
+    @Test
+    fun p85ReturnToFrontReadsPlayingPlaylistOnceAndSkipsWhenIdleOrOffline() = runBlocking {
+        val rig = rig()
+        rig.keeping.front.value = true
+        kotlinx.coroutines.delay(50)
+
+        // Start playing a playlist, then hide/lock the phone.
+        playingKey = "playlist:p-play"
+        rig.keeping.front.value = false
+        kotlinx.coroutines.delay(50)
+
+        // Hints while hidden are discarded and ask nothing.
+        rig.keeping.playlistHintReceived(listOf("p-play"), all = false)
+        rig.keeping.playlistHintReceived(null, all = true)
+        kotlinx.coroutines.delay(100)
+        assertTrue("hidden hints must not ask playing playlist", detailAsks.tryReceive().isFailure)
+
+        // Collect PageCache.changes (what PlaybackService collects to update Up Next).
+        val seenUpNext = CompletableDeferred<List<String>>()
+        val collector = scope.launch {
+            rig.pages.changes.first { it.key == "playlist:p-play" }.let { change ->
+                val pl = change.value as Playlist
+                seenUpNext.complete(pl.songs.map { it.id })
+            }
+        }
+        kotlinx.coroutines.delay(20)
+
+        // Return to the front -> exactly one read of the playing playlist; Up Next follows it.
+        rig.keeping.front.value = true
+        val (id, d) = withTimeout(never) { detailAsks.receive() }
+        assertEquals("p-play", id)
+        d.complete(Playlist(id = "p-play", name = "Road", owner = "wren", songs = listOf(s2, s1), songCount = 2))
+        assertEquals(listOf("s2", "s1"), withTimeout(never) { seenUpNext.await() })
+        collector.cancel()
+        kotlinx.coroutines.delay(120)
+        assertTrue("returning to front must read playing playlist only once", detailAsks.tryReceive().isFailure)
+
+        // Nothing read when nothing from a playlist is playing (null or album source).
+        for (source in listOf(null, "album:a1")) {
+            playingKey = source
+            rig.keeping.front.value = false
+            kotlinx.coroutines.delay(50)
+            rig.keeping.front.value = true
+            kotlinx.coroutines.delay(120)
+            assertTrue("source=$source must not read any playlist on return", detailAsks.tryReceive().isFailure)
+        }
+
+        // Nothing read while offline.
+        playingKey = "playlist:p-play"
+        offline.value = true
+        rig.keeping.front.value = false
+        kotlinx.coroutines.delay(50)
+        rig.keeping.front.value = true
+        kotlinx.coroutines.delay(120)
+        assertTrue("offline return to front must not read playing playlist", detailAsks.tryReceive().isFailure)
+        offline.value = false
+
+        rig.keeping.close()
     }
 }

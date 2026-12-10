@@ -268,6 +268,7 @@ class AccountGraph(
         recap = recap,
         onSettled = { id -> if (!reach.value.offline) wiring?.onPlaylistSettled?.invoke(id) },
         onEditing = keepingUp::playlistChanging,
+        refreshList = keepingUp::playlistsChanged,
     )
 
     /** The newest the app has seen of each song's plays and rating (a song's details). */
