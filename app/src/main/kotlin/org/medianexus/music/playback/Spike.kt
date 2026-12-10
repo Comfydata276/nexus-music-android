@@ -117,8 +117,9 @@ internal class Spike(
             "act" -> { val what = arg?.substringBefore(" "); val g = arg?.substringAfter("gen=")?.toIntOrNull()
                 if (g != gen) mark("ACTION $what gen=$g landed: stale (current gen=$gen fgid=$fgId), ignored")
                 else { mark("ACTION $what gen=$g landed: current (fgid=$fgId)"); if (what == "play" && fgId == PAUSED) toCard("Play pressed") } }
-            "teardown" -> { gen++; nm.cancel(PAUSED); cardWhenPlaying = false; releaseWhenPlaying = false; direct = false; exo.pause(); exo.stop(); release("teardown")
-                ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE); nm.cancel(LOCAL); nm.cancel(FOLLOW)
+            "teardown" -> { gen++; nm.cancel(PAUSED); cardWhenPlaying = false; releaseWhenPlaying = false; direct = false; exo.pause(); exo.stop()
+                // The designer's end order: foreground removed first, then the follower released, then owned rows cancelled.
+                ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE); release("teardown"); nm.cancel(LOCAL); nm.cancel(FOLLOW)
                 mark("stopForeground + cancels done"); service.stopSelf(); mark("stopSelf done") }
         }
     }
