@@ -557,6 +557,7 @@ internal class PhoneLink(
             refusalScope = out.obj("app_session")?.obj("scope")?.let(::AppScope)
         }
         var closedActiveLine = false
+        var becameReady = false
         val line = out.obj("line")
         synchronized(playerApply) {
             for (entry in (line?.get("effects") as? JsonArray).orEmpty()) {
@@ -577,6 +578,7 @@ internal class PhoneLink(
                     lineAway = false
                     authority?.let { learnNames(it.line, it.peers) }
                     fence.incrementAndGet()
+                    becameReady = true
                 }
                 effect.obj("places")?.let { body ->
                     val previous = authority ?: return@let
@@ -592,6 +594,10 @@ internal class PhoneLink(
         if (closedActiveLine) {
             drained()
             onLikeLineLost()
+        }
+        if (oneHost && becameReady) {
+            onLikeHint(null, true)
+            onPlaylistHint(null, true)
         }
         if (ready() && out["link_pause_reader"] == JsonPrimitive(true)) {
             synchronized(room) {

@@ -5,25 +5,16 @@ import android.app.Application
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/**
- * Synchronous, single-value state for the phone's live-line use (P86b).
- *
- * Updates to [Snapshot.foreground], [Snapshot.playing] and [Snapshot.holding] compute
- * [Snapshot.quietSince] atomically in one CAS, so no reader can see `eligible == false`
- * while `quietSince` is still unset. A cold process with all three false starts with
- * `quietSince == null` and never arms a quiet grace until it has been eligible.
- */
-internal class LiveUseState(private val clock: () -> Long = SystemClock::elapsedRealtime) {
+/** Synchronous, single-value state for the phone's live-line use (P86b, P90). */
+internal class LiveUseState {
     data class Snapshot(
         val foreground: Boolean = false,
         val playing: Boolean = false,
         /** Constant `false` until a later slice (B1r) supplies a follower hold via [setHolding]. */
         val holding: Boolean = false,
-        val quietSince: Long? = null,
     ) {
         val eligible: Boolean get() = foreground || playing || holding
     }
@@ -39,13 +30,7 @@ internal class LiveUseState(private val clock: () -> Long = SystemClock::elapsed
     private fun update(transform: (Snapshot) -> Snapshot): Snapshot {
         while (true) {
             val before = state.value
-            val next = transform(before)
-            val quietSince = when {
-                next.eligible -> null
-                before.eligible -> clock()
-                else -> before.quietSince
-            }
-            val settled = next.copy(quietSince = quietSince)
+            val settled = transform(before)
             if (state.compareAndSet(before, settled)) return settled
         }
     }

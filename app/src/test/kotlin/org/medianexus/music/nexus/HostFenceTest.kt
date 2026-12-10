@@ -1,8 +1,6 @@
 package org.medianexus.music.nexus
 
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -41,15 +39,12 @@ class HostFenceTest {
     }
 
     @Test
-    fun thePausedPhonesDeadlineIsOneHostsOnly() {
-        val quiet = LiveUse(foreground = false, playing = false, steering = true, quietSince = 1_000, oneHost = true)
-        assertEquals(1_000 + LiveUse.PAUSED_LINE_MILLIS, quiet.pausedDeadline)
-        assertEquals(30_000L, LiveUse.PAUSED_LINE_MILLIS)
-        assertNull(quiet.copy(oneHost = false).pausedDeadline)
-        assertNull(quiet.copy(foreground = true).pausedDeadline)
-        assertNull(quiet.copy(playing = true).pausedDeadline)
-        assertNull(quiet.copy(quietSince = null).pausedDeadline)
-        // Steer mode's eligibility is today's.
-        assertFalse(quiet.copy(oneHost = false).eligible)
+    fun liveUseEligibilityCoversForegroundPlayingAndHolding() {
+        val idle = LiveUse(foreground = false, playing = false, steering = true, oneHost = true)
+        assertFalse(idle.eligible)
+        assertTrue(idle.copy(foreground = true).eligible)
+        assertTrue(idle.copy(playing = true).eligible)
+        assertTrue(idle.copy(holding = true).eligible)
+        assertFalse(idle.copy(oneHost = false).eligible)
     }
 }
