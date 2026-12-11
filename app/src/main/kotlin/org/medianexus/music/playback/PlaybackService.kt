@@ -142,7 +142,9 @@ class PlaybackService : MediaLibraryService() {
                 settle = { graph.watch.state.first { it.sure } },
                 liked = { account.likes.isLiked(it) },
                 refused = { account.api.login.isRefused },
-                line = { graph.nexus?.shown?.value?.car },
+                // Core's line, else at once the phone's own (as Now Playing says it): never
+                // the online tabs drawn bare while the login is set aside (P97).
+                line = { carSignInLine() },
             ),
             mixes = { account.mixes.state.value },
             // The order chosen for a list on the phone: the very order its page shows (P37).
@@ -1196,6 +1198,14 @@ class PlaybackService : MediaLibraryService() {
         // The music login set aside, or renewed: the car's tabs show something else now (what
         // is online is out of reach meanwhile, with the machine's line at their head).
         next.scope.launch { now.api.login.setAside.drop(1).collect { if (era === next) reload() } }
+        // Core's line for the car arriving or changing while set aside: the online tabs read
+        // again once, so they carry core's words rather than the phone's own (P97).
+        next.scope.launch {
+            val nexus = graph.nexus ?: return@launch
+            nexus.shown.map { it?.car }.distinctUntilChanged().drop(1).collect {
+                if (era === next && now.api.login.isRefused) for (node in listOf(CarNode.Home, CarNode.Playlists, CarNode.Library)) session.notifyChildrenChanged(CarIds.format(node), Int.MAX_VALUE, null)
+            }
+        }
         // **What waited for the music login's renewal is tried once more under it** (6.3): the
         // entry that stopped for it, made ready again from where it stopped, if it is still the
         // one playing in this account's turn.
@@ -2803,7 +2813,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun carSignInLine(): String =
-        graph.nexus?.shown?.value?.car ?: getString(R.string.car_sign_in_refused)
+        graph.nexus?.shown?.value?.car?.takeIf { it.isNotEmpty() } ?: getString(R.string.car_sign_in_refused)
 
     private fun finishWithError() {
         listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.ERROR,
