@@ -62,6 +62,18 @@ class RequestsQueueTest {
     }
 
     @Test
+    fun libraryRowDropsItsCountWhileNotConnected() {
+        // One live row on the server, the phone in Offline mode (not connected): plain "Requests", as Windows.
+        val view = QueueView(scope(account = 1), listOf(row(1, "List of albums", "0 of 6 added")), sidebar = "Requests (1)")
+        assertEquals("Requests", libraryRequestsLabel(view, connected = false, plain = "Requests"))
+        // The same view while connected keeps its count; no view at all is plain.
+        assertEquals("Requests (1)", libraryRequestsLabel(view, connected = true, plain = "Requests"))
+        assertEquals("Requests", libraryRequestsLabel(null, connected = true, plain = "Requests"))
+        // The view itself is kept (the page does not empty while Offline).
+        assertEquals("Requests (1)", view.sidebar)
+    }
+
+    @Test
     fun applyChecksAccountAndSessionAndPreservesRowsAcrossErrors() {
         val a1 = scope(account = 1, session = 10, life = 1)
         val a1NewLife = scope(account = 1, session = 10, life = 2)

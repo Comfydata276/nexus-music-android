@@ -208,7 +208,7 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
             if (requestsOn) item(key = "requests", contentType = "row") {
                 val access by ui.graph.requestsRouter.access.collectAsStateWithLifecycle()
                 val queue = requestsHere?.pages?.queue?.state?.collectAsStateWithLifecycle()?.value?.forScope(access.scope)
-                val label = queue?.sidebar?.takeIf { it.isNotEmpty() } ?: stringResource(R.string.requests)
+                val label = org.medianexus.music.requests.libraryRequestsLabel(queue, requestsHere?.connected == true, stringResource(R.string.requests))
                 ListRow(label, "", onClick = { ui.open(Route.Requests) }) {
                     Box(
                         Modifier.size(56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.rowCoverRadius)).background(Theme.colors.raised),

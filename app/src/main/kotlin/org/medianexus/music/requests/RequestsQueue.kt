@@ -27,6 +27,11 @@ internal data class QueueView(
     fun forScope(current: AppScope?): QueueView = if (current != null && scope?.sameSession(current) == true) this else QueueView()
 }
 
+/** The Library row's words: "Requests (n)" from the queue view only while connected (as the
+ *  Requests page hides its queue then); Offline keeps the view but shows plain words. */
+internal fun libraryRequestsLabel(queue: QueueView?, connected: Boolean, plain: String): String =
+    queue?.sidebar?.takeIf { connected && it.isNotEmpty() } ?: plain
+
 internal sealed interface QueueReply {
     data class Got(val inProgress: List<QueueRow>, val failed: List<QueueRow>, val sidebar: String) : QueueReply
     data class Failed(val words: String) : QueueReply
