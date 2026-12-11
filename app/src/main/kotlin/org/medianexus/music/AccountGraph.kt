@@ -853,6 +853,9 @@ class AccountGraph(
         scope.launch {
             reach.map { it.offline }.distinctUntilChanged().drop(1).collect { offline -> if (!offline) launch { checkCopy() } }
         }
+        // And once when a music sign-in is accepted after a refusal (Search asks the server until
+        // the copy is whole), unless a check is running already.
+        scope.launch { api.login.renewals.drop(1).collect { if (!copy.checking) checkCopy() } }
         // A list downloaded whole follows its kept page: its order, and the songs it gains.
         downloads?.let { downloads ->
             scope.launch {

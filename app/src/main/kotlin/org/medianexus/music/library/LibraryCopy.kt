@@ -186,6 +186,9 @@ class LibraryCopy(
         opened.value = true
     }
 
+    /** Whether a [check] (or [open], read once at start, before the first check) is running now. */
+    val checking: Boolean get() = lock.isLocked
+
     /**
      * Asks the server how its library stands and, if the copy is out of date (or there is
      * none), fetches it. Returns whether a copy was fetched. Throws what asking the server
