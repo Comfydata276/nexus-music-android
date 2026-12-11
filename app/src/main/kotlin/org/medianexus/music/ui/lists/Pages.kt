@@ -501,6 +501,7 @@ fun GenrePage(route: Route.Genre) {
         }
         return
     }
+    org.medianexus.music.ui.parts.SetAsidePage.AgainWhenAccepted(pages.failed?.message, { scope.launch { pages.retry() } })
     Column(Modifier.fillMaxSize()) {
         TitleBar(route.name, onBack = ui.navigator::backPressed)
         Refreshable(feed.refreshing, {

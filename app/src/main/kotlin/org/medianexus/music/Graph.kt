@@ -890,6 +890,7 @@ class Graph(
                 // for it go on. (Playback's own entry: the service's era.)
                 if (account != null) account.scope.launch {
                     account.api.login.renewals.drop(1).collect {
+                        if (watch.renewed()) return@collect // ("Back online" held back for it: all of the below, and said.)
                         reconnected()
                         account.downloads?.let { downloads ->
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) { downloads.retryFailed(onlyNetwork = true) }

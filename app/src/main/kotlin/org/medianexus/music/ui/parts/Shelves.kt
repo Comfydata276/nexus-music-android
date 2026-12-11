@@ -128,6 +128,13 @@ object SetAsidePage {
     @Composable
     fun now(message: String): Boolean = message == WRONG && checkingByItself(message, (org.medianexus.music.ui.shell.LocalUi.current.graph.accounts.state
         .collectAsStateWithLifecycle().value?.api?.login?.setAside ?: NEVER).collectAsStateWithLifecycle().value)
+
+    /** P93b: a page that said so, and is not a feed (those follow `Graph.reconnects`), asks again once when accepted. */
+    @Composable
+    fun AgainWhenAccepted(message: String?, again: () -> Unit, aside: Boolean = now(WRONG.orEmpty())) {
+        val was = androidx.compose.runtime.remember { booleanArrayOf(aside) }
+        LaunchedEffect(aside) { if (was[0] && !aside && message == WRONG) again(); was[0] = aside }
+    }
 }
 
 /** The line that says a check with the server failed, over a page that still shows what it

@@ -335,6 +335,7 @@ private fun AlbumsPart(sorting: Pair<Int, (Int) -> Unit>, places: SortPlaces) {
             restoring = false
         }
     }
+    org.medianexus.music.ui.parts.SetAsidePage.AgainWhenAccepted(pages.failed?.message, { scope.launch { pages.retry() } })
     Column(Modifier.fillMaxSize()) {
         ChipRow(ALBUM_SORTS.map { stringResource(it.first) }, selected = sort, onChoose = choose)
         Refreshable(feed.refreshing, {

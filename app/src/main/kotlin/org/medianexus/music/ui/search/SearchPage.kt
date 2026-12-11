@@ -237,6 +237,7 @@ internal fun SearchPage(
         ChipRow(kinds, selected = kind, onChoose = { kind = it })
         val results = input.answer
         val error = input.error?.takeUnless { offline && it is ApiError.Network }
+        org.medianexus.music.ui.parts.SetAsidePage.AgainWhenAccepted(error?.message, tryAgain)
         // A debug build says how soon after a keystroke its results were on the screen (the
         // frame after they were composed); never the words.
         if (org.medianexus.music.BuildConfig.DEBUG && results != null) {

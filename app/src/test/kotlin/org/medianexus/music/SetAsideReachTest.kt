@@ -143,4 +143,81 @@ class SetAsideReachTest {
         assertEquals(1, pings)
         assertEquals(0, caughtUp + online)
     }
+
+    // ---- P93b: no "Back online" while the sign-in is still refused -----------------------------
+
+    @Test
+    fun aRefusalAfterAnOutageSaysNoBackOnlineUntilTheSignInIsAccepted() = runTest {
+        val watch = watch()
+        answer = { throw ApiError.Network("gone") }
+        watch.check()
+        runCurrent()
+        assertTrue(watch.pill())
+        // The server answers again, refusing the sign-in (a lockout): that answer sets the login aside.
+        answer = { aside = true; throw ApiError.Server(40, "Wrong username or password") }
+        advanceTimeBy(ServerWatch.AGAIN_MILLIS + 1)
+        assertFalse(watch.pill())
+        assertEquals("no Back online while the pages say the sign-in was refused", 0, online)
+        assertEquals("the pages asked again, quietly (they say the refusal)", 1, caughtUp)
+        // Core's check is accepted, then the login renewed: Back online now, and its catching up.
+        watch.musicChecked(Heard.THERE)
+        assertEquals(0, online)
+        aside = false
+        assertTrue(watch.renewed())
+        assertEquals(1, online)
+        assertFalse("said once", watch.renewed())
+        assertEquals(1, online)
+    }
+
+    @Test
+    fun coresCheckFindingTheServerBackWhileRefusedSaysBackOnlineAtTheRenewal() = runTest {
+        val watch = watch()
+        aside = true
+        answer = { throw ApiError.Server(40, "") }
+        watch.musicChecked(Heard.GONE)
+        assertTrue(watch.pill())
+        watch.musicChecked(Heard.THERE)
+        assertFalse(watch.pill())
+        assertEquals(0, online)
+        assertEquals(1, caughtUp)
+        aside = false
+        assertTrue(watch.renewed())
+        assertEquals(1, online)
+    }
+
+    @Test
+    fun aRenewalWithNoReturnHeldBackSaysNothing() = runTest {
+        val watch = watch()
+        watch.check()
+        runCurrent()
+        assertFalse(watch.renewed())
+        // Back while not refused: Back online at once, as before; the renewal after says nothing more.
+        answer = { throw ApiError.Network("gone") }
+        watch.check()
+        runCurrent()
+        answer = {}
+        advanceTimeBy(ServerWatch.AGAIN_MILLIS + 1)
+        assertEquals(1, online)
+        assertFalse(watch.renewed())
+        assertEquals(1, online)
+    }
+
+    @Test
+    fun offlineByHandOrTheAccountGoneMeanwhileOwesNoBackOnline() = runTest {
+        val watch = watch()
+        aside = true
+        watch.musicChecked(Heard.GONE)
+        watch.musicChecked(Heard.THERE)
+        watch.manual(true)
+        aside = false
+        assertFalse(watch.renewed())
+        watch.manual(false)
+        aside = true
+        watch.musicChecked(Heard.GONE)
+        watch.musicChecked(Heard.THERE)
+        watch.reset()
+        aside = false
+        assertFalse(watch.renewed())
+        assertEquals(0, online)
+    }
 }

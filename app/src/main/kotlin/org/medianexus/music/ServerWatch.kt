@@ -104,6 +104,9 @@ class ServerWatch(
         }?.invoke()
     }
 
+    /** P93b: the set-aside login was renewed (accepted): "Back online" now, if it was held back for it. */
+    fun renewed(): Boolean = synchronized(lock) { (owed && !now.value.offline).also { owed = false } }.also { if (it) cameOnline() }
+
     private val now = MutableStateFlow(Reach())
     val state: StateFlow<Reach> = now.asStateFlow()
 
@@ -162,6 +165,9 @@ class ServerWatch(
      *  start-up): its first answer is not a return worth announcing. */
     @Volatile private var assumed = false
 
+    /** Back while the sign-in was set aside: "Back online" waits for its renewal ([renewed]). */
+    private var owed = false
+
     /**
      * An account has just been taken on (the app has started, or someone signed in). If the
      * phone has no network at all, the server is out of reach **from this instant**: nothing
@@ -201,7 +207,7 @@ class ServerWatch(
             val was = now.value
             if (was.manual == on) return
             if (on) {
-                switchedOff = false
+                switchedOff = false; owed = false
                 now.value = was.copy(manual = true)
                 return
             }
@@ -249,7 +255,7 @@ class ServerWatch(
             loop = null
             asking?.cancel()
             asking = null
-            assumed = false
+            assumed = false; owed = false
             now.value = now.value.copy(unreachable = false, sure = true)
         }
     }
@@ -380,6 +386,7 @@ class ServerWatch(
             assumed = false
             return caughtUp
         }
+        if (setAside()) { owed = true; return caughtUp }
         return cameOnline
     }
 
