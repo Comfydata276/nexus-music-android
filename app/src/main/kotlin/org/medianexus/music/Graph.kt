@@ -785,6 +785,7 @@ class Graph(
         }
         scope.launch { car.state.collect { recording.diagnostics.car(it.connected) } }
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
+        org.medianexus.music.playback.FollowerService.watch(this, app) // SPIKE b1s
         // P71: the screen lit or dark changes what paints the followed player: a turn at once.
         if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) {
             val screen = object : android.content.BroadcastReceiver() {

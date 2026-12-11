@@ -137,6 +137,12 @@
             android:name="androidx.media3.session.MediaButtonReceiver"
             android:exported="false" />
 
+        <!-- SPIKE b1s (never merged): the isolated "Following my PC" follower. -->
+        <service
+            android:name=".playback.FollowerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
         <!-- Downloads carried on with nothing on screen, and after a restart (DownloadKeeper). -->
         <service
             android:name=".downloads.DownloadsJob"
