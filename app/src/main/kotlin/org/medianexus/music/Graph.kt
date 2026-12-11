@@ -503,13 +503,13 @@ class Graph(
         // The record of refused moves is the signed-in account's own, read from its folder; none
         // signed out (P43 item 3, C36 M1).
         scope.launch(Dispatchers.IO) { accounts.state.map { it?.account?.key }.distinctUntilChanged().collect(linkRefusals::account) }
-        // P95: core's notice about the music sign-in, as a toast once each time it comes on (C80).
+        // P95: core's notice about the music sign-in, as a toast once for each set of words (C80).
         scope.launch {
-            var told = false
-            kotlinx.coroutines.flow.combine(made.shown.map { shown -> shown?.music?.takeIf { shown.musicNeedsAttention } }, front, car.state.map { it.connected }) { words, front, car -> words to (front && !car) }
-                .distinctUntilChanged().collect { (words, seen) ->
-                    if (MusicNotice.due(words != null, seen, told)) toasts.show(words!!)
-                    told = MusicNotice.told(words != null, seen, told)
+            var told: String? = null
+            kotlinx.coroutines.flow.combine(made.shown.map { it?.music to (it?.musicNeedsAttention == true) }, front, car.state.map { it.connected }) { (words, on), front, car -> Triple(on, words, front && !car) }
+                .distinctUntilChanged().collect { (on, words, seen) ->
+                    if (MusicNotice.due(on, words, seen, told)) toasts.show(words!!)
+                    told = MusicNotice.told(on, words, seen, told)
                 }
         }
         // Keep the process available while the Nexus sign-in completes.
@@ -526,7 +526,10 @@ class Graph(
     }
 
     /** P95: "Try again" while the music sign-in is refused: core's check now if its limit allows (C80); if not, said so. */
-    fun checkMusicNow() { nexus?.checkMusicNow { sent -> if (!sent) toasts.show(app.getString(R.string.music_just_checked)) } }
+    fun checkMusicNow() {
+        if (settings.value.offline) return toasts.show(app.getString(R.string.offline_mode_on))
+        nexus?.checkMusicNow { sent -> if (!sent) toasts.show(app.getString(R.string.music_just_checked)) }
+    }
 
     val toasts = Toasts(
         account = { (session.state.value as? SessionState.SignedIn)?.account?.key },

@@ -19,11 +19,11 @@ sealed interface Notice {
     data object SettingsNotSaved : Notice
 }
 
-/** P95: core's notice about the music sign-in (C80), told as a toast once each time it comes on,
+/** P95: core's notice about the music sign-in (C80), told as a toast once for each set of words (kept until they go),
  *  where it is seen (in front, not in the car): at once, or when next seen while still on. */
 object MusicNotice {
-    fun due(on: Boolean, seen: Boolean, told: Boolean): Boolean = on && seen && !told
-    fun told(on: Boolean, seen: Boolean, told: Boolean): Boolean = on && (told || seen)
+    fun due(on: Boolean, words: String?, seen: Boolean, told: String?): Boolean = on && seen && words != null && words != told
+    fun told(on: Boolean, words: String?, seen: Boolean, told: String?): String? = if (words == null) null else if (due(on, words, seen, told)) words else told
 }
 
 /** The notices waiting to be seen, oldest first. */

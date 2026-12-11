@@ -49,6 +49,7 @@ class CheckMusicNowTest {
 
         const val NO_NEWER = "Your music server turned down your sign-in, and your Nexus server has no newer one. Ask whoever runs your server. What's downloaded plays meanwhile."
         const val JUST_CHECKED = "Just checked. Checking again by itself."
+        const val OFFLINE = "Offline mode: only downloaded songs will play"
     }
 
     private val app = RuntimeEnvironment.getApplication()
@@ -163,5 +164,24 @@ class CheckMusicNowTest {
         waitFor("the notice gone") { nexus.shown.value?.takeIf { !it.musicNeedsAttention && it.music != NO_NEWER } }
         assertFalse(nexus.checkPressed.value)
         assertEquals(1, said.count { it == NO_NEWER })
+    }
+
+    @Test
+    fun tryAgainInOfflineModeSaysOfflineAndSendsNothing() {
+        val (graph, nexus) = refused()
+        val said = CopyOnWriteArrayList<String>()
+        listening.launch { graph.toasts.shown.collect { said += it } }
+        graph.switchOffline(true)
+        waitFor("core told Offline") { true.takeIf { graph.offline.on } }
+        Thread.sleep(200)
+        // Past core's limit, so a press that reached core would be refused only for Offline.
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(31))
+        val before = pings()
+        graph.checkMusicNow()
+        waitFor("the Offline toast") { said.takeIf { OFFLINE in it } }
+        Thread.sleep(500)
+        assertFalse("never \"just checked\" in Offline", JUST_CHECKED in said)
+        assertEquals("nothing to the music server", before, pings())
+        assertFalse(nexus.checkPressed.value)
     }
 }
