@@ -233,9 +233,15 @@ class PlaylistsTest {
     fun aChangeRefusedOrWhoseAnswerWasLostRecordsNothing() = runBlocking<Unit> {
         for (trouble in listOf(Trouble.REFUSE, Trouble.LOSE_ANSWER)) {
             for (case in listOf("remove", "add", "rename", "delete", "create")) {
-                server.elsewhere("p1", "a b c d e")
-                server.names["p1"] = "Mix"
-                val page = opened()
+                // Each case on a playlist of its own, as a server gives them (it never gives a
+                // deleted playlist's id to another). After a change whose answer was lost the phone
+                // reads the playlist again (its catch-up), and that read may still be on its way
+                // when the next case begins: on one shared "p1", the next case's opening joined the
+                // catch-up read of the playlist just deleted and was told it was gone (K4).
+                val id = "${trouble.name.lowercase()}-$case"
+                server.elsewhere(id, "a b c d e")
+                server.names[id] = "Mix"
+                val page = opened(id)
                 server.trouble[case] = trouble
                 when (case) {
                     "remove" -> undoable { playlists.remove(page, listOf(0), it) }
@@ -244,8 +250,8 @@ class PlaylistsTest {
                     "delete" -> made { playlists.delete(page, it) }
                     else -> made { playlists.create("Night", songs("q"), it) }
                 }
+                assertNull("$trouble $case: the change reached the server", server.trouble[case])
                 assertEquals("$trouble $case", emptyList<RecapAction>(), recap.actions())
-                server.lists.keys.filter { it != "p1" }.forEach { server.lists.remove(it) }
             }
         }
     }
