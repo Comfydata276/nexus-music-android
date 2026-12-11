@@ -25,6 +25,9 @@ data class Reach(
 ) {
     /** Nothing should be expected of the server (Windows' `is_offline`). */
     val offline: Boolean get() = manual || unreachable
+
+    /** The title bar's pill: by hand, or out of reach once known and not the home network's. */
+    fun pill(blocked: Boolean): Boolean = offline && (manual || (sure && !blocked))
 }
 
 /**
@@ -87,7 +90,20 @@ class ServerWatch(
     private val wanted: () -> Boolean = { true },
     /** The clock the time out of reach is counted on (milliseconds). */
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    /** The music login is set aside (P89): asks are refused by the phone itself, unsent. */
+    private val setAside: () -> Boolean = { false },
 ) {
+    enum class Heard { THERE, GONE, NOTHING }
+
+    /** P93: core's check of the set-aside login ended ([checked]); only it reaches the server. */
+    fun musicChecked(heard: Heard) {
+        if (heard == Heard.NOTHING) return
+        synchronized(lock) {
+            applied = turns.incrementAndGet()
+            if (heard == Heard.THERE) answered() else null.also { switchedOff = false; gone() }
+        }?.invoke()
+    }
+
     private val now = MutableStateFlow(Reach())
     val state: StateFlow<Reach> = now.asStateFlow()
 
@@ -241,6 +257,7 @@ class ServerWatch(
     private suspend fun askOnce(first: Boolean = false) {
         val asked = generation.get()
         val turn = turns.incrementAndGet()
+        val aside = setAside()
         // (May not be asked: the same as no answer.)
         val error: ApiError? = if (!mayAsk()) {
             NOT_ASKED
@@ -259,18 +276,14 @@ class ServerWatch(
             // news, and changes nothing. Asked and acted on in one step (see [turns]).
             if (turn < applied) return
             applied = turn
-            when {
-                error == null -> answered()
-                error.signInRefused -> {
-                    now.value = now.value.copy(sure = true)
-                    switchedOff = false
-                    signInGone
-                }
+            when (heard(error, aside)) {
+                Heard.THERE -> answered()
+                Heard.NOTHING -> null
                 // No answer, an error page from something in front of the server, or an
                 // error from the server itself: none of those is the server back, and none a
                 // reason to sign out (Windows' check_connection). Carry on with what's on the
                 // phone and keep asking.
-                else -> {
+                Heard.GONE -> {
                     switchedOff = false
                     gone()
                     null
@@ -278,6 +291,7 @@ class ServerWatch(
             }
         }
         tell?.invoke()
+        if (error?.signInRefused == true) signInGone()
     }
 
     /**
@@ -370,6 +384,20 @@ class ServerWatch(
     }
 
     companion object {
+        /** A refused sign-in is the server answering (Windows), unless set aside before: unsent. */
+        fun heard(error: ApiError?, asideBefore: Boolean): Heard = when {
+            error == null -> Heard.THERE
+            error.signInRefused -> if (asideBefore) Heard.NOTHING else Heard.THERE
+            else -> Heard.GONE
+        }
+
+        /** Core's check (`Subsonic.checkLogin`): yes or no, there; asked and no answer, gone. */
+        fun checked(outcome: String?, asked: Boolean): Heard = when (outcome) {
+            "accepted", "refused" -> Heard.THERE
+            null -> Heard.NOTHING
+            else -> if (asked) Heard.GONE else Heard.NOTHING
+        }
+
         /** An ask that may not be made (see `mayAsk`). */
         private val NOT_ASKED = ApiError.Network("Not asked.")
 

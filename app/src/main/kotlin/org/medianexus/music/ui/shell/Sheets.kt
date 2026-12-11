@@ -230,7 +230,7 @@ fun OfflinePill(modifier: Modifier = Modifier) {
     val blocked = ui.graph.localAccess.blocked.collectAsStateWithLifecycle().value
     // (Not while it isn't yet known: offline mode has just been switched off and the server
     // is being asked. "Can't reach server" is said once that is what was found.)
-    if (!reach.offline || (!reach.manual && !reach.sure) || (blocked && !reach.manual)) return
+    if (!reach.pill(blocked)) return
     val colors = Theme.colors
     val words = stringResource(if (reach.manual) R.string.offline_mode else R.string.cant_reach_server_short)
     val said = stringResource(R.string.offline_named, words)

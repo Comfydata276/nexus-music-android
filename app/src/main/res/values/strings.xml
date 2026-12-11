@@ -31,6 +31,7 @@
     <string name="loading">Loading…</string>
     <string name="page_failed">Couldn\'t load this page</string>
     <string name="try_again">Try again</string>
+    <string name="music_checking_by_itself">The music server didn\'t accept the sign-in. Checking again by itself.</string>
     <!-- The search, waiting for what is beyond the library (the Windows app's words). -->
     <string name="search_looking_beyond">Looking for songs, artists and albums beyond your library…</string>
 

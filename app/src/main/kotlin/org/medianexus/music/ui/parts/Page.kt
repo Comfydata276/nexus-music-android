@@ -155,10 +155,11 @@ fun PageStatus(
                     centred.semantics { heading() },
                     style = Theme.type.title.copy(fontSize = Theme.type.section.fontSize, color = colors.text, textAlign = TextAlign.Center),
                 )
-                BasicText(state.message, centred, style = Theme.type.body.copy(color = colors.muted, textAlign = TextAlign.Center))
+                val aside = SetAsidePage.now(state.message)
+                BasicText(if (aside) stringResource(R.string.music_checking_by_itself) else state.message, centred, style = Theme.type.body.copy(color = colors.muted, textAlign = TextAlign.Center))
                 // (Try again is the person waiting for the server: P39.)
                 val ui = org.medianexus.music.ui.shell.LocalUi.current
-                TextButton(stringResource(R.string.try_again), { ui.waitingForServer(); onRetry() })
+                if (!aside) TextButton(stringResource(R.string.try_again), { ui.waitingForServer(); onRetry() })
             }
         }
     }

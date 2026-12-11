@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -117,11 +118,25 @@ fun Refreshable(
     )
 }
 
+/** P93: "wrong username or password" while core re-checks the set-aside login by itself: said so,
+ *  with no Try again (it would send nothing; core offers no way to ask sooner in its limit). */
+object SetAsidePage {
+    private val WRONG = org.medianexus.music.net.ApiError.Server(40L, "").message
+    private val NEVER = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    fun checkingByItself(message: String, setAside: Boolean): Boolean = setAside && message == WRONG
+
+    @Composable
+    fun now(message: String): Boolean = message == WRONG && checkingByItself(message, (org.medianexus.music.ui.shell.LocalUi.current.graph.accounts.state
+        .collectAsStateWithLifecycle().value?.api?.login?.setAside ?: NEVER).collectAsStateWithLifecycle().value)
+}
+
 /** The line that says a check with the server failed, over a page that still shows what it
  *  had. */
 @Composable
 fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modifier) {
     val colors = Theme.colors
+    val aside = SetAsidePage.now(message)
     Row(
         modifier
             .fillMaxWidth()
@@ -133,12 +148,12 @@ fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modif
     ) {
         Icon(R.drawable.ic_wifi_off, size = 18.dp, tint = colors.warm)
         BasicText(
-            message,
+            if (aside) stringResource(R.string.music_checking_by_itself) else message,
             Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 10.dp),
             style = Theme.type.rowDetail.copy(color = colors.text),
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
         )
-        LinkText(stringResource(R.string.try_again), onRetry, color = colors.text)
+        if (!aside) LinkText(stringResource(R.string.try_again), onRetry, color = colors.text)
     }
 }

@@ -212,6 +212,7 @@ class Graph(
         // answer, so asking is for nothing. Allowed, asking resumes (see localAccess.allowed).
         mayAsk = { !localAccess.certain.value },
         wanted = ::wantsToKnow,
+        setAside = { accounts.state.value?.api?.login?.isRefused == true },
     )
 
     internal val liveUseState = if (BuildConfig.NEXUS_LIVE) org.medianexus.music.nexus.LiveUseState() else null
@@ -407,7 +408,11 @@ class Graph(
                 override fun refused(count: String, generation: String) = session.refused(count, generation)
                 override fun checkMusic(count: String, generation: String, done: (String) -> Unit) {
                     scope.launch(Dispatchers.IO) {
-                        done(accounts.state.value?.api?.checkLogin(count, generation) ?: "no_answer")
+                        val account = accounts.state.value
+                        var asked = true
+                        val outcome = account?.api?.checkLogin(count, generation) { asked = false }
+                        if (account != null && accounts.state.value === account) watch.musicChecked(ServerWatch.checked(outcome, asked))
+                        done(outcome ?: "no_answer")
                     }
                 }
                 override fun signOutPressed() = this@Graph.signOutPressed()

@@ -361,17 +361,17 @@ class Subsonic(
         return ServerInfo(version)
     }
 
-    /** P89: one marked `ping` for a refused login; never writes reach state. */
-    suspend fun checkLogin(count: String, generation: String): String? {
+    /** P89: one marked `ping` for a refused login; never writes reach state (`notAsked`: never sent, P93). */
+    suspend fun checkLogin(count: String, generation: String, notAsked: () -> Unit = {}): String? {
         val pass = login.pass
         if (pass.retired || pass.handed.count != count || pass.generation != generation) return null
-        if (offline.on) return "no_answer"
+        if (offline.on) return "no_answer".also { notAsked() }
         val req = try {
             buildRequest(url("ping", emptyList(), CLIENT_NAME, pass.handed)) {
                 get().header("Connection", "close").tag(MusicLogin.CheckPass::class.java, MusicLogin.CheckPass(pass, offline))
             }
         } catch (_: ApiError) {
-            return "no_answer"
+            return "no_answer".also { notAsked() }
         }
         val call = checkHttp.newCall(req).apply { timeout().timeout(Http.API_TIMEOUT_SECONDS * 1000, TimeUnit.MILLISECONDS) }
         return try {
@@ -390,7 +390,8 @@ class Subsonic(
                     else -> "no_answer"
                 }
             }
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            if (e is NotSentYet || e is RefusedLogin) notAsked()
             "no_answer"
         }
     }
