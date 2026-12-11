@@ -69,7 +69,9 @@ fun RequestsPage() {
     val pages = here.pages
     val batch by pages.serverBatch.state.collectAsStateWithLifecycle()
     val queueRaw by pages.queue.state.collectAsStateWithLifecycle()
-    val queue = remember(queueRaw, access.scope) { queueRaw.forScope(access.scope) }
+    // The list this phone's own batch block shows is not also an "In progress" row (C79).
+    val ownBatch = batch.takeIf { pages.batchVisible(it.scope) }
+    val queue = remember(queueRaw, access.scope, ownBatch?.job) { queueRaw.forScope(access.scope).showing(ownBatch?.job) }
     val liveChanges by pages.queue.liveChanges.collectAsStateWithLifecycle()
     val resources = LocalResources.current
     val upgrade = ui.graph.requestsUpgrade
@@ -216,7 +218,7 @@ fun RequestsPage() {
                     }
                     // Nothing on its way, or why Lidarr couldn't say (which is said under what has
                     // arrived, too: that much is known on the phone).
-                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue)) {
+                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue, ownLines = !ownBatch?.rows.isNullOrEmpty())) {
                         item(key = "empty", contentType = "said") { Said(waiting.empty, onRetry = if (waiting.failed) model::again else null) }
                     }
                 }

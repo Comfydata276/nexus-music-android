@@ -21,10 +21,18 @@ internal data class QueueView(
     val failed: List<QueueRow> = emptyList(),
     val sidebar: String = "",
     val error: String? = null,
+    val items: JsonElement? = null,
 ) {
     val hasLive: Boolean get() = inProgress.isNotEmpty()
     val hasError: Boolean get() = error != null
     fun forScope(current: AppScope?): QueueView = if (current != null && scope?.sameSession(current) == true) this else QueueView()
+    /** The rows again, worked out by core from the items last read (no call), with the list this
+     *  phone's own batch block shows left out: it is not shown twice, and still counts (C79). */
+    fun showing(job: JsonPrimitive?): QueueView {
+        val step = buildJsonObject { put("step", "queue_shown"); put("items", items ?: return this@QueueView); put("shown", job ?: JsonNull) }
+        val got = runCatching { parseQueueReply(org.medianexus.music.core.Core.nexusRequestStep(step)) }.getOrNull() as? QueueReply.Got ?: return this
+        return copy(inProgress = got.inProgress, failed = got.failed, sidebar = got.sidebar)
+    }
 }
 
 /** The Library row's words: "Requests (n)" from the queue view only while connected (as the
@@ -33,7 +41,7 @@ internal fun libraryRequestsLabel(queue: QueueView?, connected: Boolean, plain: 
     queue?.sidebar?.takeIf { connected && it.isNotEmpty() } ?: plain
 
 internal sealed interface QueueReply {
-    data class Got(val inProgress: List<QueueRow>, val failed: List<QueueRow>, val sidebar: String) : QueueReply
+    data class Got(val inProgress: List<QueueRow>, val failed: List<QueueRow>, val sidebar: String, val items: JsonElement? = null) : QueueReply
     data class Failed(val words: String) : QueueReply
     data object Stopped : QueueReply
 }
@@ -73,7 +81,7 @@ internal fun applyQueueReply(
         QueueReply.Stopped -> QueueApplied(base)
         is QueueReply.Failed -> QueueApplied(base.copy(scope = desired, error = reply.words))
         is QueueReply.Got -> {
-            val next = QueueView(desired, reply.inProgress, reply.failed, reply.sidebar, error = null)
+            val next = QueueView(desired, reply.inProgress, reply.failed, reply.sidebar, error = null, items = reply.items)
             QueueApplied(next, liveChanged = base.inProgress != next.inProgress, recovered = base.error != null)
         }
     }
@@ -88,13 +96,14 @@ internal fun parseQueueReply(answer: JsonObject): QueueReply {
         val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         QueueRow(job, title, obj["detail"]?.jsonPrimitive?.contentOrNull ?: "")
     }
-    return QueueReply.Got(rows("in_progress"), rows("failed"), (answer["sidebar"] as? JsonPrimitive)?.contentOrNull.orEmpty())
+    return QueueReply.Got(rows("in_progress"), rows("failed"), (answer["sidebar"] as? JsonPrimitive)?.contentOrNull.orEmpty(), answer["items"])
 }
 
 internal fun showEmptyRequestsNotice(
     waitingEmpty: String, waitingFailed: Boolean, pendingEmpty: Boolean, arrivedEmpty: Boolean, queue: QueueView,
+    ownLines: Boolean = false,
 ): Boolean = waitingEmpty.isNotEmpty() && pendingEmpty && (arrivedEmpty || waitingFailed) &&
-    (waitingFailed || (queue.inProgress.isEmpty() && queue.failed.isEmpty()))
+    (waitingFailed || (queue.inProgress.isEmpty() && queue.failed.isEmpty() && !ownLines))
 
 /** Single-writer account-scoped reader for `Call::Queue` (read-only). */
 internal class RequestsQueue(

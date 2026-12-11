@@ -39,6 +39,8 @@ internal class ServerBatch(private val dir: File) {
         val notice: String = "",
         val rows: List<Row> = emptyList(),
         val working: Boolean = false,
+        /** The list these lines are of (working, finished, or kept beside an error). */
+        val job: JsonPrimitive? = null,
     )
 
     data class Row(val title: String, val detail: String)
@@ -149,7 +151,7 @@ internal class ServerBatch(private val dir: File) {
             val notice = if (changedInput && snapshot.working) {
                 "Your Nexus server is still handling the previous batch. Send the changed batch after it finishes."
             } else snapshot.notice
-            shown.value = View(scope, notice, rows, snapshot.working)
+            shown.value = View(scope, notice, rows, snapshot.working, job)
             if (!snapshot.working) {
                 if (changedInput) throw BatchFailure("The previous batch finished. Send the changed batch again.")
                 return

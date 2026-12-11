@@ -1681,6 +1681,7 @@ class SignInTest {
         resolved: String = "batch_late",
         after: (Int) -> String = { "batch_done" },
         lines: (Int) -> String = { "batch_lines_ended" },
+        watch: (ServerBatch.View) -> Unit = {},
     ): Triple<ServerBatch.View, String?, String> {
         val graph = plainGraph()
         standIn.signIn(app)
@@ -1709,7 +1710,10 @@ class SignInTest {
             val songs = (0..3).joinToString(",") { """{"artist":"Wren Hollow","album":"","song":"S$it"}""" }
             file.writeText("""{"request":4242,"session":${route.scope.wire.getValue("session")},"singles":false,"lines":[$songs],"job":9,"resolutions":$resolutions}""")
             val batch = ServerBatch(dir)
-            val said = runBlocking { batch.show(route, null, false) }
+            val said = runBlocking {
+                val watching = launch(Dispatchers.Unconfined) { batch.state.collect { watch(it) } }
+                batch.show(route, null, false).also { watching.cancel() }
+            }
             return Triple(batch.state.value, said, file.readText())
         } finally {
             dir.deleteRecursively()
@@ -1736,6 +1740,25 @@ class SignInTest {
         val (view, said, _) = p92Batch("""{"0":"Accepted","1":"Accepted","2":"Accepted","3":"Accepted"}""")
         assertNull(said)
         assertEquals(List(4) { "S$it: Wren Hollow · Couldn't find a release" }, view.rows.map { "${it.title}: ${it.detail}" })
+        assertEquals("The request batch has finished.", view.notice)
+    }
+
+    /** P94 (C79): the block names the list its lines are of, as working and once finished, so
+     *  the page can leave just that list out of "In progress". */
+    @Test
+    fun p94TheBlockNamesTheListItShowsWorkingAndFinished() {
+        val seen = java.util.concurrent.CopyOnWriteArrayList<ServerBatch.View>()
+        val (view, said, _) = p92Batch(
+            """{"0":"Accepted","1":"Accepted","2":"Accepted","3":"Accepted"}""",
+            after = { if (it <= 1) "batch_working" else "batch_done" },
+            lines = { if (it <= 1) "batch_lines_open" else "batch_lines_ended" },
+            watch = { seen += it },
+        )
+        assertNull(said)
+        val working = seen.filter { it.working && it.rows.isNotEmpty() }
+        assertTrue("a working view with lines was shown: $seen", working.isNotEmpty())
+        assertEquals("each working view names list 9", working.map { JsonPrimitive(9) }, working.map { it.job })
+        assertEquals("the finished view names list 9", JsonPrimitive(9), view.job)
         assertEquals("The request batch has finished.", view.notice)
     }
 

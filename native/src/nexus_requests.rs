@@ -103,6 +103,8 @@ enum In {
     BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId> },
     BatchLookup { operation: u64, line: BatchLine, singles: bool },
     Queue { scope: FeatureScope, operation: u64 },
+    /// The rows again, the list this phone's own batch block shows left out (C79). No server call.
+    QueueShown { items: Vec<requests::QueuedItem>, shown: Option<JobId> },
 
 }
 
@@ -244,11 +246,14 @@ fn run(given: In) -> Result<Value, RequestError> {
             Ok(items) => queue_projection_json(&items),
             Err(error) => queue_error_json(error),
         },
+        In::QueueShown { items, shown } => queue_shown_json(&items, shown),
     })
 }
 
-fn queue_projection_json(items: &[requests::QueuedItem]) -> Value {
-    let proj = requests::project_queue(items);
+/// The queue as read, with the items it was worked out from (the phone hands them back for [`In::QueueShown`]).
+fn queue_projection_json(items: &[requests::QueuedItem]) -> Value { let mut out = queue_shown_json(items, None); out["items"] = json!(items); out }
+fn queue_shown_json(items: &[requests::QueuedItem], shown: Option<JobId>) -> Value {
+    let proj = requests::project_queue_shown(items, shown);
     let rows = |list: Vec<requests::QueueRow>| list.into_iter().map(|r| json!({"job": r.job.0.get(), "title": r.title, "detail": r.detail})).collect::<Vec<_>>();
     json!({"in_progress": rows(proj.in_progress), "failed": rows(proj.failed), "sidebar": proj.sidebar})
 }
@@ -397,6 +402,35 @@ mod tests {
 
         assert_eq!(queue_error_json(RequestError::Transport(TransportError::Stopped)), json!({"stopped": true}));
         assert_eq!(queue_error_json(RequestError::Transport(TransportError::Unreachable)), json!({"error": requests::APP_UNAVAILABLE}));
+    }
+
+    /// P94 (C79): the queue's items come back with its rows, and the rows are worked out again
+    /// from them (no call) with the list this phone's own batch block shows left out.
+    #[test]
+    fn p94_the_rows_again_leave_out_the_list_in_this_phones_block() {
+        use requests::{QueueState, QueuedItem, QueuedKind};
+        let job = |n| JobId(std::num::NonZeroU64::new(n).unwrap());
+        let item = |n, kind, title: &str, state| QueuedItem {
+            job: job(n), kind, release: None, artist_id: None, title: title.into(),
+            artist: if title.is_empty() { String::new() } else { "Quillon Vane".into() }, cover: String::new(), state,
+        };
+        let read = queue_projection_json(&[
+            item(1, QueuedKind::Batch, "", QueueState::BatchWorking { added: 0, total: 2 }),
+            item(2, QueuedKind::Album, "Glass Orchard", QueueState::Queued),
+            item(3, QueuedKind::Batch, "", QueueState::WaitingForYou { pending: 1, total: 3, can_resolve: false }),
+            item(4, QueuedKind::Album, "Iron Kite", QueueState::Failed { reason: Refusal::LidarrUnavailable }),
+        ]);
+        let again = |shown: Value| run(serde_json::from_value(json!({"step": "queue_shown", "items": read["items"], "shown": shown})).unwrap()).unwrap();
+        let jobs = |v: &Value| v["in_progress"].as_array().unwrap().iter().map(|r| r["job"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(jobs(&read), [1, 2, 3]);
+        let none = again(Value::Null);
+        assert_eq!((jobs(&none), &none["failed"], &none["sidebar"]), (vec![1, 2, 3], &read["failed"], &read["sidebar"]), "nothing in the block: as read");
+        let shown = again(json!(1));
+        assert_eq!(jobs(&shown), [2, 3], "the list in the block is not also a row; the single and another device's list stay");
+        assert_eq!(shown["sidebar"], json!("Requests (3)"), "the list in the block still counts");
+        assert_eq!(shown["failed"], read["failed"], "Didn't go through is never trimmed");
+        assert_eq!(jobs(&again(json!(4))), [1, 2, 3], "a failed job hides nothing");
+        assert_eq!(jobs(&again(json!(99))), [1, 2, 3], "a job the queue no longer lists hides nothing");
     }
 }
 

@@ -9,6 +9,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -17,6 +21,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.medianexus.music.core.Core
 import org.medianexus.music.nexus.AppScope
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -148,6 +153,42 @@ class RequestsQueueTest {
         assertEquals(QueueReply.Failed("Requests can't be reached right now."), parseQueueReply(buildJsonObject { put("error", "Requests can't be reached right now.") }))
     }
 
+    /** P94 (C79): the queue's items, as core read them, worked out again by core's
+     *  project_queue_shown with the list this phone's own batch block shows: that list is not
+     *  also a row, still counts, and everything else stays. */
+    @Test
+    fun p94TheListInThisPhonesOwnBlockIsNotAlsoARowButStillCounts() {
+        fun item(job: Long, kind: String, title: String, state: String) =
+            """{"job":$job,"kind":"$kind","release":null,"artist_id":null,"title":"$title","artist":"${if (title.isEmpty()) "" else "Quillon Vane"}","cover":"","state":$state}"""
+        val items = Json.parseToJsonElement(listOf(
+            item(1, "batch", "", """{"state":"batch_working","added":0,"total":6}"""),
+            item(2, "album", "Glass Orchard", """{"state":"queued"}"""),
+            item(3, "batch", "", """{"state":"waiting_for_you","pending":1,"total":3,"can_resolve":false}"""),
+            item(4, "album", "Iron Kite", """{"state":"failed","reason":"lidarr_unavailable"}"""),
+        ).joinToString(",", "[", "]"))
+        // A read, as the phone keeps it: core's answer to Call::Queue is these rows with the items it
+        // read (native's p94_the_rows_again_leave_out_the_list_in_this_phones_block).
+        val rows = Core.nexusRequestStep(buildJsonObject { put("step", "queue_shown"); put("items", items); put("shown", JsonNull) })
+        val read = parseQueueReply(JsonObject(rows + ("items" to items)))
+        val a1 = scope(1)
+        val view = applyQueueReply(QueueView(), checkNotNull(a1.person), a1, a1, read).view
+        assertEquals(items, view.items)
+        assertEquals(listOf(1L, 2L, 3L), view.inProgress.map { it.job })
+        assertEquals("Requests (3)", view.sidebar)
+
+        val shown = view.showing(JsonPrimitive(1))
+        assertEquals("the list in the block is not also a row", listOf(2L, 3L), shown.inProgress.map { it.job })
+        assertEquals(listOf(row(2, "Glass Orchard", "Quillon Vane · Queued")), shown.inProgress.take(1))
+        assertEquals("the Library row still counts it", "Requests (3)", libraryRequestsLabel(shown, connected = true, plain = "Requests"))
+        assertEquals("plain while not connected (P91)", "Requests", libraryRequestsLabel(shown, connected = false, plain = "Requests"))
+        assertEquals("Didn't go through is never trimmed", view.failed, shown.failed)
+        assertEquals(listOf(4L), shown.failed.map { it.job })
+        assertEquals("the block moved on: a row again", listOf(1L, 2L, 3L), view.showing(JsonPrimitive(9)).inProgress.map { it.job })
+        assertEquals("nothing in the block: every row", view.inProgress, view.showing(null).inProgress)
+        assertEquals("a failed list in the block hides nothing", view.inProgress, view.showing(JsonPrimitive(4)).inProgress)
+        assertEquals("nothing read: nothing to show", QueueView(), QueueView().showing(JsonPrimitive(1)))
+    }
+
     @Test
     fun emptyNoticeHiddenWhenQueueHasLiveOrFailedRowsButGenuineFailureStillShown() {
         val emptyMsg = "You haven't asked for any music yet. Search for something that isn't in your library to make a request."
@@ -157,6 +198,15 @@ class RequestsQueueTest {
         assertFalse(showEmptyRequestsNotice(emptyMsg, waitingFailed = false, pendingEmpty = true, arrivedEmpty = true, queue = live))
         assertFalse(showEmptyRequestsNotice(emptyMsg, waitingFailed = false, pendingEmpty = true, arrivedEmpty = true, queue = failed))
         assertTrue(showEmptyRequestsNotice("Requests can't be reached right now.", waitingFailed = true, pendingEmpty = true, arrivedEmpty = true, queue = live))
+    }
+
+    /** P94: the list's own row is gone, so the block's lines keep "You haven't asked…" hidden. */
+    @Test
+    fun p94EmptyNoticeHiddenWhileThisPhonesBlockShowsAList() {
+        val emptyMsg = "You haven't asked for any music yet. Search for something that isn't in your library to make a request."
+        assertFalse(showEmptyRequestsNotice(emptyMsg, waitingFailed = false, pendingEmpty = true, arrivedEmpty = true, queue = QueueView(), ownLines = true))
+        assertTrue(showEmptyRequestsNotice(emptyMsg, waitingFailed = false, pendingEmpty = true, arrivedEmpty = true, queue = QueueView(), ownLines = false))
+        assertTrue("a genuine failure is still said", showEmptyRequestsNotice("Requests can't be reached right now.", waitingFailed = true, pendingEmpty = true, arrivedEmpty = true, queue = QueueView(), ownLines = true))
     }
 
     @Test
