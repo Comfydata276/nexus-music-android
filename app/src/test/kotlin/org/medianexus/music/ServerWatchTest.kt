@@ -1,6 +1,7 @@
 package org.medianexus.music
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -722,7 +723,11 @@ class ServerWatchTest {
         }
         server.start(loopback, 0)
         val client = org.medianexus.music.net.Http.client("test", dns = { listOf(loopback) })
-        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        // The watch's own work on one thread, so that the test can let a step of it finish before
+        // it does the next thing (see step 1).
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val watchThread = worker.asCoroutineDispatcher()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + watchThread)
         try {
             // Proven login so the second ping is not held behind the first at MusicLogin.Gate.
             val api = org.medianexus.music.net.Subsonic(
@@ -735,12 +740,17 @@ class ServerWatchTest {
             )
             val pings = java.util.concurrent.atomic.AtomicInteger()
             val unsound = java.util.concurrent.atomic.AtomicInteger()
+            val firstPingEnded = kotlinx.coroutines.CompletableDeferred<Unit>()
             lateinit var watch: ServerWatch
             watch = ServerWatch(
                 scope,
                 ping = {
-                    pings.incrementAndGet()
-                    api.ping(quiet = true)
+                    val n = pings.incrementAndGet()
+                    try {
+                        api.ping(quiet = true)
+                    } finally {
+                        if (n == 1) firstPingEnded.complete(Unit)
+                    }
                 },
                 cameOnline = {},
                 signInGone = {},
@@ -758,6 +768,12 @@ class ServerWatchTest {
             assertTrue(firstPingArrived.await(5, java.util.concurrent.TimeUnit.SECONDS))
             kotlinx.coroutines.withTimeout(3_000) { watch.state.first { it.unreachable } }
             assertEquals(1, pings.get())
+            // The give-up marks the watch out of reach and then ends the first ask, in one step on
+            // the watch's thread. A nudge that lands between the two finds an ask still out, begun
+            // 100 ms before (under STALE_ASK_MILLIS), and rightly asks nothing; on a loaded machine
+            // that gap was hit and the watch waited for its 60 s turn (K4). A later check is one
+            // made after the first ask has ended: the step is let finish first.
+            kotlinx.coroutines.withContext(watchThread) {}
 
             // 2. Later check brings the watch back online while the first ping is still out.
             watch.nudge()
@@ -766,7 +782,10 @@ class ServerWatchTest {
 
             // 3. Stale first ping's 502 now lands -> must NOT invoke onUnsound or start a 3rd ping.
             releaseFirst502.countDown()
-            kotlinx.coroutines.delay(150)
+            // Landed: its ping has returned (anything it was to tell has been told), and whatever
+            // that started on the watch's thread has had its turn there.
+            kotlinx.coroutines.withTimeout(10_000) { firstPingEnded.await() }
+            kotlinx.coroutines.withContext(watchThread) {}
             assertEquals("stale first ping 502 must not call onUnsound", 0, unsound.get())
             assertEquals("stale first ping 502 after recovery must start no further ping", 2, pings.get())
             assertEquals(2, server.requestCount)
@@ -774,6 +793,7 @@ class ServerWatchTest {
         } finally {
             releaseFirst502.countDown()
             scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+            worker.shutdown()
             client.dispatcher.executorService.shutdown()
             client.connectionPool.evictAll()
             server.close()
