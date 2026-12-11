@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -829,8 +830,10 @@ class ServerBatchTest {
             inLookup.await()
             assertNull(batch1.submit(target, "Quillon Vane | Harbor Fog | New Song", false))
             assertTrue("submitted list must be on disk BEFORE slow lookup returns", file.readText().contains("New Song"))
-            // Simulate force-stop while lookup is still blocked.
-            runner1.cancel()
+            // Simulate force-stop while lookup is still blocked: the old app is gone before the new one
+            // starts. (Since P98 a cancel is a clean stop that puts the line back on disk; it must
+            // land before "the restart", as a real force-stop writes nothing after it.)
+            runner1.cancelAndJoin()
             releaseLookup.complete(Unit)
 
             // Restart: new ServerBatch loads both entries from disk and asks for list 2 exactly once.
