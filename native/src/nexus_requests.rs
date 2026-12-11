@@ -241,7 +241,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             };
             if let Some(again) = requests::app_batch_import_again(rows.iter().filter_map(not_found)).filter(|_| !working) {
                 notice.push('\n');
-                notice.push_str(again);
+                notice.push_str(&phone_hint(again));
             }
             let rows: Vec<_> = rows.into_iter().map(|row| {
                 let detail = match &row.progress {
@@ -288,6 +288,12 @@ fn run(given: In) -> Result<Value, RequestError> {
         },
         In::QueueShown { items, shown } => queue_shown_json(&items, shown),
     })
+}
+
+/// Core's hint is worded for the PC, which imports a playlist of albums; on the phone a batch of
+/// songs was asked for ("Request a batch…"), so the same hint in the phone's words.
+fn phone_hint(again: &str) -> String {
+    again.replacen("Import the playlist again to finish the albums", "Request the batch again to finish the songs", 1)
 }
 
 /// A note as ServerBatch.kt keeps it: left out (null) when there is nothing in it.
@@ -389,6 +395,18 @@ mod tests {
 
     /// P98 (C83): a look-up met again as Started is done once more, the note saying so given
     /// back to be saved first; met again a second time it is given up, empty and missed.
+    #[test]
+    fn p98_every_hint_core_gives_reads_in_the_phones_words() {
+        use requests::AppBatchNotFound::{Missed, Unconfirmed};
+        let hints: Vec<_> = [vec![Missed], vec![Unconfirmed], vec![Missed, Unconfirmed]].into_iter()
+            .map(|lines| phone_hint(requests::app_batch_import_again(lines).unwrap())).collect();
+        assert_eq!(hints, [
+            "Request the batch again to finish the songs that were missed.",
+            "Request the batch again to finish the songs whose look-up couldn't be confirmed.",
+            "Request the batch again to finish the songs that were missed or couldn't be confirmed.",
+        ]);
+    }
+
     #[test]
     fn p98_a_cut_off_look_up_is_done_once_more_then_given_up() {
         let step = |kept: Value, note: Value| run(serde_json::from_value(json!({"step": "batch_step", "kept": kept, "note": note})).unwrap()).unwrap();
@@ -626,7 +644,7 @@ mod tests {
         let second = call_progress().expect("second pass succeeds");
         assert_eq!(second["working"], json!(false));
         assert!(second["notice"].as_str().unwrap().contains("The request batch has finished."));
-        assert!(second["notice"].as_str().unwrap().contains("Import the playlist again to finish the albums that were missed."));
+        assert!(second["notice"].as_str().unwrap().ends_with("\nRequest the batch again to finish the songs that were missed."), "{}", second["notice"]);
         assert_eq!(second["rows"][0]["detail"], json!("Missed while this phone was away"));
         assert_eq!(second["rows"][1]["detail"], json!("On the list"));
         // Pass 3: Failed job + batch_lines fails -> keeps the Failed sentence without hanging forever.
@@ -676,7 +694,7 @@ mod tests {
             "Missed while this phone was away", // given up, or refused as late (kept Accepted + missed)
             "Missed while this phone was away", // a bare Late, as 0.9.15 kept it
         ]);
-        assert_eq!(progress["notice"], json!("The request batch has finished.\nImport the playlist again to finish the albums that were missed or couldn't be confirmed."));
+        assert_eq!(progress["notice"], json!("The request batch has finished.\nRequest the batch again to finish the songs that were missed or couldn't be confirmed."));
         let late = run(serde_json::from_value(json!({"step": "batch_resolve", "scope": scope(), "operation": 1, "job": job, "index": 0,
             "release": null, "note": {"cut_off": 1}})).unwrap()).unwrap();
         assert_eq!(late, json!({"kept": "Accepted", "note": {"cut_off": 1, "missed": true}}));

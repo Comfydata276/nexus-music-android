@@ -1819,7 +1819,7 @@ class SignInTest {
             "S2: Wren Hollow · Couldn't find a release",
             "S3: Wren Hollow · Look-up couldn't be confirmed",
         ), view.rows.map { "${it.title}: ${it.detail}" })
-        assertEquals("The request batch has finished.\nImport the playlist again to finish the albums that were missed or couldn't be confirmed.", view.notice)
+        assertEquals("The request batch has finished.\nRequest the batch again to finish the songs that were missed or couldn't be confirmed.", view.notice)
     }
 
     @Test
@@ -1867,7 +1867,7 @@ class SignInTest {
         assertEquals("Accepted", Json.parseToJsonElement(kept).jsonObject.getValue("resolutions").jsonObject.getValue("0").jsonPrimitive.content)
         assertTrue(notes, Json.parseToJsonElement(notes).jsonObject.values.single().jsonObject.getValue("0").jsonObject.getValue("missed").jsonPrimitive.content == "true")
         assertEquals("S0: Wren Hollow · Missed while this phone was away", view.rows.first().let { "${it.title}: ${it.detail}" })
-        assertTrue(view.notice, view.notice.endsWith("\nImport the playlist again to finish the albums that were missed."))
+        assertTrue(view.notice, view.notice.endsWith("\nRequest the batch again to finish the songs that were missed."))
     }
 
     @Test

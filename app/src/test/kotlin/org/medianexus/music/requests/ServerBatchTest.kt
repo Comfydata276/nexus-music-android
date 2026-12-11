@@ -730,7 +730,7 @@ class ServerBatchTest {
                             val j = arg.getValue("job").jsonPrimitive.long
                             if (j == 1L) progressJson(
                                 working = false,
-                                notice = "The request batch has finished.\nImport the playlist again to finish the albums that were missed.",
+                                notice = "The request batch has finished.\nRequest the batch again to finish the songs that were missed.",
                                 rows = listOf(Triple(0, "Missed while this phone was away", false)),
                             ) else {
                                 val live = arg["live"]?.jsonPrimitive?.contentOrNull == "true"
@@ -747,7 +747,7 @@ class ServerBatchTest {
             waitUntil(msg = "list 2 takes block after list 1 missed view shown") { batch.state.value.job == JsonPrimitive(2) && batch.state.value.working }
             val missedView = views.firstOrNull { it.job == JsonPrimitive(1) && !it.working }
             assertNotNull("list 1 missed finished view was shown", missedView)
-            assertTrue(missedView!!.notice.contains("Import the playlist again to finish the albums that were missed."))
+            assertTrue(missedView!!.notice.contains("Request the batch again to finish the songs that were missed."))
             assertEquals("A · Missed while this phone was away", missedView.rows.single().detail)
 
             queueStates.remove(2L)
