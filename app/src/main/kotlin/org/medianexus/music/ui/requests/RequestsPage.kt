@@ -81,10 +81,13 @@ fun RequestsPage() {
     val work = rememberCoroutineScope()
     var savingPreference by remember(owner) { mutableStateOf(false) }
     var batchEntry by remember(here.key) { mutableStateOf(false) }
-    var batchWords by remember(here.key) { mutableStateOf<String?>(null) }
+    var batchWords by rememberBatchWords(here.key, ownBatch)
     val visible = ui.navigator.visible.lastOrNull()?.route == Route.Requests && !ui.nowPlaying
     LaunchedEffect(here.key, here.connected, visible) {
-        if (visible && here.connected) pages.followBatches()
+        if (visible && here.connected) pages.followBatches { words ->
+            val at = pages.serverBatch.state.value.takeIf { pages.batchVisible(it.scope) }?.let { it.job to it.notice } ?: (null to null)
+            work.launch { batchWords = words to at }
+        }
     }
     if (batchEntry) {
         BatchEntry(
@@ -104,7 +107,7 @@ fun RequestsPage() {
             close = { batchEntry = false },
             submit = { songs ->
                 batchEntry = false
-                batchWords = pages.submitBatch(songs, includeSingles)
+                batchWords = pages.submitBatch(songs, includeSingles)?.let { it to (ownBatch?.job to ownBatch?.notice) }
             },
         )
     }
@@ -158,7 +161,7 @@ fun RequestsPage() {
                         val pageError = state.why ?: waiting?.empty?.takeIf { it.isNotEmpty() }
                         item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
                     }
-                    val notice = if (here.connected) batchWords ?: ownBatch?.notice else null
+                    val notice = batchNotice(here.connected, batchWords, ownBatch)
                     if (!notice.isNullOrEmpty()) item(key = "batch-notice") { Warning(notice) }
                     itemsIndexed(ownBatch?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line ->
                         Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp)) {
@@ -416,3 +419,11 @@ private fun QueueRowItem(row: org.medianexus.music.requests.QueueRow) {
         BasicText(row.detail, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
     }
 }
+
+@Composable internal fun rememberBatchWords(key: Any, own: org.medianexus.music.requests.ServerBatch.View?) =
+    remember(key) { mutableStateOf<Pair<String, Pair<Any?, String?>>?>(null) }.also { s ->
+        val at = own?.job to own?.notice
+        LaunchedEffect(at) { if (s.value?.second != at) s.value = null }
+    }
+internal fun batchNotice(connected: Boolean, words: Pair<String, Pair<Any?, String?>>?, own: org.medianexus.music.requests.ServerBatch.View?) =
+    if (connected) words?.takeIf { it.second == (own?.job to own?.notice) }?.first ?: own?.notice else null

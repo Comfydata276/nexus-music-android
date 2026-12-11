@@ -97,9 +97,9 @@ class RequestsPages internal constructor(
         }
     }
 
-    internal suspend fun followBatches() {
+    internal suspend fun followBatches(onError: (String) -> Unit = {}) {
         val endpoint = router.forPerson(person) ?: return
-        serverBatch.follow(EndpointQueueTarget(endpoint), queue::refresh, { if (endpoint.active()) note(it) }, router::refresh)
+        serverBatch.follow(EndpointQueueTarget(endpoint), queue::refresh, { if (endpoint.active()) { note(it); onError(it) } }, router::refresh)
     }
 
     internal fun submitBatch(songs: String, singles: Boolean): String? {

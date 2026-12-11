@@ -39,7 +39,8 @@ pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_>
                     Ended::ExpiredOffer { status, body } => Ok(TransportReply { status: *status, body: body.clone() }),
                 };
             }
-            let answer = wire::nexus_post(operation, body);
+            #[cfg(not(test))] let answer = wire::nexus_post(operation, body);
+            #[cfg(test)] let answer = tests::nexus_post(operation, body);
             match &answer {
                 Err(error) => *ended.lock().unwrap_or_else(|err| err.into_inner()) = Some(Ended::Transport(*error)),
                 Ok(reply) if reply.body.len() <= requests::SMALL_REPLY_MAX_BYTES && matches!(requests::read_reply(reply.status, &reply.body),
@@ -218,7 +219,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             let client = backend(&scope, operation);
             let progress = if live { Progress::Working } else { client.after(job)? };
             let working = matches!(progress, Progress::Working);
-            let rows = if working { client.batch_lines(job)? } else { client.batch_lines(job).unwrap_or_default() };
+            let rows = if matches!(progress, Progress::Failed(_)) { client.batch_lines(job).unwrap_or_default() } else { client.batch_lines(job)? };
             // A line the server ended while this phone never got its look-up there (core decides).
             let missed = |row: &requests::BatchLineView| requests::app_batch_line_missed(&row.progress, kept.get(&row.index.to_string()));
             let mut notice: String = match progress {
@@ -491,6 +492,116 @@ mod tests {
         let not_dealt = batch_error_json(RequestError::Refused(Refusal::NotDealtWith));
         assert_eq!(not_dealt["temporary"], json!(false));
         assert_eq!(not_dealt["busy"], json!(false));
+    }
+
+    thread_local! {
+        static TEST_POST: std::cell::RefCell<Option<Box<dyn FnMut(u64, &[u8]) -> Result<TransportReply, TransportError>>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn nexus_post(operation: u64, body: &[u8]) -> Result<TransportReply, TransportError> {
+        TEST_POST.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(handler) => handler(operation, body),
+            None => wire::nexus_post(operation, body),
+        })
+    }
+
+    /// P96 fix 3: if reading a finished batch's lines fails, the error is returned so the phone
+    /// retries on the next pass (keeping the entry on disk), and when the read succeeds the lines
+    /// and missed hint appear. A Failed job still shows its sentence if batch_lines fails.
+    #[test]
+    fn p96_final_batch_lines_failure_retries_until_lines_and_missed_hint_arrive() {
+        use nexus_core::nexus::account::{AccountId, Receipt, Reply, Stamp, StampTag};
+        use nexus_core::nexus::proto::BackendId;
+        use requests::{Answer, BatchAlbum, BatchLineProgress, BatchLineView, Call, Completed, OfferName};
+        let backend_hex = "11".repeat(16);
+        let backend_id = BackendId::from_hex(&backend_hex).unwrap();
+        let mk_scope = || -> FeatureScope {
+            serde_json::from_value(json!({"backend": backend_hex, "account": 7, "restore": 1, "life": 1})).unwrap()
+        };
+        let reply_for = move |answer: Answer| -> TransportReply {
+            let body = requests::write_reply(&Reply::Done {
+                result: answer,
+                receipt: Receipt {
+                    stamp: Stamp {
+                        backend: backend_id,
+                        restore: 1,
+                        account: AccountId::new(7).unwrap(),
+                        life: 1,
+                        change: 1,
+                        tag: StampTag::from_bytes([7; 32]),
+                    },
+                    music_login_count: 0,
+                },
+            }).unwrap();
+            TransportReply { status: 200, body: body.bytes().to_vec() }
+        };
+        let line_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let line_calls_c = line_calls.clone();
+        let mode_c = mode.clone();
+        TEST_POST.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, raw| {
+                let msg = requests::read_call(raw).unwrap();
+                match msg.call {
+                    Call::After { .. } => {
+                        let answer = if mode_c.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            Answer::Done { result: Completed::Batch }
+                        } else {
+                            Answer::Failed { reason: Refusal::LidarrUnavailable }
+                        };
+                        Ok(reply_for(answer))
+                    }
+                    Call::BatchLines { .. } => {
+                        let n = line_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if mode_c.load(std::sync::atomic::Ordering::SeqCst) == 1 || n == 0 {
+                            Err(TransportError::Unreachable)
+                        } else {
+                            Ok(reply_for(Answer::BatchLines {
+                                lines: vec![
+                                    BatchLineView { index: 0, placed: false, progress: BatchLineProgress::NotFound },
+                                    BatchLineView {
+                                        index: 1,
+                                        placed: false,
+                                        progress: BatchLineProgress::Done {
+                                            album: BatchAlbum {
+                                                offer: OfferName(MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000101").unwrap()),
+                                                title: "Glass Orchard".into(),
+                                                artist: "Quillon Vane".into(),
+                                            },
+                                        },
+                                    },
+                                ],
+                                next: None,
+                            }))
+                        }
+                    }
+                    other => panic!("unexpected call {other:?}"),
+                }
+            }));
+        });
+        let call_progress = || run(In::BatchProgress {
+            scope: mk_scope(), operation: 1, job: JobId(std::num::NonZeroU64::new(7).unwrap()),
+            kept: BTreeMap::new(), live: false,
+        });
+        // Pass 1: Done + batch_lines fails -> must return Err (retried, nothing deleted).
+        let first = call_progress();
+        assert!(matches!(first, Err(RequestError::Transport(TransportError::Unreachable))), "expected retryable error on failed final batch_lines, got {first:?}");
+        assert_eq!(batch_error_json(first.unwrap_err())["temporary"], json!(true));
+        // Pass 2: Done + batch_lines succeeds -> shows both lines and missed hint.
+        let second = call_progress().expect("second pass succeeds");
+        assert_eq!(second["working"], json!(false));
+        assert!(second["notice"].as_str().unwrap().contains("The request batch has finished."));
+        assert!(second["notice"].as_str().unwrap().contains("Request the batch again to finish the songs that were missed."));
+        assert_eq!(second["rows"][0]["detail"], json!("Missed while this phone was away"));
+        assert_eq!(second["rows"][1]["detail"], json!("On the list"));
+        // Pass 3: Failed job + batch_lines fails -> keeps the Failed sentence without hanging forever.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let failed = call_progress().expect("Failed job still returns its sentence");
+        assert_eq!(failed["working"], json!(false));
+        assert_eq!(failed["notice"], json!(Refusal::LidarrUnavailable.app_sentence()));
+        assert_eq!(failed["rows"], json!([]));
+        TEST_POST.with(|slot| *slot.borrow_mut() = None);
     }
 }
 

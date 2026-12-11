@@ -1689,6 +1689,62 @@ class SignInTest {
         }
     }
 
+    @Test
+    fun p96Fix1FollowBatchesDeliversRefusalToPageAndDiagnosticsWithOtherListSaved() {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        until { graph.nexus!!.appSession.value?.takeIf { it.verified } }
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else {
+                val call = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("call").jsonObject
+                when (call.getValue("ask").jsonPrimitive.content) {
+                    "status" -> standIn.feature("requests_ready")
+                    "queue" -> standIn.feature("requests_queue_empty")
+                    "begin" -> standIn.feature("requests_denied")
+                    "after" -> standIn.feature("batch_working")
+                    "batch_lines" -> standIn.feature("batch_lines")
+                    else -> error("unexpected batch call ${call["ask"]}")
+                }
+            }
+        }
+        graph.resumed.value = true
+        graph.requestsRouter.refresh()
+        val route = until { graph.requestsRouter.access.value.endpoint?.takeIf { it.active() } }
+        val dir = java.nio.file.Files.createTempDirectory("nexus-p96-fix1-pages").toFile()
+        val pagesJob = kotlinx.coroutines.SupervisorJob()
+        try {
+            val restore = (route.scope.wire["restore"] as JsonPrimitive).content
+            val session = route.scope.wire["session"] as JsonPrimitive
+            val savedFile = File(dir, "nexus-requests-batches-$restore.json")
+            savedFile.writeText("""[{"request":1,"session":$session,"singles":false,"lines":[{"artist":"A","album":"B","song":"S1"}],"job":9}]""")
+            val diag = CopyOnWriteArrayList<String>()
+            val pageErrors = CopyOnWriteArrayList<String>()
+            val pages = org.medianexus.music.requests.RequestsPages(
+                graph.requestsRouter, checkNotNull(route.scope.person), null, kotlinx.coroutines.CoroutineScope(pagesJob), dir,
+                kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.core.LibraryLists(emptyList(), emptyList(), emptyList())),
+                { emptyList() }, { emptyList() }, note = { diag += it },
+            )
+            try {
+                runBlocking {
+                    assertNull(pages.submitBatch("Other Artist | Other Album | Other Song", false))
+                    val follower = launch(Dispatchers.IO) { pages.followBatches { pageErrors += it } }
+                    until { Unit.takeIf { diag.isNotEmpty() } }
+                    kotlinx.coroutines.delay(100)
+                    follower.cancel()
+                }
+                assertTrue("diagnostics note received refusal: $diag", diag.isNotEmpty())
+                assertEquals("page error callback must receive the same refusal sentence", diag.toList(), pageErrors.toList())
+                assertTrue("existing working list stays saved on disk", savedFile.exists() && savedFile.readText().contains("\"job\":9"))
+            } finally {
+                pages.close()
+            }
+        } finally {
+            pagesJob.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
     /**
      * P92: drives this phone's saved list (written exactly as 0.9.14 / d8b06e57 writes it) through the
      * stand-in server. [after] and [lines] answer the n-th (from 1) "after" and "batch_lines" asks;

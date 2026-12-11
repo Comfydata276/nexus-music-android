@@ -105,10 +105,12 @@ internal class ServerBatch(
     private val shown = MutableStateFlow(View())
     val state: StateFlow<View> = shown
     private val turn = Mutex(); private val inbox = ArrayDeque<QueuedSubmit>(); private var inboxSeq = 0L; private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val fileLock = Any()
 
     fun submit(target: QueueTarget, songs: String, singles: Boolean): String? {
         val lines = try { readLines(songs) } catch (e: BatchFailure) { return e.words }
-        synchronized(inbox) { inbox.addLast(QueuedSubmit(target.scope, singles, lines)); inboxSeq++ }; wake.trySend(Unit); return null
+        val saved = saveSubmitted(target.scope, singles, lines)
+        synchronized(inbox) { if (!saved) inbox.addLast(QueuedSubmit(target.scope, singles, lines)); inboxSeq++ }; wake.trySend(Unit); return null
     }
 
     suspend fun follow(target: QueueTarget, onQueueChanged: () -> Unit = {}, onError: (String) -> Unit = {}, onSwitchedOff: () -> Unit = {}) =
@@ -149,6 +151,7 @@ internal class ServerBatch(
                             shown.value.scope == null && hasMore -> shown.value = View(scope = scope, pending = true)
                         }
                     }
+                    if (target.active() && !pass.stopped) for (words in pass.errors) onError(words)
                     if (!target.active()) break
                     if (pass.showedTerminal && hasMore && !isErr) holdFinishedUntil = clock() + finishPauseMs
                     if (!hasMore) {
@@ -174,9 +177,12 @@ internal class ServerBatch(
     ) {
         var unreachable = false; var beginUnreachable = false; var stopped = false
         var showedTerminal = false; var holdingFinished = false; var viewRank = 0; var bestView: View? = null
+        val seen = HashSet<Long>(); val errors = mutableListOf<String>()
+        fun mergeDiskLocked(list: MutableList<Saved>) { for (e in readListLocked(batchesFile, legacyFile)) if (seen.add(e.request)) list += e }
 
         fun propose(rank: Int, view: View) { if (rank > viewRank || (rank == 1 && viewRank <= 1)) { viewRank = rank; bestView = view } }
-        fun writeList(list: List<Saved>) {
+        fun writeList(list: MutableList<Saved>) = synchronized(fileLock) { mergeDiskLocked(list); writeListLocked(list) }
+        private fun writeListLocked(list: List<Saved>) {
             if (list.isEmpty()) { Files.deleteIfExists(legacyFile.toPath()); Files.deleteIfExists(batchesFile.toPath()); return }
             writeAtomically(batchesFile, Json.encodeToString(ListSerializer(Saved.serializer()), list).encodeToByteArray(), durable = true)
             val shownJob = bestView?.job ?: shown.value.takeIf { it.scope?.sameSession(scope) == true }?.job
@@ -187,6 +193,7 @@ internal class ServerBatch(
 
         suspend fun run(): Boolean {
             val list = readList(batchesFile, legacyFile)
+            seen += list.map(Saved::request)
             val queueStates = if (list.any { it.legacy && it.session != session && it.job != null }) fetchQueue() ?: return list.isNotEmpty() else null
             var oldJobs = 0; var oldUnsent = 0; val before = list.size
             val iter = list.iterator()
@@ -220,15 +227,18 @@ internal class ServerBatch(
         }
 
         suspend fun drainInbox(list: MutableList<Saved>) {
+            synchronized(fileLock) { mergeDiskLocked(list) }
             while (true) {
                 if (!target.active()) { stopped = true; return }
                 val next = synchronized(inbox) { inbox.removeFirstOrNull() } ?: break
                 if (next.scope.sameSession(scope)) { list += Saved(random.nextLong().ushr(1).coerceAtLeast(1L), session, next.singles, next.lines); writeList(list) }
+                seen += list.map(Saved::request)
             }
             if (beginUnreachable) return
             var i = 0
             while (i < list.size) {
                 if (list[i].job != null) { i++; continue }
+                if (list[i].session != session) { i++; continue }
                 if (!target.active()) { stopped = true; return }
                 val entry = list[i]
                 try {
@@ -237,7 +247,7 @@ internal class ServerBatch(
                 } catch (e: BatchFailure) {
                     if (e.stopped) { stopped = true; return }
                     else if (e.temporary || e.unconfirmed) { beginUnreachable = true; i++ }
-                    else { if (e.switchedOff) onSwitchedOff(); list.removeAt(i); writeList(list); onError(e.words); if (list.isEmpty()) propose(1, View(scope, e.words)) }
+                    else { if (e.switchedOff) onSwitchedOff(); list.removeAt(i); writeList(list); errors += e.words; if (list.isEmpty()) propose(1, View(scope, e.words)) }
                 }
             }
         }
@@ -277,7 +287,18 @@ internal class ServerBatch(
         }
     }
 
-    private fun readList(batchesFile: File, legacyFile: File): MutableList<Saved> {
+    private fun saveSubmitted(scope: AppScope, singles: Boolean, lines: List<SongLine>): Boolean {
+        val restore = (scope.wire["restore"] as? JsonPrimitive)?.content ?: return false
+        val session = scope.wire["session"] as? JsonPrimitive ?: return false
+        val batches = File(dir, "nexus-requests-batches-$restore.json"); val legacy = File(dir, "nexus-requests-batch-$restore.json")
+        return synchronized(fileLock) { runCatching {
+            val entry = Saved(random.nextLong().ushr(1).coerceAtLeast(1L), session, singles, lines)
+            writeAtomically(batches, Json.encodeToString(ListSerializer(Saved.serializer()), readListLocked(batches, legacy) + entry).encodeToByteArray(), durable = true)
+            if (!legacy.exists()) runCatching { writeAtomically(legacy, Json.encodeToString(Saved.serializer(), entry).encodeToByteArray(), durable = false) }
+        }.isSuccess }
+    }
+    private fun readList(batchesFile: File, legacyFile: File): MutableList<Saved> = synchronized(fileLock) { readListLocked(batchesFile, legacyFile) }
+    private fun readListLocked(batchesFile: File, legacyFile: File): MutableList<Saved> {
         fun readText(f: File): String? = try { f.readText() } catch (e: FileNotFoundException) { if (f.exists()) throw ReadFailure() else null } catch (_: IOException) { throw ReadFailure() }
         readText(batchesFile)?.let { return runCatching { Json.decodeFromString(ListSerializer(Saved.serializer()), it).toMutableList() }.getOrElse { throw ReadFailure() } }
         readText(legacyFile)?.let { return runCatching { mutableListOf(Json.decodeFromString(Saved.serializer(), it).copy(legacy = true)) }.getOrElse { throw ReadFailure() } }

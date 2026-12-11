@@ -761,4 +761,135 @@ class ServerBatchTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun p96Fix1RefusedBeginDeliversErrorAfterPassUpdatesBlockState() = runBlocking {
+        val dir = tempDir("fix1-order")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val beginCount = AtomicInteger(0)
+            val seenJobAtError = java.util.concurrent.atomic.AtomicReference<JsonPrimitive?>(null)
+            val seenNoticeAtError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val errDelivered = AtomicBoolean(false)
+            val batch = ServerBatch(
+                dir, activeWaitMs = 20, finishPauseMs = 30, errorWaitMs = 40, maxErrorWaitMs = 200,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> if (beginCount.incrementAndGet() == 1) buildJsonObject { put("job", 1) } else errJson("Requests are busy. Try again in a moment.", busy = true)
+                        "batch_queue" -> queueJson(mapOf(1L to "working"))
+                        "batch_progress" -> progressJson(working = true)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            assertNull(batch.submit(target, "Artist 1 | Alb 1 | Song 1", false))
+            assertNull(batch.submit(target, "Artist 2 | Alb 2 | Song 2", false))
+            val runner = launch(Dispatchers.IO) {
+                batch.follow(target, onError = {
+                    seenJobAtError.set(batch.state.value.job)
+                    seenNoticeAtError.set(batch.state.value.notice)
+                    errDelivered.set(true)
+                })
+            }
+            waitUntil(msg = "refusal delivered") { errDelivered.get() }
+            assertEquals("state must already hold job 1 when refusal callback runs so view change does not wipe it", JsonPrimitive(1), seenJobAtError.get())
+            assertEquals("Your Nexus server is working through this batch.", seenNoticeAtError.get())
+            runner.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96Fix4SubmittedListIsOnDiskBeforeSlowLookupReturns() = runBlocking {
+        // (a) Submitted during slow lookup is on disk BEFORE lookup returns, and survives force-stop (asked once).
+        val dirA = tempDir("fix4-kill")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val file = File(dirA, "nexus-requests-batches-1.json")
+            file.writeText("""[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"","song":"SlowSong"}],"job":1}]""")
+            val inLookup = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val releaseLookup = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val begins = CopyOnWriteArrayList<Long>()
+            val batch1 = ServerBatch(
+                dirA, activeWaitMs = 20, finishPauseMs = 30, errorWaitMs = 40, maxErrorWaitMs = 200,
+                call = { _, step, fields ->
+                    val arg = buildJsonObject(fields)
+                    when (step) {
+                        "batch_queue" -> queueJson(mapOf(1L to "parked"))
+                        "batch_progress" -> progressJson(working = true, rows = listOf(Triple(0, "Finding the song's release", true)))
+                        "batch_lookup" -> { inLookup.complete(Unit); releaseLookup.await(); buildJsonObject { put("release", JsonNull) } }
+                        "batch_resolve" -> buildJsonObject { put("accepted", true) }
+                        "batch_begin" -> { begins += arg.getValue("request").jsonPrimitive.long; buildJsonObject { put("job", 2) } }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner1 = launch(Dispatchers.IO) { batch1.follow(target) }
+            inLookup.await()
+            assertNull(batch1.submit(target, "Quillon Vane | Harbor Fog | New Song", false))
+            assertTrue("submitted list must be on disk BEFORE slow lookup returns", file.readText().contains("New Song"))
+            // Simulate force-stop while lookup is still blocked.
+            runner1.cancel()
+            releaseLookup.complete(Unit)
+
+            // Restart: new ServerBatch loads both entries from disk and asks for list 2 exactly once.
+            val batch2 = ServerBatch(
+                dirA, activeWaitMs = 20, finishPauseMs = 30, errorWaitMs = 40, maxErrorWaitMs = 200,
+                call = { _, step, fields ->
+                    val arg = buildJsonObject(fields)
+                    when (step) {
+                        "batch_begin" -> { begins += arg.getValue("request").jsonPrimitive.long; buildJsonObject { put("job", 2) } }
+                        "batch_queue" -> queueJson(emptyMap())
+                        "batch_progress" -> progressJson(working = false)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner2 = launch(Dispatchers.IO) { batch2.follow(target) }
+            waitUntil(msg = "restarted app sends submitted list once and finishes") { begins.size == 1 && !file.exists() }
+            runner2.cancel()
+        } finally {
+            dirA.deleteRecursively()
+        }
+
+        // (b) When the slow lookup DOES return and saves resolutions, the concurrently submitted list is NOT overwritten and is begun once.
+        val dirB = tempDir("fix4-complete")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val file = File(dirB, "nexus-requests-batches-1.json")
+            file.writeText("""[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"","song":"SlowSong"}],"job":1}]""")
+            val inLookup = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val releaseLookup = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val resolved = AtomicBoolean(false)
+            val begins = CopyOnWriteArrayList<Long>()
+            val batch = ServerBatch(
+                dirB, activeWaitMs = 20, finishPauseMs = 30, errorWaitMs = 40, maxErrorWaitMs = 200,
+                call = { _, step, fields ->
+                    val arg = buildJsonObject(fields)
+                    when (step) {
+                        "batch_queue" -> queueJson(if (resolved.get()) emptyMap() else mapOf(1L to "parked"))
+                        "batch_progress" -> {
+                            val j = arg.getValue("job").jsonPrimitive.long
+                            if (j == 1L && !resolved.get()) progressJson(working = true, rows = listOf(Triple(0, "Finding the song's release", true)))
+                            else progressJson(working = false)
+                        }
+                        "batch_lookup" -> { inLookup.complete(Unit); releaseLookup.await(); buildJsonObject { put("release", JsonNull) } }
+                        "batch_resolve" -> { resolved.set(true); buildJsonObject { put("accepted", true) } }
+                        "batch_begin" -> { begins += arg.getValue("request").jsonPrimitive.long; buildJsonObject { put("job", 2) } }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            inLookup.await()
+            assertNull(batch.submit(target, "Quillon Vane | Harbor Fog | Kept Song", false))
+            assertTrue("on disk before lookup returns", file.readText().contains("Kept Song"))
+            releaseLookup.complete(Unit)
+            waitUntil(msg = "lookup resolves AND list 2 is kept and begun once") { resolved.get() && begins.size == 1 && !file.exists() }
+            runner.cancel()
+        } finally {
+            dirB.deleteRecursively()
+        }
+    }
 }

@@ -9,6 +9,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
@@ -16,14 +21,25 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.requests.QueueRow
+import org.medianexus.music.requests.QueueTarget
 import org.medianexus.music.requests.QueueView
+import org.medianexus.music.requests.ServerBatch
 import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
@@ -146,5 +162,132 @@ class RequestsQueueUiTest {
                 assertTrue("Node right ${node.boundsInRoot.right} <= root $rootWidth", node.boundsInRoot.right <= rootWidth + 1f)
             }
         }
+    }
+
+    @Test
+    fun p96Fix1AndFix2RefusedListShowsOnPageWithoutBeingWipedAndClearsOnViewChange() {
+        // Verify RequestsPage wires pages.followBatches into batchWords.
+        val pageSource = File("src/main/kotlin/org/medianexus/music/ui/requests/RequestsPage.kt").readText()
+        assertTrue("RequestsPage must pass refusal words from followBatches into batchWords", pageSource.contains("pages.followBatches {"))
+
+        val scope = AppScope(buildJsonObject {
+            put("backend", "b"); put("generation", 1); put("account", 1); put("session", 10); put("restore", 1); put("life", 1)
+        })
+        val target = object : QueueTarget { override val scope = scope; override fun active() = true }
+        val dir = Files.createTempDirectory("nexus-p96-ui-fix1").toFile()
+        try {
+            val working = mutableStateOf(true)
+            var begins = 0
+            val batch = ServerBatch(
+                dir, activeWaitMs = 20, finishPauseMs = 30, errorWaitMs = 40, maxErrorWaitMs = 200,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> if (++begins == 1) buildJsonObject { put("job", 1) } else buildJsonObject {
+                            put("error", "Requests are busy. Try again in a moment."); put("busy", true)
+                        }
+                        "batch_queue" -> buildJsonObject {
+                            put("states", buildJsonObject { if (working.value) put("1", "working") })
+                        }
+                        "batch_progress" -> buildJsonObject {
+                            put("working", working.value)
+                            put("notice", if (working.value) "Your Nexus server is working through this batch." else "The request batch has finished.")
+                            put("rows", buildJsonArray {})
+                        }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            batch.submit(target, "Artist 1 | Alb 1 | Song 1", false)
+            batch.submit(target, "Artist 2 | Alb 2 | Song 2", false)
+
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            made += controller
+            val activity = controller.get()
+            activity.setContent {
+                NexusTheme(THEMES[0]) {
+                    val view by batch.state.collectAsStateWithLifecycle()
+                    val ownBatch = view.takeIf { it.scope != null }
+                    var batchWords by rememberBatchWords(1L, ownBatch)
+                    val work = rememberCoroutineScope()
+                    LaunchedEffect(Unit) {
+                        batch.follow(target, onError = { words ->
+                            val at = batch.state.value.takeIf { it.scope != null }?.let { it.job to it.notice } ?: (null to null)
+                            work.launch { batchWords = words to at }
+                        })
+                    }
+                    val notice = batchNotice(connected = true, words = batchWords, own = ownBatch)
+                    if (!notice.isNullOrEmpty()) androidx.compose.foundation.text.BasicText(notice)
+                }
+            }
+            fun rendered(): List<String> {
+                shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+                return textsOf(roots(activity.window.decorView).flatMap { all(it.semanticsOwner.rootSemanticsNode) })
+            }
+            val deadline = System.currentTimeMillis() + 3_000L
+            var texts = rendered()
+            while ("Requests are busy. Try again in a moment." !in texts && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+                texts = rendered()
+            }
+            assertTrue("Refusal sentence must appear on page even with list 1 working and same-pass transition: $texts", "Requests are busy. Try again in a moment." in texts)
+            // Stay readable while list 1 keeps working (not wiped on recomposition).
+            Thread.sleep(60)
+            texts = rendered()
+            assertTrue("Refusal sentence must stay readable until block view changes: $texts", "Requests are busy. Try again in a moment." in texts)
+            // Once list 1 finishes, block view changes -> refusal clears and finished words show.
+            working.value = false
+            val doneDeadline = System.currentTimeMillis() + 3_000L
+            while ("The request batch has finished." !in texts && System.currentTimeMillis() < doneDeadline) {
+                Thread.sleep(20)
+                texts = rendered()
+            }
+            assertTrue("Finished notice must show once list 1 finishes: $texts", "The request batch has finished." in texts)
+            assertFalse("Refusal sentence must clear when block view changes: $texts", "Requests are busy. Try again in a moment." in texts)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96Fix2StaleBadInputClearsForFinishedMissedAndGoneNotices() {
+        val scope = AppScope(buildJsonObject { put("generation", 1); put("account", 1); put("session", 10); put("restore", 1); put("life", 1) })
+        val ownState = mutableStateOf<ServerBatch.View?>(
+            ServerBatch.View(scope, "Your Nexus server is working through this batch.", working = true, job = JsonPrimitive(1)),
+        )
+        var triggerBadPaste: (() -> Unit)? = null
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        val activity = controller.get()
+        activity.setContent {
+            NexusTheme(THEMES[0]) {
+                val own = ownState.value
+                var batchWords by rememberBatchWords(1L, own)
+                triggerBadPaste = { batchWords = "Enter each song on its own line as Artist | Album | Song." to (own?.job to own?.notice) }
+                val notice = batchNotice(connected = true, words = batchWords, own = own)
+                if (!notice.isNullOrEmpty()) androidx.compose.foundation.text.BasicText(notice)
+            }
+        }
+        fun rendered(): List<String> {
+            shadowOf(Looper.getMainLooper()).idleFor(150, TimeUnit.MILLISECONDS)
+            return textsOf(roots(activity.window.decorView).flatMap { all(it.semanticsOwner.rootSemanticsNode) })
+        }
+        assertTrue("Working notice shown first", "Your Nexus server is working through this batch." in rendered())
+        // Bad paste shows bad-input words while list 1 is still working.
+        triggerBadPaste!!.invoke()
+        assertTrue("Bad paste words shown while working", "Enter each song on its own line as Artist | Album | Song." in rendered())
+        // List 1 finishes with missed hint -> bad-input words must clear and NOT cover finished + missed hint!
+        val finishedMissed = "The request batch has finished.\nRequest the batch again to finish the songs that were missed."
+        ownState.value = ServerBatch.View(scope, finishedMissed, working = false, job = JsonPrimitive(1))
+        val afterFinish = rendered()
+        assertTrue("Finished + missed hint must show: $afterFinish", finishedMissed in afterFinish)
+        assertFalse("Stale bad-input words must not cover finished notice: $afterFinish", "Enter each song on its own line as Artist | Album | Song." in afterFinish)
+        // Bad paste again, then server says job is gone -> must clear and show gone notice!
+        triggerBadPaste.invoke()
+        assertTrue("Bad paste shown again", "Enter each song on its own line as Artist | Album | Song." in rendered())
+        val gone = "The Nexus server no longer has that request."
+        ownState.value = ServerBatch.View(scope, gone, working = false, job = null)
+        val afterGone = rendered()
+        assertTrue("Job-gone notice must show: $afterGone", gone in afterGone)
+        assertFalse("Stale bad-input words must not cover job-gone notice: $afterGone", "Enter each song on its own line as Artist | Album | Song." in afterGone)
     }
 }
