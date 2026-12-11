@@ -1758,6 +1758,7 @@ class SignInTest {
         after: (Int) -> String = { "batch_done" },
         lines: (Int) -> String = { "batch_lines_ended" },
         watch: (ServerBatch.View) -> Unit = {},
+        notes: (String) -> Unit = {},
     ): Triple<ServerBatch.View, String?, String> {
         val graph = plainGraph()
         standIn.signIn(app)
@@ -1788,8 +1789,10 @@ class SignInTest {
             file.writeText("""{"request":4242,"session":${route.scope.wire.getValue("session")},"singles":false,"lines":[$songs],"job":9,"resolutions":$resolutions}""")
             var kept = file.readText()
             val prevAnswer = checkNotNull(standIn.answer)
+            val notesFile = File(dir, "nexus-requests-batch-notes-$restore.json")
             standIn.answer = { request ->
                 if (file.exists()) kept = file.readText()
+                if (notesFile.exists()) notes(notesFile.readText())
                 prevAnswer(request)
             }
             val batch = ServerBatch(dir, activeWaitMs = 20, finishPauseMs = 20)
@@ -1805,17 +1808,18 @@ class SignInTest {
 
     @Test
     fun p92LinesMissedWhileThePhoneWasAwayReadSoAndTheFinishedListSaysRequestAgain() {
-        // Line 0 never looked up, line 1 cut off: missed. Line 2 answered, line 3 sent but never
-        // confirmed (cannot be told apart): today's words. The server ended all four as not found.
+        // Line 0 never looked up, line 1 cut off: missed. Line 2 answered: not found. Line 3 sent but
+        // never confirmed (P98, C83: not called "not found", it may never have arrived). The server
+        // ended all four as not found.
         val (view, said, _) = p92Batch("""{"1":"Started","2":"Accepted","3":{"Ready":{"release":null,"sends":2}}}""")
         assertNull(said)
         assertEquals(listOf(
             "S0: Wren Hollow · Missed while this phone was away",
             "S1: Wren Hollow · Missed while this phone was away",
             "S2: Wren Hollow · Couldn't find a release",
-            "S3: Wren Hollow · Couldn't find a release",
+            "S3: Wren Hollow · Look-up couldn't be confirmed",
         ), view.rows.map { "${it.title}: ${it.detail}" })
-        assertEquals("The request batch has finished.\nRequest the batch again to finish the songs that were missed.", view.notice)
+        assertEquals("The request batch has finished.\nImport the playlist again to finish the albums that were missed or couldn't be confirmed.", view.notice)
     }
 
     @Test
@@ -1849,17 +1853,21 @@ class SignInTest {
     fun p92AReplyRefusedAsLateIsKeptAsLateNeverSentAgainAndReadsMissed() {
         // Line 0's answer was written but never confirmed; on the way back the phone sends it again,
         // and the server refuses it (the line had already closed). Two more rounds of work follow.
+        // (P98, C83: kept as "Accepted", which 0.9.14 reads, its note saying missed in a file apart.)
         val resolves = AtomicInteger()
+        var notes = ""
         val (view, said, kept) = p92Batch(
             """{"0":{"Ready":{"release":null,"sends":1}},"1":"Accepted","2":"Accepted","3":"Accepted"}""", resolves,
             after = { if (it <= 2) "batch_working" else "batch_done" },
             lines = { if (it <= 2) "batch_lines_open" else "batch_lines_ended" },
+            notes = { notes = it },
         )
         assertNull(said)
         assertEquals(1, resolves.get())
-        assertEquals("Late", Json.parseToJsonElement(kept).jsonObject.getValue("resolutions").jsonObject.getValue("0").jsonPrimitive.content)
+        assertEquals("Accepted", Json.parseToJsonElement(kept).jsonObject.getValue("resolutions").jsonObject.getValue("0").jsonPrimitive.content)
+        assertTrue(notes, Json.parseToJsonElement(notes).jsonObject.values.single().jsonObject.getValue("0").jsonObject.getValue("missed").jsonPrimitive.content == "true")
         assertEquals("S0: Wren Hollow · Missed while this phone was away", view.rows.first().let { "${it.title}: ${it.detail}" })
-        assertTrue(view.notice, view.notice.endsWith("\nRequest the batch again to finish the songs that were missed."))
+        assertTrue(view.notice, view.notice.endsWith("\nImport the playlist again to finish the albums that were missed."))
     }
 
     @Test

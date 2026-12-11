@@ -415,7 +415,7 @@ class ServerBatchTest {
 
     @Test
     fun p96MidPassErrorAndNotAllowedRecoverWithBackoffAndContinueOtherLists() = runBlocking {
-        // (a) NotAllowed (late: true) on line 0 saves Late and continues line 1 and parked list 2.
+        // (a) NotAllowed (late: kept Accepted + missed) on line 0 continues line 1 and parked list 2.
         val dirA = tempDir("late-cont")
         try {
             val target = FakeTarget(scope(session = 10))
@@ -441,7 +441,7 @@ class ServerBatchTest {
                         "batch_resolve" -> {
                             val j = arg.getValue("job").jsonPrimitive.long
                             val idx = arg.getValue("index").jsonPrimitive.int
-                            if (j == 1L && idx == 0) buildJsonObject { put("late", true) }
+                            if (j == 1L && idx == 0) buildJsonObject { put("kept", "Accepted"); put("note", buildJsonObject { put("missed", true) }) }
                             else {
                                 resolved += j to idx
                                 if (resolved.size >= 2) allDone.set(true)
@@ -729,7 +729,7 @@ class ServerBatchTest {
                             val j = arg.getValue("job").jsonPrimitive.long
                             if (j == 1L) progressJson(
                                 working = false,
-                                notice = "The request batch has finished.\nRequest the batch again to finish the songs that were missed.",
+                                notice = "The request batch has finished.\nImport the playlist again to finish the albums that were missed.",
                                 rows = listOf(Triple(0, "Missed while this phone was away", false)),
                             ) else {
                                 val live = arg["live"]?.jsonPrimitive?.contentOrNull == "true"
@@ -746,7 +746,7 @@ class ServerBatchTest {
             waitUntil(msg = "list 2 takes block after list 1 missed view shown") { batch.state.value.job == JsonPrimitive(2) && batch.state.value.working }
             val missedView = views.firstOrNull { it.job == JsonPrimitive(1) && !it.working }
             assertNotNull("list 1 missed finished view was shown", missedView)
-            assertTrue(missedView!!.notice.contains("Request the batch again to finish the songs that were missed."))
+            assertTrue(missedView!!.notice.contains("Import the playlist again to finish the albums that were missed."))
             assertEquals("A · Missed while this phone was away", missedView.rows.single().detail)
 
             queueStates.remove(2L)
@@ -890,6 +890,160 @@ class ServerBatchTest {
             runner.cancel()
         } finally {
             dirB.deleteRecursively()
+        }
+    }
+
+    /** The 0.9.15 (595b7e78) list entry, decoded as strictly as that build decodes it. */
+    @Serializable
+    private data class Old0915Saved(
+        val request: Long,
+        val session: JsonPrimitive,
+        val singles: Boolean,
+        val lines: List<OldLine>,
+        val job: JsonPrimitive? = null,
+        val resolutions: Map<Int, JsonElement> = emptyMap(),
+        val legacy: Boolean = false,
+    )
+
+    /**
+     * P98: a server that wants line 0 of list 1 looked up. [lookup] answers each look-up (n from 1);
+     * every `batch_resolve` is kept in [sent] (release, note as sent), answered [resolved].
+     */
+    private fun p98Batch(
+        dir: File, lookups: AtomicInteger, sent: CopyOnWriteArrayList<JsonObject>,
+        lookup: suspend (Int) -> JsonObject, resolved: (JsonObject) -> JsonObject = { buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) } },
+        finishes: Boolean = true,
+    ) = ServerBatch(
+        dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60,
+        call = { _, step, fields ->
+            val arg = buildJsonObject(fields)
+            when (step) {
+                "batch_queue" -> queueJson(if (sent.isEmpty() || !finishes) mapOf(1L to "parked") else emptyMap())
+                "batch_progress" -> if (sent.isEmpty()) progressJson(true, rows = listOf(Triple(0, "Finding the song's release", true)))
+                    else progressJson(!finishes)
+                "batch_lookup" -> lookup(lookups.incrementAndGet())
+                "batch_resolve" -> { sent += arg; resolved(arg) }
+                else -> error("unexpected $step")
+            }
+        },
+    )
+
+    private fun p98File(dir: File, resolutions: String = "{}") = File(dir, "nexus-requests-batches-1.json").also {
+        it.writeText("""[{"request":1,"session":10,"singles":false,"lines":[{"artist":"Wren Hollow","album":"","song":"Field Song"}],"job":1,"resolutions":$resolutions}]""")
+    }
+    private fun p98Notes(dir: File) = File(dir, "nexus-requests-batch-notes-1.json")
+    private val released = buildJsonObject { put("release", "5e1f0000-0000-4000-8000-000000000101") }
+
+    /** P98 (review 11 Dec, item 1): leaving the page (or Now Playing over it) cancels the page's
+     *  work during a look-up; the line goes back as it was, twice over, and the next visit looks
+     *  it up afresh and sends what it found: never an empty answer, and the one retry not spent. */
+    @Test
+    fun p98LeavingThePageDuringALookUpPutsTheLineBackAndTheNextVisitLooksItUp() = runBlocking {
+        val dir = tempDir("p98-leave")
+        try {
+            val file = p98File(dir)
+            val target = FakeTarget(scope(session = 10))
+            val (lookups, sent) = AtomicInteger() to CopyOnWriteArrayList<JsonObject>()
+            val inLookup = kotlinx.coroutines.channels.Channel<Int>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            val batch = p98Batch(dir, lookups, sent, lookup = { n -> inLookup.send(n); if (n <= 2) kotlinx.coroutines.awaitCancellation() else released })
+            repeat(2) { visit ->
+                val page = launch(Dispatchers.IO) { batch.follow(target) }
+                assertEquals(visit + 1, inLookup.receive())
+                assertTrue("Started is kept while the look-up runs", file.readText().contains("Started"))
+                page.cancel(); page.join()
+                assertFalse("left the page: the line is back as it was", file.readText().contains("Started"))
+                assertFalse("and nothing is noted against it", p98Notes(dir).exists())
+            }
+            val page = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "the third visit looks the song up and sends it") { sent.isNotEmpty() && !file.exists() }
+            page.cancel()
+            assertEquals(3, lookups.get())
+            assertEquals(listOf(released.getValue("release")), sent.map { it.getValue("release") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P98: Home or the screen locking takes the Requests endpoint away during a look-up (the
+     *  page's work not yet cancelled): a stop, the line put back, nothing sent meanwhile. */
+    @Test
+    fun p98TheEndpointGoingAwayDuringALookUpIsAStopNotACutOff() = runBlocking {
+        val dir = tempDir("p98-home")
+        try {
+            val file = p98File(dir)
+            val target = FakeTarget(scope(session = 10))
+            val (lookups, sent) = AtomicInteger() to CopyOnWriteArrayList<JsonObject>()
+            val batch = p98Batch(dir, lookups, sent, lookup = { n -> if (n == 1) { target.isActive = false; released } else released })
+            val page = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "the follow stops once the endpoint has gone") { page.isCompleted }
+            assertEquals(1, lookups.get())
+            assertTrue("nothing sent while behind", sent.isEmpty())
+            assertFalse("the line is back as it was", file.readText().contains("Started") || file.readText().contains("Ready"))
+            target.isActive = true
+            val again = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "back in front: looked up afresh and sent") { sent.isNotEmpty() && !file.exists() }
+            again.cancel()
+            assertEquals(2, lookups.get())
+            assertEquals(released.getValue("release"), sent.single().getValue("release"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P98 (C83's rule): the app ending during a look-up leaves it Started. Met again, it is looked
+     *  up once more, the count on disk before that look-up starts (and the files still read by
+     *  0.9.15 and 0.9.14); ended during that one too, it is given up: one empty answer, missed. */
+    @Test
+    fun p98ALookUpCutOffByTheAppEndingIsDoneOnceMoreThenGivenUp() = runBlocking {
+        val dir = tempDir("p98-ended")
+        try {
+            val file = p98File(dir, """{"0":"Started"}""")
+            val target = FakeTarget(scope(session = 10))
+            val (lookups, sent) = AtomicInteger() to CopyOnWriteArrayList<JsonObject>()
+            val atLookup = kotlinx.coroutines.CompletableDeferred<Triple<String, String, String>>()
+            val strict = Json { ignoreUnknownKeys = false }
+            val first = p98Batch(dir, lookups, sent, lookup = {
+                atLookup.complete(Triple(file.readText(), p98Notes(dir).readText(), File(dir, "nexus-requests-batch-1.json").readText()))
+                kotlinx.coroutines.awaitCancellation()
+            })
+            val page = launch(Dispatchers.IO) { first.follow(target) }
+            val (list, notes, mirror) = atLookup.await()
+            page.cancel(); page.join()
+            assertEquals("""{"1":{"0":{"cut_off":1,"missed":false}}}""", notes)
+            assertEquals(JsonPrimitive("Started"), strict.decodeFromString(kotlinx.serialization.builtins.ListSerializer(Old0915Saved.serializer()), list).single().resolutions[0])
+            assertEquals(JsonPrimitive("Started"), strict.decodeFromString(Old0914Saved.serializer(), mirror).resolutions[0])
+            // The app ended there: its files as they were at that moment.
+            file.writeText(list); p98Notes(dir).writeText(notes)
+            val second = p98Batch(dir, lookups, sent, lookup = { error("a line cut off twice is not looked up again") })
+            val again = launch(Dispatchers.IO) { second.follow(target) }
+            waitUntil(msg = "given up: one empty answer") { sent.isNotEmpty() && !file.exists() }
+            again.cancel()
+            assertEquals(1, lookups.get())
+            assertEquals(JsonNull, sent.single().getValue("release"))
+            assertEquals(buildJsonObject { put("cut_off", 1); put("missed", true) }, sent.single().getValue("note"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P98: a reply refused as late is kept as core says (Accepted, its note saying missed, in the
+     *  notes file): never a bare "Late", which 0.9.14 can't read. */
+    @Test
+    fun p98ALateReplyIsKeptAsAcceptedWithItsNoteApart() = runBlocking {
+        val dir = tempDir("p98-late")
+        try {
+            val file = p98File(dir)
+            val target = FakeTarget(scope(session = 10))
+            val (lookups, sent) = AtomicInteger() to CopyOnWriteArrayList<JsonObject>()
+            val batch = p98Batch(dir, lookups, sent, lookup = { released },
+                resolved = { buildJsonObject { put("kept", "Accepted"); put("note", buildJsonObject { put("cut_off", 0); put("missed", true) }) } }, finishes = false)
+            val page = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "the late reply is kept") { sent.isNotEmpty() && p98Notes(dir).exists() }
+            page.cancel(); page.join()
+            assertTrue(file.readText(), file.readText().contains(""""resolutions":{"0":"Accepted"}""") && !file.readText().contains("Late"))
+            assertEquals("""{"1":{"0":{"cut_off":0,"missed":true}}}""", p98Notes(dir).readText())
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

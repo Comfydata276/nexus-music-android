@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use nexus_core::nexus::account::{Reply, RequestId};
 use nexus_core::nexus::requests::{
-    self, Answer, AppBatchResolution, AppBatchStep, AppRoute, BackendLidarr, BatchLine, BatchLineProgress, Change, JobId, MusicBrainzId, Progress, Refusal,
+    self, Answer, AppBatchNote, AppBatchResolution, AppBatchStep, AppRoute, BackendLidarr, BatchLine, BatchLineProgress, Change, JobId, MusicBrainzId, Progress, Refusal,
     RequestError, TransportError, TransportReply,
 };
 
@@ -97,11 +97,13 @@ enum In {
     StatusUnavailable { previous: Option<AppDecision> },
     Words,
     Retired { asked: Option<String>, batch: Option<String> },
-    BatchStep { kept: Option<AppBatchResolution> },
+    /// `note`: what this phone keeps of the line beside `kept` (C83; ServerBatch.kt's `notes`).
+    BatchStep { kept: Option<AppBatchResolution>, #[serde(default)] note: Option<AppBatchNote> },
     BatchBegin { scope: FeatureScope, operation: u64, request: u64, singles: bool, lines: Vec<BatchLine> },
     /// `kept`: this phone's saved look-ups by line (ServerBatch.kt's `resolutions`; keys as text, as JSON has them).
-    BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution>, #[serde(default)] live: bool },
-    BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId> },
+    BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution>,
+        #[serde(default)] notes: BTreeMap<String, AppBatchNote>, #[serde(default)] live: bool },
+    BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId>, #[serde(default)] note: Option<AppBatchNote> },
     BatchLookup { operation: u64, line: BatchLine, singles: bool },
     BatchQueue { scope: FeatureScope, operation: u64 },
     Queue { scope: FeatureScope, operation: u64 },
@@ -205,30 +207,41 @@ fn run(given: In) -> Result<Value, RequestError> {
             }
             json!({"notice": sections.join("\n\n")})
         }
-        In::BatchStep { kept } => match requests::app_batch_step(kept.as_ref()) {
-            AppBatchStep::Lookup => json!({"step": "lookup"}),
-            AppBatchStep::Send { release, sends } => json!({"step": "send", "release": release, "sends": sends}),
-            AppBatchStep::Wait => json!({"step": "wait"}),
-        },
+        // C83: a look-up met again as Started (the app ended during it) is done once more, then
+        // given up. The note comes back to be saved with Started before the look-up starts.
+        In::BatchStep { kept, note } => {
+            let (step, note) = requests::app_batch_next(kept.as_ref(), note.unwrap_or_default());
+            let mut out = match step {
+                AppBatchStep::Lookup => json!({"step": "lookup"}),
+                AppBatchStep::Send { release, sends } => json!({"step": "send", "release": release, "sends": sends}),
+                AppBatchStep::Wait => json!({"step": "wait"}),
+            };
+            out["note"] = note_json(note);
+            out
+        }
         In::BatchBegin { scope, operation, request, singles, lines } => {
             let request = RequestId::new(request).ok_or(RequestError::UnexpectedAnswer)?;
             let job = backend(&scope, operation).begin(request, Change::Batch { singles, lines })?;
             json!({"job": job})
         }
-        In::BatchProgress { scope, operation, job, kept, live } => {
+        In::BatchProgress { scope, operation, job, kept, notes, live } => {
             let client = backend(&scope, operation);
             let progress = if live { Progress::Working } else { client.after(job)? };
             let working = matches!(progress, Progress::Working);
             let rows = if matches!(progress, Progress::Failed(_)) { client.batch_lines(job).unwrap_or_default() } else { client.batch_lines(job)? };
-            // A line the server ended while this phone never got its look-up there (core decides).
-            let missed = |row: &requests::BatchLineView| requests::app_batch_line_missed(&row.progress, kept.get(&row.index.to_string()));
+            // How a line the server ended as not found reads, from what this phone kept of it (core decides).
+            let not_found = |row: &requests::BatchLineView| {
+                let at = row.index.to_string();
+                requests::app_batch_not_found(&row.progress, kept.get(&at), notes.get(&at).copied().unwrap_or_default())
+            };
             let mut notice: String = match progress {
                 Progress::Working => "Your Nexus server is working through this batch.".into(),
                 Progress::Done(result) => result.sentence().into(),
                 Progress::Failed(reason) => reason.app_sentence().into_owned(),
             };
-            if !working && rows.iter().any(missed) {
-                notice.push_str("\nRequest the batch again to finish the songs that were missed.");
+            if let Some(again) = requests::app_batch_import_again(rows.iter().filter_map(not_found)).filter(|_| !working) {
+                notice.push('\n');
+                notice.push_str(again);
             }
             let rows: Vec<_> = rows.into_iter().map(|row| {
                 let detail = match &row.progress {
@@ -237,21 +250,22 @@ fn run(given: In) -> Result<Value, RequestError> {
                     BatchLineProgress::Found { .. } => "Release found".into(),
                     BatchLineProgress::Asked { .. } => "Asked".into(),
                     BatchLineProgress::Done { .. } => "On the list".into(),
-                    BatchLineProgress::NotFound if missed(&row) => "Missed while this phone was away".into(),
-                    BatchLineProgress::NotFound => "Couldn't find a release".into(),
+                    BatchLineProgress::NotFound => not_found(&row).map_or_else(|| requests::APP_BATCH_NOT_FOUND.into(), |line| line.words("phone")),
                     BatchLineProgress::Failed { reason, .. } => reason.app_sentence().into_owned(),
                 };
                 json!({"index": row.index, "detail": detail, "needs_resolution": row.progress == BatchLineProgress::NeedsResolution})
             }).collect();
             json!({"working": working, "notice": notice, "rows": rows})
         }
-        In::BatchResolve { scope, operation, job, index, release } => {
-            match backend(&scope, operation).resolve_batch_line(job, index, release) {
-                // The line had closed before the answer arrived: kept as Late, never sent again.
-                Err(RequestError::Refused(Refusal::NotAllowed)) => return Ok(json!({"late": true})),
-                sent => sent?,
-            }
-            json!({"accepted": true})
+        In::BatchResolve { scope, operation, job, index, release, note } => {
+            let answered = match backend(&scope, operation).resolve_batch_line(job, index, release) {
+                // The line had closed before the answer arrived: never sent again, and kept so
+                // that it reads missed, in a shape older builds read (C83: never a bare Late).
+                Err(RequestError::Refused(Refusal::NotAllowed)) => AppBatchResolution::Late,
+                sent => { sent?; AppBatchResolution::Accepted }
+            };
+            let (kept, note) = requests::app_batch_kept(answered, note.unwrap_or_default());
+            json!({"kept": kept, "note": note_json(note)})
         }
         In::BatchLookup { operation, line, singles } => {
             use nexus_core::listenbrainz::ListenBrainz;
@@ -275,6 +289,9 @@ fn run(given: In) -> Result<Value, RequestError> {
         In::QueueShown { items, shown } => queue_shown_json(&items, shown),
     })
 }
+
+/// A note as ServerBatch.kt keeps it: left out (null) when there is nothing in it.
+fn note_json(note: AppBatchNote) -> Value { if note.is_empty() { Value::Null } else { json!(note) } }
 
 /// The queue as read, with the items it was worked out from (the phone hands them back for [`In::QueueShown`]).
 fn queue_projection_json(items: &[requests::QueuedItem]) -> Value { let mut out = queue_shown_json(items, None); out["items"] = json!(items); out }
@@ -362,12 +379,29 @@ mod tests {
         assert_eq!(named, ASK_NAMES);
     }
 
-    /// P92: a reply the server refused as late is kept by the phone as "Late" (the pinned core
-    /// reads it) and is never sent again.
+    /// P92: a reply the server refused as late, kept by 0.9.15 as a bare "Late" (the pinned core
+    /// reads it), is never sent again (P98: this build keeps it as Accepted + missed instead).
     #[test]
     fn a_reply_kept_as_late_is_never_sent_again() {
         let given: In = serde_json::from_value(json!({"step": "batch_step", "kept": "Late"})).unwrap();
-        assert_eq!(run(given).unwrap(), json!({"step": "wait"}));
+        assert_eq!(run(given).unwrap(), json!({"step": "wait", "note": null}));
+    }
+
+    /// P98 (C83): a look-up met again as Started is done once more, the note saying so given
+    /// back to be saved first; met again a second time it is given up, empty and missed.
+    #[test]
+    fn p98_a_cut_off_look_up_is_done_once_more_then_given_up() {
+        let step = |kept: Value, note: Value| run(serde_json::from_value(json!({"step": "batch_step", "kept": kept, "note": note})).unwrap()).unwrap();
+        assert_eq!(step(Value::Null, Value::Null), json!({"step": "lookup", "note": null}), "never started: looked up, nothing to note");
+        assert_eq!(step(json!("Started"), Value::Null), json!({"step": "lookup", "note": {"cut_off": 1, "missed": false}}), "cut off once: once more");
+        assert_eq!(step(json!("Started"), json!({"cut_off": 1})),
+            json!({"step": "send", "release": null, "sends": 1, "note": {"cut_off": 1, "missed": true}}), "cut off twice: given up");
+        assert_eq!(step(json!({"Ready": {"release": null, "sends": 1}}), json!({"cut_off": 1})),
+            json!({"step": "send", "release": null, "sends": 2, "note": {"cut_off": 1, "missed": false}}), "a kept answer is sent again, the note kept");
+        assert_eq!(step(json!("Accepted"), json!({"missed": true}))["step"], json!("wait"));
+        // A file written before the note (0.9.15 and earlier): no note at all.
+        let old: In = serde_json::from_value(json!({"step": "batch_step", "kept": "Started"})).unwrap();
+        assert_eq!(run(old).unwrap()["step"], json!("lookup"));
     }
 
     #[test]
@@ -582,7 +616,7 @@ mod tests {
         });
         let call_progress = || run(In::BatchProgress {
             scope: mk_scope(), operation: 1, job: JobId(std::num::NonZeroU64::new(7).unwrap()),
-            kept: BTreeMap::new(), live: false,
+            kept: BTreeMap::new(), notes: BTreeMap::new(), live: false,
         });
         // Pass 1: Done + batch_lines fails -> must return Err (retried, nothing deleted).
         let first = call_progress();
@@ -592,7 +626,7 @@ mod tests {
         let second = call_progress().expect("second pass succeeds");
         assert_eq!(second["working"], json!(false));
         assert!(second["notice"].as_str().unwrap().contains("The request batch has finished."));
-        assert!(second["notice"].as_str().unwrap().contains("Request the batch again to finish the songs that were missed."));
+        assert!(second["notice"].as_str().unwrap().contains("Import the playlist again to finish the albums that were missed."));
         assert_eq!(second["rows"][0]["detail"], json!("Missed while this phone was away"));
         assert_eq!(second["rows"][1]["detail"], json!("On the list"));
         // Pass 3: Failed job + batch_lines fails -> keeps the Failed sentence without hanging forever.
@@ -601,6 +635,51 @@ mod tests {
         assert_eq!(failed["working"], json!(false));
         assert_eq!(failed["notice"], json!(Refusal::LidarrUnavailable.app_sentence()));
         assert_eq!(failed["rows"], json!([]));
+        TEST_POST.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    /// P98 (C83): every way a not-found line ends reads as core says for the phone, with the
+    /// hint; a reply refused as late is kept as Accepted + missed (never a bare Late).
+    #[test]
+    fn p98_not_found_lines_read_from_what_was_kept_and_late_is_kept_as_older_builds_read() {
+        use nexus_core::nexus::account::{AccountId, Receipt, Reply, Stamp, StampTag};
+        use nexus_core::nexus::proto::BackendId;
+        use requests::{Answer, BatchLineProgress, BatchLineView, Call, Completed};
+        let backend_hex = "11".repeat(16);
+        let backend_id = BackendId::from_hex(&backend_hex).unwrap();
+        let scope = || json!({"backend": backend_hex, "account": 7, "restore": 1, "life": 1});
+        let reply = move |answer: Answer| -> TransportReply {
+            let stamp = Stamp { backend: backend_id, restore: 1, account: AccountId::new(7).unwrap(), life: 1, change: 1, tag: StampTag::from_bytes([7; 32]) };
+            let body = requests::write_reply(&Reply::Done { result: answer, receipt: Receipt { stamp, music_login_count: 0 } }).unwrap();
+            TransportReply { status: 200, body: body.bytes().to_vec() }
+        };
+        TEST_POST.with(|slot| *slot.borrow_mut() = Some(Box::new(move |_, raw| Ok(match requests::read_call(raw).unwrap().call {
+            Call::After { .. } => reply(Answer::Done { result: Completed::Batch }),
+            Call::BatchLines { .. } => reply(Answer::BatchLines {
+                lines: (0..6).map(|index| BatchLineView { index, placed: false, progress: BatchLineProgress::NotFound }).collect(), next: None }),
+            Call::ResolveBatchLine { index: 0, .. } => return Ok(TransportReply { status: 200, body: requests::write_reply(&Reply::Done {
+                result: Answer::Refused { reason: Refusal::NotAllowed },
+                receipt: Receipt { stamp: Stamp { backend: backend_id, restore: 1, account: AccountId::new(7).unwrap(), life: 1, change: 1,
+                    tag: StampTag::from_bytes([7; 32]) }, music_login_count: 0 } }).unwrap().bytes().to_vec() }),
+            other => panic!("unexpected call {other:?}"),
+        }))));
+        let job = JobId(std::num::NonZeroU64::new(7).unwrap());
+        let progress = run(serde_json::from_value(json!({"step": "batch_progress", "scope": scope(), "operation": 1, "job": job,
+            "kept": {"1": "Started", "2": "Accepted", "3": {"Ready": {"release": null, "sends": 2}}, "4": "Accepted", "5": "Late"},
+            "notes": {"1": {"cut_off": 1}, "4": {"cut_off": 0, "missed": true}}})).unwrap()).unwrap();
+        let words: Vec<_> = progress["rows"].as_array().unwrap().iter().map(|r| r["detail"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(words, [
+            "Missed while this phone was away", // never looked up here
+            "Missed while this phone was away", // cut off (even when once more was due)
+            "Couldn't find a release",          // looked up, the answer taken
+            "Look-up couldn't be confirmed",     // sent, never confirmed
+            "Missed while this phone was away", // given up, or refused as late (kept Accepted + missed)
+            "Missed while this phone was away", // a bare Late, as 0.9.15 kept it
+        ]);
+        assert_eq!(progress["notice"], json!("The request batch has finished.\nImport the playlist again to finish the albums that were missed or couldn't be confirmed."));
+        let late = run(serde_json::from_value(json!({"step": "batch_resolve", "scope": scope(), "operation": 1, "job": job, "index": 0,
+            "release": null, "note": {"cut_off": 1}})).unwrap()).unwrap();
+        assert_eq!(late, json!({"kept": "Accepted", "note": {"cut_off": 1, "missed": true}}));
         TEST_POST.with(|slot| *slot.borrow_mut() = None);
     }
 }

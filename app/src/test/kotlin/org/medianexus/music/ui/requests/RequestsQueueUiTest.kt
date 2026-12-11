@@ -276,7 +276,7 @@ class RequestsQueueUiTest {
         triggerBadPaste!!.invoke()
         assertTrue("Bad paste words shown while working", "Enter each song on its own line as Artist | Album | Song." in rendered())
         // List 1 finishes with missed hint -> bad-input words must clear and NOT cover finished + missed hint!
-        val finishedMissed = "The request batch has finished.\nRequest the batch again to finish the songs that were missed."
+        val finishedMissed = "The request batch has finished.\nImport the playlist again to finish the albums that were missed."
         ownState.value = ServerBatch.View(scope, finishedMissed, working = false, job = JsonPrimitive(1))
         val afterFinish = rendered()
         assertTrue("Finished + missed hint must show: $afterFinish", finishedMissed in afterFinish)

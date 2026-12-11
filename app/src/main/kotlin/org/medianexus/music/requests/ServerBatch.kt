@@ -17,6 +17,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -92,6 +95,10 @@ internal class ServerBatch(
         val job: JsonPrimitive? = null,
         val resolutions: Map<Int, JsonElement> = emptyMap(),
         val legacy: Boolean = false,
+        /** Core's note per line beside its resolution (C83: a cut-off look-up counted). Saved in a
+         *  file of its own ([notesFile]): 0.9.15 and 0.9.14 read this list strictly, so a field of
+         *  this here would make the whole list unreadable to them. */
+        @Transient val notes: Map<Int, JsonElement> = emptyMap(),
     )
 
     @Serializable
@@ -183,6 +190,7 @@ internal class ServerBatch(
         fun propose(rank: Int, view: View) { if (rank > viewRank || (rank == 1 && viewRank <= 1)) { viewRank = rank; bestView = view } }
         fun writeList(list: MutableList<Saved>) = synchronized(fileLock) { mergeDiskLocked(list); writeListLocked(list) }
         private fun writeListLocked(list: List<Saved>) {
+            writeNotesLocked(batchesFile, list)
             if (list.isEmpty()) { Files.deleteIfExists(legacyFile.toPath()); Files.deleteIfExists(batchesFile.toPath()); return }
             writeAtomically(batchesFile, Json.encodeToString(ListSerializer(Saved.serializer()), list).encodeToByteArray(), durable = true)
             val shownJob = bestView?.job ?: shown.value.takeIf { it.scope?.sameSession(scope) == true }?.job
@@ -266,7 +274,7 @@ internal class ServerBatch(
             drainInbox(list); if (stopped) return
             val idx0 = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val answer = try {
-                ask(target, "batch_progress") { put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); if (live) put("live", true) }
+                ask(target, "batch_progress") { put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); put("notes", JsonObject(list[idx0].notes.mapKeys { it.key.toString() })); if (live) put("live", true) }
             } catch (e: BatchFailure) { handleErr(list, job, e); return }
             val snapshot = Json.decodeFromJsonElement<Snapshot>(answer)
             val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
@@ -300,10 +308,21 @@ internal class ServerBatch(
     private fun readList(batchesFile: File, legacyFile: File): MutableList<Saved> = synchronized(fileLock) { readListLocked(batchesFile, legacyFile) }
     private fun readListLocked(batchesFile: File, legacyFile: File): MutableList<Saved> {
         fun readText(f: File): String? = try { f.readText() } catch (e: FileNotFoundException) { if (f.exists()) throw ReadFailure() else null } catch (_: IOException) { throw ReadFailure() }
-        readText(batchesFile)?.let { return runCatching { Json.decodeFromString(ListSerializer(Saved.serializer()), it).toMutableList() }.getOrElse { throw ReadFailure() } }
-        readText(legacyFile)?.let { return runCatching { mutableListOf(Json.decodeFromString(Saved.serializer(), it).copy(legacy = true)) }.getOrElse { throw ReadFailure() } }
-        return mutableListOf()
+        val list = readText(batchesFile)?.let { runCatching { Json.decodeFromString(ListSerializer(Saved.serializer()), it).toMutableList() }.getOrElse { throw ReadFailure() } }
+            ?: readText(legacyFile)?.let { runCatching { mutableListOf(Json.decodeFromString(Saved.serializer(), it).copy(legacy = true)) }.getOrElse { throw ReadFailure() } }
+            ?: return mutableListOf()
+        // (A notes file that can't be read costs at most one more look-up of a cut-off line: not the list.)
+        val notes = runCatching { Json.decodeFromString(notesSerializer, notesFile(batchesFile).readText()) }.getOrNull().orEmpty()
+        return list.mapTo(mutableListOf()) { e -> notes[e.request.toString()]?.let { e.copy(notes = it) } ?: e }
     }
+
+    /** Written before the list itself, so a note is on disk before the look-up it counts starts. */
+    private fun writeNotesLocked(batchesFile: File, list: List<Saved>) {
+        val notes = list.filter { it.notes.isNotEmpty() }.associate { it.request.toString() to it.notes }
+        if (notes.isEmpty()) Files.deleteIfExists(notesFile(batchesFile).toPath())
+        else writeAtomically(notesFile(batchesFile), Json.encodeToString(notesSerializer, notes).encodeToByteArray(), durable = true)
+    }
+    private fun notesFile(batchesFile: File) = File(batchesFile.parentFile, batchesFile.name.replace("-batches-", "-batch-notes-"))
 
     private fun readLines(songs: String): List<SongLine> {
         val lines = songs.lineSequence().filter(String::isNotBlank).map { text ->
@@ -318,21 +337,35 @@ internal class ServerBatch(
     }
 
     private suspend fun resolve(endpoint: QueueTarget, saved: Saved, job: JsonPrimitive, index: Int, save: (Saved) -> Unit): Saved {
-        val original = saved.resolutions[index]
+        val original = saved.resolutions[index]; val originalNote = saved.notes[index]
         val next = Core.nexusRequestStep(buildJsonObject {
             put("step", "batch_step")
             put("kept", original ?: JsonNull)
+            put("note", originalNote ?: JsonNull)
         })
-        fun retaining(state: JsonElement) = saved.copy(resolutions = saved.resolutions + (index to state)).also(save)
+        fun <K> Map<K, JsonElement>.with(key: K, value: JsonElement?) = if (value == null || value is JsonNull) this - key else this + (key to value)
+        fun retaining(state: JsonElement?, note: JsonElement?) =
+            saved.copy(resolutions = saved.resolutions.with(index, state), notes = saved.notes.with(index, note)).also(save)
+        val note = next["note"]
         val release: JsonElement
         val sends: Int
         when ((next["step"] as? JsonPrimitive)?.content) {
             "lookup" -> {
-                retaining(JsonPrimitive("Started"))
+                // With its note (a look-up done once more is counted), before the look-up starts.
+                retaining(JsonPrimitive("Started"), note)
                 val line = saved.lines.getOrNull(index) ?: throw BatchFailure("The Nexus server answered a different batch.")
-                val lookup = ask(endpoint, "batch_lookup") {
-                    put("line", Json.encodeToJsonElement(line))
-                    put("singles", saved.singles)
+                val lookup = try {
+                    ask(endpoint, "batch_lookup") {
+                        put("line", Json.encodeToJsonElement(line))
+                        put("singles", saved.singles)
+                    }
+                } catch (e: Exception) {
+                    // Stopped by leaving the page, Now Playing over it, Home or the screen locking (or
+                    // not begun): nothing was sent, so the line goes back exactly as it was, and the next
+                    // visit starts it afresh without spending the one retry. Only the app ending (or the
+                    // look-up itself failing) leaves it Started: that is a cut-off.
+                    if (e is CancellationException || e is BatchFailure) retaining(original, originalNote)
+                    throw e
                 }
                 release = lookup["release"] ?: JsonNull
                 sends = 1
@@ -345,14 +378,15 @@ internal class ServerBatch(
         }
         retaining(buildJsonObject {
             put("Ready", buildJsonObject { put("release", release); put("sends", sends) })
-        })
+        }, note)
         val sent = ask(endpoint, "batch_resolve") {
             put("job", job)
             put("index", index)
             put("release", release)
+            put("note", note ?: JsonNull)
         }
-        // Refused because the line had already closed: kept as Late (core never sends it again).
-        return retaining(JsonPrimitive(if ((sent["late"] as? JsonPrimitive)?.booleanOrNull == true) "Late" else "Accepted"))
+        // Taken, or refused because the line had already closed: kept as core says (never sent again).
+        return retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
     }
 
     private suspend fun ask(endpoint: QueueTarget, step: String, fields: JsonObjectBuilder.() -> Unit): JsonObject {
@@ -374,5 +408,6 @@ internal class ServerBatch(
 
     private companion object {
         val random by lazy { SecureRandom() }
+        val notesSerializer = MapSerializer(String.serializer(), MapSerializer(Int.serializer(), JsonElement.serializer()))
     }
 }
