@@ -18,6 +18,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.test.utils.robolectric.RobolectricUtil
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,6 +30,7 @@ import org.medianexus.music.store.SongTable
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 
 /**
@@ -41,6 +43,19 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class SongsGrowTest {
+    /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
+     *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
+     *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
+     *  later test class in the same test process (RecapNoticeTest failed 14 of 14 that way). */
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun endActivities() {
+        for (controller in made) runCatching { controller.close() }
+        made.clear()
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
     private fun song(id: String, day: Int) = Song(id = id, title = id, album = "A", created = java.time.Instant.ofEpochSecond(1_700_000_000L + day * 86_400L).toString())
 
     private fun copyOf(songs: List<Song>) = LibrarySnapshot(
@@ -56,7 +71,7 @@ class SongsGrowTest {
         lateinit var list: LazyListState
         var drawn = false
         var gone = 0
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         activity.setContent {
             val copy by copies.collectAsStateWithLifecycle()
             val shown by rememberSongsShown(copy, ListView())

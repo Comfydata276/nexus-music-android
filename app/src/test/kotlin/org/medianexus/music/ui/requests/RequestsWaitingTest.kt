@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.getOrNull
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -25,6 +26,7 @@ import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 
 /**
@@ -36,6 +38,19 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class RequestsWaitingTest {
+    /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
+     *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
+     *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
+     *  later test class in the same test process (RecapNoticeTest failed 14 of 14 that way). */
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun endActivities() {
+        for (controller in made) runCatching { controller.close() }
+        made.clear()
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
     private val scope = AppScope(buildJsonObject { put("generation", 1) })
     private fun session(verified: Boolean, checking: Boolean, offline: Boolean = false) = AppSession(scope, offline, verified, checking = checking)
     private val checkingWords get() = RequestsWords["checking"]
@@ -66,7 +81,7 @@ class RequestsWaitingTest {
     private fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
 
     private fun texts(content: @Composable () -> Unit): List<String> {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         activity.setContent { NexusTheme(THEMES[0]) { content() } }
         shadowOf(Looper.getMainLooper()).idleFor(300, TimeUnit.MILLISECONDS)
         return roots(activity.window.decorView).flatMap { all(it.semanticsOwner.rootSemanticsNode) }

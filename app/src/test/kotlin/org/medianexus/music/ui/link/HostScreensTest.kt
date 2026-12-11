@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -57,6 +58,19 @@ import org.robolectric.android.controller.ActivityController
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class HostScreensTest {
+    /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
+     *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
+     *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
+     *  later test class in the same test process (RecapNoticeTest failed 14 of 14 that way). */
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun endActivities() {
+        for (controller in made) runCatching { controller.close() }
+        made.clear()
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
     private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
 
     private fun roots(view: View): List<ViewRootForTest> = when {
@@ -72,7 +86,7 @@ class HostScreensTest {
     private fun show(content: @Composable () -> Unit): ComponentActivity = openWindow(content).get()
 
     private fun openWindow(content: @Composable () -> Unit): ActivityController<ComponentActivity> {
-        val window = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val window = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }
         window.get().setContent {
             // Inspection mode: a spinner is drawn still (see HostDeviceRow).
             androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalInspectionMode provides true) {

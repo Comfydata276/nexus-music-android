@@ -168,6 +168,9 @@ class HostScreensShotsTest {
         } ?: whole
         file.outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
         controller.pause().stop().destroy()
+        // What that leaves Compose to do, run now: left queued, Robolectric drops it and Compose's
+        // main dispatcher waits for ever, for every later test in the process (K4).
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
     }
 }
 

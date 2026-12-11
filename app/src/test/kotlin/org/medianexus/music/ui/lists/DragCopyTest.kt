@@ -26,12 +26,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.dp
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 
 /**
@@ -44,6 +46,19 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class DragCopyTest {
+    /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
+     *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
+     *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
+     *  later test class in the same test process (RecapNoticeTest failed 14 of 14 that way). */
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun endActivities() {
+        for (controller in made) runCatching { controller.close() }
+        made.clear()
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
     private lateinit var view: View
     private var clock = SystemClock.uptimeMillis()
     /** The copy of the playlist the page draws from (only its name matters here). */
@@ -63,7 +78,7 @@ class DragCopyTest {
 
     @Test
     fun theDropIsMadeOnTheCopyDrawnWhenTheFingerWentDown() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         activity.setContent {
             val drag = remember { PlaylistDrag() }
             val list = rememberLazyListState()

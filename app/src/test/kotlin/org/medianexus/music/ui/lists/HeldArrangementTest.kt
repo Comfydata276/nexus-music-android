@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -31,6 +32,7 @@ import org.medianexus.music.net.Song
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 
 /**
@@ -44,6 +46,19 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class HeldArrangementTest {
+    /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
+     *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
+     *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
+     *  later test class in the same test process (RecapNoticeTest failed 14 of 14 that way). */
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun endActivities() {
+        for (controller in made) runCatching { controller.close() }
+        made.clear()
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
     private fun frames(millis: Long = 50) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
 
     private var songs by mutableStateOf<List<Song>?>(null)
@@ -74,7 +89,7 @@ class HeldArrangementTest {
         lateinit var selection: Selection
         // The song rows each composition draws, from the first that drew any.
         val rowsDrawn = ArrayList<Int>()
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         activity.setContent {
             val view = ListView(ListView.ADDED, descending = true)
             val arranged = rememberHeld(rememberShown(songs, view) { dates(it) }, songs)
@@ -142,7 +157,7 @@ class HeldArrangementTest {
         var drawn: Shown<List<Song>>? = null
         var positional: org.medianexus.music.net.Playlist? = null
         lateinit var selection: Selection
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         activity.setContent {
             val view = ListView(ListView.ADDED, descending = true)
             val songs = playlist.songs
@@ -176,7 +191,7 @@ class HeldArrangementTest {
         val initial = org.medianexus.music.net.Playlist(id = "p1", name = "Ten", songs = List(11) { Song(id = "s$it", title = "Song $it") })
         var playlist by mutableStateOf(initial)
         var positional: org.medianexus.music.net.Playlist? = null
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         activity.setContent {
             val songs = playlist.songs
             val arranged = rememberHeld(rememberShown(songs, ListView()) { dates(it) }, songs)

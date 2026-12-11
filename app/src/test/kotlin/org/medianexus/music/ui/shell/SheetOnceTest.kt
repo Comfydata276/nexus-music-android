@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
@@ -19,6 +20,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 
@@ -31,6 +33,19 @@ import org.robolectric.shadows.ShadowDialog
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class SheetOnceTest {
+    /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
+     *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
+     *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
+     *  later test class in the same test process (RecapNoticeTest failed 14 of 14 that way). */
+    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun endActivities() {
+        for (controller in made) runCatching { controller.close() }
+        made.clear()
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
     private fun frames(millis: Long = 50) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
 
     private fun composeRoots(view: View): List<ViewRootForTest> = when {
@@ -52,7 +67,7 @@ class SheetOnceTest {
 
     @Test
     fun aConfirmationIsUsedOnce() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         var confirmed = 0
         var closed = 0
         activity.setContent { SheetHost(Sheet.Confirm("Delete playlist?", "", "Delete") { confirmed++ }, onClose = { closed++ }) }
@@ -66,7 +81,7 @@ class SheetOnceTest {
 
     @Test
     fun aQuestionFocusesCancelWhenItOpens() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         val questions = Confirmations()
         questions.ask(Question("Remove downloads?", "The copy is removed.", "Remove")) {}
         activity.setContent { questions.Host() }
@@ -79,7 +94,7 @@ class SheetOnceTest {
     fun aDrawnSheetsChoiceIsUsedOnce() {
         // The name sheet's way: its content is given `choose`, and "Create" and the keyboard's
         // tick each call it.
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().also { made += it }.get()
         var created = 0
         activity.setContent {
             SheetHost(Sheet.Drawn { choose -> org.medianexus.music.ui.parts.TextButton("Create", onClick = { choose { created++ } }) }, onClose = {})
