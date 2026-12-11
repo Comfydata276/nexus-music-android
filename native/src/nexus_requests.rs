@@ -1,6 +1,7 @@
 //! A transport for the core's Requests stand-in. The driver checks the reply
 //! before the stand-in gets it, and a transport failure ends sends for this operation.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use jni::JNIEnv;
@@ -97,7 +98,8 @@ enum In {
     Retired { asked: Option<String>, batch: Option<String> },
     BatchStep { kept: Option<AppBatchResolution> },
     BatchBegin { scope: FeatureScope, operation: u64, request: u64, singles: bool, lines: Vec<BatchLine> },
-    BatchProgress { scope: FeatureScope, operation: u64, job: JobId },
+    /// `kept`: this phone's saved look-ups by line (ServerBatch.kt's `resolutions`; keys as text, as JSON has them).
+    BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution> },
     BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId> },
     BatchLookup { operation: u64, line: BatchLine, singles: bool },
     Queue { scope: FeatureScope, operation: u64 },
@@ -190,16 +192,21 @@ fn run(given: In) -> Result<Value, RequestError> {
             let job = backend(&scope, operation).begin(request, Change::Batch { singles, lines })?;
             json!({"job": job})
         }
-        In::BatchProgress { scope, operation, job } => {
+        In::BatchProgress { scope, operation, job, kept } => {
             let client = backend(&scope, operation);
             let progress = client.after(job)?;
             let rows = client.batch_lines(job)?;
             let working = matches!(progress, Progress::Working);
-            let notice = match progress {
+            // A line the server ended while this phone never got its look-up there (core decides).
+            let missed = |row: &requests::BatchLineView| requests::app_batch_line_missed(&row.progress, kept.get(&row.index.to_string()));
+            let mut notice: String = match progress {
                 Progress::Working => "Your Nexus server is working through this batch.".into(),
                 Progress::Done(result) => result.sentence().into(),
                 Progress::Failed(reason) => reason.app_sentence().into_owned(),
             };
+            if !working && rows.iter().any(missed) {
+                notice.push_str("\nRequest the batch again to finish the songs that were missed.");
+            }
             let rows: Vec<_> = rows.into_iter().map(|row| {
                 let detail = match &row.progress {
                     BatchLineProgress::Waiting => "Waiting".into(),
@@ -207,6 +214,7 @@ fn run(given: In) -> Result<Value, RequestError> {
                     BatchLineProgress::Found { .. } => "Release found".into(),
                     BatchLineProgress::Asked { .. } => "Asked".into(),
                     BatchLineProgress::Done { .. } => "On the list".into(),
+                    BatchLineProgress::NotFound if missed(&row) => "Missed while this phone was away".into(),
                     BatchLineProgress::NotFound => "Couldn't find a release".into(),
                     BatchLineProgress::Failed { reason, .. } => reason.app_sentence().into_owned(),
                 };
@@ -215,7 +223,11 @@ fn run(given: In) -> Result<Value, RequestError> {
             json!({"working": working, "notice": notice, "rows": rows})
         }
         In::BatchResolve { scope, operation, job, index, release } => {
-            backend(&scope, operation).resolve_batch_line(job, index, release)?;
+            match backend(&scope, operation).resolve_batch_line(job, index, release) {
+                // The line had closed before the answer arrived: kept as Late, never sent again.
+                Err(RequestError::Refused(Refusal::NotAllowed)) => return Ok(json!({"late": true})),
+                sent => sent?,
+            }
             json!({"accepted": true})
         }
         In::BatchLookup { operation, line, singles } => {
@@ -317,6 +329,14 @@ mod tests {
             named.push(name);
         }
         assert_eq!(named, ASK_NAMES);
+    }
+
+    /// P92: a reply the server refused as late is kept by the phone as "Late" (the pinned core
+    /// reads it) and is never sent again.
+    #[test]
+    fn a_reply_kept_as_late_is_never_sent_again() {
+        let given: In = serde_json::from_value(json!({"step": "batch_step", "kept": "Late"})).unwrap();
+        assert_eq!(run(given).unwrap(), json!({"step": "wait"}));
     }
 
     #[test]

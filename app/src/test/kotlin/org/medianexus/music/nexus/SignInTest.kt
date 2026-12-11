@@ -1669,6 +1669,93 @@ class SignInTest {
         }
     }
 
+    /**
+     * P92: drives this phone's saved list (written exactly as 0.9.14 / d8b06e57 writes it) through the
+     * stand-in server. [after] and [lines] answer the n-th (from 1) "after" and "batch_lines" asks;
+     * [resolves] counts "resolve_batch_line" sends, each answered as [resolved]. Gives the shown view,
+     * what show() said, and the saved file's text after.
+     */
+    private fun p92Batch(
+        resolutions: String,
+        resolves: AtomicInteger = AtomicInteger(),
+        resolved: String = "batch_late",
+        after: (Int) -> String = { "batch_done" },
+        lines: (Int) -> String = { "batch_lines_ended" },
+    ): Triple<ServerBatch.View, String?, String> {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        until { graph.nexus!!.appSession.value?.takeIf { it.verified } }
+        val (afters, reads) = AtomicInteger() to AtomicInteger()
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else {
+                val call = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("call").jsonObject
+                when (call.getValue("ask").jsonPrimitive.content) {
+                    "status" -> standIn.feature("requests_ready")
+                    "after" -> standIn.feature(after(afters.incrementAndGet()))
+                    "batch_lines" -> standIn.feature(lines(reads.incrementAndGet()))
+                    "resolve_batch_line" -> { resolves.incrementAndGet(); standIn.feature(resolved) }
+                    else -> error("unexpected batch call")
+                }
+            }
+        }
+        graph.resumed.value = true
+        graph.requestsRouter.refresh()
+        val route = until { graph.requestsRouter.access.value.endpoint?.takeIf { it.active() } }
+        val dir = java.nio.file.Files.createTempDirectory("nexus-batch-p92").toFile()
+        try {
+            val restore = route.scope.wire.getValue("restore").jsonPrimitive.content
+            val file = File(dir, "nexus-requests-batch-$restore.json")
+            val songs = (0..3).joinToString(",") { """{"artist":"Wren Hollow","album":"","song":"S$it"}""" }
+            file.writeText("""{"request":4242,"session":${route.scope.wire.getValue("session")},"singles":false,"lines":[$songs],"job":9,"resolutions":$resolutions}""")
+            val batch = ServerBatch(dir)
+            val said = runBlocking { batch.show(route, null, false) }
+            return Triple(batch.state.value, said, file.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p92LinesMissedWhileThePhoneWasAwayReadSoAndTheFinishedListSaysRequestAgain() {
+        // Line 0 never looked up, line 1 cut off: missed. Line 2 answered, line 3 sent but never
+        // confirmed (cannot be told apart): today's words. The server ended all four as not found.
+        val (view, said, _) = p92Batch("""{"1":"Started","2":"Accepted","3":{"Ready":{"release":null,"sends":2}}}""")
+        assertNull(said)
+        assertEquals(listOf(
+            "S0: Wren Hollow · Missed while this phone was away",
+            "S1: Wren Hollow · Missed while this phone was away",
+            "S2: Wren Hollow · Couldn't find a release",
+            "S3: Wren Hollow · Couldn't find a release",
+        ), view.rows.map { "${it.title}: ${it.detail}" })
+        assertEquals("The request batch has finished.\nRequest the batch again to finish the songs that were missed.", view.notice)
+    }
+
+    @Test
+    fun p92SongsTrulyNotFoundKeepTodaysWordsAndNoHint() {
+        val (view, said, _) = p92Batch("""{"0":"Accepted","1":"Accepted","2":"Accepted","3":"Accepted"}""")
+        assertNull(said)
+        assertEquals(List(4) { "S$it: Wren Hollow · Couldn't find a release" }, view.rows.map { "${it.title}: ${it.detail}" })
+        assertEquals("The request batch has finished.", view.notice)
+    }
+
+    @Test
+    fun p92AReplyRefusedAsLateIsKeptAsLateNeverSentAgainAndReadsMissed() {
+        // Line 0's answer was written but never confirmed; on the way back the phone sends it again,
+        // and the server refuses it (the line had already closed). Two more rounds of work follow.
+        val resolves = AtomicInteger()
+        val (view, said, kept) = p92Batch(
+            """{"0":{"Ready":{"release":null,"sends":1}},"1":"Accepted","2":"Accepted","3":"Accepted"}""", resolves,
+            after = { if (it <= 2) "batch_working" else "batch_done" },
+            lines = { if (it <= 2) "batch_lines_open" else "batch_lines_ended" },
+        )
+        assertNull(said)
+        assertEquals(1, resolves.get())
+        assertEquals("Late", Json.parseToJsonElement(kept).jsonObject.getValue("resolutions").jsonObject.getValue("0").jsonPrimitive.content)
+        assertEquals("S0: Wren Hollow · Missed while this phone was away", view.rows.first().let { "${it.title}: ${it.detail}" })
+        assertTrue(view.notice, view.notice.endsWith("\nRequest the batch again to finish the songs that were missed."))
+    }
+
     @Test
     fun failedDiagnosticsScheduleDoesNotBlockSignInOrSignOut() {
         // An occupied destination refuses the atomic rename, as a full phone would.

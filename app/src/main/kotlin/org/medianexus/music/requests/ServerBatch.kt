@@ -139,7 +139,7 @@ internal class ServerBatch(private val dir: File) {
         val job = saved.job ?: throw BatchFailure(UNCONFIRMED)
         shown.value = View(scope, working = true)
         while (endpoint.active()) {
-            val answer = ask(endpoint, "batch_progress") { put("job", job) }
+            val answer = ask(endpoint, "batch_progress") { put("job", job); put("kept", JsonObject(saved.resolutions.mapKeys { it.key.toString() })) }
             val snapshot = Json.decodeFromJsonElement<Snapshot>(answer)
             val rows = snapshot.rows.map { row ->
                 val line = saved.lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")
@@ -212,12 +212,13 @@ internal class ServerBatch(private val dir: File) {
         retaining(buildJsonObject {
             put("Ready", buildJsonObject { put("release", release); put("sends", sends) })
         })
-        ask(endpoint, "batch_resolve") {
+        val sent = ask(endpoint, "batch_resolve") {
             put("job", job)
             put("index", index)
             put("release", release)
         }
-        return retaining(JsonPrimitive("Accepted"))
+        // Refused because the line had already closed: kept as Late (core never sends it again).
+        return retaining(JsonPrimitive(if ((sent["late"] as? JsonPrimitive)?.booleanOrNull == true) "Late" else "Accepted"))
     }
 
     private suspend fun ask(
