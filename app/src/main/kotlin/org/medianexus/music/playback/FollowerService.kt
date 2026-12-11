@@ -325,8 +325,11 @@ internal class FollowerService : Service() {
 
         /** SPIKE b2s: read-only, for the player's start rule: a live follow of exactly this PC. */
         fun follows(host: String?): Boolean = life?.let { it.foreground && !it.ended && it.pc != null && it.pc == host } == true
-        /** SPIKE b2s: end now (main thread), before the player's own session turns active. */
-        fun yieldTo(why: String) { life?.takeIf { !it.ended }?.let { it.mark("B2S yield before adopt"); it.end(why) } }
+        /** SPIKE b2s: the remote card and its session go now (main thread), before the player's own
+         *  session turns active; the follow itself (row, hold) stays until "this phone plays" ends it. */
+        fun dropCard(why: String) {
+            life?.takeIf { !it.ended }?.let { it.nm.cancel(CARD); it.releaseSession("B2S $why"); it.mark("B2S card dropped: $why") }
+        }
         @Volatile private var starting = false
         /** A life ended while the app was on screen: the next entry needs a fresh visible visit. */
         @Volatile private var fresh = true
