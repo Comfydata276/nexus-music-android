@@ -14,6 +14,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -150,18 +151,28 @@ class RecapLikesTest {
         assertEquals(1, recap.records.size)
     }
 
+    /** Each step's wait, with what stood when it was given up (K4: this test once hung for its
+     *  whole 120 s without saying where; it has not been seen again in hundreds of runs). Returns
+     *  as soon as the step is done. */
+    private suspend fun <T : Any> step(what: String, wait: suspend () -> T): T = withTimeoutOrNull(20_000) { wait() }
+        ?: throw AssertionError("$what: not done in 20 s; liked=${account.likes.liked.value} held=${account.held.queued.value} reach=${watch.state.value} asked=${server.asked.toList()}")
+
     @Test
     fun aLikeTheServerRefusedRecordsNothing() = runBlocking<Unit> {
         account.pages.put(account.library.liked(), Found(songs = listOf(song)))
         server.starred += song.id
-        online()
-        // Shown as liked first: an unlike of a song not shown as liked is no change at all.
-        account.likes.liked.first { song.id in it }
+        step("online") { online() }
+        // Shown as liked first: an unlike of a song not shown as liked is no change at all. Read
+        // from the server's Liked songs, which has it (K4): the page put above is seen only if it
+        // lands before the account's first reading of it at start, and otherwise the like came
+        // from whichever read of Liked songs going online happened to make.
+        account.likes.refresh()
+        step("shown as liked") { account.likes.liked.first { song.id in it } }
         server.refuse = true
         account.likes.set(song, false)
-        assertEquals("unstar s1", server.changes.receive())
-        account.likes.liked.first { song.id in it }
-        account.flush()
+        assertEquals("unstar s1", step("the unlike sent") { server.changes.receive() })
+        step("shown as liked again after the refusal") { account.likes.liked.first { song.id in it } }
+        step("flushed") { account.flush() }
         assertEquals(emptyList<RecordedActions.Recorded>(), recap.records.toList())
     }
 
