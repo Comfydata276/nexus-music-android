@@ -118,8 +118,8 @@ fun Refreshable(
     )
 }
 
-/** P93: "wrong username or password" while core re-checks the set-aside login by itself: said so,
- *  with no Try again (it would send nothing; core offers no way to ask sooner in its limit). */
+/** P93: "wrong username or password" while core re-checks the set-aside login by itself: said so.
+ *  P95: its Try again asks core for its check now, under core's own limit (C80). */
 object SetAsidePage {
     private val WRONG = org.medianexus.music.net.ApiError.Server(40L, "").message
     private val NEVER = kotlinx.coroutines.flow.MutableStateFlow(false)
@@ -129,6 +129,11 @@ object SetAsidePage {
     fun now(message: String): Boolean = message == WRONG && checkingByItself(message, (org.medianexus.music.ui.shell.LocalUi.current.graph.accounts.state
         .collectAsStateWithLifecycle().value?.api?.login?.setAside ?: NEVER).collectAsStateWithLifecycle().value)
 
+    /** P95: Try again. Refused: core's check now, never the page's retry (it sends nothing); nothing
+     *  while that check is out. Otherwise the page's retry, as ever. */
+    fun tryAgain(aside: Boolean, checking: Boolean, retry: () -> Unit, checkNow: () -> Unit) { if (!aside) retry() else if (!checking) checkNow() }
+    @Composable
+    fun checking(): Boolean = (org.medianexus.music.ui.shell.LocalUi.current.graph.nexus?.checkPressed ?: NEVER).collectAsStateWithLifecycle().value
     /** P93b: a page that said so, and is not a feed (those follow `Graph.reconnects`), asks again once when accepted. */
     @Composable
     fun AgainWhenAccepted(message: String?, again: () -> Unit, aside: Boolean = now(WRONG.orEmpty())) {
@@ -160,6 +165,9 @@ fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modif
             maxLines = if (aside) 8 else 3,
             overflow = TextOverflow.Ellipsis,
         )
-        if (!aside) LinkText(stringResource(R.string.try_again), onRetry, color = colors.text)
+        val checking = aside && SetAsidePage.checking()
+        val graph = org.medianexus.music.ui.shell.LocalUi.current.graph
+        LinkText(stringResource(if (checking) R.string.music_checking_now else R.string.try_again),
+            { SetAsidePage.tryAgain(aside, checking, onRetry, graph::checkMusicNow) }, color = colors.text)
     }
 }

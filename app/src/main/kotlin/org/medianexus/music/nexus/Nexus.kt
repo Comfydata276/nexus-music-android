@@ -735,6 +735,12 @@ class Nexus internal constructor(
      * Never from a timer, a poll, a recomposition or a worker: every caller is a person's press
      * (P39, listed in its report).
      */
+    /** P95: a check asked for by "Try again" is out, until it is answered. */
+    val checkPressed = kotlinx.coroutines.flow.MutableStateFlow(false)
+    private var pressChecked = false
+    /** P95: "Try again" while refused: core's check now if its own limit allows (C80); [sent]: whether its answer held one. */
+    fun checkMusicNow(sent: (Boolean) -> Unit) = onWorker { pressChecked = false; if (machine != 0L) tell(CHECK_MUSIC_NOW); sent(pressChecked) }
+
     fun waitingForServer() = onWorker {
         if (machine == 0L) return@onWorker
         waitingTold.incrementAndGet()
@@ -986,6 +992,8 @@ class Nexus internal constructor(
                 put("offline_here", offlineNow())
             })
             phoneLink?.ingress(out)
+            if (press?.containsKey("check_music_now") == true) pressChecked = (out["do"] as? JsonArray).orEmpty()
+                .any { (it as? JsonObject)?.containsKey("check_music") == true }.also { if (it) checkPressed.value = true }
             applyOut(out, atStart, signOut)
         }
     }
@@ -1337,7 +1345,7 @@ class Nexus internal constructor(
     private fun checkMusic(body: JsonObject) {
         val count = (body["count"] as? JsonPrimitive)?.content ?: return
         val generation = (body["generation"] as? JsonPrimitive)?.content ?: return
-        side.checkMusic(count, generation) { outcome -> musicChecked(count, generation, outcome) }
+        side.checkMusic(count, generation) { outcome -> checkPressed.value = false; musicChecked(count, generation, outcome) }
     }
 
     /**
@@ -1555,6 +1563,7 @@ class Nexus internal constructor(
 
         /** `Happened::Pressed(Press::WaitingForServer)` (core C32). */
         private val WAITING_FOR_SERVER = buildJsonObject { put("pressed", buildJsonObject { put("waiting_for_server", buildJsonObject {}) }) }
+        private val CHECK_MUSIC_NOW = buildJsonObject { put("pressed", buildJsonObject { put("check_music_now", buildJsonObject {}) }) }
 
         /** How often the machine is told a minute has passed (`client::TICK_MS`). */
         const val TICK_MILLIS = 60_000L
@@ -1626,6 +1635,8 @@ data class NexusShown(
     val musicAskPermission: Boolean = false,
     /** The short line for the car about what is not on the phone, when there is one. */
     val car: String? = null,
+    /** P95: core's notice about the music sign-in is on (C80): told once as a toast, in front. */
+    val musicNeedsAttention: Boolean = false,
 ) {
     /** `waitS`: "come back in so many seconds", exactly: the form counts it down, its button
      *  disabled, and the person presses again. */
@@ -1664,6 +1675,7 @@ data class NexusShown(
                 plays = shown.flag("plays"),
                 askPermission = shown.flag("ask_permission"),
                 musicAskPermission = shown.flag("music_ask_permission"),
+                musicNeedsAttention = shown.flag("music_needs_attention"),
                 car = shown.text("car"),
             )
         }

@@ -148,6 +148,10 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
     /** Whether the music server checks the login at all (off: the tests that are not about it). */
     @Volatile var checksLogins = true
 
+    /** P95: the music server refuses every login, the latest too (its password changed there
+     *  and the Nexus server has no newer one). */
+    @Volatile var refusesEveryLogin = false
+
     /** Requests the music server refused for a wrong login, ever. */
     val refusedLogins = java.util.concurrent.atomic.AtomicInteger()
 
@@ -295,7 +299,7 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
         if (!request.url.encodedPath.startsWith("/rest/")) return MockResponse.Builder().code(404).build()
         // A music login that is no longer good: refused as Navidrome refuses it, with a success
         // status and a small body (the design's 6.3).
-        if (checksLogins && !takes(request.url.queryParameter("t"), request.url.queryParameter("s"))) {
+        if (checksLogins && (refusesEveryLogin || !takes(request.url.queryParameter("t"), request.url.queryParameter("s")))) {
             refusedLogins.incrementAndGet()
             return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
                 .body("""{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","serverVersion":"0.64.2","openSubsonic":true,"error":{"code":40,"message":"Wrong username or password"}}}""").build()

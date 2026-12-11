@@ -35,7 +35,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -96,6 +95,9 @@ internal fun ToastDialog(
     }
 }
 
+/** P95: a toast's time on screen: 3.2 s, longer for words that need it (core's sign-in notice). */
+internal fun toastMillis(text: String): Long = maxOf(3_200L, text.length * 50L)
+
 /** Draw the head of the app's queue only in the top window. A timer is owned by this
  * presentation, so a different window starts its own full display time. */
 @Composable
@@ -118,7 +120,7 @@ internal fun ToastHost(toasts: Toasts, modifier: Modifier = Modifier, modal: Boo
         withFrameNanos { }
         if (!toasts.painted(presentation)) return@LaunchedEffect
         withContext(Dispatchers.Main.immediate) {
-            delay(if (presentation.toast.action != null) 8_000 else 3_200)
+            delay(if (presentation.toast.action != null) 8_000 else toastMillis(presentation.toast.text))
         }
         toasts.finish(presentation)
     }
@@ -147,8 +149,6 @@ private fun ToastPill(toast: Toasts.Toast, modifier: Modifier, actionAvailable: 
                 toast.text,
                 Modifier.padding(vertical = 11.dp).then(if (action != null) Modifier.weight(1f, fill = false) else Modifier),
                 style = Theme.type.button.copy(color = colors.base, textAlign = TextAlign.Center),
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
             )
             action?.let {
                 Box(

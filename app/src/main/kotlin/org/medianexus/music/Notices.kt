@@ -19,6 +19,13 @@ sealed interface Notice {
     data object SettingsNotSaved : Notice
 }
 
+/** P95: core's notice about the music sign-in (C80), told as a toast once each time it comes on,
+ *  where it is seen (in front, not in the car): at once, or when next seen while still on. */
+object MusicNotice {
+    fun due(on: Boolean, seen: Boolean, told: Boolean): Boolean = on && seen && !told
+    fun told(on: Boolean, seen: Boolean, told: Boolean): Boolean = on && (told || seen)
+}
+
 /** The notices waiting to be seen, oldest first. */
 class Notices {
     private val waiting = MutableStateFlow<List<Notice>>(emptyList())

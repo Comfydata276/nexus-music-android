@@ -157,9 +157,10 @@ fun PageStatus(
                 )
                 val aside = SetAsidePage.now(state.message)
                 BasicText(if (aside) stringResource(R.string.music_checking_by_itself) else state.message, centred, style = Theme.type.body.copy(color = colors.muted, textAlign = TextAlign.Center))
-                // (Try again is the person waiting for the server: P39.)
+                // (Try again is the person waiting for the server: P39. Refused: core's check, P95.)
                 val ui = org.medianexus.music.ui.shell.LocalUi.current
-                if (!aside) TextButton(stringResource(R.string.try_again), { ui.waitingForServer(); onRetry() })
+                val checking = aside && SetAsidePage.checking()
+                TextButton(stringResource(R.string.try_again), { SetAsidePage.tryAgain(aside, checking, { ui.waitingForServer(); onRetry() }, ui.graph::checkMusicNow) }, loading = checking)
             }
         }
     }
