@@ -114,6 +114,10 @@ internal class FollowerService : Service() {
         }
         graph.liveUseState?.setHolding(true)
         mark("link hold on")
+        // SPIKE b2s (1): a plain start of the player's service, so that it (and its LinkSide)
+        // outlives the activity's unbind while following. Never a bind, a stop or a foreground.
+        if (BuildConfig.B2S_DARK_START) runCatching { startService(Intent(this, PlaybackService::class.java)) }
+            .onSuccess { mark("B2S startService(PlaybackService) -> $it") }.onFailure { mark("B2S startService(PlaybackService) REFUSED: $it") }
         val flow = inputs(graph) ?: return START_NOT_STICKY.also { end("no link") }
         job = graph.scope.launch(Dispatchers.Main) { flow.collect(::apply) }
         return START_NOT_STICKY
@@ -318,6 +322,9 @@ internal class FollowerService : Service() {
         val REMOTE_FIXED: DeviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE).build()
 
         @Volatile private var life: FollowerService? = null
+
+        /** SPIKE b2s: read-only, for the player's start rule: a live follow of exactly this PC. */
+        fun follows(host: String?): Boolean = life?.let { it.foreground && !it.ended && it.pc != null && it.pc == host } == true
         @Volatile private var starting = false
         /** A life ended while the app was on screen: the next entry needs a fresh visible visit. */
         @Volatile private var fresh = true

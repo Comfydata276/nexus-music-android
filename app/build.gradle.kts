@@ -111,6 +111,8 @@ android {
     defaultConfig.buildConfigField("boolean", "NEXUS_ONE_HOST", oneHost.get().toString())
     // SPIKE b1s (never merged): -Pb1sFollower=false is the stock control of the same commit.
     defaultConfig.buildConfigField("boolean", "B1S_FOLLOWER", providers.gradleProperty("b1sFollower").map { it != "false" }.orElse(true).get().toString())
+    // SPIKE b2s (never merged): -Pb2sDarkStart=true lets the player take a hand-over in the dark; off is b1s exactly.
+    defaultConfig.buildConfigField("boolean", "B2S_DARK_START", providers.gradleProperty("b2sDarkStart").map { it == "true" }.orElse(false).get().toString())
     // The app's own updater (P41, update/): ON unless -PnexusUpdater=false, which leaves it
     // out altogether, its two permissions and its receiver with it (src/updater/, added to
     // the manifest only when on): a copy for the Play Store, which allows no app that updates

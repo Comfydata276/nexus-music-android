@@ -36,6 +36,8 @@ internal class LinkSide(
     /** A command steered here from another device is about to act (the line keeps answering). */
     private val answerSteered: (JsonObject, () -> Int) -> Int = { _, apply -> apply() },
     private val peerPaused: (JsonObject) -> Unit = {},
+    /** SPIKE b2s: a paused `adopt` from elsewhere was carried out (the player decides what follows). */
+    private val darkPausedAdopt: (JsonObject) -> Unit = {},
     /** C48: the player is held waiting for the music server (a try put off, a renewal). */
     private val serverWait: () -> Boolean = { false },
     /** C48: the platform music stream's mute flag; null where there is none to read. */
@@ -551,6 +553,12 @@ internal class LinkSide(
             val perform = {
                 choice(command) { carryOut(command, songs) }.also {
                     if (what == "pause" && peerLine != null && it == CHANGED) peerPaused(peerLine)
+                    // SPIKE b2s
+                    if (org.medianexus.music.BuildConfig.B2S_DARK_START && what == "adopt" && it == CHANGED &&
+                        (command.command["with"] as? JsonObject)?.get("paused")?.jsonPrimitive?.booleanOrNull == true) {
+                        android.util.Log.i("B2S", "MARK link: paused adopt carried out who=${command.who} line=${peerLine != null}")
+                        peerLine?.let(darkPausedAdopt)
+                    }
                 }
             }
             val apply = {

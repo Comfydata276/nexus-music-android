@@ -96,7 +96,8 @@ import org.medianexus.music.net.Song
 
 internal fun canStartLinkedPlayback(
     inCall: Boolean, visible: Boolean, foregroundPlayback: Boolean, heldPeerPause: Boolean,
-): Boolean = !inCall && (visible || foregroundPlayback || heldPeerPause)
+    followedHost: Boolean = false, // SPIKE b2s
+): Boolean = !inCall && (visible || foregroundPlayback || heldPeerPause || followedHost)
 
 /**
  * The playback service: one ExoPlayer in a Media3 `MediaLibraryService`. The app's screens,
@@ -315,7 +316,28 @@ class PlaybackService : MediaLibraryService() {
         foregroundPlayback = exo.playWhenReady && inForeground(),
         heldPeerPause = if (BuildConfig.NEXUS_ONE_HOST) graph.nexus?.canStartHostPause() == true
             else linkSide?.steeredStartLine?.let { graph.nexus?.canStartSteeredPause(it) } == true,
+        // SPIKE b2s: this phone is following the PC that the word names as the host now.
+        followedHost = BuildConfig.B2S_DARK_START && followsHost(),
     )
+
+    // SPIKE b2s (never merged): read-only, from the follower's own record of its PC.
+    private fun followsHost(): Boolean =
+        FollowerService.follows(graph.phoneLink?.host?.value?.transportDevice?.toString()).also { if (it != lastFollows) { lastFollows = it; b2s("followsHost=$it") } }
+    @Volatile private var lastFollows: Boolean? = null
+
+    private fun b2s(what: String) { android.util.Log.i("B2S", "MARK player: $what up=${android.os.SystemClock.uptimeMillis()} fg=${inForeground()}") }
+
+    /** SPIKE b2s (3): a paused hand-over from the followed PC, taken in the dark: the player's
+     *  own card and foreground (Media3's notification), then the held-pause record that keeps
+     *  the line and lets the PC's Play start it. */
+    private fun darkPausedAdopt(line: kotlinx.serialization.json.JsonObject) {
+        val visible = graph.liveForeground?.visible?.value == true
+        if (!BuildConfig.B2S_DARK_START || visible || !followsHost()) return b2s("paused adopt: not dark-following (visible=$visible)")
+        b2s("paused adopt in the dark: asking Media3 for its card in the foreground")
+        onUpdateNotificationAsync(session, true).addListener({
+            b2s("paused adopt: after Media3's update; held pause recorded=${graph.nexus?.peerPaused(line, ::inForeground, ::inCall)}")
+        }, androidx.core.content.ContextCompat.getMainExecutor(this))
+    }
 
     private fun forgetSteeredPause() {
         graph.nexus?.forgetSteeredPause()
@@ -440,6 +462,7 @@ class PlaybackService : MediaLibraryService() {
                 handOn = ::handOnLinkQueue,
                 answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
                 peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground, ::inCall) },
+                darkPausedAdopt = ::darkPausedAdopt, // SPIKE b2s
                 // C48: held for the server (a try put off, a renewal awaited, a failure being
                 // retried), and the music stream's own mute.
                 serverWait = ::waitsForServer,
