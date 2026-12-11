@@ -127,6 +127,8 @@ fun RequestsPage() {
         while (true) {
             delay(30_000)
             model.again()
+            // The server's queue with it: a list started on the PC appears here (P97).
+            pages.queue.pageRefreshed()
         }
     }
     val state by model.state.collectAsStateWithLifecycle()

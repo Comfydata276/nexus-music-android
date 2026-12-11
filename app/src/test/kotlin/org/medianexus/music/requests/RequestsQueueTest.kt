@@ -245,12 +245,37 @@ class RequestsQueueTest {
         assertEquals("entering Requests triggers one read", 2, reads.get())
         advanceTimeBy(300_000)
         runCurrent()
-        assertEquals("idle on Requests still makes zero further reads", 2, reads.get())
+        assertEquals("idle on Requests makes no reads of its own", 2, reads.get())
+        // P97: the page's own slow refresh, while the page is on screen, reads once each time.
+        repeat(3) {
+            q.pageRefreshed()
+            runCurrent()
+            advanceTimeBy(30_000)
+            runCurrent()
+        }
+        assertEquals("one read per page refresh while the page is on screen", 5, reads.get())
 
         // Leaving Requests while idle makes zero reads.
         onPage.value = false
         runCurrent()
-        assertEquals("leaving Requests triggers zero reads", 2, reads.get())
+        assertEquals("leaving Requests triggers zero reads", 5, reads.get())
+        // And zero while the page is not on screen, refresh or no refresh, over 3 minutes.
+        repeat(6) {
+            q.pageRefreshed()
+            advanceTimeBy(30_000)
+            runCurrent()
+        }
+        assertEquals("zero reads while the page is not on screen", 5, reads.get())
+        // On the page but the app behind another one: zero reads too.
+        front.value = false
+        onPage.value = true
+        runCurrent()
+        repeat(6) {
+            q.pageRefreshed()
+            advanceTimeBy(30_000)
+            runCurrent()
+        }
+        assertEquals("zero reads while the app is not in front", 5, reads.get())
         assertEquals("Requests", q.state.value.sidebar)
     }
 

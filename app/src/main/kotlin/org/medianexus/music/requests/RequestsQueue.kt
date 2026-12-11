@@ -127,6 +127,13 @@ internal class RequestsQueue(
 
     fun refresh() = manualRefresh.update { it + 1 }
 
+    /** The Requests page's own slow refresh, while it is on screen: the queue is read again with
+     *  it, so a list started elsewhere (on the PC) shows with nothing touched; off the page,
+     *  nothing (P97). The reader's own gates still hold (in front, unlocked, a usable session). */
+    fun pageRefreshed() {
+        if (requestsPage.value) refresh()
+    }
+
     private data class SessionKey(val scope: AppScope) {
         override fun equals(other: Any?) = other is SessionKey && scope.sameSession(other.scope)
         override fun hashCode() = (scope.wire - "life").hashCode()
