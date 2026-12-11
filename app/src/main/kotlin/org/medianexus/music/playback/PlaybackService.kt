@@ -463,6 +463,7 @@ class PlaybackService : MediaLibraryService() {
                 answerSteered = { line, apply -> graph.nexus?.withSteeredReply(line, apply) ?: apply() },
                 peerPaused = { line -> graph.nexus?.peerPaused(line, ::inForeground, ::inCall) },
                 darkPausedAdopt = ::darkPausedAdopt, // SPIKE b2s
+                beforePeerAdopt = { if (BuildConfig.B2S_DARK_START) FollowerService.yieldTo("adopt: the phone's own player takes the music") }, // SPIKE b2s
                 // C48: held for the server (a try put off, a renewal awaited, a failure being
                 // retried), and the music stream's own mute.
                 serverWait = ::waitsForServer,

@@ -38,6 +38,7 @@ internal class LinkSide(
     private val peerPaused: (JsonObject) -> Unit = {},
     /** SPIKE b2s: a paused `adopt` from elsewhere was carried out (the player decides what follows). */
     private val darkPausedAdopt: (JsonObject) -> Unit = {},
+    private val beforePeerAdopt: () -> Unit = {}, // SPIKE b2s
     /** C48: the player is held waiting for the music server (a try put off, a renewal). */
     private val serverWait: () -> Boolean = { false },
     /** C48: the platform music stream's mute flag; null where there is none to read. */
@@ -551,6 +552,8 @@ internal class LinkSide(
         org.medianexus.music.nexus.LinkTrace.stamp("act $what by ${command.who}")
         return try {
             val perform = {
+                // SPIKE b2s: the follower's remote card goes before the player's own session turns active.
+                if (org.medianexus.music.BuildConfig.B2S_DARK_START && what == "adopt" && command.who == "elsewhere") beforePeerAdopt()
                 choice(command) { carryOut(command, songs) }.also {
                     if (what == "pause" && peerLine != null && it == CHANGED) peerPaused(peerLine)
                     // SPIKE b2s
