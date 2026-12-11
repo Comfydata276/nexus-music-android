@@ -123,7 +123,6 @@ fun Refreshable(
 object SetAsidePage {
     private val WRONG = org.medianexus.music.net.ApiError.Server(40L, "").message
     private val NEVER = kotlinx.coroutines.flow.MutableStateFlow(false)
-
     fun checkingByItself(message: String, setAside: Boolean): Boolean = setAside && message == WRONG
 
     @Composable
@@ -151,7 +150,7 @@ fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modif
             if (aside) stringResource(R.string.music_checking_by_itself) else message,
             Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 10.dp),
             style = Theme.type.rowDetail.copy(color = colors.text),
-            maxLines = 3,
+            maxLines = if (aside) 8 else 3,
             overflow = TextOverflow.Ellipsis,
         )
         if (!aside) LinkText(stringResource(R.string.try_again), onRetry, color = colors.text)
