@@ -81,18 +81,10 @@ fun RequestsPage() {
     val work = rememberCoroutineScope()
     var savingPreference by remember(owner) { mutableStateOf(false) }
     var batchEntry by remember(here.key) { mutableStateOf(false) }
-    var batchInput by remember(here.key) { mutableStateOf<Pair<String, Boolean>?>(null) }
     var batchWords by remember(here.key) { mutableStateOf<String?>(null) }
     val visible = ui.navigator.visible.lastOrNull()?.route == Route.Requests && !ui.nowPlaying
-    LaunchedEffect(here.key, here.connected, visible, batchInput) {
-        if (visible && here.connected) {
-            val input = batchInput
-            try {
-                batchWords = pages.batch(input?.first, input?.second ?: includeSingles)
-            } finally {
-                if (input != null && batchInput == input) batchInput = null
-            }
-        }
+    LaunchedEffect(here.key, here.connected, visible) {
+        if (visible && here.connected) pages.followBatches()
     }
     if (batchEntry) {
         BatchEntry(
@@ -112,8 +104,7 @@ fun RequestsPage() {
             close = { batchEntry = false },
             submit = { songs ->
                 batchEntry = false
-                batchWords = null
-                batchInput = songs to includeSingles
+                batchWords = pages.submitBatch(songs, includeSingles)
             },
         )
     }
@@ -162,22 +153,14 @@ fun RequestsPage() {
                     item(key = "availability") { Said(words, onRetry = if (here.offline) null else router::refresh) }
                 }
                 run {
-                    val current = batch.takeIf { pages.batchVisible(it.scope) }
-                    val ownListWorking = current?.working == true
-                    item(key = "batch-action") {
-                        BatchActionBlock(
-                            enabled = preferences != null && here.connected && batchInput == null && !ownListWorking,
-                            showOwnListWait = here.connected && ownListWorking,
-                            onOpen = { batchEntry = true },
-                        )
-                    }
+                    item(key = "batch-action") { BatchActionBlock(enabled = preferences != null && here.connected) { batchEntry = true } }
                     if (here.connected && (queue.inProgress.isNotEmpty() || queue.failed.isNotEmpty() || queue.error != null)) {
                         val pageError = state.why ?: waiting?.empty?.takeIf { it.isNotEmpty() }
                         item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
                     }
-                    val notice = if (here.connected) batchWords ?: current?.notice else null
+                    val notice = if (here.connected) batchWords ?: ownBatch?.notice else null
                     if (!notice.isNullOrEmpty()) item(key = "batch-notice") { Warning(notice) }
-                    itemsIndexed(current?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line ->
+                    itemsIndexed(ownBatch?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line ->
                         Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp)) {
                             BasicText(line.title, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
                             BasicText(line.detail, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
@@ -398,10 +381,9 @@ internal fun requestsWaitingWords(disabled: Boolean, observed: Boolean, session:
 }
 
 @Composable
-internal fun BatchActionBlock(enabled: Boolean, showOwnListWait: Boolean, onOpen: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+internal fun BatchActionBlock(enabled: Boolean, onOpen: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp)) {
         TextButton(stringResource(R.string.nexus_batch_open), onClick = onOpen, enabled = enabled, maxLines = 2)
-        if (showOwnListWait) BasicText(stringResource(R.string.nexus_batch_wait_for_current), style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
     }
 }
 

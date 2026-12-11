@@ -1633,6 +1633,7 @@ class SignInTest {
                 val call = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("call").jsonObject
                 when (call.getValue("ask").jsonPrimitive.content) {
                     "status" -> standIn.feature("requests_ready")
+                    "queue" -> standIn.feature("requests_queue_empty")
                     "begin" -> {
                         begins += call
                         if (begins.size == 1) mockwebserver3.MockResponse.Builder()
@@ -1651,18 +1652,37 @@ class SignInTest {
         val dir = java.nio.file.Files.createTempDirectory("nexus-batch-restart").toFile()
         try {
             runBlocking {
-                assertTrue(ServerBatch(dir).show(route, "First Artist | First Album | First Song", true) != null)
-                assertEquals(1, begins.size)
-                val reopened = ServerBatch(dir)
-                assertEquals("The phone couldn't confirm the previous batch number.", reopened.show(route, null, false))
+                val first = ServerBatch(dir, activeWaitMs = 20, finishPauseMs = 20, errorWaitMs = 5_000)
+                val target = org.medianexus.music.requests.EndpointQueueTarget(route)
+                assertNull(first.submit(target, "First Artist | First Album | First Song", true))
+                val run1 = launch(Dispatchers.IO) { first.follow(target) }
+                until { Unit.takeIf { begins.size == 1 && first.state.value.notice.isNotEmpty() } }
+                run1.cancel()
                 assertEquals(1, begins.size)
                 // The failed exchange retired the previous origin confirmation.
                 accountNetworkTurn(graph.nexus!!)
-                assertEquals("The previous batch finished. Send the changed batch again.",
-                    reopened.show(route, "Other Artist | Other Album | Other Song", false))
-                assertEquals(2, begins.size)
+                // Reopen after restart AND submit a second list: the first replays its exact request id,
+                // and the second is also sent (neither refused nor lost).
+                val reopened = ServerBatch(dir, activeWaitMs = 20, finishPauseMs = 20, errorWaitMs = 50)
+                assertNull(reopened.show(route, "Other Artist | Other Album | Other Song", false))
+                assertEquals(3, begins.size)
                 assertEquals(begins[0], begins[1])
-                assertTrue(dir.listFiles()!!.single().readText().contains("\"job\":9"))
+                assertEquals(emptyList<File>(), dir.listFiles()?.toList().orEmpty())
+                // RequestsPages.submitBatch must return null on valid submit (not fall through to unavailable).
+                val person = checkNotNull(route.scope.person)
+                val pagesJob = kotlinx.coroutines.SupervisorJob()
+                val pages = org.medianexus.music.requests.RequestsPages(
+                    graph.requestsRouter, person, null, kotlinx.coroutines.CoroutineScope(pagesJob), dir,
+                    kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.core.LibraryLists(emptyList(), emptyList(), emptyList())),
+                    { emptyList() }, { emptyList() },
+                )
+                try {
+                    assertNull(pages.submitBatch("First Artist | First Album | First Song", true))
+                    assertNotNull(pages.submitBatch("bad line", true))
+                } finally {
+                    pages.close()
+                    pagesJob.cancel()
+                }
             }
         } finally {
             dir.deleteRecursively()
@@ -1693,6 +1713,7 @@ class SignInTest {
                 val call = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("call").jsonObject
                 when (call.getValue("ask").jsonPrimitive.content) {
                     "status" -> standIn.feature("requests_ready")
+                    "queue" -> standIn.feature("requests_queue_empty")
                     "after" -> standIn.feature(after(afters.incrementAndGet()))
                     "batch_lines" -> standIn.feature(lines(reads.incrementAndGet()))
                     "resolve_batch_line" -> { resolves.incrementAndGet(); standIn.feature(resolved) }
@@ -1709,12 +1730,18 @@ class SignInTest {
             val file = File(dir, "nexus-requests-batch-$restore.json")
             val songs = (0..3).joinToString(",") { """{"artist":"Wren Hollow","album":"","song":"S$it"}""" }
             file.writeText("""{"request":4242,"session":${route.scope.wire.getValue("session")},"singles":false,"lines":[$songs],"job":9,"resolutions":$resolutions}""")
-            val batch = ServerBatch(dir)
+            var kept = file.readText()
+            val prevAnswer = checkNotNull(standIn.answer)
+            standIn.answer = { request ->
+                if (file.exists()) kept = file.readText()
+                prevAnswer(request)
+            }
+            val batch = ServerBatch(dir, activeWaitMs = 20, finishPauseMs = 20)
             val said = runBlocking {
                 val watching = launch(Dispatchers.Unconfined) { batch.state.collect { watch(it) } }
                 batch.show(route, null, false).also { watching.cancel() }
             }
-            return Triple(batch.state.value, said, file.readText())
+            return Triple(batch.state.value, said, kept)
         } finally {
             dir.deleteRecursively()
         }

@@ -3,16 +3,21 @@ package org.medianexus.music.requests
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.nio.file.Files
 import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -25,6 +30,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.medianexus.music.core.Core
 import org.medianexus.music.core.CoreHttp
@@ -32,8 +39,35 @@ import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.FeatureEndpoint
 import org.medianexus.music.store.writeAtomically
 
+internal data class BatchPlan(val check: List<JsonPrimitive>, val parked: List<JsonPrimitive>, val working: List<JsonPrimitive>, val queued: List<JsonPrimitive>)
+
+internal fun planBatchPass(jobs: List<JsonPrimitive>, states: Map<String, String>): BatchPlan {
+    val (check, parked, working, queued) = List(4) { mutableListOf<JsonPrimitive>() }
+    for (job in jobs) when (states[job.content]) { "parked" -> parked += job; "working" -> working += job; "queued" -> queued += job; else -> check += job }
+    return BatchPlan(check, parked, working, queued)
+}
+
+internal fun mergePassNotice(viewRank: Int, best: ServerBatch.View?, previous: ServerBatch.View?, scope: AppScope, errNotice: String?, pending: Boolean): ServerBatch.View? {
+    if (errNotice == null) return best?.copy(pending = pending)
+    if (viewRank == 1 && best != null) return best.copy(notice = "${best.notice}\n$errNotice", working = false, pending = pending)
+    val kept = best ?: previous?.takeIf { it.scope?.sameSession(scope) == true }
+    return ServerBatch.View(scope, errNotice, kept?.rows.orEmpty(), working = false, job = kept?.job, pending = pending)
+}
+
+internal fun signedOutNotice(oldJobs: Int, oldUnsent: Int): String? = listOfNotNull(
+    "You signed out during a batch. The server carries on adding the albums it found, but this phone can no longer look up the others. Request the batch again to finish it.".takeIf { oldJobs == 1 },
+    "You signed out during some batches. The server carries on adding the albums it found, but this phone can no longer look up the others. Request those batches again to finish them.".takeIf { oldJobs > 1 },
+    "The previous sign-in ended before this phone could confirm the batch number.".takeIf { oldUnsent > 0 },
+).joinToString(" ").ifEmpty { null }
+
 /** The phone keeps the original lines and job number. The server owns progress and changes. */
-internal class ServerBatch(private val dir: File) {
+internal class ServerBatch(
+    private val dir: File,
+    private val activeWaitMs: Long = 3_000L, private val finishPauseMs: Long = 4_000L,
+    private val errorWaitMs: Long = 10_000L, private val maxErrorWaitMs: Long = 60_000L,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val call: suspend (QueueTarget, String, JsonObjectBuilder.() -> Unit) -> JsonObject = { t, s, f -> Core.nexusRequest((t as EndpointQueueTarget).endpoint, s, f) },
+) {
     data class View(
         val scope: AppScope? = null,
         val notice: String = "",
@@ -41,6 +75,7 @@ internal class ServerBatch(private val dir: File) {
         val working: Boolean = false,
         /** The list these lines are of (working, finished, or kept beside an error). */
         val job: JsonPrimitive? = null,
+        val pending: Boolean = false,
     )
 
     data class Row(val title: String, val detail: String)
@@ -56,6 +91,7 @@ internal class ServerBatch(private val dir: File) {
         val lines: List<SongLine>,
         val job: JsonPrimitive? = null,
         val resolutions: Map<Int, JsonElement> = emptyMap(),
+        val legacy: Boolean = false,
     )
 
     @Serializable
@@ -64,105 +100,188 @@ internal class ServerBatch(private val dir: File) {
     @Serializable
     private data class Progress(val index: Int, val detail: String, @SerialName("needs_resolution") val needsResolution: Boolean)
 
+    private data class QueuedSubmit(val scope: AppScope, val singles: Boolean, val lines: List<SongLine>)
+
     private val shown = MutableStateFlow(View())
     val state: StateFlow<View> = shown
+    private val turn = Mutex(); private val inbox = ArrayDeque<QueuedSubmit>(); private var inboxSeq = 0L; private val wake = Channel<Unit>(Channel.CONFLATED)
 
-    suspend fun show(endpoint: FeatureEndpoint, songs: String?, singles: Boolean, waitForServer: (() -> Unit)? = null): String? = withContext(Dispatchers.IO) {
-        if (!endpoint.active()) return@withContext null
-        if (!deviceTurn.tryLock()) return@withContext if (songs == null) null else "A request batch is already running on this phone."
-        try {
-            poll(endpoint, songs, singles, resumeUnconfirmed = waitForServer != null)
-            null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: BatchFailure) {
-            if (e.temporary && waitForServer != null) {
-                waitForServer()
-                null
-            } else e.words
-        } catch (e: IOException) {
-            "Couldn't keep the batch on this phone."
-        } catch (_: CoreHttp.Busy) {
-            "Couldn't reach the Nexus server."
-        } catch (_: Exception) {
-            "Couldn't read the request batch."
-        } finally {
-            deviceTurn.unlock()
-            if (shown.value.scope == endpoint.scope) shown.value = shown.value.copy(working = false)
+    fun submit(target: QueueTarget, songs: String, singles: Boolean): String? {
+        val lines = try { readLines(songs) } catch (e: BatchFailure) { return e.words }
+        synchronized(inbox) { inbox.addLast(QueuedSubmit(target.scope, singles, lines)); inboxSeq++ }; wake.trySend(Unit); return null
+    }
+
+    suspend fun follow(target: QueueTarget, onQueueChanged: () -> Unit = {}, onError: (String) -> Unit = {}, onSwitchedOff: () -> Unit = {}) =
+        loop(target, false, onQueueChanged, onError, onSwitchedOff)
+
+    suspend fun show(endpoint: FeatureEndpoint, songs: String?, singles: Boolean, waitForServer: (() -> Unit)? = null): String? {
+        val target = EndpointQueueTarget(endpoint); if (songs != null) submit(target, songs, singles)?.let { return it }
+        var err: String? = null; loop(target, true, {}, { if (err == null) err = it }, {}); return err
+    }
+
+    private suspend fun loop(target: QueueTarget, stopWhenIdle: Boolean, onQueueChanged: () -> Unit, onError: (String) -> Unit, onSwitchedOff: () -> Unit) = withContext(Dispatchers.IO) {
+        val scope = target.scope
+        val restore = (scope.wire["restore"] as? JsonPrimitive)?.content ?: return@withContext
+        val session = scope.wire["session"] as? JsonPrimitive ?: return@withContext
+        val batchesFile = File(dir, "nexus-requests-batches-$restore.json"); val legacyFile = File(dir, "nexus-requests-batch-$restore.json")
+        turn.withLock {
+            var backoff = errorWaitMs; var inErr = false; var holdFinishedUntil = 0L
+            try {
+                while (target.active()) {
+                    val pass = Pass(target, scope, session, batchesFile, legacyFile, onQueueChanged, onError, onSwitchedOff, holdFinishedUntil)
+                    var readFailed = false; var hardError: String? = null; var listHasItems = false
+                    try { listHasItems = pass.run() }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: ReadFailure) { readFailed = true; hardError = e.words }
+                    catch (e: BatchFailure) { if (e.switchedOff) onSwitchedOff(); hardError = e.words }
+                    catch (_: IOException) { hardError = "Couldn't keep the batch on this phone." }
+                    catch (_: Exception) { hardError = "Couldn't read the request batch." }
+
+                    val hasMore = listHasItems || synchronized(inbox) { inbox.isNotEmpty() } || (hardError != null && (batchesFile.exists() || legacyFile.exists()))
+                    val errNotice = hardError ?: if (pass.unreachable || (pass.beginUnreachable && pass.viewRank < 3)) RequestsWords["unavailable"] else null
+                    val isErr = errNotice != null
+                    if (target.active() && !pass.stopped && !pass.holdingFinished) {
+                        val merged = mergePassNotice(pass.viewRank, pass.bestView, shown.value, scope, errNotice, pending = hasMore)
+                        when {
+                            merged != null -> shown.value = merged
+                            inErr && !isErr && pass.viewRank == 0 -> shown.value = View(scope = scope, pending = hasMore)
+                            shown.value.scope?.sameSession(scope) == true && shown.value.pending != hasMore -> shown.value = shown.value.copy(pending = hasMore)
+                            shown.value.scope == null && hasMore -> shown.value = View(scope = scope, pending = true)
+                        }
+                    }
+                    if (!target.active()) break
+                    if (pass.showedTerminal && hasMore && !isErr) holdFinishedUntil = clock() + finishPauseMs
+                    if (!hasMore) {
+                        backoff = errorWaitMs; inErr = false; holdFinishedUntil = 0L; if (stopWhenIdle) break else wake.receive()
+                    } else {
+                        val waitMs = if (isErr) { inErr = true; backoff.also { backoff = (backoff * 2).coerceAtMost(maxErrorWaitMs) } }
+                        else { backoff = errorWaitMs; inErr = false; (holdFinishedUntil - clock()).takeIf { it > 0 } ?: activeWaitMs }
+                        val deadline = clock() + waitMs; val seqBefore = synchronized(inbox) { inboxSeq }
+                        while (target.active()) {
+                            val rem = deadline - clock(); if (rem <= 0L) break
+                            if (readFailed) { delay(rem); break }
+                            if (withTimeoutOrNull(rem) { wake.receive() } != null && synchronized(inbox) { inboxSeq != seqBefore }) break
+                        }
+                    }
+                }
+            } finally { if (shown.value.scope?.sameSession(scope) == true) shown.value = shown.value.copy(working = false) }
         }
     }
 
-    private suspend fun poll(endpoint: FeatureEndpoint, songs: String?, singles: Boolean, resumeUnconfirmed: Boolean) {
-        val scope = endpoint.scope
-        val restore = (scope.wire["restore"] as? JsonPrimitive)?.content ?: return
-        val session = scope.wire["session"] as? JsonPrimitive ?: return
-        val file = File(dir, "nexus-requests-batch-$restore.json")
-        val previous = try {
-            Json.decodeFromString(Saved.serializer(), file.readText())
-        } catch (e: FileNotFoundException) {
-            if (file.exists()) throw e
-            null
+    private inner class Pass(
+        val target: QueueTarget, val scope: AppScope, val session: JsonPrimitive, val batchesFile: File, val legacyFile: File,
+        val onQueueChanged: () -> Unit, val onError: (String) -> Unit, val onSwitchedOff: () -> Unit, val holdFinishedUntil: Long,
+    ) {
+        var unreachable = false; var beginUnreachable = false; var stopped = false
+        var showedTerminal = false; var holdingFinished = false; var viewRank = 0; var bestView: View? = null
+
+        fun propose(rank: Int, view: View) { if (rank > viewRank || (rank == 1 && viewRank <= 1)) { viewRank = rank; bestView = view } }
+        fun writeList(list: List<Saved>) {
+            if (list.isEmpty()) { Files.deleteIfExists(legacyFile.toPath()); Files.deleteIfExists(batchesFile.toPath()); return }
+            writeAtomically(batchesFile, Json.encodeToString(ListSerializer(Saved.serializer()), list).encodeToByteArray(), durable = true)
+            val shownJob = bestView?.job ?: shown.value.takeIf { it.scope?.sameSession(scope) == true }?.job
+            val primary = list.firstOrNull { shownJob != null && it.job == shownJob } ?: list.firstOrNull { it.job != null } ?: list.first()
+            // Mirror active list in 0.9.14's exact single-object format (legacy=false omits the field).
+            runCatching { writeAtomically(legacyFile, Json.encodeToString(Saved.serializer(), primary.copy(legacy = false)).encodeToByteArray(), durable = false) }
         }
 
-        val toReplay = previous?.takeIf { it.job == null && it.session == session }
-        var changedInput = false
-        var saved = if (songs == null && (!resumeUnconfirmed || toReplay == null)) {
-            previous ?: return
-        } else {
-            if (songs != null && previous?.job != null) {
-                val reply = ask(endpoint, "batch_progress", allowMissing = true) { put("job", previous.job) }
-                if ((reply["working"] as? JsonPrimitive)?.booleanOrNull == true) {
-                    throw BatchFailure("Your Nexus server is still handling the previous batch.")
+        suspend fun run(): Boolean {
+            val list = readList(batchesFile, legacyFile)
+            val queueStates = if (list.any { it.legacy && it.session != session && it.job != null }) fetchQueue() ?: return list.isNotEmpty() else null
+            var oldJobs = 0; var oldUnsent = 0; val before = list.size
+            val iter = list.iterator()
+            while (iter.hasNext()) {
+                val e = iter.next(); if (e.session == session) continue
+                if (e.legacy) { if (e.job != null && queueStates?.containsKey(e.job.content) == true) oldJobs++ }
+                else if (e.job != null) oldJobs++ else oldUnsent++
+                iter.remove()
+            }
+            if (list.size != before) writeList(list)
+            signedOutNotice(oldJobs, oldUnsent)?.let { propose(1, View(scope, it)); showedTerminal = true }
+            drainInbox(list); if (stopped) return list.isNotEmpty()
+            if (clock() < holdFinishedUntil) { holdingFinished = true; return list.isNotEmpty() }
+            val jobs = list.filter { it.session == session }.mapNotNull { it.job }
+            if (jobs.isNotEmpty() && !unreachable) (queueStates ?: fetchQueue())?.let { states ->
+                val plan = planBatchPass(jobs, states)
+                for (job in plan.queued) list.indexOfFirst { it.job == job && it.legacy }.takeIf { it >= 0 }?.let { list[it] = list[it].copy(legacy = false); writeList(list) }
+                for (job in plan.check) { if (stopped || unreachable) break; attend(list, job, 4, true, false); if (showedTerminal) break }
+                if (!showedTerminal) {
+                    for (job in plan.parked) { if (stopped || unreachable) break; attend(list, job, 3, plan.working.isEmpty(), true) }
+                    for (job in plan.working) { if (stopped || unreachable) break; attend(list, job, 4, false, true) }
                 }
             }
-            val lines = songs?.let(::readLines)
-            val pending = if (toReplay != null) {
-                changedInput = lines != null && (toReplay.lines != lines || toReplay.singles != singles)
-                toReplay
-            } else {
-                Saved(random.nextLong().ushr(1).coerceAtLeast(1), session, singles, checkNotNull(lines)).also { keep(file, it) }
+            return list.isNotEmpty()
+        }
+
+        suspend fun fetchQueue(): Map<String, String>? = try {
+            ask(target, "batch_queue") {}["states"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content } ?: emptyMap()
+        } catch (e: BatchFailure) {
+            when { e.stopped -> { stopped = true; null }; e.temporary || e.busy -> { unreachable = true; null }; else -> throw e }
+        }
+
+        suspend fun drainInbox(list: MutableList<Saved>) {
+            while (true) {
+                if (!target.active()) { stopped = true; return }
+                val next = synchronized(inbox) { inbox.removeFirstOrNull() } ?: break
+                if (next.scope.sameSession(scope)) { list += Saved(random.nextLong().ushr(1).coerceAtLeast(1L), session, next.singles, next.lines); writeList(list) }
             }
+            if (beginUnreachable) return
+            var i = 0
+            while (i < list.size) {
+                if (list[i].job != null) { i++; continue }
+                if (!target.active()) { stopped = true; return }
+                val entry = list[i]
+                try {
+                    val job = ask(target, "batch_begin") { put("request", entry.request); put("singles", entry.singles); put("lines", Json.encodeToJsonElement(entry.lines)) }["job"] as? JsonPrimitive
+                    if (job == null) { beginUnreachable = true; i++ } else { list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
+                } catch (e: BatchFailure) {
+                    if (e.stopped) { stopped = true; return }
+                    else if (e.temporary || e.unconfirmed) { beginUnreachable = true; i++ }
+                    else { if (e.switchedOff) onSwitchedOff(); list.removeAt(i); writeList(list); onError(e.words); if (list.isEmpty()) propose(1, View(scope, e.words)) }
+                }
+            }
+        }
+
+        fun handleErr(list: MutableList<Saved>, job: JsonPrimitive, e: BatchFailure) = when {
+            e.stopped -> stopped = true
+            e.temporary || e.busy -> unreachable = true
+            e.missing -> list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { idx ->
+                val wasLegacy = list[idx].legacy; list.removeAt(idx); writeList(list)
+                if (!wasLegacy) { propose(1, View(scope, e.words)); showedTerminal = true }
+            } ?: Unit
+            else -> throw e
+        }
+
+        suspend fun attend(list: MutableList<Saved>, job: JsonPrimitive, rank: Int, flushNow: Boolean, live: Boolean) {
+            drainInbox(list); if (stopped) return
+            val idx0 = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val answer = try {
-                ask(endpoint, "batch_begin") {
-                    put("request", pending.request)
-                    put("singles", pending.singles)
-                    put("lines", Json.encodeToJsonElement(pending.lines))
-                }
-            } catch (e: BatchFailure) {
-                // A refusal of a replay can precede the server's receipt lookup. It may
-                // still have accepted the original Begin.
-                if (toReplay == null && e.refused) java.nio.file.Files.deleteIfExists(file.toPath())
-                throw e
-            }
-            val job = answer["job"] as? JsonPrimitive ?: throw BatchFailure(UNCONFIRMED)
-            pending.copy(job = job).also { keep(file, it) }
-        }
-
-        val job = saved.job ?: throw BatchFailure(UNCONFIRMED)
-        shown.value = View(scope, working = true)
-        while (endpoint.active()) {
-            val answer = ask(endpoint, "batch_progress") { put("job", job); put("kept", JsonObject(saved.resolutions.mapKeys { it.key.toString() })) }
+                ask(target, "batch_progress") { put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); if (live) put("live", true) }
+            } catch (e: BatchFailure) { handleErr(list, job, e); return }
             val snapshot = Json.decodeFromJsonElement<Snapshot>(answer)
-            val rows = snapshot.rows.map { row ->
-                val line = saved.lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")
-                Row(line.song, "${line.artist} · ${row.detail}")
-            }
-            if (!endpoint.active()) return
-            val notice = if (changedInput && snapshot.working) {
-                "Your Nexus server is still handling the previous batch. Send the changed batch after it finishes."
-            } else snapshot.notice
-            shown.value = View(scope, notice, rows, snapshot.working, job)
+            val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
+            val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }
             if (!snapshot.working) {
-                if (changedInput) throw BatchFailure("The previous batch finished. Send the changed batch again.")
-                return
+                list.removeAt(idx); writeList(list); onQueueChanged()
+                propose(1, View(scope, snapshot.notice, rows, working = false, job = job)); showedTerminal = true; return
             }
-            if (session == saved.session) {
-                for (row in snapshot.rows.filter(Progress::needsResolution)) {
-                    saved = resolve(endpoint, file, saved, job, row.index, allowReplay = songs == null)
-                }
+            if (list[idx].legacy) { list[idx] = list[idx].copy(legacy = false); writeList(list) }
+            propose(rank, View(scope, snapshot.notice, rows, working = true, job = job))
+            if (flushNow && target.active() && !stopped) bestView?.let { shown.value = it.copy(pending = true) }
+            for (row in snapshot.rows.filter(Progress::needsResolution)) {
+                drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
+                val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
+                try { resolve(target, list[curIdx], job, row.index) { updated -> list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list) } } }
+                catch (e: BatchFailure) { if (e.unconfirmed) { unreachable = true; return }; handleErr(list, job, e); if (stopped || unreachable || list.none { it.job == job }) return }
             }
-            delay(1000)
         }
+    }
+
+    private fun readList(batchesFile: File, legacyFile: File): MutableList<Saved> {
+        fun readText(f: File): String? = try { f.readText() } catch (e: FileNotFoundException) { if (f.exists()) throw ReadFailure() else null } catch (_: IOException) { throw ReadFailure() }
+        readText(batchesFile)?.let { return runCatching { Json.decodeFromString(ListSerializer(Saved.serializer()), it).toMutableList() }.getOrElse { throw ReadFailure() } }
+        readText(legacyFile)?.let { return runCatching { mutableListOf(Json.decodeFromString(Saved.serializer(), it).copy(legacy = true)) }.getOrElse { throw ReadFailure() } }
+        return mutableListOf()
     }
 
     private fun readLines(songs: String): List<SongLine> {
@@ -177,21 +296,13 @@ internal class ServerBatch(private val dir: File) {
         return lines
     }
 
-    private suspend fun resolve(
-        endpoint: FeatureEndpoint,
-        file: File,
-        saved: Saved,
-        job: JsonPrimitive,
-        index: Int,
-        allowReplay: Boolean,
-    ): Saved {
+    private suspend fun resolve(endpoint: QueueTarget, saved: Saved, job: JsonPrimitive, index: Int, save: (Saved) -> Unit): Saved {
         val original = saved.resolutions[index]
-        if (original != null && !allowReplay) return saved
         val next = Core.nexusRequestStep(buildJsonObject {
             put("step", "batch_step")
             put("kept", original ?: JsonNull)
         })
-        fun retaining(state: JsonElement) = saved.copy(resolutions = saved.resolutions + (index to state)).also { keep(file, it) }
+        fun retaining(state: JsonElement) = saved.copy(resolutions = saved.resolutions + (index to state)).also(save)
         val release: JsonElement
         val sends: Int
         when ((next["step"] as? JsonPrimitive)?.content) {
@@ -223,34 +334,24 @@ internal class ServerBatch(private val dir: File) {
         return retaining(JsonPrimitive(if ((sent["late"] as? JsonPrimitive)?.booleanOrNull == true) "Late" else "Accepted"))
     }
 
-    private suspend fun ask(
-        endpoint: FeatureEndpoint,
-        step: String,
-        allowMissing: Boolean = false,
-        fields: JsonObjectBuilder.() -> Unit,
-    ): JsonObject {
-        if (!endpoint.active()) throw CancellationException("Requests session changed")
-        val result = Core.nexusRequest(endpoint, step, fields)
-        if (!endpoint.active()) throw CancellationException("Requests session changed")
+    private suspend fun ask(endpoint: QueueTarget, step: String, fields: JsonObjectBuilder.() -> Unit): JsonObject {
+        if (!endpoint.active()) throw BatchFailure("", stopped = true)
+        val result = try { call(endpoint, step, fields) }
+        catch (e: CancellationException) { throw e }
+        catch (_: CoreHttp.Busy) { throw BatchFailure(RequestsWords["unavailable"], temporary = true) }
+        if (!endpoint.active()) throw BatchFailure("", stopped = true)
         val words = (result["error"] as? JsonPrimitive)?.contentOrNull
-        if (words != null && !(allowMissing && (result["missing"] as? JsonPrimitive)?.booleanOrNull == true)) {
-            throw BatchFailure(
-                words, refused = (result["refused"] as? JsonPrimitive)?.booleanOrNull == true,
-                temporary = (result["temporary"] as? JsonPrimitive)?.booleanOrNull == true,
-            )
+        if (words != null) {
+            fun flag(k: String) = (result[k] as? JsonPrimitive)?.booleanOrNull == true
+            throw BatchFailure(words, flag("missing"), flag("temporary"), flag("busy"), flag("unconfirmed"), flag("stopped"), flag("switched_off"))
         }
         return result
     }
 
-    private fun keep(file: File, saved: Saved) {
-        writeAtomically(file, Json.encodeToString(Saved.serializer(), saved).encodeToByteArray(), durable = true)
-    }
-
-    private class BatchFailure(val words: String, val refused: Boolean = false, val temporary: Boolean = false) : Exception()
+    private class ReadFailure(val words: String = "Couldn't read this phone's saved batch.") : Exception()
+    private class BatchFailure(val words: String, val missing: Boolean = false, val temporary: Boolean = false, val busy: Boolean = false, val unconfirmed: Boolean = false, val stopped: Boolean = false, val switchedOff: Boolean = false) : Exception()
 
     private companion object {
-        const val UNCONFIRMED = "The phone couldn't confirm the previous batch number."
-        val deviceTurn = Mutex()
         val random by lazy { SecureRandom() }
     }
 }

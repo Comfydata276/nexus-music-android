@@ -95,18 +95,16 @@ class RequestsQueueUiTest {
     }
 
     @Test
-    fun greyBatchButtonExplainsWhyOnlyWhenOwnListIsWorking() {
-        val expected = "Wait for this list to finish before starting another."
-        val working = renderNodes { BatchActionBlock(enabled = false, showOwnListWait = true, onOpen = {}) }
-        val workingTexts = textsOf(working)
-        assertTrue("Explains why button is disabled: $workingTexts", expected in workingTexts)
-        assertTrue(working.any { it.config.getOrNull(SemanticsProperties.Disabled) != null && it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text == "Request a batch…" } })
+    fun batchButtonStaysUsableWithoutWaitForCurrentLine() {
+        val gone = "Wait for this list to finish before starting another."
+        val enabled = renderNodes { BatchActionBlock(enabled = true, onOpen = {}) }
+        val enabledTexts = textsOf(enabled)
+        assertFalse("Old wait line must be gone: $enabledTexts", gone in enabledTexts)
+        assertTrue(enabled.any { it.config.getOrNull(SemanticsProperties.Disabled) == null && it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text == "Request a batch…" } })
 
-        val idleTexts = textsOf(renderNodes { BatchActionBlock(enabled = true, showOwnListWait = false, onOpen = {}) })
-        assertFalse("No wait line when enabled: $idleTexts", expected in idleTexts)
-
-        val offlineTexts = textsOf(renderNodes { BatchActionBlock(enabled = false, showOwnListWait = false, onOpen = {}) })
-        assertFalse("No wait line when disabled for offline: $offlineTexts", expected in offlineTexts)
+        val offline = renderNodes { BatchActionBlock(enabled = false, onOpen = {}) }
+        val offlineTexts = textsOf(offline)
+        assertFalse("No wait line when disabled for offline: $offlineTexts", gone in offlineTexts)
     }
 
     @Test
@@ -122,22 +120,24 @@ class RequestsQueueUiTest {
     fun smallScreen320dpAt2xFontScaleRendersUnclipped() {
         val queue = QueueView(
             inProgress = listOf(
-                QueueRow(1, "List of albums", "3 of 20 added"),
-                QueueRow(2, "List of albums", "Waiting for the device that started it. Open Nexus Music there to carry on."),
+                QueueRow(1, "List of albums", "Queued · 3 to add"),
+                QueueRow(2, "List of albums", "Queued · 2 to add"),
+                QueueRow(3, "List of albums", "Waiting for the device that started it. Open Nexus Music there to carry on."),
             ),
             failed = listOf(
-                QueueRow(3, "Iron Kite", "Alder Shore · Requests couldn't be reached in time. Request it again."),
+                QueueRow(4, "Iron Kite", "Alder Shore · Requests couldn't be reached in time. Request it again."),
             ),
         )
         val nodes = renderNodes(fontScale = 2.0f) {
             Column(Modifier.fillMaxWidth()) {
-                BatchActionBlock(enabled = false, showOwnListWait = true, onOpen = {})
+                BatchActionBlock(enabled = true, onOpen = {})
                 RequestsQueueBlocks(queue, pageError = null)
             }
         }
         val texts = textsOf(nodes)
         assertTrue("Heading present at 320dp 2x: $texts", "In progress" in texts && "Didn't go through" in texts)
-        assertTrue("Wait line present at 320dp 2x: $texts", "Wait for this list to finish before starting another." in texts)
+        assertTrue("Queued rows present at 320dp 2x: $texts", "Queued · 3 to add" in texts && "Queued · 2 to add" in texts)
+        assertFalse("Old wait line gone at 320dp 2x: $texts", "Wait for this list to finish before starting another." in texts)
         val rootWidth = nodes.first().boundsInRoot.right
         for (node in nodes) {
             if (node.config.getOrNull(SemanticsProperties.Text)?.isNotEmpty() == true) {

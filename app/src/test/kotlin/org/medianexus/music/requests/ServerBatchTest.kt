@@ -1,0 +1,764 @@
+package org.medianexus.music.requests
+
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.medianexus.music.nexus.AppScope
+
+class ServerBatchTest {
+    private fun scope(account: Long = 1, session: Long = 10, restore: Long = 1, life: Long = 1) = AppScope(
+        buildJsonObject {
+            put("backend", "backend-one")
+            put("generation", 1)
+            put("account", account)
+            put("session", session)
+            put("restore", restore)
+            put("life", life)
+        },
+    )
+
+    private class FakeTarget(override val scope: AppScope, @Volatile var isActive: Boolean = true) : QueueTarget {
+        override fun active(): Boolean = isActive
+    }
+
+    @Serializable
+    private data class OldLine(val artist: String, val album: String, val song: String)
+
+    /** Exact 0.9.14 / 538190c5 schema decoded with strict ignoreUnknownKeys = false. */
+    @Serializable
+    private data class Old0914Saved(
+        val request: Long,
+        val session: JsonPrimitive,
+        val singles: Boolean,
+        val lines: List<OldLine>,
+        val job: JsonPrimitive? = null,
+        val resolutions: Map<Int, JsonElement> = emptyMap(),
+    )
+
+    private fun tempDir(tag: String): File = Files.createTempDirectory("nexus-p96-$tag").toFile()
+
+    private suspend fun waitUntil(timeoutMs: Long = 4_000L, msg: String, cond: () -> Boolean) {
+        withTimeout(timeoutMs) {
+            while (!cond()) delay(5)
+        }
+        assertTrue(msg, cond())
+    }
+
+    private fun progressJson(
+        working: Boolean,
+        notice: String = if (working) "Your Nexus server is working through this batch." else "The request batch has finished.",
+        rows: List<Triple<Int, String, Boolean>> = listOf(Triple(0, if (working) "Waiting" else "On the list", false)),
+    ): JsonObject = buildJsonObject {
+        put("working", working)
+        put("notice", notice)
+        put("rows", buildJsonArray {
+            for ((idx, detail, needs) in rows) {
+                add(buildJsonObject {
+                    put("index", idx)
+                    put("detail", detail)
+                    put("needs_resolution", needs)
+                })
+            }
+        })
+    }
+
+    private fun queueJson(states: Map<Long, String>): JsonObject = buildJsonObject {
+        put("states", buildJsonObject {
+            for ((job, state) in states) put(job.toString(), state)
+        })
+    }
+
+    private fun errJson(
+        words: String,
+        missing: Boolean = false,
+        temporary: Boolean = false,
+        busy: Boolean = false,
+        unconfirmed: Boolean = false,
+        stopped: Boolean = false,
+        switchedOff: Boolean = false,
+    ): JsonObject = buildJsonObject {
+        put("error", words)
+        put("missing", missing)
+        put("temporary", temporary)
+        put("busy", busy)
+        put("unconfirmed", unconfirmed)
+        put("stopped", stopped)
+        put("switched_off", switchedOff)
+    }
+
+    @Test
+    fun p96PurePlanMergeAndSignedOutDeciders() {
+        val plan = planBatchPass(
+            listOf(JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(3), JsonPrimitive(4), JsonPrimitive(5)),
+            mapOf("1" to "working", "2" to "parked", "3" to "queued", "4" to "other"),
+        )
+        assertEquals(listOf(JsonPrimitive(1)), plan.working)
+        assertEquals(listOf(JsonPrimitive(2)), plan.parked)
+        assertEquals(listOf(JsonPrimitive(3)), plan.queued)
+        assertEquals(listOf(JsonPrimitive(4), JsonPrimitive(5)), plan.check)
+
+        // Trap W6 (Replay Review #3): retry notice in same pass as a rank-1 finished notice joins instead of overwriting.
+        val s = scope()
+        val finished = ServerBatch.View(s, "The request batch has finished.", listOf(ServerBatch.Row("S1", "A · On the list")), working = false, job = JsonPrimitive(1))
+        val joined = mergePassNotice(1, finished, previous = null, scope = s, errNotice = "Requests can’t be reached right now. Nexus Music will retry.", pending = true)
+        assertNotNull(joined)
+        assertEquals("The request batch has finished.\nRequests can’t be reached right now. Nexus Music will retry.", joined!!.notice)
+        assertEquals(finished.rows, joined.rows)
+        assertEquals(JsonPrimitive(1), joined.job)
+        assertFalse(joined.working)
+
+        // Signed-out notices (singular, plural, unconfirmed).
+        assertNotNull(signedOutNotice(1, 0))
+        assertTrue(signedOutNotice(1, 0)!!.contains("this phone"))
+        assertTrue(signedOutNotice(2, 0)!!.contains("some"))
+        assertTrue(signedOutNotice(0, 1)!!.contains("confirm the batch number"))
+        assertNull(signedOutNotice(0, 0))
+    }
+
+    @Test
+    fun p96ThreeListsBeginImmediatelyQueuedSkipProgressAndFinishedWordsShownBeforeNext() = runBlocking {
+        val dir = tempDir("three")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val nextJob = AtomicLong(1)
+            val queueStates = java.util.concurrent.ConcurrentHashMap<Long, String>()
+            val progressCalls = CopyOnWriteArrayList<Long>()
+            val queueRefreshes = AtomicInteger(0)
+            val batch = ServerBatch(
+                dir, activeWaitMs = 20, finishPauseMs = 60, errorWaitMs = 30, maxErrorWaitMs = 150,
+                call = { _, step, fields ->
+                    val arg = buildJsonObject(fields)
+                    when (step) {
+                        "batch_begin" -> {
+                            val id = nextJob.getAndIncrement()
+                            queueStates[id] = if (id == 1L) "working" else "queued"
+                            buildJsonObject { put("job", id) }
+                        }
+                        "batch_queue" -> queueJson(queueStates)
+                        "batch_progress" -> {
+                            val j = arg.getValue("job").jsonPrimitive.long
+                            progressCalls += j
+                            val live = arg["live"]?.jsonPrimitive?.contentOrNull == "true"
+                            if (live) progressJson(working = true) else progressJson(working = false)
+                        }
+                        else -> error("unexpected step $step")
+                    }
+                },
+            )
+            val views = CopyOnWriteArrayList<ServerBatch.View>()
+            val watch = launch(Dispatchers.Unconfined) { batch.state.collect { views += it } }
+            val runner = launch(Dispatchers.IO) { batch.follow(target, onQueueChanged = { queueRefreshes.incrementAndGet() }) }
+
+            assertNull(batch.submit(target, "Artist A | Album A | Song A1\nArtist A | Album A | Song A2", false))
+            assertNull(batch.submit(target, "Artist B | Album B | Song B1", false))
+            assertNull(batch.submit(target, "Artist C | Album C | Song C1", false))
+
+            val batchesFile = File(dir, "nexus-requests-batches-1.json")
+            waitUntil(msg = "all 3 lists begun and saved") {
+                batchesFile.exists() && runCatching {
+                    val arr = Json.parseToJsonElement(batchesFile.readText())
+                    arr.toString().contains("\"job\":3")
+                }.getOrDefault(false)
+            }
+            delay(50)
+            // Queued lists 2 and 3 MUST NOT get batch_progress calls while 1 is working.
+            assertTrue("queued lists got progress calls: $progressCalls", progressCalls.all { it == 1L })
+            assertTrue("queue refreshed on begin", queueRefreshes.get() >= 3)
+            assertEquals(JsonPrimitive(1), batch.state.value.job)
+            assertTrue(batch.state.value.working)
+
+            // List 1 finishes AND server immediately starts list 2 in the same transition!
+            queueStates.remove(1L)
+            queueStates[2L] = "working"
+            waitUntil(msg = "list 2 takes block after list 1 finishes") { batch.state.value.job == JsonPrimitive(2) && batch.state.value.working }
+
+            // List 1's finished words MUST have been shown BEFORE list 2 took the block!
+            val idx1Done = views.indexOfFirst { it.job == JsonPrimitive(1) && !it.working && it.notice == "The request batch has finished." }
+            val idx2Start = views.indexOfFirst { it.job == JsonPrimitive(2) && it.working }
+            assertTrue("list 1 finished view must appear before list 2 takes block: $views", idx1Done >= 0 && idx2Start > idx1Done)
+
+            // List 2 finishes -> list 3 takes block; then list 3 finishes -> files pruned.
+            queueStates.remove(2L)
+            queueStates[3L] = "working"
+            waitUntil(msg = "list 3 takes block after list 2 finishes") { batch.state.value.job == JsonPrimitive(3) && batch.state.value.working }
+            val idx2Done = views.indexOfFirst { it.job == JsonPrimitive(2) && !it.working && it.notice == "The request batch has finished." }
+            val idx3Start = views.indexOfFirst { it.job == JsonPrimitive(3) && it.working }
+            assertTrue("list 2 finished view must appear before list 3 takes block: $views", idx2Done >= 0 && idx3Start > idx2Done)
+
+            queueStates.remove(3L)
+            waitUntil(msg = "all 3 finished and pruned") {
+                !batchesFile.exists() && !File(dir, "nexus-requests-batch-1.json").exists() &&
+                    batch.state.value.job == JsonPrimitive(3) && !batch.state.value.working && !batch.state.value.pending
+            }
+            runner.cancel()
+            watch.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96QueuedListBehindAnotherDeviceIsNeverShownAsWorkingThrough() = runBlocking {
+        val dir = tempDir("queued-only")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val state = AtomicBoolean(false) // false = queued behind PC, true = working
+            val progressCalls = AtomicInteger(0)
+            val batch = ServerBatch(
+                dir, activeWaitMs = 20, finishPauseMs = 40, errorWaitMs = 30, maxErrorWaitMs = 150,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> buildJsonObject { put("job", 5) }
+                        "batch_queue" -> queueJson(mapOf(5L to if (state.get()) "working" else "queued"))
+                        "batch_progress" -> {
+                            progressCalls.incrementAndGet()
+                            progressJson(working = true)
+                        }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            assertNull(batch.submit(target, "Quillon Vane | Glass Orchard | S1", false))
+            waitUntil(msg = "saved as job 5") { File(dir, "nexus-requests-batches-1.json").exists() }
+            delay(70)
+            assertEquals("queued list must make 0 batch_progress calls", 0, progressCalls.get())
+            assertFalse("queued list must never claim working through: ${batch.state.value}", batch.state.value.notice.contains("working through"))
+            assertTrue("pending stays true while queued", batch.state.value.pending)
+
+            state.set(true)
+            waitUntil(msg = "moves to working when claimed") { batch.state.value.working && batch.state.value.job == JsonPrimitive(5) }
+            runner.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96CurrentFormatJobNotFoundShowsExactNoticeWhileLegacyStaysSilent() = runBlocking {
+        // (a) Current-format list file -> JobNotFound MUST show "The Nexus server no longer has that request."
+        val dirA = tempDir("gone-current")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dirA, "nexus-requests-batches-1.json").writeText(
+                """[{"request":71,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S"}],"job":88}]""",
+            )
+            val batch = ServerBatch(
+                dirA, activeWaitMs = 15, finishPauseMs = 30, errorWaitMs = 25, maxErrorWaitMs = 120,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> queueJson(emptyMap())
+                        "batch_progress" -> errJson("The Nexus server no longer has that request.", missing = true)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "current-format JobNotFound pruned with notice") {
+                !File(dirA, "nexus-requests-batches-1.json").exists() &&
+                    batch.state.value.notice == "The Nexus server no longer has that request."
+            }
+            runner.cancel()
+        } finally {
+            dirA.deleteRecursively()
+        }
+
+        // (b) Legacy 0.9.14 single-object file -> JobNotFound (>24h old) pruned silently.
+        val dirB = tempDir("gone-legacy")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dirB, "nexus-requests-batch-1.json").writeText(
+                """{"request":72,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S"}],"job":89}""",
+            )
+            val batch = ServerBatch(
+                dirB, activeWaitMs = 15, finishPauseMs = 30, errorWaitMs = 25, maxErrorWaitMs = 120,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> queueJson(emptyMap())
+                        "batch_progress" -> errJson("The Nexus server no longer has that request.", missing = true)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "legacy JobNotFound pruned") { !File(dirB, "nexus-requests-batch-1.json").exists() }
+            delay(30)
+            assertEquals("legacy JobNotFound must stay silent", "", batch.state.value.notice)
+            runner.cancel()
+        } finally {
+            dirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96QueueNonCompatErrorBacksOffWithoutTreatingAsEmptyOrPruningOldLegacy() = runBlocking {
+        // (a) Same session: NotDealtWith on batch_queue backs off with sentence, 0 batch_progress calls, then recovers!
+        val dirA = tempDir("qerr-same")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dirA, "nexus-requests-batches-1.json").writeText(
+                """[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S"}],"job":1}]""",
+            )
+            val qCalls = AtomicInteger(0)
+            val progressCalls = AtomicInteger(0)
+            val batch = ServerBatch(
+                dirA, activeWaitMs = 15, finishPauseMs = 30, errorWaitMs = 25, maxErrorWaitMs = 150,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> if (qCalls.incrementAndGet() <= 2) errJson("The Nexus server couldn't complete that request.") else queueJson(mapOf(1L to "queued"))
+                        "batch_progress" -> { progressCalls.incrementAndGet(); progressJson(working = true) }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "NotDealtWith sentence shown") {
+                qCalls.get() >= 1 && batch.state.value.notice == "The Nexus server couldn't complete that request." && !batch.state.value.working
+            }
+            waitUntil(msg = "recovers and clears stale error") {
+                qCalls.get() >= 3 && batch.state.value.notice.isEmpty()
+            }
+            assertEquals("NotDealtWith on Queue must never fall through to batch_progress", 0, progressCalls.get())
+            runner.cancel()
+        } finally {
+            dirA.deleteRecursively()
+        }
+
+        // (b) Earlier-session legacy file: NotDealtWith on Queue must NOT prune silently; once Queue answers live, show signed-out notice!
+        val dirB = tempDir("qerr-legacy")
+        try {
+            val target = FakeTarget(scope(session = 11))
+            File(dirB, "nexus-requests-batch-1.json").writeText(
+                """{"request":55,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S"}],"job":13}""",
+            )
+            val qCalls = AtomicInteger(0)
+            val batch = ServerBatch(
+                dirB, activeWaitMs = 15, finishPauseMs = 30, errorWaitMs = 25, maxErrorWaitMs = 150,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> if (qCalls.incrementAndGet() == 1) errJson("The Nexus server couldn't complete that request.") else queueJson(mapOf(13L to "other"))
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "waits through NotDealtWith then shows signed-out notice") {
+                !File(dirB, "nexus-requests-batch-1.json").exists() && batch.state.value.notice.contains("signed out")
+            }
+            assertTrue(qCalls.get() >= 2)
+            runner.cancel()
+        } finally {
+            dirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96RetryErrorInSamePassJoinsRatherThanOverwritingFinishedNotice() = runBlocking {
+        val dir = tempDir("join-notice")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dir, "nexus-requests-batches-1.json").writeText(
+                """[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S1"}],"job":1},{"request":2,"session":10,"singles":false,"lines":[{"artist":"C","album":"D","song":"S2"}]}]""",
+            )
+            val batch = ServerBatch(
+                dir, activeWaitMs = 20, finishPauseMs = 80, errorWaitMs = 120, maxErrorWaitMs = 300,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> errJson("Requests can’t be reached right now.", temporary = true)
+                        "batch_queue" -> queueJson(emptyMap())
+                        "batch_progress" -> progressJson(working = false)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "finished notice preserved alongside retry notice") {
+                val n = batch.state.value.notice
+                n.contains("The request batch has finished.") && n.contains("retry")
+            }
+            assertTrue("list 1 lines kept", batch.state.value.rows.any { it.title == "S1" })
+            assertTrue("unsent list 2 kept on disk for retry", File(dir, "nexus-requests-batches-1.json").readText().contains("\"request\":2"))
+            runner.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96MidPassErrorAndNotAllowedRecoverWithBackoffAndContinueOtherLists() = runBlocking {
+        // (a) NotAllowed (late: true) on line 0 saves Late and continues line 1 and parked list 2.
+        val dirA = tempDir("late-cont")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dirA, "nexus-requests-batches-1.json").writeText(
+                """[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"","song":"Closed0"},{"artist":"A","album":"","song":"Open1"}],"job":1},{"request":2,"session":10,"singles":false,"lines":[{"artist":"B","album":"","song":"Parked2"}],"job":2}]""",
+            )
+            val resolved = CopyOnWriteArrayList<Pair<Long, Int>>()
+            val allDone = AtomicBoolean(false)
+            val batch = ServerBatch(
+                dirA, activeWaitMs = 15, finishPauseMs = 25, errorWaitMs = 25, maxErrorWaitMs = 120,
+                call = { _, step, fields ->
+                    val arg = buildJsonObject(fields)
+                    when (step) {
+                        "batch_queue" -> queueJson(if (allDone.get()) emptyMap() else mapOf(1L to "parked", 2L to "parked"))
+                        "batch_progress" -> {
+                            val j = arg.getValue("job").jsonPrimitive.long
+                            val live = arg["live"]?.jsonPrimitive?.contentOrNull == "true"
+                            if (!live) progressJson(working = false)
+                            else if (j == 1L) progressJson(true, rows = listOf(Triple(0, "Finding the song's release", true), Triple(1, "Finding the song's release", true)))
+                            else progressJson(true, rows = listOf(Triple(0, "Finding the song's release", true)))
+                        }
+                        "batch_lookup" -> buildJsonObject { put("release", JsonNull) }
+                        "batch_resolve" -> {
+                            val j = arg.getValue("job").jsonPrimitive.long
+                            val idx = arg.getValue("index").jsonPrimitive.int
+                            if (j == 1L && idx == 0) buildJsonObject { put("late", true) }
+                            else {
+                                resolved += j to idx
+                                if (resolved.size >= 2) allDone.set(true)
+                                buildJsonObject { put("accepted", true) }
+                            }
+                        }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "both lists finish despite late on line 0") { !File(dirA, "nexus-requests-batches-1.json").exists() }
+            assertEquals(listOf(1L to 1, 2L to 0), resolved.toList())
+            assertFalse("must never show NotAllowed", batch.state.value.notice.contains("can't make that request"))
+            runner.cancel()
+        } finally {
+            dirA.deleteRecursively()
+        }
+
+        // (b) Mid-pass NotDealtWith backs off, recovers automatically, and never claims working while retrying.
+        val dirB = tempDir("mid-err")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dirB, "nexus-requests-batches-1.json").writeText(
+                """[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S"}],"job":1}]""",
+            )
+            val attempts = AtomicInteger(0)
+            val sawErrorNotWorking = AtomicBoolean(false)
+            val batch = ServerBatch(
+                dirB, activeWaitMs = 15, finishPauseMs = 25, errorWaitMs = 25, maxErrorWaitMs = 100,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> queueJson(mapOf(1L to "working"))
+                        "batch_progress" -> {
+                            val n = attempts.incrementAndGet()
+                            if (n <= 3) errJson("The Nexus server couldn't complete that request.")
+                            else progressJson(working = true)
+                        }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val watch = launch(Dispatchers.Unconfined) {
+                batch.state.collect { v ->
+                    if (v.notice.contains("couldn't complete") && !v.working) sawErrorNotWorking.set(true)
+                }
+            }
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "recovers after mid-pass errors") { attempts.get() >= 4 && batch.state.value.working && batch.state.value.notice.contains("working through") }
+            assertTrue("showed error with working=false while retrying", sawErrorNotWorking.get())
+            runner.cancel()
+            watch.cancel()
+        } finally {
+            dirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96UnreadableSavedFilePlusPressDoesNotSpinOrTouchFile() = runBlocking {
+        val dir = tempDir("corrupt")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val file = File(dir, "nexus-requests-batches-1.json")
+            val corrupt = "{not valid json"
+            file.writeText(corrupt)
+            val emissions = AtomicInteger(0)
+            val began = AtomicInteger(0)
+            val batch = ServerBatch(
+                dir, activeWaitMs = 15, finishPauseMs = 25, errorWaitMs = 60, maxErrorWaitMs = 240,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> { began.incrementAndGet(); buildJsonObject { put("job", 1) } }
+                        "batch_queue" -> queueJson(emptyMap())
+                        "batch_progress" -> progressJson(working = false)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val watch = launch(Dispatchers.Unconfined) { batch.state.collect { emissions.incrementAndGet() } }
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "read error surfaced") { batch.state.value.notice == "Couldn't read this phone's saved batch." }
+            // Submit while corrupt file blocks -> must NOT spin or overwrite file!
+            assertNull(batch.submit(target, "Quillon Vane | Glass Orchard | S1", false))
+            delay(180)
+            assertTrue("must not spin/flood emissions (saw ${emissions.get()})", emissions.get() <= 4)
+            assertFalse("must not claim working while unreadable", batch.state.value.working)
+            assertEquals("must never delete or overwrite corrupt file", corrupt, file.readText())
+            // Removing corrupt file lets the queued press recover automatically!
+            assertTrue(file.delete())
+            waitUntil(msg = "queued press recovers once corrupt file is gone") { began.get() == 1 && !file.exists() && batch.state.value.notice == "The request batch has finished." }
+            runner.cancel()
+            watch.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96FailingBeginDoesNotHoldUpParkedListLookups() = runBlocking {
+        val dir = tempDir("begin-fail")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dir, "nexus-requests-batches-1.json").writeText(
+                """[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"","song":"Parked0"}],"job":1},{"request":2,"session":10,"singles":false,"lines":[{"artist":"B","album":"Alb2","song":"Unsent2"}]}]""",
+            )
+            val resolved = AtomicBoolean(false)
+            val batch = ServerBatch(
+                dir, activeWaitMs = 15, finishPauseMs = 25, errorWaitMs = 40, maxErrorWaitMs = 200,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> errJson("Requests can’t be reached right now.", temporary = true)
+                        "batch_queue" -> queueJson(mapOf(1L to "parked"))
+                        "batch_progress" -> progressJson(true, rows = listOf(Triple(0, "Finding the song's release", true)))
+                        "batch_lookup" -> buildJsonObject { put("release", JsonNull) }
+                        "batch_resolve" -> { resolved.set(true); buildJsonObject { put("accepted", true) } }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "parked list 1 resolves even while list 2 Begin fails") { resolved.get() }
+            runner.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96EleventhListBusyRefusalDropsOnlyUnsentAndSurfacesServerSentence() = runBlocking {
+        val dir = tempDir("busy11")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val ten = (1..10).joinToString(",") { n ->
+                """{"request":$n,"session":10,"singles":false,"lines":[{"artist":"A","album":"Alb$n","song":"S$n"}],"job":$n}"""
+            }
+            val file = File(dir, "nexus-requests-batches-1.json")
+            file.writeText("[$ten]")
+            val errors = CopyOnWriteArrayList<String>()
+            val batch = ServerBatch(
+                dir, activeWaitMs = 20, finishPauseMs = 30, errorWaitMs = 40, maxErrorWaitMs = 200,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> queueJson((1L..10L).associateWith { "queued" })
+                        "batch_begin" -> errJson("Requests are busy. Try again in a moment.", busy = true)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target, onError = { errors += it }) }
+            assertNull(batch.submit(target, "A | Eleventh | S11", false))
+            waitUntil(msg = "11th list refusal delivered") { errors.isNotEmpty() }
+            assertEquals(listOf("Requests are busy. Try again in a moment."), errors.toList())
+            val savedCount = Json.parseToJsonElement(file.readText()).toString().split("\"request\":").size - 1
+            assertEquals("lists 1..10 kept, 11th dropped", 10, savedCount)
+            runner.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96LegacySingleFileLoadsCarriesOnAndDowngradeMirrorDecodesAsOldSchema() = runBlocking {
+        // (a) Legacy 0.9.14 file with job=null replays exact request id and carries on!
+        val dirA = tempDir("legacy-unsent")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dirA, "nexus-requests-batch-1.json").writeText(
+                """{"request":9001,"session":10,"singles":true,"lines":[{"artist":"A","album":"B","song":"S"}]}""",
+            )
+            val seenReq = AtomicLong(0)
+            val batch = ServerBatch(
+                dirA, activeWaitMs = 15, finishPauseMs = 25, errorWaitMs = 25, maxErrorWaitMs = 120,
+                call = { _, step, fields ->
+                    val arg = buildJsonObject(fields)
+                    when (step) {
+                        "batch_begin" -> { seenReq.set(arg.getValue("request").jsonPrimitive.long); buildJsonObject { put("job", 55) } }
+                        "batch_queue" -> queueJson(emptyMap())
+                        "batch_progress" -> progressJson(working = false)
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "legacy unconfirmed replayed 9001 and finished") {
+                seenReq.get() == 9001L && !File(dirA, "nexus-requests-batch-1.json").exists() && !File(dirA, "nexus-requests-batches-1.json").exists()
+            }
+            runner.cancel()
+        } finally {
+            dirA.deleteRecursively()
+        }
+
+        // (b) With 3 lists saved (1 working, 2 & 3 queued), the downgrade mirror file decodes cleanly under strict 0.9.14 schema and holds working list 1!
+        val dirB = tempDir("downgrade-mirror")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val nextJob = AtomicLong(1)
+            val queueStates = java.util.concurrent.ConcurrentHashMap<Long, String>()
+            val batch = ServerBatch(
+                dirB, activeWaitMs = 20, finishPauseMs = 30, errorWaitMs = 30, maxErrorWaitMs = 150,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> {
+                            val id = nextJob.getAndIncrement()
+                            queueStates[id] = if (id == 1L) "working" else "queued"
+                            buildJsonObject { put("job", id) }
+                        }
+                        "batch_queue" -> queueJson(queueStates)
+                        "batch_progress" -> progressJson(working = queueStates.containsKey(1L))
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            assertNull(batch.submit(target, "Artist 1 | Alb 1 | Song 1", false))
+            assertNull(batch.submit(target, "Artist 2 | Alb 2 | Song 2", false))
+            assertNull(batch.submit(target, "Artist 3 | Alb 3 | Song 3", false))
+            val mirror = File(dirB, "nexus-requests-batch-1.json")
+            waitUntil(msg = "all 3 begun and mirror written") {
+                mirror.exists() && File(dirB, "nexus-requests-batches-1.json").readText().contains("\"job\":3")
+            }
+            val strictJson = Json { ignoreUnknownKeys = false }
+            val decoded = strictJson.decodeFromString(Old0914Saved.serializer(), mirror.readText())
+            assertEquals("mirror holds working list 1 for 0.9.14 downgrade", JsonPrimitive(1), decoded.job)
+            assertEquals("Song 1", decoded.lines.single().song)
+            assertFalse("mirror must have no extra legacy key", mirror.readText().contains("\"legacy\""))
+            runner.cancel()
+        } finally {
+            dirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96SignOutDropsOldSessionEntriesWithExactWordsAndLegacyFinishedIsSilent() = runBlocking {
+        // Current-format 2 confirmed entries from old session -> plural signed-out notice.
+        val dirA = tempDir("signout-many")
+        try {
+            val target = FakeTarget(scope(session = 20))
+            File(dirA, "nexus-requests-batches-1.json").writeText(
+                """[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S1"}],"job":1},{"request":2,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S2"}],"job":2}]""",
+            )
+            val batch = ServerBatch(dirA, activeWaitMs = 15, finishPauseMs = 25, errorWaitMs = 25, maxErrorWaitMs = 120, call = { _, _, _ -> queueJson(emptyMap()) })
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "old-session entries dropped with plural notice") {
+                !File(dirA, "nexus-requests-batches-1.json").exists() && batch.state.value.notice == signedOutNotice(2, 0)
+            }
+            runner.cancel()
+        } finally {
+            dirA.deleteRecursively()
+        }
+
+        // Legacy old-session entry that is NO LONGER live -> pruned silently.
+        val dirB = tempDir("signout-legacy-done")
+        try {
+            val target = FakeTarget(scope(session = 20))
+            File(dirB, "nexus-requests-batch-1.json").writeText(
+                """{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"B","song":"S1"}],"job":1}""",
+            )
+            val batch = ServerBatch(dirB, activeWaitMs = 15, finishPauseMs = 25, errorWaitMs = 25, maxErrorWaitMs = 120, call = { _, _, _ -> queueJson(emptyMap()) })
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "old-session finished legacy pruned") { !File(dirB, "nexus-requests-batch-1.json").exists() }
+            delay(30)
+            assertEquals("finished old-session legacy must stay silent", "", batch.state.value.notice)
+            runner.cancel()
+        } finally {
+            dirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p96PerListMissedLinesAndHintWorkAcrossMultipleLists() = runBlocking {
+        val dir = tempDir("missed-per-list")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            File(dir, "nexus-requests-batches-1.json").writeText(
+                """[{"request":1,"session":10,"singles":false,"lines":[{"artist":"A","album":"","song":"MissedSong"}],"job":1},{"request":2,"session":10,"singles":false,"lines":[{"artist":"B","album":"AlbB","song":"GoodSong"}],"job":2}]""",
+            )
+            val queueStates = java.util.concurrent.ConcurrentHashMap<Long, String>(mapOf(2L to "working"))
+            val batch = ServerBatch(
+                dir, activeWaitMs = 15, finishPauseMs = 60, errorWaitMs = 25, maxErrorWaitMs = 120,
+                call = { _, step, fields ->
+                    val arg = buildJsonObject(fields)
+                    when (step) {
+                        "batch_queue" -> queueJson(queueStates)
+                        "batch_progress" -> {
+                            val j = arg.getValue("job").jsonPrimitive.long
+                            if (j == 1L) progressJson(
+                                working = false,
+                                notice = "The request batch has finished.\nRequest the batch again to finish the songs that were missed.",
+                                rows = listOf(Triple(0, "Missed while this phone was away", false)),
+                            ) else {
+                                val live = arg["live"]?.jsonPrimitive?.contentOrNull == "true"
+                                progressJson(working = live, rows = listOf(Triple(0, if (live) "Waiting" else "On the list", false)))
+                            }
+                        }
+                        else -> error("unexpected $step")
+                    }
+                },
+            )
+            val views = CopyOnWriteArrayList<ServerBatch.View>()
+            val watch = launch(Dispatchers.Unconfined) { batch.state.collect { views += it } }
+            val runner = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "list 2 takes block after list 1 missed view shown") { batch.state.value.job == JsonPrimitive(2) && batch.state.value.working }
+            val missedView = views.firstOrNull { it.job == JsonPrimitive(1) && !it.working }
+            assertNotNull("list 1 missed finished view was shown", missedView)
+            assertTrue(missedView!!.notice.contains("Request the batch again to finish the songs that were missed."))
+            assertEquals("A · Missed while this phone was away", missedView.rows.single().detail)
+
+            queueStates.remove(2L)
+            waitUntil(msg = "list 2 finishes cleanly with no hint") {
+                !File(dir, "nexus-requests-batches-1.json").exists() && batch.state.value.job == JsonPrimitive(2) && !batch.state.value.working
+            }
+            assertEquals("The request batch has finished.", batch.state.value.notice)
+            assertEquals("B · On the list", batch.state.value.rows.single().detail)
+            runner.cancel()
+            watch.cancel()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}

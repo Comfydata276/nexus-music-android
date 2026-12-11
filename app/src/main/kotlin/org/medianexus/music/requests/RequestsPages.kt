@@ -56,7 +56,7 @@ class RequestsPages internal constructor(
     library: Flow<LibraryLists>,
     private val played: () -> List<Core.Played>,
     private val similar: suspend (String) -> List<String>,
-    note: (String) -> Unit = {},
+    private val note: (String) -> Unit = {},
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
     underWayGoing: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
 ) {
@@ -66,7 +66,7 @@ class RequestsPages internal constructor(
         liveTarget = router.liveEndpoint.map { it?.let(::EndpointQueueTarget) }.stateIn(scope, SharingStarted.Eagerly, router.liveEndpoint.value?.let(::EndpointQueueTarget)),
         currentScope = router.access.map { it.scope }.stateIn(scope, SharingStarted.Eagerly, router.access.value.scope),
         front = router.front, interactive = router.interactive, requestsPage = router.requestsPage,
-        ownWork = combine(underWayGoing, serverBatch.state) { going, batch -> going.isNotEmpty() || batch.working },
+        ownWork = combine(underWayGoing, serverBatch.state) { going, batch -> going.isNotEmpty() || batch.working || batch.pending },
         read = { target -> parseQueueReply(Core.nexusRequestsQueue((target as EndpointQueueTarget).endpoint)) },
         onRecovered = router::refresh,
     )
@@ -97,9 +97,14 @@ class RequestsPages internal constructor(
         }
     }
 
-    internal suspend fun batch(songs: String? = null, singles: Boolean): String? {
-        val endpoint = router.forPerson(person) ?: return null
-        return serverBatch.show(endpoint, songs, singles) { router.temporarilyUnavailable(endpoint) }
+    internal suspend fun followBatches() {
+        val endpoint = router.forPerson(person) ?: return
+        serverBatch.follow(EndpointQueueTarget(endpoint), queue::refresh, { if (endpoint.active()) note(it) }, router::refresh)
+    }
+
+    internal fun submitBatch(songs: String, singles: Boolean): String? {
+        val endpoint = router.forPerson(person) ?: return RequestsWords["unavailable"]
+        return serverBatch.submit(EndpointQueueTarget(endpoint), songs, singles)
     }
 
     internal fun batchVisible(scope: AppScope?): Boolean =

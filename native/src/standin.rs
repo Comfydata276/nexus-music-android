@@ -192,13 +192,14 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
             }
             // (P92) Working; the first line waiting for this phone's look-up; four lines the server
             // ended as not found; a resolve refused because the line had closed.
-            "batch_working" | "batch_lines_open" | "batch_lines_ended" | "batch_late" => {
+            "batch_working" | "batch_lines_open" | "batch_lines_ended" | "batch_late" | "requests_queue_empty" => {
                 use nexus_core::nexus::requests::{Answer, BatchLineProgress, BatchLineView, Refusal};
                 let lines = |count: u16, progress: BatchLineProgress| (0..count).map(|index| BatchLineView { index, placed: false, progress: progress.clone() }).collect();
                 let result = match given.kind.as_str() {
                     "batch_working" => Answer::Working,
                     "batch_lines_open" => Answer::BatchLines { lines: lines(1, BatchLineProgress::NeedsResolution), next: None },
                     "batch_lines_ended" => Answer::BatchLines { lines: lines(4, BatchLineProgress::NotFound), next: None },
+                    "requests_queue_empty" => Answer::Queue { items: Vec::new(), next: None },
                     _ => Answer::Refused { reason: Refusal::NotAllowed },
                 };
                 reply!((|| Some(Reply::Done { result, receipt: receipt(&given, count)? }))())

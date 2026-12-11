@@ -99,9 +99,10 @@ enum In {
     BatchStep { kept: Option<AppBatchResolution> },
     BatchBegin { scope: FeatureScope, operation: u64, request: u64, singles: bool, lines: Vec<BatchLine> },
     /// `kept`: this phone's saved look-ups by line (ServerBatch.kt's `resolutions`; keys as text, as JSON has them).
-    BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution> },
+    BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution>, #[serde(default)] live: bool },
     BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId> },
     BatchLookup { operation: u64, line: BatchLine, singles: bool },
+    BatchQueue { scope: FeatureScope, operation: u64 },
     Queue { scope: FeatureScope, operation: u64 },
     /// The rows again, the list this phone's own batch block shows left out (C79). No server call.
     QueueShown { items: Vec<requests::QueuedItem>, shown: Option<JobId> },
@@ -140,14 +141,33 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusRequests<'l>(
     env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
 ) -> jbyteArray {
     call_private(env, input, |given: In| {
-        Ok(run(given).unwrap_or_else(|error| json!({
-            "error": error.to_string(),
-            "missing": error == RequestError::Refused(Refusal::JobNotFound),
-            "temporary": error.temporarily_unreachable() || matches!(error, RequestError::Wire(_)),
-            "refused": matches!(error, RequestError::Refused(reason)
-                if !error.temporarily_unreachable() && !matches!(reason, Refusal::Busy | Refusal::NotDealtWith)),
-        })))
+        Ok(run(given).unwrap_or_else(batch_error_json))
     })
+}
+
+fn batch_error_json(error: RequestError) -> Value {
+    json!({
+        "error": error.to_string(),
+        "missing": error == RequestError::Refused(Refusal::JobNotFound),
+        "temporary": error.temporarily_unreachable() || matches!(error, RequestError::Wire(_)),
+        "stopped": matches!(error, RequestError::Transport(TransportError::Stopped)),
+        "busy": error == RequestError::Refused(Refusal::Busy),
+        "unconfirmed": matches!(error, RequestError::Transport(TransportError::Unconfirmed)),
+        "switched_off": matches!(error, RequestError::Refused(Refusal::SwitchedOff | Refusal::LidarrNotSetUp)),
+        "refused": matches!(error, RequestError::Refused(reason)
+            if !error.temporarily_unreachable() && !matches!(reason, Refusal::Busy | Refusal::NotDealtWith)),
+    })
+}
+
+fn batch_queue_states(items: &[requests::QueuedItem]) -> Value {
+    let states: BTreeMap<String, &'static str> = items.iter().filter_map(|item| Some((item.job.0.get().to_string(), match item.state {
+        requests::QueueState::WaitingForYou { can_resolve: true, .. } => "parked",
+        requests::QueueState::WaitingForYou { can_resolve: false, .. } => "other",
+        requests::QueueState::BatchWorking { .. } => "working",
+        requests::QueueState::BatchQueued { .. } => "queued",
+        _ => return None,
+    }))).collect();
+    json!({"states": states})
 }
 
 fn run(given: In) -> Result<Value, RequestError> {
@@ -194,11 +214,11 @@ fn run(given: In) -> Result<Value, RequestError> {
             let job = backend(&scope, operation).begin(request, Change::Batch { singles, lines })?;
             json!({"job": job})
         }
-        In::BatchProgress { scope, operation, job, kept } => {
+        In::BatchProgress { scope, operation, job, kept, live } => {
             let client = backend(&scope, operation);
-            let progress = client.after(job)?;
-            let rows = client.batch_lines(job)?;
+            let progress = if live { Progress::Working } else { client.after(job)? };
             let working = matches!(progress, Progress::Working);
+            let rows = if working { client.batch_lines(job)? } else { client.batch_lines(job).unwrap_or_default() };
             // A line the server ended while this phone never got its look-up there (core decides).
             let missed = |row: &requests::BatchLineView| requests::app_batch_line_missed(&row.progress, kept.get(&row.index.to_string()));
             let mut notice: String = match progress {
@@ -242,6 +262,11 @@ fn run(given: In) -> Result<Value, RequestError> {
             );
             json!({"release": line.resolve_on_device(&musicbrainz, singles).ok().flatten()})
         }
+        In::BatchQueue { scope, operation } => batch_queue_states(&match backend(&scope, operation).queue() {
+            Ok(items) => items,
+            Err(RequestError::Refused(Refusal::Incompatible)) => Vec::new(),
+            Err(error) => return Err(error),
+        }),
         In::Queue { scope, operation } => match backend(&scope, operation).queue() {
             Ok(items) => queue_projection_json(&items),
             Err(error) => queue_error_json(error),
@@ -431,6 +456,41 @@ mod tests {
         assert_eq!(shown["failed"], read["failed"], "Didn't go through is never trimmed");
         assert_eq!(jobs(&again(json!(4))), [1, 2, 3], "a failed job hides nothing");
         assert_eq!(jobs(&again(json!(99))), [1, 2, 3], "a job the queue no longer lists hides nothing");
+    }
+
+    /// P96: core's QueueState and RequestError classify batch states and errors without Kotlin copies.
+    #[test]
+    fn p96_batch_queue_classifies_core_states_and_keeps_errors_apart() {
+        use requests::{QueueState, QueuedItem, QueuedKind};
+        let job = |n| JobId(std::num::NonZeroU64::new(n).unwrap());
+        let item = |n, kind, state| QueuedItem {
+            job: job(n), kind, release: None, artist_id: None,
+            title: String::new(), artist: String::new(), cover: String::new(), state,
+        };
+        let states = batch_queue_states(&[
+            item(1, QueuedKind::Batch, QueueState::WaitingForYou { pending: 2, total: 4, can_resolve: true }),
+            item(2, QueuedKind::Batch, QueueState::WaitingForYou { pending: 1, total: 3, can_resolve: false }),
+            item(3, QueuedKind::Batch, QueueState::BatchWorking { added: 1, total: 6 }),
+            item(4, QueuedKind::Batch, QueueState::BatchQueued { total: 3 }),
+            item(5, QueuedKind::Batch, QueueState::Failed { reason: Refusal::LidarrUnavailable }),
+            item(6, QueuedKind::Album, QueueState::Queued),
+        ]);
+        assert_eq!(states["states"], json!({"1": "parked", "2": "other", "3": "working", "4": "queued"}));
+
+        let stopped = batch_error_json(RequestError::Transport(TransportError::Stopped));
+        assert_eq!(stopped["stopped"], json!(true));
+        let busy = batch_error_json(RequestError::Refused(Refusal::Busy));
+        assert_eq!(busy["busy"], json!(true));
+        let unconfirmed = batch_error_json(RequestError::Transport(TransportError::Unconfirmed));
+        assert_eq!(unconfirmed["unconfirmed"], json!(true));
+        let gone = batch_error_json(RequestError::Refused(Refusal::JobNotFound));
+        assert_eq!(gone["missing"], json!(true));
+        assert_eq!(gone["error"], json!("The Nexus server no longer has that request."));
+        let off = batch_error_json(RequestError::Refused(Refusal::SwitchedOff));
+        assert_eq!(off["switched_off"], json!(true));
+        let not_dealt = batch_error_json(RequestError::Refused(Refusal::NotDealtWith));
+        assert_eq!(not_dealt["temporary"], json!(false));
+        assert_eq!(not_dealt["busy"], json!(false));
     }
 }
 
