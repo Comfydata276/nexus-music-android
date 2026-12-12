@@ -333,10 +333,23 @@ class PlaybackService : MediaLibraryService() {
     private fun darkPausedAdopt() {
         val visible = graph.liveForeground?.visible?.value == true
         if (!BuildConfig.B2S_DARK_START || visible || !followsHost()) return b2s("paused adopt: not dark-following (visible=$visible)")
-        b2s("paused adopt in the dark: asking Media3 for its card in the foreground")
+        // The follower ends within this turn: the foreground is taken first, by the app's own hold.
+        val held = holdForeground(why = "for a queue taken paused")
+        b2s("paused adopt in the dark: hold=$held state=${exo.playbackState}; preparing, then Media3's card")
+        if (!held) return
+        exo.prepare() // (Media3 shows no card for an idle player)
+        pausedTaken = true
         onUpdateNotificationAsync(session, true).addListener({
             b2s("paused adopt: after Media3's update; held pause recorded=${graph.nexus?.adoptedPaused(::inForeground, ::inCall)} state=${exo.playbackState}")
         }, androidx.core.content.ContextCompat.getMainExecutor(this))
+    }
+
+    /** SPIKE b2s: a queue taken paused in the dark is held; its card keeps the foreground until it
+     *  plays, or the word names another host (the paused-host record is then gone). */
+    private var pausedTaken = false
+    private fun holdsPausedTaken(): Boolean {
+        if (pausedTaken && (exo.playWhenReady || (!holding && graph.nexus?.canStartHostPause() != true))) { pausedTaken = false; b2s("paused hold over, plays=${exo.playWhenReady}") }
+        return pausedTaken
     }
 
     private fun forgetSteeredPause() {
@@ -637,7 +650,11 @@ class PlaybackService : MediaLibraryService() {
         return provider.apply { setSmallIcon(R.drawable.ic_bars) }
     }
 
-    override fun onUpdateNotificationAsync(session: MediaSession, startInForegroundRequired: Boolean): ListenableFuture<Void?> {
+    override fun onUpdateNotificationAsync(session: MediaSession, startInForegroundRequired: Boolean): ListenableFuture<Void?> =
+        // SPIKE b2s: Media3 would leave the foreground of a player that is paused and has not played.
+        updateCard(session, startInForegroundRequired || (BuildConfig.B2S_DARK_START && holdsPausedTaken()))
+
+    private fun updateCard(session: MediaSession, startInForegroundRequired: Boolean): ListenableFuture<Void?> {
         // While the foreground is held for a start (see holdForeground), Media3 is
         // not asked to update a notification it would take away: with nothing playing yet it
         // removes the notification and leaves the foreground, which is the one thing that
