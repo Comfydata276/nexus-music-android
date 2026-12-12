@@ -104,7 +104,8 @@ enum In {
     /// `kept`: this phone's saved look-ups by line (ServerBatch.kt's `resolutions`; keys as text, as JSON has them).
     BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution>,
         #[serde(default)] notes: BTreeMap<String, AppBatchNote>, #[serde(default)] live: bool },
-    BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId>, #[serde(default)] note: Option<AppBatchNote> },
+    BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId>, #[serde(default)] note: Option<AppBatchNote>,
+        #[serde(default)] watched_secs: u64 },
     BatchLookup { operation: u64, line: BatchLine, singles: bool, #[serde(default)] note: Option<AppBatchNote> },
     BatchQueue { scope: FeatureScope, operation: u64 },
     Queue { scope: FeatureScope, operation: u64 },
@@ -188,6 +189,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             "upgrade_title": requests::APP_UPGRADE_TITLE.replace("this PC", "this phone"),
             "cleanup_retry": requests::APP_REMOVAL_RETRY,
             "changed": Refusal::NoLongerListed.app_sentence(),
+            "batch_watch_gap": requests::APP_BATCH_WATCH_GAP_SECS.to_string(),
             "batch_finished": requests::Completed::Batch.sentence(),
             "another_finished": requests::APP_BATCH_ANOTHER_FINISHED.replace("import", "batch"),
         }),
@@ -263,14 +265,15 @@ fn run(given: In) -> Result<Value, RequestError> {
             }).collect();
             json!({"working": working, "notice": notice, "rows": rows})
         }
-        In::BatchResolve { scope, operation, job, index, release, note } => {
-            let answered = match backend(&scope, operation).resolve_batch_line(job, index, release) {
-                // The line had closed before the answer arrived: never sent again, and kept so
-                // that it reads missed, in a shape older builds read (C83: never a bare Late).
-                Err(RequestError::Refused(Refusal::NotAllowed)) => AppBatchResolution::Late,
-                sent => { sent?; AppBatchResolution::Accepted }
+        In::BatchResolve { scope, operation, job, index, release, note, watched_secs } => {
+            let note = note.unwrap_or_default();
+            let (kept, note) = match backend(&scope, operation).resolve_batch_line(job, index, release) {
+                // The line had closed before the answer arrived: never sent again, and kept so that it
+                // reads missed, or too late if this phone watched it through the wait (C83b), in a
+                // shape older builds read (C83: never a bare Late).
+                Err(RequestError::Refused(Refusal::NotAllowed)) => requests::app_batch_kept_late(note, watched_secs),
+                sent => { sent?; requests::app_batch_kept(AppBatchResolution::Accepted, note) }
             };
-            let (kept, note) = requests::app_batch_kept(answered, note.unwrap_or_default());
             json!({"kept": kept, "note": note_json(note)})
         }
         In::BatchLookup { operation, line, singles, note } => {
@@ -779,6 +782,11 @@ mod tests {
         let late = run(serde_json::from_value(json!({"step": "batch_resolve", "scope": scope(), "operation": 1, "job": job, "index": 0,
             "release": null, "note": {"cut_off": 1}})).unwrap()).unwrap();
         assert_eq!(late, json!({"kept": "Accepted", "note": {"cut_off": 1, "missed": true}}));
+        // P98b: how long this phone watched the line comes with it; core's bar (240 s) decides.
+        let refused = |watched: u64| run(serde_json::from_value(json!({"step": "batch_resolve", "scope": scope(), "operation": 1, "job": job, "index": 0,
+            "release": null, "note": null, "watched_secs": watched})).unwrap()).unwrap();
+        assert_eq!(refused(requests::APP_BATCH_WATCHED_SECS - 1), json!({"kept": "Accepted", "note": {"cut_off": 0, "missed": true}}), "watched for less: missed");
+        assert_eq!(refused(requests::APP_BATCH_WATCHED_SECS), json!({"kept": "Accepted", "note": {"cut_off": 0, "missed": false, "late": true}}));
         TEST_POST.with(|slot| *slot.borrow_mut() = None);
     }
 }

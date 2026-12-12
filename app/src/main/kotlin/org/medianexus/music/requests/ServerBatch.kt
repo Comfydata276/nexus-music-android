@@ -69,6 +69,8 @@ internal class ServerBatch(
     private val activeWaitMs: Long = 3_000L, private val finishPauseMs: Long = 4_000L,
     private val errorWaitMs: Long = 10_000L, private val maxErrorWaitMs: Long = 60_000L,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+    /** Goes on while the app is frozen or the phone asleep, as [clock] does not. */
+    private val wall: () -> Long = System::currentTimeMillis,
     private val call: suspend (QueueTarget, String, JsonObjectBuilder.() -> Unit) -> JsonObject = { t, s, f -> Core.nexusRequest((t as EndpointQueueTarget).endpoint, s, f) },
 ) {
     data class View(
@@ -115,6 +117,13 @@ internal class ServerBatch(
     private val fileLock = Any()
     /** The order this run's look-ups failed in, by list and line (see [Pass.attend]). */
     private val failedAt = HashMap<Pair<String, Int>, Int>(); private var failures = 0
+    /** C83b: when this visit of the page last knew a line not yet asked for (its batch begun, or it read
+     *  as waiting), by list and line. From then on the phone was here for the server's whole wait, so a
+     *  late answer was slow, not away. A new visit starts over, and so does a break in the looks longer
+     *  than core's; a line first seen already asked for counts as none: it reads "missed", as before. */
+    private val unasked = HashMap<Pair<String, Int>, Long>(); private var lookedAt = 0L
+    private val breakMs by lazy { RequestsWords["batch_watch_gap"].toLong() * 1_000L }
+    private fun look(): Long = wall().also { if (it - lookedAt !in 0..breakMs) unasked.clear(); lookedAt = it }
 
     fun submit(target: QueueTarget, songs: String, singles: Boolean): String? {
         val lines = try { readLines(songs) } catch (e: BatchFailure) { return e.words }
@@ -137,6 +146,7 @@ internal class ServerBatch(
         val batchesFile = File(dir, "nexus-requests-batches-$restore.json"); val legacyFile = File(dir, "nexus-requests-batch-$restore.json")
         turn.withLock {
             var backoff = errorWaitMs; var inErr = false; var holdFinishedUntil = 0L
+            unasked.clear()
             try {
                 while (target.active()) {
                     val pass = Pass(target, scope, session, batchesFile, legacyFile, onQueueChanged, onError, onSwitchedOff, holdFinishedUntil)
@@ -250,10 +260,10 @@ internal class ServerBatch(
                 if (list[i].job != null) { i++; continue }
                 if (list[i].session != session) { i++; continue }
                 if (!target.active()) { stopped = true; return }
-                val entry = list[i]
+                val entry = list[i]; val at = look()
                 try {
                     val job = ask(target, "batch_begin") { put("request", entry.request); put("singles", entry.singles); put("lines", Json.encodeToJsonElement(entry.lines)) }["job"] as? JsonPrimitive
-                    if (job == null) { beginUnreachable = true; i++ } else { list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
+                    if (job == null) { beginUnreachable = true; i++ } else { entry.lines.indices.forEach { unasked[job.content to it] = at }; list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
                 } catch (e: BatchFailure) {
                     if (e.stopped) { stopped = true; return }
                     else if (e.temporary || e.unconfirmed) { beginUnreachable = true; i++ }
@@ -274,11 +284,12 @@ internal class ServerBatch(
 
         suspend fun attend(list: MutableList<Saved>, job: JsonPrimitive, rank: Int, flushNow: Boolean, live: Boolean) {
             drainInbox(list); if (stopped) return
-            val idx0 = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
+            val idx0 = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return; val at = look()
             val answer = try {
                 ask(target, "batch_progress") { put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); put("notes", JsonObject(list[idx0].notes.mapKeys { it.key.toString() })); if (live) put("live", true) }
             } catch (e: BatchFailure) { handleErr(list, job, e); return }
             val snapshot = Json.decodeFromJsonElement<Snapshot>(answer)
+            for (row in snapshot.rows) if (!row.needsResolution) unasked[job.content to row.index] = at
             val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }
             if (!snapshot.working) {
@@ -410,6 +421,8 @@ internal class ServerBatch(
             put("index", index)
             put("release", release)
             put("note", note ?: JsonNull)
+            val now = look()
+            put("watched_secs", (now - (unasked[job.content to index] ?: now)) / 1_000L)
         }
         // Taken, or refused because the line had already closed: kept as core says (never sent again).
         retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])

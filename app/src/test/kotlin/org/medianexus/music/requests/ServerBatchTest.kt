@@ -1193,4 +1193,88 @@ class ServerBatchTest {
             dir.deleteRecursively()
         }
     }
+
+    /**
+     * P98b (C83b): what this phone says of how long it watched a line whose answer comes late. The
+     * wall clock is [wall]; the server asks for the line once [asks] says so.
+     * [during] is what happens while the (slow) look-up runs; gives back each send's watched_secs.
+     */
+    private fun p98bWatched(saved: Boolean = false, asks: () -> Boolean = { true }, during: suspend (Watched) -> Unit): List<Long> = runBlocking {
+        val dir = tempDir("p98b-watched")
+        try {
+            val given = Watched(dir, saved, asks)
+            given.visit(this) { during(given) }
+            given.sent.toList()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private inner class Watched(dir: File, saved: Boolean, val asks: () -> Boolean) {
+        val wall = AtomicLong(1_000_000_000L)
+        val sent = CopyOnWriteArrayList<Long>()
+        val looking = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val found = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val passes = AtomicInteger()
+        val target = FakeTarget(scope(session = 10))
+        val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60, wall = wall::get, call = { _, step, fields ->
+            val arg = buildJsonObject(fields)
+            when (step) {
+                "batch_begin" -> buildJsonObject { put("job", 1) }
+                "batch_queue" -> queueJson(if (sent.isEmpty()) mapOf(1L to "parked") else emptyMap())
+                "batch_progress" -> { passes.incrementAndGet(); progressJson(sent.isEmpty(), rows = listOf(Triple(0, "", sent.isEmpty() && asks()))) }
+                "batch_lookup" -> { looking.send(Unit); found.receive(); released }
+                "batch_resolve" -> { sent += arg.getValue("watched_secs").jsonPrimitive.long; buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) } }
+                else -> error("unexpected $step")
+            }
+        })
+        init { if (saved) p98File(dir) else batch.submit(target, "Wren Hollow | | Field Song", false) }
+        fun pass(seconds: Long) { wall.addAndGet(seconds * 1000) }
+        suspend fun visit(on: kotlinx.coroutines.CoroutineScope, during: suspend () -> Unit) {
+            val page = on.launch(Dispatchers.IO) { batch.follow(target) }
+            during()
+            waitUntil(msg = "sent") { sent.isNotEmpty() }
+            page.cancelAndJoin()
+        }
+    }
+
+    /** P98b: asked for and answered on one unbroken visit, however slowly: every second counts
+     *  (looks no longer apart than core's 120 s), so core calls the line too late. */
+    @Test
+    fun p98bATooSlowLookUpOnAnOpenPageCountsItsWholeWait() {
+        var ask = false
+        val sent = p98bWatched(asks = { ask }) { given ->
+            waitUntil(msg = "the batch is begun") { given.passes.get() >= 2 }
+            repeat(3) { given.pass(90); val at = given.passes.get(); waitUntil(msg = "and read again") { given.passes.get() >= at + 2 } }
+            ask = true
+            given.looking.receive(); given.pass(100); given.found.send(Unit)
+        }
+        assertEquals("from the last time it was read as not yet asked for", listOf(100L), sent)
+    }
+
+    /** P98b: a batch begun on this visit is known from then on, though its first reading already asks. */
+    @Test
+    fun p98bABatchBegunOnThisVisitIsWatchedFromItsStart() {
+        assertEquals(listOf(110L), p98bWatched { given -> given.looking.receive(); given.pass(110); given.found.send(Unit) })
+    }
+
+    /** P98b: never "too late" when the phone may have been away. Counted as nothing: a line first
+     *  seen already asked for (the app was restarted), a visit after the page was left, and one
+     *  with a break longer than core's in it (the app frozen, the phone asleep). */
+    @Test
+    fun p98bABreakInTheWatchCountsNothingBeforeIt() {
+        assertEquals("restarted", listOf(0L), p98bWatched(saved = true) { given -> given.looking.receive(); given.pass(110); given.found.send(Unit) })
+        assertEquals("frozen during the look-up", listOf(0L), p98bWatched { given -> given.looking.receive(); given.pass(121); given.found.send(Unit) })
+        assertEquals("the clock set back", listOf(0L), p98bWatched { given -> given.looking.receive(); given.pass(-5); given.found.send(Unit) })
+        assertEquals("the page left and come back to", listOf(0L), p98bWatched { given ->
+            given.looking.receive()
+            given.target.isActive = false; given.found.send(Unit)
+            delay(100)
+            given.target.isActive = true
+            val again = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { given.batch.follow(given.target) }
+            given.looking.receive(); given.pass(60); given.found.send(Unit)
+            waitUntil(msg = "sent on the second visit") { given.sent.isNotEmpty() }
+            again.cancelAndJoin()
+        })
+    }
 }
