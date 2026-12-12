@@ -209,9 +209,15 @@ internal class ServerBatch(
         fun mergeDiskLocked(list: MutableList<Saved>) { for (e in readListLocked(batchesFile, legacyFile)) if (seen.add(e.request)) list += e }
 
         fun propose(rank: Int, view: View) { if (rank > viewRank || (rank == 1 && viewRank <= 1)) { viewRank = rank; bestView = view } }
-        fun writeList(list: MutableList<Saved>) = synchronized(fileLock) { mergeDiskLocked(list); writeListLocked(list) }
+        /** The app can be killed between the two files. A note goes before what it explains; where a list or a line's
+         *  state is cleared, its note goes after: "Started" or "Accepted" is never left beside the wrong note (P100). */
+        fun writeList(list: MutableList<Saved>, clears: Boolean = false) = synchronized(fileLock) {
+            mergeDiskLocked(list)
+            if (!clears) writeNotesLocked(batchesFile, list)
+            writeListLocked(list)
+            if (clears) writeNotesLocked(batchesFile, list)
+        }
         private fun writeListLocked(list: List<Saved>) {
-            writeNotesLocked(batchesFile, list)
             if (list.isEmpty()) { Files.deleteIfExists(legacyFile.toPath()); Files.deleteIfExists(batchesFile.toPath()); return }
             writeAtomically(batchesFile, Json.encodeToString(ListSerializer(Saved.serializer()), list).encodeToByteArray(), durable = true)
             val shownJob = bestView?.job ?: shown.value.takeIf { it.scope?.sameSession(scope) == true }?.job
@@ -308,7 +314,7 @@ internal class ServerBatch(
             val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }
             if (!snapshot.working) {
-                list.removeAt(idx); writeList(list); onQueueChanged()
+                list.removeAt(idx); writeList(list, clears = true); onQueueChanged()
                 val result = View(scope, snapshot.notice, rows, working = false, job = job)
                 results = listOf(result.copy(notice = snapshot.notice.replace(RequestsWords["batch_finished"], RequestsWords["another_finished"]))) + results
                 propose(1, result); showedTerminal = true; return
@@ -325,7 +331,7 @@ internal class ServerBatch(
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
                 try {
                     down = resolve(target, list[curIdx], job, row.index, down) { updated ->
-                        list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list) }
+                        list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list, clears = row.index !in updated.resolutions) }
                     }
                 }
                 catch (e: BatchFailure) { if (e.unconfirmed) { unreachable = true; return }; handleErr(list, job, e); if (stopped || unreachable || list.none { it.job == job }) return }
@@ -354,7 +360,7 @@ internal class ServerBatch(
         return list.mapTo(mutableListOf()) { e -> notes[e.request.toString()]?.let { e.copy(notes = it) } ?: e }
     }
 
-    /** Written before the list itself, so a note is on disk before the look-up it counts starts. */
+    /** See [Pass.writeList]. */
     private fun writeNotesLocked(batchesFile: File, list: List<Saved>) {
         val notes = list.filter { it.notes.isNotEmpty() }.associate { it.request.toString() to it.notes }
         if (notes.isEmpty()) Files.deleteIfExists(notesFile(batchesFile).toPath())

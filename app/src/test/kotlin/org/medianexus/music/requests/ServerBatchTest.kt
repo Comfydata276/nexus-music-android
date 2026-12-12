@@ -1337,6 +1337,76 @@ class ServerBatchTest {
         assertEquals("already asked for before the page was left", listOf(0L), back(asked = true))
     }
 
+    /** P100: what is on disk each time a file has been written: what a start would find had the app been
+     *  killed there (the other file not written yet, or both), `from` then on. */
+    private fun p100Kills(dir: File, from: () -> Boolean = { true }, during: () -> Unit): List<Map<String, String>> {
+        val kills = CopyOnWriteArrayList<Map<String, String>>(); val sync = org.medianexus.music.store.folderSync
+        org.medianexus.music.store.folderSync = { folder -> if (folder == dir && from()) kills += dir.listFiles { f -> f.name.endsWith(".json") }!!.associate { it.name to it.readText() }; sync(folder) }
+        try { during() } finally { org.medianexus.music.store.folderSync = sync }
+        return kills.toList()
+    }
+
+    /** P100: a look-up done once more (cut off before) fails, and the app is killed between the two files'
+     *  writes: at the next start the song is looked up again, never given up with an empty answer. */
+    @Test
+    fun p100KilledAsAFailedLookUpIsKeptTheSongIsLookedUpAgain() = runBlocking {
+        val dir = tempDir("p100-failed"); val start = tempDir("p100-start")
+        try {
+            p98File(dir, """{"0":"Started"}""")
+            val answered = AtomicBoolean()
+            val failed = buildJsonObject { put("failed", true); put("down", false); put("note", buildJsonObject { put("cut_off", 1); put("missed", false); put("failed", true) }) }
+            val kills = p100Kills(dir, answered::get) {
+                runBlocking {
+                    val batch = p98Batch(dir, AtomicInteger(), CopyOnWriteArrayList(), lookup = { if (it > 1) kotlinx.coroutines.awaitCancellation(); answered.set(true); failed })
+                    val page = launch(Dispatchers.IO) { batch.follow(FakeTarget(scope(session = 10))) }
+                    waitUntil(msg = "the failure is kept") { answered.get() && p98Notes(dir).takeIf { it.exists() }?.readText()?.contains("failed") == true && "Started" !in File(dir, "nexus-requests-batches-1.json").readText() }
+                    page.cancelAndJoin()
+                }
+            }
+            assertTrue("the two writes of the failure: $kills", kills.size >= 2)
+            for ((n, kill) in kills.take(2).withIndex()) {
+                start.listFiles()!!.forEach(File::delete)
+                for ((name, text) in kill) File(start, name).writeText(text)
+                val (lookups, sent) = AtomicInteger() to CopyOnWriteArrayList<JsonObject>()
+                val page = launch(Dispatchers.IO) { p98Batch(start, lookups, sent, lookup = { released }).follow(FakeTarget(scope(session = 10))) }
+                waitUntil(msg = "answered") { sent.isNotEmpty() }
+                page.cancelAndJoin()
+                assertEquals("killed after write ${n + 1}, $kill: looked up again", 1, lookups.get())
+                assertEquals(released.getValue("release"), sent.single().getValue("release"))
+            }
+        } finally {
+            dir.deleteRecursively(); start.deleteRecursively()
+        }
+    }
+
+    /** P100: a finished list goes, and the app is killed between the two files' writes: a song whose answer
+     *  came late (kept as answered, its note saying so) is never left without its note, which would read
+     *  "Couldn't find a release." */
+    @Test
+    fun p100KilledAsAFinishedListGoesItsLateSongKeepsItsNote() = runBlocking {
+        val dir = tempDir("p100-gone")
+        try {
+            fun entry(n: Int) = """{"request":$n,"session":10,"singles":false,"lines":[{"artist":"Wren Hollow","album":"","song":"Field Song $n"}],"job":$n,"resolutions":{"0":"Accepted"}}"""
+            val late = """{"0":{"cut_off":0,"missed":false,"late":true}}"""
+            File(dir, "nexus-requests-batches-1.json").writeText("[${entry(1)},${entry(2)}]")
+            p98Notes(dir).writeText("""{"1":$late,"2":$late}""")
+            val kills = p100Kills(dir) {
+                runBlocking {
+                    val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60, call = { _, step, fields ->
+                        if (step == "batch_queue") queueJson(mapOf(2L to "working")) else progressJson(buildJsonObject(fields)["job"] == JsonPrimitive(2L)) })
+                    val page = launch(Dispatchers.IO) { batch.follow(FakeTarget(scope(session = 10))) }
+                    waitUntil(msg = "the first list is gone, its note too") { "\"1\"" !in p98Notes(dir).readText() }
+                    page.cancelAndJoin()
+                }
+            }
+            assertTrue("$kills", kills.size >= 2)
+            for (kill in kills) for (n in 1..2) if ("Field Song $n" in kill.getValue("nexus-requests-batches-1.json"))
+                assertTrue("list $n is there without its note: $kill", "\"$n\":$late" in kill["nexus-requests-batch-notes-1.json"].orEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     /** P98b: never "too late" when the phone may have been away. Counted as nothing: a line first
      *  seen already asked for (the app was restarted), a visit after the page was left, and one
      *  with a break longer than core's in it (the app frozen, the phone asleep). */
