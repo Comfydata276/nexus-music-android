@@ -39,11 +39,13 @@ import androidx.compose.ui.unit.sp
 import java.io.File
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.R
 import org.medianexus.music.Toasts
 import org.medianexus.music.ui.link.HostFixtures as F
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.IconButton
@@ -73,6 +75,7 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(application = Application::class)
 class HostScreensShotsTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private class Size(val name: String, val qualifiers: String, val font: Float = 1f)
 
     private class Scene(val name: String, val crop: Boolean, val content: @Composable () -> Unit)

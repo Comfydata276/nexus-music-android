@@ -29,6 +29,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.BuildConfig
@@ -36,6 +37,7 @@ import org.medianexus.music.App
 import org.medianexus.music.graph
 import org.medianexus.music.playback.Steered
 import org.medianexus.music.ui.link.HostFixtures as F
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.player.MiniPlayerFace
 import org.medianexus.music.ui.player.SeekBar
 import org.medianexus.music.ui.shell.LocalUi
@@ -58,6 +60,7 @@ import org.robolectric.android.controller.ActivityController
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class HostScreensTest {
+    @get:Rule val composeAwake = ComposeAwake()
     /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
      *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
      *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
@@ -512,10 +515,15 @@ class HostScreensTest {
         val activity = show { HostDevicesPane(link) { closed++ } }
         frames(500)
         nodes(activity.window.decorView).starting("Living room PC")!!.click()
+        // (What the row says of itself: the list was drawn in each state before "still open" counts, P100.)
+        fun says() = nodes(activity.window.decorView).starting("Living room PC")!!.config.getOrNull(SemanticsProperties.StateDescription)
+        val before = says()
         link.host.value = F.here.copy(moving = 12)
         frames()
+        assertEquals("Moving the music to Living room PC", says())
         link.host.value = F.here
         frames()
+        assertEquals(before, says())
         assertEquals(0, closed)
     }
 

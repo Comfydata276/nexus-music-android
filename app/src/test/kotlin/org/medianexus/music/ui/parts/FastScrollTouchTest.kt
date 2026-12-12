@@ -26,8 +26,10 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.medianexus.music.ui.ComposeAwake
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
@@ -43,6 +45,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class FastScrollTouchTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private lateinit var controller: ActivityController<ComponentActivity>
     private lateinit var view: View
     private lateinit var list: LazyListState

@@ -72,6 +72,7 @@ import org.medianexus.music.store.Account
 import org.medianexus.music.store.AccountDirs
 import org.medianexus.music.store.Settings
 import org.medianexus.music.playback.Choices
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.downloads.DownloadedListPage
 import org.medianexus.music.ui.lists.SongListPage
 import org.medianexus.music.ui.parts.HeroData
@@ -99,6 +100,7 @@ import org.robolectric.shadows.ShadowNetworkInfo
  */
 @RunWith(RobolectricTestRunner::class)
 class DownloadsTest {
+    @get:Rule val composeAwake = ComposeAwake()
     @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
 
     @get:Rule val folder = TemporaryFolder()

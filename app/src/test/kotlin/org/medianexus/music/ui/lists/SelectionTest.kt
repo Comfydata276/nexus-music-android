@@ -12,9 +12,11 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.net.Song
+import org.medianexus.music.ui.ComposeAwake
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
@@ -29,6 +31,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class)
 class SelectionTest {
+    @get:Rule val composeAwake = ComposeAwake()
     /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
      *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
      *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every

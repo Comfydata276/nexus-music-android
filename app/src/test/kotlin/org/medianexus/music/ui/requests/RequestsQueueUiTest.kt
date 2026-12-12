@@ -1,7 +1,6 @@
 package org.medianexus.music.ui.requests
 
 import android.os.Looper
-import android.view.Choreographer
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -16,7 +15,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsNode
@@ -27,7 +25,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -37,7 +34,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.nexus.AppScope
@@ -45,6 +42,7 @@ import org.medianexus.music.requests.QueueRow
 import org.medianexus.music.requests.QueueTarget
 import org.medianexus.music.requests.QueueView
 import org.medianexus.music.requests.ServerBatch
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
@@ -56,19 +54,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, qualifiers = "w320dp-h640dp-mdpi")
 class RequestsQueueUiTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private val made = mutableListOf<ActivityController<ComponentActivity>>()
-
-    /** Compose passes a change on from the main thread, and asks for that again only once it has been done.
-     *  Robolectric throws the main thread's waiting work away after each test: an earlier test of this process
-     *  (of any class) that ended just after a change left Compose waiting for good, and nothing changed here
-     *  was ever drawn (P99). What was left is done first. */
-    @Before
-    fun nothingLeftWaitingInCompose() {
-        val main = AndroidUiDispatcher.Main[ContinuationInterceptor]!!
-        val left = AndroidUiDispatcher::class.java.getDeclaredField("dispatchCallback").apply { isAccessible = true }.get(main)
-        (left as Runnable).run()
-        (left as Choreographer.FrameCallback).doFrame(System.nanoTime())
-    }
 
     @After
     fun end() {
@@ -137,6 +124,7 @@ class RequestsQueueUiTest {
 
         val offline = renderNodes { BatchActionBlock(enabled = false, onOpen = {}) }
         val offlineTexts = textsOf(offline)
+        assertTrue("the button is drawn: $offlineTexts", "Request a batch…" in offlineTexts)
         assertFalse("No wait line when disabled for offline: $offlineTexts", gone in offlineTexts)
     }
 
@@ -145,7 +133,9 @@ class RequestsQueueUiTest {
         val msg = "Requests can't be reached right now. Nexus Music will retry."
         val shown = textsOf(renderNodes { RequestsQueueBlocks(QueueView(error = msg), pageError = null) })
         assertTrue("Queue error shown when unique: $shown", msg in shown)
-        val deduped = textsOf(renderNodes { RequestsQueueBlocks(QueueView(error = msg), pageError = msg) })
+        val queue = QueueView(error = msg, inProgress = listOf(QueueRow(1, "List of albums", "Queued · 3 to add")))
+        val deduped = textsOf(renderNodes { RequestsQueueBlocks(queue, pageError = msg) })
+        assertTrue("the queue is drawn: $deduped", "Queued · 3 to add" in deduped)
         assertFalse("Queue error suppressed when matching pageError: $deduped", msg in deduped)
     }
 

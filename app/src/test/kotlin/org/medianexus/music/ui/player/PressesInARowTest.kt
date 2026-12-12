@@ -29,12 +29,14 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.R
 import org.medianexus.music.graph
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.link.LocalHostLink
 import org.medianexus.music.ui.link.oneHost
 import org.medianexus.music.ui.shell.LocalUi
@@ -62,6 +64,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class PressesInARowTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private class Paint {
         @Volatile var shown = """{"playing": true, "waiting": false, "words": ""}"""
         val presses = LinkedBlockingQueue<JsonObject>()

@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.library.CopyStamp
@@ -27,6 +28,7 @@ import org.medianexus.music.library.ListView
 import org.medianexus.music.library.LibrarySnapshot
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.SongTable
+import org.medianexus.music.ui.ComposeAwake
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
@@ -43,6 +45,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class SongsGrowTest {
+    @get:Rule val composeAwake = ComposeAwake()
     /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
      *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
      *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every

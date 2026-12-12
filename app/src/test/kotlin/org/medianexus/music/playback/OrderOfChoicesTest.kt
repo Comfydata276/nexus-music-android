@@ -36,6 +36,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
@@ -46,6 +47,7 @@ import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.ConnectShows
 import org.medianexus.music.nexus.LinkRouting
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.link.ConnectSheet
 import org.medianexus.music.ui.link.HostDevicesSheet
 import org.medianexus.music.ui.link.LocalHostLink
@@ -88,6 +90,7 @@ import org.robolectric.shadows.ShadowDialog
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class OrderOfChoicesTest {
+    @get:Rule val composeAwake = ComposeAwake()
     @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
 
     private val app = RuntimeEnvironment.getApplication()

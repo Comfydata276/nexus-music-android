@@ -28,8 +28,10 @@ import androidx.compose.ui.unit.dp
 import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.medianexus.music.ui.ComposeAwake
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
@@ -46,6 +48,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class DragCopyTest {
+    @get:Rule val composeAwake = ComposeAwake()
     /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
      *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
      *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every
@@ -63,6 +66,8 @@ class DragCopyTest {
     private var clock = SystemClock.uptimeMillis()
     /** The copy of the playlist the page draws from (only its name matters here). */
     private var copy by mutableStateOf("drawn first")
+    /** The copy the page was last drawn from. */
+    private var page = ""
     private val drops = ArrayList<Triple<String, Int, Int>>()
 
     private fun frames(millis: Long = 50) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
@@ -85,6 +90,7 @@ class DragCopyTest {
             // What the page draws its rows from, read as it draws them (as SongListPage's
             // `editable` is).
             val drawn = copy
+            page = drawn
             // The rows as SongListPage draws them: in the order being made, the lifted one
             // following the finger.
             val shown = remember { IntArray(20) { it } }
@@ -111,6 +117,7 @@ class DragCopyTest {
         // the same: a change to them stops the drag, as SongListPage resets it).
         copy = "read meanwhile"
         frames()
+        assertEquals("the page is drawn again before the finger lifts", "read meanwhile", page)
         touch(MotionEvent.ACTION_UP, x, y + ROW, down)
         frames()
         assertEquals(listOf(Triple("drawn first", 3, 4)), drops)

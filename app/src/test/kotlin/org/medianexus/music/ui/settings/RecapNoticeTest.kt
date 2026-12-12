@@ -23,11 +23,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.nexus.JournalScope
 import org.medianexus.music.nexus.RecapStatus
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
@@ -50,6 +51,7 @@ import org.robolectric.shadows.ShadowDialog
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class RecapNoticeTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private val scope = JournalScope(JsonPrimitive("b0"), JsonPrimitive("7"), JsonPrimitive(1))
     private val other = JournalScope(JsonPrimitive("b0"), JsonPrimitive("8"), JsonPrimitive(1))
     private val notice = "What is recorded\n\nYour plays, likes and playlists.\n\nYou can say Later."
@@ -100,30 +102,6 @@ class RecapNoticeTest {
     /** Each test's activity, ended after it whatever happened (one left running, by a test that
      *  failed half-way, keeps its dialog and frame clock for the next test). */
     private val made = mutableListOf<ActivityController<ComponentActivity>>()
-
-    /**
-     * K4: safe from how the test class before this one in the same test process ended. One that
-     * ended with Compose work still queued on the main looper (StatsPeriodsTest closed its activity
-     * and stopped there) has that work dropped by Robolectric, and Compose's main dispatcher then
-     * waits for ever for the message it posted: nothing here recomposes, and all 14 tests failed
-     * ("the dialog is up"). Found so (both flags set, and nothing on the looper to clear them), the
-     * work it holds is run here, as its own frame callback would have run it. Its fields are
-     * private: if Compose renames them this says so, rather than the 14 failing for no clear reason.
-     */
-    @Before
-    fun composeMainDispatcherNotLeftWaiting() {
-        val main = androidx.compose.ui.platform.AndroidUiDispatcher.Main[kotlin.coroutines.ContinuationInterceptor]!!
-        fun field(name: String) = try {
-            main.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(main)
-        } catch (e: ReflectiveOperationException) {
-            throw AssertionError("Compose's AndroidUiDispatcher has changed (no $name): see RecapNoticeTest.composeMainDispatcherNotLeftWaiting", e)
-        }
-        fun waiting() = field("scheduledTrampolineDispatch") == true || field("scheduledFrameDispatch") == true
-        if (!waiting() || !shadowOf(Looper.getMainLooper()).isIdle) return
-        (field("dispatchCallback") as android.view.Choreographer.FrameCallback).doFrame(System.nanoTime())
-        shadowOf(Looper.getMainLooper()).idle()
-        assertFalse("Compose's main dispatcher is free again", waiting())
-    }
 
     @After
     fun end() {

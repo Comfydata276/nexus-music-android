@@ -26,12 +26,14 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.R
 import org.medianexus.music.graph
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.link.LocalHostLink
 import org.medianexus.music.ui.link.oneHost
 import org.medianexus.music.ui.shell.LocalUi
@@ -69,6 +71,7 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE) // (real text widths)
 @Config(application = App::class, qualifiers = "w360dp-h640dp-xhdpi")
 class FollowedPressLayoutTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private class State(val name: String, val snapshot: JsonObject)
 
     private fun states(): List<State> {

@@ -69,6 +69,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.AccountGraph
@@ -96,6 +97,7 @@ import org.medianexus.music.net.Subsonic
 import org.medianexus.music.store.Account
 import org.medianexus.music.store.AccountDirs
 import org.medianexus.music.store.Settings
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.downloads.DownloadMarks
 import org.medianexus.music.ui.parts.CoverArt
 import org.medianexus.music.ui.requests.OutsideSearch
@@ -116,6 +118,7 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @OptIn(DelicateCoilApi::class)
 class SearchPageTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private val app get() = RuntimeEnvironment.getApplication() as App
     private val oldSong = Song(id = "a", title = "WWWWWWWWWWWW")
     private val newSong = Song(id = "b", title = "B")

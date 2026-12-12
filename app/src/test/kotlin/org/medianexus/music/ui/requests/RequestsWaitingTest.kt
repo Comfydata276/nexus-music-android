@@ -16,11 +16,13 @@ import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.AppSession
 import org.medianexus.music.requests.RequestsWords
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
@@ -38,6 +40,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class RequestsWaitingTest {
+    @get:Rule val composeAwake = ComposeAwake()
     /** Each test's activity ended after it, whatever happened, and what that leaves Compose to do
      *  run (K4). Compose work still queued on the main looper when a test ends is dropped by
      *  Robolectric, and Compose's main dispatcher then waits for ever: nothing recomposes for every

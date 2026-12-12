@@ -25,12 +25,14 @@ import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assume.assumeFalse
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.R
 import org.medianexus.music.graph
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.link.LocalHostLink
 import org.medianexus.music.ui.link.oneHost
 import org.medianexus.music.ui.shell.LocalUi
@@ -57,6 +59,7 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE) // (real text widths)
 @Config(application = App::class, qualifiers = "w360dp-h640dp-xhdpi")
 class WaitingCueLayoutTest {
+    @get:Rule val composeAwake = ComposeAwake()
     private val long = "Playback stalled on Den while the song was starting, so it is waiting for more of it"
     private val short = "Buffering…"
     private val cue = "Waiting for the device…"
