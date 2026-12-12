@@ -161,8 +161,7 @@ fun RequestsPage() {
                         val pageError = state.why ?: waiting?.empty?.takeIf { it.isNotEmpty() }
                         item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
                     }
-                    val notice = batchNotice(here.connected, batchWords, ownBatch)
-                    if (!notice.isNullOrEmpty()) item(key = "batch-notice") { Warning(notice) }
+                    item(key = "batch-notice") { BatchNotices(here.connected, batchWords, ownBatch) }
                     itemsIndexed(ownBatch?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line -> BatchLine(line) }
                     for (list in ownBatch?.ended.orEmpty()) {
                         item(key = "ended/${list.job}") { Warning(list.notice) }
@@ -426,6 +425,13 @@ private fun QueueRowItem(row: org.medianexus.music.requests.QueueRow) {
     }
 internal fun batchNotice(connected: Boolean, words: Pair<String, Pair<Any?, String?>>?, own: org.medianexus.music.requests.ServerBatch.View?) =
     if (connected) words?.takeIf { it.second == (own?.job to own?.notice) }?.first ?: own?.notice else null
+
+/** What heads the block. A list that ended keeps what it ended with beside words said since (a wrong paste, P100). */
+@Composable internal fun BatchNotices(connected: Boolean, words: Pair<String, Pair<Any?, String?>>?, own: org.medianexus.music.requests.ServerBatch.View?) = Column {
+    val said = batchNotice(connected, words, own)
+    if (!said.isNullOrEmpty()) Warning(said)
+    if (connected && own?.job != null && !own.working && own.notice != said) Warning(own.notice)
+}
 
 /** One song of a batch asked for here, with how it stands. */
 @Composable

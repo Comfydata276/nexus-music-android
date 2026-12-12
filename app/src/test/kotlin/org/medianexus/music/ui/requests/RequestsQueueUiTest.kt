@@ -34,6 +34,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -313,5 +314,19 @@ class RequestsQueueUiTest {
         val afterGone = rendered(gone)
         assertTrue("Job-gone notice must show: $afterGone", gone in afterGone)
         assertFalse("Stale bad-input words must not cover job-gone notice: $afterGone", bad in afterGone)
+    }
+
+    /** P100: a wrong paste while a list that ended stands in the block: its words come beside what the list
+     *  ended with, never in its place (the row under "Didn't go through" is hidden meanwhile, P99). While a
+     *  list is worked through, they stand in for the working line, as before. */
+    @Test
+    fun p100AWrongPasteLeavesTheReasonAListFailedOnTheScreen() {
+        val scope = AppScope(buildJsonObject { put("generation", 1); put("account", 1); put("session", 10); put("restore", 1); put("life", 1) })
+        val bad = "Enter each song on its own line as Artist | Album | Song."
+        val why = "The server couldn\u2019t process this request. Ask the Nexus server admin to check Requests."
+        fun shown(own: ServerBatch.View) = textsOf(renderNodes(fontScale = 2f) { BatchNotices(connected = true, words = bad to (own.job to own.notice), own = own) })
+        assertEquals(listOf(bad, why), shown(ServerBatch.View(scope, why, working = false, job = JsonPrimitive(1))))
+        assertEquals(listOf(bad), shown(ServerBatch.View(scope, "Your Nexus server is working through this batch.", working = true, job = JsonPrimitive(1))))
+        assertEquals("nothing of a list", listOf(bad), shown(ServerBatch.View(scope, "The Nexus server no longer has that request.", job = null)))
     }
 }
