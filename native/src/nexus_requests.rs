@@ -98,13 +98,14 @@ enum In {
     Words,
     Retired { asked: Option<String>, batch: Option<String> },
     /// `note`: what this phone keeps of the line beside `kept` (C83; ServerBatch.kt's `notes`).
-    BatchStep { kept: Option<AppBatchResolution>, #[serde(default)] note: Option<AppBatchNote> },
+    /// `down`: a look-up of this pass found MusicBrainz down (C83b), so no other is started in it.
+    BatchStep { kept: Option<AppBatchResolution>, #[serde(default)] note: Option<AppBatchNote>, #[serde(default)] down: bool },
     BatchBegin { scope: FeatureScope, operation: u64, request: u64, singles: bool, lines: Vec<BatchLine> },
     /// `kept`: this phone's saved look-ups by line (ServerBatch.kt's `resolutions`; keys as text, as JSON has them).
     BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution>,
         #[serde(default)] notes: BTreeMap<String, AppBatchNote>, #[serde(default)] live: bool },
     BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId>, #[serde(default)] note: Option<AppBatchNote> },
-    BatchLookup { operation: u64, line: BatchLine, singles: bool },
+    BatchLookup { operation: u64, line: BatchLine, singles: bool, #[serde(default)] note: Option<AppBatchNote> },
     BatchQueue { scope: FeatureScope, operation: u64 },
     Queue { scope: FeatureScope, operation: u64 },
     /// The rows again, the list this phone's own batch block shows left out (C79). No server call.
@@ -187,6 +188,8 @@ fn run(given: In) -> Result<Value, RequestError> {
             "upgrade_title": requests::APP_UPGRADE_TITLE.replace("this PC", "this phone"),
             "cleanup_retry": requests::APP_REMOVAL_RETRY,
             "changed": Refusal::NoLongerListed.app_sentence(),
+            "batch_finished": requests::Completed::Batch.sentence(),
+            "another_finished": requests::APP_BATCH_ANOTHER_FINISHED.replace("import", "batch"),
         }),
         In::Retired { asked, batch } => {
             let mut sections = Vec::new();
@@ -209,10 +212,13 @@ fn run(given: In) -> Result<Value, RequestError> {
         }
         // C83: a look-up met again as Started (the app ended during it) is done once more, then
         // given up. The note comes back to be saved with Started before the look-up starts.
-        In::BatchStep { kept, note } => {
-            let (step, note) = requests::app_batch_next(kept.as_ref(), note.unwrap_or_default());
+        // C83b: one that would be looked up while MusicBrainz is down waits, noted as failed.
+        In::BatchStep { kept, note, down } => {
+            let was = note.unwrap_or_default();
+            let (step, mut note) = requests::app_batch_next(kept.as_ref(), was);
             let mut out = match step {
-                AppBatchStep::Lookup => json!({"step": "lookup"}),
+                AppBatchStep::Lookup if down => { note = AppBatchNote { failed: true, ..was }; json!({"step": "wait"}) }
+                AppBatchStep::Lookup => { note.failed = false; json!({"step": "lookup"}) }
                 AppBatchStep::Send { release, sends } => json!({"step": "send", "release": release, "sends": sends}),
                 AppBatchStep::Wait => json!({"step": "wait"}),
             };
@@ -267,7 +273,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             let (kept, note) = requests::app_batch_kept(answered, note.unwrap_or_default());
             json!({"kept": kept, "note": note_json(note)})
         }
-        In::BatchLookup { operation, line, singles } => {
+        In::BatchLookup { operation, line, singles, note } => {
             use nexus_core::listenbrainz::ListenBrainz;
             use crate::wire::{During, Host, Line, Whose};
             let _during = During::new(operation);
@@ -275,7 +281,7 @@ fn run(given: In) -> Result<Value, RequestError> {
                 Host::new(Whose::Operation(operation), Line::MusicBrainz),
                 ListenBrainz::new(Host::new(Whose::Operation(operation), Line::ListenBrainz)),
             );
-            json!({"release": line.resolve_on_device(&musicbrainz, singles).ok().flatten()})
+            looked_up(line.resolve_on_device(&musicbrainz, singles), note.unwrap_or_default())?
         }
         In::BatchQueue { scope, operation } => batch_queue_states(&match backend(&scope, operation).queue() {
             Ok(items) => items,
@@ -294,6 +300,18 @@ fn run(given: In) -> Result<Value, RequestError> {
 /// songs was asked for ("Request a batch…"), so the same hint in the phone's words.
 fn phone_hint(again: &str) -> String {
     again.replacen("Import the playlist again to finish the albums", "Request the batch again to finish the songs", 1)
+}
+
+/// C83b: how a look-up ended. One that failed is no answer (never "no release"): `failed`, with the
+/// line's note to keep, and `down` when MusicBrainz itself is unreachable, busy or at fault, not
+/// only this song (core gives its errors as words, so they are told apart by them). A stop is a stop.
+fn looked_up(found: Result<Option<MusicBrainzId>, String>, note: AppBatchNote) -> Result<Value, RequestError> {
+    const DOWN: [&str; 4] = ["Couldn't reach MusicBrainz.", "MusicBrainz is busy.", "MusicBrainz answered with an error (5", "MusicBrainz answered with an error (429"];
+    match found {
+        Ok(release) => Ok(json!({"release": release})),
+        Err(words) if words == nexus_core::http::STOPPED => Err(RequestError::Transport(TransportError::Stopped)),
+        Err(words) => Ok(json!({"failed": true, "down": DOWN.iter().any(|down| words.starts_with(down)), "note": note_json(AppBatchNote { failed: true, ..note })})),
+    }
 }
 
 /// A note as ServerBatch.kt keeps it: left out (null) when there is nothing in it.
@@ -393,20 +411,81 @@ mod tests {
         assert_eq!(run(given).unwrap(), json!({"step": "wait", "note": null}));
     }
 
-    /// P98 (C83): a look-up met again as Started is done once more, the note saying so given
-    /// back to be saved first; met again a second time it is given up, empty and missed.
+    /// P98 and P98b: every sentence core adds to a finished list, whatever mix of lines it ends
+    /// with, says a batch of songs requested again, never the PC's playlist import of albums.
     #[test]
     fn p98_every_hint_core_gives_reads_in_the_phones_words() {
-        use requests::AppBatchNotFound::{Missed, Unconfirmed};
-        let hints: Vec<_> = [vec![Missed], vec![Unconfirmed], vec![Missed, Unconfirmed]].into_iter()
-            .map(|lines| phone_hint(requests::app_batch_import_again(lines).unwrap())).collect();
+        use requests::AppBatchNotFound::{Failed, Missed, TooLate, Truly, Unconfirmed};
+        let hint = |lines: &[requests::AppBatchNotFound]| requests::app_batch_import_again(lines.iter().copied()).map(phone_hint);
+        let hints: Vec<_> = [&[Missed][..], &[Unconfirmed], &[Missed, Unconfirmed], &[Failed], &[TooLate], &[Failed, TooLate]].into_iter()
+            .map(|lines| hint(lines).unwrap()).collect();
         assert_eq!(hints, [
             "Request the batch again to finish the songs that were missed.",
             "Request the batch again to finish the songs whose look-up couldn't be confirmed.",
             "Request the batch again to finish the songs that were missed or couldn't be confirmed.",
+            "Request the batch again to finish the songs whose look-up failed.",
+            "Request the batch again to finish the songs that were looked up too late.",
+            "Request the batch again to finish the songs that are still missing.",
         ]);
+        for mix in 0..32u8 {
+            let lines: Vec<_> = [Truly, Missed, Unconfirmed, Failed, TooLate].into_iter().enumerate().filter(|(at, _)| mix & (1 << at) != 0).map(|(_, l)| l).collect();
+            if let Some(words) = hint(&lines) {
+                assert!(words.starts_with("Request the batch again to finish the songs "), "{words}");
+                assert!(!words.contains("mport") && !words.contains("playlist") && !words.contains("album"), "{words}");
+            }
+        }
+        let words = run(In::Words).unwrap();
+        assert_eq!(words["batch_finished"], json!("The request batch has finished."));
+        assert_eq!(words["another_finished"], json!("Another batch has finished."));
     }
 
+    /// P98b (C83b): a look-up that failed comes back as failed with its note, never as "no
+    /// release"; a stop is a stop (the line is put back). Through core's own MusicBrainz, so its
+    /// sentences are the ones told apart: unreachable or busy ends the pass's look-ups, an error
+    /// for this song alone does not.
+    #[test]
+    fn p98b_a_failed_look_up_is_never_no_release() {
+        use nexus_core::http::{Failure, Http, Request, Response};
+        use nexus_core::listenbrainz::ListenBrainz;
+        struct Says(fn() -> Result<Response, Failure>, std::sync::atomic::AtomicUsize);
+        impl Http for Says {
+            fn send(&self, _: &Request) -> Result<Response, Failure> { self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst); (self.0)() }
+            fn pause(&self, _: std::time::Duration) -> Result<(), Failure> { Ok(()) }
+        }
+        let line: BatchLine = serde_json::from_value(json!({"artist": "Wren Hollow", "album": "", "song": "Field Song"})).unwrap();
+        let note = AppBatchNote { cut_off: 1, ..Default::default() };
+        let ended = |says: fn() -> Result<Response, Failure>| {
+            let http = std::sync::Arc::new(Says(says, Default::default()));
+            let musicbrainz = nexus_core::musicbrainz::MusicBrainz::new(http.clone(), ListenBrainz::new(http.clone()));
+            (looked_up(line.resolve_on_device(&musicbrainz, true), note), http.1.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let failed = |down: bool| json!({"failed": true, "down": down, "note": {"cut_off": 1, "missed": false, "failed": true}});
+        assert_eq!(ended(|| Err(Failure::Reach("No route.".into()))).0.unwrap(), failed(true), "unreachable");
+        let (busy, asked) = ended(|| Ok(Response::new(503, Vec::new(), || Ok(String::new()))));
+        assert_eq!((busy.unwrap(), asked), (failed(true), 4), "busy, after core's own four tries");
+        assert_eq!(ended(|| Ok(Response::new(500, Vec::new(), || Ok(String::new())))).0.unwrap(), failed(true), "its own fault");
+        assert_eq!(ended(|| Ok(Response::new(400, Vec::new(), || Ok(String::new())))).0.unwrap(), failed(false), "this song only");
+        assert_eq!(ended(|| Ok(Response::new(200, Vec::new(), || Ok("not an answer".into())))).0.unwrap(), failed(false), "this answer only");
+        assert_eq!(ended(|| Err(Failure::Stopped)).0, Err(RequestError::Transport(TransportError::Stopped)), "left: put back, not failed");
+        assert_eq!(ended(|| Ok(Response::new(200, Vec::new(), || Ok(r#"{"recordings":[]}"#.into())))).0.unwrap(), json!({"release": null}), "answered: truly none");
+    }
+
+    /// P98b (C83b): while MusicBrainz is down the list's other lines are noted as failed without
+    /// being looked up, what was kept of them left as it was; an answer already found still goes
+    /// out. The next look-up starts with the note cleared, so only the last one counts.
+    #[test]
+    fn p98b_the_lines_that_wait_out_an_outage_are_noted_failed_and_not_looked_up() {
+        let step = |kept: Value, note: Value, down: bool| run(serde_json::from_value(json!({"step": "batch_step", "kept": kept, "note": note, "down": down})).unwrap()).unwrap();
+        let failed = json!({"cut_off": 0, "missed": false, "failed": true});
+        assert_eq!(step(Value::Null, Value::Null, true), json!({"step": "wait", "note": failed}));
+        assert_eq!(step(json!("Started"), Value::Null, true), json!({"step": "wait", "note": failed}), "not a cut-off: no look-up began");
+        assert_eq!(step(json!({"Ready": {"release": null, "sends": 1}}), Value::Null, true)["step"], json!("send"));
+        assert_eq!(step(json!("Accepted"), Value::Null, true), json!({"step": "wait", "note": null}));
+        assert_eq!(step(Value::Null, failed.clone(), false), json!({"step": "lookup", "note": null}));
+    }
+
+    /// P98 (C83): a look-up met again as Started is done once more, the note saying so given
+    /// back to be saved first; met again a second time it is given up, empty and missed.
     #[test]
     fn p98_a_cut_off_look_up_is_done_once_more_then_given_up() {
         let step = |kept: Value, note: Value| run(serde_json::from_value(json!({"step": "batch_step", "kept": kept, "note": note})).unwrap()).unwrap();
@@ -674,7 +753,7 @@ mod tests {
         TEST_POST.with(|slot| *slot.borrow_mut() = Some(Box::new(move |_, raw| Ok(match requests::read_call(raw).unwrap().call {
             Call::After { .. } => reply(Answer::Done { result: Completed::Batch }),
             Call::BatchLines { .. } => reply(Answer::BatchLines {
-                lines: (0..6).map(|index| BatchLineView { index, placed: false, progress: BatchLineProgress::NotFound }).collect(), next: None }),
+                lines: (0..8).map(|index| BatchLineView { index, placed: false, progress: BatchLineProgress::NotFound }).collect(), next: None }),
             Call::ResolveBatchLine { index: 0, .. } => return Ok(TransportReply { status: 200, body: requests::write_reply(&Reply::Done {
                 result: Answer::Refused { reason: Refusal::NotAllowed },
                 receipt: Receipt { stamp: Stamp { backend: backend_id, restore: 1, account: AccountId::new(7).unwrap(), life: 1, change: 1,
@@ -683,8 +762,8 @@ mod tests {
         }))));
         let job = JobId(std::num::NonZeroU64::new(7).unwrap());
         let progress = run(serde_json::from_value(json!({"step": "batch_progress", "scope": scope(), "operation": 1, "job": job,
-            "kept": {"1": "Started", "2": "Accepted", "3": {"Ready": {"release": null, "sends": 2}}, "4": "Accepted", "5": "Late"},
-            "notes": {"1": {"cut_off": 1}, "4": {"cut_off": 0, "missed": true}}})).unwrap()).unwrap();
+            "kept": {"1": "Started", "2": "Accepted", "3": {"Ready": {"release": null, "sends": 2}}, "4": "Accepted", "5": "Late", "7": "Accepted"},
+            "notes": {"1": {"cut_off": 1}, "4": {"cut_off": 0, "missed": true}, "6": {"failed": true}, "7": {"late": true}}})).unwrap()).unwrap();
         let words: Vec<_> = progress["rows"].as_array().unwrap().iter().map(|r| r["detail"].as_str().unwrap().to_owned()).collect();
         assert_eq!(words, [
             "Missed while this phone was away", // never looked up here
@@ -693,8 +772,10 @@ mod tests {
             "Look-up couldn't be confirmed",     // sent, never confirmed
             "Missed while this phone was away", // given up, or refused as late (kept Accepted + missed)
             "Missed while this phone was away", // a bare Late, as 0.9.15 kept it
+            "Look-up failed",                    // P98b: its look-ups failed to the end
+            "Looked up too late",                // P98b: refused as late with the page open all along
         ]);
-        assert_eq!(progress["notice"], json!("The request batch has finished.\nRequest the batch again to finish the songs that were missed or couldn't be confirmed."));
+        assert_eq!(progress["notice"], json!("The request batch has finished.\nRequest the batch again to finish the songs that are still missing."));
         let late = run(serde_json::from_value(json!({"step": "batch_resolve", "scope": scope(), "operation": 1, "job": job, "index": 0,
             "release": null, "note": {"cut_off": 1}})).unwrap()).unwrap();
         assert_eq!(late, json!({"kept": "Accepted", "note": {"cut_off": 1, "missed": true}}));

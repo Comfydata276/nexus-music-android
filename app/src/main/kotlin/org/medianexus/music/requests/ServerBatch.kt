@@ -113,6 +113,8 @@ internal class ServerBatch(
     val state: StateFlow<View> = shown
     private val turn = Mutex(); private val inbox = ArrayDeque<QueuedSubmit>(); private var inboxSeq = 0L; private val wake = Channel<Unit>(Channel.CONFLATED)
     private val fileLock = Any()
+    /** The order this run's look-ups failed in, by list and line (see [Pass.attend]). */
+    private val failedAt = HashMap<Pair<String, Int>, Int>(); private var failures = 0
 
     fun submit(target: QueueTarget, songs: String, singles: Boolean): String? {
         val lines = try { readLines(songs) } catch (e: BatchFailure) { return e.words }
@@ -286,12 +288,21 @@ internal class ServerBatch(
             if (list[idx].legacy) { list[idx] = list[idx].copy(legacy = false); writeList(list) }
             propose(rank, View(scope, snapshot.notice, rows, working = true, job = job))
             if (flushNow && target.active() && !stopped) bestView?.let { shown.value = it.copy(pending = true) }
-            for (row in snapshot.rows.filter(Progress::needsResolution)) {
-                drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
+            // C83b: once a look-up finds MusicBrainz `down`, this list's others wait for a later pass, noted
+            // as failed (all in one write). A line that failed goes behind the others, longest ago first, so
+            // one song MusicBrainz always fails on can't hold up the rest.
+            var down = false; var noted = false
+            for (row in snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 }) {
+                if (!down) drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
-                try { resolve(target, list[curIdx], job, row.index) { updated -> list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list) } } }
+                try {
+                    down = resolve(target, list[curIdx], job, row.index, down) { updated, now ->
+                        list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; if (now) writeList(list) else noted = true }
+                    }
+                }
                 catch (e: BatchFailure) { if (e.unconfirmed) { unreachable = true; return }; handleErr(list, job, e); if (stopped || unreachable || list.none { it.job == job }) return }
             }
+            if (noted) writeList(list)
         }
     }
 
@@ -336,16 +347,20 @@ internal class ServerBatch(
         return lines
     }
 
-    private suspend fun resolve(endpoint: QueueTarget, saved: Saved, job: JsonPrimitive, index: Int, save: (Saved) -> Unit): Saved {
+    /** One line the server waits for. `down`: whether MusicBrainz is (C83b), as found earlier in this
+     *  pass; gives back whether it still is or was now found so. `save(list, now)`: on disk now, or with
+     *  the pass's next write. */
+    private suspend fun resolve(endpoint: QueueTarget, saved: Saved, job: JsonPrimitive, index: Int, down: Boolean, save: (Saved, Boolean) -> Unit): Boolean {
         val original = saved.resolutions[index]; val originalNote = saved.notes[index]
         val next = Core.nexusRequestStep(buildJsonObject {
             put("step", "batch_step")
             put("kept", original ?: JsonNull)
             put("note", originalNote ?: JsonNull)
+            put("down", down)
         })
         fun <K> Map<K, JsonElement>.with(key: K, value: JsonElement?) = if (value == null || value is JsonNull) this - key else this + (key to value)
         fun retaining(state: JsonElement?, note: JsonElement?) =
-            saved.copy(resolutions = saved.resolutions.with(index, state), notes = saved.notes.with(index, note)).also(save)
+            save(saved.copy(resolutions = saved.resolutions.with(index, state), notes = saved.notes.with(index, note)), true)
         val note = next["note"]
         val release: JsonElement
         val sends: Int
@@ -358,23 +373,34 @@ internal class ServerBatch(
                     ask(endpoint, "batch_lookup") {
                         put("line", Json.encodeToJsonElement(line))
                         put("singles", saved.singles)
+                        put("note", note ?: JsonNull)
                     }
                 } catch (e: Exception) {
                     // Stopped by leaving the page, Now Playing over it, Home or the screen locking (or
                     // not begun): nothing was sent, so the line goes back exactly as it was, and the next
-                    // visit starts it afresh without spending the one retry. Only the app ending (or the
-                    // look-up itself failing) leaves it Started: that is a cut-off.
+                    // visit starts it afresh without spending the one retry. Only the app ending leaves
+                    // it Started: that is a cut-off.
                     if (e is CancellationException || e is BatchFailure) retaining(original, originalNote)
                     throw e
+                }
+                // C83b: it failed. No answer, and no cut-off: looked up again on a later pass, at core's
+                // pace, until it is answered or the server stops waiting for the line.
+                if ((lookup["failed"] as? JsonPrimitive)?.booleanOrNull == true) {
+                    failedAt[job.content to index] = ++failures
+                    retaining(null, lookup["note"])
+                    return (lookup["down"] as? JsonPrimitive)?.booleanOrNull == true
                 }
                 release = lookup["release"] ?: JsonNull
                 sends = 1
             }
             "send" -> {
                 release = next["release"] ?: JsonNull
-                sends = (next["sends"] as? JsonPrimitive)?.intOrNull ?: return saved
+                sends = (next["sends"] as? JsonPrimitive)?.intOrNull ?: return down
             }
-            else -> return saved
+            else -> {
+                if (note is JsonObject && note != originalNote) save(saved.copy(notes = saved.notes + (index to note)), false)
+                return down
+            }
         }
         retaining(buildJsonObject {
             put("Ready", buildJsonObject { put("release", release); put("sends", sends) })
@@ -386,7 +412,8 @@ internal class ServerBatch(
             put("note", note ?: JsonNull)
         }
         // Taken, or refused because the line had already closed: kept as core says (never sent again).
-        return retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
+        retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
+        return down
     }
 
     private suspend fun ask(endpoint: QueueTarget, step: String, fields: JsonObjectBuilder.() -> Unit): JsonObject {

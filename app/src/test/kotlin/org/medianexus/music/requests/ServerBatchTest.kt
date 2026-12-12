@@ -1049,4 +1049,148 @@ class ServerBatchTest {
             dir.deleteRecursively()
         }
     }
+
+    /**
+     * P98b: a server that wants [songs] lines of list 1 looked up, each until it is answered.
+     * [seen] is what it saw, in order: "pass" (the lines read), "look 0", "send 0". [lookup] answers
+     * a line's nth look-up (n from 1), [send] its nth send; a list all answered has finished.
+     */
+    private inner class P98bServer(
+        val dir: File, val songs: Int,
+        val lookup: (line: Int, n: Int) -> JsonObject = { _, _ -> released },
+        val send: (line: Int, n: Int) -> JsonObject = { _, _ -> buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) } },
+    ) {
+        val seen = CopyOnWriteArrayList<String>()
+        val released: MutableMap<Int, JsonElement> = java.util.concurrent.ConcurrentHashMap()
+        val file = File(dir, "nexus-requests-batches-1.json").also {
+            it.writeText((0 until songs).joinToString(",", """[{"request":1,"session":10,"singles":false,"lines":[""", """],"job":1}]""") {
+                n -> """{"artist":"Wren Hollow","album":"","song":"Field Song $n"}""" })
+        }
+        fun looks(line: Int? = null) = seen.count { if (line == null) it.startsWith("look") else it == "look $line" }
+        val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60, call = { _, step, fields ->
+            val arg = buildJsonObject(fields)
+            when (step) {
+                "batch_queue" -> queueJson(if (released.size < songs) mapOf(1L to "parked") else emptyMap())
+                "batch_progress" -> {
+                    seen += "pass"
+                    progressJson(released.size < songs, rows = (0 until songs).map { Triple(it, "", it !in released) })
+                }
+                "batch_lookup" -> {
+                    val line = arg.getValue("line").jsonObject.getValue("song").jsonPrimitive.content.substringAfterLast(' ').toInt()
+                    seen += "look $line"
+                    lookup(line, looks(line))
+                }
+                "batch_resolve" -> {
+                    val line = arg.getValue("index").jsonPrimitive.int
+                    seen += "send $line"
+                    send(line, seen.count { it == "send $line" }).also { released[line] = arg.getValue("release") }
+                }
+                else -> error("unexpected $step")
+            }
+        })
+        fun saved() = Json { ignoreUnknownKeys = false }.decodeFromString(kotlinx.serialization.builtins.ListSerializer(Old0915Saved.serializer()), file.readText()).single()
+    }
+
+    private fun failedLook(down: Boolean) = buildJsonObject {
+        put("failed", true); put("down", down)
+        put("note", buildJsonObject { put("cut_off", 0); put("missed", false); put("failed", true) })
+    }
+
+    /** P98b (C83b): MusicBrainz is down for a while. No line is answered "no release": one look-up a
+     *  pass, the rest only noted as failed (in the notes file, the list itself as 0.9.15 reads it),
+     *  the server not called unreachable; once it answers, every line is found, sent once. */
+    @Test
+    fun p98bAnOutageIsNoAnswerAndEveryLineIsFoundAfterIt() = runBlocking {
+        val dir = tempDir("p98b-down")
+        try {
+            val up = AtomicBoolean(false)
+            val server = P98bServer(dir, 4, lookup = { _, _ -> if (up.get()) released else failedLook(down = true) })
+            val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            waitUntil(msg = "five passes into the outage") { server.looks() >= 5 }
+            val words = server.batch.state.value.notice
+            page.cancelAndJoin()
+            assertTrue("nothing is sent: ${server.seen}", server.seen.none { it.startsWith("send") })
+            for (pass in server.seen.joinToString(",").split("pass").drop(1)) assertTrue("one look-up a pass: ${server.seen}", pass.split("look").size <= 2)
+            assertEquals("Your Nexus server is working through this batch.", words)
+            assertEquals("the list as 0.9.15 reads it, no line started", emptyMap<Int, JsonElement>(), server.saved().resolutions)
+            val notes = Json.parseToJsonElement(p98Notes(dir).readText()).jsonObject.getValue("1").jsonObject
+            assertEquals("every line noted as failed", (0..3).map(Int::toString).toSet(), notes.keys)
+            assertTrue(notes.values.all { it.jsonObject["failed"] == JsonPrimitive(true) })
+            up.set(true)
+            val again = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            waitUntil(msg = "back: the whole list found and finished") { !server.file.exists() }
+            again.cancelAndJoin()
+            assertEquals("each sent once", (0..3).map { "send $it" }, server.seen.filter { it.startsWith("send") }.sorted())
+            assertTrue("each with what was found", server.released.values.all { it == released.getValue("release") })
+            assertFalse("and no note left", p98Notes(dir).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P98b: one song MusicBrainz always fails on, even with its own fault ("5xx", so the pass's
+     *  other look-ups wait), doesn't hold up the others: it goes behind them on the next pass. */
+    @Test
+    fun p98bASongThatAlwaysFailsDoesNotHoldUpTheOthers() = runBlocking {
+        for (down in listOf(true, false)) {
+            val dir = tempDir("p98b-one")
+            try {
+                val server = P98bServer(dir, 4, lookup = { line, _ -> if (line == 0) failedLook(down) else released })
+                val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+                waitUntil(msg = "the others are sent") { server.released.size == 3 }
+                waitUntil(msg = "and it is still tried") { server.looks(0) >= 3 }
+                page.cancelAndJoin()
+                assertEquals(setOf(1, 2, 3), server.released.keys.toSet())
+                val first = server.seen.joinToString(",").split("pass").drop(1).map { it.trim(',').split(",") }
+                if (down) assertEquals("the others on the very next pass, it last", listOf("look 1", "send 1", "look 2", "send 2", "look 3", "send 3", "look 0"), first[1])
+                else assertEquals("this song only: the others in the same pass", listOf("look 0", "look 1", "send 1", "look 2", "send 2", "look 3", "send 3"), first[0])
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    /** P98b: a look-up this phone had no room for (its door was full) never went out: the line is
+     *  put back as it was, with nothing noted against it, and looked up on a later pass. */
+    @Test
+    fun p98bALookUpThePhoneHadNoRoomForIsPutBack() = runBlocking {
+        val dir = tempDir("p98b-busy")
+        try {
+            val kept = AtomicLong()
+            lateinit var server: P98bServer
+            server = P98bServer(dir, 1, lookup = { _, n ->
+                if (n == 1) throw org.medianexus.music.core.CoreHttp.Busy()
+                if (server.saved().resolutions[0] == JsonPrimitive("Started") && !p98Notes(dir).exists()) kept.incrementAndGet()
+                released
+            })
+            val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            waitUntil(msg = "looked up on a later pass and sent") { !server.file.exists() }
+            page.cancelAndJoin()
+            assertEquals("the second look-up began as a first one: not a cut-off met again", 1L, kept.get())
+            assertEquals(2, server.looks())
+            assertEquals(released.getValue("release"), server.released[0])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P98b: an answer found, whose send this phone refused before it went out, is kept and sent on
+     *  a later pass: the same answer, without another look-up. */
+    @Test
+    fun p98bAnAnswerRefusedBeforeItWentOutIsSentLaterWithoutAnotherLookUp() = runBlocking {
+        val dir = tempDir("p98b-ready")
+        try {
+            val server = P98bServer(dir, 1, send = { _, n ->
+                if (n == 1) throw org.medianexus.music.core.CoreHttp.Busy()
+                buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) }
+            })
+            val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            waitUntil(msg = "sent on a later pass") { !server.file.exists() }
+            page.cancelAndJoin()
+            assertEquals(listOf("look 0", "send 0", "send 0"), server.seen.filter { it != "pass" })
+            assertEquals(released.getValue("release"), server.released[0])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
