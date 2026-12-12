@@ -149,8 +149,9 @@ internal class FollowerService : Service() {
     private val playerGone = object : Runnable {
         override fun run() {
             if (ended || carry != 2) return
-            val own = nm.activeNotifications.any { it.id == 1001 && it.notification.flags and Notification.FLAG_FOREGROUND_SERVICE != 0 }
-            if (own) main.postDelayed(this, 10_000) else end("B2S carry: the player left the foreground")
+            // Android 17 takes a PAUSED player's foreground once its session has been quiet for 10
+            // minutes, so the card alone is the sign: while it is up, this row carries the wait.
+            if (posted(1001)) main.postDelayed(this, 10_000) else end("B2S carry: the player's card is gone")
         }
     }
 
@@ -360,7 +361,7 @@ internal class FollowerService : Service() {
         @Volatile private var life: FollowerService? = null
 
         /** SPIKE b2s: read-only, for the player's start rule: a live follow of exactly this PC. */
-        fun follows(host: String?): Boolean = life?.let { it.foreground && !it.ended && it.pc != null && it.pc == host } == true
+        fun follows(host: String?): Boolean = life?.let { it.foreground && !it.ended && it.pc != null && (it.pc == host || it.carry == 2) } == true
         /** SPIKE b2s: the remote card and its session go now (main thread), before the player's own
          *  session turns active; the follow itself (row, hold) stays until "this phone plays" ends it. */
         fun dropCard(why: String) {
