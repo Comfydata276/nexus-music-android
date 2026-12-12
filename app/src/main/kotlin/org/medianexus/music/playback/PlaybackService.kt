@@ -337,7 +337,6 @@ class PlaybackService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         graph = applicationContext.graph
-        graph.serviceForeground = foregroundProbe
         val orderName = { view: org.medianexus.music.library.ListView, custom: Boolean ->
             val own = org.medianexus.music.ui.lists.sortWord(org.medianexus.music.library.ListView.OWN, custom)
             getString(org.medianexus.music.ui.lists.orderWords(view, own))
@@ -909,9 +908,6 @@ class PlaybackService : MediaLibraryService() {
      * (Media3's `isPlaybackOngoing` is not that: in 1.11.1 it says whether the service has
      * ever been started in the foreground, and stays true after Media3 has left it.)
      */
-    /** Read by the link's turn (P71), off the main thread. */
-    private val foregroundProbe: () -> Boolean = { inForeground() }
-
     private fun inForeground(): Boolean = try {
         foreground.isIn()
     } catch (_: RuntimeException) {
@@ -1047,7 +1043,6 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         if (::graph.isInitialized) graph.nexus?.forgetSteeredPause(serviceEnding = true)
-        if (::graph.isInitialized && graph.serviceForeground === foregroundProbe) graph.serviceForeground = { false }
         linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }
         linkSide?.release()
