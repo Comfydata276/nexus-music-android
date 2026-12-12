@@ -155,8 +155,9 @@ class DownloadsTest {
     private val ahead = java.util.concurrent.ConcurrentHashMap<String, Gate>()
     private val allGates: MutableList<Gate> = Collections.synchronizedList(mutableListOf())
 
-    /** Holds the next transfer of song `id` from its start once `after` bytes have gone. */
-    private fun gate(id: String, after: Int = 200_000) = Gate(after).also { ahead[id] = it; allGates += it }
+    /** Holds the next transfer of song `id` from its start once `after` bytes have gone: part-way of
+     *  [song]'s 200,000, or nothing is held back and the song can be done before a test looks (P99). */
+    private fun gate(id: String, after: Int = 150_000) = Gate(after).also { ahead[id] = it; allGates += it }
 
     private fun openGates() = synchronized(allGates) { allGates.forEach { it.letThrough() } }
 
