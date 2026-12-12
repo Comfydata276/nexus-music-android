@@ -127,6 +127,14 @@ impl From<AppDecision> for AppRoute {
     }
 }
 
+/// `answered`: the server said how Requests stands, available or not (P99): kept for the ordinary time.
+fn asked(status: &Result<requests::Availability, RequestError>, previous: Option<AppDecision>) -> Value {
+    let found = requests::app_route(status);
+    let mut told = route(found, previous);
+    told["answered"] = json!(status.is_ok() || found != AppRoute::Unavailable);
+    told
+}
+
 fn route(status: AppRoute, previous: Option<AppDecision>) -> Value {
     let (state, words) = match status {
         AppRoute::Server => ("server", ""),
@@ -177,8 +185,7 @@ fn batch_queue_states(items: &[requests::QueuedItem]) -> Value {
 
 fn run(given: In) -> Result<Value, RequestError> {
     Ok(match given {
-        In::Status { scope, operation, previous } =>
-            route(requests::app_route(&backend(&scope, operation).status()), previous),
+        In::Status { scope, operation, previous } => asked(&backend(&scope, operation).status(), previous),
         In::StatusUnavailable { previous } => route(AppRoute::Unavailable, previous),
         In::Words => json!({
             "disabled": requests::APP_DISABLED, "checking": requests::APP_CHECKING,
@@ -527,6 +534,10 @@ mod tests {
         assert_eq!(route(outage, Some(AppDecision::Server))["state"], "unavailable");
         let disabled = requests::app_route(&Ok(Availability::Unconfigured));
         assert_eq!(route(disabled, Some(AppDecision::Server))["decision"], "disabled");
+        // P99: an answer is told from an ask that got none.
+        for kept in [Availability::Ready, Availability::Unconfigured, Availability::Unavailable] { assert_eq!(asked(&Ok(kept), None)["answered"], true); }
+        assert_eq!(asked(&Err(RequestError::Transport(TransportError::Unreachable)), Some(AppDecision::Server))["answered"], false);
+        assert_eq!(route(outage, None)["answered"], Value::Null);
     }
 
     #[test]

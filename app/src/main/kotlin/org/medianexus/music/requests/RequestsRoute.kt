@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -35,6 +36,18 @@ internal data class RequestsAccess(
     val reachable get() = observation == "server"
 }
 
+/** When Requests is asked after next (P99). An answer is kept for the ordinary `interval`. An ask that ended
+ *  without one (failed, dropped as it came, or overtaken) is made again a few seconds later, further off
+ *  each time, and from the fourth in a row on at the ordinary interval too. Times in ms. */
+internal data class Asks(val started: Long = 0, val ended: Long = 0, val lost: Int = 0, val out: Boolean = false) {
+    fun begun(now: Long) = copy(started = now, out = true)
+    fun ended(now: Long, kept: Boolean) = Asks(started, now, if (kept) 0 else lost + 1)
+    /** The work was started over: an ask still out was overtaken. */
+    fun over(now: Long) = if (out) ended(now, kept = false) else this
+    fun next(interval: Long, waits: List<Long> = LOST_WAITS): Long = waits.getOrNull(lost - 1)?.let { ended + it } ?: (started + interval)
+}
+internal val LOST_WAITS = listOf(3_000L, 6_000L, 12_000L)
+
 /** Each probe belongs to the foreground and the current Nexus session. The core interprets
  * failures against the last checked decision for that session. */
 class RequestsRouter internal constructor(
@@ -42,6 +55,7 @@ class RequestsRouter internal constructor(
     internal val interactive: () -> Boolean,
     private val requestsInterval: Long = 30_000,
     private val otherInterval: Long = 300_000,
+    private val lostWaits: List<Long> = LOST_WAITS,
 ) {
     private val refresh = MutableStateFlow(0L)
     val requestsPage = MutableStateFlow(false)
@@ -60,7 +74,7 @@ class RequestsRouter internal constructor(
 
     internal suspend fun follow(nexus: Nexus) {
         var lastScope: AppScope? = null
-        var lastProbe = 0L
+        var asks = Asks()
         var lastForced = 0L
         var uponReturn = true
         fun now() = System.nanoTime() / 1_000_000
@@ -84,33 +98,37 @@ class RequestsRouter internal constructor(
                 return@collectLatest
             }
             val interval = if (onPage) requestsInterval else otherInterval
-            if (!uponReturn && lastScope == scope && lastForced == forced) {
-                delay((lastProbe + interval - now()).coerceAtLeast(0))
-            }
+            fun wait() = (asks.next(interval, lostWaits) - now()).coerceAtLeast(1)
+            asks = if (uponReturn || lastScope != scope) Asks() else asks.over(now())
+            if (!uponReturn && lastScope == scope && lastForced == forced) delay(wait())
             val probe = FeatureEndpoint(nexus, scope) { front.value && interactive() }
-            while (probe.active()) {
+            while (true) {
                 lastScope = scope
                 lastForced = forced
-                lastProbe = now()
                 uponReturn = false
+                asks = asks.begun(now())
                 val previous = selected.value.decision
                 val reply = try {
-                    Core.nexusRequestsStatus(probe, previous)
+                    if (probe.active()) Core.nexusRequestsStatus(probe, previous) else null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     failed(previous)
                 }
-                if (!probe.active()) {
+                val here = reply != null && probe.active()
+                asks = asks.ended(now(), kept = here && reply["answered"]?.jsonPrimitive?.booleanOrNull == true)
+                // (Not usable for an instant, and nothing need say when it is again: looked at again.)
+                if (!here) {
                     usable.value = null
-                    return@collectLatest
+                    delay(wait())
+                    continue
                 }
                 val decision = reply["decision"]?.jsonPrimitive?.contentOrNull
                 val state = reply["state"]?.jsonPrimitive?.contentOrNull
                 val endpoint = if (decision == "server") selected.value.endpoint ?: endpoint(nexus, scope) else null
                 selected.value = RequestsAccess(scope, decision, state, endpoint)
                 usable.value = endpoint?.takeIf { state == "server" }
-                delay((lastProbe + interval - now()).coerceAtLeast(1))
+                delay(wait())
             }
         }
     }

@@ -1,5 +1,8 @@
 package org.medianexus.music.nexus
 
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
@@ -1356,6 +1359,97 @@ class SignInTest {
         graph.resumed.value = true
         until { probes.get().takeIf { it == parked + 1 } }
         assertEquals(current, router.forPerson(person))
+    }
+
+    /** P99: a router of its own on a signed-in session, with short waits; `answer` is told which ask it is.
+     *  `during` gets the router, the switch its screen is on by, and the times of the asks. */
+    private fun p99Asks(waits: List<Long> = listOf(150L, 300L, 450L), interval: Long = 60_000L,
+        answer: (Int, AtomicBoolean) -> mockwebserver3.MockResponse, during: suspend (org.medianexus.music.requests.RequestsRouter, MutableStateFlow<Boolean>, List<Long>) -> Unit) {
+        val graph = plainGraph()
+        standIn.signIn(app)
+        val nexus = graph.nexus!!
+        until { nexus.appSession.value?.takeIf { it.verified } }
+        val asks = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val awake = AtomicBoolean(true)
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/requests") {
+                asks += System.nanoTime() / 1_000_000
+                answer(asks.size, awake)
+            } else standIn.there(request)
+        }
+        val front = MutableStateFlow(true)
+        val router = org.medianexus.music.requests.RequestsRouter(front, awake::get, interval, interval, waits)
+        runBlocking {
+            val following = launch(Dispatchers.Default) { router.follow(nexus) }
+            // (The phone's clock stands still in a test; core checks the server a second after a failed call.)
+            val clock = launch { while (true) { kotlinx.coroutines.delay(20); org.robolectric.shadows.ShadowSystemClock.advanceBy(20, TimeUnit.MILLISECONDS) } }
+            try { during(router, front, asks) } finally { clock.cancelAndJoin(); following.cancelAndJoin() }
+        }
+    }
+    private fun p99Cut() = mockwebserver3.MockResponse.Builder().onRequestStart(mockwebserver3.SocketEffect.ShutdownConnection).build()
+
+    @Test
+    fun p99AFailedFirstAskIsMadeAgainSoon() = p99Asks(answer = { n, _ -> if (n == 1) p99Cut() else standIn.feature("requests_ready") }) { router, _, asks ->
+        withTimeout(5_000) { router.access.first { it.reachable } }
+        assertEquals(2, asks.size)
+        assertTrue("not at once: ${asks[1] - asks[0]} ms", asks[1] - asks[0] >= 150)
+        kotlinx.coroutines.delay(700)
+        assertEquals("an answer is kept for the ordinary time", 2, asks.size)
+    }
+
+    /** The session (here the screen) is not usable for an instant as the answer comes, and nothing says so after. */
+    @Test
+    fun p99AnAnswerDroppedAsItCameIsAskedForAgainSoon() = p99Asks(answer = { n, awake ->
+        if (n == 1) { awake.set(false); kotlin.concurrent.thread { Thread.sleep(100); awake.set(true) } }
+        standIn.feature("requests_ready")
+    }) { router, _, asks ->
+        withTimeout(5_000) { router.access.first { it.reachable } }
+        assertEquals(2, asks.size)
+        assertTrue("not at once: ${asks[1] - asks[0]} ms", asks[1] - asks[0] >= 150)
+    }
+
+    /** The Requests page opened while the first ask is out: it is given up, and made again soon. */
+    @Test
+    fun p99AnAskOvertakenIsMadeAgainSoon() {
+        val out = CountDownLatch(1); val go = CountDownLatch(1)
+        p99Asks(answer = { n, _ -> if (n == 1) { out.countDown(); go.await(10, TimeUnit.SECONDS) }; standIn.feature("requests_ready") }) { router, _, asks ->
+            assertTrue(withContext(Dispatchers.IO) { out.await(10, TimeUnit.SECONDS) })
+            router.requestsPage.value = true
+            try { withTimeout(5_000) { router.access.first { it.reachable } } } finally { go.countDown() }
+            assertEquals(2, asks.size)
+            assertTrue("not at once: ${asks[1] - asks[0]} ms", asks[1] - asks[0] >= 150)
+        }
+    }
+
+    /** (Waits over a second: core itself leaves a second between its checks of a server that failed a call.) */
+    @Test
+    fun p99AsksThatKeepFailingGoFurtherApartAndThenToTheOrdinaryRhythm() = p99Asks(listOf(1_200, 1_700, 2_200), interval = 6_000, answer = { _, _ -> p99Cut() }) { _, _, asks ->
+        withTimeout(40_000) { while (asks.size < 5) kotlinx.coroutines.delay(10) }
+        val gaps = asks.zipWithNext { a, b -> b - a }
+        // (Timed at the server: on a busy machine one ask takes longer to get there than the next. AsksTest has the exact times.)
+        listOf(1_200, 1_700, 2_200, 6_000).zip(gaps) { least, gap -> assertTrue("$gaps", gap >= least - 400) }
+        assertTrue("sooner than the ordinary rhythm: $gaps", gaps.take(3).all { it < 5_500 })
+    }
+
+    /** "Not available" is an answer, whether Requests is switched off or the server can't reach Lidarr. */
+    @Test
+    fun p99AnAnswerOfNotAvailableIsKeptForTheOrdinaryTime() {
+        for (kind in listOf("requests_away", "requests_unconfigured")) p99Asks(answer = { _, _ -> standIn.feature(kind) }) { router, _, asks ->
+            withTimeout(5_000) { router.access.first { it.observation != null } }
+            kotlinx.coroutines.delay(1_200)
+            assertEquals(kind, 1, asks.size)
+        }
+    }
+
+    @Test
+    fun p99NothingIsAskedAgainWhileTheAppIsAway() = p99Asks(answer = { n, _ -> if (n == 1) p99Cut() else standIn.feature("requests_ready") }) { router, front, asks ->
+        withTimeout(5_000) { router.access.first { it.observation == "unavailable" } }
+        front.value = false
+        kotlinx.coroutines.delay(800)
+        assertEquals(1, asks.size)
+        front.value = true
+        withTimeout(5_000) { router.access.first { it.reachable } }
+        assertEquals(2, asks.size)
     }
 
     @Test
