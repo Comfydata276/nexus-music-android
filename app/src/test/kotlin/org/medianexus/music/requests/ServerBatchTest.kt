@@ -1202,6 +1202,38 @@ class ServerBatchTest {
     }
 
     @Test
+    fun p102bRepeatedLocalRefusalSlowsDownWithoutAnOutage() = runBlocking {
+        val dir = tempDir("p102b-retry")
+        try {
+            p98File(dir)
+            val polls = AtomicInteger()
+            val calls = CopyOnWriteArrayList<Long>()
+            val batch = ServerBatch(dir, activeWaitMs = 10, errorWaitMs = 100, maxErrorWaitMs = 400,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> { polls.incrementAndGet(); queueJson(emptyMap()) }
+                        "batch_progress" -> {
+                            calls += System.nanoTime()
+                            if (calls.size <= 3) throw org.medianexus.music.core.CoreHttp.Busy()
+                            progressJson(false)
+                        }
+                        else -> error("unexpected $step")
+                    }
+                })
+            val notices = CopyOnWriteArrayList<String>()
+            val watch = launch(Dispatchers.Unconfined) { batch.state.collect { notices += it.notice } }
+            val page = launch(Dispatchers.IO) { batch.follow(FakeTarget(scope())) }
+            try {
+                waitUntil(msg = "read again once there is room") { batch.state.value.job == JsonPrimitive(1L) }
+                assertFalse(notices.contains(RequestsWords["unavailable"]))
+                assertEquals(4, polls.get())
+                val gaps = calls.zipWithNext { a, b -> (b - a) / 1_000_000L }
+                assertTrue("three local refusals should slow the repeated queue reads: $gaps", gaps.last() >= 150)
+            } finally { page.cancelAndJoin(); watch.cancelAndJoin() }
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test
     fun p102TwoLocalRefusalsStillLeaveBothSendsAndNeverShowAnOutage() = runBlocking {
         val dir = tempDir("p102-busy")
         try {

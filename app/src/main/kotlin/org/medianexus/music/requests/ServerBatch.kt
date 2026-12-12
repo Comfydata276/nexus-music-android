@@ -174,15 +174,16 @@ internal class ServerBatch(
         val batchesFile = File(dir, "nexus-requests-batches-$restore.json"); val legacyFile = File(dir, "nexus-requests-batch-$restore.json")
         turn.withLock {
             var backoff = errorWaitMs; var inErr = false; var holdFinishedUntil = 0L
+            var waitingForRoom = false
             unasked.clear()
             try {
                 while (target.active()) {
                     val pass = Pass(target, scope, session, batchesFile, legacyFile, onQueueChanged, onError, onSwitchedOff, holdFinishedUntil)
                     var readFailed = false; var hardError: String? = null; var listHasItems = false
+                    var refusedLocally = false
                     try { listHasItems = pass.run() }
                     catch (e: CancellationException) { throw e }
-                    // The local worker pool refused the operation before it began. Retry on the ordinary pass.
-                    catch (_: CoreHttp.Busy) { listHasItems = true }
+                    catch (_: CoreHttp.Busy) { refusedLocally = true; listHasItems = true }
                     catch (e: ReadFailure) { readFailed = true; hardError = e.words }
                     catch (e: BatchFailure) { if (e.switchedOff) onSwitchedOff(); hardError = e.words }
                     catch (_: IOException) { hardError = "Couldn't keep the batch on this phone." }
@@ -203,10 +204,14 @@ internal class ServerBatch(
                     if (target.active() && !pass.stopped) for (words in pass.errors) onError(words)
                     if (!target.active()) break
                     if (pass.showedTerminal && hasMore && !isErr) holdFinishedUntil = clock() + finishPauseMs
+                    // One local refusal gets the ordinary retry. Repeating the whole pass can
+                    // cost earlier reads, so back off on consecutive refusals without claiming an outage.
+                    val slowRetry = isErr || (refusedLocally && waitingForRoom)
+                    waitingForRoom = refusedLocally
                     if (!hasMore) {
                         backoff = errorWaitMs; inErr = false; holdFinishedUntil = 0L; if (stopWhenIdle) break else wake.receive()
                     } else {
-                        val waitMs = if (isErr) { inErr = true; backoff.also { backoff = (backoff * 2).coerceAtMost(maxErrorWaitMs) } }
+                        val waitMs = if (slowRetry) { inErr = isErr; backoff.also { backoff = (backoff * 2).coerceAtMost(maxErrorWaitMs) } }
                         else { backoff = errorWaitMs; inErr = false; (holdFinishedUntil - clock()).takeIf { it > 0 } ?: activeWaitMs }
                         val deadline = clock() + waitMs; val seqBefore = synchronized(inbox) { inboxSeq }
                         while (target.active()) {
