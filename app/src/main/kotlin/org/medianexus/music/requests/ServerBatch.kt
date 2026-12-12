@@ -348,7 +348,9 @@ internal class ServerBatch(
             drainInbox(list); if (stopped) return
             val idx0 = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return; val at = look()
             val answer = try {
-                ask(target, "batch_progress") { put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); put("notes", JsonObject(list[idx0].notes.mapKeys { it.key.toString() })); if (live) put("live", true) }
+                ask(target, "batch_progress") {
+                    put("waited", Json.encodeToJsonElement(list[idx0].lines.indices.filter { (job.content to it) in asked }))
+                    put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); put("notes", JsonObject(list[idx0].notes.mapKeys { it.key.toString() })); if (live) put("live", true) }
             } catch (e: BatchFailure) { handleErr(list, job, e); return }
             val snapshot = Json.decodeFromJsonElement<Snapshot>(answer)
             for (row in snapshot.rows) if (row.needsResolution) asked.putIfAbsent(job.content to row.index, clock()) else unasked[job.content to row.index] = at
@@ -478,6 +480,7 @@ internal class ServerBatch(
         fun ready(count: Int) = retaining(buildJsonObject {
             put("Ready", buildJsonObject { put("release", release); put("sends", count) })
         }, note)
+        if (!endpoint.active()) { ready(sends - 1); throw BatchFailure("", stopped = true) }
         ready(sends)
         val now = look(); val watched = (now - (unasked[job.content to index] ?: now)) / 1_000L
         val sent = try {

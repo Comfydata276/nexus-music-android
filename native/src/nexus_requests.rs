@@ -103,7 +103,7 @@ enum In {
     BatchBegin { scope: FeatureScope, operation: u64, request: u64, singles: bool, lines: Vec<BatchLine> },
     /// `kept`: this phone's saved look-ups by line (ServerBatch.kt's `resolutions`; keys as text, as JSON has them).
     BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution>,
-        #[serde(default)] notes: BTreeMap<String, AppBatchNote>, #[serde(default)] live: bool },
+        #[serde(default)] notes: BTreeMap<String, AppBatchNote>, #[serde(default)] live: bool, #[serde(default)] waited: std::collections::BTreeSet<u16> },
     BatchResolve { scope: FeatureScope, operation: u64, job: JobId, index: u16, release: Option<MusicBrainzId>, #[serde(default)] note: Option<AppBatchNote>,
         #[serde(default)] watched_secs: u64 },
     BatchLookup { operation: u64, line: BatchLine, singles: bool, #[serde(default)] note: Option<AppBatchNote> },
@@ -239,7 +239,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             let job = backend(&scope, operation).begin(request, Change::Batch { singles, lines })?;
             json!({"job": job})
         }
-        In::BatchProgress { scope, operation, job, kept, notes, live } => {
+        In::BatchProgress { scope, operation, job, kept, notes, live, waited } => {
             let client = backend(&scope, operation);
             let progress = if live { Progress::Working } else { client.after(job)? };
             let working = matches!(progress, Progress::Working);
@@ -248,7 +248,8 @@ fn run(given: In) -> Result<Value, RequestError> {
             // How a line the server ended as not found reads, from what this phone kept of it (core decides).
             let not_found = |row: &requests::BatchLineView| {
                 let at = row.index.to_string();
-                requests::app_batch_not_found(&row.progress, kept.get(&at), notes.get(&at).copied().unwrap_or_default())
+                let sent = kept.get(&at).filter(|r| !matches!(r, AppBatchResolution::Ready { sends: 0, .. }));
+                requests::app_batch_not_found(&row.progress, sent, notes.get(&at).copied().unwrap_or_default())
             };
             let mut notice: String = match progress {
                 Progress::Working => "Your Nexus server is working through this batch.".into(),
@@ -267,7 +268,11 @@ fn run(given: In) -> Result<Value, RequestError> {
                     BatchLineProgress::Found { .. } => "Release found".into(),
                     BatchLineProgress::Asked { .. } => "Asked".into(),
                     BatchLineProgress::Done { .. } => "On the list".into(),
-                    BatchLineProgress::NotFound => not_found(&row).map_or_else(|| requests::APP_BATCH_NOT_FOUND.into(), |line| line.words("phone")),
+                    BatchLineProgress::NotFound => match kept.get(&row.index.to_string()) {
+                        Some(AppBatchResolution::Ready { sends: 0, .. }) => "The answer wasn't sent".into(),
+                        state => not_found(&row).map_or_else(|| requests::APP_BATCH_NOT_FOUND.into(), |line|
+                            line.words_when_waiting("phone", matches!(state, None | Some(AppBatchResolution::Started)) && waited.contains(&row.index))),
+                    },
                     BatchLineProgress::Failed { reason, .. } => reason.app_sentence().into_owned(),
                 };
                 json!({"index": row.index, "detail": detail, "needs_resolution": working && row.progress == BatchLineProgress::NeedsResolution})
@@ -739,7 +744,7 @@ mod tests {
         });
         let call_progress = || run(In::BatchProgress {
             scope: mk_scope(), operation: 1, job: JobId(std::num::NonZeroU64::new(7).unwrap()),
-            kept: BTreeMap::new(), notes: BTreeMap::new(), live: false,
+            kept: BTreeMap::new(), notes: BTreeMap::new(), live: false, waited: Default::default(),
         });
         // Pass 1: Done + batch_lines fails -> must return Err (retried, nothing deleted).
         let first = call_progress();
@@ -810,6 +815,13 @@ mod tests {
             "Looked up too late",                // P98b: refused as late with the page open all along
         ]);
         assert_eq!(progress["notice"], json!("The request batch has finished.\nRequest the batch again to finish the songs that are still missing."));
+        let here = run(serde_json::from_value(json!({"step": "batch_progress", "scope": scope(), "operation": 1, "job": job,
+            "waited": [0,1,2,3,4,5], "kept": {"1":"Started", "2":{"Ready":{"release": null, "sends":0}},
+                "3":{"Ready":{"release": null, "sends":1}}, "4":"Accepted"}, "notes": {"5":{"failed":true}}
+        })).unwrap()).unwrap();
+        let details: Vec<_> = here["rows"].as_array().unwrap().iter().map(|r| r["detail"].as_str().unwrap()).collect();
+        assert_eq!(&details[..6], &["Look-up didn't finish in time", "Look-up didn't finish in time", "The answer wasn't sent",
+            "Look-up couldn't be confirmed", "Couldn't find a release", "Look-up failed"]);
         let late = run(serde_json::from_value(json!({"step": "batch_resolve", "scope": scope(), "operation": 1, "job": job, "index": 0,
             "release": null, "note": {"cut_off": 1}})).unwrap()).unwrap();
         assert_eq!(late, json!({"kept": "Accepted", "note": {"cut_off": 1, "missed": true}}));

@@ -518,6 +518,28 @@ class RequestsQueueTest {
     }
 
     @Test
+    fun p102NoRoomRetriesTheReadWithoutShowingAnOutage() = runTest {
+        val a = scope(1)
+        var reads = 0
+        val queue = RequestsQueue(
+            person = checkNotNull(a.person), scope = backgroundScope,
+            liveTarget = MutableStateFlow<QueueTarget?>(FakeTarget(a)), currentScope = MutableStateFlow<AppScope?>(a),
+            front = MutableStateFlow(true), interactive = { true }, requestsPage = MutableStateFlow(true), ownWork = MutableStateFlow(false),
+            read = {
+                if (++reads == 1) throw org.medianexus.music.core.CoreHttp.Busy()
+                QueueReply.Got(emptyList(), emptyList(), "Requests")
+            },
+            onRecovered = { error("never down") },
+        )
+        runCurrent()
+        assertEquals(1, reads)
+        assertNull(queue.state.value.error)
+        advanceTimeBy(11_000)
+        runCurrent()
+        assertEquals(2, reads)
+    }
+
+    @Test
     fun readErrorRetriesEveryTenSecondsWhileInFrontThenRecoversAndStops() = runTest {
         val a = scope(1)
         val target = MutableStateFlow<QueueTarget?>(FakeTarget(a))

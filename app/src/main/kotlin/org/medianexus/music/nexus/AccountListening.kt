@@ -249,7 +249,7 @@ internal class AccountListening(
                 is FeatureResult.Done -> done(answer.life)
                 FeatureResult.NotYet -> kind("not_yet")
                 FeatureResult.Unsure -> kind("unsure")
-                FeatureResult.Unreachable -> kind("unreachable")
+                FeatureResult.Unreachable, FeatureResult.NoRoom -> kind("unreachable")
                 FeatureResult.Invalid, FeatureResult.NotAvailable -> notDone(INVALID)
                 FeatureResult.Stopped, FeatureResult.HelloPending -> notDone(STOPPED)
             }
@@ -304,7 +304,7 @@ internal class AccountListening(
             FeatureResult.Invalid, FeatureResult.NotAvailable, FeatureResult.Unsure, FeatureResult.NotYet, is FeatureResult.Done ->
                 throw ListeningFailure(invalid)
             FeatureResult.Stopped, FeatureResult.HelloPending -> throw ListeningFailure(STOPPED)
-            FeatureResult.Unreachable -> throw ListeningFailure(StatsWords["unreachable"], unreachable = unreachableNotDeleted)
+            FeatureResult.Unreachable, FeatureResult.NoRoom -> throw ListeningFailure(StatsWords["unreachable"], unreachable = unreachableNotDeleted)
         }
     }
 

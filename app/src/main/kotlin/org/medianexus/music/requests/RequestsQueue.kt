@@ -162,6 +162,7 @@ internal class RequestsQueue(
                 val triggers = combine(requestsPage, workActive, manualRefresh, ::Trigger).distinctUntilChanged()
                 var onPage = requestsPage.value
                 var seenRefresh = manualRefresh.value
+                var refusedLocally = false
                 var readNow = true
                 while (true) {
                     if (readNow) {
@@ -169,7 +170,9 @@ internal class RequestsQueue(
                         if (!front.value || !interactive() || target.scope.person != person || !target.active()) return@collectLatest
                         seenRefresh = manualRefresh.value
                         onPage = requestsPage.value
+                        refusedLocally = false
                         val reply = try { read(target) }
+                            catch (_: org.medianexus.music.core.CoreHttp.Busy) { refusedLocally = true; QueueReply.Stopped }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (_: Exception) { QueueReply.Failed(RequestsWords["unavailable"]) }
                         val desired = currentScope.value?.takeIf { it.person == person }
@@ -182,7 +185,7 @@ internal class RequestsQueue(
                     val cur = Trigger(requestsPage.value, workActive.value, manualRefresh.value)
                     if (cur.refresh != seenRefresh || (cur.onPage && !onPage)) { readNow = true; continue }
                     onPage = cur.onPage
-                    val delayMs = queuePollDelayMillis(front.value, interactive(), liveTarget.value?.active() == true, onPage, shown.value.hasLive, cur.working, shown.value.hasError)
+                    val delayMs = queuePollDelayMillis(front.value, interactive(), liveTarget.value?.active() == true, onPage, shown.value.hasLive, cur.working, shown.value.hasError || refusedLocally)
                     val next = if (delayMs == null) triggers.first { it != cur } else withTimeoutOrNull(delayMs) { triggers.first { it != cur } }
                     readNow = next == null || next.refresh != seenRefresh || (next.onPage && !onPage)
                     if (!readNow && next != null) onPage = next.onPage

@@ -495,7 +495,9 @@ object Core {
             put("scope", endpoint.scope.wire)
             put("operation", operation)
             fields()
-        })
+        }).also {
+            if ((step == "queue" || step.startsWith("batch_")) && CoreHttp.noRoom(operation)) throw CoreHttp.Busy()
+        }
     }
 
     internal fun nexusRequestStep(input: JsonObject): JsonObject =

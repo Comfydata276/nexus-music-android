@@ -536,6 +536,7 @@ internal object CoreHttp {
         /** The library has said this is to be seen through, and it had not been stopped. */
         private var seenThrough = false
 
+        @Volatile var noRoom = false
         @Volatile var nexus: Pair<FeatureEndpoint, Job>? = null
             private set
 
@@ -826,6 +827,8 @@ internal object CoreHttp {
         held.doing?.leave(held.call)
     }
 
+    internal fun noRoom(operation: Long) = doings[operation]?.noRoom == true
+
     internal fun useNexus(operation: Long, endpoint: FeatureEndpoint) {
         doings[operation]?.useNexus(endpoint)
     }
@@ -850,6 +853,7 @@ internal object CoreHttp {
                     byteArrayOf(FINE, (result.status shr 8).toByte(), result.status.toByte()) + result.body.encodeToByteArray()
                 }
                 FeatureResult.Stopped, FeatureResult.HelloPending -> stopped
+                FeatureResult.NoRoom -> { doing.noRoom = true; failed(NOT_MADE) }
                 FeatureResult.Invalid, FeatureResult.Unreachable, FeatureResult.NotAvailable,
                 FeatureResult.Unsure, FeatureResult.NotYet, is FeatureResult.Done -> failed(NOT_MADE)
             }

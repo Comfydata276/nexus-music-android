@@ -81,6 +81,7 @@ internal sealed interface FeatureResult {
     data object Stopped : FeatureResult
     data object Invalid : FeatureResult
     data object Unreachable : FeatureResult
+    data object NoRoom : FeatureResult
     data object HelloPending : FeatureResult
     data object NotAvailable : FeatureResult
     /** C61: a deed that changes data for good (a delete) was written, its answer could not be
@@ -97,6 +98,7 @@ internal sealed interface FeatureResult {
         fun fromCore(result: String, staged: Checked?): FeatureResult = when (result) {
             "checked" -> staged ?: Invalid
             "unreachable" -> Unreachable
+            "no_room" -> NoRoom
             "invalid" -> Invalid
             "hello_pending" -> HelloPending
             "not_available" -> NotAvailable

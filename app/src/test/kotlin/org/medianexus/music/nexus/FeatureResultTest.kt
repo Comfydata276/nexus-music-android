@@ -11,6 +11,9 @@ class FeatureResultTest {
         assertSame(FeatureResult.NotAvailable, FeatureResult.fromCore("not_available", staged))
         assertSame(FeatureResult.Stopped, FeatureResult.fromCore("stopped", staged))
         assertSame(FeatureResult.Unreachable, FeatureResult.fromCore("unreachable", staged))
+        val refused = FeatureResult.fromCore("no_room", staged)
+        org.junit.Assert.assertNotSame(FeatureResult.Stopped, refused)
+        org.junit.Assert.assertNotSame(FeatureResult.Unreachable, refused)
         assertSame(staged, FeatureResult.fromCore("checked", staged))
     }
 

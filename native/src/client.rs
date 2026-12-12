@@ -26,7 +26,7 @@ use serde_json::value::RawValue;
 
 use nexus_core::link::host::ClaimHold;
 use nexus_core::nexus::account::{Notice, RequestHead, Stamp};
-use nexus_core::nexus::client::{Client, ConnectReason, ConnectShows, LineId, RecapRow};
+use nexus_core::nexus::client::{AppResult, Client, ConnectReason, ConnectShows, LineId, RecapRow};
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
 use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
@@ -233,6 +233,17 @@ fn recap_row_shown(row: Option<RecapRow>, parsed: &mut serde_json::Value) {
     }
 }
 
+// Core keeps NoRoom as "unreachable" in JSON for old callers. Preserve the typed
+// decision on the phone before the driver takes it. Never infer it from a failed post.
+fn mark_no_room(parsed: &mut serde_json::Value, result: impl Fn(u64) -> Option<AppResult>) {
+    for item in parsed.get_mut("do").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+        let Some(call) = item.get_mut("app_result") else { continue };
+        if call["request"].as_u64().and_then(&result) == Some(AppResult::NoRoom) {
+            call["result"] = "no_room".into();
+        }
+    }
+}
+
 /// P80 (C61 L1, L2): which of the calls that core's JSON answers without a call's result this
 /// envelope is. Only the envelope's outer key is read (the rest is skipped unread, so nothing
 /// private is kept).
@@ -256,6 +267,7 @@ struct AppCallPeek {
 /// - `{"stop":{}}`: `app_results`, every result core gave and the phone has not taken; on a
 ///   stop core gives one to every call still open (written: not known; else stopped).
 fn app_results_beside(client: &Client, peek: &Peek, parsed: &mut serde_json::Value) {
+    mark_no_room(parsed, |id| client.app_call_result(id));
     if let Some(call) = &peek.app_call {
         parsed["result"] = serde_json::to_value(client.app_call_result(call.request)).unwrap_or(serde_json::Value::Null);
     }
@@ -467,6 +479,18 @@ mod connect_tests {
         let mut parsed: serde_json::Value = serde_json::from_slice(&client.call_json(text.as_bytes())).unwrap();
         app_results_beside(client, &serde_json::from_str::<Peek>(&text).unwrap_or_default(), &mut parsed);
         parsed
+    }
+
+    #[test]
+    fn only_an_unsent_call_is_marked_as_having_no_room() {
+        let mut parsed = serde_json::json!({"do": [
+            {"app_result":{"request":1,"result":AppResult::Unreachable}},
+            {"app_result":{"request":2,"result":AppResult::NoRoom}}, {"other":{}}
+        ]});
+        assert_eq!(parsed["do"][1]["app_result"]["result"], "unreachable");
+        mark_no_room(&mut parsed, |id| Some(if id == 2 { AppResult::NoRoom } else { AppResult::Unreachable }));
+        assert_eq!(parsed["do"][0]["app_result"]["result"], "unreachable");
+        assert_eq!(parsed["do"][1]["app_result"]["result"], "no_room");
     }
 
     /// P80 N1: a call core gives a result to is told with that result, and after the stop the
