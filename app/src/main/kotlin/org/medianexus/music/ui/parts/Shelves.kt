@@ -129,6 +129,12 @@ object SetAsidePage {
     fun now(message: String): Boolean = message == WRONG && checkingByItself(message, (org.medianexus.music.ui.shell.LocalUi.current.graph.accounts.state
         .collectAsStateWithLifecycle().value?.api?.login?.setAside ?: NEVER).collectAsStateWithLifecycle().value)
 
+    /** P98b: that refusal is over and the page's own reload is on its way: nothing is said meanwhile. If it
+     *  still stands after half a minute (a page the reload missed) it is said again, with its Try again. */
+    @Composable
+    fun justAccepted(message: String, aside: Boolean, patience: Long = 30_000): Boolean = message == WRONG && !aside &&
+        androidx.compose.runtime.produceState(true, message) { kotlinx.coroutines.delay(patience); value = false }.value
+
     /** P95: Try again. Refused: core's check now, never the page's retry (it sends nothing); nothing
      *  while that check is out. Otherwise the page's retry, as ever. */
     fun tryAgain(aside: Boolean, checking: Boolean, retry: () -> Unit, checkNow: () -> Unit) { if (!aside) retry() else if (!checking) checkNow() }
@@ -148,6 +154,7 @@ object SetAsidePage {
 fun FailedStrip(message: String, onRetry: () -> Unit, modifier: Modifier = Modifier) {
     val colors = Theme.colors
     val aside = SetAsidePage.now(message)
+    if (SetAsidePage.justAccepted(message, aside)) return
     Row(
         modifier
             .fillMaxWidth()

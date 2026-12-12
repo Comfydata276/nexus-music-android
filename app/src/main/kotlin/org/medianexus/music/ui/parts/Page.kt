@@ -136,7 +136,8 @@ fun PageStatus(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         val centred = Modifier.widthIn(max = 420.dp)
-        when (state) {
+        val over = state is PageState.Error && SetAsidePage.justAccepted(state.message, SetAsidePage.now(state.message))
+        when (@Suppress("NAME_SHADOWING") val state = if (over) PageState.Loading else state) {
             PageState.Loading -> BasicText(
                 stringResource(R.string.loading),
                 centred,
