@@ -250,7 +250,7 @@ class ServerBatchTest {
             )
             val runner = launch(Dispatchers.IO) { batch.follow(target) }
             assertNull(batch.submit(target, "Quillon Vane | Glass Orchard | S1", false))
-            waitUntil(msg = "saved as job 5") { File(dir, "nexus-requests-batches-1.json").exists() }
+            waitUntil(msg = "saved as job 5, its first pass over") { File(dir, "nexus-requests-batches-1.json").exists() && batch.state.value.pending }
             delay(70)
             assertEquals("queued list must make 0 batch_progress calls", 0, progressCalls.get())
             assertFalse("queued list must never claim working through: ${batch.state.value}", batch.state.value.notice.contains("working through"))
@@ -1220,11 +1220,12 @@ class ServerBatchTest {
      * P98b (C83b): what this phone says of how long it watched a line whose answer comes late. The
      * wall clock is [wall]; the server asks for the line once [asks] says so.
      * [during] is what happens while the (slow) look-up runs; gives back each send's watched_secs.
+     * [queued]: while it waits behind another list. The first [fails] songs' look-ups fail, of one more.
      */
-    private fun p98bWatched(saved: Boolean = false, asks: () -> Boolean = { true }, during: suspend (Watched) -> Unit): List<Long> = runBlocking {
+    private fun p98bWatched(saved: Boolean = false, asks: () -> Boolean = { true }, queued: () -> Boolean = { false }, fails: Int = 0, during: suspend (Watched) -> Unit): List<Long> = runBlocking {
         val dir = tempDir("p98b-watched")
         try {
-            val given = Watched(dir, saved, asks)
+            val given = Watched(dir, saved, asks, queued, fails)
             given.visit(this) { during(given) }
             given.sent.toList()
         } finally {
@@ -1232,25 +1233,26 @@ class ServerBatchTest {
         }
     }
 
-    private inner class Watched(dir: File, saved: Boolean, val asks: () -> Boolean) {
+    private inner class Watched(dir: File, saved: Boolean, val asks: () -> Boolean, val queued: () -> Boolean, val fails: Int) {
         val wall = AtomicLong(1_000_000_000L)
         val sent = CopyOnWriteArrayList<Long>()
         val looking = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         val found = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         val passes = AtomicInteger()
+        val polls = AtomicInteger()
         val target = FakeTarget(scope(session = 10))
         val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60, wall = wall::get, call = { _, step, fields ->
             val arg = buildJsonObject(fields)
             when (step) {
                 "batch_begin" -> buildJsonObject { put("job", 1) }
-                "batch_queue" -> queueJson(if (sent.isEmpty()) mapOf(1L to "parked") else emptyMap())
-                "batch_progress" -> { passes.incrementAndGet(); progressJson(sent.isEmpty(), rows = listOf(Triple(0, "", sent.isEmpty() && asks()))) }
-                "batch_lookup" -> { looking.send(Unit); found.receive(); released }
+                "batch_queue" -> { polls.incrementAndGet(); queueJson(if (sent.isEmpty()) mapOf(1L to if (queued()) "queued" else "parked") else emptyMap()) }
+                "batch_progress" -> { passes.incrementAndGet(); progressJson(sent.isEmpty(), rows = (0..fails).map { Triple(it, "", sent.isEmpty() && asks()) }) }
+                "batch_lookup" -> { looking.send(Unit); found.receive(); if (fails == 0 || "Field Song $fails" in arg.toString()) released else failedLook(down = false) }
                 "batch_resolve" -> { sent += arg.getValue("watched_secs").jsonPrimitive.long; buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) } }
                 else -> error("unexpected $step")
             }
         })
-        init { if (saved) p98File(dir) else batch.submit(target, "Wren Hollow | | Field Song", false) }
+        init { if (saved) p98File(dir) else batch.submit(target, (0..fails).joinToString("\n") { "Wren Hollow | | Field Song $it" }, false) }
         fun pass(seconds: Long) { wall.addAndGet(seconds * 1000) }
         suspend fun visit(on: kotlinx.coroutines.CoroutineScope, during: suspend () -> Unit) {
             val page = on.launch(Dispatchers.IO) { batch.follow(target) }
@@ -1278,6 +1280,29 @@ class ServerBatchTest {
     @Test
     fun p98bABatchBegunOnThisVisitIsWatchedFromItsStart() {
         assertEquals(listOf(110L), p98bWatched { given -> given.looking.receive(); given.pass(110); given.found.send(Unit) })
+    }
+
+    /** P99: the page stayed open while the batch waited behind another for longer than core's 120 s, and its
+     *  first reading already asks: the phone was here all along. A break in that wait still counts nothing. */
+    @Test
+    fun p99ABatchWatchedWhileItWaitedBehindAnotherIsStillWatched() {
+        fun waited(hops: List<Long>): List<Long> {
+            val waiting = AtomicBoolean(true)
+            return p98bWatched(queued = waiting::get) { given ->
+                waitUntil(msg = "the batch is begun, and queued") { given.polls.get() >= 2 }
+                for (seconds in hops) { given.pass(seconds); val at = given.polls.get(); waitUntil(msg = "the queue read again") { given.polls.get() >= at + 2 } }
+                waiting.set(false)
+                given.looking.receive(); given.pass(100); given.found.send(Unit)
+            }
+        }
+        assertEquals("three minutes in the queue, then a slow look-up", listOf(280L), waited(listOf(60L, 60L, 60L)))
+        assertEquals("the phone asleep while it was queued", listOf(0L), waited(listOf(60L, 121L)))
+    }
+
+    /** P99: several slow look-ups that fail, one after another in the same pass, are no break either. */
+    @Test
+    fun p99SlowLookUpsOneAfterAnotherAreNoBreakInTheWatch() {
+        assertEquals(listOf(200L), p98bWatched(fails = 3) { given -> repeat(4) { given.looking.receive(); given.pass(50); given.found.send(Unit) } })
     }
 
     /** P98b: never "too late" when the phone may have been away. Counted as nothing: a line first

@@ -248,7 +248,8 @@ internal class ServerBatch(
         }
 
         suspend fun fetchQueue(): Map<String, String>? = try {
-            ask(target, "batch_queue") {}["states"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content } ?: emptyMap()
+            val states = ask(target, "batch_queue") {}["states"]; look()   // (here all the while a list waits behind another: P99)
+            states?.jsonObject?.mapValues { it.value.jsonPrimitive.content } ?: emptyMap()
         } catch (e: BatchFailure) {
             when { e.stopped -> { stopped = true; null }; e.temporary || e.busy -> { unreachable = true; null }; else -> throw e }
         }
@@ -384,6 +385,7 @@ internal class ServerBatch(
         val sends: Int
         when ((next["step"] as? JsonPrimitive)?.content) {
             "lookup" -> {
+                look()   // (several slow ones in one pass are no break: P99)
                 // With its note (a look-up done once more is counted), before the look-up starts.
                 retaining(JsonPrimitive("Started"), note)
                 val line = saved.lines.getOrNull(index) ?: throw BatchFailure("The Nexus server answered a different batch.")
@@ -420,13 +422,13 @@ internal class ServerBatch(
         retaining(buildJsonObject {
             put("Ready", buildJsonObject { put("release", release); put("sends", sends) })
         }, note)
+        val now = look(); val watched = (now - (unasked[job.content to index] ?: now)) / 1_000L
         val sent = ask(endpoint, "batch_resolve") {
             put("job", job)
             put("index", index)
             put("release", release)
             put("note", note ?: JsonNull)
-            val now = look()
-            put("watched_secs", (now - (unasked[job.content to index] ?: now)) / 1_000L)
+            put("watched_secs", watched)
         }
         // Taken, or refused because the line had already closed: kept as core says (never sent again).
         retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
