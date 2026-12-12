@@ -243,7 +243,8 @@ fn run(given: In) -> Result<Value, RequestError> {
             let client = backend(&scope, operation);
             let progress = if live { Progress::Working } else { client.after(job)? };
             let working = matches!(progress, Progress::Working);
-            let rows = if matches!(progress, Progress::Failed(_)) { client.batch_lines(job).unwrap_or_default() } else { client.batch_lines(job)? };
+            let failed = matches!(progress, Progress::Failed(_));
+            let rows = if failed { client.batch_lines(job).unwrap_or_default() } else { client.batch_lines(job)? };
             // How a line the server ended as not found reads, from what this phone kept of it (core decides).
             let not_found = |row: &requests::BatchLineView| {
                 let at = row.index.to_string();
@@ -260,6 +261,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             }
             let rows: Vec<_> = rows.into_iter().map(|row| {
                 let detail = match &row.progress {
+                    BatchLineProgress::Waiting | BatchLineProgress::NeedsResolution if failed => "Batch failed".into(),
                     BatchLineProgress::Waiting => "Waiting".into(),
                     BatchLineProgress::NeedsResolution => "Finding the song's release".into(),
                     BatchLineProgress::Found { .. } => "Release found".into(),
@@ -268,7 +270,7 @@ fn run(given: In) -> Result<Value, RequestError> {
                     BatchLineProgress::NotFound => not_found(&row).map_or_else(|| requests::APP_BATCH_NOT_FOUND.into(), |line| line.words("phone")),
                     BatchLineProgress::Failed { reason, .. } => reason.app_sentence().into_owned(),
                 };
-                json!({"index": row.index, "detail": detail, "needs_resolution": row.progress == BatchLineProgress::NeedsResolution})
+                json!({"index": row.index, "detail": detail, "needs_resolution": working && row.progress == BatchLineProgress::NeedsResolution})
             }).collect();
             json!({"working": working, "notice": notice, "rows": rows})
         }
@@ -704,7 +706,12 @@ mod tests {
                     }
                     Call::BatchLines { .. } => {
                         let n = line_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if mode_c.load(std::sync::atomic::Ordering::SeqCst) == 1 || n == 0 {
+                        if mode_c.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                            Ok(reply_for(Answer::BatchLines { lines: vec![
+                                BatchLineView { index: 0, placed: false, progress: BatchLineProgress::Waiting },
+                                BatchLineView { index: 1, placed: false, progress: BatchLineProgress::NeedsResolution },
+                            ], next: None }))
+                        } else if mode_c.load(std::sync::atomic::Ordering::SeqCst) == 1 || n == 0 {
                             Err(TransportError::Unreachable)
                         } else {
                             Ok(reply_for(Answer::BatchLines {
@@ -751,6 +758,14 @@ mod tests {
         assert_eq!(failed["working"], json!(false));
         assert_eq!(failed["notice"], json!(Refusal::LidarrUnavailable.app_sentence()));
         assert_eq!(failed["rows"], json!([]));
+        // A failed batch can still have rows saved before its failure.
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let ended = call_progress().unwrap();
+        assert_eq!(ended["notice"], json!(Refusal::LidarrUnavailable.app_sentence()));
+        for i in 0..2 {
+            assert_eq!(ended["rows"][i]["detail"], "Batch failed");
+            assert_eq!(ended["rows"][i]["needs_resolution"], false);
+        }
         TEST_POST.with(|slot| *slot.borrow_mut() = None);
     }
 
