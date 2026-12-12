@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.unit.dp
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -166,18 +168,33 @@ class RequestsSideBySideTest {
         val latest = result(2)
         val ui = Ui(graph, Navigator.fresh()).also { it.account = account; it.open(Route.Requests) }
         val height = mutableStateOf(200.dp)
-        val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
+        val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val main = shadowOf(Looper.getMainLooper())
         try {
+            lateinit var window: WindowInfo
             screen.get().setContent {
+                window = LocalWindowInfo.current
                 CompositionLocalProvider(LocalUi provides ui) {
                     NexusTheme(THEMES[0]) { Box(Modifier.height(height.value)) { RequestsPage() } }
                 }
             }
+            // Attach the Compose view before dispatching its first window focus event.
+            main.idleFor(80, TimeUnit.MILLISECONDS)
+            fun focus(hasFocus: Boolean) {
+                screen.windowFocusChanged(hasFocus)
+                main.idleFor(120, TimeUnit.MILLISECONDS)
+                assertEquals("Compose received the focus change", hasFocus, window.isWindowFocused)
+            }
+            focus(true)
             // The two notices bracket the first song. Only the top notice fits at first.
             until { main.idleFor(40, TimeUnit.MILLISECONDS); true.takeIf { !latest.exists() } }
             assertTrue("the other notice was still below the fold", earlier.exists())
+            // Another window takes focus while the page is still resumed underneath.
+            focus(false)
             height.value = 600.dp
+            main.idleFor(300, TimeUnit.MILLISECONDS)
+            assertTrue("the notice was under another window", earlier.exists())
+            focus(true)
             until { main.idleFor(40, TimeUnit.MILLISECONDS); true.takeIf { !earlier.exists() } }
         } finally {
             screen.pause().stop().destroy()

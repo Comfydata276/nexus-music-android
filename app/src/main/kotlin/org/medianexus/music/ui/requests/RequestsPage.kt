@@ -31,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
@@ -153,10 +154,13 @@ fun RequestsPage() {
 
     val list = rememberLazyListState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, visible, here.connected, batchEntry, ownBatch) {
+    val window = LocalWindowInfo.current
+    LaunchedEffect(lifecycle, visible, here.connected, batchEntry, ownBatch, window) {
         if (!visible || !here.connected || batchEntry || ownBatch == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshotFlow {
+                // A menu or confirmation can cover the list while the activity stays resumed.
+                if (!window.isWindowFocused) return@snapshotFlow emptyList()
                 with(list.layoutInfo) {
                     visibleItemsInfo.filter { item ->
                         item.offset + item.size in (viewportStartOffset + 1)..viewportEndOffset &&
