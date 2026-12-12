@@ -1283,7 +1283,8 @@ class ServerBatchTest {
     }
 
     /** P99: the page stayed open while the batch waited behind another for longer than core's 120 s, and its
-     *  first reading already asks: the phone was here all along. A break in that wait still counts nothing. */
+     *  first reading already asks: the phone was here all along. Nothing before a break in that wait counts;
+     *  from its end on, the batch still queued, the phone was here before the server asked (P100). */
     @Test
     fun p99ABatchWatchedWhileItWaitedBehindAnotherIsStillWatched() {
         fun waited(hops: List<Long>): List<Long> {
@@ -1296,13 +1297,44 @@ class ServerBatchTest {
             }
         }
         assertEquals("three minutes in the queue, then a slow look-up", listOf(280L), waited(listOf(60L, 60L, 60L)))
-        assertEquals("the phone asleep while it was queued", listOf(0L), waited(listOf(60L, 121L)))
+        assertEquals("the phone asleep while it was queued", listOf(100L), waited(listOf(60L, 121L)))
     }
 
     /** P99: several slow look-ups that fail, one after another in the same pass, are no break either. */
     @Test
     fun p99SlowLookUpsOneAfterAnotherAreNoBreakInTheWatch() {
         assertEquals(listOf(200L), p98bWatched(fails = 3) { given -> repeat(4) { given.looking.receive(); given.pass(50); given.found.send(Unit) } })
+    }
+
+    /** P100: Requests left and come back to, twice, while the batch is still queued: from the last return on the
+     *  phone was here before the server asked for anything, so a late answer was slow. A batch back in the queue
+     *  with a song already asked for (Lidarr was away) is another matter: that song's wait began before. */
+    @Test
+    fun p100ABatchStillQueuedWhenThePageIsComeBackToIsWatchedFromThenOn() {
+        fun back(asked: Boolean): List<Long> {
+            val waiting = AtomicBoolean(!asked)
+            return p98bWatched(queued = waiting::get) { given ->
+                if (asked) given.looking.receive() else waitUntil(msg = "the batch is begun, and queued") { given.polls.get() >= 2 }
+                waiting.set(true)
+                lateinit var page: kotlinx.coroutines.Job
+                repeat(2) {
+                    given.target.isActive = false
+                    if (asked && it == 0) given.found.send(Unit)
+                    delay(100)
+                    given.pass(300)
+                    given.target.isActive = true
+                    page = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { given.batch.follow(given.target) }
+                    val at = given.polls.get(); waitUntil(msg = "the queue read on this visit") { given.polls.get() >= at + 2 }
+                }
+                repeat(3) { given.pass(60); val at = given.polls.get(); waitUntil(msg = "the queue read again") { given.polls.get() >= at + 2 } }
+                waiting.set(false)
+                given.looking.receive(); given.pass(100); given.found.send(Unit)
+                waitUntil(msg = "sent on the last visit") { given.sent.isNotEmpty() }
+                page.cancelAndJoin()
+            }
+        }
+        assertEquals("three minutes in the queue since the return, then a slow look-up", listOf(280L), back(asked = false))
+        assertEquals("already asked for before the page was left", listOf(0L), back(asked = true))
     }
 
     /** P98b: never "too late" when the phone may have been away. Counted as nothing: a line first

@@ -128,6 +128,8 @@ internal class ServerBatch(
      *  late answer was slow, not away. A new visit starts over, and so does a break in the looks longer
      *  than core's; a line first seen already asked for counts as none: it reads "missed", as before. */
     private val unasked = HashMap<Pair<String, Int>, Long>(); private var lookedAt = 0L
+    /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100). */
+    private val asked = HashMap<Pair<String, Int>, Long>()
     private val breakMs by lazy { RequestsWords["batch_watch_gap"].toLong() * 1_000L }
     private fun look(): Long = wall().also { if (it - lookedAt !in 0..breakMs) unasked.clear(); lookedAt = it }
 
@@ -237,7 +239,12 @@ internal class ServerBatch(
             val jobs = list.filter { it.session == session }.mapNotNull { it.job }
             if (jobs.isNotEmpty() && !unreachable) (queueStates ?: fetchQueue())?.let { states ->
                 val plan = planBatchPass(jobs, states)
-                for (job in plan.queued) list.indexOfFirst { it.job == job && it.legacy }.takeIf { it >= 0 }?.let { list[it] = list[it].copy(legacy = false); writeList(list) }
+                for (job in plan.queued) list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { at ->
+                    // (Come back to while still queued: here from now on, before the server asks. Not a line it had
+                    // asked for before the list went back in the queue, as it does when Lidarr is away: P100.)
+                    for (line in list[at].lines.indices) (job.content to line).let { if (it !in asked) unasked.putIfAbsent(it, lookedAt) }
+                    if (list[at].legacy) { list[at] = list[at].copy(legacy = false); writeList(list) }
+                }
                 for (job in plan.check) { if (stopped || unreachable) break; attend(list, job, 4, true, false); if (showedTerminal) break }
                 if (!showedTerminal) {
                     for (job in plan.parked) { if (stopped || unreachable) break; attend(list, job, 3, plan.working.isEmpty(), true) }
@@ -271,7 +278,7 @@ internal class ServerBatch(
                 val entry = list[i]; val at = look()
                 try {
                     val job = ask(target, "batch_begin") { put("request", entry.request); put("singles", entry.singles); put("lines", Json.encodeToJsonElement(entry.lines)) }["job"] as? JsonPrimitive
-                    if (job == null) { beginUnreachable = true; i++ } else { entry.lines.indices.forEach { unasked[job.content to it] = at }; list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
+                    if (job == null) { beginUnreachable = true; i++ } else { entry.lines.indices.forEach { unasked[job.content to it] = at; asked -= job.content to it }; list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
                 } catch (e: BatchFailure) {
                     if (e.stopped) { stopped = true; return }
                     else if (e.temporary || e.unconfirmed) { beginUnreachable = true; i++ }
@@ -297,7 +304,7 @@ internal class ServerBatch(
                 ask(target, "batch_progress") { put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); put("notes", JsonObject(list[idx0].notes.mapKeys { it.key.toString() })); if (live) put("live", true) }
             } catch (e: BatchFailure) { handleErr(list, job, e); return }
             val snapshot = Json.decodeFromJsonElement<Snapshot>(answer)
-            for (row in snapshot.rows) if (!row.needsResolution) unasked[job.content to row.index] = at
+            for (row in snapshot.rows) if (row.needsResolution) asked.putIfAbsent(job.content to row.index, clock()) else unasked[job.content to row.index] = at
             val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }
             if (!snapshot.working) {
