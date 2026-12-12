@@ -1542,6 +1542,51 @@ class ServerBatchTest {
     }
 
     @Test
+    fun p102bTenSessionsRetireOnlyEmptyOldResultFolders() = runBlocking {
+        val dir = tempDir("p102b-folders")
+        try {
+            fun folder(n: Long) = File(dir, "nexus-requests-results-1-$n")
+            val unrelated = File(dir, "nexus-requests-results-1-other").apply { mkdir() }
+            val regular = folder(11).apply { writeText("keep") }
+            val damaged = File(folder(12).apply { mkdir() }, "damaged").apply { writeText("keep") }
+            for (session in 1L..10L) {
+                val current = folder(session)
+                if (session == 5L) {
+                    // The directory was made but staging the first result failed before install.
+                    val failure = runCatching {
+                        org.medianexus.music.store.writeAtomically(File(current, "5.json"), durable = true) {
+                            throw java.io.IOException("simulated interrupted write")
+                        }
+                    }
+                    assertTrue(failure.exceptionOrNull() is java.io.IOException)
+                    assertTrue(current.isDirectory && current.listFiles()!!.isEmpty())
+                    continue
+                }
+                val target = FakeTarget(scope(session = session))
+                val batch = ServerBatch(dir, activeWaitMs = 15, call = { _, step, _ ->
+                    when (step) {
+                        "batch_begin" -> buildJsonObject { put("job", session) }
+                        "batch_queue" -> queueJson(emptyMap())
+                        "batch_progress" -> progressJson(false)
+                        else -> error("unexpected $step")
+                    }
+                })
+                assertNull(batch.submit(target, "Finch | | Song $session", false))
+                val page = launch(Dispatchers.IO) { batch.follow(target) }
+                try {
+                    waitUntil(msg = "session's own result") { batch.state.value.job == JsonPrimitive(session) }
+                    assertTrue(batch.state.value.ended.isEmpty())
+                    if (session != 1L && session != 10L) batch.seen(batch.state.value)
+                } finally { page.cancelAndJoin() }
+            }
+            for (n in listOf(1L, 10L)) assertTrue(File(folder(n), "$n.json").readText().contains("Song $n"))
+            assertEquals("keep", regular.readText())
+            assertEquals("keep", damaged.readText())
+            assertEquals(setOf(folder(1), folder(10), folder(12), unrelated), dir.listFiles()!!.filter(File::isDirectory).toSet())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test
     fun p102NewSubmissionKeepsOnlyUnseenResults() = runBlocking {
         val dir = tempDir("p102-submit")
         try {

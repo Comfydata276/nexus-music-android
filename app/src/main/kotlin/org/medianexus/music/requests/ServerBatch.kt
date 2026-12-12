@@ -4,6 +4,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -256,7 +257,15 @@ internal class ServerBatch(
             val list = readList(batchesFile, legacyFile)
             seen += list.map(Saved::request)
             if (loaded != scope) {
-                val restored = folder(scope).listFiles().orEmpty().mapNotNull { file ->
+                val current = folder(scope)
+                // A failed first write can leave an empty result directory after sign-out.
+                // A plain directory delete fails if anything remains, including unread results.
+                val resultFolder = Regex("nexus-requests-results-[0-9]+-[0-9]+")
+                for (other in dir.listFiles().orEmpty()) {
+                    if (other != current && resultFolder.matches(other.name) &&
+                        Files.isDirectory(other.toPath(), LinkOption.NOFOLLOW_LINKS)) other.delete()
+                }
+                val restored = current.listFiles().orEmpty().mapNotNull { file ->
                     if (file.extension != "json" || file.nameWithoutExtension.toULongOrNull() == null) return@mapNotNull null
                     runCatching { Json.decodeFromString<Stored>(file.readText()) }.getOrNull()?.takeIf { "${it.job}.json" == file.name }
                         ?.let { View(scope, it.notice, it.rows, job = it.job) }
