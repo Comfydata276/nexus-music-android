@@ -579,6 +579,10 @@ class Nexus internal constructor(
         }
     }
 
+    /** SPIKE b2s: see LiveDriver.adoptedPaused. */
+    internal fun adoptedPaused(serviceForeground: () -> Boolean, inCall: () -> Boolean): Boolean =
+        (live?.adoptedPaused(serviceForeground, inCall) == true).also { if (it && oneHostLine) onWorker { configureLive() } }
+
     internal fun canStartHostPause(): Boolean = live?.canStartHostPause() == true
 
     internal fun peerPauseForUpdate(): Boolean = live?.peerPauseForUpdate() == true

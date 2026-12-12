@@ -175,6 +175,13 @@ internal class LiveDriver(
         return true
     }
 
+    /** SPIKE b2s: a queue taken paused is held as a peer's Pause is: this device is the paused
+     *  host, for the account this line is set up for now (an adopt carries no reply line). */
+    fun adoptedPaused(serviceForeground: () -> Boolean, inCall: () -> Boolean): Boolean {
+        val generation = configured?.scope?.wire?.get("generation") ?: return false
+        return oneHost && peerPaused(JsonObject(mapOf("account_generation" to generation)), serviceForeground, inCall)
+    }
+
     fun canStartSteeredPause(line: JsonObject): Boolean {
         val attempt = active?.takeIf { it.id == line } ?: return false
         return if (oneHost) attempt.line.isOpen && canStartHostPause() else attempt.keepsSteeredPause(use())

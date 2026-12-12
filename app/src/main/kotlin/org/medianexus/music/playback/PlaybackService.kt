@@ -330,12 +330,12 @@ class PlaybackService : MediaLibraryService() {
     /** SPIKE b2s (3): a paused hand-over from the followed PC, taken in the dark: the player's
      *  own card and foreground (Media3's notification), then the held-pause record that keeps
      *  the line and lets the PC's Play start it. */
-    private fun darkPausedAdopt(line: kotlinx.serialization.json.JsonObject) {
+    private fun darkPausedAdopt() {
         val visible = graph.liveForeground?.visible?.value == true
         if (!BuildConfig.B2S_DARK_START || visible || !followsHost()) return b2s("paused adopt: not dark-following (visible=$visible)")
         b2s("paused adopt in the dark: asking Media3 for its card in the foreground")
         onUpdateNotificationAsync(session, true).addListener({
-            b2s("paused adopt: after Media3's update; held pause recorded=${graph.nexus?.peerPaused(line, ::inForeground, ::inCall)}")
+            b2s("paused adopt: after Media3's update; held pause recorded=${graph.nexus?.adoptedPaused(::inForeground, ::inCall)} state=${exo.playbackState}")
         }, androidx.core.content.ContextCompat.getMainExecutor(this))
     }
 
