@@ -308,21 +308,20 @@ internal class ServerBatch(
             if (list[idx].legacy) { list[idx] = list[idx].copy(legacy = false); writeList(list) }
             propose(rank, View(scope, snapshot.notice, rows, working = true, job = job))
             if (flushNow && target.active() && !stopped) bestView?.let { put(it.copy(pending = true)) }
-            // C83b: once a look-up finds MusicBrainz `down`, this list's others wait for a later pass, noted
-            // as failed (all in one write). A line that failed goes behind the others, longest ago first, so
-            // one song MusicBrainz always fails on can't hold up the rest.
-            var down = false; var noted = false
+            // C83b: once a look-up finds MusicBrainz `down`, this list's others wait for a later pass. A line
+            // that failed goes behind the others, longest ago first, so one song MusicBrainz always fails on
+            // can't hold up the rest.
+            var down = false
             for (row in snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 }) {
                 if (!down) drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
                 try {
-                    down = resolve(target, list[curIdx], job, row.index, down) { updated, now ->
-                        list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; if (now) writeList(list) else noted = true }
+                    down = resolve(target, list[curIdx], job, row.index, down) { updated ->
+                        list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list) }
                     }
                 }
                 catch (e: BatchFailure) { if (e.unconfirmed) { unreachable = true; return }; handleErr(list, job, e); if (stopped || unreachable || list.none { it.job == job }) return }
             }
-            if (noted) writeList(list)
         }
     }
 
@@ -368,9 +367,8 @@ internal class ServerBatch(
     }
 
     /** One line the server waits for. `down`: whether MusicBrainz is (C83b), as found earlier in this
-     *  pass; gives back whether it still is or was now found so. `save(list, now)`: on disk now, or with
-     *  the pass's next write. */
-    private suspend fun resolve(endpoint: QueueTarget, saved: Saved, job: JsonPrimitive, index: Int, down: Boolean, save: (Saved, Boolean) -> Unit): Boolean {
+     *  pass; gives back whether it still is or was now found so. */
+    private suspend fun resolve(endpoint: QueueTarget, saved: Saved, job: JsonPrimitive, index: Int, down: Boolean, save: (Saved) -> Unit): Boolean {
         val original = saved.resolutions[index]; val originalNote = saved.notes[index]
         val next = Core.nexusRequestStep(buildJsonObject {
             put("step", "batch_step")
@@ -380,7 +378,7 @@ internal class ServerBatch(
         })
         fun <K> Map<K, JsonElement>.with(key: K, value: JsonElement?) = if (value == null || value is JsonNull) this - key else this + (key to value)
         fun retaining(state: JsonElement?, note: JsonElement?) =
-            save(saved.copy(resolutions = saved.resolutions.with(index, state), notes = saved.notes.with(index, note)), true)
+            save(saved.copy(resolutions = saved.resolutions.with(index, state), notes = saved.notes.with(index, note)))
         val note = next["note"]
         val release: JsonElement
         val sends: Int
@@ -417,10 +415,7 @@ internal class ServerBatch(
                 release = next["release"] ?: JsonNull
                 sends = (next["sends"] as? JsonPrimitive)?.intOrNull ?: return down
             }
-            else -> {
-                if (note is JsonObject && note != originalNote) save(saved.copy(notes = saved.notes + (index to note)), false)
-                return down
-            }
+            else -> return down
         }
         retaining(buildJsonObject {
             put("Ready", buildJsonObject { put("release", release); put("sends", sends) })

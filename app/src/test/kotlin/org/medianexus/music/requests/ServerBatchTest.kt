@@ -1097,16 +1097,17 @@ class ServerBatchTest {
     }
 
     /** P98b (C83b): MusicBrainz is down for a while. No line is answered "no release": one look-up a
-     *  pass, the rest only noted as failed (in the notes file, the list itself as 0.9.15 reads it),
-     *  the server not called unreachable; once it answers, every line is found, sent once. */
+     *  pass, noted as failed (in the notes file, the list itself as 0.9.15 reads it), the others only
+     *  waiting: nothing is said of a song never looked up (P99). The server is not called unreachable;
+     *  once MusicBrainz answers, every line is found, sent once. */
     @Test
     fun p98bAnOutageIsNoAnswerAndEveryLineIsFoundAfterIt() = runBlocking {
         val dir = tempDir("p98b-down")
         try {
             val up = AtomicBoolean(false)
-            val server = P98bServer(dir, 4, lookup = { _, _ -> if (up.get()) released else failedLook(down = true) })
+            val server = P98bServer(dir, 9, lookup = { _, _ -> if (up.get()) released else failedLook(down = true) })
             val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
-            waitUntil(msg = "five passes into the outage") { server.looks() >= 5 }
+            waitUntil(msg = "some passes into the outage") { server.looks() >= 3 }
             val words = server.batch.state.value.notice
             page.cancelAndJoin()
             assertTrue("nothing is sent: ${server.seen}", server.seen.none { it.startsWith("send") })
@@ -1114,15 +1115,36 @@ class ServerBatchTest {
             assertEquals("Your Nexus server is working through this batch.", words)
             assertEquals("the list as 0.9.15 reads it, no line started", emptyMap<Int, JsonElement>(), server.saved().resolutions)
             val notes = Json.parseToJsonElement(p98Notes(dir).readText()).jsonObject.getValue("1").jsonObject
-            assertEquals("every line noted as failed", (0..3).map(Int::toString).toSet(), notes.keys)
+            val tried = (0..8).filter { server.looks(it) > 0 }
+            assertTrue("a look-up for some, not yet for all: $tried", tried.size in 3..8)
+            assertEquals("those whose own look-up failed are noted, no other", tried.map(Int::toString).toSet(), notes.keys)
             assertTrue(notes.values.all { it.jsonObject["failed"] == JsonPrimitive(true) })
             up.set(true)
             val again = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
             waitUntil(msg = "back: the whole list found and finished") { !server.file.exists() }
             again.cancelAndJoin()
-            assertEquals("each sent once", (0..3).map { "send $it" }, server.seen.filter { it.startsWith("send") }.sorted())
+            assertEquals("each sent once", (0..8).map { "send $it" }, server.seen.filter { it.startsWith("send") }.sorted())
             assertTrue("each with what was found", server.released.values.all { it == released.getValue("release") })
             assertFalse("and no note left", p98Notes(dir).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P99: MusicBrainz is down for the first song, and the phone leaves at once: only that song's note
+     *  says failed. The others were never looked up, so core reads them as missed once the server ends them. */
+    @Test
+    fun p99ThePhoneLeavingAfterTheFirstFailureSaysNothingOfTheSongsNeverLookedUp() = runBlocking {
+        val dir = tempDir("p99-left")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val server = P98bServer(dir, 4, lookup = { _, _ -> failedLook(down = true) })
+            val page = launch(Dispatchers.IO) { server.batch.follow(target) }
+            waitUntil(msg = "the first pass is over") { server.seen.count { it == "pass" } >= 1 && server.looks() == 1 && p98Notes(dir).exists() && server.saved().resolutions.isEmpty() }
+            page.cancelAndJoin()
+            val notes = Json.parseToJsonElement(p98Notes(dir).readText()).jsonObject.getValue("1").jsonObject
+            assertEquals((0..3).filter { server.looks(it) > 0 }.map(Int::toString).toSet(), notes.keys)
+            assertTrue("three never looked up: ${server.seen}", notes.size < 4)
         } finally {
             dir.deleteRecursively()
         }

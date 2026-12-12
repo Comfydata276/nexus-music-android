@@ -221,12 +221,12 @@ fn run(given: In) -> Result<Value, RequestError> {
         }
         // C83: a look-up met again as Started (the app ended during it) is done once more, then
         // given up. The note comes back to be saved with Started before the look-up starts.
-        // C83b: one that would be looked up while MusicBrainz is down waits, noted as failed.
+        // C83b: one that would be looked up while MusicBrainz is down waits, its note as it was (P99).
         In::BatchStep { kept, note, down } => {
             let was = note.unwrap_or_default();
             let (step, mut note) = requests::app_batch_next(kept.as_ref(), was);
             let mut out = match step {
-                AppBatchStep::Lookup if down => { note = AppBatchNote { failed: true, ..was }; json!({"step": "wait"}) }
+                AppBatchStep::Lookup if down => { note = was; json!({"step": "wait"}) }
                 AppBatchStep::Lookup => { note.failed = false; json!({"step": "lookup"}) }
                 AppBatchStep::Send { release, sends } => json!({"step": "send", "release": release, "sends": sends}),
                 AppBatchStep::Wait => json!({"step": "wait"}),
@@ -480,15 +480,20 @@ mod tests {
         assert_eq!(ended(|| Ok(Response::new(200, Vec::new(), || Ok(r#"{"recordings":[]}"#.into())))).0.unwrap(), json!({"release": null}), "answered: truly none");
     }
 
-    /// P98b (C83b): while MusicBrainz is down the list's other lines are noted as failed without
-    /// being looked up, what was kept of them left as it was; an answer already found still goes
-    /// out. The next look-up starts with the note cleared, so only the last one counts.
+    /// P98b (C83b), P99: while MusicBrainz is down the list's other lines wait, what was kept of
+    /// them and their notes left as they were: one never looked up has not failed, and reads as
+    /// missed if the phone then leaves. An answer already found still goes out. The next look-up
+    /// starts with the note cleared, so only the last one counts.
     #[test]
-    fn p98b_the_lines_that_wait_out_an_outage_are_noted_failed_and_not_looked_up() {
+    fn p99_the_lines_that_wait_out_an_outage_keep_their_notes() {
         let step = |kept: Value, note: Value, down: bool| run(serde_json::from_value(json!({"step": "batch_step", "kept": kept, "note": note, "down": down})).unwrap()).unwrap();
         let failed = json!({"cut_off": 0, "missed": false, "failed": true});
-        assert_eq!(step(Value::Null, Value::Null, true), json!({"step": "wait", "note": failed}));
-        assert_eq!(step(json!("Started"), Value::Null, true), json!({"step": "wait", "note": failed}), "not a cut-off: no look-up began");
+        assert_eq!(step(Value::Null, Value::Null, true), json!({"step": "wait", "note": null}), "never looked up: not failed");
+        assert_eq!(step(Value::Null, failed.clone(), true), json!({"step": "wait", "note": failed}), "its own look-up failed before");
+        assert_eq!(step(json!("Started"), Value::Null, true), json!({"step": "wait", "note": null}), "not a cut-off: no look-up began");
+        let closed = |note: &Value| requests::app_batch_not_found(&BatchLineProgress::NotFound, None, serde_json::from_value::<Option<AppBatchNote>>(note.clone()).unwrap().unwrap_or_default()).unwrap().words("phone");
+        assert_eq!(closed(&step(Value::Null, Value::Null, true)["note"]), "Missed while this phone was away");
+        assert_eq!(closed(&failed), "Look-up failed");
         assert_eq!(step(json!({"Ready": {"release": null, "sends": 1}}), Value::Null, true)["step"], json!("send"));
         assert_eq!(step(json!("Accepted"), Value::Null, true), json!({"step": "wait", "note": null}));
         assert_eq!(step(Value::Null, failed.clone(), false), json!({"step": "lookup", "note": null}));
