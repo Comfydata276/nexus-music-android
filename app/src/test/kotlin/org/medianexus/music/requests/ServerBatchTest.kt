@@ -1509,6 +1509,50 @@ class ServerBatchTest {
         })
     }
 
+    @Test
+    fun p102UnseenResultsSurviveRestartAndNeverCompleteWorkAgain() = runBlocking {
+        val dir = tempDir("p102-unseen")
+        try {
+            val target = FakeTarget(scope(session = 10))
+            val jobs = AtomicLong()
+            val first = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, call = { _, step, _ ->
+                when (step) {
+                    "batch_begin" -> buildJsonObject { put("job", jobs.incrementAndGet()) }
+                    "batch_queue" -> queueJson(emptyMap())
+                    "batch_progress" -> progressJson(false)
+                    else -> error("unexpected $step")
+                }
+            })
+            for (title in listOf("Sun", "Moon")) assertNull(first.submit(target, "Finch | | $title", false))
+            val page = launch(Dispatchers.IO) { first.follow(target) }
+            waitUntil(msg = "both ended") { first.state.value.ended.size == 1 && !first.state.value.pending }
+            page.cancelAndJoin()
+            val both = first.state.value
+            suspend fun restart(session: Int): ServerBatch {
+                val batch = ServerBatch(dir, call = { _, _, _ -> error("no work to replay") })
+                val page = launch(Dispatchers.IO) { batch.follow(FakeTarget(scope(session = session.toLong()))) }
+                try {
+                    if (session == 10) waitUntil(msg = "unread result restored") { batch.state.value.job != null }
+                    else delay(100)
+                } finally { page.cancelAndJoin() }
+                return batch
+            }
+            assertNull(restart(11).state.value.job)
+            val leftover = p98File(dir) // Job 1 remains on disk after a kill between writes.
+            val again = restart(10)
+            assertFalse("retire without calling the server", leftover.exists())
+            assertEquals(both, again.state.value)
+            again.seen(both.copy(notice = "Another message"))
+            assertEquals(both, restart(10).state.value)
+            again.seen(both)
+            val last = restart(10)
+            assertEquals("Sun", last.state.value.rows.single().title)
+            assertTrue(last.state.value.ended.isEmpty())
+            last.seen(last.state.value)
+            assertFalse(File(dir, "nexus-requests-results-1-10").exists())
+        } finally { dir.deleteRecursively() }
+    }
+
     /** P98b: a finished list's lines and hint stay on the page while the next list is worked through
      *  (once each, apart from the list in the block, as another batch's), and after that one has
      *  finished too; the next batch asked for clears them. */
@@ -1548,6 +1592,8 @@ class ServerBatchTest {
             assertEquals("and they stay", both, shown())
             page.cancelAndJoin()
             assertEquals("off the page too", both, shown())
+            batch.seen(batch.state.value)
+            batch.state.value.ended.forEach { batch.seen(it) }
             assertNull(batch.submit(target, "Wren Hollow | | Song Three", false))
             val again = launch(Dispatchers.IO) { batch.follow(target) }
             waitUntil(msg = "a new batch clears the old results") { shown() == listOf("true Song Three Your Nexus server is working through this batch.") }
@@ -1584,6 +1630,8 @@ class ServerBatchTest {
             waitUntil(msg = "the second in the block, the first under it with why") {
                 batch.state.value.let { it.job == JsonPrimitive(2L) && it.ended.singleOrNull()?.let { e -> e.job == JsonPrimitive(1L) && e.notice == why } == true } }
             assertEquals("in the block only", emptyList<QueueRow>(), queue.beside(batch.state.value).failed)
+            batch.seen(batch.state.value)
+            batch.state.value.ended.forEach { batch.seen(it) }
             assertNull(batch.submit(target, "Wren Hollow | | Song Three", false))
             waitUntil(msg = "the next batch clears the kept result") { batch.state.value.let { it.job != null && it.ended.isEmpty() } }
             page.cancelAndJoin()

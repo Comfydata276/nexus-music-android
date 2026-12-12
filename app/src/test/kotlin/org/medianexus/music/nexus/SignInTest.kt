@@ -1761,6 +1761,12 @@ class SignInTest {
                 assertNull(reopened.show(route, "Other Artist | Other Album | Other Song", false))
                 assertEquals(3, begins.size)
                 assertEquals(begins[0], begins[1])
+                // The stand-in returns the same job number for both. Only its unread result remains.
+                val result = reopened.state.value
+                val folder = dir.listFiles()!!.single()
+                assertTrue(folder.name.startsWith("nexus-requests-results-"))
+                assertEquals("${result.job}.json", folder.listFiles()!!.single().name)
+                reopened.seen(result)
                 assertEquals(emptyList<File>(), dir.listFiles()?.toList().orEmpty())
                 // RequestsPages.submitBatch must return null on valid submit (not fall through to unavailable).
                 val person = checkNotNull(route.scope.person)

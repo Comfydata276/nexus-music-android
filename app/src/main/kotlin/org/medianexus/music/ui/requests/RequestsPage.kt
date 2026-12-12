@@ -15,11 +15,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +38,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
@@ -147,10 +151,28 @@ fun RequestsPage() {
         }
     }
 
+    val list = rememberLazyListState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, visible, here.connected, batchEntry, ownBatch) {
+        if (!visible || !here.connected || batchEntry || ownBatch == null) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow {
+                with(list.layoutInfo) {
+                    visibleItemsInfo.filter { item ->
+                        item.offset + item.size in (viewportStartOffset + 1)..viewportEndOffset &&
+                            (item.offset >= viewportStartOffset || item.size > viewportEndOffset - viewportStartOffset)
+                    }.map { it.key }.filter { it == "batch-notice/${ownBatch.job}" || it.toString().startsWith("ended/") }
+                }
+            }.collect { keys ->
+                if ("batch-notice/${ownBatch.job}" in keys && !ownBatch.working) pages.serverBatch.seen(ownBatch)
+                for (ended in ownBatch.ended) if ("ended/${ended.job}" in keys) pages.serverBatch.seen(ended)
+            }
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         TitleBar(stringResource(R.string.requests), onBack = ui.navigator::backPressed)
         Refreshable(state.asking && waiting != null, { router.refresh(); pages.queue.refresh(); if (here.connected) model.again() }) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
                 if (!here.connected) {
                     val words = RequestsWords[if (here.offline) "offline" else "unavailable"]
                     item(key = "availability") { Said(words, onRetry = if (here.offline) null else router::refresh) }
@@ -161,7 +183,7 @@ fun RequestsPage() {
                         val pageError = state.why ?: waiting?.empty?.takeIf { it.isNotEmpty() }
                         item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
                     }
-                    item(key = "batch-notice") { BatchNotices(here.connected, batchWords, ownBatch) }
+                    item(key = "batch-notice/${ownBatch?.job}") { BatchNotices(here.connected, batchWords, ownBatch) }
                     itemsIndexed(ownBatch?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line -> BatchLine(line) }
                     for (list in ownBatch?.ended.orEmpty()) {
                         item(key = "ended/${list.job}") { Warning(list.notice) }

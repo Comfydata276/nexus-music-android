@@ -85,7 +85,8 @@ internal class ServerBatch(
         val ended: List<View> = emptyList(),
     )
 
-    data class Row(val title: String, val detail: String)
+    @Serializable private data class Stored(val job: JsonPrimitive, val notice: String, val rows: List<Row>)
+    @Serializable data class Row(val title: String, val detail: String)
 
     @Serializable
     private data class SongLine(val artist: String, val album: String, val song: String)
@@ -118,7 +119,24 @@ internal class ServerBatch(
     /** P98b: what each list ended with, newest first, till another batch is asked for: the next list takes
      *  the block a few seconds after, and a person had not always read it. */
     @Volatile private var results = emptyList<View>()
-    private fun put(view: View) { shown.value = view.copy(ended = results.filter { it.job != view.job && it.scope?.sameSession(view.scope ?: return@filter false) == true }) }
+    private var loaded: AppScope? = null
+    private val read = mutableSetOf<File>()
+    private fun folder(scope: AppScope) = File(dir, "nexus-requests-results-${scope.wire["restore"]}-${scope.wire["session"]}")
+    private fun View.file() = File(folder(checkNotNull(scope)), "$job.json")
+    private fun View.beside() = copy(notice = notice.replace(RequestsWords["batch_finished"], RequestsWords["another_finished"]))
+    private fun put(view: View) {
+        shown.value = view.copy(ended = results.filter { it.job != view.job && it.scope?.sameSession(view.scope ?: return@filter false) == true }.map { it.beside() })
+    }
+
+    /** Only the notice actually visible, never an outage occupying its place. */
+    suspend fun seen(view: View) = withContext(Dispatchers.IO) {
+        val result = results.find { it.job == view.job && it.scope == view.scope } ?: return@withContext
+        if (view.notice != result.notice && view.notice != result.beside().notice) return@withContext
+        val file = result.file()
+        if (synchronized(inbox) { read.add(file) }) synchronized(fileLock) {
+            if (file.delete()) file.parentFile?.delete() // only if empty, between result writes
+        }
+    }
     private val turn = Mutex(); private val inbox = ArrayDeque<QueuedSubmit>(); private var inboxSeq = 0L; private val wake = Channel<Unit>(Channel.CONFLATED)
     private val fileLock = Any()
     /** The order this run's look-ups failed in, by list and line (see [Pass.attend]). */
@@ -136,7 +154,7 @@ internal class ServerBatch(
 
     fun submit(target: QueueTarget, songs: String, singles: Boolean): String? {
         val lines = try { readLines(songs) } catch (e: BatchFailure) { return e.words }
-        results = emptyList()
+        synchronized(inbox) { results = results.filterNot { it.file() in read }; read.clear() }
         val saved = saveSubmitted(target.scope, singles, lines)
         synchronized(inbox) { if (!saved) inbox.addLast(QueuedSubmit(target.scope, singles, lines)); inboxSeq++ }; wake.trySend(Unit); return null
     }
@@ -232,6 +250,18 @@ internal class ServerBatch(
         suspend fun run(): Boolean {
             val list = readList(batchesFile, legacyFile)
             seen += list.map(Saved::request)
+            if (loaded != scope) {
+                val restored = folder(scope).listFiles().orEmpty().mapNotNull { file ->
+                    if (file.extension != "json" || file.nameWithoutExtension.toULongOrNull() == null) return@mapNotNull null
+                    runCatching { Json.decodeFromString<Stored>(file.readText()) }.getOrNull()?.takeIf { "${it.job}.json" == file.name }
+                        ?.let { View(scope, it.notice, it.rows, job = it.job) }
+                }.sortedByDescending { it.job.toString().toULong() }
+                // Interrupted after the result was flushed, before removing its work.
+                if (list.removeAll { e -> e.session == session && restored.any { it.job == e.job } }) writeList(list, clears = true)
+                results = restored
+                loaded = scope
+                restored.firstOrNull()?.let { put(it) }
+            }
             val queueStates = if (list.any { it.legacy && it.session != session && it.job != null }) fetchQueue() ?: return list.isNotEmpty() else null
             var oldJobs = 0; var oldUnsent = 0; val before = list.size
             val iter = list.iterator()
@@ -296,12 +326,20 @@ internal class ServerBatch(
             }
         }
 
+        private fun finish(list: MutableList<Saved>, idx: Int, result: View) {
+            val saved = Stored(checkNotNull(result.job), result.notice, result.rows)
+            synchronized(fileLock) { writeAtomically(result.file(), Json.encodeToString(Stored.serializer(), saved).encodeToByteArray(), durable = true) }
+            list.removeAt(idx); writeList(list, clears = true)
+            synchronized(inbox) { results = listOf(result) + results }
+            propose(1, result); showedTerminal = true
+        }
+
         fun handleErr(list: MutableList<Saved>, job: JsonPrimitive, e: BatchFailure) = when {
             e.stopped -> stopped = true
             e.temporary || e.busy -> unreachable = true
             e.missing -> list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { idx ->
-                val wasLegacy = list[idx].legacy; list.removeAt(idx); writeList(list)
-                if (!wasLegacy) { propose(1, View(scope, e.words)); showedTerminal = true }
+                if (list[idx].legacy) { list.removeAt(idx); writeList(list) }
+                else finish(list, idx, View(scope, e.words, job = job))
             } ?: Unit
             else -> throw e
         }
@@ -317,10 +355,8 @@ internal class ServerBatch(
             val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }
             if (!snapshot.working) {
-                list.removeAt(idx); writeList(list, clears = true); onQueueChanged()
-                val result = View(scope, snapshot.notice, rows, working = false, job = job)
-                results = listOf(result.copy(notice = snapshot.notice.replace(RequestsWords["batch_finished"], RequestsWords["another_finished"]))) + results
-                propose(1, result); showedTerminal = true; return
+                finish(list, idx, View(scope, snapshot.notice, rows, job = job))
+                onQueueChanged(); return
             }
             if (list[idx].legacy) { list[idx] = list[idx].copy(legacy = false); writeList(list) }
             propose(rank, View(scope, snapshot.notice, rows, working = true, job = job))
