@@ -258,7 +258,7 @@ internal class ServerBatch(
                 }.sortedByDescending { it.job.toString().toULong() }
                 // Interrupted after the result was flushed, before removing its work.
                 if (list.removeAll { e -> e.session == session && restored.any { it.job == e.job } }) writeList(list, clears = true)
-                results = restored
+                synchronized(inbox) { results = restored }
                 loaded = scope
                 restored.firstOrNull()?.let { put(it) }
             }

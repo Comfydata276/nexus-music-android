@@ -1510,6 +1510,34 @@ class ServerBatchTest {
     }
 
     @Test
+    fun p102NewSubmissionKeepsOnlyUnseenResults() = runBlocking {
+        val dir = tempDir("p102-submit")
+        try {
+            val target = FakeTarget(scope())
+            val jobs = AtomicLong()
+            val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, call = { _, step, _ ->
+                when (step) {
+                    "batch_begin" -> buildJsonObject { put("job", jobs.incrementAndGet()) }
+                    "batch_queue" -> queueJson(emptyMap())
+                    "batch_progress" -> progressJson(false)
+                    else -> error("unexpected $step")
+                }
+            })
+            for (title in listOf("Sun", "Moon")) assertNull(batch.submit(target, "Finch | | $title", false))
+            val page = launch(Dispatchers.IO) { batch.follow(target) }
+            try {
+                waitUntil(msg = "both finished") { batch.state.value.ended.size == 1 && !batch.state.value.pending }
+                val both = batch.state.value
+                val unseen = both.ended.single()
+                batch.seen(both)
+                assertNull(batch.submit(target, "Finch | | Stars", false))
+                waitUntil(msg = "new batch shown") { batch.state.value.job == JsonPrimitive(3L) }
+                assertEquals(listOf(unseen), batch.state.value.ended)
+            } finally { page.cancelAndJoin() }
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test
     fun p102UnseenResultsSurviveRestartAndNeverCompleteWorkAgain() = runBlocking {
         val dir = tempDir("p102-unseen")
         try {

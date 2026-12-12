@@ -74,7 +74,7 @@ internal class RequestsDoor(private val places: Int = PLACES) {
         const val PLACES = 2
 
         /** Core's `APP_FLIGHT_MAX` (`core/src/nexus/client.rs`, private) at the pinned commit
-         *  `cef1e09`: app calls in flight at once, over which core refuses one unsent. */
+         *  `e0a61e2b`: app calls in flight at once, over which core refuses one unsent. */
         const val CORE_APP_FLIGHT_MAX = 4
 
         /** The calls that change something, or follow a change: they go ahead of reads. */
