@@ -1106,18 +1106,21 @@ class ServerBatchTest {
         val dir = tempDir("p98b-down")
         try {
             val up = AtomicBoolean(false)
-            val server = P98bServer(dir, 9, lookup = { _, _ -> if (up.get()) released else failedLook(down = true) })
+            // (The fourth look-up is held till the page is left: never all nine, however slow the machine.)
+            val tries = AtomicInteger(); val held = java.util.concurrent.CountDownLatch(1); val left = java.util.concurrent.CountDownLatch(1)
+            val server = P98bServer(dir, 9, lookup = { _, _ ->
+                if (up.get()) released else { if (tries.incrementAndGet() == 4) { held.countDown(); left.await() }; failedLook(down = true) } })
             val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
-            waitUntil(msg = "some passes into the outage") { server.looks() >= 3 }
+            waitUntil(msg = "some passes into the outage") { held.count == 0L }
             val words = server.batch.state.value.notice
-            page.cancelAndJoin()
+            page.cancel(); left.countDown(); page.join()
             assertTrue("nothing is sent: ${server.seen}", server.seen.none { it.startsWith("send") })
             for (pass in server.seen.joinToString(",").split("pass").drop(1)) assertTrue("one look-up a pass: ${server.seen}", pass.split("look").size <= 2)
             assertEquals("Your Nexus server is working through this batch.", words)
             assertEquals("the list as 0.9.15 reads it, no line started", emptyMap<Int, JsonElement>(), server.saved().resolutions)
             val notes = Json.parseToJsonElement(p98Notes(dir).readText()).jsonObject.getValue("1").jsonObject
             val tried = (0..8).filter { server.looks(it) > 0 }
-            assertTrue("a look-up for some, not yet for all: $tried", tried.size in 3..8)
+            assertEquals("a look-up for some, not yet for all: $tried", 4, tried.size)
             assertEquals("those whose own look-up failed are noted, no other", tried.map(Int::toString).toSet(), notes.keys)
             assertTrue(notes.values.all { it.jsonObject["failed"] == JsonPrimitive(true) })
             up.set(true)
