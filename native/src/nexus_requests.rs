@@ -196,7 +196,7 @@ fn run(given: In) -> Result<Value, RequestError> {
             "upgrade_title": requests::APP_UPGRADE_TITLE.replace("this PC", "this phone"),
             "cleanup_retry": requests::APP_REMOVAL_RETRY,
             "changed": Refusal::NoLongerListed.app_sentence(),
-            "batch_watch_gap": requests::APP_BATCH_WATCH_GAP_SECS.to_string(),
+            "batch_watch_gap": requests::APP_BATCH_WATCH_GAP_SECS.to_string(), "batch_wait": requests::RESOLUTION_WAIT_SECONDS.to_string(),
             "batch_finished": requests::Completed::Batch.sentence(),
             "another_finished": requests::APP_BATCH_ANOTHER_FINISHED.replace("import", "batch"),
         }),

@@ -1059,6 +1059,7 @@ class ServerBatchTest {
         val dir: File, val songs: Int,
         val lookup: (line: Int, n: Int) -> JsonObject = { _, _ -> released },
         val send: (line: Int, n: Int) -> JsonObject = { _, _ -> buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) } },
+        clock: () -> Long = { System.nanoTime() / 1_000_000L },
     ) {
         val seen = CopyOnWriteArrayList<String>()
         val released: MutableMap<Int, JsonElement> = java.util.concurrent.ConcurrentHashMap()
@@ -1067,7 +1068,7 @@ class ServerBatchTest {
                 n -> """{"artist":"Wren Hollow","album":"","song":"Field Song $n"}""" })
         }
         fun looks(line: Int? = null) = seen.count { if (line == null) it.startsWith("look") else it == "look $line" }
-        val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60, call = { _, step, fields ->
+        val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60, clock = clock, call = { _, step, fields ->
             val arg = buildJsonObject(fields)
             when (step) {
                 "batch_queue" -> queueJson(if (released.size < songs) mapOf(1L to "parked") else emptyMap())
@@ -1402,6 +1403,36 @@ class ServerBatchTest {
             assertTrue("$kills", kills.size >= 2)
             for (kill in kills) for (n in 1..2) if ("Field Song $n" in kill.getValue("nexus-requests-batches-1.json"))
                 assertTrue("list $n is there without its note: $kill", "\"$n\":$late" in kill["nexus-requests-batch-notes-1.json"].orEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P100: the server takes no answer later than five minutes after it asked, but goes on showing the song
+     *  as asked for while it works through others. One whose look-up keeps failing is tried till then, and no
+     *  more. One that failed and was found after all still has its answer sent: only look-ups stop. */
+    @Test
+    fun p100ASongThatKeepsFailingIsNotTriedPastTheServersWait() = runBlocking {
+        val dir = tempDir("p100-wait")
+        try {
+            val on = AtomicLong(); val found = AtomicBoolean(); val reached = AtomicBoolean()
+            val server = P98bServer(dir, 2, clock = { System.nanoTime() / 1_000_000L + on.get() },
+                lookup = { line, _ -> if (line == 1 && found.get()) released else failedLook(down = false) },
+                send = { _, _ -> if (!reached.get()) throw org.medianexus.music.core.CoreHttp.Busy(); buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) } })
+            val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            waitUntil(msg = "tried some times") { server.looks(0) >= 3 }
+            on.set(290_000L)
+            val at = server.looks(0)
+            waitUntil(msg = "and still, before the five minutes are over") { server.looks(0) >= at + 3 }
+            found.set(true)
+            waitUntil(msg = "the other is found, and can't be sent yet") { "send 1" in server.seen }
+            on.set(300_000L); reached.set(true)
+            waitUntil(msg = "its answer goes out") { 1 in server.released }
+            val last = server.looks(); val passes = server.seen.count { it == "pass" }
+            waitUntil(msg = "the list is still read") { server.seen.count { it == "pass" } >= passes + 5 }
+            page.cancelAndJoin()
+            assertEquals("not tried again: ${server.seen.takeLast(12)}", last, server.looks())
+            assertTrue("its note still says that it failed", "\"failed\":true" in p98Notes(dir).readText())
         } finally {
             dir.deleteRecursively()
         }

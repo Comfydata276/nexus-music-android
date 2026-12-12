@@ -130,6 +130,7 @@ internal class ServerBatch(
     private val unasked = HashMap<Pair<String, Int>, Long>(); private var lookedAt = 0L
     /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100). */
     private val asked = HashMap<Pair<String, Int>, Long>()
+    private val waitMs by lazy { RequestsWords["batch_wait"].toLong() * 1_000L }
     private val breakMs by lazy { RequestsWords["batch_watch_gap"].toLong() * 1_000L }
     private fun look(): Long = wall().also { if (it - lookedAt !in 0..breakMs) unasked.clear(); lookedAt = it }
 
@@ -329,6 +330,9 @@ internal class ServerBatch(
             for (row in snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 }) {
                 if (!down) drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
+                // Failed, and the server's wait (which it began before this phone saw it) is over: it would take no answer (P100).
+                val line = job.content to row.index
+                if (line in failedAt && list[curIdx].resolutions[row.index] == null && clock() - asked.getValue(line) >= waitMs) continue
                 try {
                     down = resolve(target, list[curIdx], job, row.index, down) { updated ->
                         list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list, clears = row.index !in updated.resolutions) }
