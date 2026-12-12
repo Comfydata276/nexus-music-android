@@ -813,6 +813,8 @@
     <string name="nexus_history_setting_detail">Delete the listening history your Nexus server recorded for this account.</string>
     <string name="nexus_history_delete">Delete history</string>
     <string name="nexus_history_deleting">Deleting…</string>
+    <string name="nexus_batch_show">Show %1$d songs</string>
+    <string name="nexus_batch_hide">Hide songs</string>
     <string name="nexus_batch_open">Request a batch…</string>
     <string name="requests_in_progress">In progress</string>
     <string name="requests_didnt_go_through">Didn\'t go through</string>

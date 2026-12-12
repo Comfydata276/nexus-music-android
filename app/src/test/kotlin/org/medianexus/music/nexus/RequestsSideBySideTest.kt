@@ -1,6 +1,8 @@
 package org.medianexus.music.nexus
 
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
@@ -10,7 +12,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.WindowInfo
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -147,9 +156,30 @@ class RequestsSideBySideTest {
         }
     }
 
-    @Test
-    @Config(qualifiers = "w320dp-h640dp-mdpi")
-    fun p102bRequestsOnlyRetiresANoticeInView() {
+    // Robolectric does not draw the window. Run the layout pass that would compose
+    // the visible lazy rows on the device before reading its viewport or semantics.
+    private fun ComponentActivity.layoutRequests(): ViewRootForTest {
+        fun root(view: View): ViewRootForTest? = when (view) {
+            is ViewRootForTest -> view
+            is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { root(view.getChildAt(it)) }
+            else -> null
+        }
+        return checkNotNull(root(window.decorView)).also { it.measureAndLayoutForTest() }
+    }
+
+    private fun ComponentActivity.awaitFrame(ready: () -> Boolean) {
+        val main = shadowOf(Looper.getMainLooper())
+        val started = System.nanoTime()
+        do {
+            main.idleFor(40, TimeUnit.MILLISECONDS)
+            layoutRequests()
+            if (ready()) return
+            Thread.sleep(10)
+        } while (System.nanoTime() - started < TimeUnit.SECONDS.toNanos(30))
+        error("Requests did not show the expected result")
+    }
+
+    private fun savedResults(older: Int, newer: Int): Triple<Ui, File, File> {
         standIn.signIn(app)
         val graph = app.graph
         standIn.answer = { request ->
@@ -161,12 +191,26 @@ class RequestsSideBySideTest {
         val scope = until { graph.requestsRouter.access.value.takeIf { it.reachable }?.scope }
         val folder = account.account.dirs.data.resolve("nexus-requests-results-${scope.wire["restore"]}-${scope.wire["session"]}")
         folder.mkdirs()
-        fun result(job: Int) = folder.resolve("$job.json").apply {
-            writeText("""{"job":$job,"notice":"Result $job","rows":[{"title":"Song $job","detail":"On the list"}]}""")
+        fun result(job: Int, size: Int) = folder.resolve("$job.json").apply {
+            val rows = (1..size).joinToString(",") { n ->
+                val outcome = if (n % 3 == 0) "Look-up failed" else "On the list"
+                """{"title":"Song $job-$n","detail":"Artist $n · Band · $outcome"}"""
+            }
+            writeText("""{"job":$job,"notice":"Result $job","rows":[$rows]}""")
         }
-        val earlier = result(1)
-        val latest = result(2)
         val ui = Ui(graph, Navigator.fresh()).also { it.account = account; it.open(Route.Requests) }
+        val first = result(1, older)
+        val last = result(2, newer)
+        // Finish restoring both files before driving the paused Compose frame clock.
+        val endpoint = checkNotNull(graph.requestsRouter.access.value.endpoint)
+        runBlocking { account.requestsPages!!.serverBatch.show(endpoint, null, false) }
+        return Triple(ui, first, last)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun p102bRequestsOnlyRetiresANoticeInView() {
+        val (ui, earlier, latest) = savedResults(1, 1)
         val height = mutableStateOf(200.dp)
         val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val main = shadowOf(Looper.getMainLooper())
@@ -187,15 +231,61 @@ class RequestsSideBySideTest {
             }
             focus(true)
             // The two notices bracket the first song. Only the top notice fits at first.
-            until { main.idleFor(40, TimeUnit.MILLISECONDS); true.takeIf { !latest.exists() } }
+            screen.get().awaitFrame { !latest.exists() }
             assertTrue("the other notice was still below the fold", earlier.exists())
             // Another window takes focus while the page is still resumed underneath.
             focus(false)
             height.value = 600.dp
             main.idleFor(300, TimeUnit.MILLISECONDS)
+            screen.get().layoutRequests()
+            main.idleFor(120, TimeUnit.MILLISECONDS)
             assertTrue("the notice was under another window", earlier.exists())
             focus(true)
-            until { main.idleFor(40, TimeUnit.MILLISECONDS); true.takeIf { !earlier.exists() } }
+            screen.get().awaitFrame { !earlier.exists() }
+        } finally {
+            screen.pause().stop().destroy()
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun p102bThirtySongsStayOpenAndLongerResultsOnlyComposeSongsOnRequest() {
+        val (ui, _, latest) = savedResults(30, 31)
+        val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val main = shadowOf(Looper.getMainLooper())
+        fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
+        fun nodes() = all(screen.get().layoutRequests().semanticsOwner.rootSemanticsNode)
+        fun words(node: SemanticsNode) = node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+        fun press(label: String) {
+            val button = nodes().single { label in words(it) }
+            assertEquals(Role.Button, button.config[SemanticsProperties.Role])
+            assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+            main.idleFor(300, TimeUnit.MILLISECONDS)
+        }
+        try {
+            lateinit var window: WindowInfo
+            screen.get().setContent {
+                window = LocalWindowInfo.current
+                CompositionLocalProvider(LocalUi provides ui) { NexusTheme(THEMES[0]) { RequestsPage() } }
+            }
+            main.idleFor(80, TimeUnit.MILLISECONDS)
+            screen.windowFocusChanged(true)
+            main.idleFor(120, TimeUnit.MILLISECONDS)
+            assertTrue("result window focused", window.isWindowFocused)
+            screen.get().awaitFrame { "Result 2" in nodes().flatMap(::words) }
+            val closed = nodes().flatMap(::words)
+            assertTrue("the next notice and its first song fit", "Song 1-1" in closed)
+            assertFalse(closed.any { it.startsWith("Song 2-") })
+            assertTrue("On the list (21) · Look-up failed (10)" in closed)
+            assertFalse("Show 30 songs" in closed)
+            screen.get().awaitFrame { !latest.exists() }
+            press("Show 31 songs")
+            screen.get().awaitFrame { "Hide songs" in nodes().flatMap(::words) }
+            assertTrue("expanded songs should begin with the first row", "Song 2-1" in nodes().flatMap(::words))
+            press("Hide songs")
+            screen.get().awaitFrame { "Show 31 songs" in nodes().flatMap(::words) }
+            assertFalse(nodes().flatMap(::words).any { it.startsWith("Song 2-") })
         } finally {
             screen.pause().stop().destroy()
             main.idleFor(100, TimeUnit.MILLISECONDS)

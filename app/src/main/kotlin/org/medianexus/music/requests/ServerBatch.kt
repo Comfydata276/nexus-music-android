@@ -55,7 +55,7 @@ internal fun mergePassNotice(viewRank: Int, best: ServerBatch.View?, previous: S
     if (errNotice == null) return best?.copy(pending = pending)
     if (viewRank == 1 && best != null) return best.copy(notice = "${best.notice}\n$errNotice", working = false, pending = pending)
     val kept = best ?: previous?.takeIf { it.scope?.sameSession(scope) == true }
-    return ServerBatch.View(scope, errNotice, kept?.rows.orEmpty(), working = false, job = kept?.job, pending = pending)
+    return ServerBatch.View(scope, errNotice, kept?.rows.orEmpty(), working = false, job = kept?.job, pending = pending, finished = kept?.finished == true)
 }
 
 internal fun signedOutNotice(oldJobs: Int, oldUnsent: Int): String? = listOfNotNull(
@@ -84,6 +84,8 @@ internal class ServerBatch(
         val pending: Boolean = false,
         /** Lists that ended before this one, newest first, each with its lines and what it ended with. */
         val ended: List<View> = emptyList(),
+        /** A terminal reply or a restored result. A paused live batch also has working=false. */
+        val finished: Boolean = false,
     )
 
     @Serializable private data class Stored(val job: JsonPrimitive, val notice: String, val rows: List<Row>)
@@ -268,7 +270,7 @@ internal class ServerBatch(
                 val restored = current.listFiles().orEmpty().mapNotNull { file ->
                     if (file.extension != "json" || file.nameWithoutExtension.toULongOrNull() == null) return@mapNotNull null
                     runCatching { Json.decodeFromString<Stored>(file.readText()) }.getOrNull()?.takeIf { "${it.job}.json" == file.name }
-                        ?.let { View(scope, it.notice, it.rows, job = it.job) }
+                        ?.let { View(scope, it.notice, it.rows, job = it.job, finished = true) }
                 }.sortedByDescending { it.job.toString().toULong() }
                 // Interrupted after the result was flushed, before removing its work.
                 if (list.removeAll { e -> e.session == session && restored.any { it.job == e.job } }) writeList(list, clears = true)
@@ -340,7 +342,8 @@ internal class ServerBatch(
             }
         }
 
-        private fun finish(list: MutableList<Saved>, idx: Int, result: View) {
+        private fun finish(list: MutableList<Saved>, idx: Int, reply: View) {
+            val result = reply.copy(finished = true)
             val saved = Stored(checkNotNull(result.job), result.notice, result.rows)
             synchronized(fileLock) { writeAtomically(result.file(), Json.encodeToString(Stored.serializer(), saved).encodeToByteArray(), durable = true) }
             list.removeAt(idx); writeList(list, clears = true)

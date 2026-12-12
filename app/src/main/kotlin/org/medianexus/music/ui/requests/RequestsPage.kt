@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -24,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -36,6 +38,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -47,6 +50,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
 import org.medianexus.music.requests.RequestsWords
+import org.medianexus.music.requests.ServerBatch
 import org.medianexus.music.core.Pending
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.Refreshable
@@ -153,6 +157,7 @@ fun RequestsPage() {
     }
 
     val list = rememberLazyListState()
+    val expanded = remember(here.key, ownBatch?.job) { mutableStateMapOf<String, Boolean>() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val window = LocalWindowInfo.current
     LaunchedEffect(lifecycle, visible, here.connected, batchEntry, ownBatch, window) {
@@ -188,10 +193,10 @@ fun RequestsPage() {
                         item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
                     }
                     item(key = "batch-notice/${ownBatch?.job}") { BatchNotices(here.connected, batchWords, ownBatch) }
-                    itemsIndexed(ownBatch?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line -> BatchLine(line) }
+                    if (ownBatch != null) batchSongs(ownBatch, "batch", expanded)
                     for (list in ownBatch?.ended.orEmpty()) {
                         item(key = "ended/${list.job}") { Warning(list.notice) }
-                        itemsIndexed(list.rows, key = { index, _ -> "ended/${list.job}/$index" }) { _, line -> BatchLine(line) }
+                        batchSongs(list, "ended/${list.job}", expanded)
                     }
                 }
                 // What heads the page: why there is no list (or asking again failed), and the
@@ -457,6 +462,33 @@ internal fun batchNotice(connected: Boolean, words: Pair<String, Pair<Any?, Stri
     val said = batchNotice(connected, words, own)
     if (!said.isNullOrEmpty()) Warning(said)
     if (connected && own?.job != null && !own.working && own.notice != said) Warning(own.notice)
+}
+
+/** Keep the notice in its own list item. Only that item's visibility marks a result seen. */
+private fun LazyListScope.batchSongs(batch: ServerBatch.View, key: String, expanded: MutableMap<String, Boolean>) {
+    val rows = batch.rows
+    if (batch.finished && rows.size > 30) {
+        val open = expanded[key] == true
+        item(key = "summary/${batch.job}") {
+            // Stored rows keep the artist and outcome together. An artist may contain a middle dot.
+            val counts = remember(rows) {
+                rows.groupingBy { it.detail.substringAfterLast(" · ") }.eachCount()
+                    .entries.joinToString(" · ") { (outcome, count) -> "$outcome ($count)" }
+            }
+            Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                BasicText(counts, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
+                val songs = stringResource(R.string.songs_named, rows.size)
+                TextButton(
+                    if (open) stringResource(R.string.nexus_batch_hide) else stringResource(R.string.nexus_batch_show, rows.size),
+                    onClick = { expanded[key] = !open },
+                    modifier = if (open) Modifier.semantics { stateDescription = songs } else Modifier,
+                    maxLines = Int.MAX_VALUE,
+                )
+            }
+        }
+        if (!open) return
+    }
+    itemsIndexed(rows, key = { index, _ -> "$key/$index" }) { _, line -> BatchLine(line) }
 }
 
 /** One song of a batch asked for here, with how it stands. */
