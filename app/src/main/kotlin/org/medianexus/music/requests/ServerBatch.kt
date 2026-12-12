@@ -330,9 +330,10 @@ internal class ServerBatch(
             for (row in snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 }) {
                 if (!down) drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
-                // Failed, and the server's wait (which it began before this phone saw it) is over: it would take no answer (P100).
+                // Failed, and the server's wait (begun before this phone saw it, and once only: a list that goes back in the
+                // queue keeps it) is over: it would take no answer (P100).
                 val line = job.content to row.index
-                if (line in failedAt && list[curIdx].resolutions[row.index] == null && clock() - asked.getValue(line) >= waitMs) continue
+                if (line in failedAt && list[curIdx].resolutions[row.index] == null && asked[line]?.let { clock() - it >= waitMs } == true) continue
                 try {
                     down = resolve(target, list[curIdx], job, row.index, down) { updated ->
                         list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list, clears = row.index !in updated.resolutions) }

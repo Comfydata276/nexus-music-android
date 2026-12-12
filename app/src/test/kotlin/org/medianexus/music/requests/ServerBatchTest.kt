@@ -1086,6 +1086,7 @@ class ServerBatchTest {
                     seen += "send $line"
                     send(line, seen.count { it == "send $line" }).also { released[line] = arg.getValue("release") }
                 }
+                "batch_begin" -> { seen += "begin"; buildJsonObject { put("job", 1) } }
                 else -> error("unexpected $step")
             }
         })
@@ -1436,6 +1437,29 @@ class ServerBatchTest {
             page.cancelAndJoin()
             assertEquals("not tried again: ${server.seen.takeLast(12)}", last, server.looks())
             assertTrue("its note still says that it failed", "\"failed\":true" in p98Notes(dir).readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P100 fix round: a list begun in the middle of a pass, answered with the number of the list being read,
+     *  takes back when its lines were asked for. The pass goes on, and a song that failed is still tried. */
+    @Test
+    fun p100AListBegunInTheMiddleOfAPassDoesNotEndIt() = runBlocking {
+        val dir = tempDir("p100-begun")
+        try {
+            lateinit var server: P98bServer
+            server = P98bServer(dir, 2, lookup = { line, n ->
+                if (line == 0 && n == 2) server.batch.submit(FakeTarget(scope(session = 10)), "Wren Hollow | | Field Song 0\nWren Hollow | | Field Song 1", false)
+                failedLook(down = false)
+            })
+            val said = CopyOnWriteArrayList<String>()
+            val listen = launch(Dispatchers.Unconfined) { server.batch.state.collect { said += it.notice } }
+            val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            waitUntil(msg = "begun, and tried again after it") { server.seen.indexOf("begin").let { at -> at >= 0 && server.seen.drop(at).count { it == "look 1" } >= 2 } }
+            page.cancelAndJoin(); listen.cancelAndJoin()
+            assertEquals("the same pass goes on to the other song: ${server.seen}", "look 1", server.seen[server.seen.indexOf("begin") + 1])
+            assertFalse("no error is said: ${said.distinct()}", "Couldn't read the request batch." in said)
         } finally {
             dir.deleteRecursively()
         }
