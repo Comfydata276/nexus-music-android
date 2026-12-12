@@ -69,9 +69,9 @@ fun RequestsPage() {
     val pages = here.pages
     val batch by pages.serverBatch.state.collectAsStateWithLifecycle()
     val queueRaw by pages.queue.state.collectAsStateWithLifecycle()
-    // The list this phone's own batch block shows is not also an "In progress" row (C79).
+    // What this phone's own batch block shows is not also a row below (C79, P99).
     val ownBatch = batch.takeIf { pages.batchVisible(it.scope) }
-    val queue = remember(queueRaw, access.scope, ownBatch?.job) { queueRaw.forScope(access.scope).showing(ownBatch?.job) }
+    val queue = remember(queueRaw, access.scope, ownBatch?.job, ownBatch?.ended) { queueRaw.forScope(access.scope).beside(ownBatch) }
     val liveChanges by pages.queue.liveChanges.collectAsStateWithLifecycle()
     val resources = LocalResources.current
     val upgrade = ui.graph.requestsUpgrade

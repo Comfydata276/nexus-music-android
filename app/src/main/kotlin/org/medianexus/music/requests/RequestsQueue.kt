@@ -33,6 +33,12 @@ internal data class QueueView(
         val got = runCatching { parseQueueReply(org.medianexus.music.core.Core.nexusRequestStep(step)) }.getOrNull() as? QueueReply.Got ?: return this
         return copy(inProgress = got.inProgress, failed = got.failed, sidebar = got.sidebar)
     }
+    /** The same beside all the batch block shows: a list that failed reads there, with its songs and why,
+     *  and under "Didn't go through" only once the block gives way (P99, as the PC's `beside_block`). */
+    fun beside(own: ServerBatch.View?): QueueView {
+        val there = (own?.ended.orEmpty() + listOfNotNull(own)).mapNotNull { it.job?.longOrNull }.toSet()
+        return showing(own?.job).let { it.copy(failed = it.failed.filter { row -> row.job !in there }) }
+    }
 }
 
 /** The Library row's words: "Requests (n)" from the queue view only while connected (as the

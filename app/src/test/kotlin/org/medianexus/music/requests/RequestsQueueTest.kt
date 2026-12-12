@@ -189,6 +189,25 @@ class RequestsQueueTest {
         assertEquals("nothing read: nothing to show", QueueView(), QueueView().showing(JsonPrimitive(1)))
     }
 
+    /** A list that failed as a whole reads in the block, with its songs and why, not also under "Didn't go through". */
+    @Test
+    fun p99AFailedListInTheBlockIsNotAlsoUnderDidntGoThrough() {
+        val items = Json.parseToJsonElement((1..4).joinToString(",", "[", "]") { job ->
+            val state = if (job == 1) """{"state":"batch_working","added":0,"total":6}""" else """{"state":"failed","reason":"lidarr_unavailable"}"""
+            """{"job":$job,"kind":"batch","release":null,"artist_id":null,"title":"","artist":"","cover":"","state":$state}"""
+        })
+        val rows = Core.nexusRequestStep(buildJsonObject { put("step", "queue_shown"); put("items", items); put("shown", JsonNull) })
+        val got = parseQueueReply(JsonObject(rows + ("items" to items))) as QueueReply.Got
+        val view = QueueView(inProgress = got.inProgress, failed = got.failed, sidebar = got.sidebar, items = got.items)
+        assertEquals(listOf(2L, 3L, 4L), view.failed.map { it.job })
+        fun own(job: Int?, vararg ended: Int) = ServerBatch.View(job = job?.let { JsonPrimitive(it) }, ended = ended.map { ServerBatch.View(job = JsonPrimitive(it)) })
+        fun shown(own: ServerBatch.View?) = view.beside(own).let { it.inProgress.map(QueueRow::job) to it.failed.map(QueueRow::job) }
+        assertEquals("the one in the block", listOf(1L) to listOf(3L, 4L), shown(own(2)))
+        assertEquals("and those that ended before it", emptyList<Long>() to listOf(4L), shown(own(1, 3, 2)))
+        assertEquals("the block gave way", listOf(1L) to listOf(2L, 3L, 4L), shown(own(null)))
+        assertEquals(shown(own(null)), shown(null))
+    }
+
     @Test
     fun emptyNoticeHiddenWhenQueueHasLiveOrFailedRowsButGenuineFailureStillShown() {
         val emptyMsg = "You haven't asked for any music yet. Search for something that isn't in your library to make a request."

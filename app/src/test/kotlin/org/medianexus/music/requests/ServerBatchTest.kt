@@ -1325,4 +1325,40 @@ class ServerBatchTest {
             dir.deleteRecursively()
         }
     }
+
+    /** P99: a list that failed as a whole, its result kept under the next one: not also a row under
+     *  "Didn't go through", and a row there again once the kept result is gone. */
+    @Test
+    fun p99AListThatFailedAsAWholeIsInOnePlace() = runBlocking {
+        val dir = tempDir("p99-failed")
+        try {
+            val failed = AtomicBoolean(); val jobs = AtomicLong(); val why = "The Nexus server couldn't deal with the request."
+            val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 30, errorWaitMs = 20, maxErrorWaitMs = 60, call = { _, step, fields ->
+                val arg = buildJsonObject(fields)
+                when (step) {
+                    "batch_begin" -> buildJsonObject { put("job", jobs.incrementAndGet()) }
+                    "batch_queue" -> queueJson((1..jobs.get()).filter { it != 1L || !failed.get() }.associateWith { "working" })
+                    "batch_progress" -> if (failed.get() && arg.getValue("job") == JsonPrimitive(1L)) progressJson(false, why) else progressJson(true)
+                    else -> error("unexpected $step")
+                }
+            })
+            val target = FakeTarget(scope(session = 10))
+            assertNull(batch.submit(target, "Wren Hollow | | Song One", false))
+            assertNull(batch.submit(target, "Wren Hollow | | Song Two", false))
+            val items = Json.parseToJsonElement("""[{"job":1,"kind":"batch","release":null,"artist_id":null,"title":"","artist":"","cover":"","state":{"state":"failed","reason":"not_dealt_with"}}]""")
+            val queue = QueueView(failed = listOf(QueueRow(1, "List of albums", why)), items = items)
+            val page = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "the first is begun and worked through") { batch.state.value.job == JsonPrimitive(1L) && jobs.get() == 2L }
+            failed.set(true)
+            waitUntil(msg = "the second in the block, the first under it with why") {
+                batch.state.value.let { it.job == JsonPrimitive(2L) && it.ended.singleOrNull()?.let { e -> e.job == JsonPrimitive(1L) && e.notice == why } == true } }
+            assertEquals("in the block only", emptyList<QueueRow>(), queue.beside(batch.state.value).failed)
+            assertNull(batch.submit(target, "Wren Hollow | | Song Three", false))
+            waitUntil(msg = "the next batch clears the kept result") { batch.state.value.let { it.job != null && it.ended.isEmpty() } }
+            page.cancelAndJoin()
+            assertEquals("a row again", listOf(1L), queue.beside(batch.state.value).failed.map { it.job })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
