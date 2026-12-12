@@ -1277,4 +1277,52 @@ class ServerBatchTest {
             again.cancelAndJoin()
         })
     }
+
+    /** P98b: a finished list's lines and hint stay on the page while the next list is worked through
+     *  (once each, apart from the list in the block, as another batch's), and after that one has
+     *  finished too; the next batch asked for clears them. */
+    @Test
+    fun p98bAFinishedListStaysWhileTheNextIsWorkedThrough() = runBlocking {
+        val dir = tempDir("p98b-ended")
+        try {
+            val done = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+            val missed = "The request batch has finished.\nRequest the batch again to finish the songs that were missed."
+            val jobs = AtomicLong()
+            val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 30, errorWaitMs = 20, maxErrorWaitMs = 60, call = { _, step, fields ->
+                val arg = buildJsonObject(fields)
+                when (step) {
+                    "batch_begin" -> buildJsonObject { put("job", jobs.incrementAndGet()) }
+                    "batch_queue" -> queueJson((1..jobs.get()).filter { it !in done }.associateWith { if (it == (1..9L).first { n -> n !in done }) "working" else "queued" })
+                    "batch_progress" -> arg.getValue("job").jsonPrimitive.long.let { job ->
+                        if (job in done) progressJson(false, missed, listOf(Triple(0, "Missed while this phone was away", false))) else progressJson(true)
+                    }
+                    else -> error("unexpected $step")
+                }
+            })
+            val target = FakeTarget(scope(session = 10))
+            assertNull(batch.submit(target, "Wren Hollow | | Song One", false))
+            assertNull(batch.submit(target, "Wren Hollow | | Song Two", false))
+            fun shown() = batch.state.value.let { v -> (listOf(v) + v.ended).map { e -> "${e.working} ${e.rows.singleOrNull()?.title} ${e.notice.lineSequence().first()}" } }
+            val page = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "the first is worked through") { shown() == listOf("true Song One Your Nexus server is working through this batch.") }
+            done += 1L
+            waitUntil(msg = "the second in the block, the first's result under it") {
+                shown() == listOf("true Song Two Your Nexus server is working through this batch.", "false Song One Another batch has finished.") }
+            assertEquals("with its hint", listOf("Request the batch again to finish the songs that were missed."), batch.state.value.ended.single().notice.lines().drop(1))
+            assertEquals("Wren Hollow · Missed while this phone was away", batch.state.value.ended.single().rows.single().detail)
+            done += 2L
+            val both = listOf("false Song Two The request batch has finished.", "false Song One Another batch has finished.")
+            waitUntil(msg = "both finished, each once") { shown() == both }
+            delay(120)
+            assertEquals("and they stay", both, shown())
+            page.cancelAndJoin()
+            assertEquals("off the page too", both, shown())
+            assertNull(batch.submit(target, "Wren Hollow | | Song Three", false))
+            val again = launch(Dispatchers.IO) { batch.follow(target) }
+            waitUntil(msg = "a new batch clears the old results") { shown() == listOf("true Song Three Your Nexus server is working through this batch.") }
+            again.cancelAndJoin()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

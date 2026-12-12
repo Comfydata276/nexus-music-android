@@ -81,6 +81,8 @@ internal class ServerBatch(
         /** The list these lines are of (working, finished, or kept beside an error). */
         val job: JsonPrimitive? = null,
         val pending: Boolean = false,
+        /** Lists that ended before this one, newest first, each with its lines and what it ended with. */
+        val ended: List<View> = emptyList(),
     )
 
     data class Row(val title: String, val detail: String)
@@ -113,6 +115,10 @@ internal class ServerBatch(
 
     private val shown = MutableStateFlow(View())
     val state: StateFlow<View> = shown
+    /** P98b: what each list ended with, newest first, till another batch is asked for: the next list takes
+     *  the block a few seconds after, and a person had not always read it. */
+    @Volatile private var results = emptyList<View>()
+    private fun put(view: View) { shown.value = view.copy(ended = results.filter { it.job != view.job && it.scope?.sameSession(view.scope ?: return@filter false) == true }) }
     private val turn = Mutex(); private val inbox = ArrayDeque<QueuedSubmit>(); private var inboxSeq = 0L; private val wake = Channel<Unit>(Channel.CONFLATED)
     private val fileLock = Any()
     /** The order this run's look-ups failed in, by list and line (see [Pass.attend]). */
@@ -127,6 +133,7 @@ internal class ServerBatch(
 
     fun submit(target: QueueTarget, songs: String, singles: Boolean): String? {
         val lines = try { readLines(songs) } catch (e: BatchFailure) { return e.words }
+        results = emptyList()
         val saved = saveSubmitted(target.scope, singles, lines)
         synchronized(inbox) { if (!saved) inbox.addLast(QueuedSubmit(target.scope, singles, lines)); inboxSeq++ }; wake.trySend(Unit); return null
     }
@@ -164,8 +171,8 @@ internal class ServerBatch(
                     if (target.active() && !pass.stopped && !pass.holdingFinished) {
                         val merged = mergePassNotice(pass.viewRank, pass.bestView, shown.value, scope, errNotice, pending = hasMore)
                         when {
-                            merged != null -> shown.value = merged
-                            inErr && !isErr && pass.viewRank == 0 -> shown.value = View(scope = scope, pending = hasMore)
+                            merged != null -> put(merged)
+                            inErr && !isErr && pass.viewRank == 0 -> put(View(scope = scope, pending = hasMore))
                             shown.value.scope?.sameSession(scope) == true && shown.value.pending != hasMore -> shown.value = shown.value.copy(pending = hasMore)
                             shown.value.scope == null && hasMore -> shown.value = View(scope = scope, pending = true)
                         }
@@ -294,11 +301,13 @@ internal class ServerBatch(
             val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }
             if (!snapshot.working) {
                 list.removeAt(idx); writeList(list); onQueueChanged()
-                propose(1, View(scope, snapshot.notice, rows, working = false, job = job)); showedTerminal = true; return
+                val result = View(scope, snapshot.notice, rows, working = false, job = job)
+                results = listOf(result.copy(notice = snapshot.notice.replace(RequestsWords["batch_finished"], RequestsWords["another_finished"]))) + results
+                propose(1, result); showedTerminal = true; return
             }
             if (list[idx].legacy) { list[idx] = list[idx].copy(legacy = false); writeList(list) }
             propose(rank, View(scope, snapshot.notice, rows, working = true, job = job))
-            if (flushNow && target.active() && !stopped) bestView?.let { shown.value = it.copy(pending = true) }
+            if (flushNow && target.active() && !stopped) bestView?.let { put(it.copy(pending = true)) }
             // C83b: once a look-up finds MusicBrainz `down`, this list's others wait for a later pass, noted
             // as failed (all in one write). A line that failed goes behind the others, longest ago first, so
             // one song MusicBrainz always fails on can't hold up the rest.

@@ -163,11 +163,10 @@ fun RequestsPage() {
                     }
                     val notice = batchNotice(here.connected, batchWords, ownBatch)
                     if (!notice.isNullOrEmpty()) item(key = "batch-notice") { Warning(notice) }
-                    itemsIndexed(ownBatch?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line ->
-                        Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp)) {
-                            BasicText(line.title, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
-                            BasicText(line.detail, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
-                        }
+                    itemsIndexed(ownBatch?.rows.orEmpty(), key = { index, _ -> "batch/$index" }) { _, line -> BatchLine(line) }
+                    for (list in ownBatch?.ended.orEmpty()) {
+                        item(key = "ended/${list.job}") { Warning(list.notice) }
+                        itemsIndexed(list.rows, key = { index, _ -> "ended/${list.job}/$index" }) { _, line -> BatchLine(line) }
                     }
                 }
                 // What heads the page: why there is no list (or asking again failed), and the
@@ -206,7 +205,7 @@ fun RequestsPage() {
                     }
                     // Nothing on its way, or why Lidarr couldn't say (which is said under what has
                     // arrived, too: that much is known on the phone).
-                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue, ownLines = !ownBatch?.rows.isNullOrEmpty())) {
+                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue, ownLines = !ownBatch?.rows.isNullOrEmpty() || !ownBatch?.ended.isNullOrEmpty())) {
                         item(key = "empty", contentType = "said") { Said(waiting.empty, onRetry = if (waiting.failed) model::again else null) }
                     }
                 }
@@ -427,3 +426,12 @@ private fun QueueRowItem(row: org.medianexus.music.requests.QueueRow) {
     }
 internal fun batchNotice(connected: Boolean, words: Pair<String, Pair<Any?, String?>>?, own: org.medianexus.music.requests.ServerBatch.View?) =
     if (connected) words?.takeIf { it.second == (own?.job to own?.notice) }?.first ?: own?.notice else null
+
+/** One song of a batch asked for here, with how it stands. */
+@Composable
+private fun BatchLine(line: org.medianexus.music.requests.ServerBatch.Row) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp)) {
+        BasicText(line.title, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
+        BasicText(line.detail, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
+    }
+}
