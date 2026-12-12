@@ -127,6 +127,7 @@ internal class FollowerService : Service() {
         if (ended) return
         if (last?.copy(positionMs = 0) != i.copy(positionMs = 0)) mark("in ${i.shown()}")
         last = i
+        if (BuildConfig.B2S_DARK_START && carry != 0 && !carried(i)) return // SPIKE b2s
         val want = i.decide(pc)
         if (want == null) {
             return end(i.blocked ?: if (i.pc == null) "no longer following a PC" else "another PC")
@@ -137,6 +138,41 @@ internal class FollowerService : Service() {
             mark("write failed: $e")
             end("write failed")
         }
+    }
+
+    // SPIKE b2s (4): after a hand-over taken in the dark this service keeps ONLY its foreground
+    // (a plain row; no card, session or control). It was entered with the app on screen, so it
+    // alone gives the process Android 17's right to the sound; the player's own foreground,
+    // entered from the dark, does not, and is muted within seconds. 0 no, 1 asked, 2 the phone has it.
+    private var carry = 0
+    private val unanswered = Runnable { if (!ended && carry == 1) { carry = 0; mark("B2S carry: no hand-over came of it"); last?.let(::apply) } }
+    private val playerGone = object : Runnable {
+        override fun run() {
+            if (ended || carry != 2) return
+            val own = nm.activeNotifications.any { it.id == 1001 && it.notification.flags and Notification.FLAG_FOREGROUND_SERVICE != 0 }
+            if (own) main.postDelayed(this, 10_000) else end("B2S carry: the player left the foreground")
+        }
+    }
+
+    /** True: go on and decide as a follower. */
+    private fun carried(i: FollowIn): Boolean {
+        if (i.blocked == "signed out" || i.blocked == "Offline on") return true
+        val here = i.blocked == "this phone plays" || i.pc == null
+        if (carry == 1) {
+            if (!here) return false
+            carry = 2
+            main.removeCallbacks(unanswered)
+            nm.notify(ROW, base().setOngoing(true).setContentTitle("Playing on this phone").setContentText("Handed over by ${last?.pcName.orEmpty().ifEmpty { "your PC" }}").build())
+            mark("B2S carry: the phone has the music; plain row only")
+            main.postDelayed(playerGone, 10_000)
+            return false
+        }
+        if (i.pc == pc && i.blocked == null) {
+            carry = 0
+            mark("B2S carry over: following again")
+            return true
+        }
+        return i.pc != null && i.pc != pc
     }
 
     private fun swap(playing: Boolean, i: FollowIn) {
@@ -328,7 +364,8 @@ internal class FollowerService : Service() {
         /** SPIKE b2s: the remote card and its session go now (main thread), before the player's own
          *  session turns active; the follow itself (row, hold) stays until "this phone plays" ends it. */
         fun dropCard(why: String) {
-            life?.takeIf { !it.ended }?.let { it.nm.cancel(CARD); it.releaseSession("B2S $why"); it.mark("B2S card dropped: $why") }
+            life?.takeIf { !it.ended }?.let { it.nm.cancel(CARD); it.releaseSession("B2S $why"); it.face = null; it.carry = 1
+                it.main.removeCallbacks(it.unanswered); it.main.postDelayed(it.unanswered, 5_000); it.mark("B2S card dropped: $why") }
         }
         @Volatile private var starting = false
         /** A life ended while the app was on screen: the next entry needs a fresh visible visit. */
