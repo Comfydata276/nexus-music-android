@@ -33,8 +33,6 @@ use crate::{call_private, client::{link_authorized, link_claim_for_stop, link_ph
 
 #[path = "link_volume_keys.rs"]
 mod volume_keys;
-#[path = "follow_hold.rs"]
-mod follow_hold;
 use volume_keys::{HardwareKey, LegacyKeys, PendingKeys};
 
 const UNAVAILABLE: &str = "The phone's link turn could not be completed.";
@@ -311,22 +309,6 @@ struct Input {
     /// decided here (`HostSide::credit`), not in the app.
     #[serde(default)]
     events: Vec<HostEvent>,
-    /// One-host mode (P71): the app on screen, its screen lit as well (`presenting`), the
-    /// playback service in Android's foreground, and Android refusing the card since the last
-    /// turn. Absent: no card decided. (The turn's own pace does not read them.)
-    #[serde(default)]
-    follow: Option<FollowSeen>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-struct FollowSeen {
-    visible: bool,
-    // (P71 slice B paces the turns by it; slice A's quiet cadence was taken out.)
-    #[allow(dead_code)]
-    presenting: bool,
-    service_foreground: bool,
-    #[serde(default)]
-    card_failed: bool,
 }
 
 pub(crate) use crate::link_contract::HostEvent;
@@ -848,9 +830,6 @@ pub(crate) struct Phone {
     host: Option<HostSide>,
     /// One-host mode: the offer just taken, for the app to play.
     offer: Option<nexus_core::link::device::OfferTaken>,
-    /// One-host mode (P71): the follower card's hold, and the line client's status last given.
-    follow_hold: follow_hold::FollowHold,
-    follow_line: Option<nexus_core::nexus::client::LineStatus>,
     /// P84/P85: coalesce and pace outgoing like and playlist hints after server confirmation.
     like_outbox: nexus_core::likes::LikeOutbox,
     playlist_outbox: nexus_core::own_lists::PlaylistOutbox,
@@ -899,8 +878,6 @@ impl Phone {
             volume_expired: 0,
             volume_expiry_shown: false,
             offer: None,
-            follow_hold: follow_hold::FollowHold::default(),
-            follow_line: None,
             like_outbox: nexus_core::likes::LikeOutbox::default(),
             playlist_outbox: nexus_core::own_lists::PlaylistOutbox::default(),
             #[cfg(test)]
@@ -1375,7 +1352,7 @@ impl Phone {
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
         other_host_named: &dyn Fn(u64),
     ) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events, follow } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
         let mut contract_broken = Vec::new();
         // C6: with the switch off nothing of the port's events is sent.
         if self.host.is_none() && !events.is_empty() {
@@ -1390,7 +1367,6 @@ impl Phone {
         }
         if let Some(status) = line_status.as_deref().and_then(line_status_of) {
             self.device.host_line_status(status);
-            self.follow_line = Some(status);
         }
         let continuing = matches!(&event, Event::FinishPull { work, .. } if self.continuing_pull(*work));
         let reply_peer = Cell::new(None);
@@ -2185,29 +2161,6 @@ impl Phone {
         self.drain_press_outcomes();
         let brief = turn.player.brief();
         let host = self.host.is_some().then(|| self.host_snapshot(now_ms, &authorized, &brief, sound_words, waiting));
-        // P71: the follower card, decided once a turn from core's view and the app's facts.
-        let card = follow.filter(|_| self.host.is_some()).map(|follow| {
-            use follow_hold::{Host, Line};
-            use nexus_core::{link::host::Shown, nexus::client::LineStatus};
-            let rule = self.device.host_rule();
-            self.follow_hold.turn(follow_hold::Seen {
-                now_ms, visible: follow.visible, service_foreground: follow.service_foreground, card_failed: follow.card_failed,
-                host: match rule.map(|rule| rule.shown()) {
-                    Some(Shown::Here) => Host::Here,
-                    Some(Shown::There { .. }) => Host::There,
-                    Some(Shown::Held { .. }) => Host::Held,
-                    Some(Shown::Nobody) | None => Host::Nobody,
-                },
-                in_car: rule.is_some_and(|rule| rule.in_car()),
-                line: match self.follow_line {
-                    None | Some(LineStatus::Ready) => Line::Up,
-                    Some(LineStatus::Opening | LineStatus::Reopening | LineStatus::Unavailable) => Line::Down,
-                    Some(LineStatus::Away | LineStatus::Offline | LineStatus::Disabled | LineStatus::Unsupported) => Line::Gone,
-                },
-                moving: offer || play_here_waiting || self.device.take_under_way(),
-                signed_out: forget_host,
-            })
-        });
         let next_ms = if self.host.is_some() {
             // (Core schedules a declined stop's retry in `next_deadline_ms`; a stop still under
             // way finishes on the turn the player's change wakes.)
@@ -2254,11 +2207,7 @@ impl Phone {
             "away": words::NOT_HERE,
         });
         let mut snapshot = snapshot;
-        // (The card's two minutes are no wake of their own: the turn's pace is the base's.)
         let next_ms = next_ms.into_iter().chain(self.legacy_keys.deadline()).min();
-        if let Some(card) = card {
-            snapshot["card"] = serde_json::to_value(card).unwrap_or(Value::Null);
-        }
         if steer {
             snapshot["volume_steps"] = self.device.volume_steps_ready(now_ms, &authorized).into();
             if let Some((level, can_set)) = self.device.steering_volume(now_ms, &authorized) {
@@ -5280,14 +5229,13 @@ mod tests {
                 let Ok(ServerFrame::Ready(ready)) = ServerFrame::read(body.to_string().as_bytes()) else { panic!("ready") };
                 Ingress::Ready { line, ready }
             };
-            let run_turn = |phone: &mut Phone, now_ms: u64, event: Event, visible: bool| {
+            let run_turn = |phone: &mut Phone, now_ms: u64, event: Event| {
                 let nonces = (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect();
                 let input = Input {
                     machine, now_ms, event,
                     player: PlayerState { account: Some(1), ..PlayerState::default() },
                     nonces, choices: Vec::new(), car: None, line_status: None, forget_host: false,
                     events: Vec::new(),
-                    follow: Some(FollowSeen { visible, presenting: visible, service_foreground: false, card_failed: false }),
                 };
                 phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
             };
@@ -5309,24 +5257,24 @@ mod tests {
                 payload: LikeHint::Songs(vec!["init".into()]).payload().unwrap(),
             };
             test_dispatch(machine, peer1, &init_hint);
-            let out0 = run_turn(&mut phone, 1_000, Event::Ingress, true);
+            let out0 = run_turn(&mut phone, 1_000, Event::Ingress);
             assert!(out0.effects.iter().any(|e| e.get("like_hint") == Some(&json!({"ids": ["init"]}))));
             assert!(like_sends(&out0).is_empty(), "receiving a hint must never send a hint");
 
             // Ordering (a): app goes behind (visible=false) before server's yes -> hint IS sent after 150 ms.
-            let out1 = run_turn(&mut phone, 2_000, Event::LikeSettled { id: "s1".into() }, false);
+            let out1 = run_turn(&mut phone, 2_000, Event::LikeSettled { id: "s1".into() });
             assert!(like_sends(&out1).is_empty(), "inside 150 ms coalesce window");
             assert!(out1.next_ms.is_some_and(|at| at <= 2_150), "wakes at 150 ms coalesce deadline");
-            let out2 = run_turn(&mut phone, 2_150, Event::Tick, false);
+            let out2 = run_turn(&mut phone, 2_150, Event::Tick);
             assert_eq!(like_sends(&out2), vec![LikeHint::Songs(vec!["s1".into()])]);
 
             // Ordering (g): LikeSettled queued, line drops (Cancel) and returns (Ready on line2) -> cleared, nothing sent late.
-            run_turn(&mut phone, 3_000, Event::LikeSettled { id: "s2".into() }, true);
+            run_turn(&mut phone, 3_000, Event::LikeSettled { id: "s2".into() });
             test_push_ingress(machine, Ingress::Cancel { line: line1 });
             test_push_ingress(machine, make_ready(line2));
-            let out_re = run_turn(&mut phone, 3_050, Event::Ingress, true);
+            let out_re = run_turn(&mut phone, 3_050, Event::Ingress);
             assert!(like_sends(&out_re).is_empty());
-            let out_late = run_turn(&mut phone, 3_200, Event::Tick, true);
+            let out_late = run_turn(&mut phone, 3_200, Event::Tick);
             assert!(like_sends(&out_late).is_empty(), "queued hint before drop must not send on new line");
 
             // P84b-min: single-lock take_link_batch drains Ready and a same-line like hint together.
@@ -5349,7 +5297,7 @@ mod tests {
             // And a single turn delivers Ready + first hint from that batch together.
             test_push_ingress(machine, make_ready(line3));
             test_dispatch(machine, peer3, &hint3);
-            let out_batch = run_turn(&mut phone, 4_100, Event::Ingress, true);
+            let out_batch = run_turn(&mut phone, 4_100, Event::Ingress);
             assert!(out_batch.effects.iter().any(|e| e.get("like_hint") == Some(&json!({"ids": ["batch-one"]}))));
 
             test_close_machine(machine);
@@ -5386,7 +5334,6 @@ mod tests {
                     player: PlayerState { account: Some(1), ..PlayerState::default() },
                     nonces, choices: Vec::new(), car: None, line_status: None, forget_host: false,
                     events: Vec::new(),
-                    follow: Some(FollowSeen { visible: true, presenting: true, service_foreground: false, card_failed: false }),
                 };
                 phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
             };
@@ -5501,7 +5448,7 @@ mod tests {
                 let nonces = (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect();
                 let input = Input {
                     machine, now_ms, event, player, nonces, choices: Vec::new(), car: None,
-                    line_status: None, forget_host: false, events: Vec::new(), follow: None,
+                    line_status: None, forget_host: false, events: Vec::new(),
                 };
                 phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
             };
@@ -5658,7 +5605,7 @@ mod tests {
                 player: local_player(false, "", ""),
                 nonces: (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect(),
                 choices: Vec::new(), car: None, line_status: None, forget_host: false,
-                events: Vec::new(), follow: None,
+                events: Vec::new(),
             }, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {});
             steer_turn(&mut steer_phone, 1_000);
             let blank = br#"{"speaks":2,"at":[1,1],"queue_number":1,"can_set_volume":true,"busy":false,"playing":false,"title":"North Arcade","artist":"Pine Atlas","steering":""}"#;

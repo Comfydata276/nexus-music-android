@@ -975,7 +975,6 @@ impl World {
             line_status: None,
             forget_host,
             events: self.events.clone(),
-            follow: None,
         };
         if !(failed_after && self.faults.keep_after_run) {
             self.events.clear();

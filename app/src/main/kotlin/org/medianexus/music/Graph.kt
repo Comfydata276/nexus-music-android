@@ -259,16 +259,11 @@ class Graph(
             car = { car.state.value.takeIf { BuildConfig.NEXUS_ONE_HOST } },
             speakTakeEnd = { words -> toasts.showTakeEnd(words) },
             playsHere = { toasts.playsHere() },
-            follow = { org.medianexus.music.nexus.FollowFacts(it.visible.value, interactive(), serviceForeground()) },
-            cardDecided = { card -> diagnostics.note(org.medianexus.music.nexus.FollowFacts.note(card)) },
             onLikeHint = { ids, all -> accounts.state.value?.keepingUp?.likeHintReceived(ids, all) },
             onLikeLineLost = { accounts.state.value?.keepingUp?.likeLineLost() },
             onPlaylistHint = { ids, all -> accounts.state.value?.keepingUp?.playlistHintReceived(ids, all) },
         )
     }
-
-    /** The playback service's own reading of Android's foreground while it runs (P71). */
-    @Volatile internal var serviceForeground: () -> Boolean = { false }
 
     /** The visible activity can move the followed device by one hardware volume step. */
     internal var adjustFollowedVolume: ((direction: Int, repeat: Boolean) -> Boolean)? = null
