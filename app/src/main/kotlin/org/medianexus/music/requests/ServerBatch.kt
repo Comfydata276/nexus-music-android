@@ -163,6 +163,8 @@ internal class ServerBatch(
                     var readFailed = false; var hardError: String? = null; var listHasItems = false
                     try { listHasItems = pass.run() }
                     catch (e: CancellationException) { throw e }
+                    // The local worker pool refused the operation before it began. Retry on the ordinary pass.
+                    catch (_: CoreHttp.Busy) { listHasItems = true }
                     catch (e: ReadFailure) { readFailed = true; hardError = e.words }
                     catch (e: BatchFailure) { if (e.switchedOff) onSwitchedOff(); hardError = e.words }
                     catch (_: IOException) { hardError = "Couldn't keep the batch on this phone." }
@@ -418,7 +420,7 @@ internal class ServerBatch(
                     // not begun): nothing was sent, so the line goes back exactly as it was, and the next
                     // visit starts it afresh without spending the one retry. Only the app ending leaves
                     // it Started: that is a cut-off.
-                    if (e is CancellationException || e is BatchFailure) retaining(original, originalNote)
+                    if (e is CancellationException || e is BatchFailure || e is CoreHttp.Busy) retaining(original, originalNote)
                     throw e
                 }
                 // C83b: it failed. No answer, and no cut-off: looked up again on a later pass, at core's
@@ -437,16 +439,22 @@ internal class ServerBatch(
             }
             else -> return down
         }
-        retaining(buildJsonObject {
-            put("Ready", buildJsonObject { put("release", release); put("sends", sends) })
+        fun ready(count: Int) = retaining(buildJsonObject {
+            put("Ready", buildJsonObject { put("release", release); put("sends", count) })
         }, note)
+        ready(sends)
         val now = look(); val watched = (now - (unasked[job.content to index] ?: now)) / 1_000L
-        val sent = ask(endpoint, "batch_resolve") {
-            put("job", job)
-            put("index", index)
-            put("release", release)
-            put("note", note ?: JsonNull)
-            put("watched_secs", watched)
+        val sent = try {
+            ask(endpoint, "batch_resolve") {
+                put("job", job)
+                put("index", index)
+                put("release", release)
+                put("note", note ?: JsonNull)
+                put("watched_secs", watched)
+            }
+        } catch (busy: CoreHttp.Busy) {
+            ready(sends - 1)
+            throw busy
         }
         // Taken, or refused because the line had already closed: kept as core says (never sent again).
         retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
@@ -455,9 +463,7 @@ internal class ServerBatch(
 
     private suspend fun ask(endpoint: QueueTarget, step: String, fields: JsonObjectBuilder.() -> Unit): JsonObject {
         if (!endpoint.active()) throw BatchFailure("", stopped = true)
-        val result = try { call(endpoint, step, fields) }
-        catch (e: CancellationException) { throw e }
-        catch (_: CoreHttp.Busy) { throw BatchFailure(RequestsWords["unavailable"], temporary = true) }
+        val result = call(endpoint, step, fields)
         if (!endpoint.active()) throw BatchFailure("", stopped = true)
         val words = (result["error"] as? JsonPrimitive)?.contentOrNull
         if (words != null) {

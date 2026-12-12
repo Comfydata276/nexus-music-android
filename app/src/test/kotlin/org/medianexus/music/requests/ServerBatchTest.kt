@@ -1201,6 +1201,30 @@ class ServerBatchTest {
         }
     }
 
+    @Test
+    fun p102TwoLocalRefusalsStillLeaveBothSendsAndNeverShowAnOutage() = runBlocking {
+        val dir = tempDir("p102-busy")
+        try {
+            val counts = CopyOnWriteArrayList<Int>()
+            val notices = CopyOnWriteArrayList<String>()
+            lateinit var server: P98bServer
+            server = P98bServer(dir, 1, send = { _, n ->
+                counts += server.saved().resolutions.getValue(0).jsonObject.getValue("Ready").jsonObject.getValue("sends").jsonPrimitive.int
+                notices += server.batch.state.value.notice
+                if (n <= 2) throw org.medianexus.music.core.CoreHttp.Busy()
+                buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) }
+            })
+            val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            try {
+                waitUntil(msg = "answered or two sends spent") { !server.file.exists() || server.seen.count { it == "pass" } >= 5 }
+                assertEquals(listOf(1, 1, 1), counts.toList())
+                assertFalse(notices.contains(RequestsWords["unavailable"]))
+                assertEquals(1, server.looks())
+                assertEquals(released.getValue("release"), server.released[0])
+            } finally { page.cancelAndJoin() }
+        } finally { dir.deleteRecursively() }
+    }
+
     /** P98b: an answer found, whose send this phone refused before it went out, is kept and sent on
      *  a later pass: the same answer, without another look-up. */
     @Test
