@@ -496,7 +496,7 @@ object Core {
             put("operation", operation)
             fields()
         }).also {
-            if ((step == "queue" || step.startsWith("batch_")) && CoreHttp.noRoom(operation)) throw CoreHttp.Busy()
+            if ((step == "status" || step == "queue" || step.startsWith("batch_")) && CoreHttp.noRoom(operation)) throw CoreHttp.Busy()
         }
     }
 

@@ -16,6 +16,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.medianexus.music.core.Core
+import org.medianexus.music.core.CoreHttp
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.FeatureEndpoint
 import org.medianexus.music.nexus.Nexus
@@ -112,6 +113,12 @@ class RequestsRouter internal constructor(
                     if (probe.active()) Core.nexusRequestsStatus(probe, previous) else null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: CoreHttp.Busy) {
+                    // The status check never left the phone. Keep the last decision for this
+                    // session and retry as for a check that had no answer.
+                    asks = asks.ended(now(), kept = false)
+                    delay(wait())
+                    continue
                 } catch (_: Exception) {
                     failed(previous)
                 }

@@ -1,5 +1,14 @@
 package org.medianexus.music.nexus
 
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -25,9 +34,20 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.core.Core
+import org.medianexus.music.core.CoreHttp
 import org.medianexus.music.graph
+import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.requests.RequestsPage
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
@@ -39,6 +59,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
 class RequestsSideBySideTest {
+    @get:org.junit.Rule val composeAwake = ComposeAwake()
     @get:org.junit.Rule val databasesClosed = org.medianexus.music.DatabasesClosed()
 
     companion object {
@@ -76,6 +97,93 @@ class RequestsSideBySideTest {
 
     private fun ask(request: RecordedRequest): String? =
         Regex("\"ask\"\\s*:\\s*\"([a-z_]+)\"").find(request.body?.utf8().orEmpty())?.groupValues?.get(1)
+
+    @Test
+    fun p102bFullCoreRefusesQueueAndBatchAsBusyBeforeEitherLeaves() {
+        standIn.signIn(app)
+        val nexus = app.graph.nexus!!
+        val endpoint = FeatureEndpoint(nexus, until { nexus.appSession.value?.takeIf { it.verified }?.scope })
+        val status = AtomicReference<String>()
+        val held = CountDownLatch(RequestsDoor.CORE_APP_FLIGHT_MAX)
+        val release = CountDownLatch(1)
+        val sent = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (val name = ask(request)) {
+                "status" -> {
+                    if (!status.compareAndSet(null, request.body!!.utf8())) {
+                        held.countDown()
+                        release.await(20, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("requests_ready")
+                }
+                else -> {
+                    sent += checkNotNull(name)
+                    standIn.feature("requests_queue_empty")
+                }
+            }
+        }
+        runBlocking {
+            Core.nexusRequestsStatus(endpoint, "server")
+            // Use real app posts outside the Requests door. All looking workers are still free.
+            val post = FeaturePost("/nexus/api/requests", checkNotNull(status.get()))
+            val others = List(RequestsDoor.CORE_APP_FLIGHT_MAX) {
+                async(Dispatchers.IO) { nexus.postFeature(endpoint.scope, post, endpoint::active) }
+            }
+            try {
+                assertTrue("all four posts reached the server", held.await(10, TimeUnit.SECONDS))
+                assertEquals(FeatureResult.NoRoom, nexus.postFeature(endpoint.scope, post, endpoint::active))
+                for (step in listOf("queue", "batch_queue", "status")) {
+                    val refused = runCatching { Core.nexusRequest(endpoint, step) {} }.exceptionOrNull()
+                    assertTrue("$step should report a local refusal", refused is CoreHttp.Busy)
+                }
+                assertTrue("no refused read left the phone", sent.isEmpty())
+            } finally { release.countDown() }
+            others.forEach { assertTrue(it.await() is FeatureResult.Checked) }
+            Core.nexusRequestsQueue(endpoint)
+            assertEquals(listOf("queue"), sent.toList())
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun p102bRequestsOnlyRetiresANoticeInView() {
+        standIn.signIn(app)
+        val graph = app.graph
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else standIn.feature(if (ask(request) == "queue") "requests_queue_empty" else "requests_ready")
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val scope = until { graph.requestsRouter.access.value.takeIf { it.reachable }?.scope }
+        val folder = account.account.dirs.data.resolve("nexus-requests-results-${scope.wire["restore"]}-${scope.wire["session"]}")
+        folder.mkdirs()
+        fun result(job: Int) = folder.resolve("$job.json").apply {
+            writeText("""{"job":$job,"notice":"Result $job","rows":[{"title":"Song $job","detail":"On the list"}]}""")
+        }
+        val earlier = result(1)
+        val latest = result(2)
+        val ui = Ui(graph, Navigator.fresh()).also { it.account = account; it.open(Route.Requests) }
+        val height = mutableStateOf(200.dp)
+        val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            screen.get().setContent {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    NexusTheme(THEMES[0]) { Box(Modifier.height(height.value)) { RequestsPage() } }
+                }
+            }
+            // The two notices bracket the first song. Only the top notice fits at first.
+            until { main.idleFor(40, TimeUnit.MILLISECONDS); true.takeIf { !latest.exists() } }
+            assertTrue("the other notice was still below the fold", earlier.exists())
+            height.value = 600.dp
+            until { main.idleFor(40, TimeUnit.MILLISECONDS); true.takeIf { !earlier.exists() } }
+        } finally {
+            screen.pause().stop().destroy()
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
 
     @Test
     fun aSearchsTwoLookupsGoTogetherARequestWaitsItsTurnAndNothingIsRefusedOnThePhone() {
