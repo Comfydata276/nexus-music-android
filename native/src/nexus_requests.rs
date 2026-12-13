@@ -683,8 +683,7 @@ mod tests {
         })
     }
 
-    #[test]
-    fn p103_the_latest_request_keeps_its_place_when_download_details_arrive() {
+    fn album_history_and_pending() -> FeatureScope {
         use nexus_core::nexus::account::{AccountId, Receipt, Reply, Stamp, StampTag};
         use nexus_core::nexus::proto::BackendId;
         use requests::{AskedRelease, Call, LidarrNumber, PendingView};
@@ -709,6 +708,30 @@ mod tests {
             let body = requests::write_reply(&Reply::Done { result, receipt: Receipt { stamp, music_login_count: 0 } }).unwrap();
             Ok(TransportReply { status: 200, body: body.bytes().to_vec() })
         })));
+        scope
+    }
+
+    #[test]
+    fn p104_a_library_match_waits_for_downloads_before_saying_arrived() {
+        use nexus_core::requests::{LibraryAlbum, Snapshot};
+        let scope = album_history_and_pending();
+        let library = Snapshot {
+            albums: vec![LibraryAlbum { id: "some".into(), title: "Album 3".into(), artist: "Amber".into(), cover: String::new() }],
+            ..Snapshot::default()
+        };
+        let mut preview = Value::Null;
+        let got = waiting(&backend(&scope, 1), &library, |early| preview = early).unwrap();
+        TEST_POST.with(|slot| *slot.borrow_mut() = None);
+        assert!(preview["arrived"].as_array().unwrap().is_empty());
+        assert_eq!(preview["pending"][0][0]["title"], "Album 2");
+        assert_eq!(got["pending"][0][0]["title"], "Album 3");
+        assert_eq!(got["pending"][0][1], "Amber • Downloading, 45%");
+    }
+
+    #[test]
+    fn p103_the_latest_request_keeps_its_place_when_download_details_arrive() {
+        let scope = album_history_and_pending();
+        let id = |n: u64| MusicBrainzId::new(&format!("5e1f0000-0000-4000-8000-{n:012}")).unwrap();
         let mut preview = Value::Null;
         let got = waiting(&backend(&scope, 1), &nexus_core::requests::Snapshot::default(), |early| preview = early).unwrap();
         assert_eq!(preview["pending"][0][0]["title"], "Album 3");
@@ -931,9 +954,11 @@ pub(crate) fn waiting(
     client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library, publish: impl FnOnce(Value),
 ) -> Result<Value, String> {
     let history = asked_history(client, library).map_err(|error| error.to_string())?;
-    // These receipts already belong to this account. Only Pending can grant removal.
-    if !history.is_empty() {
-        publish(waiting_view(history.clone(), Vec::new(), String::new())?);
+    // A matching library album can still have tracks on the way. Wait for
+    // Pending before calling it arrived or granting any removal rights.
+    let preview: Vec<_> = history.iter().filter(|row| row.arrived == 0).cloned().collect();
+    if !preview.is_empty() {
+        publish(waiting_view(preview, Vec::new(), String::new())?);
     }
     let (pending, words) = match client.pending_rows() {
         Ok(rows) => (rows, String::new()),
