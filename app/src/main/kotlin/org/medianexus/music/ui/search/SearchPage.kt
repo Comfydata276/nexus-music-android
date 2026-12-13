@@ -199,9 +199,10 @@ internal fun SearchPage(
     // the box, which the library's own results never wait for.
     val here = org.medianexus.music.ui.requests.requestsHere()
     val outside = org.medianexus.music.ui.requests.rememberOutsideSearch(here, box)
-    val look = (outsideAnswer ?: outside?.state ?: NO_LOOK).collectAsStateWithLifecycle()
+    val stream = outsideAnswer ?: outside?.state ?: NO_LOOK
+    val look = key(stream) { stream.collectAsStateWithLifecycle() }
     val asker = here?.let { org.medianexus.music.ui.requests.rememberAsker(it) }
-    var retained by remember(model) { mutableStateOf<SearchProjection?>(null) }
+    var retained by remember(model, stream) { mutableStateOf<SearchProjection?>(null) }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = 8.dp, bottom = 4.dp)) {
             Field(
@@ -485,6 +486,7 @@ private fun SearchAnswer(
                             tryOutsideAgain()
                         },
                         current = canChoose,
+                        list = list,
                         shelfState = { rememberShelfScroll(shelfKey) },
                     )
                 }

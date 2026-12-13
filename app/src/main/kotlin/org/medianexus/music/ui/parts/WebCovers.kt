@@ -17,7 +17,9 @@ import java.net.InetAddress
 import java.net.Proxy
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -167,6 +169,10 @@ class WebCovers(
         DiskCache.Builder().directory(dir.toOkioPath()).maxSizeBytes(cacheBytes).cleanupDispatcher(Dispatchers.IO).build()
     }
 
+    // An album and a later song can need the same picture before either
+    // has it. Share only the wait. Each caller opens its own cache snapshot.
+    private val loading = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+
     /**
      * The picture at `address` as a file in the cache, fetching it first if it isn't there and
      * `fetching` allows (not in offline mode, nor with requests off: then what is kept, or
@@ -180,31 +186,49 @@ class WebCovers(
         val key = keyOf(address)
         cache.openSnapshot(key)?.let { return@withContext it }
         if (!fetching()) return@withContext null
+        val mine = CompletableDeferred<Unit>()
+        while (true) {
+            val earlier = loading.putIfAbsent(key, mine) ?: break
+            earlier.await()
+            cache.openSnapshot(key)?.let { return@withContext it }
+            // The first reader may have left. Recheck this reader's own permission.
+            if (!fetching()) return@withContext null
+        }
+        try {
+            // A writer might have finished between the first miss and putIfAbsent.
+            cache.openSnapshot(key) ?: download(key, address, music, fetching)
+        } finally {
+            loading.remove(key, mine)
+            mine.complete(Unit)
+        }
+    }
+
+    private suspend fun download(key: String, address: String, music: String?, fetching: () -> Boolean): DiskCache.Snapshot? {
         val musicAt = music?.trim()?.let(::addressOf)
-        var at = addressOf(address) ?: return@withContext null
+        var at = addressOf(address) ?: return null
         for (hop in 0..CoverRule.MAX_HOPS) {
-            if (!fetching() || !where(at, musicAt)) return@withContext null
+            if (!fetching() || !where(at, musicAt)) return null
             val request = Request.Builder().url(at).header("User-Agent", NAME).header("Accept", "image/*").build()
             val response = try {
                 outward.newCall(request).await()
             } catch (_: IOException) {
-                return@withContext null
+                return null
             }
             response.use {
                 // Offline mode turned on while the answer was on its way.
-                if (!fetching()) return@withContext null
+                if (!fetching()) return null
                 if (response.isRedirect) {
-                    at = response.header("Location")?.let { at.resolve(it) } ?: return@withContext null
+                    at = response.header("Location")?.let { at.resolve(it) } ?: return null
                     return@use
                 }
-                if (!response.isSuccessful) return@withContext null
+                if (!response.isSuccessful) return null
                 val body = response.body
-                if (body.contentLength() > LIMIT) return@withContext null
-                return@withContext keep(key, body.source(), fetching)
+                if (body.contentLength() > LIMIT) return null
+                return keep(key, body.source(), fetching)
             }
         }
         // (More redirects than are followed.)
-        null
+        return null
     }
 
     private fun keep(key: String, from: okio.BufferedSource, fetching: () -> Boolean): DiskCache.Snapshot? {

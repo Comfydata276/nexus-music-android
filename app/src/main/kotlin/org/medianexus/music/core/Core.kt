@@ -625,7 +625,7 @@ object Core {
 
     // ---- The pages and actions of requests ----
     //
-    // Each is the library's own function of the same name (`requests::search`, `artist`,
+    // Each is the library's own function of the same name (`requests::search_progressive`, `artist`,
     // `album`, `asking`, `request`, `on_their_way`; `asked::`; `discover::`), asked with what
     // one connection to Lidarr has by it: its *place* (see `native/src/pages.rs`), which
     // holds what has been offered while the connection lasts and the three things the
@@ -657,14 +657,23 @@ object Core {
     @Serializable
     private class PageIn(override val operation: Long, override val lidarr: LidarrAt, val place: Long, val what: String, val name: String = "") : LidarrCall
 
+    @Serializable
+    private class SearchUpdate(val outside: Outside, val marksReady: Boolean) {
+        fun shown() = outside.copy(marksReady = marksReady)
+    }
+
     /**
-     * `requests::search`: songs, artists and albums matching `query` that aren't in the
+     * `requests::search_progressive`: songs, artists and albums matching `query` that aren't in the
      * library. `soFar` is handed what has been found each time more of it is known (on one
      * of the library's threads, never after a stop); all of it is the answer.
      */
     suspend fun pageSearch(lidarr: LidarrAt, place: Long, query: String, soFar: (Outside) -> Unit): Outcome<Outside> =
-        orBusy { CoreHttp.looking(published = { found -> soFar(json.decodeFromString(Outside.serializer(), found.decodeToString())) }) { operation ->
-            over(PageIn(operation, lidarr, place, query), PageIn.serializer(), Outside.serializer(), ::pageSearch)
+        orBusy { CoreHttp.looking(search = true, published = { found -> soFar(json.decodeFromString(SearchUpdate.serializer(), found.decodeToString()).shown()) }) { operation ->
+            when (val answer = over(PageIn(operation, lidarr, place, query), PageIn.serializer(), SearchUpdate.serializer(), ::pageSearch)) {
+                is Outcome.Got -> Outcome.Got(answer.value.shown())
+                is Outcome.Failed -> answer
+                Outcome.Stopped -> Outcome.Stopped
+            }
         } }
 
     /** `requests::artist`: an artist as the wider world knows them; `id` is MusicBrainz's

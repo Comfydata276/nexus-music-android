@@ -17,6 +17,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import org.medianexus.music.nexus.RequestsDoor
 import kotlinx.coroutines.withContext
 import org.medianexus.music.nexus.FeatureEndpoint
 import org.medianexus.music.nexus.FeatureResult
@@ -536,6 +539,10 @@ internal object CoreHttp {
         /** The library has said this is to be seen through, and it had not been stopped. */
         private var seenThrough = false
 
+        // A progressive search can ask for history, artists and albums together.
+        // Let only two of its reads take a place or wait at the shared door. A
+        // third waits here, cancellable with the same operation.
+        @Volatile var searchReads: Semaphore? = null
         @Volatile var noRoom = false
         @Volatile var nexus: Pair<FeatureEndpoint, Job>? = null
             private set
@@ -662,8 +669,9 @@ internal object CoreHttp {
     /** The same, for something that hands over what it has found so far as it goes (a
      *  search): `published` is called with each, on the library's thread, and never once the
      *  operation has been stopped. */
-    suspend fun <T> looking(published: (ByteArray) -> Unit, act: (operation: Long) -> T): T {
+    suspend fun <T> looking(published: (ByteArray) -> Unit, search: Boolean = false, act: (operation: Long) -> T): T {
         val doing = begin(changing = false)
+        if (search) doing.searchReads = Semaphore(RequestsDoor.PLACES)
         publishers[doing.id] = published
         return run(doing, lookers, act)
     }
@@ -844,7 +852,9 @@ internal object CoreHttp {
         return try {
             val result = runBlocking {
                 withContext(job) {
-                    endpoint.nexus.postRequest(endpoint, body.decodeToString())
+                    suspend fun post() = endpoint.nexus.postRequest(endpoint, body.decodeToString())
+                    val reads = doing.searchReads
+                    if (reads == null) post() else reads.withPermit { post() }
                 }
             }
             when (result) {

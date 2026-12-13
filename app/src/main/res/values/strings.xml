@@ -35,6 +35,7 @@
     <string name="music_just_checked">Just checked. Checking again by itself.</string>
     <string name="music_checking_now">Checking…</string>
     <!-- The search, waiting for what is beyond the library (the Windows app's words). -->
+    <string name="search_none_outside">No matches</string>
     <string name="search_looking_beyond">Looking for songs, artists and albums beyond your library…</string>
 
     <!-- Sign-in (LoginPage on Windows) -->

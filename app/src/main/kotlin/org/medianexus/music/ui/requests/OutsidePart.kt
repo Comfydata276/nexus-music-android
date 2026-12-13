@@ -3,6 +3,12 @@ package org.medianexus.music.ui.requests
 import android.content.res.Resources
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +24,11 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import org.medianexus.music.R
 import org.medianexus.music.core.ArtistOffer
 import org.medianexus.music.core.Offer
@@ -43,8 +55,8 @@ import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.MediaCard
 import org.medianexus.music.ui.parts.SectionTitle
-import org.medianexus.music.ui.parts.Shelf
-import org.medianexus.music.ui.parts.SkeletonRows
+import org.medianexus.music.ui.parts.LinkText
+import org.medianexus.music.ui.parts.LocalContentInteractive
 import org.medianexus.music.ui.parts.whenContentInteractive
 import org.medianexus.music.ui.search.SearchKind
 import org.medianexus.music.ui.shell.LocalUi
@@ -56,8 +68,7 @@ import org.medianexus.music.ui.theme.Theme
  * The look beyond the library under a search, for the account and connection signed in:
  * null unless requests are connected (and offline mode is off). It looks for the words in
  * the box only while the search is on screen and the app is in front; leaving the search,
- * or typing again, stops what was being looked for. Something asked for from the search
- * (or anywhere) has it look again, so that it says "Requested".
+ * or typing again, stops what was being looked for. A confirmed album updates in place.
  */
 @Composable
 fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSearch? {
@@ -65,7 +76,8 @@ fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSear
     val key = here.key
     val pages = here.pages
     val recording = LocalUi.current.graph.recording
-    val model = remember(key) {
+    val changes = AskedChanges.of(here.account)
+    val model = remember(changes, key) {
         OutsideSearch({ query, soFar ->
             val search = recording.search(query, here.account.account.nexusPerson, requests = true)
             var count = 0
@@ -79,20 +91,21 @@ fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSear
             } finally {
                 recording.found(search, count)
             }
-        }, kept = AskedChanges.of(here.account).outsideKept?.takeIf { it.first == key }?.second,
+        }, elapsed = android.os.SystemClock::elapsedRealtime, kept = changes.outsideKept?.takeIf { it.first == key }?.second,
             couldNotLook = org.medianexus.music.core.Core.say("requests.could_not_look"))
     }
     LaunchedEffect(model, box) { snapshotFlow { box.text.toString() }.collect(model::type) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
-    val asked = askedCount(here)
-    val askedBefore = remember(model) { asked }
-    LaunchedEffect(model, asked) { if (asked != askedBefore) model.again() }
+    DisposableEffect(model) {
+        changes.searches.add(model)
+        onDispose { changes.searches.remove(model) }
+    }
     LaunchedEffect(model, lifecycle) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
             model.state.collectLatest { state ->
                 // Keep a complete look for the same words. Recheck Requests if it was switched off.
-                if (state.whole) AskedChanges.of(here.account).outsideKept = key to state
+                changes.outsideKept = if (state.whole) key to state else null
                 if (state.done && state.found?.off == true) pages.recheck()
             }
         }
@@ -100,14 +113,8 @@ fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSear
     return model
 }
 
-/**
- * "Not in your library", under the search's own results (Windows' `OffersBlock` and its
- * shelves): the line the library gives above it, then the songs (each with the album it is
- * on, and the button that asks for that album), the artists and the albums, in the order
- * they come, filling in as more is known. Under "All", the first four songs and a row of
- * each; under a chip, that kind in full. `ruled`: there is something of the library's above
- * it, and a line between.
- */
+/** All reserves one compact horizontal row per kind above songs. A single-kind
+ * chip has nothing below its results, so can append cards or songs directly. */
 fun LazyListScope.notInYourLibrary(
     look: OutsideSearch.State,
     kind: SearchKind,
@@ -117,6 +124,7 @@ fun LazyListScope.notInYourLibrary(
     onShowAllSongs: () -> Unit,
     onTryAgain: () -> Unit,
     current: () -> Boolean,
+    list: LazyListState,
     shelfState: @Composable () -> LazyListState,
 ) {
     if (kind == SearchKind.PLAYLISTS || look.query.isEmpty()) return
@@ -135,53 +143,115 @@ fun LazyListScope.notInYourLibrary(
     // says why, before anything found earlier, and offers to try again.)
     val retry = if (look.retry) ({ if (current()) onTryAgain() }) else null
     item(key = "outside-title", contentType = "outside-title") {
-        OutsideHeading(look.note ?: if (look.looking) stringResource(R.string.search_looking_beyond) else "", ruled, retry)
+        OutsideHeading(look.note ?: if (look.looking) stringResource(R.string.search_looking_beyond) else "", ruled, look.done, retry)
     }
-    if (found == null) {
-        // Nothing known yet: a quiet stand-in, no words (the library gives none for this
-        // moment). A look that couldn't be had says why in the heading's line.
-        if (look.looking) item(key = "outside-waiting", contentType = "outside-waiting") { SkeletonRows(rows = 2) }
-        return
-    }
-    if (songs.isNotEmpty()) {
-        item(key = "outside-songs", contentType = "title") {
-            SectionTitle(stringResource(R.string.songs), onShowAll = if (kind == SearchKind.ALL && found.songs.size > TOP_SONGS) ({ if (current()) onShowAllSongs() }) else null)
-        }
-        itemsIndexed(songs, key = { index, (song, _) -> "outside-song/$index/${song.album}/${song.title}" }, contentType = { _, _ -> "offer" }) { _, (song, requested) ->
+    val all = kind == SearchKind.ALL
+    val actions = asker.takeIf { look.canAsk }
+    if (all && (look.looking || artists.isNotEmpty() || albums.isNotEmpty() || songs.isNotEmpty())) {
+        item(key = "outside-artists", contentType = "outside-shelf") {
             val ui = LocalUi.current
-            OfferRow(song, requested, coverOf(song, found), sending = song.album in asker?.sending(look.connection).orEmpty(), onOpen = { if (current()) ui.openAlbumOf(song, coverOf(song, found)) }, onAsk = { if (current()) asker?.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = look.connection) })
+            val res = androidx.compose.ui.platform.LocalResources.current
+            OutsideShelf(list, "outside-artists", R.string.artists, artists.map { it.card(res) }, shelfState(), look.looking,
+                onOpen = { if (current()) ui.openOutsideArtist(it) })
+        }
+    } else if (artists.isNotEmpty()) {
+        outsideGrid("outside-artists", artists, columns, { res -> card(res) }, asker = null, under = look.connection, current = current)
+    }
+    if (all && (look.looking || albums.isNotEmpty() || songs.isNotEmpty())) {
+        item(key = "outside-albums", contentType = "outside-shelf") {
+            val ui = LocalUi.current
+            val res = androidx.compose.ui.platform.LocalResources.current
+            val sending = actions?.sending(look.connection).orEmpty()
+            val cards = albums.map { it.card(res, it.album in sending) }
+            OutsideShelf(list, "outside-albums", R.string.albums, cards, shelfState(), look.looking,
+                onOpen = { if (current()) ui.openOutsideAlbum(it, albums) },
+                action = { card ->
+                    val offer = albums.first { it.album == card.id }
+                    if (actions != null && !offer.requested && offer.album !in sending) IconButton(
+                        R.drawable.ic_plus, res.getString(R.string.request_named, card.title),
+                        { if (current()) actions.album(offer.album, offer.title, offer.artist, kind = offer.kind, under = look.connection) },
+                        tint = Theme.colors.muted, iconSize = 20.dp,
+                    )
+                },
+            )
+        }
+    } else if (albums.isNotEmpty()) {
+        outsideGrid("outside-albums", albums, columns, { res -> card(res) }, asker = actions, under = look.connection, current = current)
+    }
+    if (songs.isNotEmpty() && found != null) {
+        item(key = "outside-songs", contentType = "title") {
+            SectionTitle(stringResource(R.string.songs), onShowAll = if (all && found.songs.size > TOP_SONGS) ({ if (current()) onShowAllSongs() }) else null)
+        }
+        itemsIndexed(songs, key = { index, (song, _) -> "outside-song/$index/${song.album}/${song.title}/${song.artist}" }, contentType = { _, _ -> "offer" }) { _, (song, requested) ->
+            val ui = LocalUi.current
+            OfferRow(song, requested, coverOf(song, found), canAsk = actions != null,
+                sending = song.album in actions?.sending(look.connection).orEmpty(),
+                onOpen = { if (current()) ui.openAlbumOf(song, coverOf(song, found)) },
+                onAsk = { if (current()) actions?.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = look.connection) })
         }
     }
-    if (artists.isNotEmpty()) {
-        if (kind == SearchKind.ALL) {
-            item(key = "outside-artists", contentType = "shelf") {
-                val ui = LocalUi.current
-                val res = androidx.compose.ui.platform.LocalResources.current
-                Shelf(stringResource(R.string.artists), remember(artists, res) { artists.map { it.card(res) } }, onOpen = { if (current()) ui.openOutsideArtist(it) }, cardWidth = 128.dp, state = shelfState())
+}
+
+/** The picture is centred in the last row of the shelf, below its heading. */
+internal fun shelfCoverInView(bottom: Int, rowHeight: Int, start: Int, end: Int) =
+    bottom - rowHeight / 2 in start until end
+
+@Composable
+private fun OutsideShelf(
+    list: LazyListState, key: String, title: Int, cards: List<CardData>, state: LazyListState, looking: Boolean,
+    onOpen: (CardData) -> Unit, action: @Composable (CardData) -> Unit = {},
+) {
+    val colors = Theme.colors
+    val large = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.3f
+    val height = if (large) 80.dp else 56.dp
+    Column {
+        SectionTitle(stringResource(title))
+        if (cards.isEmpty()) {
+            Box(Modifier.height(height).padding(horizontal = Theme.dimens.pagePad), contentAlignment = Alignment.CenterStart) {
+                BasicText(stringResource(if (looking) R.string.loading else R.string.search_none_outside),
+                    style = Theme.type.rowDetail.copy(color = colors.muted))
             }
-        } else {
-            outsideGrid("outside-artists", artists, columns, { res -> card(res) }, asker = null, under = look.connection, current = current)
+            return@Column
         }
-    }
-    if (albums.isNotEmpty()) {
-        if (kind == SearchKind.ALL) {
-            item(key = "outside-albums", contentType = "shelf") {
-                val ui = LocalUi.current
-                val res = androidx.compose.ui.platform.LocalResources.current
-                val sending = asker?.sending(look.connection).orEmpty()
-                val cards = remember(albums, res, sending) { albums.map { it.card(res, it.album in sending) } }
-                Shelf(
-                    stringResource(R.string.albums), cards,
-                    onOpen = { card -> if (current()) ui.openOutsideAlbum(card, albums) },
-                    onPlay = { card -> if (current()) albums.firstOrNull { it.album == card.id }?.let { offer -> asker?.album(offer.album, offer.title, offer.artist, kind = offer.kind, under = look.connection) } },
-                    adds = true,
-                    playLabel = { card -> res.getString(R.string.request_named, card.title) },
-                    state = shelfState(),
-                    playable = { card -> card.id !in sending && albums.firstOrNull { it.album == card.id }?.requested == false },
-                )
+        // The vertical list also composes ahead of the viewport. Reserve the
+        // same height there without keeping horizontal cards or loading covers.
+        val visible by remember(list, key) {
+            derivedStateOf { list.layoutInfo.visibleItemsInfo.any { it.key == key } }
+        }
+        if (!visible) {
+            Spacer(Modifier.height(height))
+            return@Column
+        }
+        // A heading or a sliver of portrait above the navigation bar isn't
+        // enough to start a picture request. Keep loaded art when scrolling back.
+        val rowHeight = with(androidx.compose.ui.platform.LocalDensity.current) { height.roundToPx() }
+        var pictures by remember(state) { mutableStateOf(false) }
+        LaunchedEffect(list, key, state, rowHeight) {
+            snapshotFlow {
+                val view = list.layoutInfo
+                view.visibleItemsInfo.any {
+                    it.key == key && shelfCoverInView(it.offset + it.size, rowHeight, view.viewportStartOffset, view.viewportEndOffset)
+                }
+            }.first { it }
+            pictures = true
+        }
+        LazyRow(state = state, userScrollEnabled = LocalContentInteractive.current.value,
+            contentPadding = PaddingValues(horizontal = Theme.dimens.pagePad),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(cards, key = { it.id }) { card ->
+                val artist = card.kind == CardKind.ARTIST
+                Row(Modifier.width(if (large) 272.dp else 202.dp).height(height)
+                    .whenContentInteractive { clickable { onOpen(card) } },
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Cover(if (pictures) card.cover else "", Modifier.size(44.dp), if (artist) CoverShape.ROUND else CoverShape.ROW,
+                        if (artist) R.drawable.ic_user_round else R.drawable.ic_disc_3, web = true)
+                    Column(Modifier.weight(1f)) {
+                        BasicText(card.title, style = Theme.type.cardTitle.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        BasicText(card.subtitle, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (!artist) Box(Modifier.size(48.dp)) { action(card) }
+                }
             }
-        } else {
-            outsideGrid("outside-albums", albums, columns, { res -> card(res) }, asker = asker, under = look.connection, current = current)
         }
     }
 }
@@ -226,7 +296,7 @@ private const val TOP_SONGS = 4
 
 /** "Not in your library", the library's line under it, and "Try again" when a lookup failed. */
 @Composable
-private fun OutsideHeading(note: String, ruled: Boolean, onTryAgain: (() -> Unit)? = null) {
+private fun OutsideHeading(note: String, ruled: Boolean, done: Boolean, onTryAgain: (() -> Unit)? = null) {
     val colors = Theme.colors
     Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad).padding(top = if (ruled) 20.dp else 8.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (ruled) {
@@ -234,8 +304,18 @@ private fun OutsideHeading(note: String, ruled: Boolean, onTryAgain: (() -> Unit
             Spacer(Modifier.height(12.dp))
         }
         BasicText(stringResource(R.string.not_in_your_library), Modifier.semantics { heading() }, style = Theme.type.title.copy(color = colors.text))
-        if (note.isNotEmpty()) BasicText(note, style = Theme.type.rowDetail.copy(color = colors.muted))
-        if (onTryAgain != null) org.medianexus.music.ui.parts.LinkText(stringResource(R.string.try_again), onTryAgain, color = colors.text)
+        // Keep two lines while answers arrive. A longer instruction can be
+        // opened by the reader without shifting a row under a pending press.
+        var expanded by remember(note) { mutableStateOf(false) }
+        var overflow by remember(note) { mutableStateOf(false) }
+        Row(Modifier.fillMaxWidth().heightIn(min = Theme.dimens.touch), verticalAlignment = Alignment.CenterVertically) {
+            BasicText(note, Modifier.weight(1f).whenContentInteractive { clickable(enabled = done && (overflow || expanded)) { expanded = !expanded } },
+                style = Theme.type.rowDetail.copy(color = colors.muted), minLines = 2,
+                maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                onTextLayout = { overflow = it.hasVisualOverflow })
+            if (onTryAgain != null) LinkText(stringResource(R.string.try_again), onTryAgain, color = colors.text)
+            else if (done && overflow && !expanded) LinkText(stringResource(R.string.more), { expanded = true })
+        }
     }
 }
 
@@ -246,7 +326,7 @@ private fun OutsideHeading(note: String, ruled: Boolean, onTryAgain: (() -> Unit
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> Unit, onAsk: () -> Unit, sending: Boolean = false) {
+fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> Unit, onAsk: () -> Unit, sending: Boolean = false, canAsk: Boolean = true) {
     val colors = Theme.colors
     val on = when (song.kind) {
         "Single" -> stringResource(R.string.kind_single)
@@ -257,7 +337,7 @@ fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> U
     Row(
         Modifier
             .fillMaxWidth()
-            .height(Theme.dimens.rowHeight)
+            .heightIn(min = Theme.dimens.rowHeight)
             .whenContentInteractive { combinedClickable(enabled = song.album.isNotEmpty(), onClick = onOpen) }
             .semantics(mergeDescendants = true) {}
             .padding(start = Theme.dimens.pagePad, end = 4.dp),
@@ -270,7 +350,7 @@ fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> U
             BasicText(about, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         // (A row that only names what couldn't be asked for has nothing to ask.)
-        if (!sending && song.album.isNotEmpty()) IconButton(
+        if (canAsk && !sending && song.album.isNotEmpty()) IconButton(
             if (requested) R.drawable.ic_check else R.drawable.ic_plus,
             stringResource(if (requested) R.string.asked_for_named else R.string.request_named, song.albumTitle),
             onAsk,

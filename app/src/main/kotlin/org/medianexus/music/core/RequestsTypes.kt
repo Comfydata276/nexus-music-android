@@ -72,6 +72,8 @@ data class Outside(
     /** Finished, and requests are switched off or Lidarr isn't set up: the note is the
      *  Requests page's, and requests are checked again. */
     val off: Boolean = false,
+    /** Only SearchUpdate can give permission to display marks and actions. */
+    @kotlinx.serialization.Transient val marksReady: Boolean = false,
 )
 
 /** One of the library's own albums (`requests::LibraryAlbum`): the music server's id for it. */

@@ -178,13 +178,6 @@ fn asked_for(connection: &Connection, operation: u64, place: &Place) -> Vec<Aske
     ).unwrap_or_default()
 }
 
-/// The same for a search: one try, not a wait for the server's turn.
-fn asked_for_search(connection: &Connection, operation: u64, place: &Place) -> Vec<Asked> {
-    crate::nexus_requests::asked_history_once(
-        &crate::nexus_requests::backend(&connection.nexus, operation), place.library().as_ref(),
-    ).unwrap_or_default()
-}
-
 /// What a page or an action came to: found, or stopped. (Why something couldn't be had is
 /// inside what was found, as the library puts it there for showing.)
 fn found<T>(result: Result<T, Stopped>) -> Outcome<T> {
@@ -206,7 +199,7 @@ struct PageIn {
     name: String,
 }
 
-/// `requests::search`: songs, artists and albums beyond the library. What has been found so
+/// `requests::search_progressive`: songs, artists and albums beyond the library. What has been found so
 /// far is handed up each time more of it is known (`CoreHttp.published`); all of it, with
 /// what to offer if a lookup failed ([`Searched`]), is the answer.
 #[unsafe(no_mangle)]
@@ -220,16 +213,34 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_pageSearch<'l>(env: J
         let lidarr = crate::nexus_requests::backend(&given.lidarr.nexus, operation);
         let (musicbrainz, listenbrainz) = Asking::public(&given.lidarr, operation);
         let services = Services { lidarr: &lidarr, musicbrainz: &musicbrainz, listenbrainz: &listenbrainz };
-        let mut publish = |so_far: requests::Outside| {
-            if let Ok(bytes) = serde_json::to_vec(&so_far) {
-                wire::publish(operation, &bytes);
-            }
-        };
-        let asked = std::sync::OnceLock::new();
-        let asked = || asked.get_or_init(|| asked_for_search(&given.lidarr, operation, &place)).clone();
-        let found = requests::search(services, &|| place.library(), &place.offers(given.lidarr.connection), &|| place.singles(), &asked, &given.what, &mut publish);
-        Ok(self::found(found.map(|found| Searched::of(found, lidarr.last_refusal()))))
+        // The library is a Rust snapshot. The independent history worker uses the same
+        // operation number and wire's per-call JNI attachment, with its own transport state.
+        let history = crate::nexus_requests::backend(&given.lidarr.nexus, operation);
+        let asked = || crate::nexus_requests::asked_history_once(&history, place.library().as_ref()).ok();
+        let found = requests::search_progressive(
+            services, &|| place.library(), &place.offers(given.lidarr.connection), &|| place.singles(),
+            &asked, Arc::new(move || wire::nexus_pause(operation, std::time::Duration::ZERO).is_ok()),
+            &given.what, &mut |update| {
+                if let Ok(bytes) = serde_json::to_vec(&update) {
+                    wire::publish(operation, &bytes);
+                }
+            },
+        );
+        Ok(self::found(found.map(|update| SearchPage::finish(update, lidarr.last_refusal().or_else(|| history.last_refusal())))))
     })
+}
+
+#[derive(Serialize)]
+struct SearchPage {
+    outside: Searched,
+    marks_ready: bool,
+}
+
+impl SearchPage {
+    fn finish(update: requests::SearchUpdate, refusal: Option<nexus_core::nexus::requests::Refusal>) -> Self {
+        let outside = Searched::of(update.outside, refusal);
+        Self { marks_ready: update.marks_ready && !outside.off, outside }
+    }
 }
 
 /// A finished search as the page shows it (Windows' `search_extras`): what was found, and,
@@ -505,6 +516,25 @@ mod tests {
 
     fn failed(note: &str) -> Outside {
         Outside { note: note.into(), failed: true, ..Default::default() }
+    }
+
+    #[test]
+    fn p104_history_readiness_is_explicit_and_a_lasting_refusal_never_enables_actions() {
+        use nexus_core::requests::SearchUpdate;
+        let page = |marks_ready, refusal| {
+            let update = SearchUpdate { outside: failed(COULD_NOT_LOOK), marks_ready };
+            serde_json::to_value(super::SearchPage::finish(update, refusal)).unwrap()
+        };
+        let missing = page(false, None);
+        assert_eq!(missing["marks_ready"], false);
+        assert_eq!(missing["outside"]["retry"], true);
+        assert_eq!(page(true, None)["marks_ready"], true);
+        for refusal in [Refusal::SwitchedOff, Refusal::LidarrNotSetUp] {
+            let off = page(true, Some(refusal));
+            assert_eq!(off["marks_ready"], false);
+            assert_eq!(off["outside"]["off"], true);
+            assert_eq!(off["outside"]["retry"], false);
+        }
     }
 
     #[test]

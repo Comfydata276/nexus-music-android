@@ -724,6 +724,21 @@ class SearchPageTest {
     }
 
     @Test
+    fun p104AlbumStaysPutWhenAnArtistAndSongsArrive() = screen(outside = true) { window ->
+        window.find("Album a 1")
+        val before = window.node("Album a 1").boundsInRoot.top
+        window.outside.value = look("a", padded = true)
+        window.find("Outside artist a 1")
+        repeat(5) { window.frame(16) }
+        val artist = window.node("Outside artist a 1").boundsInRoot
+        val album = window.node("Album a 1").boundsInRoot
+        assertEquals(before, album.top, 0.5f)
+        assertTrue("Artists first", artist.top < album.top)
+        window.find("Outside song a 1")
+        assertTrue("Songs append below both shelves", album.top < window.node("Outside song a 1").boundsInRoot.top)
+    }
+
+    @Test
     fun anOutsideAlbumShelfStartsAtItsFirstCardForTheNextAnswer() = screen(outside = true) { window ->
         window.find("Album a 1")
         val row = window.node("Album a 2").boundsInRoot

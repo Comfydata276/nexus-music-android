@@ -3,6 +3,7 @@ package org.medianexus.music.ui.parts
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -179,6 +180,27 @@ class WebCoversTest {
         assertNull(asked.headers["Authorization"])
         assertNull(asked.headers["Cookie"])
         assertTrue(asked.headers["User-Agent"].orEmpty().startsWith("NexusMusic/"))
+    }
+
+    @Test
+    fun p104AnAlbumAndItsSongShareOnePictureWhileItIsOnItsWay() = runBlocking {
+        val covers = covers()
+        val address = "$site/release-group/orchard/front-250"
+        val first = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val second = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
+                first.complete(Unit)
+                check(second.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                return pictureReply()
+            }
+        }
+        val album = async { read(covers.fetch(address, null)) }
+        first.await()
+        val song = async { read(covers.fetch(address, null) { second.countDown(); true }) }
+        assertArrayEquals(picture, album.await())
+        assertArrayEquals(picture, song.await())
+        assertEquals(1, server.requestCount)
     }
 
     @Test

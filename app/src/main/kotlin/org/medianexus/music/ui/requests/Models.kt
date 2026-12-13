@@ -1,6 +1,5 @@
 package org.medianexus.music.ui.requests
 
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,16 +36,37 @@ class OutsideSearch(
     /** What a look says when it ended without an answer nobody stopped (core's
      *  `COULD_NOT_LOOK`). */
     private val couldNotLook: String = "",
+    private val elapsed: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     /** Where the look for `query` stands: what has been found so far (null before anything
      *  is), whether it has finished, and why not, in the library's sentence, if it failed.
      *  `connection` is the connection to Lidarr that `found` was found under: what goes
      *  back with anything pressed in it. */
-    data class State(val query: String = "", val found: Outside? = null, val done: Boolean = false, val why: String? = null, val connection: Long = 0) {
+    data class State(
+        val query: String = "", val found: Outside? = null, val done: Boolean = false, val why: String? = null,
+        val connection: Long = 0, private val confirmed: Set<String> = emptySet(),
+    ) {
+        val canAsk: Boolean get() = why == null && found?.marksReady == true && !found.off
+
+        // A one-time history reply can predate the press. Match the release even if
+        // only a song from it has appeared, or a later card is still to arrive.
+        internal fun requested(album: String, under: Long): State =
+            if (under != connection || found == null) this
+            else copy(confirmed = confirmed + album).show(found, under)
+
+        internal fun show(answer: Outside, under: Long): State {
+            val keep = if (connection == under) confirmed else emptySet()
+            val shown = if (keep.isEmpty() || !answer.marksReady) answer else answer.copy(
+                albums = answer.albums.map { if (it.album in keep) it.copy(requested = true) else it },
+                songs = answer.songs.map { (song, marked) -> song to (marked || song.album in keep) },
+            )
+            return copy(found = shown, connection = under, confirmed = keep)
+        }
+
         val looking: Boolean get() = query.isNotEmpty() && !done
 
         /** Finished, and every lookup worked: the only look kept and shown again as it is. */
-        val whole: Boolean get() = done && why == null && found?.failed != true
+        val whole: Boolean get() = done && why == null && found?.failed == false
 
         /** Finished without all of it: "Try again" is offered (not for a lasting refusal). */
         val retry: Boolean get() = done && (why != null || found?.retry == true)
@@ -69,91 +89,83 @@ class OutsideSearch(
         }
     }
 
-    /** The words to look for, which ask of them this is ([again] asks once more), and whether
-     *  it is "Try again" (what failed goes) or a look again for "Requested" (all stays). */
-    private data class Ask(val query: String, val serial: Int = 0, val fresh: Boolean = false)
+    private data class Ask(val query: String, val at: Long?, val serial: Long, val immediate: Boolean = false)
 
-    private val typed = MutableStateFlow(Ask(kept?.query.orEmpty()))
     private val now = MutableStateFlow(kept?.takeIf { it.whole } ?: State())
+    private val typed = MutableStateFlow(Ask(now.value.query, null, 0))
     val state: StateFlow<State> = now.asStateFlow()
 
-    /** Which look is the current one: a number of its own each time. */
-    private val looks = AtomicLong()
-
-    /** The words in the box now. */
     fun type(text: String) {
         val query = text.trim()
         if (query == typed.value.query) return
-        typed.value = Ask(query)
-        now.update { if (it.query == query) it else State(query) }
+        now.value = State(query)
+        typed.value = Ask(query, elapsed(), typed.value.serial + 1)
     }
 
-    /** Looks again for the same words. For "Requested" (`tryAgain` false) everything shown
-     *  stays meanwhile, a partly-looked result too; for "Try again" what failed goes, and the
-     *  page says it is looking. */
+    fun requested(album: String, under: Long) = now.update { it.requested(album, under) }
+
     fun again(tryAgain: Boolean = false) {
         val ask = typed.value
         if (ask.query.isEmpty()) return
         now.update {
-            if (it.query != ask.query) it
-            else it.copy(done = false, why = null, found = if (tryAgain) it.found?.takeUnless { found -> found.failed } else it.found)
+            if (tryAgain) State(ask.query)
+            else State(ask.query, it.found, connection = it.connection)
         }
-        typed.value = ask.copy(serial = ask.serial + 1, fresh = tryAgain)
+        typed.value = Ask(ask.query, elapsed(), ask.serial + 1, immediate = true)
     }
 
-    /** Looks, as the words change, for as long as this runs. A change of words stops the
-     *  look under way at once, not when the typing has paused. */
     suspend fun run() {
         typed.collectLatest { ask ->
-            val query = ask.query
-            if (query.isEmpty()) {
-                now.value = State()
-                return@collectLatest
+            if (ask.query.isEmpty() || now.value.whole) return@collectLatest
+            try {
+                if (!ask.immediate) delay(waitMillis)
+                look(ask)
+            } finally {
+                // On leaving the page the operation stops. A return gets a new
+                // budget, never an unfinished set of cards from the old operation.
+                if (typed.value === ask && !now.value.done) {
+                    now.value = State(ask.query)
+                    typed.value = Ask(ask.query, null, ask.serial + 1)
+                }
             }
-            // (Back on the page, with the same words: what was found stands, if all of it
-            // could be looked up.)
-            if (now.value.query == query && now.value.whole) return@collectLatest
-            if (ask.serial == 0) delay(waitMillis)
-            look(query, dropFailed = ask.serial == 0 || ask.fresh)
         }
     }
 
-    private suspend fun look(query: String, dropFailed: Boolean) {
-        val mine = looks.incrementAndGet()
-        // (Looked for again: what is on show stays until more is known; a failed look's
-        // words don't, unless it is looked for again for "Requested".)
-        now.update {
-            if (it.query == query) it.copy(done = false, why = null, found = if (dropFailed) it.found?.takeUnless { found -> found.failed } else it.found)
-            else State(query)
+    private suspend fun look(ask: Ask) {
+        val start = ask.at ?: elapsed()
+        fun remaining() = PAGE_MILLIS - (elapsed() - start)
+        val result = try {
+            // CoreHttp.looking releases its caller on cancellation even when a
+            // native worker is queued or still unwinding a blocked read.
+            kotlinx.coroutines.withTimeoutOrNull(remaining()) {
+                val worker = kotlinx.coroutines.currentCoroutineContext()
+                find(ask.query) { part ->
+                    now.update {
+                        if (worker.isActive && typed.value === ask && it.query == ask.query && !it.done && remaining() > 0)
+                            it.show(part.value, part.connection) else it
+                    }
+                }
+            }
+        } catch (stopped: kotlinx.coroutines.CancellationException) {
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw stopped
+            null
         }
-        try {
-            val found = try {
-                find(query) { soFar ->
-                    if (looks.get() == mine) now.update { if (it.query == query && !it.done) it.copy(found = soFar.value, connection = soFar.connection) else it }
-                }
-            } catch (stopped: kotlinx.coroutines.CancellationException) {
-                // A stop nobody asked for (the library said "stopped" while this look is still
-                // wanted): a failed look, with Try again, never "Looking…" with nothing in flight.
-                if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw stopped
-                Found.Not(couldNotLook)
+        // The timer can be asleep too. Check elapsedRealtime again at delivery.
+        if (!kotlinx.coroutines.currentCoroutineContext().isActive) return
+        now.update {
+            when {
+                typed.value !== ask || it.query != ask.query -> it
+                result == null || remaining() <= 0 -> it.copy(done = true, why = couldNotLook)
+                result is Found.Got -> it.show(result.value, result.connection).copy(done = true, why = null)
+                else -> it.copy(done = true, why = (result as Found.Not).why)
             }
-            if (looks.get() != mine) return
-            now.update {
-                if (it.query != query) it
-                else when (found) {
-                    is Found.Got -> it.copy(found = found.value, done = true, why = null, connection = found.connection)
-                    is Found.Not -> it.copy(done = true, why = found.why)
-                }
-            }
-        } finally {
-            // (Left, or overtaken: nothing more of this one counts.)
-            looks.compareAndSet(mine, mine + 1)
         }
     }
 
     companion object {
         /** How long the typing must pause before a look begins. */
         const val WAIT_MILLIS = 450L
+        private const val PAGE_MILLIS = 90_000L
     }
 }
 

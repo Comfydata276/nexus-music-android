@@ -83,8 +83,19 @@ class AskedChanges {
      *  same words. In memory only. */
     @Volatile var outsideKept: Pair<Any, OutsideSearch.State>? = null
 
+    // Bound only while the page is in composition. A confirmed album can
+    // update its own marks without repeating the search.
+    internal val searches = mutableSetOf<OutsideSearch>()
+
+    internal fun requested(album: String, connection: Long) {
+        searches.forEach { it.requested(album, connection) }
+        outsideKept = outsideKept?.let { (key, state) -> key to state.requested(album, connection) }
+        count.update { it + 1 }
+    }
+
     fun changed() {
         outsideKept = null
+        searches.forEach { it.again() }
         count.update { it + 1 }
     }
 
@@ -138,6 +149,7 @@ interface AskShow {
 
     /** Something was asked of Lidarr: pages that show music beyond the library ask again. */
     fun changed()
+    fun requested(album: String, connection: Long) = changed()
 
     enum class Button { REQUEST, ADD_ARTIST }
 }
@@ -244,7 +256,7 @@ class Asker(
                         show.say(ops.askingFor(title))
                         val said = ops.request(album, title, song, under)
                         show.say(said.words)
-                        if (said.done || said.stale) show.changed()
+                        if (said.done) show.requested(album, under) else if (said.stale) show.changed()
                     }
                 }
             }
@@ -314,6 +326,7 @@ fun rememberAsker(here: RequestsHere): Asker {
                 }
 
                 override fun changed() = AskedChanges.of(here.account).changed()
+                override fun requested(album: String, connection: Long) = AskedChanges.of(here.account).requested(album, connection)
             },
             UnderWay.of(here.account),
         )
