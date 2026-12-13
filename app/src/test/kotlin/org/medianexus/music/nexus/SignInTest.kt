@@ -1364,7 +1364,7 @@ class SignInTest {
     /** P99: a router of its own on a signed-in session, with short waits; `answer` is told which ask it is.
      *  `during` gets the router, the switch its screen is on by, and the times of the asks. */
     private fun p99Asks(waits: List<Long> = listOf(150L, 300L, 450L), interval: Long = 60_000L,
-        answer: (Int, AtomicBoolean) -> mockwebserver3.MockResponse, during: suspend (org.medianexus.music.requests.RequestsRouter, MutableStateFlow<Boolean>, List<Long>) -> Unit) {
+        onCheck: () -> Unit = {}, answer: (Int, AtomicBoolean) -> mockwebserver3.MockResponse, during: suspend (org.medianexus.music.requests.RequestsRouter, MutableStateFlow<Boolean>, List<Long>) -> Unit) {
         val graph = plainGraph()
         standIn.signIn(app)
         val nexus = graph.nexus!!
@@ -1378,7 +1378,7 @@ class SignInTest {
             } else standIn.there(request)
         }
         val front = MutableStateFlow(true)
-        val router = org.medianexus.music.requests.RequestsRouter(front, awake::get, interval, interval, waits)
+        val router = org.medianexus.music.requests.RequestsRouter(front, { onCheck(); awake.get() }, interval, interval, waits)
         runBlocking {
             val following = launch(Dispatchers.Default) { router.follow(nexus) }
             // (The phone's clock stands still in a test; core checks the server a second after a failed call.)
@@ -1387,6 +1387,53 @@ class SignInTest {
         }
     }
     private fun p99Cut() = mockwebserver3.MockResponse.Builder().onRequestStart(mockwebserver3.SocketEffect.ShutdownConnection).build()
+
+    @Test
+    fun p102bRefusedChecksKeepTheLastDecisionAndRetryFurtherApart() {
+        val attempts = CopyOnWriteArrayList<Long>()
+        val watching = AtomicBoolean(false)
+        val waits = listOf(150L, 300L, 450L)
+        p99Asks(waits, interval = 1_500, onCheck = {
+            if (watching.get()) attempts += System.nanoTime() / 1_000_000
+        }, answer = { _, _ -> standIn.feature("requests_ready") }) { router, _, asks ->
+            val last = withTimeout(5_000) { router.access.first { it.reachable } }
+            assertTrue(last.showsRequests)
+            kotlinx.coroutines.coroutineScope {
+                val free = CountDownLatch(1)
+                val started = CountDownLatch(CoreHttp.LOOKING)
+                val held = List(CoreHttp.LOOKING) {
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        CoreHttp.looking { started.countDown(); free.await(10, TimeUnit.SECONDS) }
+                    }
+                }
+                val waiting = try {
+                    // Warm workers also take their work off the queue. Let them take all four
+                    // calls before filling the waiting places, or the test itself can be refused.
+                    assertTrue(started.await(5, TimeUnit.SECONDS))
+                    val queued = List(CoreHttp.LOOKING_WAITING) {
+                        async(start = CoroutineStart.UNDISPATCHED) { CoreHttp.looking { true } }
+                    }
+                    // Only the router checks the foreground before each scheduled attempt.
+                    // No worker is free to reach the server or check it again inside the call.
+                    watching.set(true)
+                    withTimeout(5_000) {
+                        while (attempts.size < 3) kotlinx.coroutines.delay(10)
+                    }
+                    kotlinx.coroutines.delay(50)
+                    assertEquals("locally refused checks do not reach the server", 1, asks.size)
+                    assertEquals("no outage or change of decision", last, router.access.value)
+                    assertEquals(last.endpoint, router.liveEndpoint.value)
+                    queued
+                } finally { watching.set(false); free.countDown() }
+                (held + waiting).forEach { assertTrue(it.await()) }
+            }
+            withTimeout(3_000) { while (asks.size < 2) kotlinx.coroutines.delay(10) }
+            val gaps = (attempts + asks[1]).zipWithNext { a, b -> b - a }
+            assertEquals(3, gaps.size)
+            for (i in waits.indices) assertTrue("spaced retry $i: $gaps", gaps[i] >= waits[i] && gaps[i] < 1_500)
+            assertEquals(last, router.access.value)
+        }
+    }
 
     @Test
     fun p99AFailedFirstAskIsMadeAgainSoon() = p99Asks(answer = { n, _ -> if (n == 1) p99Cut() else standIn.feature("requests_ready") }) { router, _, asks ->
