@@ -850,16 +850,20 @@ internal object CoreHttp {
         val (endpoint, job) = doing.nexus ?: return stopped
         if (!endpoint.active() || doing.isStopped) return stopped
         return try {
+            val message = body.decodeToString()
             val result = runBlocking {
                 withContext(job) {
-                    suspend fun post() = endpoint.nexus.postRequest(endpoint, body.decodeToString())
+                    suspend fun post() = endpoint.nexus.postRequest(endpoint, message)
                     val reads = doing.searchReads
                     if (reads == null) post() else reads.withPermit { post() }
                 }
             }
             when (result) {
                 is FeatureResult.Checked -> {
-                    if (!endpoint.active() || doing.isStopped) return stopped
+                    // The screen can lock between writing Begin and hearing its job number.
+                    // Let core check that receipt. After still needs the foreground to send.
+                    if (doing.isStopped) return stopped
+                    if (!endpoint.active() && !(endpoint.nexus.featureOnline(endpoint.scope) && RequestsDoor.beginsAlbum(message))) return stopped
                     byteArrayOf(FINE, (result.status shr 8).toByte(), result.status.toByte()) + result.body.encodeToByteArray()
                 }
                 FeatureResult.Stopped, FeatureResult.HelloPending -> stopped

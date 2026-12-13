@@ -112,6 +112,41 @@ class RequestsSideBySideTest {
         Regex("\"ask\"\\s*:\\s*\"([a-z_]+)\"").find(request.body?.utf8().orEmpty())?.groupValues?.get(1)
 
     @Test
+    fun p105LockWhileBeginIsInFlightKeepsItsJobWithoutPollingInTheBackground() {
+        val graph = app.graph
+        standIn.signIn(app)
+        val changes = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "find_any" -> standIn.feature("album_offer")
+                "begin" -> {
+                    changes += "begin"
+                    graph.resumed.value = false
+                    standIn.feature("batch_begun")
+                }
+                "after" -> {
+                    changes += "after"
+                    standIn.feature("batch_working")
+                }
+                "queue" -> standIn.feature("requests_queue_empty")
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val place = Core.placeOpen()
+        try {
+            val at = org.medianexus.music.core.LidarrAt.server(endpoint, endpoint.identity, null)
+            val answer = runBlocking {
+                withTimeout(30_000) { Core.request(at, place, "5e1f0000-0000-4000-8000-000000000101").done.await() }
+            }
+            assertEquals(listOf("begin"), changes.toList())
+            assertEquals(9L, (answer as? org.medianexus.music.core.Outcome.Got)?.value?.follow)
+        } finally { Core.placeClose(place) }
+    }
+
+    @Test
     fun p102bFullCoreRefusesQueueAndBatchAsBusyBeforeEitherLeaves() {
         standIn.signIn(app)
         val nexus = app.graph.nexus!!

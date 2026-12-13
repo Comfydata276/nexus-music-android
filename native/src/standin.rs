@@ -176,13 +176,22 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 result: account::GrantIssued { grant: account::GrantSecret::from_bytes([4; 32]) },
                 receipt: receipt(&given, count)?,
             }))()),
-            "requests_ready" | "requests_away" | "requests_unconfigured" | "requests_off" | "requests_denied" | "batch_begun" | "batch_done" | "batch_lines" => {
+            "requests_ready" | "requests_away" | "requests_unconfigured" | "requests_off" | "requests_denied" | "album_offer" | "batch_begun" | "batch_done" | "batch_lines" => {
                 use nexus_core::nexus::requests::{Answer, Availability, Completed, JobId, Refusal};
                 let result = match given.kind.as_str() {
                     "requests_ready" => Answer::Status { lidarr: Availability::Ready },
                     "requests_away" => Answer::Status { lidarr: Availability::Unavailable },
                     "requests_unconfigured" => Answer::Refused { reason: Refusal::LidarrNotSetUp },
                     "requests_off" => Answer::Refused { reason: Refusal::SwitchedOff },
+                    "album_offer" => {
+                        use nexus_core::nexus::requests::{AlbumView, Kind, MusicBrainzId, OfferName};
+                        Answer::FoundAny { albums: vec![AlbumView {
+                            album: OfferName(MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000101").ok_or("invalid fixture album")?),
+                            artist_id: MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000001"),
+                            title: "Orchard".into(), artist: "Finch".into(), year: "2024".into(),
+                            cover: String::new(), requested: false, kind: Kind::Album, soundtrack: false,
+                        }], next: None }
+                    }
                     "batch_begun" => Answer::Begun { job: JobId(std::num::NonZeroU64::new(9).unwrap()) },
                     "batch_done" => Answer::Done { result: Completed::Batch },
                     "batch_lines" => Answer::BatchLines { lines: Vec::new(), next: None },

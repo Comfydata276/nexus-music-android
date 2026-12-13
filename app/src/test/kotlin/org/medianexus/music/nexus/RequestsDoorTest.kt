@@ -15,6 +15,15 @@ class RequestsDoorTest {
     private fun call(ask: String) = """{"head":{"speaks":[1,1],"restore":1},"call":{"ask":"$ask","search":"iron kite","after":null}}"""
 
     @Test
+    fun p105OnlyAnAlbumBeginCanKeepItsReceiptAcrossALock() {
+        fun body(kind: String) = """{"call":{"ask":"begin","change":{"change":"$kind"}}}"""
+        assertTrue(RequestsDoor.beginsAlbum(body("request")))
+        for (other in listOf(body("batch"), body("add_artist"), call("after"), call("begin"), "incomplete")) {
+            assertTrue(!RequestsDoor.beginsAlbum(other))
+        }
+    }
+
+    @Test
     fun everyCallCoreSendsIsAChangeOrAReadOnPurpose() {
         // Core's own list of what it sends (native: an exhaustive match over its `Call`).
         val core = Core.say("requests.calls").split(',').toSet()

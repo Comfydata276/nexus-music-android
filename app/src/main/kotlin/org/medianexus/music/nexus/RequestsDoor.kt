@@ -88,6 +88,13 @@ internal class RequestsDoor(private val places: Int = PLACES) {
             "albums_of", "releases_of", "listed", "busy", "pending", "asked_history", "batch_lines", "queue",
         )
 
+        /** Only this receipt gives an album request its job number to follow on return. */
+        fun beginsAlbum(body: String): Boolean = runCatching {
+            val call = Json.parseToJsonElement(body).jsonObject.getValue("call").jsonObject
+            call["ask"]?.jsonPrimitive?.contentOrNull == "begin" &&
+                call["change"]?.jsonObject?.get("change")?.jsonPrimitive?.contentOrNull == "request"
+        }.getOrDefault(false)
+
         /** A typed requests call's kind. One that can't be read, or that isn't named here, is
          *  a read: it takes its turn. */
         fun kindOf(body: String): Kind {
