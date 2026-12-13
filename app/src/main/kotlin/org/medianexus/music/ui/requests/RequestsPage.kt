@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
@@ -163,9 +164,14 @@ fun RequestsPage() {
     val asker = rememberAsker(here)
     // Being taken off the list (from this page or before it was left): not shown meanwhile.
     // Once Lidarr has taken it off, not shown either, until the page has asked again.
-    // (Lidarr's numbers for them: the page's own rows, which belong to this connection.)
+    // The same release can also appear here before its Lidarr number arrives.
     val going by underWay.going.collectAsStateWithLifecycle()
-    val taken = remember(here.key) { mutableStateListOf<Long>() }
+    val taken = remember(here.key) { mutableStateListOf<String>() }
+    DisposableEffect(underWay, model) {
+        // Running refreshes after a successful change. Hide the old receipt
+        // here even if a different visit to Requests started the removal.
+        onDispose(underWay.onRemoved { taken += it })
+    }
     // The history preview can still contain old download rows. Only the completed
     // read replaces them and rechecks which ones may be removed.
     LaunchedEffect(waiting, state.asking) {
@@ -176,12 +182,7 @@ fun RequestsPage() {
     // connection the list was found under then, fixed as the row is drawn, so a menu opened
     // before a reconnect or a new key can't carry the new connection's number when chosen.
     fun takeOff(album: Pending, under: Long) = ui.ask(ConfirmWords.request(album.title)) {
-        asker.takeOff(album, under = under) { done ->
-            if (done) {
-                taken += album.id
-                model.again()
-            }
-        }
+        asker.takeOff(album, under = under)
     }
 
     val list = rememberLazyListState()
@@ -266,7 +267,10 @@ fun RequestsPage() {
                         }
                     }
                     val shownUnder = state.connection
-                    val pending = waiting.pending.filter { (album, _) -> UnderWay.offList(album.id, shownUnder) !in going && album.id !in taken }
+                    val pending = waiting.pending.filter { (album, _) ->
+                        val removal = UnderWay.offList(album, shownUnder)
+                        removal !in going && removal !in taken
+                    }
                     if (waiting.heading.isNotEmpty() && pending.isNotEmpty()) {
                         item(key = "pending-title", contentType = "title") { SectionTitle(waiting.heading) }
                         items(pending, key = { (album, _) -> if (album.id == 0L) "asked/${album.album}" else "pending/${album.id}" }, contentType = { "pending" }) { (album, line) ->

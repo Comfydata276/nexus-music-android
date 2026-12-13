@@ -170,6 +170,17 @@ class UnderWay {
     private val now = MutableStateFlow<Set<String>>(emptySet())
     val going: StateFlow<Set<String>> = now.asStateFlow()
 
+    // A removal belongs to the account and can finish after Back. Tell the
+    // pages composed now, before ending the in-progress marker. Main thread.
+    private val removed = mutableSetOf<(String) -> Unit>()
+
+    internal fun onRemoved(notify: (String) -> Unit): () -> Unit {
+        removed += notify
+        return { removed -= notify }
+    }
+
+    internal fun removed(what: String) = removed.forEach { it(what) }
+
     /** Begins `what`; false if it is under way already. */
     fun begin(what: String): Boolean {
         while (true) {
@@ -193,6 +204,9 @@ class UnderWay {
         fun album(id: String, under: Long) = "album:$under:$id"
         fun artist(id: String, under: Long) = "artist:$under:$id"
         fun offList(number: Long, under: Long) = "off:$under:$number"
+        // The same release has no Lidarr number yet in the history preview.
+        fun offList(entry: org.medianexus.music.core.Pending, under: Long) =
+            if (entry.album.isEmpty()) offList(entry.id, under) else "off:$under:release:${entry.album}"
 
         private val all = java.util.WeakHashMap<AccountGraph, UnderWay>()
 
@@ -293,8 +307,10 @@ class Asker internal constructor(
      *  is opened, not read when the choice is made). `done` is told how it went, if anyone
      *  is still there to hear. */
     fun takeOff(entry: org.medianexus.music.core.Pending, under: Long, done: (Boolean) -> Unit = {}) {
-        confirmed(UnderWay.offList(entry.id, under)) {
+        val removal = UnderWay.offList(entry, under)
+        confirmed(removal) {
             val said = ops.cancel(entry, under)
+            if (said.done) underWay.removed(removal)
             show.say(said.words)
             done(said.done)
             if (said.done || said.stale) show.changed()

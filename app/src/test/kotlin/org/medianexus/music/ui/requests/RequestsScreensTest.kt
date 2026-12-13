@@ -539,6 +539,41 @@ class RequestsScreensTest {
         assertEquals(2, ops.calls.count { it.startsWith("asking") })
     }
 
+    @Test fun p104RemovalFinishingAfterBackHidesTheReceiptOnTheReopenedPage() = runTest {
+        val ops = Ops().apply { gate = CompletableDeferred() }
+        val account = UnderWay()
+        val original = mutableListOf<String>()
+        val reopened = mutableListOf<String>()
+        val album = Pending(7, "Tides", "Q", album = "rg")
+        val leave = account.onRemoved { original += it }
+        Asker(backgroundScope, backgroundScope, ops, Seen(), account).takeOff(album, under = 1)
+        runCurrent()
+        leave()
+        val close = account.onRemoved { reopened += it }
+        ops.gate!!.complete(Unit)
+        runCurrent()
+        assertTrue(account.going.value.isEmpty())
+        assertTrue(original.isEmpty())
+        assertEquals(listOf(UnderWay.offList(album.copy(id = 0), 1)), reopened)
+        close()
+    }
+
+    @Test fun p104TakingOffHidesTheSameReleaseInTheNumberlessPreview() = runTest {
+        val ops = Ops().apply { gate = CompletableDeferred() }
+        val underWay = UnderWay()
+        val album = Pending(7, "Tides", "Q", album = "rg")
+        val preview = album.copy(id = 0)
+        Asker(backgroundScope, backgroundScope, ops, Seen(), underWay).takeOff(album, under = 1)
+        runCurrent()
+        val going = underWay.going.value
+        assertTrue(UnderWay.offList(preview, 1) in going)
+        assertFalse(UnderWay.offList(preview.copy(album = "other"), 1) in going)
+        assertFalse(UnderWay.offList(preview, 2) in going)
+        ops.gate!!.complete(Unit)
+        runCurrent()
+        assertTrue(underWay.going.value.isEmpty())
+    }
+
     @Test
     fun theSameThingUnderAnotherConnectionIsAnotherThing() = runTest {
         val ops = Ops().apply { gate = CompletableDeferred() }
