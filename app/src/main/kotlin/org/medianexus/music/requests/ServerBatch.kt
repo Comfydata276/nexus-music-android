@@ -132,12 +132,18 @@ internal class ServerBatch(
     }
 
     /** Only the notice actually visible, never an outage occupying its place. */
-    suspend fun seen(view: View) = withContext(Dispatchers.IO) {
-        val result = results.find { it.job == view.job && it.scope == view.scope } ?: return@withContext
-        if (view.notice != result.notice && view.notice != result.beside().notice) return@withContext
-        val file = result.file()
-        if (synchronized(inbox) { read.add(file) }) synchronized(fileLock) {
-            if (file.delete()) file.parentFile?.delete() // only if empty, between result writes
+    suspend fun seen(view: View, keepHere: (View) -> Unit = {}) {
+        val result = results.find { it.job == view.job && it.scope == view.scope } ?: return
+        val beside = result.beside()
+        if (view.notice != result.notice && view.notice != beside.notice) return
+        // A new submission can retire this result as soon as read contains it.
+        // Give the current page its copy before then, even if it leaves during the delete.
+        keepHere(beside)
+        withContext(Dispatchers.IO) {
+            val file = result.file()
+            if (synchronized(inbox) { read.add(file) }) synchronized(fileLock) {
+                if (file.delete()) file.parentFile?.delete() // only if empty, between result writes
+            }
         }
     }
     private val turn = Mutex(); private val inbox = ArrayDeque<QueuedSubmit>(); private var inboxSeq = 0L; private val wake = Channel<Unit>(Channel.CONFLATED)

@@ -390,6 +390,24 @@ class RequestsSideBySideTest {
     }
 
     @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun p105AnOpenSeenResultStaysWhenSubmissionRetiresItsReceipt() = longBatchScreen { flow, shown, await, press ->
+        val first = flow.value
+        press("Show 31 songs")
+        await("Song 2-1")
+        // Live submission drops a seen result from the store, unlike the saved pair above.
+        flow.value = first.copy(job = JsonPrimitive(3), working = true, finished = false,
+            notice = "Working", rows = emptyList(), ended = emptyList())
+        await("Working")
+        assertTrue("the seen result disappeared: ${shown()}", "Hide songs" in shown())
+        press("Hide songs")
+        await("Show 31 songs")
+        flow.value = flow.value.copy(working = false, finished = true, notice = "Result 3")
+        await("Result 3")
+        assertTrue("the hidden result disappeared: ${shown()}", "Show 31 songs" in shown())
+    }
+
+    @Test
     fun aSearchsTwoLookupsGoTogetherARequestWaitsItsTurnAndNothingIsRefusedOnThePhone() {
         val graph = app.graph
         standIn.signIn(app)

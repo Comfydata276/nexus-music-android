@@ -90,10 +90,21 @@ fun RequestsPage() {
     }
 
     val pages = here.pages
+    val visible = ui.navigator.visible.lastOrNull()?.route == Route.Requests && !ui.nowPlaying
+    val resumed by ui.graph.resumed.collectAsStateWithLifecycle()
+    // A seen notice can retire its file immediately. Its rows belong to this visit
+    // until the person leaves Requests, even when a new submission takes the top spot.
+    val seenHere = remember(here.key, visible, resumed) { mutableStateMapOf<JsonPrimitive, ServerBatch.View>() }
     val batch by pages.serverBatch.state.collectAsStateWithLifecycle()
     val queueRaw by pages.queue.state.collectAsStateWithLifecycle()
     // What this phone's own batch block shows is not also a row below (C79, P99).
-    val ownBatch = batch.takeIf { pages.batchVisible(it.scope) }
+    val ownBatch = batch.takeIf { pages.batchVisible(it.scope) }?.let { current ->
+        val listed = current.ended.mapTo(hashSetOf(current.job)) { it.job }
+        val retired = seenHere.values.filter { it.scope == current.scope && it.job !in listed }
+        if (retired.isEmpty()) current else current.copy(
+            ended = (current.ended + retired).sortedByDescending { it.job?.content?.toULongOrNull() },
+        )
+    }
     val queue = remember(queueRaw, access.scope, ownBatch?.job, ownBatch?.ended) { queueRaw.forScope(access.scope).beside(ownBatch) }
     val underWay = UnderWay.of(here.account)
     val sending by underWay.sending.collectAsStateWithLifecycle()
@@ -108,7 +119,6 @@ fun RequestsPage() {
     var savingPreference by remember(owner) { mutableStateOf(false) }
     var batchEntry by remember(here.key) { mutableStateOf(false) }
     var batchWords by rememberBatchWords(here.key, ownBatch)
-    val visible = ui.navigator.visible.lastOrNull()?.route == Route.Requests && !ui.nowPlaying
     LaunchedEffect(here.key, here.connected, visible) {
         if (visible && here.connected) pages.followBatches { words ->
             val at = pages.serverBatch.state.value.takeIf { pages.batchVisible(it.scope) }?.let { it.job to it.notice } ?: (null to null)
@@ -186,7 +196,7 @@ fun RequestsPage() {
     }
 
     val list = rememberLazyListState()
-    val expanded = remember(here.key, visible) { mutableStateMapOf<JsonPrimitive, Boolean>() }
+    val expanded = remember(here.key, visible, resumed) { mutableStateMapOf<JsonPrimitive, Boolean>() }
     // Keep the song under the reader when the summary arrives. A background result
     // or a finished list restored on another visit has no working rows in this viewport.
     if (visible && here.connected && ownBatch?.working == true && ownBatch.job != null && ownBatch.rows.size > 30) {
@@ -198,7 +208,7 @@ fun RequestsPage() {
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val window = LocalWindowInfo.current
-    LaunchedEffect(lifecycle, visible, here.connected, batchEntry, ownBatch, window) {
+    LaunchedEffect(lifecycle, visible, here.connected, batchEntry, ownBatch, window, seenHere) {
         if (!visible || !here.connected || batchEntry || ownBatch == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshotFlow {
@@ -211,8 +221,11 @@ fun RequestsPage() {
                     }.map { it.key }.filter { it == "batch-notice/${ownBatch.job}" || it.toString().startsWith("ended/") }
                 }
             }.collect { keys ->
-                if ("batch-notice/${ownBatch.job}" in keys && !ownBatch.working) pages.serverBatch.seen(ownBatch)
-                for (ended in ownBatch.ended) if ("ended/${ended.job}" in keys) pages.serverBatch.seen(ended)
+                suspend fun seen(view: ServerBatch.View) {
+                    pages.serverBatch.seen(view) { result -> result.job?.let { seenHere[it] = result } }
+                }
+                if ("batch-notice/${ownBatch.job}" in keys && !ownBatch.working) seen(ownBatch)
+                for (ended in ownBatch.ended) if ("ended/${ended.job}" in keys) seen(ended)
             }
         }
     }
