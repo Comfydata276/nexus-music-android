@@ -115,6 +115,16 @@ class LiveLineTest {
     }
 
     @Test
+    fun p104ThePhoneNeverOptsIntoJams() {
+        open()
+        peer().use {
+            val head = it.upgrade()
+            assertTrue(head.none { row -> row.substringBefore(':').equals("X-Nexus-Jam", ignoreCase = true) })
+            assertEquals("opened", event())
+        }
+    }
+
+    @Test
     fun aStampedSuccessfulUpgradeReachesTheListenerWithItsBackend() {
         open()
         val stamp = "01".repeat(16)

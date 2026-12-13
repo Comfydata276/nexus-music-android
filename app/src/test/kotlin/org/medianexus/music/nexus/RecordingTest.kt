@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -569,6 +570,36 @@ class RecordingTest {
         }
         service.journal(recordingEvent("read_diagnostics", buildJsonObject { put("read", 13) }), false, events::add) {}
         assertEquals(JsonNull, waitFor("diagnostics_read")["text"])
+    }
+
+    private fun phoneHello(vararg extra: String): JsonObject {
+        val body = buildJsonObject {
+            put("nexus", "0.41.28")
+            put("id", backend)
+            put("speaks", buildJsonArray { add(JsonPrimitive(1)); add(JsonPrimitive(1)) })
+            put("has", buildJsonArray {
+                add(JsonPrimitive("accounts"))
+                extra.forEach { add(JsonPrimitive(it)) }
+            })
+        }
+        val answer = Core.nexusHello(200, body.toString().encodeToByteArray(), whole = true)
+        return Json.encodeToJsonElement(Core.HelloFound.serializer(), answer).jsonObject
+    }
+
+    @Test fun p104AccountsAloneStillGivesTheSamePhoneHello() {
+        assertEquals(buildJsonObject {
+            put("backend", true)
+            put("why", "")
+            put("backendId", backend)
+            put("diagnosticsDefault", true)
+        }, phoneHello())
+    }
+
+    @Test fun p104NeitherServerLyricsSearchNorJamsReachesThePhoneThroughHello() {
+        val plain = phoneHello()
+        assertEquals(plain, phoneHello("lyrics_search"))
+        assertEquals(plain, phoneHello("jams"))
+        assertEquals(plain, phoneHello("lyrics_search", "jams"))
     }
 
     @Test fun checkedHelloDistinguishesOmittedOffAndUnreadableDefaults() {
