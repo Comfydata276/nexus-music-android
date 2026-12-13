@@ -49,6 +49,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
 import org.medianexus.music.R
 import org.medianexus.music.requests.RequestsWords
 import org.medianexus.music.requests.ServerBatch
@@ -158,14 +159,14 @@ fun RequestsPage() {
     }
 
     val list = rememberLazyListState()
-    val expanded = remember(here.key, visible, ownBatch?.job) { mutableStateMapOf<String, Boolean>() }
+    val expanded = remember(here.key, visible) { mutableStateMapOf<JsonPrimitive, Boolean>() }
     // Keep the song under the reader when the summary arrives. A background result
     // or a finished list restored on another visit has no working rows in this viewport.
-    if (visible && here.connected && ownBatch?.working == true && ownBatch.rows.size > 30) {
+    if (visible && here.connected && ownBatch?.working == true && ownBatch.job != null && ownBatch.rows.size > 30) {
         LaunchedEffect(ownBatch.job) {
             val prefix = "batch/${ownBatch.job}/"
             snapshotFlow { list.layoutInfo.visibleItemsInfo.any { it.key.toString().startsWith(prefix) } }.first { it }
-            expanded["batch"] = true
+            expanded[ownBatch.job] = true
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -203,10 +204,10 @@ fun RequestsPage() {
                         item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
                     }
                     item(key = "batch-notice/${ownBatch?.job}") { BatchNotices(here.connected, batchWords, ownBatch) }
-                    if (ownBatch != null) batchSongs(ownBatch, "batch", expanded)
+                    if (ownBatch != null) batchSongs(ownBatch, expanded)
                     for (list in ownBatch?.ended.orEmpty()) {
                         item(key = "ended/${list.job}") { Warning(list.notice) }
-                        batchSongs(list, "ended/${list.job}", expanded)
+                        batchSongs(list, expanded)
                     }
                 }
                 // What heads the page: why there is no list (or asking again failed), and the
@@ -475,10 +476,11 @@ internal fun batchNotice(connected: Boolean, words: Pair<String, Pair<Any?, Stri
 }
 
 /** Keep the notice in its own list item. Only that item's visibility marks a result seen. */
-private fun LazyListScope.batchSongs(batch: ServerBatch.View, key: String, expanded: MutableMap<String, Boolean>) {
+private fun LazyListScope.batchSongs(batch: ServerBatch.View, expanded: MutableMap<JsonPrimitive, Boolean>) {
     val rows = batch.rows
-    if (batch.finished && rows.size > 30) {
-        val open = expanded[key] == true
+    val job = batch.job
+    if (job != null && batch.finished && rows.size > 30) {
+        val open = expanded[job] == true
         item(key = "summary/${batch.job}") {
             // Stored rows keep the artist and outcome together. An artist may contain a middle dot.
             val counts = remember(rows) {
@@ -490,7 +492,7 @@ private fun LazyListScope.batchSongs(batch: ServerBatch.View, key: String, expan
                 val songs = stringResource(R.string.songs_named, rows.size)
                 TextButton(
                     if (open) stringResource(R.string.nexus_batch_hide) else stringResource(R.string.nexus_batch_show, rows.size),
-                    onClick = { expanded[key] = !open },
+                    onClick = { expanded[job] = !open },
                     modifier = if (open) Modifier.semantics { stateDescription = songs } else Modifier,
                     maxLines = Int.MAX_VALUE,
                 )
@@ -498,7 +500,7 @@ private fun LazyListScope.batchSongs(batch: ServerBatch.View, key: String, expan
         }
         if (!open) return
     }
-    itemsIndexed(rows, key = { index, _ -> "$key/${batch.job}/$index" }) { _, line -> BatchLine(line) }
+    itemsIndexed(rows, key = { index, _ -> "batch/$job/$index" }) { _, line -> BatchLine(line) }
 }
 
 /** One song of a batch asked for here, with how it stands. */

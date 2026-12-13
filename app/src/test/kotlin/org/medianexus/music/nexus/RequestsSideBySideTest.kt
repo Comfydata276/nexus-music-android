@@ -341,6 +341,20 @@ class RequestsSideBySideTest {
     }
 
     @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun p102bShowingSongsFollowsOnlyThatJobWhenAnotherResultTakesItsPlace() = longBatchScreen { flow, shown, await, press ->
+        val first = flow.value.copy(ended = emptyList())
+        press("Show 31 songs")
+        await("Song 2-1")
+        flow.value = first.copy(job = JsonPrimitive(3), notice = "Result 3", ended = listOf(first),
+            rows = first.rows.map { it.copy(title = "New song") } + first.rows.first())
+        await("Result 3")
+        val words = shown()
+        assertTrue("new job starts closed: $words", "Show 32 songs" in words && "New song" !in words)
+        assertTrue("older job stays open: $words", "Hide songs" in words && "Show 31 songs" !in words)
+    }
+
+    @Test
     fun aSearchsTwoLookupsGoTogetherARequestWaitsItsTurnAndNothingIsRefusedOnThePhone() {
         val graph = app.graph
         standIn.signIn(app)
