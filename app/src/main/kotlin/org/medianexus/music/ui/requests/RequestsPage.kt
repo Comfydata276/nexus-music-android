@@ -47,6 +47,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.medianexus.music.R
 import org.medianexus.music.requests.RequestsWords
@@ -157,7 +158,16 @@ fun RequestsPage() {
     }
 
     val list = rememberLazyListState()
-    val expanded = remember(here.key, ownBatch?.job) { mutableStateMapOf<String, Boolean>() }
+    val expanded = remember(here.key, visible, ownBatch?.job) { mutableStateMapOf<String, Boolean>() }
+    // Keep the song under the reader when the summary arrives. A background result
+    // or a finished list restored on another visit has no working rows in this viewport.
+    if (visible && here.connected && ownBatch?.working == true && ownBatch.rows.size > 30) {
+        LaunchedEffect(ownBatch.job) {
+            val prefix = "batch/${ownBatch.job}/"
+            snapshotFlow { list.layoutInfo.visibleItemsInfo.any { it.key.toString().startsWith(prefix) } }.first { it }
+            expanded["batch"] = true
+        }
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val window = LocalWindowInfo.current
     LaunchedEffect(lifecycle, visible, here.connected, batchEntry, ownBatch, window) {
@@ -488,7 +498,7 @@ private fun LazyListScope.batchSongs(batch: ServerBatch.View, key: String, expan
         }
         if (!open) return
     }
-    itemsIndexed(rows, key = { index, _ -> "$key/$index" }) { _, line -> BatchLine(line) }
+    itemsIndexed(rows, key = { index, _ -> "$key/${batch.job}/$index" }) { _, line -> BatchLine(line) }
 }
 
 /** One song of a batch asked for here, with how it stands. */

@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
@@ -47,6 +48,7 @@ import org.medianexus.music.App
 import org.medianexus.music.core.Core
 import org.medianexus.music.core.CoreHttp
 import org.medianexus.music.graph
+import org.medianexus.music.requests.ServerBatch
 import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.requests.RequestsPage
 import org.medianexus.music.ui.shell.LocalUi
@@ -290,6 +292,52 @@ class RequestsSideBySideTest {
             screen.pause().stop().destroy()
             main.idleFor(100, TimeUnit.MILLISECONDS)
         }
+    }
+
+    /** Drive what Requests collects, leaving file restoration and the real list in place. */
+    private fun longBatchScreen(check: (
+        MutableStateFlow<ServerBatch.View>,
+        () -> List<String>, (String) -> Unit, (String) -> Unit,
+    ) -> Unit) {
+        val (ui, _, _) = savedResults(1, 31)
+        val flow = ui.account!!.requestsPages!!.serverBatch.state as MutableStateFlow
+        val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val main = shadowOf(Looper.getMainLooper())
+        fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
+        fun nodes() = all(screen.get().layoutRequests().semanticsOwner.rootSemanticsNode)
+        fun words(node: SemanticsNode) = node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+        fun shown() = nodes().flatMap(::words)
+        fun await(label: String) = screen.get().awaitFrame { label in shown() }
+        fun press(label: String) {
+            val button = nodes().single { label in words(it) }
+            assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+        }
+        try {
+            screen.get().setContent {
+                CompositionLocalProvider(LocalUi provides ui) { NexusTheme(THEMES[0]) { RequestsPage() } }
+            }
+            main.idleFor(80, TimeUnit.MILLISECONDS)
+            screen.windowFocusChanged(true)
+            await("Show 31 songs")
+            check(flow, ::shown, ::await, ::press)
+        } finally {
+            screen.pause().stop().destroy()
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun p102bWatchingSongsKeepsThemOpenWhenTheBatchEnds() = longBatchScreen { flow, shown, await, press ->
+        val result = flow.value
+        flow.value = result.copy(notice = "Working", finished = false, working = true)
+        await("Song 2-1")
+        flow.value = result
+        await("Result 2")
+        assertTrue("the working rows folded away: ${shown()}", "Song 2-1" in shown())
+        press("Hide songs")
+        await("Show 31 songs")
+        assertFalse("Song 2-1" in shown())
     }
 
     @Test
