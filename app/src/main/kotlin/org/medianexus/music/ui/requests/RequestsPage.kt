@@ -225,6 +225,13 @@ fun RequestsPage() {
                 }
                 run {
                     item(key = "batch-action") { BatchActionBlock(enabled = preferences != null && here.connected) { batchEntry = true } }
+                    if (here.connected && waiting != null && org.medianexus.music.requests.showEmptyRequestsNotice(
+                        waiting.empty, waiting.failed, waiting.pending.isEmpty(), waiting.arrived.isEmpty(), queue,
+                        ownLines = unlisted.isNotEmpty() || !ownBatch?.rows.isNullOrEmpty() || !ownBatch?.ended.isNullOrEmpty(),
+                    )) {
+                        // A failed download check belongs above even a long list of known receipts.
+                        item(key = "empty", contentType = "said") { Said(waiting.empty, onRetry = if (waiting.failed) model::again else null) }
+                    }
                     if (here.connected && (unlisted.isNotEmpty() || queue.inProgress.isNotEmpty() || queue.failed.isNotEmpty() || queue.error != null)) {
                         val pageError = state.why ?: waiting?.empty?.takeIf { it.isNotEmpty() }
                         item(key = "queue-sections") {
@@ -275,11 +282,6 @@ fun RequestsPage() {
                                 PendingRow(album, line)
                             }
                         }
-                    }
-                    // Nothing on its way, or why Lidarr couldn't say (which is said under what has
-                    // arrived, too: that much is known on the phone).
-                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue, ownLines = unlisted.isNotEmpty() || !ownBatch?.rows.isNullOrEmpty() || !ownBatch?.ended.isNullOrEmpty())) {
-                        item(key = "empty", contentType = "said") { Said(waiting.empty, onRetry = if (waiting.failed) model::again else null) }
                     }
                 }
             }

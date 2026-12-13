@@ -119,8 +119,8 @@ internal fun parseQueueReply(answer: JsonObject): QueueReply {
 internal fun showEmptyRequestsNotice(
     waitingEmpty: String, waitingFailed: Boolean, pendingEmpty: Boolean, arrivedEmpty: Boolean, queue: QueueView,
     ownLines: Boolean = false,
-): Boolean = waitingEmpty.isNotEmpty() && pendingEmpty && (arrivedEmpty || waitingFailed) &&
-    (waitingFailed || (queue.inProgress.isEmpty() && queue.failed.isEmpty() && !ownLines))
+): Boolean = waitingEmpty.isNotEmpty() && (waitingFailed ||
+    (pendingEmpty && arrivedEmpty && queue.inProgress.isEmpty() && queue.failed.isEmpty() && !ownLines))
 
 /** Single-writer account-scoped reader for `Call::Queue` (read-only). */
 internal class RequestsQueue(

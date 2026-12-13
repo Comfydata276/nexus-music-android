@@ -208,6 +208,12 @@ class RequestsQueueTest {
         assertEquals(shown(own(null)), shown(null))
     }
 
+    @Test fun p104FailureStaysVisibleBesideAskedRows() {
+        val queue = QueueView(inProgress = listOf(row(3, "Tides", "Queued")))
+        assertTrue(showEmptyRequestsNotice("Could not check downloads", true, false, false, queue))
+        assertFalse(showEmptyRequestsNotice("Nothing yet", false, false, false, queue))
+    }
+
     @Test
     fun emptyNoticeHiddenWhenQueueHasLiveOrFailedRowsButGenuineFailureStillShown() {
         val emptyMsg = "You haven't asked for any music yet. Search for something that isn't in your library to make a request."
