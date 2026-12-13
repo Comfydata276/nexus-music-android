@@ -365,21 +365,36 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_asking<'l>(env: JNIEn
     call(env, input, |given: AskingIn| Ok(requests::asking(&place(given.place)?.offers(given.connection), &given.album, &given.title, &given.by, &given.song, &given.kind)))
 }
 
-/// `requests::request`: asks Lidarr for an album that has been offered. The value is who it
-/// is by. Seen through once it has begun to change Lidarr (see `wire::Host::keep_going`).
+#[derive(Serialize)]
+struct AlbumAnswer {
+    follow: Option<nexus_core::nexus::requests::JobId>,
+}
+
+fn album_result(
+    result: Result<Result<String, String>, Stopped>, accepted: Option<nexus_core::nexus::requests::JobId>,
+) -> Outcome<AlbumAnswer> {
+    use nexus_core::nexus::requests::RequestError;
+    // The RequestLidarr trait passes failures as sentences. Compare only
+    // against core's own pending answer for this confirmed job.
+    if let Some(job) = accepted && (result.is_err() || matches!(&result, Ok(Err(why)) if *why == RequestError::StillWorking(job).to_string())) {
+        return Outcome::Got { value: AlbumAnswer { follow: Some(job) } };
+    }
+    match result {
+        Ok(result) => outcome(result.map(|_| AlbumAnswer { follow: None })),
+        Err(Stopped) => Outcome::Stopped,
+    }
+}
+
+/// Ask once. An accepted change whose wait was interrupted can be followed by number.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_request<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
     call_private(env, input, |given: PageIn| {
         let _during = During::new(given.operation);
         let place = place(given.place)?;
-        let lidarr = match given.lidarr.request_lidarr(given.operation) {
-            Ok(lidarr) => lidarr,
-            Err(why) => return Ok(outcome(Err(why))),
-        };
-        Ok(match requests::request(lidarr.as_ref(), &place.offers(given.lidarr.connection), &given.what, &place.job) {
-            Ok(result) => outcome(result),
-            Err(Stopped) => Outcome::Stopped,
-        })
+        let following = std::sync::OnceLock::new();
+        let lidarr = crate::nexus_requests::tracking_backend(&given.lidarr.nexus, given.operation, Some(&following));
+        let result = requests::request(&lidarr, &place.offers(given.lidarr.connection), &given.what, &place.job);
+        Ok(album_result(result, following.get().copied()))
     })
 }
 
@@ -516,6 +531,21 @@ mod tests {
 
     fn failed(note: &str) -> Outside {
         Outside { note: note.into(), failed: true, ..Default::default() }
+    }
+
+    #[test]
+    fn p104_only_an_accepted_unfinished_album_carries_a_job_to_follow() {
+        use nexus_core::nexus::requests::{JobId, RequestError};
+        use super::{album_result, Outcome, Stopped};
+        let job = JobId(17.try_into().unwrap());
+        for result in [Err(Stopped), Ok(Err(RequestError::StillWorking(job).to_string()))] {
+            let Outcome::Got { value } = album_result(result, Some(job)) else { panic!("lost job") };
+            assert_eq!(value.follow, Some(job));
+        }
+        assert!(matches!(album_result(Err(Stopped), None), Outcome::Stopped));
+        assert!(matches!(album_result(Ok(Err("refused".into())), Some(job)), Outcome::Failed { .. }));
+        let Outcome::Got { value } = album_result(Ok(Ok("band".into())), Some(job)) else { panic!("lost answer") };
+        assert_eq!(value.follow, None);
     }
 
     #[test]

@@ -734,14 +734,12 @@ object Core {
         }
     }
 
-    /**
-     * `requests::request`: asks Lidarr for an album that has been offered; the value is who
-     * it is by. **Begun, not waited for**: once it has started to change Lidarr it runs to
-     * its end whoever has gone away meanwhile, and whoever begins it must then write down
-     * what was asked for ([noted], then [marked]).
-     */
-    internal fun request(lidarr: LidarrAt, place: Long, album: String): CoreHttp.Begun<Outcome<String>> = CoreHttp.seeingThrough { operation ->
-        over(PageIn(operation, lidarr, place, album), PageIn.serializer(), String.serializer(), ::request)
+    /** Only a checked Begin with no final answer leaves a job to follow. */
+    @Serializable
+    internal class AlbumAnswer(val follow: Long?)
+
+    internal fun request(lidarr: LidarrAt, place: Long, album: String): CoreHttp.Begun<Outcome<AlbumAnswer>> = CoreHttp.seeingThrough { operation ->
+        over(PageIn(operation, lidarr, place, album), PageIn.serializer(), AlbumAnswer.serializer(), ::request)
     }
 
     /**

@@ -21,6 +21,12 @@ use crate::client::FeatureScope;
 use crate::wire;
 
 pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_> {
+    tracking_backend(scope, operation, None)
+}
+
+pub(crate) fn tracking_backend<'a>(
+    scope: &'a FeatureScope, operation: u64, following: Option<&'a std::sync::OnceLock<JobId>>,
+) -> BackendLidarr<'a> {
     enum Ended {
         Transport(TransportError),
         ExpiredOffer { status: u16, body: Vec<u8> },
@@ -38,6 +44,13 @@ pub(crate) fn backend(scope: &FeatureScope, operation: u64) -> BackendLidarr<'_>
                     Ended::Transport(error) => Err(*error),
                     Ended::ExpiredOffer { status, body } => Ok(TransportReply { status: *status, body: body.clone() }),
                 };
+            }
+            // Only core can issue After, and only after checking Begin's receipt.
+            // Keep that job even when the phone locks before this read can leave.
+            if let Some(following) = following && following.get().is_none()
+                && let Ok(requests::Message { call: requests::Call::After { job }, .. }) = requests::read_call(body)
+            {
+                let _ = following.set(job);
             }
             #[cfg(not(test))] let answer = wire::nexus_post(operation, body);
             #[cfg(test)] let answer = tests::nexus_post(operation, body);
@@ -100,6 +113,7 @@ enum In {
     /// `note`: what this phone keeps of the line beside `kept` (C83; ServerBatch.kt's `notes`).
     /// `down`: a look-up of this pass found MusicBrainz down (C83b), so no other is started in it.
     BatchStep { kept: Option<AppBatchResolution>, #[serde(default)] note: Option<AppBatchNote>, #[serde(default)] down: bool },
+    AlbumProgress { scope: FeatureScope, operation: u64, job: JobId },
     BatchBegin { scope: FeatureScope, operation: u64, request: u64, singles: bool, lines: Vec<BatchLine> },
     /// `kept`: this phone's saved look-ups by line (ServerBatch.kt's `resolutions`; keys as text, as JSON has them).
     BatchProgress { scope: FeatureScope, operation: u64, job: JobId, #[serde(default)] kept: BTreeMap<String, AppBatchResolution>,
@@ -234,6 +248,12 @@ fn run(given: In) -> Result<Value, RequestError> {
             out["note"] = note_json(note);
             out
         }
+        In::AlbumProgress { scope, operation, job } => match backend(&scope, operation).after(job)? {
+            Progress::Working => json!({"working": true}),
+            Progress::Failed(reason) => json!({"failed": reason.app_sentence()}),
+            Progress::Done(requests::Completed::Requested { .. }) => json!({"requested": true}),
+            Progress::Done(_) => return Err(RequestError::UnexpectedAnswer),
+        },
         In::BatchBegin { scope, operation, request, singles, lines } => {
             let request = RequestId::new(request).ok_or(RequestError::UnexpectedAnswer)?;
             let job = backend(&scope, operation).begin(request, Change::Batch { singles, lines })?;

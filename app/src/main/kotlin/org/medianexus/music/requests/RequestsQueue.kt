@@ -22,7 +22,18 @@ internal data class QueueView(
     val sidebar: String = "",
     val error: String? = null,
     val items: JsonElement? = null,
+    val connection: Long? = null,
 ) {
+    fun liveAlbums(under: Long): Set<String> {
+        if (connection != null && connection != under || inProgress.isEmpty()) return emptySet()
+        val live = inProgress.mapTo(hashSetOf()) { it.job }
+        return (items as? JsonArray).orEmpty().mapNotNullTo(hashSetOf()) { item ->
+            val row = item as? JsonObject ?: return@mapNotNullTo null
+            if ((row["kind"] as? JsonPrimitive)?.content == "album" && (row["job"] as? JsonPrimitive)?.longOrNull in live)
+                (row["release"] as? JsonPrimitive)?.content else null
+        }
+    }
+
     val hasLive: Boolean get() = inProgress.isNotEmpty()
     val hasError: Boolean get() = error != null
     fun forScope(current: AppScope?): QueueView = if (current != null && scope?.sameSession(current) == true) this else QueueView()
@@ -177,7 +188,8 @@ internal class RequestsQueue(
                             catch (_: Exception) { QueueReply.Failed(RequestsWords["unavailable"]) }
                         val desired = currentScope.value?.takeIf { it.person == person }
                         val applied = applyQueueReply(shown.value, person, desired, target.scope, reply)
-                        shown.value = applied.view
+                        shown.value = if (reply is QueueReply.Got && target is EndpointQueueTarget && applied.view.scope != null)
+                            applied.view.copy(connection = target.endpoint.identity) else applied.view
                         if (applied.liveChanged) changes.update { it + 1 }
                         if (applied.recovered) onRecovered()
                         if (desired == null || !desired.sameSession(target.scope)) return@collectLatest

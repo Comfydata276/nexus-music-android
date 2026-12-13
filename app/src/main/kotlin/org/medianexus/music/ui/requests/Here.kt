@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.R
 import org.medianexus.music.core.Asking
+import org.medianexus.music.requests.QueueView
 import org.medianexus.music.requests.RequestsPages
 import org.medianexus.music.requests.Said
 import org.medianexus.music.ui.shell.LocalUi
@@ -213,17 +214,21 @@ class UnderWay {
  * asked for", "Added …"). It ends only with the account. A second press of the same thing
  * while the first is under way does nothing ([UnderWay]).
  */
-class Asker(
+class Asker internal constructor(
     private val page: CoroutineScope,
     private val account: CoroutineScope,
     private val ops: AskOps,
     private val show: AskShow,
     private val underWay: UnderWay,
+    private val queue: StateFlow<QueueView> = MutableStateFlow(QueueView()),
 ) {
     @Composable
     internal fun sending(under: Long): Set<String> {
         val albums by underWay.sending.collectAsStateWithLifecycle()
-        return remember(albums, under) { albums.values.filter { it.connection == under }.mapTo(hashSetOf()) { it.album } }
+        val server by queue.collectAsStateWithLifecycle()
+        return remember(albums, server, under) {
+            server.liveAlbums(under) + albums.values.filter { it.connection == under }.map { it.album }
+        }
     }
 
     /** Runs what the person confirmed, once, in the account's scope. It is no longer under
@@ -242,7 +247,7 @@ class Asker(
      * and the pages ask again.
      */
     fun album(album: String, title: String, by: String, song: String = "", kind: String = "", under: Long) {
-        if (album.isEmpty() || UnderWay.album(album, under) in underWay.going.value) return
+        if (album.isEmpty() || UnderWay.album(album, under) in underWay.going.value || album in queue.value.liveAlbums(under)) return
         page.launch {
             when (val asking = ops.asking(album, title, by, song, kind, under)) {
                 // (Not from this page any more: said, and if the page is stale, asked again.)
@@ -252,6 +257,7 @@ class Asker(
                 }
                 is Asking.Already -> show.say(asking.said, wayIn = true)
                 is Asking.Ask -> show.confirm(asking.heading, asking.text, AskShow.Button.REQUEST) {
+                    if (album in queue.value.liveAlbums(under)) return@confirm
                     confirmed(UnderWay.album(album, under), SendingAlbum(album, title, by, under)) {
                         show.say(ops.askingFor(title))
                         val said = ops.request(album, title, song, under)
@@ -328,7 +334,7 @@ fun rememberAsker(here: RequestsHere): Asker {
                 override fun changed() = AskedChanges.of(here.account).changed()
                 override fun requested(album: String, connection: Long) = AskedChanges.of(here.account).requested(album, connection)
             },
-            UnderWay.of(here.account),
+            UnderWay.of(here.account), pages.queue.state,
         )
     }
 }

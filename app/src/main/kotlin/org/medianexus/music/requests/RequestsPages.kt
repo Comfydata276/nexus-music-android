@@ -14,7 +14,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -44,6 +49,16 @@ sealed interface Found<out T> {
 }
 
 data class Said(val done: Boolean, val words: String, val stale: Boolean = false)
+
+/** An accepted hand request keeps its original job. This continuation can
+ * only read After. The foreground and endpoint are checked on every turn. */
+internal suspend fun followAlbum(job: Long, ready: suspend () -> Unit, after: suspend (Long) -> Said?): Said {
+    while (true) {
+        ready()
+        after(job)?.let { return it }
+        kotlinx.coroutines.delay(QUEUE_ELSEWHERE_MILLIS)
+    }
+}
 
 /** One set of offers per Nexus session. A row keeps its original endpoint identity so it
  * cannot submit a change after account or access changes. */
@@ -220,12 +235,46 @@ class RequestsPages internal constructor(
         if (at == null) return@withContext Said(false, why)
         if (connection != at.connection) return@withContext changed
         val begun = Core.request(at, place, album)
+        val success = Said(true, Words.askedFor(title))
+        suspend fun ready() {
+            combine(router.access, router.liveEndpoint) { access, live ->
+                if (access.endpoint?.identity != connection) throw CancellationException("Requests endpoint changed")
+                live?.identity == connection && live.active()
+            }.first { it }
+        }
         try {
-            serverChange(begun, at, Words.askedFor(title)) {
-                Core.marked(place, album, true, at.connection)
+            val answer = begun.done.await()
+            if (answer is Outcome.Stopped) throw CancellationException("Requests stopped")
+            ready()
+            val said = when (answer) {
+                is Outcome.Got -> answer.value.follow?.let { job ->
+                    followAlbum(job, ::ready) { number ->
+                        val endpoint = router.forPerson(person)?.takeIf { it.identity == connection } ?: return@followAlbum null
+                        val reply = try {
+                            Core.nexusRequest(endpoint, "album_progress") { put("job", number) }
+                        } catch (_: CoreHttp.Busy) { return@followAlbum null }
+                        fun flag(name: String) = reply[name]?.jsonPrimitive?.booleanOrNull == true
+                        when {
+                            flag("requested") -> success
+                            "failed" in reply -> Said(false, reply.getValue("failed").jsonPrimitive.content)
+                            flag("working") || flag("temporary") || flag("busy") || flag("stopped") -> null
+                            else -> Said(false, reply["error"]?.jsonPrimitive?.contentOrNull ?: RequestsWords["unavailable"])
+                        }
+                    }
+                } ?: success
+                is Outcome.Failed -> Said(false, answer.why)
+                Outcome.Stopped -> throw CancellationException("Requests stopped")
             }
+            ready()
+            if (said.done) Core.marked(place, album, true, connection)
+            said
+        } catch (e: CancellationException) {
+            begun.stop()
+            throw e
+        } catch (_: Exception) {
+            if (!current(at)) throw CancellationException("Requests stopped")
+            Said(false, RequestsWords["unavailable"])
         } finally {
-            // Replace the live row promptly on either success or refusal, only on Requests.
             if (current(at)) queue.pageRefreshed()
         }
     }

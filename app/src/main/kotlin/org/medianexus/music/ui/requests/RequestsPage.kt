@@ -49,10 +49,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.longOrNull
 import org.medianexus.music.requests.QueueRow
 import org.medianexus.music.requests.QueueView
 import org.medianexus.music.core.Waiting
@@ -76,12 +73,7 @@ import org.medianexus.music.ui.theme.Theme
  * Titles can repeat, and a failed earlier attempt is no answer to this one. */
 internal fun QueueView.unlisted(sending: Collection<SendingAlbum>, under: Long): List<SendingAlbum> {
     if (sending.isEmpty()) return emptyList()
-    val live = inProgress.mapTo(hashSetOf()) { it.job }
-    val listed = (items as? JsonArray).orEmpty().mapNotNull { item ->
-        val row = item as? JsonObject ?: return@mapNotNull null
-        if ((row["kind"] as? JsonPrimitive)?.content == "album" && (row["job"] as? JsonPrimitive)?.longOrNull in live)
-            (row["release"] as? JsonPrimitive)?.content else null
-    }.toSet()
+    val listed = liveAlbums(under)
     return sending.filter { it.connection == under && it.album !in listed }
 }
 

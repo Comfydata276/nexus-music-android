@@ -459,6 +459,57 @@ class RequestsScreensTest {
         assertEquals(1, show.changes)
     }
 
+    @Test fun p104LiveAlbumStopsBothASecondQuestionAndAnAlreadyOpenConfirmation() = runTest {
+        val ops = Ops()
+        val show = Seen()
+        val queue = kotlinx.coroutines.flow.MutableStateFlow(QueueView())
+        val asker = Asker(backgroundScope, backgroundScope, ops, show, UnderWay(), queue)
+        fun press(under: Long) = asker.album("rg", "Tides", "Q", under = under)
+        press(8)
+        runCurrent()
+        val yes = show.yes!!
+        queue.value = QueueView(connection = 8, inProgress = listOf(QueueRow(7, "Tides", "Adding now")),
+            items = kotlinx.serialization.json.Json.parseToJsonElement("""[{"job":7,"kind":"album","release":"rg"}]"""))
+        yes()
+        press(8)
+        runCurrent()
+        assertEquals(1, ops.calls.size)
+        assertEquals(setOf("rg"), queue.value.liveAlbums(8))
+        assertTrue(queue.value.liveAlbums(9).isEmpty())
+        press(9)
+        runCurrent()
+        assertEquals(2, ops.calls.size)
+        queue.value = queue.value.copy(inProgress = emptyList())
+        assertTrue(queue.value.liveAlbums(8).isEmpty())
+    }
+
+    @Test fun p104ReturnFollowsOnlyTheOriginalJobAndSaysTheOutcomeOnce() = runTest {
+        val ready = CompletableDeferred<Unit>()
+        val reads = mutableListOf<Long>()
+        val ops = object : Ops() {
+            override suspend fun request(album: String, title: String, song: String, connection: Long): Said =
+                org.medianexus.music.requests.followAlbum(73, { ready.await() }) { job ->
+                    reads += job
+                    if (reads.size == 1) null else Said(true, "Asked for Tides")
+                }
+        }
+        val show = Seen()
+        val asker = Asker(backgroundScope, backgroundScope, ops, show, UnderWay())
+        asker.album("rg", "Tides", "Q", under = 8)
+        runCurrent()
+        show.yes!!()
+        advanceTimeBy(301_000)
+        assertTrue(reads.isEmpty())
+        asker.album("rg", "Tides", "Q", under = 8)
+        runCurrent()
+        assertEquals(1, ops.calls.size)
+        ready.complete(Unit)
+        advanceTimeBy(60_000)
+        assertEquals(listOf(73L, 73L), reads)
+        assertEquals(1, show.said.count { it.first == "Asked for Tides" })
+        assertEquals(1, show.changes)
+    }
+
     @Test
     fun aSecondPressWhileTheFirstIsUnderWayDoesNothing() = runTest {
         val ops = Ops().apply { gate = CompletableDeferred() }
