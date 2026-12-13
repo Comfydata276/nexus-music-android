@@ -186,7 +186,7 @@ internal class ServerBatch(
                     var refusedLocally = false
                     try { listHasItems = pass.run() }
                     catch (e: CancellationException) { throw e }
-                    catch (_: CoreHttp.Busy) { refusedLocally = true; listHasItems = true }
+                    catch (_: CoreHttp.Busy) { refusedLocally = !pass.madeProgress; listHasItems = true }
                     catch (e: ReadFailure) { readFailed = true; hardError = e.words }
                     catch (e: BatchFailure) { if (e.switchedOff) onSwitchedOff(); hardError = e.words }
                     catch (_: IOException) { hardError = "Couldn't keep the batch on this phone." }
@@ -233,6 +233,7 @@ internal class ServerBatch(
         val onQueueChanged: () -> Unit, val onError: (String) -> Unit, val onSwitchedOff: () -> Unit, val holdFinishedUntil: Long,
     ) {
         var unreachable = false; var beginUnreachable = false; var stopped = false
+        var madeProgress = false
         var showedTerminal = false; var holdingFinished = false; var viewRank = 0; var bestView: View? = null
         val seen = HashSet<Long>(); val errors = mutableListOf<String>()
         fun mergeDiskLocked(list: MutableList<Saved>) { for (e in readListLocked(batchesFile, legacyFile)) if (seen.add(e.request)) list += e }
@@ -333,7 +334,7 @@ internal class ServerBatch(
                 val entry = list[i]; val at = look()
                 try {
                     val job = ask(target, "batch_begin") { put("request", entry.request); put("singles", entry.singles); put("lines", Json.encodeToJsonElement(entry.lines)) }["job"] as? JsonPrimitive
-                    if (job == null) { beginUnreachable = true; i++ } else { entry.lines.indices.forEach { unasked[job.content to it] = at; asked -= job.content to it }; list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
+                    if (job == null) { beginUnreachable = true; i++ } else { madeProgress = true; entry.lines.indices.forEach { unasked[job.content to it] = at; asked -= job.content to it }; list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
                 } catch (e: BatchFailure) {
                     if (e.stopped) { stopped = true; return }
                     else if (e.temporary || e.unconfirmed) { beginUnreachable = true; i++ }
@@ -370,6 +371,9 @@ internal class ServerBatch(
                     put("job", job); put("kept", JsonObject(list[idx0].resolutions.mapKeys { it.key.toString() })); put("notes", JsonObject(list[idx0].notes.mapKeys { it.key.toString() })); if (live) put("live", true) }
             } catch (e: BatchFailure) { handleErr(list, job, e); return }
             val snapshot = Json.decodeFromJsonElement<Snapshot>(answer)
+            // A queue read alone can repeat without getting anywhere. Once progress came
+            // back, this pass may also have looked up and sent songs before the next refusal.
+            madeProgress = true
             for (row in snapshot.rows) if (row.needsResolution) asked.putIfAbsent(job.content to row.index, clock()) else unasked[job.content to row.index] = at
             val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }

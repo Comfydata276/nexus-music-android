@@ -1202,6 +1202,37 @@ class ServerBatchTest {
     }
 
     @Test
+    fun p102bProgressBeforeARefusalRestartsTheOrdinaryRetry() = runBlocking {
+        val dir = tempDir("p102b-partial")
+        try {
+            p98File(dir)
+            val polls = CopyOnWriteArrayList<Long>()
+            val batch = ServerBatch(dir, activeWaitMs = 10, errorWaitMs = 800, maxErrorWaitMs = 800,
+                call = { _, step, _ ->
+                    when (step) {
+                        "batch_queue" -> {
+                            polls += System.nanoTime()
+                            if (polls.size == 1 || polls.size == 3) throw org.medianexus.music.core.CoreHttp.Busy()
+                            queueJson(emptyMap())
+                        }
+                        "batch_progress" -> if (polls.size == 2) {
+                            progressJson(true, rows = listOf(Triple(0, "Finding the song's release", true)))
+                        } else progressJson(false)
+                        "batch_lookup" -> released
+                        "batch_resolve" -> throw org.medianexus.music.core.CoreHttp.Busy()
+                        else -> error("unexpected $step")
+                    }
+                })
+            val page = launch(Dispatchers.IO) { batch.follow(FakeTarget(scope())) }
+            try {
+                waitUntil(msg = "resumed after a useful pass") { polls.size >= 4 }
+                val gaps = polls.zipWithNext { a, b -> (b - a) / 1_000_000L }
+                assertTrue("a useful pass breaks the refusal streak: $gaps", gaps.drop(1).all { it < 600 })
+            } finally { page.cancelAndJoin() }
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test
     fun p102bRepeatedLocalRefusalSlowsDownWithoutAnOutage() = runBlocking {
         val dir = tempDir("p102b-retry")
         try {
