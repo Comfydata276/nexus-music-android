@@ -49,7 +49,13 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import org.medianexus.music.requests.QueueRow
+import org.medianexus.music.requests.QueueView
+import org.medianexus.music.core.Waiting
 import org.medianexus.music.R
 import org.medianexus.music.requests.RequestsWords
 import org.medianexus.music.requests.ServerBatch
@@ -65,6 +71,19 @@ import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.Sheet
 import org.medianexus.music.ui.theme.Theme
+
+/** Only the server's live album for the same release supersedes the temporary row.
+ * Titles can repeat, and a failed earlier attempt is no answer to this one. */
+internal fun QueueView.unlisted(sending: Collection<SendingAlbum>, under: Long): List<SendingAlbum> {
+    if (sending.isEmpty()) return emptyList()
+    val live = inProgress.mapTo(hashSetOf()) { it.job }
+    val listed = (items as? JsonArray).orEmpty().mapNotNull { item ->
+        val row = item as? JsonObject ?: return@mapNotNull null
+        if ((row["kind"] as? JsonPrimitive)?.content == "album" && (row["job"] as? JsonPrimitive)?.longOrNull in live)
+            (row["release"] as? JsonPrimitive)?.content else null
+    }.toSet()
+    return sending.filter { it.connection == under && it.album !in listed }
+}
 
 @Composable
 fun RequestsPage() {
@@ -83,6 +102,9 @@ fun RequestsPage() {
     // What this phone's own batch block shows is not also a row below (C79, P99).
     val ownBatch = batch.takeIf { pages.batchVisible(it.scope) }
     val queue = remember(queueRaw, access.scope, ownBatch?.job, ownBatch?.ended) { queueRaw.forScope(access.scope).beside(ownBatch) }
+    val underWay = UnderWay.of(here.account)
+    val sending by underWay.sending.collectAsStateWithLifecycle()
+    val unlisted = remember(queue, sending, here.key) { queue.unlisted(sending.values, here.key) }
     val liveChanges by pages.queue.liveChanges.collectAsStateWithLifecycle()
     val resources = LocalResources.current
     val upgrade = ui.graph.requestsUpgrade
@@ -122,10 +144,18 @@ fun RequestsPage() {
             },
         )
     }
-    val model = remember(here.key) { PageLoad { pages.onTheirWay() } }
+    // Entry can win the race with Begin. Check once more, then leave the usual cadence alone.
+    LaunchedEffect(here.key, visible, here.connected, unlisted) {
+        if (visible && here.connected && unlisted.isNotEmpty()) {
+            delay(750)
+            pages.queue.pageRefreshed()
+        }
+    }
+    val model = remember(here.key) { PageLoad<Waiting>(Waiting::withNewHistory) { pages.onTheirWay(it) } }
     Running(here, model, model::run, model::again)
-    LaunchedEffect(here.key, liveChanges) {
-        if (liveChanges > 0L && here.connected) model.again()
+    val initialChanges = remember(model) { liveChanges }
+    LaunchedEffect(model, liveChanges) {
+        if (liveChanges != initialChanges && here.connected) model.again()
     }
     LaunchedEffect(model, here.connected, visible) {
         if (!here.connected || !visible) return@LaunchedEffect
@@ -142,9 +172,13 @@ fun RequestsPage() {
     // Being taken off the list (from this page or before it was left): not shown meanwhile.
     // Once Lidarr has taken it off, not shown either, until the page has asked again.
     // (Lidarr's numbers for them: the page's own rows, which belong to this connection.)
-    val going by UnderWay.of(here.account).going.collectAsStateWithLifecycle()
+    val going by underWay.going.collectAsStateWithLifecycle()
     val taken = remember(here.key) { mutableStateListOf<Long>() }
-    LaunchedEffect(waiting) { taken.clear() }
+    // The history preview can still contain old download rows. Only the completed
+    // read replaces them and rechecks which ones may be removed.
+    LaunchedEffect(waiting, state.asking) {
+        if (!state.asking && state.why == null) taken.clear()
+    }
 
     // A take-off acts on the row as it was shown: its own entry, and the number of the
     // connection the list was found under then, fixed as the row is drawn, so a menu opened
@@ -199,9 +233,15 @@ fun RequestsPage() {
                 }
                 run {
                     item(key = "batch-action") { BatchActionBlock(enabled = preferences != null && here.connected) { batchEntry = true } }
-                    if (here.connected && (queue.inProgress.isNotEmpty() || queue.failed.isNotEmpty() || queue.error != null)) {
+                    if (here.connected && (unlisted.isNotEmpty() || queue.inProgress.isNotEmpty() || queue.failed.isNotEmpty() || queue.error != null)) {
                         val pageError = state.why ?: waiting?.empty?.takeIf { it.isNotEmpty() }
-                        item(key = "queue-sections") { RequestsQueueBlocks(queue, pageError = pageError) }
+                        item(key = "queue-sections") {
+                            val asking = stringResource(R.string.requests_asking)
+                            val sendingRows = unlisted.map { album ->
+                                QueueRow(0, album.title, if (album.artist.isBlank()) asking else "${album.artist} · $asking")
+                            }
+                            RequestsQueueBlocks(queue.copy(inProgress = sendingRows + queue.inProgress), pageError = pageError)
+                        }
                     }
                     item(key = "batch-notice/${ownBatch?.job}") { BatchNotices(here.connected, batchWords, ownBatch) }
                     if (ownBatch != null) batchSongs(ownBatch, expanded)
@@ -246,7 +286,7 @@ fun RequestsPage() {
                     }
                     // Nothing on its way, or why Lidarr couldn't say (which is said under what has
                     // arrived, too: that much is known on the phone).
-                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue, ownLines = !ownBatch?.rows.isNullOrEmpty() || !ownBatch?.ended.isNullOrEmpty())) {
+                    if (org.medianexus.music.requests.showEmptyRequestsNotice(waiting.empty, waiting.failed, pending.isEmpty(), waiting.arrived.isEmpty(), queue, ownLines = unlisted.isNotEmpty() || !ownBatch?.rows.isNullOrEmpty() || !ownBatch?.ended.isNullOrEmpty())) {
                         item(key = "empty", contentType = "said") { Said(waiting.empty, onRetry = if (waiting.failed) model::again else null) }
                     }
                 }

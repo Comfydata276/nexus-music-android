@@ -663,6 +663,44 @@ mod tests {
         })
     }
 
+    #[test]
+    fn p103_the_latest_request_keeps_its_place_when_download_details_arrive() {
+        use nexus_core::nexus::account::{AccountId, Receipt, Reply, Stamp, StampTag};
+        use nexus_core::nexus::proto::BackendId;
+        use requests::{AskedRelease, Call, LidarrNumber, PendingView};
+        let scope: FeatureScope = serde_json::from_value(json!({"backend": "11".repeat(16), "account": 7, "restore": 1, "life": 1})).unwrap();
+        let id = |n: u64| MusicBrainzId::new(&format!("5e1f0000-0000-4000-8000-{n:012}")).unwrap();
+        TEST_POST.with(|slot| *slot.borrow_mut() = Some(Box::new(move |_, raw| {
+            let result = match requests::read_call(raw).unwrap().call {
+                Call::AskedHistory { after: None } => Answer::AskedHistory {
+                    rows: [3, 2].map(|n| AskedRelease { release: id(n), artist_id: id(10),
+                        title: format!("Album {n}"), artist: "Amber".into(), cover: String::new(), asked_ms: n * 1000 }).into(),
+                    next: None,
+                },
+                Call::Pending { after: None } => Answer::Pending {
+                    albums: [1, 3].map(|n| PendingView { album: id(n), id: LidarrNumber::new(n as i64).unwrap(),
+                        title: format!("Album {n}"), artist: "Amber".into(), removable: n == 3, progress: Some(45) }).into(),
+                    next: None,
+                },
+                other => panic!("unexpected {other:?}"),
+            };
+            let stamp = Stamp { backend: BackendId::from_hex(&"11".repeat(16)).unwrap(), restore: 1,
+                account: AccountId::new(7).unwrap(), life: 1, change: 1, tag: StampTag::from_bytes([7; 32]) };
+            let body = requests::write_reply(&Reply::Done { result, receipt: Receipt { stamp, music_login_count: 0 } }).unwrap();
+            Ok(TransportReply { status: 200, body: body.bytes().to_vec() })
+        })));
+        let mut preview = Value::Null;
+        let got = waiting(&backend(&scope, 1), &nexus_core::requests::Snapshot::default(), |early| preview = early).unwrap();
+        assert_eq!(preview["pending"][0][0]["title"], "Album 3");
+        assert_eq!(preview["pending"][0][1], "Amber • Asked");
+        assert_eq!(preview["removable"], json!([]));
+        TEST_POST.with(|slot| *slot.borrow_mut() = None);
+        let rows = got["pending"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r| r[0]["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Album 3", "Album 2", "Album 1"]);
+        assert_eq!(rows[0][1], "Amber • Downloading, 45%");
+        assert_eq!(got["removable"], json!([format!("3/{}", id(3).as_str())]));
+    }
+
     /// P96 fix 3: if reading a finished batch's lines fails, the error is returned so the phone
     /// retries on the next pass (keeping the entry on disk), and when the read succeeds the lines
     /// and missed hint appear. A Failed job still shows its sentence if batch_lines fails.
@@ -870,13 +908,25 @@ fn asked_rows(
 }
 
 pub(crate) fn waiting(
-    client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library,
+    client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library, publish: impl FnOnce(Value),
 ) -> Result<Value, String> {
     let history = asked_history(client, library).map_err(|error| error.to_string())?;
+    // These receipts already belong to this account. Only Pending can grant removal.
+    if !history.is_empty() {
+        publish(waiting_view(history.clone(), Vec::new(), String::new())?);
+    }
     let (pending, words) = match client.pending_rows() {
         Ok(rows) => (rows, String::new()),
         Err(reason) => (Vec::new(), reason.to_string()),
     };
+    waiting_view(history, pending, words)
+}
+
+fn waiting_view(
+    history: Vec<nexus_core::asked::Asked>, pending: Vec<requests::PendingView>, words: String,
+) -> Result<Value, String> {
+    // History is newest first. Enrich a row in its place, then show any other downloads.
+    let order: std::collections::HashMap<_, _> = history.iter().enumerate().map(|(i, row)| (row.album.clone(), i)).collect();
     let ids: std::collections::HashSet<_> = pending.iter().map(|row| row.album.as_str()).collect();
     let mut waiting = nexus_core::requests::Waiting::default();
     for row in history.into_iter().filter(|row| !ids.contains(row.album.as_str())) {
@@ -896,6 +946,7 @@ pub(crate) fn waiting(
         let line = format!("{} • {progress}", row.artist);
         waiting.pending.push((row.into(), line));
     }
+    waiting.pending.sort_by_key(|(row, _)| order.get(&row.album).copied().unwrap_or(usize::MAX));
     if !waiting.pending.is_empty() {
         waiting.heading = "Asked for".into();
     }

@@ -149,7 +149,7 @@ fun LazyListScope.notInYourLibrary(
         }
         itemsIndexed(songs, key = { index, (song, _) -> "outside-song/$index/${song.album}/${song.title}" }, contentType = { _, _ -> "offer" }) { _, (song, requested) ->
             val ui = LocalUi.current
-            OfferRow(song, requested, coverOf(song, found), onOpen = { if (current()) ui.openAlbumOf(song, coverOf(song, found)) }, onAsk = { if (current()) asker?.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = look.connection) })
+            OfferRow(song, requested, coverOf(song, found), sending = song.album in asker?.sending(look.connection).orEmpty(), onOpen = { if (current()) ui.openAlbumOf(song, coverOf(song, found)) }, onAsk = { if (current()) asker?.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = look.connection) })
         }
     }
     if (artists.isNotEmpty()) {
@@ -160,7 +160,7 @@ fun LazyListScope.notInYourLibrary(
                 Shelf(stringResource(R.string.artists), remember(artists, res) { artists.map { it.card(res) } }, onOpen = { if (current()) ui.openOutsideArtist(it) }, cardWidth = 128.dp, state = shelfState())
             }
         } else {
-            outsideGrid("outside-artists", artists, columns, { res -> card(res) }, onAsk = null, current = current)
+            outsideGrid("outside-artists", artists, columns, { res -> card(res) }, asker = null, under = look.connection, current = current)
         }
     }
     if (albums.isNotEmpty()) {
@@ -168,7 +168,8 @@ fun LazyListScope.notInYourLibrary(
             item(key = "outside-albums", contentType = "shelf") {
                 val ui = LocalUi.current
                 val res = androidx.compose.ui.platform.LocalResources.current
-                val cards = remember(albums, res) { albums.map { it.card(res) } }
+                val sending = asker?.sending(look.connection).orEmpty()
+                val cards = remember(albums, res, sending) { albums.map { it.card(res, it.album in sending) } }
                 Shelf(
                     stringResource(R.string.albums), cards,
                     onOpen = { card -> if (current()) ui.openOutsideAlbum(card, albums) },
@@ -176,28 +177,30 @@ fun LazyListScope.notInYourLibrary(
                     adds = true,
                     playLabel = { card -> res.getString(R.string.request_named, card.title) },
                     state = shelfState(),
-                    playable = { card -> albums.firstOrNull { it.album == card.id }?.requested == false },
+                    playable = { card -> card.id !in sending && albums.firstOrNull { it.album == card.id }?.requested == false },
                 )
             }
         } else {
-            outsideGrid("outside-albums", albums, columns, { res -> card(res) }, onAsk = asker?.let { ask -> { offer: Offer -> ask.album(offer.album, offer.title, offer.artist, kind = offer.kind, under = look.connection) } }, current = current)
+            outsideGrid("outside-albums", albums, columns, { res -> card(res) }, asker = asker, under = look.connection, current = current)
         }
     }
 }
 
 /** A kind in full under its chip: a few cards to a line, each line an item of its own. */
-private fun <T> LazyListScope.outsideGrid(name: String, all: List<T>, columns: Int, card: T.(Resources) -> CardData, onAsk: ((Offer) -> Unit)?, current: () -> Boolean) {
+private fun <T> LazyListScope.outsideGrid(name: String, all: List<T>, columns: Int, card: T.(Resources) -> CardData, asker: Asker?, under: Long, current: () -> Boolean) {
     item(key = "$name-title", contentType = "title") { SectionTitle(stringResource(if (name == "outside-artists") R.string.artists else R.string.albums)) }
     val lines = (all.size + columns - 1) / columns
     items(lines, key = { "$name/$it" }, contentType = { "cards" }) { line ->
         val ui = LocalUi.current
         val res = androidx.compose.ui.platform.LocalResources.current
+        val sending = asker?.sending(under).orEmpty()
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             val end = minOf(all.size, line * columns + columns)
             for (at in line * columns until end) {
                 val item = all[at]
-                val data = remember(item, res) { item.card(res) }
                 val offer = item as? Offer
+                val asking = offer?.album in sending
+                val data = remember(item, res, asking) { offer?.card(res, asking) ?: item.card(res) }
                 MediaCard(
                     data,
                     onClick = {
@@ -206,7 +209,9 @@ private fun <T> LazyListScope.outsideGrid(name: String, all: List<T>, columns: I
                         }
                     },
                     modifier = Modifier.weight(1f),
-                    onPlay = if (offer != null && onAsk != null && !offer.requested) ({ if (current()) onAsk(offer) }) else null,
+                    onPlay = if (offer != null && asker != null && !offer.requested && !asking) ({
+                        if (current()) asker.album(offer.album, offer.title, offer.artist, kind = offer.kind, under = under)
+                    }) else null,
                     adds = true,
                     playLabel = res.getString(R.string.request_named, data.title),
                 )
@@ -241,14 +246,14 @@ private fun OutsideHeading(note: String, ruled: Boolean, onTryAgain: (() -> Unit
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> Unit, onAsk: () -> Unit) {
+fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> Unit, onAsk: () -> Unit, sending: Boolean = false) {
     val colors = Theme.colors
     val on = when (song.kind) {
         "Single" -> stringResource(R.string.kind_single)
         "EP" -> stringResource(R.string.offer_on_ep, song.albumTitle)
         else -> song.albumTitle
     }
-    val about = listOf(song.artist, on, song.year).filter { it.isNotEmpty() }.joinToString(" • ")
+    val about = if (sending) stringResource(R.string.requests_asking) else listOf(song.artist, on, song.year).filter { it.isNotEmpty() }.joinToString(" • ")
     Row(
         Modifier
             .fillMaxWidth()
@@ -265,7 +270,7 @@ fun OfferRow(song: SongOffer, requested: Boolean, cover: String, onOpen: () -> U
             BasicText(about, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         // (A row that only names what couldn't be asked for has nothing to ask.)
-        if (song.album.isNotEmpty()) IconButton(
+        if (!sending && song.album.isNotEmpty()) IconButton(
             if (requested) R.drawable.ic_check else R.drawable.ic_plus,
             stringResource(if (requested) R.string.asked_for_named else R.string.request_named, song.albumTitle),
             onAsk,
@@ -283,9 +288,10 @@ internal fun ArtistOffer.card(res: Resources) = CardData(CardKind.ARTIST, id, na
 
 /** An album that isn't in the library, as a card: who it's by, and the year or that it has
  *  been asked for (Windows' `request_card`). */
-internal fun Offer.card(res: Resources) = CardData(
+internal fun Offer.card(res: Resources, sending: Boolean = false) = CardData(
     CardKind.ALBUM, album, title,
     when {
+        sending -> res.getString(R.string.requests_asking)
         requested -> res.getString(R.string.by_requested, artist)
         year.isEmpty() -> artist
         else -> "$artist • $year"

@@ -699,9 +699,10 @@ object Core {
     }
 
     /** `requests::on_their_way`: what has arrived lately, and what Lidarr has still to get. */
-    suspend fun pageOnTheirWay(lidarr: LidarrAt, place: Long): Outcome<Waiting> = orBusy { CoreHttp.looking { operation ->
-        over(PageIn(operation, lidarr, place, ""), PageIn.serializer(), Waiting.serializer(), ::pageOnTheirWay)
-    } }
+    suspend fun pageOnTheirWay(lidarr: LidarrAt, place: Long, history: (Waiting) -> Unit): Outcome<Waiting> =
+        orBusy { CoreHttp.looking(published = { history(json.decodeFromString(Waiting.serializer(), it.decodeToString())) }) { operation ->
+            over(PageIn(operation, lidarr, place, ""), PageIn.serializer(), Waiting.serializer(), ::pageOnTheirWay)
+        } }
 
     @Serializable
     private class AskingIn(val place: Long, val album: String, val title: String, val by: String, val song: String, val kind: String, val connection: Long)

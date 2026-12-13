@@ -322,7 +322,11 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_pageOnTheirWay<'l>(en
         let _during = During::new(given.operation);
         let place = place(given.place)?;
         let client = crate::nexus_requests::backend(&given.lidarr.nexus, given.operation);
-        Ok(outcome(crate::nexus_requests::waiting(&client, place.library().as_ref())))
+        Ok(outcome(crate::nexus_requests::waiting(&client, place.library().as_ref(), |early| {
+            if let Ok(bytes) = serde_json::to_vec(&early) {
+                wire::publish(given.operation, &bytes);
+            }
+        })))
     })
 }
 

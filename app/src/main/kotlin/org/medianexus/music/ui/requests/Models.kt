@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.update
 import org.medianexus.music.core.Outside
 import org.medianexus.music.core.OutsideArtist
 import org.medianexus.music.core.Popular
+import org.medianexus.music.core.Waiting
 import org.medianexus.music.requests.Found
 
 // What the screens of requests hold while they are shown, as plain Kotlin so it can be
@@ -156,13 +157,25 @@ class OutsideSearch(
     }
 }
 
+/** Keep live progress and removal permissions until the new Pending answer arrives.
+ * The earlier history answer alone cannot confer either. */
+internal fun Waiting.withNewHistory(history: Waiting): Waiting {
+    val shown = pending.mapTo(hashSetOf()) { it.first.album }
+    val fresh = history.pending.filterNot { it.first.album in shown }
+    if (fresh.isEmpty()) return this
+    return copy(heading = history.heading, pending = fresh + pending, empty = "", failed = false)
+}
+
 /**
  * A page that is one call of `RequestsPages` (an album beyond the library, what is on its
  * way): asked when the page is shown, and again when the person pulls it down or something
  * done on it has changed what it says. What is shown stays while it is asked again; a
  * failure with something on show is said beside it, not in its place.
  */
-class PageLoad<T>(private val ask: suspend () -> Found<T>) {
+class PageLoad<T>(
+    private val mergePreview: (T, T) -> T = { shown, _ -> shown },
+    private val ask: suspend ((Found.Got<T>) -> Unit) -> Found<T>,
+) {
     /** What is shown (null until something is), why the last ask didn't come to anything
      *  (the library's sentence), and whether it is being asked. `connection` is the
      *  connection to Lidarr that `value` was found under: what goes back with anything
@@ -182,7 +195,16 @@ class PageLoad<T>(private val ask: suspend () -> Found<T>) {
     suspend fun run() {
         asks.collectLatest {
             now.update { it.copy(asking = true) }
-            val found = ask()
+            val reading = kotlinx.coroutines.currentCoroutineContext()
+            val found = ask { early ->
+                now.update { was ->
+                    if (!reading.isActive || !was.asking) was
+                    else {
+                        val old = was.value.takeIf { was.connection == early.connection }
+                        State(old?.let { mergePreview(it, early.value) } ?: early.value, connection = early.connection)
+                    }
+                }
+            }
             now.update {
                 when (found) {
                     is Found.Got -> State(found.value, null, asking = false, connection = found.connection)

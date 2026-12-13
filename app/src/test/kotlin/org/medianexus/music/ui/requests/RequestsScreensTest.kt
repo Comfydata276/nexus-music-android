@@ -19,6 +19,10 @@ import org.medianexus.music.core.ArtistOffer
 import org.medianexus.music.core.Asking
 import org.medianexus.music.core.Outside
 import org.medianexus.music.core.OutsideArtist
+import org.medianexus.music.core.Pending
+import org.medianexus.music.core.Waiting
+import org.medianexus.music.requests.QueueRow
+import org.medianexus.music.requests.QueueView
 import org.medianexus.music.core.Popular
 import org.medianexus.music.core.SongOffer
 import org.medianexus.music.requests.Found
@@ -338,6 +342,74 @@ class RequestsScreensTest {
     }
 
     @Test
+    fun p103ConfirmationShowsOneSendingAlbumUntilTheReplyEvenAfterLeaving() = runTest {
+        val ops = Ops().apply { gate = CompletableDeferred() }
+        val show = Seen()
+        val pending = UnderWay()
+        val page = launch { awaitCancellation() }
+        val asker = Asker(kotlinx.coroutines.CoroutineScope(coroutineContext + page), backgroundScope, ops, show, pending)
+        asker.album("rg", "Paper Tides", "Quillon", under = 8)
+        runCurrent()
+        assertTrue(pending.sending.value.isEmpty())
+        show.yes!!()
+        show.yes!!()
+        page.cancel()
+        runCurrent()
+        val row = pending.sending.value.values.single()
+        assertEquals(SendingAlbum("rg", "Paper Tides", "Quillon", 8), row)
+        assertEquals(1, ops.calls.count { it.startsWith("request ") })
+        assertEquals(0, show.changes)
+        ops.gate!!.complete(Unit)
+        runCurrent()
+        assertTrue(pending.sending.value.isEmpty())
+        assertEquals(1, show.changes)
+    }
+
+    @Test
+    fun p103HistoryIsVisibleBeforeDownloadsAndALatePreviewCannotReplaceTheList() = runTest {
+        val release = CompletableDeferred<Unit>()
+        var preview: ((Found.Got<String>) -> Unit)? = null
+        val model = PageLoad<String> { early ->
+            preview = early
+            early(Found.Got("Asked", 8))
+            release.await()
+            Found.Got("Downloading", 8)
+        }
+        backgroundScope.launch { model.run() }
+        runCurrent()
+        assertEquals(PageLoad.State("Asked", asking = true, connection = 8), model.state.value)
+        release.complete(Unit)
+        runCurrent()
+        preview!!(Found.Got("Stale", 8))
+        assertEquals(PageLoad.State("Downloading", asking = false, connection = 8), model.state.value)
+    }
+
+    @Test
+    fun p103PreviewAddsNewHistoryButKeepsLiveProgressAndRemovalRights() {
+        val live = Pending(7, "Current", "Q", 49, "rg")
+        val old = Waiting(heading = "Asked for", pending = listOf(live to "49%"), removable = setOf("7/rg"))
+        val added = Pending(0, "New", "Q", album = "other")
+        val early = Waiting(heading = "Asked for",
+            pending = listOf(added to "Asked", live.copy(id = 0, progress = null) to "Asked"), removable = emptySet())
+        val combined = old.withNewHistory(early)
+        assertEquals(listOf(added to "Asked", live to "49%"), combined.pending)
+        assertFalse(combined.canRemove(added))
+        assertTrue(combined.canRemove(live))
+    }
+
+    @Test
+    fun p103OnlyALiveAlbumForThisReleaseReplacesTheLocalRow() {
+        val hand = SendingAlbum("rg", "Tides", "Q", 8)
+        val visible = QueueView(inProgress = listOf(QueueRow(7, "Tides", "Q · Queued")),
+            items = kotlinx.serialization.json.Json.parseToJsonElement("""[{"job":7,"kind":"album","release":"rg"}]"""))
+        assertTrue(visible.unlisted(listOf(hand), 8).isEmpty())
+        val other = hand.copy(album = "another")
+        assertEquals(listOf(other), visible.unlisted(listOf(hand, other), 8))
+        assertTrue(visible.unlisted(listOf(other), 9).isEmpty())
+        assertEquals(listOf(hand), visible.copy(inProgress = emptyList()).unlisted(listOf(hand), 8))
+    }
+
+    @Test
     fun askingPutsTheQuestionFirstThenAsksAndSaysHowItWent() = runTest {
         val ops = Ops()
         val show = Seen()
@@ -492,10 +564,13 @@ class RequestsScreensTest {
             override suspend fun request(album: String, title: String, song: String, connection: Long) = Said(false, "Couldn't reach Lidarr. The connection was refused.")
         }
         val show = Seen()
-        Asker(backgroundScope, backgroundScope, ops, show, UnderWay()).album("rg-pt", "Paper Tides", "Quillon Vane", under = 1)
+        val pending = UnderWay()
+        Asker(backgroundScope, backgroundScope, ops, show, pending).album("rg-pt", "Paper Tides", "Quillon Vane", under = 1)
         runCurrent()
         show.yes!!()
+        assertTrue(pending.sending.value.isNotEmpty())
         runCurrent()
+        assertTrue(pending.sending.value.isEmpty())
         assertEquals("Couldn't reach Lidarr. The connection was refused." to false, show.said.last())
         assertEquals(0, show.changes)
         assertEquals("Ends a sentence once", "Done.", Asker.ended("Done."))

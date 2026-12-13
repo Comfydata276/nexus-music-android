@@ -142,6 +142,8 @@ interface AskShow {
     enum class Button { REQUEST, ADD_ARTIST }
 }
 
+internal data class SendingAlbum(val album: String, val title: String, val artist: String, val connection: Long)
+
 /**
  * What an account has under way that the person asked for (an album, an artist, one taken
  * off the list), by what it is: so that a second press of the same thing while the first is
@@ -164,7 +166,15 @@ class UnderWay {
         }
     }
 
-    fun end(what: String) = now.update { it - what }
+    private val albums = MutableStateFlow<Map<String, SendingAlbum>>(emptyMap())
+    internal val sending = albums.asStateFlow()
+
+    internal fun showAlbum(what: String, album: SendingAlbum) = albums.update { it + (what to album) }
+
+    fun end(what: String) {
+        albums.update { it - what }
+        now.update { it - what }
+    }
 
     companion object {
         fun album(id: String, under: Long) = "album:$under:$id"
@@ -198,10 +208,17 @@ class Asker(
     private val show: AskShow,
     private val underWay: UnderWay,
 ) {
+    @Composable
+    internal fun sending(under: Long): Set<String> {
+        val albums by underWay.sending.collectAsStateWithLifecycle()
+        return remember(albums, under) { albums.values.filter { it.connection == under }.mapTo(hashSetOf()) { it.album } }
+    }
+
     /** Runs what the person confirmed, once, in the account's scope. It is no longer under
      *  way however that ends: finished, failed, or never begun (the account gone first). */
-    private fun confirmed(what: String, work: suspend () -> Unit) {
+    private fun confirmed(what: String, album: SendingAlbum? = null, work: suspend () -> Unit) {
         if (!underWay.begin(what)) return
+        if (album != null) underWay.showAlbum(what, album)
         account.launch { work() }.invokeOnCompletion { underWay.end(what) }
     }
 
@@ -223,7 +240,7 @@ class Asker(
                 }
                 is Asking.Already -> show.say(asking.said, wayIn = true)
                 is Asking.Ask -> show.confirm(asking.heading, asking.text, AskShow.Button.REQUEST) {
-                    confirmed(UnderWay.album(album, under)) {
+                    confirmed(UnderWay.album(album, under), SendingAlbum(album, title, by, under)) {
                         show.say(ops.askingFor(title))
                         val said = ops.request(album, title, song, under)
                         show.say(said.words)

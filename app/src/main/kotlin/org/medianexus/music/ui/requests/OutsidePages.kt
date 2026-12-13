@@ -147,7 +147,7 @@ private fun LazyListScope.popular(popular: org.medianexus.music.core.Popular?, c
     itemsIndexed(popular.songs, key = { index, (song, _) -> "popular/$index/${song.album}/${song.title}" }, contentType = { _, _ -> "offer" }) { _, (song, requested) ->
         val ui = LocalUi.current
         val cover = covers[song.album].orEmpty()
-        OfferRow(song, requested, cover, onOpen = { ui.openAlbumOf(song, cover) }, onAsk = { asker.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = under) })
+        OfferRow(song, requested, cover, sending = song.album in asker.sending(under), onOpen = { ui.openAlbumOf(song, cover) }, onAsk = { asker.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = under) })
     }
 }
 
@@ -171,9 +171,10 @@ private fun LazyListScope.releases(name: String, title: String, releases: List<R
                     if (mine != null) CardData(CardKind.ALBUM, mine.id, mine.title, release.caption, mine.cover)
                     else CardData(CardKind.ALBUM, release.offer.album, release.offer.title, release.caption, release.offer.cover, web = true)
                 }
-                val askable = mine == null && !release.arrived && !release.offer.requested
+                val sending = mine == null && release.offer.album in asker.sending(under)
+                val askable = mine == null && !release.arrived && !release.offer.requested && !sending
                 MediaCard(
-                    card,
+                    if (sending) card.copy(subtitle = res.getString(R.string.requests_asking)) else card,
                     onClick = {
                         if (mine != null) ui.open(Route.Album(mine.id, mine.title, mine.artist, mine.cover))
                         else ui.open(Route.OutsideAlbum(release.offer.album, release.offer.title, release.offer.artist, release.offer.cover))
@@ -235,7 +236,10 @@ fun OutsideAlbumPage(route: Route.OutsideAlbum) {
                     found != null && offer != null -> {
                         item(key = "action", contentType = "actions") {
                             Row(Modifier.fillMaxWidth().height(80.dp).padding(horizontal = Theme.dimens.pagePad), verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(found.action, { asker.album(offer.album, offer.title, offer.artist, kind = offer.kind, under = state.connection) }, primary = !offer.requested)
+                                val sending = offer.album in asker.sending(state.connection)
+                                TextButton(if (sending) stringResource(R.string.requests_asking) else found.action,
+                                    { asker.album(offer.album, offer.title, offer.artist, kind = offer.kind, under = state.connection) },
+                                    primary = !offer.requested, enabled = !sending)
                             }
                         }
                         state.why?.let { why -> item(key = "again-failed", contentType = "failed") { org.medianexus.music.ui.parts.FailedStrip(why, model::again) } }

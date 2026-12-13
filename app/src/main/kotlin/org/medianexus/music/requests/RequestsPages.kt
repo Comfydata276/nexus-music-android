@@ -185,7 +185,7 @@ class RequestsPages internal constructor(
 
     suspend fun album(id: String): Found<AlbumPage> = page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageAlbum(at, place, id) }
 
-    suspend fun onTheirWay(): Found<Waiting> {
+    suspend fun onTheirWay(history: (Found.Got<Waiting>) -> Unit = {}): Found<Waiting> {
         var asked: LidarrAt? = null
         return page(shown = { waiting ->
             // (What can be taken off the list is what this very connection has just listed.)
@@ -198,7 +198,7 @@ class RequestsPages internal constructor(
             }
         }) { at, place ->
             asked = at
-            Core.pageOnTheirWay(at, place)
+            Core.pageOnTheirWay(at, place) { if (current(at)) history(Found.Got(it, at.connection)) }
         }
     }
 
@@ -220,8 +220,13 @@ class RequestsPages internal constructor(
         if (at == null) return@withContext Said(false, why)
         if (connection != at.connection) return@withContext changed
         val begun = Core.request(at, place, album)
-        serverChange(begun, at, Words.askedFor(title)) {
-            Core.marked(place, album, true, at.connection)
+        try {
+            serverChange(begun, at, Words.askedFor(title)) {
+                Core.marked(place, album, true, at.connection)
+            }
+        } finally {
+            // Replace the live row promptly on either success or refusal, only on Requests.
+            if (current(at)) queue.pageRefreshed()
         }
     }
 
