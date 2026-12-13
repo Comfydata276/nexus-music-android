@@ -287,13 +287,20 @@ class RequestsScreensTest {
     // ---- asking ----------------------------------------------------------------------------------------
 
     private class Seen : AskShow {
+        val notes = org.medianexus.music.Toasts()
         val said = mutableListOf<Pair<String, Boolean>>()
         var question: Triple<String, String, AskShow.Button>? = null
         var yes: (() -> Unit)? = null
         var changes = 0
 
+        override fun asking(words: String): () -> Unit {
+            said += words to false
+            return notes.whileAsking(words)
+        }
+
         override fun say(words: String, wayIn: Boolean) {
             said += words to wayIn
+            notes.show(words)
         }
 
         override fun confirm(heading: String, text: String, button: AskShow.Button, onYes: () -> Unit) {
@@ -339,6 +346,26 @@ class RequestsScreensTest {
             gate?.await()
             return Said(true, "“${entry.title}” is off the list")
         }
+    }
+
+    @Test
+    fun p105ReturningAfterTheAnswerNeverReplaysTheFinishedAskingNotice() = runTest {
+        val ops = Ops().apply { gate = CompletableDeferred() }
+        val show = Seen()
+        val asker = Asker(backgroundScope, backgroundScope, ops, show, UnderWay())
+        asker.album("rg", "Paper Tides", "Quillon", under = 8)
+        runCurrent()
+        show.yes!!()
+        runCurrent()
+        // No window to display either notice until the phone is unlocked.
+        show.notes.show("Another notice")
+        ops.gate!!.complete(Unit)
+        runCurrent()
+        show.notes.open(Any(), modal = false)
+        val other = checkNotNull(show.notes.presentation.value)
+        assertEquals("Another notice", other.toast.text)
+        assertTrue(show.notes.finish(other))
+        assertTrue(checkNotNull(show.notes.presentation.value).toast.text.startsWith("Asked for"))
     }
 
     @Test

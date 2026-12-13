@@ -73,6 +73,19 @@ class Toasts(
 
     fun show(text: String, acrossAccounts: Boolean = false) = offer(Toast(text, acrossAccounts = acrossAccounts))
 
+    /** Retire just this request's progress, even if the phone was locked before it was shown. */
+    internal fun whileAsking(text: String): () -> Unit {
+        val toast = Toast(text)
+        offer(toast)
+        return {
+            synchronized(lock) {
+                clearFormerAccount()
+                pending.removeAll { it.toast === toast }
+                present()
+            }
+        }
+    }
+
     /** A take's end (core's "nothing was moved"): shown as any other, until [playsHere]. */
     fun showTakeEnd(text: String) = offer(Toast(text, takeEnd = true))
 

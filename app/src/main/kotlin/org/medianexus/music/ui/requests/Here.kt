@@ -142,6 +142,9 @@ fun askOps(pages: RequestsPages): AskOps = object : AskOps {
 
 /** What asking shows (in the app, the shell's sheet and passing notes). */
 interface AskShow {
+    /** Show the album progress note and return its dismissal. */
+    fun asking(words: String): () -> Unit
+
     /** A passing note; `wayIn`: with "Requests" on it, where the Windows app points there. */
     fun say(words: String, wayIn: Boolean = false)
 
@@ -273,8 +276,12 @@ class Asker internal constructor(
                 is Asking.Ask -> show.confirm(asking.heading, asking.text, AskShow.Button.REQUEST) {
                     if (album in queue.value.liveAlbums(under)) return@confirm
                     confirmed(UnderWay.album(album, under), SendingAlbum(album, title, by, under)) {
-                        show.say(ops.askingFor(title))
-                        val said = ops.request(album, title, song, under)
+                        val dismiss = show.asking(ops.askingFor(title))
+                        val said = try {
+                            ops.request(album, title, song, under)
+                        } finally {
+                            dismiss()
+                        }
                         show.say(said.words)
                         if (said.done) show.requested(album, under) else if (said.stale) show.changed()
                     }
@@ -338,6 +345,8 @@ fun rememberAsker(here: RequestsHere): Asker {
             CoroutineScope(here.account.scope.coroutineContext + kotlinx.coroutines.Dispatchers.Main.immediate),
             askOps(pages),
             object : AskShow {
+                override fun asking(words: String) = ui.graph.toasts.whileAsking(words)
+
                 override fun say(words: String, wayIn: Boolean) {
                     if (wayIn) ui.graph.toasts.show(words, res.getString(R.string.requests)) { org.medianexus.music.ui.shell.LiveScreen.act { it.open(Route.Requests) } } else ui.toast(words)
                 }
