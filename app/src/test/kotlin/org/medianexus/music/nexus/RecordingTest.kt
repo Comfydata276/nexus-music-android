@@ -599,7 +599,9 @@ class RecordingTest {
         val plain = phoneHello()
         assertEquals(plain, phoneHello("lyrics_search"))
         assertEquals(plain, phoneHello("jams"))
-        assertEquals(plain, phoneHello("lyrics_search", "jams"))
+        // (Core's word for them since the pin of H1p.)
+        assertEquals(plain, phoneHello("jams2"))
+        assertEquals(plain, phoneHello("lyrics_search", "jams", "jams2"))
     }
 
     @Test fun checkedHelloDistinguishesOmittedOffAndUnreadableDefaults() {
