@@ -49,7 +49,7 @@ class CheckingFlipTest {
             listOf("ui/requests/RequestsPage.kt", "ui/stats/StatsPage.kt"), whole.map { it.substringBefore(':') }.sorted())
         // They draw it, and key their work on the session without it.
         val stats = File(main, "ui/stats/StatsPage.kt").readText()
-        assertTrue("Stats' read keyed without checking", "LaunchedEffect(session?.copy(checking = false), visible, period)" in stats)
+        assertTrue("Stats' read keyed without checking", "LaunchedEffect(session?.copy(checking = false), visible, period, held)" in stats)
         assertEquals("Stats has one effect on the session", 1, Regex("""LaunchedEffect\(session\b""").findAll(stats).count())
         val requests = File(main, "ui/requests/RequestsPage.kt").readText()
         val notHere = requests.substringAfter("internal fun RequestsNotHere(").substringBefore("\n}")
