@@ -120,7 +120,10 @@ class WaitingForServerCallersTest {
         // waiting for the server, so the phone does not.) acceptRecap's one caller is still the
         // Accept button's onClick in Settings' notice dialog.
         val nexus = File(main, "nexus/Nexus.kt").readText()
-        assertEquals(2, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+        // H1p: and `heldPress`, for the two answers that go to the server ("Keep it", "Delete it
+        // again"), each the question's button.
+        assertEquals(3, Regex("""tell\(WAITING_FOR_SERVER\)""").findAll(nexus).count())
+        assertEquals(listOf("heldKeep", "heldDeleteAgain"), Regex("""fun (\w+)\([^)]*\) =\s+heldPress\([^\n]*needsServer = true""").findAll(nexus).map { it.groupValues[1] }.toList())
         assertTrue("acceptRecap tells core only the Accept",
             nexus.substringAfter("internal fun acceptRecap(").substringBefore("\n").contains("recapPress(scope, \"recap_accept\")"))
         val accepts = kotlinFiles().flatMap { file ->
@@ -201,6 +204,6 @@ class WaitingForServerCallersTest {
         assertEquals("an effect or initialiser says the person is waiting", emptyList<String>(), found)
         // The Stats page's timed read (every 20 s while it is open) is not a press.
         val stats = File(main, "ui/stats/StatsPage.kt").readText()
-        assertTrue(!direct.containsMatchIn(stats.substringAfter("LaunchedEffect(session?.copy(checking = false), visible, period)").substringBefore("val status =")))
+        assertTrue(!direct.containsMatchIn(stats.substringAfter("LaunchedEffect(session?.copy(checking = false), visible, period, held)").substringBefore("val status =")))
     }
 }

@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import org.medianexus.music.nexus.PhoneLink.VolumeFeedback
+import org.medianexus.music.ui.held.heldSeesTouch
 import org.medianexus.music.ui.parts.LocalToasts
 import org.medianexus.music.ui.parts.ToastHost
 import org.medianexus.music.ui.shell.NoticeList
@@ -204,7 +205,9 @@ private fun Root(graph: Graph, volumeLevel: Int?, volumeMuted: Boolean = false) 
         val shown = org.medianexus.music.ui.settings.nexusShown(graph)
         var resigning by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
         androidx.compose.runtime.LaunchedEffect(shown?.screen) { if (shown?.screen != "sign_in") resigning = false }
-        Box(Modifier.fillMaxSize().background(Theme.colors.base)) {
+        // H1: what becomes of a listening history the server holds, over any of these.
+        org.medianexus.music.ui.held.HeldHistoryQuestion(graph, shown, formUp = resigning)
+        Box(Modifier.fillMaxSize().background(Theme.colors.base).heldSeesTouch(graph.heldPlace)) {
             when (session) {
                 // A moment at start-up while the saved sign-in is read: the bare background,
                 // as the window had.

@@ -184,9 +184,16 @@ internal object ConfirmWords {
 
     fun passwordChange() = "Other devices will be signed out."
 
-    fun history() = Question("Delete your listening history?",
-        "This deletes listening history and app activity, including search words, for your account across all your devices. This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights.",
-        "Delete history")
+    const val HISTORY_TITLE = "Delete your listening history?"
+
+    /** `jams`: the server offers Jams, so what it kept of those this person hosted goes too. */
+    fun history(jams: Boolean): Question {
+        val hosted = if (jams) " and the history of the Jams you hosted" else ""
+        val ends = if (jams) " A Jam that is on ends, if a history of it is being kept." else ""
+        return Question(HISTORY_TITLE,
+            "This deletes listening history and app activity, including search words$hosted, for your account across all your devices.$ends This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights.",
+            "Delete history")
+    }
 
     fun historyPassword() = "Enter your Nexus password to confirm."
 

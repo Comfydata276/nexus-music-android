@@ -101,7 +101,11 @@ class ConfirmationsTest {
     private fun fixedQuestions() = listOf(
         Question("Delete your listening history?",
             "This deletes listening history and app activity, including search words, for your account across all your devices. This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights.",
-            "Delete history") to ConfirmWords.history(),
+            "Delete history") to ConfirmWords.history(jams = false),
+        // H1p: the sentence Windows has, word for word, where the server offers Jams.
+        Question("Delete your listening history?",
+            "This deletes listening history and app activity, including search words and the history of the Jams you hosted, for your account across all your devices. A Jam that is on ends, if a history of it is being kept. This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights.",
+            "Delete history") to ConfirmWords.history(jams = true),
         Question("Delete this playlist?",
             "This deletes “Paper Lanterns” and its song list from your music server. This can't be undone. The songs stay in your library.",
             "Delete playlist") to ConfirmWords.playlist("Paper Lanterns"),
@@ -171,7 +175,7 @@ class ConfirmationsTest {
         var runs = 0
         confirmation.ask(ConfirmWords.cache(null, null), { accountIsCurrent }) { runs++ }
         val first = checkNotNull(confirmation.pending)
-        confirmation.ask(ConfirmWords.history(), { accountIsCurrent }) { runs++ }
+        confirmation.ask(ConfirmWords.history(false), { accountIsCurrent }) { runs++ }
         confirmation.answer(first, true)
         accountIsCurrent = false
         confirmation.answer(checkNotNull(confirmation.pending), true)

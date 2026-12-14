@@ -373,6 +373,28 @@ enum FormIn {
     Visibility { visible: bool, api_key: bool },
     SignIn { working: bool, wait_s: u64 },
     PasswordWait { too_many_tries: bool },
+    /// H1: the question about a listening history the server holds.
+    Held,
+    /// What a server's hello says it can do (`has`): whether it offers Jams.
+    Offers { has: Vec<String> },
+}
+
+/// H1: every word of the question about a held listening history, core's, as Windows shows them.
+fn held_words() -> serde_json::Value {
+    use nexus_core::nexus::client::words;
+    serde_json::json!({
+        "title": words::HELD_TITLE, "question": words::HELD_QUESTION, "meanwhile": words::HELD_MEANWHILE,
+        "keep": words::HELD_KEEP, "delete": words::HELD_DELETE, "later": words::HELD_LATER,
+        "password": words::HELD_PASSWORD, "working": words::HELD_WORKING,
+        "stats": words::HELD_STATS, "answer": words::HELD_ANSWER,
+    })
+}
+
+/// Whether a server that says it can do all this offers Jams, by core's own word for it. The
+/// phone takes no part in Jams (its machine is never told it hosts them, so core itself never
+/// says); it says only what deleting the listening history takes with it.
+fn offers(has: &[String]) -> serde_json::Value {
+    serde_json::json!({"jams": has.iter().any(|word| word == nexus_core::nexus::jam::HAS_JAMS)})
 }
 
 /// The same form feedback and accessible action names that the desktop asks core for.
@@ -398,6 +420,8 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusForm<'l>(env: JN
             "slow_ms": words::SIGN_IN_SLOW_MS,
             "slow_words": words::SIGN_IN_SLOW,
         }),
+        FormIn::Held => held_words(),
+        FormIn::Offers { has } => offers(&has),
     }))
 }
 
@@ -561,5 +585,30 @@ mod connect_tests {
         let mut parsed = serde_json::json!({"recap_status": {"row": "accepted"}});
         recap_row_shown(None, &mut parsed);
         assert_eq!(parsed, serde_json::json!({"recap_status": {"row": "accepted"}}));
+    }
+
+    /// H1: the question's words are core's, each one there is for the app to show.
+    #[test]
+    fn the_held_question_is_told_in_cores_words() {
+        use nexus_core::nexus::client::words;
+        let shown = held_words();
+        assert_eq!(shown["title"], words::HELD_TITLE);
+        assert_eq!(shown["question"], words::HELD_QUESTION);
+        assert_eq!(shown["meanwhile"], words::HELD_MEANWHILE);
+        assert_eq!([&shown["later"], &shown["delete"], &shown["keep"]], ["Later", "Delete it again", "Keep it"]);
+        assert_eq!(shown["stats"], words::HELD_STATS);
+        let words = shown.as_object().unwrap();
+        assert_eq!(words.len(), 10);
+        assert!(words.values().all(|word| word.as_str().is_some_and(|word| !word.is_empty())));
+        assert!(matches!(serde_json::from_str::<FormIn>(r#"{"kind":"held"}"#), Ok(FormIn::Held)));
+    }
+
+    /// Jams by core's word of today, not by one before it.
+    #[test]
+    fn a_server_offers_jams_by_cores_word() {
+        let given = |words: &str| match serde_json::from_str(words) { Ok(FormIn::Offers { has }) => offers(&has), _ => panic!() };
+        assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams2"]}"#)["jams"], true);
+        assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams","live_1"]}"#)["jams"], false);
+        assert_eq!(given(r#"{"kind":"offers","has":[]}"#)["jams"], false);
     }
 }

@@ -120,6 +120,13 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 result: events::recap::NoticeStatus { version: events::recap::NOTICE_VERSION, account_full: false },
                 receipt: receipt(&given, count)?,
             }))()),
+            // H1: what the account's listening history is now: held until the person answers, or open.
+            "history_held" | "history_open" => reply!((|| Some(Reply::Done {
+                result: events::held::Now {
+                    history: if given.kind == "history_held" { events::held::History::Held } else { events::held::History::Open },
+                },
+                receipt: receipt(&given, count)?,
+            }))()),
             "signed_in" => reply!((|| {
                 let signed = SignedIn {
                     session: Session::from_hex(&given.session)?,

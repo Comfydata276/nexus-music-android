@@ -531,6 +531,10 @@ class Graph(
         onNotice = { recording.diagnostics.note(org.medianexus.music.nexus.DiagnosticNote.APP_MESSAGE) },
     )
 
+    /** H1: where the question about a held listening history stands on the screen, while the app's
+     *  process lives. */
+    internal val heldPlace = org.medianexus.music.ui.held.HeldPlace()
+
     /** What the server last said in refusing something asked from the car (see [Refusals]). */
     val refusals = Refusals()
 

@@ -4286,6 +4286,42 @@ shared core" above asks of a pin; before this lands on `main` the lead decides w
 for one. The core now carries `url` (the one reading of an address), which brings `idna` and its
 tables into the library.
 
+## A listening history the server holds (H1p)
+
+A server put back to a copy from before a person deleted their listening history has that
+history again. It holds it: it shows it to nobody and adds nothing to it until the person has
+said what becomes of it. **Core decides everything** (`nexus::client`'s held history: when the
+server is asked, whether the question is to be up, what is sent meanwhile, every word); the phone
+enables it once after the machine's start (`held_enable`), shows what it says (`held_status`,
+read whole from each answer, `Nexus.held`) and tells it the presses. It is asked only of a server
+that offers it, so with an older server nothing is different.
+
+- **The question** (`ui/held/HeldHistoryQuestion`) is a window over the app: title, question,
+  what becomes of what is played meanwhile, "Later", "Delete it again", "Keep it". "Delete it
+  again" leads to the Nexus password; Back there returns to the three buttons. A tap beside it
+  does nothing; the phone's Back is "Later". While an answer is on its way every button and Back
+  are off. The words are core's, the ones Windows shows (`Core.nexusForm`, `held`). How it ended
+  is said as a passing message.
+- **When it comes up by itself:** core asks, the app is in front, the person is signed in with
+  nothing of the sign-in to answer first (the form, the bar that asks to sign in again, what the
+  server records), no other window is over the app (its own dialogs and sheets, a permission
+  question, the shade: the app's window has the focus), nobody is typing, and no finger has
+  touched the screen for half a second. Never from the car, the lock screen, a notification or
+  the background: it is drawn by the activity alone. Once up it stays, and is there again after
+  anything that has to come first.
+- **Opened by the person** it comes over anything: "Your stats" says what is held in place of
+  its figures, with "Answer now", and Settings' "Delete history" leads to it while one is held.
+- **What is kept:** nothing on disk. "Later", an open password page and that the question was up
+  last as long as the app's process (`Graph.heldPlace`, and core); the next start asks again. The
+  password is in the one box only, cleared at every answer, in no saved state.
+- **Plays until it is answered** stay in the journal they are written to anyway and go up in
+  their order afterwards, whichever the answer.
+
+The phone takes no part in Jams. It reads one thing of them, from the `hello` of the server
+signed in to: whether the server offers them, by core's word for it, because deleting the
+listening history then takes the history of the Jams this person hosted with it, and the question
+in Settings says so (Windows' words, which are in its own `confirmation.rs`, not in core).
+
 ## Milestones
 
 Each one ends with the app building, its tests passing, a run on the emulator, and a review.

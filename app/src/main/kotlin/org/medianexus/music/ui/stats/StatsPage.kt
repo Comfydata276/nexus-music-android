@@ -44,12 +44,15 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.HeldWords
 import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.StatsCalendar
 import org.medianexus.music.nexus.StatsWords
+import org.medianexus.music.ui.held.openHeld
 import org.medianexus.music.ui.parts.Chip
 import org.medianexus.music.ui.parts.ChipRow
 import org.medianexus.music.ui.parts.SectionTitle
+import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
@@ -69,15 +72,17 @@ fun StatsPage(route: Route.Stats) {
     val page = pages[period]?.takeIf { it.scope == scope }
     val online = session?.verified == true && !session.offline
     val capable = session?.statsOverview == true
-    val overview = page?.stats?.takeIf { online && capable }
+    // H1: the server holds a history it had back, and shows it to nobody until that is answered.
+    val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && online
+    val overview = page?.stats?.takeIf { online && capable && !held }
     val all = StatsWords.all
     val first = pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs ?: overview?.firstMs
     val filters = remember(first) { StatsCalendar().filters(first) }
 
     // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
     // start the timed read again. M3.)
-    LaunchedEffect(session?.copy(checking = false), visible, period) {
-        if (nexus == null || scope == null || !capable || !online || !visible) return@LaunchedEffect
+    LaunchedEffect(session?.copy(checking = false), visible, period, held) {
+        if (nexus == null || scope == null || !capable || !online || !visible || held) return@LaunchedEffect
         val timer = flow {
             while (true) {
                 delay(20_000)
@@ -95,6 +100,7 @@ fun StatsPage(route: Route.Stats) {
         session.offline -> StatsWords["offline"]
         // (Core C34: "checking" exactly while the session's check is out or near.)
         !session.verified -> if (session.checking) StatsWords["checking"] else StatsWords["unreachable"]
+        held -> HeldWords.stats
         !session.statsOverview -> StatsWords["update_server"]
         page?.words != null -> page.words
         overview == null -> StatsWords["checking"]
@@ -132,6 +138,9 @@ fun StatsPage(route: Route.Stats) {
                     onChoose = { ui.waitingForServer(); period = filters[it].second })
             }
             if (status != null) item(key = "status") { Note(status) }
+            if (held) item(key = "answer") {
+                TextButton(HeldWords.answer, onClick = { openHeld(ui.graph) }, Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp))
+            }
             if (overview != null && overview.starts > 0L) {
                 item(key = "figures") { Figures(overview.figures) }
                 overview.partial?.let { item(key = "partial") { Note(it) } }

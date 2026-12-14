@@ -84,7 +84,7 @@ class Nexus internal constructor(
     /** P80 N2: a done delete's account's history goes (in hand, or from its folder on disk). */
     clearRecentlyPlayed: suspend (AppScope) -> Unit = {},
     /** Words of a delete's end with no sheet there to show them (a toast). */
-    sayListening: (String) -> Unit = {},
+    private val sayListening: (String) -> Unit = {},
     private val statsSignedIn: (AppScope) -> Unit = {},
     /** One-host mode's line (design D2 5.6): the app's switch, as the link carries it. */
     private val oneHostLine: Boolean = phoneLink?.oneHost == true,
@@ -305,9 +305,10 @@ class Nexus internal constructor(
      *  is answered with only then. Only touched on [worker]. */
     private var scheduleKept = false
 
-    /** The last `hello` answered here: its origin, its id, and Diagnostics' default it says (absent
-     *  is on). Diagnostics' state uses it only for the backend signed in to. On [worker]. */
-    private var heard: Triple<String, String, Boolean>? = null
+    /** The last `hello` answered here: its origin, its id, Diagnostics' default it says (absent
+     *  is on), and whether it offers Jams. Used only for the backend signed in to. On [worker]. */
+    private var heard: Heard? = null
+    private data class Heard(val origin: String, val backend: String, val diagnostics: Boolean, val jams: Boolean)
 
     /**
      * **The one sink the journal and Diagnostics tell the machine through** (the same on every
@@ -389,7 +390,11 @@ class Nexus internal constructor(
             // start** (whatever started the process: the car, a media button, the app).
             publish()
         }
-        if (recording?.recapEnabled == true) tellAccount(recordingEvent("recap_enable", emptyLine))
+        if (recording?.recapEnabled == true) {
+            tellAccount(recordingEvent("recap_enable", emptyLine))
+            // H1: this app can put the question to the person. Core asks the server from here on.
+            tellAccount(recordingEvent("held_enable", emptyLine))
+        }
     }
 
     private val keptRecordingWords = MutableStateFlow<String?>(null)
@@ -438,6 +443,47 @@ class Nexus internal constructor(
         }
     }
 
+    private val keptHeld = MutableStateFlow<HeldStatus?>(null)
+
+    /** H1: the listening history the server holds until the person says what becomes of it, for
+     *  the account signed in; null while there is none (or it is not known that there is). */
+    internal val held: StateFlow<HeldStatus?> = keptHeld
+
+    /** H1: "Keep it". */
+    internal fun heldKeep() = heldPress("held_keep", emptyLine, needsServer = true)
+
+    /** H1: "Delete it again", with the Nexus password. It goes to core and is kept nowhere. */
+    internal fun heldDeleteAgain(password: String) =
+        heldPress("held_delete_again", buildJsonObject { put("password", password) }, needsServer = true)
+
+    /** H1: "Later": not asked again while the app runs, unless the person opens it. */
+    internal fun heldLater() = heldPress("held_later", emptyLine)
+
+    /** H1: the person went to the password or back from it: what was said of the try before goes. */
+    internal fun heldTurned() = heldPress("held_turned", emptyLine)
+
+    /** H1: the person opens the question themselves. */
+    internal fun openHeld() = heldPress("held_open", emptyLine)
+
+    private fun heldPress(press: String, body: JsonObject, needsServer: Boolean = false) = onWorker {
+        if (machine == 0L) return@onWorker
+        if (needsServer) {
+            waitingTold.incrementAndGet()
+            tell(WAITING_FOR_SERVER)
+        }
+        tellAccount(recordingEvent(press, body))
+    }
+
+    private fun showHeld(body: JsonObject?) {
+        keptHeld.value = body?.let(HeldStatus::read)?.takeIf { it.isOf(parts.saved?.let(JournalScope::saved)) }
+    }
+
+    private val jamsOffered = MutableStateFlow(false)
+
+    /** Whether the server signed in to offers Jams, as its last `hello` says. The phone takes no
+     *  part in them: only what deleting the listening history takes with it is said by this. */
+    internal val offersJams: StateFlow<Boolean> = jamsOffered
+
     private fun showRecapStatus(body: JsonObject?) {
         // (The accepted text, read with Done, is core's, beside the status: `accepted_text`, P74 R14.)
         val shown = body?.let(RecapStatus::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
@@ -464,14 +510,15 @@ class Nexus internal constructor(
 
     /** Diagnostics' state, on every change of who is signed in, Offline, or the `hello` heard. */
     private fun tellDiagnostics(offline: Boolean) {
-        val recording = recording ?: return
         val saved = parts.saved
         val signedIn = saved != null && saved["session"].let { it != null && it != JsonNull }
-        val default = heard?.takeIf { (origin, id, _) ->
-            signedIn && (saved!!["nexus"] as? JsonPrimitive)?.contentOrNull?.trimEnd('/').equals(origin, ignoreCase = true) &&
-                (saved["backend_id"] as? JsonPrimitive)?.contentOrNull.equals(id, ignoreCase = true)
-        }?.third
-        safe { recording.diagnostics.state(signedIn, offline, default) }
+        val ours = heard?.takeIf {
+            signedIn && (saved!!["nexus"] as? JsonPrimitive)?.contentOrNull?.trimEnd('/').equals(it.origin, ignoreCase = true) &&
+                (saved["backend_id"] as? JsonPrimitive)?.contentOrNull.equals(it.backend, ignoreCase = true)
+        }
+        jamsOffered.value = ours?.jams == true
+        val recording = recording ?: return
+        safe { recording.diagnostics.state(signedIn, offline, ours?.diagnostics) }
     }
 
     /** The person pressed something: `press` as the machine reads it (`client::Press`, as
@@ -918,6 +965,7 @@ class Nexus internal constructor(
                     liveCapability.value = false
                     featureSession.value = null
                     featureOwner.value = null
+                    keptHeld.value = null
                     val number = machine
                     // P80 N1 (C61 L1): core gives every call still open its one result as it
                     // stops (written: not known; else stopped); those are delivered as decided.
@@ -1045,7 +1093,7 @@ class Nexus internal constructor(
         featureOwner.value = nextApp?.scope
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
         ready.addLast(Effects(
-            if (recording?.recapEnabled == true) withRecapEffects(does, out) else does, atStart, signOut, line,
+            if (recording?.recapEnabled == true) withRecapEffects(does, out) + heldEffects(out) else does, atStart, signOut, line,
             (out["sign_in_is_error"] as? JsonPrimitive)?.booleanOrNull == true,
             out["recording_notice_acknowledged"] as? JsonObject,
         ))
@@ -1148,6 +1196,7 @@ class Nexus internal constructor(
     private fun keepFailed(what: String) {
         writeFailed(what)
         criticalKeepFailed = true
+        keptHeld.value = null
         side.notKept()
         showKeepFailure(showing.value ?: NexusShown.of(JsonObject(emptyMap())))
     }
@@ -1279,6 +1328,9 @@ class Nexus internal constructor(
                 }
                 "hand" -> (value as? JsonObject)?.let { hand(it, batch.atStart) }
                 "recap_status" -> showRecapStatus(value as? JsonObject)
+                "held_status" -> showHeld(value as? JsonObject)
+                // (How the question ended, core's words: said once, as a passing message.)
+                "held_said" -> (value as? JsonPrimitive)?.contentOrNull?.let(sayListening)
                 "recap_journal" -> (value as? JsonObject)?.let { change ->
                     if ("taken" in change) listening.eventsSent()
                     val waited = Awaiting(batch.copy(items = does.subList(index + 1, does.size)), thing)
@@ -1518,9 +1570,11 @@ class Nexus internal constructor(
         if (stamp != null && stamp != id) return
         if ((hello["nexus"] as? JsonPrimitive)?.isString != true) return
         val default = (hello["diagnostics"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val has = JsonArray((hello["has"] as? JsonArray).orEmpty().filter { (it as? JsonPrimitive)?.isString == true })
+        val jams = safe { (Core.nexusForm(buildJsonObject { put("kind", "offers"); put("has", has) })["jams"] as? JsonPrimitive)?.booleanOrNull } == true
         val origin = "https://" + url.host + (if (url.port != 443) ":${url.port}" else "")
         onWorker {
-            heard = Triple(origin, id, default)
+            heard = Heard(origin, id, default, jams)
             tellDiagnostics(toldOffline)
         }
     }

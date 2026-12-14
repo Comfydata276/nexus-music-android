@@ -3222,6 +3222,22 @@ look-up of songs still out when the person signs out (a unit test); the phone's 
 ending during the proof of a take (a unit test; the walk's timing never landed there);
 a pool of linking's threads with no room (a unit test).
 
+## The question about a held listening history (H1p)
+
+`nexus/HeldHistoryTest` drives the app's own machine over HTTPS to the stand-in, which holds a
+history (`history_held`, `history_open`, written by core): asked once and only of a server that
+offers it, each answer as it is sent, a wrong password, an answer that gets none, "Later",
+Offline, signing out, the plays kept meanwhile, and "Your stats" and Settings while it is held.
+`ui/held/HeldHistoryQuestionTest` draws the question: when it comes up by itself and what it waits
+for, each button and the phone's Back, the password's box, a screen made anew, another account,
+and every button within reach at 320 dp wide and at 640 dp high with type twice the size.
+
+A history is truly held only by a server put back to a copy: take the night's copy
+(`/data/copies`), delete the history on another device, stop the server, run the image with
+`put-back <copy>` on its two folders, start it again. Every session ends with that, so the person
+signs in again and the question comes after it. `adb shell dumpsys activity processes` says
+whether Android froze the app (`isFrozen`) while it was behind another.
+
 ## What never waits for the Nexus server (E13a, P1, and P7's sign-in)
 
 `nexus/NeverWaitsTest` is the backend design's 5.3 for the phone (the Windows repository's

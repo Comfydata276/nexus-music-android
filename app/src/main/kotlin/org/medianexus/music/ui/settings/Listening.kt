@@ -328,7 +328,10 @@ internal fun HistorySetting(graph: Graph) {
     val waiting = retryCountdown(waitUntil)
     SettingRow(stringResource(R.string.nexus_history_title), stringResource(R.string.nexus_history_setting_detail)) {
         TextButton(StatsWords["delete_history"], onClick = {
-            confirmation.ask(ConfirmWords.history(), valid = { scope != null && nexus.appSession.value?.scope == scope }) {
+            // H1: while the server holds a history it had back, there is one question about it, and
+            // deleting it is an answer to that one.
+            if (nexus.held.value != null) org.medianexus.music.ui.held.openHeld(graph)
+            else confirmation.ask(ConfirmWords.history(nexus.offersJams.value), valid = { scope != null && nexus.appSession.value?.scope == scope }) {
                 message = null
                 deleteOpen = scope
             }
@@ -381,7 +384,7 @@ private fun DeleteHistory(
             clear()
         }
     }
-    ListeningDialogFrame(ConfirmWords.history().title, close, dismissible = false, scrollAll = true, actions = {
+    ListeningDialogFrame(ConfirmWords.HISTORY_TITLE, close, dismissible = false, scrollAll = true, actions = {
         TextButton(stringResource(R.string.cancel), onClick = close, enabled = !working)
         TextButton(
             if (wait > 0L) remember(wait) { retryButtonWords(wait) }
@@ -405,10 +408,11 @@ internal fun ListeningDialogFrame(
     dismissible: Boolean = true,
     scrollAll: Boolean = false,
     status: String? = null,
+    dismissOutside: Boolean = dismissible,
     actions: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    ToastDialog(onDismissRequest = close, properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissible)) {
+    ToastDialog(onDismissRequest = close, properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissOutside)) {
         val scroll = rememberScrollState()
         val frameScroll = if (scrollAll) Modifier.verticalScroll(scroll) else Modifier
         Column(
