@@ -413,7 +413,7 @@ internal fun ListeningDialogFrame(
     status: String? = null,
     dismissOutside: Boolean = dismissible,
     // The box keeps to what the keyboard, the bars and a cutout leave, and scrolls within that:
-    // its window is the whole screen then, so nothing beside the box is "outside". (Without it
+    // its window fills the screen then, so nothing beside the box is "outside". (Without it
     // Android moves a box up for the keyboard only as far as the field: the buttons stay under.)
     aboveKeyboard: Boolean = false,
     actions: @Composable () -> Unit,

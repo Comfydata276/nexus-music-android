@@ -82,8 +82,8 @@ internal fun ToastSheet(
 @Composable
 internal fun ToastDialog(
     onDismissRequest: () -> Unit,
-    properties: DialogProperties = DialogProperties(),
     modifier: Modifier = Modifier,
+    properties: DialogProperties = DialogProperties(),
     content: @Composable () -> Unit,
 ) {
     Dialog(onDismissRequest, properties = properties) {
