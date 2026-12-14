@@ -130,6 +130,9 @@ class LiveGateOracleTest : LiveDriverRig(warp = 1) {
         driver.liveUseChanged()
         assertEquals("opened", next())
         assertEquals(2, sockets.get())
+        // Open on the phone's side too: "opened" is the server's word, and a stop that lands before
+        // the phone has taken the 101 in makes it close the line itself (that order is oracle5's).
+        sound { it["sounding"] == JsonPrimitive(false) }
         liveState.setForeground(false)
         syncUse()
         assertTrue(socket.get()!!.close(1001, "cut right at stop"))
