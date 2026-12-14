@@ -211,6 +211,18 @@ class HeldHistoryQuestionTest {
         assertNotNull(dialog())
     }
 
+    /** A phone without keys: a field left focused with its keyboard put away is nobody typing. */
+    @Test
+    fun aFieldWithItsKeyboardAwayDoesNotHoldItUp() {
+        typing.value = true
+        app()
+        field.requestFocus()
+        frames()
+        status.value = held()
+        frames(2_000)
+        assertNotNull(dialog())
+    }
+
     @Test
     fun itWaitsWhileAFingerIsDownAndAMomentAfter() {
         val controller = app()
