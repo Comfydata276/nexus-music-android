@@ -93,6 +93,9 @@ internal class HeldPlace {
 /** The person opens the question themselves (the statistics page, "Delete history"). */
 internal fun openHeld(graph: Graph) {
     val nexus = graph.nexus ?: return
+    // (Pressed just as the history opened: there is nothing to open, and no later word of core's
+    // to take this back.)
+    if (nexus.held.value == null) return
     graph.heldPlace.opened = true
     nexus.openHeld()
 }
@@ -201,6 +204,7 @@ private fun HeldDialog(status: HeldStatus, place: HeldPlace, told: HeldTold) {
         close = { if (idle) { if (deleting) turn(false) else told.later() } },
         dismissOutside = false,
         scrollAll = true,
+        aboveKeyboard = true,
         status = if (status.working) HeldWords.working else status.words,
         actions = {
             if (deleting) {

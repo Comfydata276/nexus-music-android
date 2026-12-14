@@ -83,10 +83,11 @@ internal fun ToastSheet(
 internal fun ToastDialog(
     onDismissRequest: () -> Unit,
     properties: DialogProperties = DialogProperties(),
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     Dialog(onDismissRequest, properties = properties) {
-        Box {
+        Box(modifier, contentAlignment = Alignment.Center) {
             content()
             LocalToasts.current?.let {
                 Box(Modifier.matchParentSize(), contentAlignment = Alignment.BottomCenter) { ToastHost(it, modal = true) }

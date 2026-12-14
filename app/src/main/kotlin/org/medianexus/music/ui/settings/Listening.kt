@@ -8,9 +8,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -409,14 +412,23 @@ internal fun ListeningDialogFrame(
     scrollAll: Boolean = false,
     status: String? = null,
     dismissOutside: Boolean = dismissible,
+    // The box keeps to what the keyboard, the bars and a cutout leave, and scrolls within that:
+    // its window is the whole screen then, so nothing beside the box is "outside". (Without it
+    // Android moves a box up for the keyboard only as far as the field: the buttons stay under.)
+    aboveKeyboard: Boolean = false,
     actions: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    ToastDialog(onDismissRequest = close, properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissOutside)) {
+    ToastDialog(
+        onDismissRequest = close,
+        properties = DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissOutside,
+            usePlatformDefaultWidth = !aboveKeyboard, decorFitsSystemWindows = !aboveKeyboard),
+        modifier = if (aboveKeyboard) Modifier.fillMaxSize().safeDrawingPadding().padding(8.dp) else Modifier,
+    ) {
         val scroll = rememberScrollState()
         val frameScroll = if (scrollAll) Modifier.verticalScroll(scroll) else Modifier
         Column(
-            Modifier.fillMaxWidth().heightIn(max = 620.dp)
+            Modifier.then(if (aboveKeyboard) Modifier.widthIn(max = 320.dp) else Modifier).fillMaxWidth().heightIn(max = 620.dp)
                 .background(Theme.colors.raised, RoundedCornerShape(12.dp))
                 .then(frameScroll)
                 .padding(20.dp),

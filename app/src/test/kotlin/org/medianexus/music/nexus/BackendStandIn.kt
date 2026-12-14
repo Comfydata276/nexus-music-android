@@ -22,6 +22,7 @@ import mockwebserver3.RecordedRequest
 import mockwebserver3.SocketEffect
 import okhttp3.internal.platform.Platform
 import okio.Buffer
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -160,6 +161,11 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
 
     private var signedInAs = "tester"
 
+    /** Whose account signs in next ([signIn]'s name goes with it), and the session it is given:
+     *  the first person's, unless a test has more than one. */
+    @Volatile var account = 7L
+    val session: String get() = if (account == 7L) "cd".repeat(32) else "%02x".format(account).repeat(32)
+
     /** This stand-in's own salts (a backend makes a fresh one for each login it hands out): one
      *  test's refused login is never another's. */
     private val saltBase = java.util.UUID.randomUUID().toString().replace("-", "").repeat(2)
@@ -258,6 +264,7 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
             put("name", signedInAs)
             put("device", 1)
             put("count", musicCount)
+            put("account", account)
         }
         val salt = saltBase.dropLast(musicCount.toString().length) + musicCount
         val music = buildJsonObject {
@@ -280,13 +287,15 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
             path == "/nexus/api/change-password" -> "password_changed"
             else -> return MockResponse.Builder().code(404).build()
         }
-        val asked = JsonObject(base + ("kind" to JsonPrimitive(kind)) + ("session" to JsonPrimitive("cd".repeat(32))) + ("music" to music))
+        val asked = JsonObject(base + ("kind" to JsonPrimitive(kind)) + ("session" to JsonPrimitive(session)) + ("music" to music))
         return answered(org.medianexus.music.core.Core.nexusStandIn(asked))
     }
 
-    internal fun feature(kind: String, life: Long = 1): MockResponse =
+    internal fun feature(kind: String, life: Long = 1, ids: List<String> = emptyList()): MockResponse =
         answered(org.medianexus.music.core.Core.nexusStandIn(buildJsonObject {
             put("backend", BACKEND_ID)
+            put("account", account)
+            put("ids", JsonArray(ids.map(::JsonPrimitive)))
             put("count", musicCount)
             put("life", life)
             put("kind", kind)

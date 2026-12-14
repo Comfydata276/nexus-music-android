@@ -396,8 +396,19 @@ class HeldHistoryQuestionTest {
 
     // ---- small screens, large type ------------------------------------------------------------
 
-    /** Every button can be brought into the window by scrolling, whole, with its words whole. */
-    private fun everyButtonCanBeReached() {
+    /** The on-screen keyboard comes up over the question, this high (mdpi: dp). */
+    private var keyboard = 0
+    private fun keyboardUp(high: Int) {
+        keyboard = high
+        val type = androidx.core.view.WindowInsetsCompat.Type.ime()
+        androidx.core.view.ViewCompat.dispatchApplyWindowInsets(up(), androidx.core.view.WindowInsetsCompat.Builder()
+            .setInsets(type, androidx.core.graphics.Insets.of(0, 0, 0, high)).setVisible(type, true).build())
+        frames(1_000)
+    }
+
+    /** Every button can be brought into the window by scrolling, whole, with its words whole; the
+     *  password's also while the keyboard is up ([keys] high), without putting it away. */
+    private fun everyButtonCanBeReached(keys: Int) {
         RuntimeEnvironmentFont.twice()
         asked(held(words = "Too many password attempts. Try again in 12 seconds."))
         fun check(names: List<String>) {
@@ -410,7 +421,8 @@ class HeldHistoryQuestionTest {
                     composeRoots(up()).forEach { it.measureAndLayoutForTest() }
                     val node = button(name)
                     val seen = node.boundsInRoot
-                    return seen.height >= node.size.height - 1 && seen.width >= node.size.width - 1 && seen.height >= 48
+                    return seen.height >= node.size.height - 1 && seen.width >= node.size.width - 1 && seen.height >= 48 &&
+                        node.boundsInWindow.bottom <= up().height - keyboard
                 }
                 while (!whole() && tries++ < 40) {
                     scroll!!.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 60f)
@@ -428,6 +440,11 @@ class HeldHistoryQuestionTest {
         press(HeldWords.delete)
         type("made up")
         check(listOf("Back", HeldWords.delete))
+        keyboardUp(keys)
+        assertTrue("what was typed stays", typed().isNotEmpty())
+        check(listOf("Back", HeldWords.delete))
+        press(HeldWords.delete)
+        assertEquals("and it is one press", "delete:made up", told.said.last())
     }
 
     private object RuntimeEnvironmentFont {
@@ -436,13 +453,13 @@ class HeldHistoryQuestionTest {
 
     @Test
     @Config(qualifiers = "w320dp-h640dp-mdpi")
-    fun everyButtonCanBeReachedAt320dpWideAndTwiceTheType() = everyButtonCanBeReached()
+    fun everyButtonCanBeReachedAt320dpWideAndTwiceTheType() = everyButtonCanBeReached(keys = 330)
 
     @Test
     @Config(qualifiers = "w640dp-h360dp-land-mdpi")
-    fun everyButtonCanBeReachedOnItsSideAndTwiceTheType() = everyButtonCanBeReached()
+    fun everyButtonCanBeReachedOnItsSideAndTwiceTheType() = everyButtonCanBeReached(keys = 230)
 
     @Test
     @Config(qualifiers = "w411dp-h640dp-mdpi")
-    fun everyButtonCanBeReachedAt640dpHighAndTwiceTheType() = everyButtonCanBeReached()
+    fun everyButtonCanBeReachedAt640dpHighAndTwiceTheType() = everyButtonCanBeReached(keys = 330)
 }

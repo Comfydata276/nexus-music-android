@@ -52,9 +52,16 @@ struct StandInIn {
     count: u64,
     #[serde(default = "first_life")]
     life: u64,
+    /// Whose answer it is, for a test with more than one person.
+    #[serde(default = "first_account")]
+    account: u64,
+    /// The events of an "events_taken".
+    #[serde(default)]
+    ids: Vec<String>,
 }
 
 fn first_life() -> u64 { 1 }
+fn first_account() -> u64 { ACCOUNT }
 
 #[derive(Serialize)]
 struct StandInOut {
@@ -68,7 +75,7 @@ const SESSION_ID: u64 = 11;
 
 fn receipt(given: &StandInIn, count: u64) -> Option<Receipt> {
     Some(Receipt {
-        stamp: Stamp { backend: BackendId::from_hex(&given.backend)?, restore: 1, account: AccountId::new(ACCOUNT)?, life: given.life, change: given.life, tag: StampTag::from_bytes([7; 32]) },
+        stamp: Stamp { backend: BackendId::from_hex(&given.backend)?, restore: 1, account: AccountId::new(given.account)?, life: given.life, change: given.life, tag: StampTag::from_bytes([7; 32]) },
         music_login_count: count,
     })
 }
@@ -127,12 +134,17 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 },
                 receipt: receipt(&given, count)?,
             }))()),
+            // Every event of the batch is taken.
+            "events_taken" => reply!((|| {
+                let taken = given.ids.iter().map(|id| Some(events::Answered { id: events::EventId::from_hex(id)?, outcome: events::Outcome::Taken }));
+                Some(Reply::Done { result: events::BatchAnswer::new(taken.collect::<Option<_>>()?).ok()?, receipt: receipt(&given, count)? })
+            })()),
             "signed_in" => reply!((|| {
                 let signed = SignedIn {
                     session: Session::from_hex(&given.session)?,
                     session_id: SessionId::new(SESSION_ID)?,
                     sign_out: SignOutNote { session: SessionId::new(SESSION_ID)?, secret: SignOutSecret::from_bytes([9; 32]) },
-                    person: Person { id: AccountId::new(ACCOUNT)?, revision: 1, email: Email::new(&given.email)?, name: Name::new(&given.name)?, admin: false },
+                    person: Person { id: AccountId::new(given.account)?, revision: 1, email: Email::new(&given.email)?, name: Name::new(&given.name)?, admin: false },
                     device: DeviceId::new(given.device.max(1))?,
                     restore: 1,
                     music: MusicLoginResult::Login(music(given.music.as_ref()?)?),
@@ -221,6 +233,8 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 reply!((|| Some(Reply::Done { result, receipt: receipt(&given, count)? }))())
             }
             "session_ended" => reply!(Some(Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded)))),
+            // What the server says to plays sent while it holds the history.
+            "denied" => reply!(Some(Reply::<events::BatchAnswer>::Refused(Refusal::NotAllowed(account::NotAllowed::Denied)))),
             "wrong_login" => reply!(Some(Reply::<SignInAnswer>::Refused(Refusal::NotAllowed(account::NotAllowed::WrongLogin)))),
             _ => Err(BAD.to_string()),
         }

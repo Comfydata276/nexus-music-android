@@ -3227,10 +3227,13 @@ a pool of linking's threads with no room (a unit test).
 `nexus/HeldHistoryTest` drives the app's own machine over HTTPS to the stand-in, which holds a
 history (`history_held`, `history_open`, written by core): asked once and only of a server that
 offers it, each answer as it is sent, a wrong password, an answer that gets none, "Later",
-Offline, signing out, the plays kept meanwhile, and "Your stats" and Settings while it is held.
+Offline, signing out, the plays kept meanwhile (through a sign-out and another person's time on
+the phone, and from the car through the player's own service), and "Your stats" and Settings while
+it is held. The stand-in refuses plays while it holds the history, as the server does.
 `ui/held/HeldHistoryQuestionTest` draws the question: when it comes up by itself and what it waits
 for, each button and the phone's Back, the password's box, a screen made anew, another account,
-and every button within reach at 320 dp wide and at 640 dp high with type twice the size.
+and every button within reach at 320 dp wide, at 640 dp high and on its side with type twice the
+size, the password's also with the keyboard up.
 
 A history is truly held only by a server put back to a copy: take the night's copy
 (`/data/copies`), delete the history on another device, stop the server, run the image with

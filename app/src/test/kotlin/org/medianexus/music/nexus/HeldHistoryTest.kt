@@ -1,5 +1,9 @@
 package org.medianexus.music.nexus
 
+import android.app.Notification
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.os.Bundle
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -13,6 +17,9 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.session.MediaSession
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.TimeUnit
@@ -47,8 +54,10 @@ import org.medianexus.music.App
 import org.medianexus.music.DatabasesClosed
 import org.medianexus.music.Graph
 import org.medianexus.music.graph
+import org.medianexus.music.playback.PlaybackService
 import org.medianexus.music.store.SecretBox
 import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.held.openHeld
 import org.medianexus.music.ui.settings.HistorySetting
 import org.medianexus.music.ui.shell.ConfirmWords
 import org.medianexus.music.ui.shell.LocalUi
@@ -66,6 +75,8 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 
 /**
  * **A listening history the server holds** (H1), as the app's own driver of the shared core meets
@@ -158,20 +169,48 @@ class HeldHistoryTest {
             own(request) ?: when (request.url.encodedPath) {
                 "/nexus/api/hello" -> hello(has)
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
-                // (A server that can't take them now: what a held history or an outage looks like.)
-                SEND -> MockResponse.Builder().code(503).build()
+                // (A server that can't take them now, unless a test says it can.)
+                SEND -> if (takes) taking(request) else MockResponse.Builder().code(503).build()
                 else -> standIn.there(request)
             }
         }
     }
 
+    /** The server takes the plays it is sent (but none while it holds the history, as it does): whose (by the session they came with) and what
+     *  each was ("Song 1 (pressed_here)"), in the order they came. */
+    @Volatile private var takes = false
+    private val taken = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+
+    private fun taking(request: RecordedRequest): MockResponse {
+        if (history == "history_held") return standIn.feature("denied")
+        val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray.map { it.jsonObject }
+        fun words(value: kotlinx.serialization.json.JsonElement?) = (value as JsonPrimitive).content
+        for (event in events) {
+            val what = event.getValue("event").jsonObject
+            if (words(what["kind"]) == "start") taken += request.headers["Authorization"]!! to "${words(what["title"])} (${words(what["began"])})"
+        }
+        return standIn.feature("events_taken", ids = events.map { words(it["id"]) })
+    }
+
     private fun signedIn(): Nexus {
-        val graph = plainGraph()
+        plainGraph()
+        return signsIn("tester", 7)
+    }
+
+    private val known = mutableSetOf<Long>()
+
+    /** A person signs in on this phone, and accepts what the server records. */
+    private fun signsIn(name: String, account: Long): Nexus {
+        val graph = app.graph
         graph.resumed.value = true
-        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        standIn.account = account
+        standIn.signIn(app, name, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
         val nexus = graph.nexus!!
-        found("the notice") { nexus.shown.value?.notice }
-        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        // (Asked of each person once on this phone.)
+        if (known.add(account)) {
+            found("the notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        }
         found("signed in") { nexus.appSession.value?.takeIf { it.verified } }
         found("the journal's account") { graph.recording.scope() }
         return nexus
@@ -323,6 +362,115 @@ class HeldHistoryTest {
         found("no question Offline") { Unit.takeIf { nexus.held.value?.ask != true } }
         nexus.offline(false)
         held(nexus)
+    }
+
+    private fun signsOut(nexus: Nexus) {
+        nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        found("signed out") { Unit.takeIf { nexus.shown.value?.screen == "sign_in" && app.graph.accounts.state.value == null } }
+    }
+
+    /** What is played while the question waits belongs to the person who played it: it waits in
+     *  their own place through a sign-out and another person's time on the phone, and goes to
+     *  their account alone, once each, when they are back and have answered. */
+    @Test
+    fun h1pPlaysMadeWhileHeldWaitForTheirOwnPersonsAnswer() {
+        heldServer()
+        takes = true
+        var nexus = signedIn()
+        held(nexus)
+        val first = "Bearer ${standIn.session}"
+        song(1)
+        song(2)
+        pass(10)
+        signsOut(nexus)
+        nexus = signsIn("tester", 7)
+        held(nexus)
+        pass(10)
+        signsOut(nexus)
+        assertEquals("nothing goes while it is held", emptyList<Any>(), taken.toList())
+
+        history = "history_open"
+        nexus = signsIn("other", 8)
+        val second = "Bearer ${standIn.session}"
+        song(3)
+        found("the other person's play goes") { Unit.takeIf { taken.isNotEmpty() } }
+        pass(30)
+        assertNull("they are asked nothing", nexus.held.value)
+        assertEquals("and it alone, as theirs", listOf(second to "Song 3 (pressed_here)"), taken.toList())
+        signsOut(nexus)
+
+        history = "history_held"
+        nexus = signsIn("tester", 7)
+        held(nexus)
+        pass(10)
+        assertEquals("still not answered", 1, taken.size)
+        nexus.heldKeep()
+        found("the first person's plays go") { Unit.takeIf { taken.size >= 3 } }
+        pass(60)
+        assertEquals("once each, in order, as their own",
+            listOf(second to "Song 3 (pressed_here)", first to "Song 1 (pressed_here)", first to "Song 2 (pressed_here)"), taken.toList())
+    }
+
+    /** A song chosen in the car while the question waits (nobody is asked there) is kept and sent
+     *  as any other. Through the player's own service, up to Media3's word that it sounds. */
+    @Test
+    fun h1pAPlayFromTheCarWhileTheQuestionWaitsIsKeptAndSent() {
+        heldServer()
+        takes = true
+        val nexus = signedIn()
+        held(nexus)
+        val auto = "com.google.android.projection.gearhead"
+        shadowOf(app.packageManager).installPackage(PackageInfo().apply {
+            packageName = auto
+            applicationInfo = ApplicationInfo().apply { packageName = auto; uid = 20_123 }
+        })
+        shadowOf(app.packageManager).setPackagesForUid(20_123, auto)
+        val service = Robolectric.buildService(PlaybackService::class.java).create().get()
+        try {
+            service.foreground = object : PlaybackService.Foreground {
+                var inIt = false
+                override fun isIn() = inIt
+                override fun enter(notification: Notification) { inIt = true }
+                override fun leave() { inIt = false }
+            }
+            val inside = service.inside()
+            frames()
+            val car = MediaSession.ControllerInfo.createTestOnlyControllerInfo(auto, 4_321, 20_123,
+                MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, true, Bundle.EMPTY, true)
+            val chosen = inside.callback.onSetMediaItems(inside.session, car,
+                listOf(MediaItem.Builder().setMediaId("track/1/s2/album/al-1").build()), C.INDEX_UNSET, C.TIME_UNSET)
+            val start = found("what the car chose") { frames(50); chosen.takeIf { it.isDone }?.get() }
+            assertEquals("Song 2", start.mediaItems[start.startIndex].mediaMetadata.title.toString())
+            inside.session.player.setMediaItems(start.mediaItems, start.startIndex, start.startPositionMs)
+            frames()
+            // (Media3's word that the sound goes: no sound is made here.)
+            val entry = ReflectionHelpers.callInstanceMethod<Long?>(service, "entryOf", ClassParameter.from(MediaItem::class.java, inside.exo.currentMediaItem))!!
+            ReflectionHelpers.callInstanceMethod<Any?>(service, "observeSounding", ClassParameter.from(java.lang.Long.TYPE, entry))
+            frames()
+            pass(30)
+            assertEquals("kept while it is held", emptyList<Any>(), taken.toList())
+            assertTrue("the question waits", nexus.held.value?.ask == true)
+            nexus.heldKeep()
+            found("it goes") { Unit.takeIf { taken.isNotEmpty() } }
+            pass(30)
+            assertEquals(listOf("Bearer ${standIn.session}" to "Song 2 (car)"), taken.toList())
+        } finally {
+            service.onDestroy()
+            frames()
+        }
+    }
+
+    /** "Answer now" pressed just as the history opened (answered on another device, say): there
+     *  is no question to open, and a later one waits for the plain window as any does. */
+    @Test
+    fun h1pPressedAsTheHistoryOpensNothingIsLeftOpened() {
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        nexus.heldKeep()
+        found("answered") { Unit.takeIf { nexus.held.value == null } }
+        openHeld(app.graph)
+        assertFalse("opened with nothing held", app.graph.heldPlace.opened)
     }
 
     /** Signed out, nothing is left of it. */

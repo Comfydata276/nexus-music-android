@@ -4301,7 +4301,10 @@ that offers it, so with an older server nothing is different.
   again" leads to the Nexus password; Back there returns to the three buttons. A tap beside it
   does nothing; the phone's Back is "Later". While an answer is on its way every button and Back
   are off. The words are core's, the ones Windows shows (`Core.nexusForm`, `held`). How it ended
-  is said as a passing message.
+  is said as a passing message. Its window is the whole screen and the box keeps to what the
+  keyboard, the bars and a cutout leave (`ListeningDialogFrame`'s `aboveKeyboard`), scrolling
+  within that: the password's buttons are reached with the keyboard up. The app's other boxes are
+  Android's ordinary ones, moved up for the keyboard only as far as the field.
 - **When it comes up by itself:** core asks, the app is in front, the person is signed in with
   nothing of the sign-in to answer first (the form, the bar that asks to sign in again, what the
   server records), no other window is over the app (its own dialogs and sheets, a permission
