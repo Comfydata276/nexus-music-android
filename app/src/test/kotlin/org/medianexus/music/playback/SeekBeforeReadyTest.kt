@@ -380,7 +380,8 @@ class SeekBeforeReadyTest {
         // A watch's plug-in on the phone, with a Media3 controller of its own, allowed by
         // the person. (It names the service, as any app may.)
         val name = "com.example.watchplugin"
-        val uid = 10_777
+        // (Above 19999: Robolectric gives this app a uid by chance from 10000 up to there.)
+        val uid = 20_777
         install(name, uid, "a watch plug-in's certificate".toByteArray())
         val asTheWatch = object : ContextWrapper(app) {
             override fun getPackageName() = name

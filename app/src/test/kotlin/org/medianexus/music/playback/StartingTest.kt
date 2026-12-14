@@ -396,7 +396,8 @@ class StartingTest {
         assertTrue(inside.callback.onConnect(inside.session, car).isAccepted)
     }
 
-    /** Puts an app on the stand-in phone: this package at this uid, signed with this. */
+    /** Puts an app on the stand-in phone: this package at this uid, signed with this. (A uid above
+     *  19999: Robolectric gives this app one by chance from 10000 up to there.) */
     private fun install(name: String, uid: Int, certificate: ByteArray, label: String? = null, withThePhone: Boolean = false) {
         val manager = shadowOf(app.packageManager)
         manager.installPackage(
@@ -432,11 +433,11 @@ class StartingTest {
         // and what it is signed with, and Settings lists it, not yet looked at.
         val certificate = "a watch plug-in's certificate".toByteArray()
         val name = "com.example.watchplugin"
-        install(name, 10_777, certificate, label = "Watch plug-in", withThePhone = true)
-        val plugin = MediaSession.ControllerInfo.createTestOnlyControllerInfo(name, 4_777, 10_777, 1_000_000, 0, false, Bundle.EMPTY, true)
+        install(name, 20_777, certificate, label = "Watch plug-in", withThePhone = true)
+        val plugin = MediaSession.ControllerInfo.createTestOnlyControllerInfo(name, 4_777, 20_777, 1_000_000, 0, false, Bundle.EMPTY, true)
         assertFalse(inside.callback.onConnect(inside.session, plugin).isAccepted)
         assertTrue(noted().any { it.startsWith("connection from $name") && it.contains("refused") })
-        assertTrue(noted().toString(), noted().any { it.startsWith("refused caller with uid 10777: Android says it is $name (“Watch plug-in”), installed with the phone. It is listed in Settings") })
+        assertTrue(noted().toString(), noted().any { it.startsWith("refused caller with uid 20777: Android says it is $name (“Watch plug-in”), installed with the phone. It is listed in Settings") })
         assertTrue(noted().toString(), "refused caller $name is signed with SHA-256 ${colons(certificate)}" in noted())
         val entry = listed().single()
         assertEquals(listOf(name, colons(certificate).replace(":", ""), "Watch plug-in"), listOf(entry.packageName, entry.certificate, entry.label))
@@ -460,23 +461,23 @@ class StartingTest {
         assertEquals(0, kotlinx.coroutines.runBlocking { app.graph.controlApps.unseen.first() })
 
         // Another app that calls itself by that name is not it: the uid says who it is.
-        install("com.example.other", 10_888, "somebody else's certificate".toByteArray())
-        val borrowed = MediaSession.ControllerInfo.createTestOnlyControllerInfo(name, 4_888, 10_888, 1_000_000, 0, false, Bundle.EMPTY, false)
+        install("com.example.other", 20_888, "somebody else's certificate".toByteArray())
+        val borrowed = MediaSession.ControllerInfo.createTestOnlyControllerInfo(name, 4_888, 20_888, 1_000_000, 0, false, Bundle.EMPTY, false)
         assertFalse(inside.callback.onConnect(inside.session, borrowed).isAccepted)
-        assertTrue(noted().toString(), noted().any { it.startsWith("refused caller with uid 10888: Android says it is com.example.other") })
+        assertTrue(noted().toString(), noted().any { it.startsWith("refused caller with uid 20888: Android says it is com.example.other") })
 
         // An app Android names nothing for (one this app may not see) cannot be offered at
         // all: refused, said in Diagnostics by its uid, and not listed.
-        val hidden = MediaSession.ControllerInfo.createTestOnlyControllerInfo("com.example.hidden", 4_999, 10_999, 1_000_000, 0, false, Bundle.EMPTY, false)
+        val hidden = MediaSession.ControllerInfo.createTestOnlyControllerInfo("com.example.hidden", 4_999, 20_999, 1_000_000, 0, false, Bundle.EMPTY, false)
         assertFalse(inside.callback.onConnect(inside.session, hidden).isAccepted)
-        assertTrue(noted().toString(), noted().any { it.startsWith("refused caller with uid 10999, calling itself com.example.hidden: Android doesn't say which app that is") })
+        assertTrue(noted().toString(), noted().any { it.startsWith("refused caller with uid 20999, calling itself com.example.hidden: Android doesn't say which app that is") })
         assertTrue(listed().none { it.packageName == "com.example.hidden" })
         assertTrue(noted().all { it.length <= org.medianexus.music.Diagnostics.MOST_CHARS })
 
         // The same name, signed with another certificate (an update that is not the app's
         // maker's): not the app that was allowed. Refused, and listed as another app.
         val forged = "not the plug-in maker's certificate".toByteArray()
-        install(name, 10_777, forged, label = "Watch plug-in")
+        install(name, 20_777, forged, label = "Watch plug-in")
         assertFalse(inside.callback.onConnect(inside.session, plugin).isAccepted)
         assertEquals(androidx.media3.session.SessionError.ERROR_PERMISSION_DENIED, asked(plugin, Player.COMMAND_PLAY_PAUSE))
         assertEquals(setOf(colons(certificate).replace(":", "") to true, colons(forged).replace(":", "") to false), listed().filter { it.packageName == name }.map { it.certificate to it.allowed }.toSet())
@@ -484,7 +485,7 @@ class StartingTest {
 
         // Signed as it was again, it is let in again; and switched off, a connection that is
         // open is refused its very next command.
-        install(name, 10_777, certificate, label = "Watch plug-in", withThePhone = true)
+        install(name, 20_777, certificate, label = "Watch plug-in", withThePhone = true)
         assertTrue(inside.callback.onConnect(inside.session, plugin).isAccepted)
         assertEquals(androidx.media3.session.SessionResult.RESULT_SUCCESS, asked(plugin, Player.COMMAND_PLAY_PAUSE))
         app.graph.controlApps.allow(listed().first { it.packageName == name && it.allowed }, false)
