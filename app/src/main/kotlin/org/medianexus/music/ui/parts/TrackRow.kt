@@ -99,8 +99,11 @@ fun TrackRow(
     /** The song's own menu action, available on a rightward swipe and to TalkBack. */
     queueSong: Song? = null,
     canQueue: (() -> Boolean)? = null,
+    /** Search only. Empty means the mark alone, null leaves the ordinary row untouched. */
+    lyricLine: String? = null,
 ) {
     val colors = Theme.colors
+    val grows = titleLines > 1 || lyricLine != null
     val unavailable = mark.unavailable
     val state = mark.state
     // What the dimming, the accent and the marks show, said to screen readers.
@@ -131,7 +134,7 @@ fun TrackRow(
         Row(
             surface
                 .fillMaxWidth()
-                .then(if (titleLines > 1) Modifier.heightIn(min = Theme.dimens.rowHeight) else Modifier.height(Theme.dimens.rowHeight))
+                .then(if (grows) Modifier.heightIn(min = Theme.dimens.rowHeight) else Modifier.height(Theme.dimens.rowHeight))
                 .alpha(if (unavailable) 0.4f else 1f)
                 .background(if (track.selected) colors.press else androidx.compose.ui.graphics.Color.Transparent)
                 .then(press)
@@ -146,7 +149,7 @@ fun TrackRow(
                 }
                 .padding(start = Theme.dimens.pagePad, end = 4.dp)
                 // A title over two lines is kept clear of the rows above and below.
-                .then(if (titleLines > 1) Modifier.padding(vertical = 6.dp) else Modifier),
+                .then(if (grows) Modifier.padding(vertical = 6.dp) else Modifier),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -183,9 +186,18 @@ fun TrackRow(
                     BasicText(
                         detail ?: track.artist,
                         style = Theme.type.rowDetail.copy(color = if (detail != null) colors.warm else colors.muted),
-                        maxLines = 1,
+                        maxLines = if (lyricLine != null) titleLines else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                if (lyricLine != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BasicText(stringResource(R.string.lyrics_match), style = Theme.type.rowDetail.copy(color = colors.accentBright))
+                        if (lyricLine.isNotEmpty()) BasicText(
+                            lyricLine, style = Theme.type.rowDetail.copy(color = colors.muted),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
             val progress = when (state) {

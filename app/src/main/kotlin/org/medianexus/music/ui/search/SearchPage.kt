@@ -22,6 +22,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
@@ -118,6 +119,7 @@ internal fun SearchPage(
     outsideAnswer: StateFlow<OutsideSearch.State>?,
     downloadMarks: DownloadMarks? = null,
     onResultsComposed: (() -> Unit)? = null,
+    lyrics: LyricSearch? = null,
     playSong: (Ui, Song) -> Unit,
 ) {
     val ui = LocalUi.current
@@ -135,7 +137,9 @@ internal fun SearchPage(
             } else {
                 account?.library?.search?.find(query, LIMITS) ?: Found()
             }
-        }, instant = { graph.watch.offline || account?.library?.search?.instant == true }, observe = { query ->
+        }, instant = { graph.watch.offline || account?.library?.search?.instant == true }, snapshot = {
+            if (graph.watch.offline) null else account?.copy?.ready
+        }, observe = { query ->
             account?.let { graph.recording.search(query, it.account.nexusPerson) }?.let { observation ->
                 { count -> graph.recording.found(observation, count) }
             }
@@ -202,6 +206,8 @@ internal fun SearchPage(
     val stream = outsideAnswer ?: outside?.state ?: NO_LOOK
     val look = key(stream) { stream.collectAsStateWithLifecycle() }
     val asker = here?.let { org.medianexus.music.ui.requests.rememberAsker(it) }
+    val source = if (offline) null else lyrics ?: rememberLyricSearch(whole)
+    val gestures = if (source == null) null else remember(source) { SearchGestures() }
     var retained by remember(model, stream) { mutableStateOf<SearchProjection?>(null) }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = 8.dp, bottom = 4.dp)) {
@@ -257,8 +263,12 @@ internal fun SearchPage(
                 remember(playlists, kept) { playlists.filter { "playlist:${it.id}" in kept } }
             } else playlists
             val pinned = settings.value.pinnedPlaylists
-            val view = remember(answer, shownPlaylists, chip, pinned) {
-                SearchView.of(answer.query, answer.found, shownPlaylists, chip, pinned)
+            val extra = if (source != null && gestures != null && source.snapshot === answer.snapshot) {
+                rememberLyricRows(source, answer, model, box, list, gestures)
+            } else null
+            val view = remember(answer, shownPlaylists, chip, pinned, extra) {
+                val ordinary = SearchView.of(answer.query, answer.found, shownPlaylists, chip, pinned)
+                extra?.apply(ordinary, chip) ?: ordinary
             }
             val beyond = look.value.takeIf { (outside != null || outsideAnswer != null) && it.query == answer.query && it.shownUnder(chip) }
             val beyondAsker = asker.takeIf { beyond != null }
@@ -269,8 +279,9 @@ internal fun SearchPage(
                     else -> res.getString(R.string.search_nothing_of_kind, kinds[kind].lowercase(), answer.query)
                 }
             } else null
-            remember(answer, view, chip, beyond, beyondAsker, emptyMessage, error) {
-                SearchProjection(answer, view, chip, beyond, beyondAsker, emptyMessage, error?.message)
+            remember(answer, view, chip, beyond, beyondAsker, emptyMessage, error, extra, source) {
+                SearchProjection(answer, view, chip, beyond, beyondAsker, emptyMessage, error?.message,
+                    extra?.let { source }, extra)
             }
         }
         // Only a results area that actually drew can be held. The other pages
@@ -290,11 +301,12 @@ internal fun SearchPage(
                 SideEffect { retained = projection }
                 remember(projection) { SearchDisplay(projection, interactive = true) }
             }
-            else -> retained?.let { answer -> remember(answer) { SearchDisplay(answer, interactive = false) } }
-                ?: run {
-                    SkeletonRows()
-                    null
-                }
+            else -> retained?.takeIf { it.lyrics == null || it.lyrics === source }?.let { answer ->
+                remember(answer) { SearchDisplay(answer, interactive = false) }
+            } ?: run {
+                SkeletonRows()
+                null
+            }
         }
         if (display != null) {
             val liked = rememberUpdatedState(likedNow)
@@ -315,10 +327,10 @@ internal fun SearchPage(
             val tryOutsideAgain: () -> Unit = remember(outside) {
                 { outside?.again(tryAgain = true) }
             }
-            Box(Modifier.fillMaxSize()) {
+            Box(gestures?.observe(Modifier.fillMaxSize()) ?: Modifier.fillMaxSize()) {
                 SearchAnswer(
                     display, list, maxWidthOfPage, liked, marks, canChoose, showAllSongs,
-                    tryAgain, tryOutsideAgain, playSong, onResultsComposed,
+                    tryAgain, tryOutsideAgain, playSong, onResultsComposed, gestures,
                 )
                 if (!display.interactive) HeldSearchProgress(Modifier.align(Alignment.TopCenter))
             }
@@ -339,6 +351,7 @@ private fun SearchAnswer(
     tryOutsideAgain: () -> Unit,
     playSong: (Ui, Song) -> Unit,
     onResultsComposed: (() -> Unit)?,
+    gestures: SearchGestures?,
 ) {
     if (onResultsComposed != null) SideEffect(onResultsComposed)
     val ui = LocalUi.current
@@ -350,6 +363,10 @@ private fun SearchAnswer(
     // (for example a like) can keep those choices.
     val songIds = remember(view.songs) { view.songs.map { it.id } }
     val selection = remember(submissionKey, songIds) { Selection() }
+    if (gestures != null) DisposableEffect(gestures, selection) {
+        gestures.selection = selection
+        onDispose { gestures.selection = null }
+    }
     val interactive = rememberUpdatedState(display.interactive)
     var paintedSelection by remember(selection) { mutableStateOf(false) }
     val showSelection = if (display.interactive) {
@@ -357,8 +374,12 @@ private fun SearchAnswer(
         SideEffect { paintedSelection = active }
         active
     } else paintedSelection
-    val canChooseSong = remember(canChoose, view.songs) {
-        { index: Int, song: Song -> canChoose() && view.songs.getOrNull(index) == song }
+    val currentRows = rememberUpdatedState(view.songs)
+    val canChooseRows = remember(canChoose, drawn.lyrics, view.songs) {
+        { canChoose() && currentRows.value == view.songs && drawn.lyrics?.current?.invoke() != false }
+    }
+    val canChooseSong = remember(canChooseRows) {
+        { index: Int, song: Song -> canChooseRows() && view.songs.getOrNull(index) == song }
     }
     val canChooseCard = remember(canChoose, view) { { card: CardData -> canChoose() && view.contains(card) } }
     val openCard: (CardData) -> Unit = { card -> if (canChooseCard(card)) ui.open(card) }
@@ -379,8 +400,8 @@ private fun SearchAnswer(
         Column(Modifier.fillMaxSize().graphicsLayer().answerInput(display.interactive)) {
             if (showSelection) {
                 SelectionBar(
-                    selection, songs = { selection.places.sorted().mapNotNull { drawn.answer.found.songs.getOrNull(it) } },
-                    top = false, current = canChoose,
+                    selection, songs = { selection.places.sorted().mapNotNull { songs.getOrNull(it) } },
+                    top = false, current = canChooseRows,
                 )
             }
             SearchResultsList(list, display.interactive) {
@@ -418,6 +439,11 @@ private fun SearchAnswer(
                             current
                         } else last.value
                         val stillCurrent = remember(index, song, canChooseSong) { { canChooseSong(index, song) } }
+                        val lines = drawn.extra?.lines
+                        val lyric = if (lines != null && song.id in lines) {
+                            val large = androidx.compose.ui.platform.LocalDensity.current.fontScale >= org.medianexus.music.ui.lists.LARGE_TYPE
+                            if (large || width <= 320.dp) "" else lines[song.id].orEmpty()
+                        } else null
                         TrackRow(
                             remember(song) { TrackRowData(song.id, song.title, song.artistLabel + if (song.album.isNotEmpty()) " • ${song.album}" else "", song.coverArt, duration = clock(song.duration)) }
                                 .copy(liked = appearance.liked, selected = appearance.selected),
@@ -435,6 +461,8 @@ private fun SearchAnswer(
                             onMore = { if (stillCurrent()) ui.menu = SongMenu(song) },
                             canQueue = { stillCurrent() && !selection.active },
                             mark = appearance.mark,
+                            titleLines = if (lyric == "") 2 else 1,
+                            lyricLine = lyric,
                         )
                     }
                 }
@@ -530,6 +558,8 @@ private data class SearchProjection(
     val asker: Asker?,
     val emptyMessage: String?,
     val refreshFailure: String?,
+    val lyrics: LyricSearch?,
+    val extra: LyricRows?,
 )
 
 private data class SearchInput(

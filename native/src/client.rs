@@ -294,6 +294,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
         let peek = serde_json::from_str::<Peek>(call.get()).unwrap_or_default();
         app_results_beside(&machine.client, &peek, &mut parsed);
+        parsed["lyrics_search_supported"] = machine.client.lyrics_search_supported().into();
         parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
         parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
         recap_row_shown(machine.client.recap_status().map(|status| status.row), &mut parsed);

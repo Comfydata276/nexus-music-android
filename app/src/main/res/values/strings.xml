@@ -239,6 +239,7 @@
 
     <!-- Search -->
     <string name="search_hint">Artists, albums or songs</string>
+    <string name="lyrics_match">Lyrics match</string>
     <string name="search_all">All</string>
     <string name="browse_by_genre">Browse by genre</string>
     <string name="search_intro">Search your library for artists, albums and songs.</string>

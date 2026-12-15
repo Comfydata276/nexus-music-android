@@ -52,7 +52,10 @@ internal data class SharingFetch(val scope: AppScope, val number: JsonPrimitive,
 
 /** `checking` (core C34): not verified, and the session's check is out or due within 15 s; the
  *  screens say "checking" exactly while it is true, "can't reach" otherwise. */
-internal data class AppSession(val scope: AppScope, val offline: Boolean, val verified: Boolean, val statsOverview: Boolean = false, val checking: Boolean = false) {
+internal data class AppSession(
+    val scope: AppScope, val offline: Boolean, val verified: Boolean, val statsOverview: Boolean = false,
+    val checking: Boolean = false, val lyricsSearch: Boolean = false,
+) {
     companion object {
         fun read(value: JsonObject): AppSession? {
             val scope = value["scope"] as? JsonObject ?: return null

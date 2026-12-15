@@ -416,7 +416,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "nexus-core"
 version = "0.0.0"
-source = "git+https://github.com/Comfydata276/nexus-music?rev=1e4c3e53f566692fd7bc2d1f8f9a9ee78b2017b7#1e4c3e53f566692fd7bc2d1f8f9a9ee78b2017b7"
+source = "git+https://github.com/Comfydata276/nexus-music?rev=446f22759dbd4a7a49d129ab82980363f6b563c5#446f22759dbd4a7a49d129ab82980363f6b563c5"
 dependencies = [
  "chacha20poly1305",
  "chrono",

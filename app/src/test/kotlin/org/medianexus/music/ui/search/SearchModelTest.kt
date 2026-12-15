@@ -22,6 +22,30 @@ import org.medianexus.music.net.Song
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SearchModelTest {
+    @Test
+    fun onlyAnAnswerMadeOnOneWholeCopyCanTakeLyrics() = runTest {
+        var copy = lyricCopy(listOf(Song(id = "one", title = "Saffron bell")))
+        val paused = CompletableDeferred<Unit>()
+        val counts = mutableListOf<Int>()
+        val model = SearchModel(backgroundScope, search = {
+            paused.await()
+            found(it)
+        }, instant = { true }, snapshot = { copy }, observe = { { count -> counts += count } })
+        model.type("saffron bells")
+        runCurrent()
+        copy = lyricCopy(listOf(Song(id = "two", title = "Saffron bell")))
+        paused.complete(Unit)
+        runCurrent()
+        val old = checkNotNull(model.state.value.results)
+        assertNull(old.snapshot)
+        model.libraryChanged()
+        runCurrent()
+        val replacement = checkNotNull(model.state.value.results)
+        assertTrue(replacement.snapshot === copy)
+        assertEquals(old.submissionKey, replacement.submissionKey)
+        assertEquals(listOf(1), counts)
+    }
+
     private fun found(word: String) = Found(songs = listOf(Song(id = word, title = word)))
 
     @Test

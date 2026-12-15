@@ -34,6 +34,11 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import mockwebserver3.MockResponse
 import mockwebserver3.RecordedRequest
 import org.junit.After
 import org.junit.AfterClass
@@ -55,6 +60,8 @@ import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Navigator
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.search.LyricSearch
+import org.medianexus.music.ui.search.lyricCopy
 import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.THEMES
 import org.robolectric.Robolectric
@@ -110,6 +117,46 @@ class RequestsSideBySideTest {
 
     private fun ask(request: RecordedRequest): String? =
         Regex("\"ask\"\\s*:\\s*\"([a-z_]+)\"").find(request.body?.utf8().orEmpty())?.groupValues?.get(1)
+
+    @Test
+    fun lyricsUseTheCheckedHelloAndOneAccountPost() {
+        val calls = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            when (val path = request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.there(request)
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val has = body.getValue("has").jsonArray + JsonPrimitive("lyrics_search")
+                    MockResponse.Builder().setHeader("Content-Type", "application/json")
+                        .body(JsonObject(body + ("has" to JsonArray(has))).toString()).build()
+                }
+                "/nexus/api/lyrics-search" -> {
+                    calls += path
+                    MockResponse.Builder().setHeader("Content-Type", "application/json")
+                        .body("""{"hits":[{"id":"chime","line":"Saffron bells drift west"}]}""").build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+        standIn.signIn(app)
+        val nexus = checkNotNull(app.graph.nexus)
+        val session = until { nexus.appSession.value?.takeIf { it.verified } }
+        assertTrue(session.lyricsSearch)
+        val song = org.medianexus.music.net.Song(id = "chime", title = "West wind")
+        val source = LyricSearch(lyricCopy(listOf(song)), session.scope, { nexus.featureOnline(session.scope) }) { post, allowed ->
+            nexus.postFeature(session.scope, post, allowed)
+        }
+        val hits = runBlocking(Dispatchers.Default) { source.lookup("saffron bells") }
+        assertEquals(listOf(song.id), checkNotNull(hits).rows(emptyList()).all.map { it.id })
+        assertEquals(listOf("/nexus/api/lyrics-search"), calls.toList())
+    }
+
+    @Test
+    fun lyricsStayOffWhenTheVerifiedHelloDoesNotOfferThem() {
+        standIn.signIn(app)
+        val nexus = checkNotNull(app.graph.nexus)
+        assertFalse(until { nexus.appSession.value?.takeIf { it.verified } }.lyricsSearch)
+    }
 
     @Test
     fun p105LockWhileBeginIsInFlightKeepsItsJobWithoutPollingInTheBackground() {

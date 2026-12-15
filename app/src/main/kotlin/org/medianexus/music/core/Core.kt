@@ -474,6 +474,10 @@ object Core {
     internal fun nexusListening(input: JsonObject): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusListening)
 
+    /** The optional lyric request and song lists. Neither the words nor the answer may be logged. */
+    internal fun nexusLyrics(input: JsonObject): JsonObject =
+        acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusLyrics)
+
     internal fun nexusStats(input: JsonObject): JsonElement =
         acrossPrivately(input, JsonObject.serializer(), JsonElement.serializer(), ::nexusStats)
 
@@ -1062,6 +1066,7 @@ object Core {
     @JvmStatic private external fun nexusRequests(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusSharing(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusListening(input: ByteArray): ByteArray?
+    @JvmStatic private external fun nexusLyrics(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusStats(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusJournal(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusRecapJournal(input: ByteArray): ByteArray?

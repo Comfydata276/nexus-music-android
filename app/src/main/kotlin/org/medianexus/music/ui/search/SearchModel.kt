@@ -15,6 +15,7 @@ import org.medianexus.music.net.Album
 import org.medianexus.music.net.Found
 import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
+import org.medianexus.music.library.LibrarySnapshot
 import org.medianexus.music.library.SearchRank
 
 /** One reply, with a saveable identity shared by the replies to the same submission. */
@@ -22,6 +23,7 @@ class Results(
     val query: String,
     val found: Found,
     internal val submissionKey: String = java.util.UUID.randomUUID().toString(),
+    internal val snapshot: LibrarySnapshot? = null,
 )
 
 /** A search that failed, and the words it was for. */
@@ -70,6 +72,7 @@ class SearchModel(
      *  on it offline): then typing doesn't pause first, as Windows' preview doesn't, and each
      *  keystroke replaces the search before it. */
     private val instant: () -> Boolean = { false },
+    private val snapshot: () -> LibrarySnapshot? = { null },
     /** A submitted search's observation, given its count when the request finishes. */
     private val observe: (String) -> ((Int) -> Unit)? = { null },
 ) {
@@ -164,6 +167,8 @@ class SearchModel(
         }
         now.update { if (it.query == query) it.copy(searching = true, failed = null) else it }
         ask.submission.begin(query, observe)
+        // Never project optional matches onto a fallback answer or across a copy change.
+        val copy = snapshot()
         val found = try {
             search(query)
         } catch (e: ApiError) {
@@ -175,7 +180,10 @@ class SearchModel(
             return
         }
         done = ask.serial
-        if (typed.value.serial == ask.serial) now.value = SearchState(query, Results(query, found, ask.submission.key))
+        if (typed.value.serial == ask.serial) {
+            val whole = copy?.takeIf { it.complete && it === snapshot() }
+            now.value = SearchState(query, Results(query, found, ask.submission.key, whole))
+        }
         finish(ask, found.songs.size + found.albums.size + found.artists.size)
     }
 

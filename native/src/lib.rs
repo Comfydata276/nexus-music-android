@@ -30,6 +30,7 @@ mod link_sound;
 mod sharing;
 mod listening;
 mod nexus_requests;
+mod lyrics_search;
 mod standin;
 mod update;
 mod own;

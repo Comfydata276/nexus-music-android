@@ -822,6 +822,104 @@ class SearchPageTest {
         done = true,
     )
 
+    @Test
+    fun lyricsWaitForThePressAndSelectionThenPlayAndSelectTheDisplayedSong() = withAccount { account ->
+        val first = Song(id = "title", title = "Saffron bells")
+        val match = Song(id = "chime", title = "West wind", artist = "Copper reed")
+        val issued = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<org.medianexus.music.nexus.FeatureResult>()
+        val calls = CopyOnWriteArrayList<String>()
+        // The long press advances Robolectric by more than the entire network budget.
+        // Give this timely answer its own clock and wait for the main-thread deadline
+        // check before advancing the gesture. LyricSearchTest exercises actual expiry.
+        val checkedOnMain = CompletableDeferred<Unit>()
+        val source = LyricSearch(lyricCopy(listOf(first, match)), lyricScope, { true }, clock = {
+            if (reply.isCompleted && Looper.myLooper() == Looper.getMainLooper()) checkedOnMain.complete(Unit)
+            0L
+        }) { post, _ ->
+            calls += post.path
+            issued.complete(Unit)
+            reply.await()
+        }
+        screen(firstAnswer = Found(songs = listOf(first)), account = account, withDownloadMarks = true, lyrics = source) { w ->
+            w.find(first.title)
+            val answer = checkNotNull(w.model.state.value.results)
+            val point = w.node(first.title).boundsInRoot.center
+            val press = w.down(point)
+            w.until("the phrase was asked once") { issued.isCompleted }
+            reply.complete(org.medianexus.music.nexus.FeatureResult.Checked(200,
+                """{"hits":[{"id":"chime","line":"Saffron bells drift west"},{"id":"title"}]}"""))
+            w.until("the reply arrived during the press") { checkedOnMain.isCompleted }
+            assertFalse(w.visible(match.title))
+            w.frame(600)
+            w.up(press, point)
+            w.find(app.getString(R.string.selected_count_one))
+            repeat(4) { w.frame() }
+            assertFalse(w.visible(match.title))
+            assertFalse(w.visible("Lyrics match"))
+            w.tap(w.node(first.title).boundsInRoot.center)
+            w.find(match.title)
+            w.find("Lyrics match")
+            w.find("Saffron bells drift west")
+            assertTrue(w.model.state.value.results === answer)
+            assertEquals(listOf(first), answer.found.songs)
+            w.tap(w.node(match.title).boundsInRoot.center)
+            assertEquals(listOf(match.id), w.played)
+            w.chooseChip(app.getString(R.string.songs))
+            w.find(match.title)
+            w.select(match.title)
+            w.tap(checkNotNull(w.description(app.getString(R.string.add_to_liked))).boundsInRoot.center)
+            w.until("the selected lyric song alone was liked") { account.likes.isLiked(match.id) }
+            assertFalse(account.likes.isLiked(first.id))
+            w.awaitReplacement(answer)
+            w.find(match.title)
+            w.frame(300)
+            assertEquals(listOf("/nexus/api/lyrics-search"), calls.toList())
+        }
+    }
+
+    @Test
+    fun lateLyricsMarkTheVisibleSongWithoutResettingTheScroll() {
+        val local = tracks("a")
+        val reply = CompletableDeferred<org.medianexus.music.nexus.FeatureResult>()
+        val source = LyricSearch(lyricCopy(local.songs), lyricScope, { true }, { 0L }) { _, _ -> reply.await() }
+        screen(firstAnswer = local, withDownloadMarks = true, lyrics = source) { w ->
+            w.scrollBeyondFirstResults()
+            val position = w.scrollPosition()
+            val top = w.node("a track 13").boundsInRoot.top
+            reply.complete(org.medianexus.music.nexus.FeatureResult.Checked(200,
+                """{"hits":[{"id":"a-track-1"},{"id":"a-track-13"}]}"""))
+            w.find("Lyrics match")
+            assertEquals(position, w.scrollPosition(), 0.001f)
+            assertEquals(top, w.node("a track 13").boundsInRoot.top, 1f)
+        }
+    }
+
+    @Test
+    fun lyricsForReplacedWordsNeverReappearAndOfflineDropsTheMark() {
+        val first = Song(id = "title", title = "Morning tide")
+        val match = Song(id = "chime", title = "West wind")
+        val calls = CopyOnWriteArrayList<String>()
+        val stopped = CompletableDeferred<Unit>()
+        val source = LyricSearch(lyricCopy(listOf(first, match)), lyricScope, { true }) { post, _ ->
+            calls += post.path
+            if (calls.size == 1) try { awaitCancellation() } finally { stopped.complete(Unit) }
+            org.medianexus.music.nexus.FeatureResult.Checked(200, """{"hits":[{"id":"chime"}]}""")
+        }
+        screen(firstAnswer = Found(songs = listOf(first)), withDownloadMarks = true, lyrics = source) { w ->
+            w.until("asked for A") { calls.size == 1 }
+            w.edit("b")
+            w.until("cancelled A") { stopped.isCompleted }
+            w.edit("saffron bells")
+            w.find(match.title)
+            assertEquals(2, calls.size)
+            w.setOffline(true)
+            w.until("only the local answer remains") { w.visible(first.title) && !w.visible(match.title) }
+            w.frame(400)
+            assertEquals(2, calls.size)
+        }
+    }
+
     private fun screen(
         song: Song? = oldSong,
         outside: Boolean = false,
@@ -833,11 +931,12 @@ class SearchPageTest {
         onResultsComposed: (() -> Unit)? = null,
         account: AccountGraph? = null,
         startsOffline: Boolean = false,
+        lyrics: LyricSearch? = null,
         check: (Window) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val window = Window(controller.get(), song, outside, keepFirstWaiting, firstAnswer, withDownloadMarks,
-            networkSearch, loadedCover, onResultsComposed, account, startsOffline)
+            networkSearch, loadedCover, onResultsComposed, account, startsOffline, lyrics)
         try {
             window.frame(150)
             check(window)
@@ -854,7 +953,7 @@ class SearchPageTest {
         val activity: ComponentActivity, song: Song?, hasOutside: Boolean, keepFirstWaiting: Boolean,
         firstAnswer: Found?, withDownloadMarks: Boolean, networkSearch: Search?, loadedCover: String?,
         onResultsComposed: (() -> Unit)?,
-        account: AccountGraph?, startsOffline: Boolean,
+        account: AccountGraph?, startsOffline: Boolean, lyrics: LyricSearch?,
     ) {
         val ui = Ui(app.graph, Navigator.fresh()).apply { this.account = account }
         val played = arrayListOf<String>()
@@ -879,7 +978,7 @@ class SearchPageTest {
                     firstMayAnswer.await()
                     firstAnswer ?: Found(songs = if (hasOutside) emptyList() else listOfNotNull(song))
                 }
-            }, waitMillis = 0)
+            }, waitMillis = 0, snapshot = { lyrics?.snapshot })
         }
         private val downloads = mutableStateOf(DownloadsState(), neverEqualPolicy())
         private val reach = mutableStateOf(Reach(manual = startsOffline))
@@ -909,7 +1008,7 @@ class SearchPageTest {
                 return true
             }
         }
-        private val field = TextFieldState("a")
+        private val field = TextFieldState(if (lyrics == null) "a" else "saffron bells")
         // The suite reuses Android/Compose static state. Give each window a fresh
         // main-looper dispatcher and advance its own recomposer as we draw the frames.
         private val frameClock = BroadcastFrameClock()
@@ -959,7 +1058,7 @@ class SearchPageTest {
                             if (searchOpen.value) entries.SaveableStateProvider("search") {
                                 val entryModel = remember { newModel() }
                                 SideEffect { model = entryModel }
-                                SearchPage(entryModel, field, outside.takeIf { hasOutside }, downloadMarks, onResultsComposed) { _, picked -> played += picked.id }
+                                SearchPage(entryModel, field, outside.takeIf { hasOutside }, downloadMarks, onResultsComposed, lyrics) { _, picked -> played += picked.id }
                             }
                         }
                     }

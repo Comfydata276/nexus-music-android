@@ -1075,6 +1075,7 @@ class Nexus internal constructor(
         val wasSigningIn = signingIn
         signingIn = (out["is_signing_in"] as? JsonPrimitive)?.booleanOrNull == true
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)?.copy(
+            lyricsSearch = (out["lyrics_search_supported"] as? JsonPrimitive)?.booleanOrNull == true,
             statsOverview = (out["stats_overview_supported"] as? JsonPrimitive)?.booleanOrNull == true,
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) {
