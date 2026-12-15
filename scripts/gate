@@ -31,6 +31,8 @@
 #   receipts/<full commit>.<positions>.<mode>     key=value lines: the verdict, each step, the
 #                                    test counts. scripts/release-beta reads
 #                                    <commit>.off+on.full. Written only for a run that finished.
+#   Advisory output only: uncaught.txt and uncaught.tsv in the run, and a sibling
+#   <receipt>.uncaught bound to the receipt's SHA-256. Neither changes the verdict.
 # Run folders older than 7 days are removed by the next gate (only the gate's own folders).
 #
 # A test class that measures time against a budget (listed in scripts/gate.time-budget) and fails in a
@@ -143,6 +145,7 @@ attach() { # <run folder>: block until its gate ends (no polling: a lock it hold
   flock -s "$run/lock" true
   if [ -f "$run/verdict.txt" ]; then
     cat "$run/verdict.txt"
+    if [[ -f "$run/uncaught.txt" && ! -L "$run/uncaught.txt" ]]; then cat "$run/uncaught.txt"; fi
     return "$(cat "$run/exit" 2>/dev/null || echo 3)"
   fi
   echo "$me: the gate in $run ended without a verdict (it was stopped, or failed itself): see $run/gate.log" >&2
@@ -286,6 +289,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
   mv "$run/verdict.txt.new" "$run/verdict.txt"
   echo "$status" > "$run/exit"
   board_line "$(head -1 "$run/verdict.txt")"
+  bash "$here/gate-observe" "$run" "$gates/receipts/$commit.$positions.$mode" 6>&- 7>&- 8>&- || true
   # The JVM results are kept packed: a run's XML is tens of megabytes.
   for d in "$run"/jvm-* "$run"/named-*; do
     [ -d "$d" ] || continue
@@ -319,6 +323,7 @@ date +%s > "$run/asked"
 } > "$run/meta"
 : > "$run/lock"
 mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$here/gate.time-budget" "$run/bin/"
+cp -p "$here/gate-observe" "$here/gate_uncaught.py" "$run/bin/"
 wrapped=0
 if caller_holds_one_gate; then
   wrapped=1
