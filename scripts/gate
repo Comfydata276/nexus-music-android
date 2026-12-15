@@ -289,7 +289,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
   mv "$run/verdict.txt.new" "$run/verdict.txt"
   echo "$status" > "$run/exit"
   board_line "$(head -1 "$run/verdict.txt")"
-  bash "$here/gate-observe" "$run" "$gates/receipts/$commit.$positions.$mode" 6>&- 7>&- 8>&- || true
+  timeout -k 5 90 bash "$here/gate-observe" "$run" "$gates/receipts/$commit.$positions.$mode" 6>&- 7>&- 8>&- || true
   # The JVM results are kept packed: a run's XML is tens of megabytes.
   for d in "$run"/jvm-* "$run"/named-*; do
     [ -d "$d" ] || continue

@@ -118,18 +118,22 @@ class Stream:
             chunk = chunk[1:]
         self.after_cr = chunk.endswith("\r")
         parts = BOUNDARY.split(chunk)
-        parts[0] = self.tail + parts[0]
+        # None discards chunks of one overlong line until its boundary.
+        parts[0] = None if self.tail is None else self.tail + parts[0]
         self.tail = parts.pop()
-        if len(self.tail) > MAX_LINE:
-            raise ValueError("overlong line")
+        if self.tail is not None and len(self.tail) > MAX_LINE:
+            self.tail = None
         for line in parts:
-            if len(line) > MAX_LINE:
-                raise ValueError("overlong line")
             self.number += 1
+            if line is None or len(line) > MAX_LINE:
+                self.report.long_line = True
+                self.split_worker = self.vm = None
+                self.fatal = False
+                continue
             self.line(LOGCAT.sub("", line.strip()))
 
     def finish(self):
-        if self.tail:
+        if self.tail != "":
             self.feed("\n")
         if self.split_worker:
             self.report.incomplete = "truncated"
@@ -138,6 +142,8 @@ class Stream:
         self.report.add(*self.where, self.number - int(previous), kind, worker)
 
     def line(self, line):
+        if line.startswith('Exception in thread "') and line.count('Exception in thread "') > 1:
+            self.report.interleaved = True
         if self.split_worker:
             worker, self.split_worker = self.split_worker, None
             match = CONTINUATION.match(line)
@@ -249,6 +255,7 @@ class Warnings:
         self.groups = Counter()
         self.count = self.probes = self.unverified = 0
         self.incomplete = None
+        self.interleaved = self.long_line = False
         self.bytes_left = 128 << 20
         self.files_left = 4096
         locations.write("step\tclass\tsource\tstream\tline\ttype\tworker\n")
@@ -332,9 +339,10 @@ class Warnings:
         if omitted > 0:
             out.append(f"  WARNING {omitted} more groups in uncaught.tsv")
             fields.append(f"uncaught.omitted={omitted}")
-        if self.incomplete:
-            out.append(f"  WARNING incomplete uncaught evidence  {self.incomplete}")
-            fields.append(f"uncaught.incomplete={self.incomplete}")
+        reason = "interleaved" if self.interleaved else "long line" if self.long_line else self.incomplete
+        if reason:
+            out.append(f"  WARNING incomplete uncaught evidence  {reason}")
+            fields.append(f"uncaught.incomplete={reason}")
         return out, fields
 
 

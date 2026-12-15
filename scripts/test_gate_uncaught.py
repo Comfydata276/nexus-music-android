@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -126,6 +127,66 @@ class GateWarnings(unittest.TestCase):
         self.assertEqual(sorted(shown), sorted("  WARNING UNCAUGHT  " + g for g in groups))
         self.locations = (self.run_dir / "uncaught.tsv").read_text()
         self.assertEqual(int(self.fields["uncaught.count"]), len(self.locations.splitlines()) - 1)
+
+    def test_supervisor_term_publishes_both_notes_and_reaps_the_observer(self):
+        self.verdict()
+        for path in (self.sibling, self.run_dir / "uncaught.txt", self.run_dir / "uncaught.tsv"):
+            path.unlink()
+        before = self.original()
+        files = set(self.home.rglob("*"))
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.observer.write_text(f"""import os, signal, time
+def stop(*args):
+    os.write({write}, b"T")
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+os.write({write}, b"R")
+time.sleep(300)
+""")
+        with subprocess.Popen(["bash", self.supervisor, self.run_dir, self.receipt],
+                              pass_fds=(write,), stderr=subprocess.PIPE) as supervisor:
+            os.close(write)
+            ready, _, _ = select.select([read], [], [], 5)
+            supervisor.terminate()
+            _, err = supervisor.communicate(timeout=10)
+            self.assertEqual(supervisor.returncode, 143, err)
+            self.assertTrue(ready)
+            self.assertEqual(os.read(read, 2), b"RT")
+        self.assertEqual(before, self.original())
+        self.assertEqual(set(self.home.rglob("*")) - files, {self.sibling, self.run_dir / "uncaught.txt"})
+        self.assertIn("WARNING incomplete", (self.run_dir / "uncaught.txt").read_text())
+        note = self.sibling.read_text().splitlines()
+        self.assertIn("uncaught.receipt_sha256=" + hashlib.sha256(before[self.receipt]).hexdigest(), note)
+        self.assertIn("uncaught.incomplete=observation", note)
+        self.assertIn("uncaught.observer_exit=143", note)
+
+    def test_oversized_warnings_and_fields_with_valid_digests_are_rejected(self):
+        for large in ("warnings", "fields"):
+            with self.subTest(large=large):
+                self.observer.write_text(f"""import hashlib, pathlib, sys
+scratch = pathlib.Path(sys.argv[2])
+with (scratch / "ready").open("xb") as manifest:
+    for name in ("index", "warnings", "fields"):
+        data = b"uncaught.policy=warn\\nuncaught.count=0\\n" if name == "fields" else b""
+        if name == {large!r}:
+            data += b"uncaught.padding=" if name == "fields" else b""
+            data = data.ljust(65537, b"x")
+        with (scratch / name).open("xb") as f:
+            f.write(data)
+        manifest.write((hashlib.sha256(data).hexdigest() + "  " + name + "\\n").encode())
+""")
+                self.verdict(incomplete="observation")
+                self.assertEqual(self.fields["uncaught.observer_exit"], "0")
+
+    def test_observer_failure_keeps_only_its_numeric_exit(self):
+        for code, status in (("raise SystemExit(7)", "7"),
+                             ("import signal; signal.raise_signal(signal.SIGKILL)", "137")):
+            with self.subTest(status=status):
+                self.observer.write_text("print('opaque-marker')\n" + code)
+                self.verdict(incomplete="observation")
+                self.assertEqual(self.fields["uncaught.observer_exit"], status)
+                self.assertNotIn("opaque-marker", self.sibling.read_text() + (self.run_dir / "uncaught.txt").read_text())
 
     def test_case_and_suite_streams_keep_both_attempts_and_omit_messages(self):
         self.xml("named-off", err=HEADER + "\n" + HEADER, output=HEAP)
@@ -380,6 +441,32 @@ class GateWarnings(unittest.TestCase):
         (self.run_dir / "jvm-on.log").write_bytes(("x" * 16383 + "".join(b + HEADER for b in boundaries)).encode())
         self.verdict(f"jvm-on unattributed {INTERRUPT} x11")
         self.assertEqual([int(line.split("\t")[4]) for line in self.locations.splitlines()[1:]], list(range(2, 13)))
+
+    def test_two_headers_per_line_keep_the_rows_and_mark_interleaving(self):
+        self.xml("jvm-on", err=(
+            'Exception in thread "GatedServer" Exception in thread "ExoPlayer:DownloadManager" '
+            'java.lang.IllegalStateException: closed\n'
+            'Exception in thread "Nexus:FetchAhead" java.lang.InterruptedException '
+            'Exception in thread "GatedServer" java.lang.RuntimeException'))
+        self.verdict(f"jvm-on {SUITE} throwable-{digest('Exception')} GatedServer x1",
+                     f"jvm-on {SUITE} java.lang.InterruptedException Nexus:FetchAhead x1",
+                     incomplete="interleaved")
+        self.assertEqual(self.fields["uncaught.count"], "2")
+
+    def test_interleaved_split_header_at_eof(self):
+        self.xml("jvm-on", err='Exception in thread "one"Exception in thread "two"')
+        self.verdict(incomplete="interleaved")
+
+    def test_long_lines_skip_only_the_affected_line_and_keep_positions(self):
+        large = "é" * 200000
+        exact = HEADER.ljust(65536)
+        self.xml("jvm-on", err=exact + "\n" + large + "\n" + HEADER + "\n" + large)
+        (self.run_dir / "named-off.log").write_text(exact + "\r\n" + large + "\r\n" + HEADER)
+        self.verdict(f"jvm-on {SUITE} {INTERRUPT} x2", f"named-off unattributed {INTERRUPT} x2",
+                     incomplete="long line")
+        rows = [row.split("\t") for row in self.locations.splitlines()[1:]]
+        self.assertEqual(sorted((r[0], r[4]) for r in rows),
+                         [("jvm-on", "1"), ("jvm-on", "3"), ("named-off", "1"), ("named-off", "3")])
 
     def test_parent_handles_timeout_even_if_the_observer_ignores_term(self):
         self.observer.write_text("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(300)\n")
