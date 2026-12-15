@@ -372,7 +372,7 @@ internal fun HistorySetting(graph: Graph) {
 }
 
 @Composable
-private fun DeleteHistory(
+internal fun DeleteHistory(
     working: Boolean, words: String, wait: Long, waitUntil: Long, close: () -> Unit, delete: (String) -> Unit,
 ) {
     val password = remember { TextFieldState() }
@@ -387,7 +387,7 @@ private fun DeleteHistory(
             clear()
         }
     }
-    ListeningDialogFrame(ConfirmWords.HISTORY_TITLE, close, dismissible = false, scrollAll = true, actions = {
+    ListeningDialogFrame(ConfirmWords.HISTORY_TITLE, close, dismissible = false, scrollAll = true, aboveKeyboard = true, actions = {
         TextButton(stringResource(R.string.cancel), onClick = close, enabled = !working)
         TextButton(
             if (wait > 0L) remember(wait) { retryButtonWords(wait) }
