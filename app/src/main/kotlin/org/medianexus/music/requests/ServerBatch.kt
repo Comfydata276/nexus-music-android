@@ -157,27 +157,43 @@ internal class ServerBatch(
     private val unasked = HashMap<Pair<String, Int>, Long>(); private var lookedAt = 0L
     /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100). */
     private val firstAsked = HashMap<Pair<String, Int>, Long>()
-    /** Where this phone counts a line's wait from: [firstAsked], moved to each answer the server takes on the
-     *  same list while the line is still within its wait (P109a, [restartWaits]). */
+    /** Where this phone counts a line's wait from: [firstAsked], moved to the first send of each answer on the
+     *  same list while the line was still within its wait then (P109a, [restartWaits]). */
     private val asked = HashMap<Pair<String, Int>, Long>()
-    /** P109a: whether the server restarts its waits ([restartWaits]): `null` not yet known, `true` since it
-     *  last took an answer later than its wait without one, `false` since it last refused one as late that
-     *  this phone counted as in time. The last of these goes, so a server updated or put back while the app
-     *  runs is followed either way. Nothing on the wire says it; for this run of the app only. */
-    private var serverRestarts: Boolean? = null
-    /** P109a: a server with S19k restarts the wait of a list's lines still waiting for the app at each answer
-     *  it takes on that list, each line only while it is still within its own wait. This phone's count
-     *  follows, so a song whose look-up failed is tried for as long as the server would take its answer.
-     *  A server without that rule refuses as late an answer this count still had in time: from then on the
-     *  count is from first sight again, as before (P100), for every list ([noRestarts]). */
-    private fun restartWaits(job: String, answered: Int) {
-        if (serverRestarts == false) return
-        val now = clock()
-        for (entry in asked.entries) if (entry.key.first == job && entry.key.second != answered && now > entry.value && now - entry.value < waitMs) entry.setValue(now)
+    /** P109a: by list, whether the server restarts its waits ([restartWaits]): none yet, `true` since it took
+     *  an answer later than five minutes after this phone first saw the line, `false` since it refused one as
+     *  late that this phone counted as in time. Each list on its own: what an earlier list was refused says
+     *  nothing of this one (the server may have been updated since). Nothing on the wire says it; for this
+     *  run of the app only. */
+    private val restarts = HashMap<String, Boolean>()
+    /** P109a: an answer sent and not yet confirmed, by list and line: when it was first sent, and what its
+     *  send moved ([restartWaits]): the other lines' counts as they were before. Kept while it may have been
+     *  taken (its reply lost, or the page left during it); a resend moves nothing again. */
+    private class Sent(val at: Long, val moved: Map<Pair<String, Int>, Long>)
+    private val sent = HashMap<Pair<String, Int>, Sent>()
+    /** P109a: a server with S19k restarts the wait of a list's lines still waiting for the app when it takes
+     *  an answer on that list, each line only while it is still within its own wait. This phone's count
+     *  follows from the answer's first send ([at]): the server takes it no sooner. Until the answer is known
+     *  to be taken, that is only possible, so what is moved is kept ([Sent]) to be put back if it was not.
+     *  A server without the rule refuses as late an answer this count still had in time: from then on that
+     *  list counts from first sight again, as before (P100) ([noRestarts]). Gives back what was moved. */
+    private fun restartWaits(job: String, answered: Int, at: Long): Map<Pair<String, Int>, Long> {
+        if (restarts[job] == false) return emptyMap()
+        val moved = HashMap<Pair<String, Int>, Long>()
+        for (entry in asked.entries) if (entry.key.first == job && entry.key.second != answered && at > entry.value && at - entry.value < waitMs) {
+            moved[entry.key] = entry.value; entry.setValue(at)
+        }
+        return moved
     }
-    private fun noRestarts() {
-        serverRestarts = false
-        for (entry in asked.entries) firstAsked[entry.key]?.let { entry.setValue(it) }
+    /** The answer sent from [Sent.at] was not taken: what its send moved goes back, where nothing moved it since. */
+    private fun putBack(line: Pair<String, Int>) {
+        val was = sent.remove(line) ?: return
+        for ((other, before) in was.moved) if (asked[other] == was.at) asked[other] = before
+    }
+    private fun noRestarts(job: String) {
+        restarts[job] = false
+        for (entry in asked.entries) if (entry.key.first == job) firstAsked[entry.key]?.let { entry.setValue(it) }
+        sent.keys.removeAll { it.first == job }
     }
     private val waitMs by lazy { RequestsWords["batch_wait"].toLong() * 1_000L }
     private val breakMs by lazy { RequestsWords["batch_watch_gap"].toLong() * 1_000L }
@@ -419,8 +435,9 @@ internal class ServerBatch(
             for (row in snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 }) {
                 if (!down) drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
-                // Failed, and the server's wait (begun before this phone saw it, and once only: a list that goes back in the
-                // queue keeps it) is over: it would take no answer (P100).
+                // Failed, and its wait as this phone counts it is over ([asked]: from when the phone first saw it asked for,
+                // P100, moved by answers sent on the same list while it was still waiting, P109a): the server would take no
+                // answer, so it is not looked up again.
                 val line = job.content to row.index
                 if (line in failedAt && list[curIdx].resolutions[row.index] == null && asked[line]?.let { clock() - it >= waitMs } == true) continue
                 try {
@@ -532,7 +549,11 @@ internal class ServerBatch(
         if (!endpoint.active()) { ready(sends - 1); throw BatchFailure("", stopped = true) }
         ready(sends)
         val now = look(); val watched = (now - (unasked[job.content to index] ?: now)) / 1_000L
-        val sent = try {
+        // P109a: counted from the first send of this answer; a resend moves nothing again.
+        val line = job.content to index
+        val first = line !in sent
+        if (first) clock().let { at -> sent[line] = Sent(at, restartWaits(job.content, index, at)) }
+        val reply = try {
             ask(endpoint, "batch_resolve") {
                 put("job", job)
                 put("index", index)
@@ -541,21 +562,27 @@ internal class ServerBatch(
                 put("watched_secs", watched)
             }
         } catch (busy: CoreHttp.Busy) {
+            // Refused here, never sent: nothing was moved by it.
+            if (first) putBack(line)
             ready(sends - 1)
             throw busy
         }
         // Taken, or refused because the line had already closed: kept as core says (never sent again).
-        retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
+        retaining(reply["kept"] ?: JsonPrimitive("Accepted"), reply["note"])
         // Core keeps a refusal as Accepted with the note newly missed or late; anything else was taken (P109a).
         fun flag(n: JsonElement?, k: String) = ((n as? JsonObject)?.get(k) as? JsonPrimitive)?.booleanOrNull == true
-        val line = job.content to index
         val sinceFirst = firstAsked[line]?.let { clock() - it }
-        when {
-            listOf("missed", "late").none { flag(sent["note"], it) && !flag(note, it) } -> {
-                if (sinceFirst != null && sinceFirst >= waitMs) serverRestarts = true
-                restartWaits(job.content, index)
+        if (listOf("missed", "late").none { flag(reply["note"], it) && !flag(note, it) }) {
+            val was = sent.remove(line)
+            if (sinceFirst != null && sinceFirst >= waitMs && restarts[job.content] != true) {
+                // Taken later than this phone's first count allowed: the list restarts its waits after all. (Sent while
+                // the list was counted from first sight, nothing moved then: it is moved now, from that send.)
+                val before = restarts.put(job.content, true)
+                if (before == false && was != null) restartWaits(job.content, index, was.at)
             }
-            flag(sent["note"], "late") && asked[line]?.let { clock() - it < waitMs } == true && sinceFirst?.let { it >= waitMs } == true -> noRestarts()
+        } else {
+            putBack(line)
+            if (flag(reply["note"], "late") && asked[line]?.let { clock() - it < waitMs } == true && sinceFirst?.let { it >= waitMs } == true) noRestarts(job.content)
         }
         return down
     }

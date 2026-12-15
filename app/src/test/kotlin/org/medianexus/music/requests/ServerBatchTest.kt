@@ -11,7 +11,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -1565,7 +1564,7 @@ class ServerBatchTest {
     }
 
     /** P109a: against a server without S19k, the first answer it refuses as late that this phone still had
-     *  in time puts the phone back on the first-sight count (P100), for every list: a song that keeps failing
+     *  in time puts the phone back on the first-sight count (P100), for that list: a song that keeps failing
      *  is tried no more once five minutes have passed since the phone first saw it. Against a server with
      *  S19k, the same answer is taken, and the other song is still tried. */
     @Test
@@ -1586,7 +1585,11 @@ class ServerBatchTest {
                 on.set(200_000L); found1.set(true)
                 waitUntil(msg = "line 1 sent") { "send 1" in server.seen }
                 server.seen.indexOf("send 1").let { sent -> waitUntil(msg = "a pass after it") { "pass" in server.seen.drop(sent) } }
-                on.set(400_000L); found0.set(true)
+                // (Found only after a pass at 400 s: a pass begun before the clock moved can't find it at a time the phone
+                // had already judged.)
+                on.set(400_000L)
+                server.seen.size.let { from -> waitUntil(msg = "a pass at 400 s") { "pass" in server.seen.drop(from) } }
+                found0.set(true)
                 waitUntil(msg = "line 0 found at 400 s and sent") { "send 0" in server.seen }
                 val passes = server.seen.count { it == "pass" }
                 waitUntil(msg = "a pass after it") { server.seen.count { it == "pass" } >= passes + 1 }
@@ -1595,6 +1598,281 @@ class ServerBatchTest {
                 page.cancelAndJoin()
                 if (restarts) assertTrue("with the restart, line 2 is still tried: ${server.seen.takeLast(12)}", server.looks(2) > last)
                 else assertEquals("without it, line 2 is tried no more: ${server.seen.takeLast(12)}", last, server.looks(2))
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    /**
+     * P109a fix round: a server as today's (build-88bbf66) or S19k is, for lists asked for one after another on one
+     * run of the app ([restarts] may change between them, as an update or a roll-back would). A list's lines wait
+     * from its begin, five minutes each; with [restarts], an answer taken restarts the wait of the lines of its list
+     * still within theirs. A line is answered only within its wait: later, it is refused as late (kept Accepted, the
+     * note late), as core keeps it. Once over, a line is no longer listed as asked for, [staleMs] later (a
+     * progress read can be behind the server's own close); a list with none listed has finished. An answer sent
+     * again for a line already taken is taken again, nothing restarted. Lines are "Song k.i": list k (its job k),
+     * line i. [seen]: "pass k" (a progress read), "look k.i", "taken k.i", "again k.i", "refused k.i", "end k" (a progress read with none
+     * left). [finds] says which songs a look-up finds; [replying] may stand in for the reply to a send the
+     * server has dealt with (a reply lost) or move the clock first (a reply late).
+     */
+    private inner class P109aServer(dir: File) {
+        val on = AtomicLong()
+        fun now() = System.nanoTime() / 1_000_000L + on.get()
+        @Volatile var restarts = true
+        @Volatile var staleMs = 0L
+        /** The songs a look-up now finds: "k.i". (Each put here after a pass at the time it is found, so that a pass
+         *  begun before the clock moved can't find it at a time the phone had already judged.) */
+        val finds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        @Volatile var replying: (k: Int, i: Int, again: Boolean) -> JsonObject? = { _, _, _ -> null }
+        /** Lines listed as asked for though taken (a progress read behind the server): "k.i". */
+        val relisted: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        val seen = CopyOnWriteArrayList<String>()
+        inner class Job(val songs: Int, start: Long) {
+            val until = LongArray(songs) { start + 300_000L }
+            val taken = HashSet<Int>(); val refused = HashSet<Int>()
+            fun listed(k: Int, i: Int) = "$k.$i" in relisted || (i !in taken && i !in refused && now() < until[i] + staleMs)
+        }
+        val jobs = java.util.concurrent.ConcurrentHashMap<Int, Job>()
+        val target = FakeTarget(scope(session = 10))
+        fun ask(k: Int, songs: Int) = assertNull(batch.submit(target, (0 until songs).joinToString("\n") { "Wren Hollow | | Song $k.$it" }, false))
+        fun count(word: String) = seen.count { it == word }
+        fun ended(k: Int) = "end $k" in seen
+        /** Some passes over list [k] after now. */
+        suspend fun passes(k: Int, n: Int = 6) { val from = count("pass $k"); waitUntil(msg = "list $k still read") { count("pass $k") >= from + n } }
+        val batch = ServerBatch(dir, activeWaitMs = 15, finishPauseMs = 20, errorWaitMs = 20, maxErrorWaitMs = 60, clock = ::now, call = { _, step, fields ->
+            val arg = buildJsonObject(fields)
+            synchronized(this) {
+                when (step) {
+                    "batch_begin" -> { val k = jobs.size + 1; jobs[k] = Job(arg.getValue("lines").let { (it as kotlinx.serialization.json.JsonArray).size }, now()); buildJsonObject { put("job", k) } }
+                    "batch_queue" -> queueJson(jobs.filter { (k, j) -> (0 until j.songs).any { j.listed(k, it) } }.keys.associate { it.toLong() to "parked" })
+                    "batch_progress" -> {
+                        val k = arg.getValue("job").jsonPrimitive.int; val j = jobs.getValue(k); seen += "pass $k"
+                        val rows = (0 until j.songs).map { Triple(it, if (it in j.taken) "On the list" else "Finding the song's release", j.listed(k, it)) }
+                        if (rows.none { it.third }) seen += "end $k"
+                        progressJson(rows.any { it.third }, rows = rows)
+                    }
+                    "batch_lookup" -> {
+                        val (k, i) = arg.getValue("line").jsonObject.getValue("song").jsonPrimitive.content.substringAfterLast(' ').split('.').map(String::toInt)
+                        seen += "look $k.$i"
+                        if ("$k.$i" in finds) released else failedLook(down = false)
+                    }
+                    "batch_resolve" -> {
+                        val k = arg.getValue("job").jsonPrimitive.int; val i = arg.getValue("index").jsonPrimitive.int; val j = jobs.getValue(k); val at = now()
+                        val again = i in j.taken
+                        when {
+                            again -> seen += "again $k.$i"
+                            at >= j.until[i] -> { seen += "refused $k.$i"; j.refused += i }
+                            else -> {
+                                seen += "taken $k.$i"; j.taken += i
+                                if (restarts) for (o in 0 until j.songs) if (o !in j.taken && o !in j.refused && at < j.until[o]) j.until[o] = at + 300_000L
+                            }
+                        }
+                        replying(k, i, again) ?: buildJsonObject {
+                            put("kept", "Accepted")
+                            if ("refused $k.$i" in seen && !again) put("note", buildJsonObject { put("cut_off", 0); put("missed", false); put("failed", true); put("late", true) })
+                            else put("note", JsonNull)
+                        }
+                    }
+                    else -> error("unexpected $step")
+                }
+            }
+        })
+    }
+
+    /** P109a fix round (the first test of the round report, now as it claims): a song that keeps failing while the
+     *  other is answered at 200 s is still tried at 400 s, and found at 450 s it is taken: the list ends with both.
+     *  (On 49da9c41 it was given up at 300 s: not tried at 400 s.) */
+    @Test
+    fun p109aFixASongThatKeepsFailingIsRecoveredAfterFiveMinutes() = runBlocking {
+        val dir = tempDir("p109a-recovered")
+        try {
+            val s = P109aServer(dir)
+            s.ask(1, 2)
+            val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
+            waitUntil(msg = "both tried") { s.count("look 1.0") >= 2 && s.count("look 1.1") >= 2 }
+            s.on.set(200_000L); s.finds += "1.1"
+            waitUntil(msg = "the other taken at 200 s") { "taken 1.1" in s.seen }
+            s.passes(1, 1)   // (its reply dealt with)
+            s.on.set(400_000L)
+            val at = s.count("look 1.0")
+            waitUntil(msg = "still tried at 400 s") { s.count("look 1.0") >= at + 3 }
+            s.on.set(450_000L); s.passes(1, 1); s.finds += "1.0"
+            waitUntil(msg = "found at 450 s and taken") { "taken 1.0" in s.seen }
+            waitUntil(msg = "the list ends") { s.ended(1) }
+            page.cancelAndJoin()
+            assertFalse("nothing refused: ${s.seen.takeLast(12)}", s.seen.any { it.startsWith("refused") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P109a fix round, must-fix 1: one run of the app, today's server, then S19k (an update with the app running).
+     *  On today's server a song found at 400 s is refused as late, and that list goes back to the first count: its
+     *  other failing song is tried no more. Then, on S19k, the reader's short list: ten songs, nine answered at
+     *  124 s, the first failing till 360 s. It is still tried and taken (the server waits for it till 424 s).
+     *  (On b40aae41 the refusal on the first list put every later list on the first count: the song was given up
+     *  at 300 s, and the list ended without it.) */
+    @Test
+    fun p109aFixAListRefusedOnTodaysServerDoesNotCostTheNextOnS19k() = runBlocking {
+        val dir = tempDir("p109a-old-new")
+        try {
+            val s = P109aServer(dir)
+            s.restarts = false; s.staleMs = 3_600_000L   // (still listed after its close: so the late answer is sent)
+            val t2 = 1_000_000L
+            s.ask(1, 3)
+            val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
+            waitUntil(msg = "all tried") { (0..2).all { s.count("look 1.$it") >= 2 } }
+            s.on.set(200_000L); s.finds += "1.1"
+            waitUntil(msg = "line 1 taken at 200 s") { "taken 1.1" in s.seen }
+            s.passes(1, 1)   // (its reply dealt with)
+            s.on.set(400_000L); s.passes(1, 1); s.finds += "1.0"
+            waitUntil(msg = "line 0 found at 400 s and refused as late") { "refused 1.0" in s.seen }
+            s.passes(1, 1)
+            val last = s.count("look 1.2")
+            s.passes(1)
+            assertEquals("that list's other song is tried no more: ${s.seen.takeLast(12)}", last, s.count("look 1.2"))
+            s.staleMs = 0L
+            waitUntil(msg = "the first list ends") { s.ended(1) }
+            // The server is updated; the app runs on.
+            s.restarts = true; s.on.set(t2)
+            s.ask(2, 10)
+            waitUntil(msg = "all ten tried") { (0..9).all { s.count("look 2.$it") >= 1 } }
+            s.on.set(t2 + 124_000L); s.finds += (1..9).map { "2.$it" }
+            waitUntil(msg = "nine taken at 124 s") { (1..9).all { "taken 2.$it" in s.seen } }
+            s.passes(2, 1)   // (their replies dealt with)
+            s.on.set(t2 + 360_000L); s.passes(2, 1); s.finds += "2.0"
+            waitUntil(msg = "the first found at 360 s and taken: ${s.seen.takeLast(12)}") { "taken 2.0" in s.seen }
+            waitUntil(msg = "the list ends with all ten") { s.ended(2) }
+            page.cancelAndJoin()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P109a fix round, must-fix 1, the other way: one run of the app, S19k, then today's server (put back). On
+     *  S19k a song found at 400 s is taken. On today's server, the next list's song that keeps failing is tried
+     *  till the server stops listing it at its five minutes: nothing is refused, and the list ends without it
+     *  ("Look-up failed", as today). */
+    @Test
+    fun p109aFixAListOnS19kThenTodaysServerEndsAsToday() = runBlocking {
+        val dir = tempDir("p109a-new-old")
+        try {
+            val s = P109aServer(dir)
+            val t2 = 1_000_000L
+            s.ask(1, 2)
+            val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
+            waitUntil(msg = "both tried") { s.count("look 1.0") >= 2 && s.count("look 1.1") >= 2 }
+            s.on.set(200_000L); s.finds += "1.1"
+            waitUntil(msg = "line 1 taken at 200 s") { "taken 1.1" in s.seen }
+            s.passes(1, 1)   // (its reply dealt with)
+            s.on.set(400_000L); s.passes(1, 1); s.finds += "1.0"
+            waitUntil(msg = "line 0 taken at 400 s") { "taken 1.0" in s.seen }
+            waitUntil(msg = "the first list ends") { s.ended(1) }
+            // The server is put back; the app runs on.
+            s.restarts = false; s.on.set(t2)
+            s.ask(2, 2)
+            waitUntil(msg = "both tried") { s.count("look 2.0") >= 2 && s.count("look 2.1") >= 2 }
+            s.on.set(t2 + 200_000L); s.finds += "2.1"
+            waitUntil(msg = "line 1 taken at 200 s") { "taken 2.1" in s.seen }
+            s.passes(2, 1)   // (its reply dealt with)
+            s.on.set(t2 + 400_000L)
+            waitUntil(msg = "the list ends") { s.ended(2) }
+            page.cancelAndJoin()
+            assertFalse("line 0 not taken: ${s.seen.takeLast(12)}", "taken 2.0" in s.seen)
+            assertFalse("nothing refused: ${s.seen.takeLast(12)}", s.seen.any { it.startsWith("refused") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P109a fix round: the words a person can now see on today's server. A song failing till just after its five
+     *  minutes, while a progress read still lists it (the server closes it, then lists it no more a moment later), is
+     *  looked up and sent, refused as late, and kept with the note "late": core's words for it are "Looked up too
+     *  late". On 49da9c41 it was not tried after five minutes from first sight, and ended "Look-up failed". */
+    @Test
+    fun p109aFixOnTodaysServerASongFoundJustAfterItsCloseReadsLookedUpTooLate() = runBlocking {
+        val dir = tempDir("p109a-too-late")
+        try {
+            val s = P109aServer(dir)
+            s.restarts = false; s.staleMs = 5_000L
+            // (A third song never found keeps the list, and its notes, while the clock stands at 301 s.)
+            s.ask(1, 3)
+            val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
+            waitUntil(msg = "both tried") { s.count("look 1.0") >= 2 && s.count("look 1.1") >= 2 }
+            s.on.set(200_000L); s.finds += "1.1"
+            waitUntil(msg = "line 1 taken at 200 s") { "taken 1.1" in s.seen }
+            s.passes(1, 1)   // (its reply dealt with)
+            s.on.set(301_000L); s.passes(1, 1); s.finds += "1.0"
+            waitUntil(msg = "line 0 found at 301 s, sent, refused") { "refused 1.0" in s.seen }
+            waitUntil(msg = "kept as late") { runCatching { "\"late\":true" in p98Notes(dir).readText() }.getOrDefault(false) }
+            page.cancelAndJoin()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P109a fix round, must-fix 2: a reply late. The other song's answer reaches S19k at 200 s and is taken (the
+     *  failing song's wait restarts there), but its reply comes at 350 s. The failing song is still tried, and
+     *  found at 400 s it is taken. (On b40aae41 the count moved only on the reply, at 350 s, when the song's own
+     *  five minutes had passed: it was given up.) */
+    @Test
+    fun p109aFixALateReplyStillRestartsTheWait() = runBlocking {
+        val dir = tempDir("p109a-late-reply")
+        try {
+            val s = P109aServer(dir)
+            s.replying = { _, i, _ -> if (i == 1) s.on.set(350_000L); null }
+            s.ask(1, 2)
+            val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
+            waitUntil(msg = "both tried") { s.count("look 1.0") >= 2 && s.count("look 1.1") >= 2 }
+            s.on.set(200_000L); s.finds += "1.1"
+            waitUntil(msg = "line 1 taken") { "taken 1.1" in s.seen }
+            waitUntil(msg = "line 0 still tried after the reply at 350 s") { s.seen.drop(s.seen.indexOf("taken 1.1")).count { it == "look 1.0" } >= 3 }
+            s.on.set(400_000L); s.passes(1, 1); s.finds += "1.0"
+            waitUntil(msg = "line 0 found at 400 s and taken: ${s.seen.takeLast(12)}") { "taken 1.0" in s.seen }
+            waitUntil(msg = "the list ends") { s.ended(1) }
+            page.cancelAndJoin()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P109a fix round, must-fix 2: a reply lost, then the answer sent again. The other song's answer is taken at
+     *  200 s and its reply lost; the phone is back at 350 s, a progress read still lists that song, and its answer
+     *  goes again, taken again with nothing restarted. The failing song is still tried; found at 400 s, it is
+     *  taken. Found never, it is tried no later than five minutes from the first send (about 500 s), not five
+     *  minutes from the second (650 s). (On b40aae41 nothing moved on the lost reply, and the second came after the
+     *  song's own five minutes: it was given up at 300 s.) */
+    @Test
+    fun p109aFixALostReplyThenTheAnswerAgainCountsFromTheFirstSend() = runBlocking {
+        for (recovers in listOf(true, false)) {
+            val dir = tempDir("p109a-lost-reply-$recovers")
+            try {
+                val s = P109aServer(dir)
+                if (!recovers) s.staleMs = 3_600_000L
+                s.replying = { _, i, again ->
+                    if (i == 1 && !again) { s.relisted += "1.1"; s.on.set(350_000L); errJson("The Nexus server didn't answer.", unconfirmed = true) }
+                    else { if (i == 1) s.relisted -= "1.1"; null }
+                }
+                s.ask(1, 2)
+                val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
+                waitUntil(msg = "both tried") { s.count("look 1.0") >= 2 && s.count("look 1.1") >= 2 }
+                s.on.set(200_000L); s.finds += "1.1"
+                waitUntil(msg = "line 1 taken, its reply lost, then sent again: ${s.seen.takeLast(12)}") { "again 1.1" in s.seen }
+                waitUntil(msg = "line 0 still tried after it") { s.seen.drop(s.seen.indexOf("again 1.1")).count { it == "look 1.0" } >= 3 }
+                if (recovers) {
+                    s.on.set(400_000L); s.passes(1, 1); s.finds += "1.0"
+                    waitUntil(msg = "line 0 found at 400 s and taken: ${s.seen.takeLast(12)}") { "taken 1.0" in s.seen }
+                    waitUntil(msg = "the list ends") { s.ended(1) }
+                } else {
+                    s.on.set(520_000L)
+                    s.passes(1, 1)
+                    val last = s.count("look 1.0")
+                    s.passes(1)
+                    assertEquals("not tried at 520 s, past five minutes from the first send: ${s.seen.takeLast(12)}", last, s.count("look 1.0"))
+                }
+                page.cancelAndJoin()
+                assertEquals("taken once, sent again once", 1, s.count("again 1.1"))
             } finally {
                 dir.deleteRecursively()
             }
