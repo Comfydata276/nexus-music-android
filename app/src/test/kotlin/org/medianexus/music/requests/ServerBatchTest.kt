@@ -1624,6 +1624,8 @@ class ServerBatchTest {
         /** The songs a look-up now finds: "k.i". (Each put here after a pass at the time it is found, so that a pass
          *  begun before the clock moved can't find it at a time the phone had already judged.) */
         val finds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        /** Round 2: songs whose failed look-up says MusicBrainz is down ("k.i"): the pass tries no other after it. */
+        val downs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         @Volatile var replying: (k: Int, i: Int, again: Boolean) -> JsonObject? = { _, _, _ -> null }
         /** Round 2: by line, how long after its list's begin a line first needs the phone (the server reaches lines one
          *  by one): till then it is not listed, and its five minutes start then. Read at each begin. */
@@ -1667,7 +1669,7 @@ class ServerBatchTest {
                         val (k, i) = arg.getValue("line").jsonObject.getValue("song").jsonPrimitive.content.substringAfterLast(' ').split('.').map(String::toInt)
                         seen += "look $k.$i"
                         looking(k, i)
-                        if ("$k.$i" in finds) released else failedLook(down = false)
+                        if ("$k.$i" in finds) released else failedLook(down = "$k.$i" in downs)
                     }
                     "batch_resolve" -> {
                         val k = arg.getValue("job").jsonPrimitive.int; val i = arg.getValue("index").jsonPrimitive.int; val j = jobs.getValue(k); val at = now()
@@ -1827,7 +1829,9 @@ class ServerBatchTest {
     /** P109a round 2, must-fix: the phone's extra try of a song past five minutes from first sight must not cost
      *  another song on today's server. The reader's case: three songs; A waits from 0 s, B and C only from 12 s (the
      *  server reached them later), so the server closes A at 300 s and B at 312 s. C is found and taken at 25 s,
-     *  which moves this phone's count for A and B to 25 s. A and B keep failing, A's failure first each pass. A
+     *  which moves this phone's count for A and B to 25 s. A and B keep failing, A's failure first each pass (B's
+     *  failure says MusicBrainz is down, as in an outage: the pass tries nothing after it, so B is always the
+     *  later failure, and a pass begins with A). A
      *  progress read made at 298 s reaches the phone at 304 s, listing both, and both look-ups now work: A's takes
      *  12 s, B's 2 s. B must be taken before A is tried. (On 37479f41 A was tried first: refused at 316 s, which put
      *  B back on its first count, and B was given up: the album lost. On 49da9c41 A was not tried: B taken at 306 s.) */
@@ -1838,6 +1842,7 @@ class ServerBatchTest {
             val s = P109aServer(dir)
             s.restarts = false
             s.startsAfter = mapOf(1 to 12_000L, 2 to 12_000L)   // A = 0, B = 1, C = 2
+            s.downs += "1.1"
             s.ask(1, 3)
             val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
             waitUntil(msg = "A tried") { s.count("look 1.0") >= 2 }
@@ -1845,7 +1850,8 @@ class ServerBatchTest {
             waitUntil(msg = "B and C tried from 12 s") { s.count("look 1.1") >= 2 && s.count("look 1.2") >= 1 }
             s.on.set(25_000L); s.finds += "1.2"
             waitUntil(msg = "C taken at 25 s") { "taken 1.2" in s.seen }
-            s.passes(1, 2)   // (its reply dealt with; A and B failed again, A first)
+            s.passes(1, 2)   // (its reply dealt with; A and B failed again)
+            waitUntil(msg = "a pass that begins with A") { s.seen.takeLast(3).let { it.size == 3 && it[0] == "pass 1" && it[1] == "look 1.0" } }
             // The read made at 298 s reaches the phone at 304 s; from then on both look-ups work, A's slowly.
             val read = AtomicBoolean(); val mark = AtomicInteger()
             s.looking = { _, i -> if ("1.$i" in s.finds) s.on.addAndGet(if (i == 0) 12_000L else 2_000L) }
