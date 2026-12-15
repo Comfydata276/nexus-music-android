@@ -711,21 +711,51 @@ mod tests {
         scope
     }
 
-    #[test]
-    fn p104_a_library_match_waits_for_downloads_before_saying_arrived() {
+    fn library_of(titles: &[&str]) -> nexus_core::requests::Snapshot {
         use nexus_core::requests::{LibraryAlbum, Snapshot};
-        let scope = album_history_and_pending();
-        let library = Snapshot {
-            albums: vec![LibraryAlbum { id: "some".into(), title: "Album 3".into(), artist: "Amber".into(), cover: String::new() }],
+        Snapshot {
+            albums: titles.iter().map(|title| LibraryAlbum { id: format!("in-{title}"), title: (*title).into(), artist: "Amber".into(), cover: String::new() }).collect(),
             ..Snapshot::default()
-        };
+        }
+    }
+
+    fn titles(rows: &Value) -> Vec<String> {
+        rows.as_array().unwrap().iter().map(|row| row[0]["title"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// P107 (core's rule since S19i, as on Windows): an album in the library is "Arrived" from
+    /// the first drawing, whatever Lidarr still lists of it, also while it downloads: one card,
+    /// no row under "Asked for", and nothing of it to take off Lidarr's list from here.
+    #[test]
+    fn p107_an_album_in_the_library_is_arrived_at_once_whatever_lidarr_lists() {
+        let scope = album_history_and_pending();
         let mut preview = Value::Null;
-        let got = waiting(&backend(&scope, 1), &library, |early| preview = early).unwrap();
+        let got = waiting(&backend(&scope, 1), &library_of(&["Album 3"]), |early| preview = early).unwrap();
         TEST_POST.with(|slot| *slot.borrow_mut() = None);
-        assert!(preview["arrived"].as_array().unwrap().is_empty());
-        assert_eq!(preview["pending"][0][0]["title"], "Album 2");
-        assert_eq!(got["pending"][0][0]["title"], "Album 3");
-        assert_eq!(got["pending"][0][1], "Amber • Downloading, 45%");
+        assert_eq!(titles(&preview["arrived"]), ["Album 3"]);
+        assert_eq!(titles(&preview["pending"]), ["Album 2"]);
+        assert_eq!(preview["pending"][0][1], "Amber • Asked");
+        assert_eq!(titles(&got["arrived"]), ["Album 3"]);
+        assert_eq!(titles(&got["pending"]), ["Album 2", "Album 1"]);
+        assert_eq!(got["pending"][0][1], "Amber • Asked");
+        assert_eq!(got["pending"][1][1], "Amber • Downloading, 45%");
+        assert_eq!(got["removable"], json!([]));
+    }
+
+    /// P107: the first drawing goes out whenever there is history, also when all of it has
+    /// arrived: the cards do not wait for Lidarr's answer.
+    #[test]
+    fn p107_the_first_drawing_goes_out_when_all_that_was_asked_for_has_arrived() {
+        let scope = album_history_and_pending();
+        let mut preview = Value::Null;
+        let got = waiting(&backend(&scope, 1), &library_of(&["Album 3", "Album 2"]), |early| preview = early).unwrap();
+        TEST_POST.with(|slot| *slot.borrow_mut() = None);
+        assert!(!preview.is_null(), "no first drawing went out before Lidarr's answer");
+        assert_eq!(titles(&preview["arrived"]), ["Album 3", "Album 2"]);
+        assert_eq!(titles(&preview["pending"]), Vec::<String>::new());
+        assert_eq!(titles(&got["arrived"]), ["Album 3", "Album 2"]);
+        assert_eq!(titles(&got["pending"]), ["Album 1"]);
+        assert_eq!(got["removable"], json!([]));
     }
 
     #[test]
@@ -927,7 +957,7 @@ pub(crate) fn cancel(
 pub(crate) fn asked_history(
     client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library,
 ) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
-    asked_rows(client.asked_history(), library)
+    history_rows(client.asked_history(), library)
 }
 
 /// The same with one try: for a search, whose "requested" marks are not worth waiting for
@@ -935,10 +965,10 @@ pub(crate) fn asked_history(
 pub(crate) fn asked_history_once(
     client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library,
 ) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
-    asked_rows(client.asked_history_once(), library)
+    history_rows(client.asked_history_once(), library)
 }
 
-fn asked_rows(
+fn history_rows(
     rows: Result<Vec<requests::AskedRelease>, RequestError>, library: &dyn nexus_core::requests::Library,
 ) -> Result<Vec<nexus_core::asked::Asked>, RequestError> {
     rows.map(|rows| rows.into_iter().map(|row| {
@@ -954,11 +984,10 @@ pub(crate) fn waiting(
     client: &BackendLidarr<'_>, library: &dyn nexus_core::requests::Library, publish: impl FnOnce(Value),
 ) -> Result<Value, String> {
     let history = asked_history(client, library).map_err(|error| error.to_string())?;
-    // A matching library album can still have tracks on the way. Wait for
-    // Pending before calling it arrived or granting any removal rights.
-    let preview: Vec<_> = history.iter().filter(|row| row.arrived == 0).cloned().collect();
-    if !preview.is_empty() {
-        publish(waiting_view(preview, Vec::new(), String::new())?);
+    // The first drawing: what is in the library has arrived whatever Lidarr's answer will say
+    // (core's rule), so it goes out with the whole history, before Lidarr is read.
+    if !history.is_empty() {
+        publish(waiting_view(history.clone(), Vec::new(), String::new())?);
     }
     let (pending, words) = match client.pending_rows() {
         Ok(rows) => (rows, String::new()),
@@ -970,28 +999,31 @@ pub(crate) fn waiting(
 fn waiting_view(
     history: Vec<nexus_core::asked::Asked>, pending: Vec<requests::PendingView>, words: String,
 ) -> Result<Value, String> {
-    // History is newest first. Enrich a row in its place, then show any other downloads.
-    let order: std::collections::HashMap<_, _> = history.iter().enumerate().map(|(i, row)| (row.album.clone(), i)).collect();
-    let ids: std::collections::HashSet<_> = pending.iter().map(|row| row.album.as_str()).collect();
+    // Core's rule, the same as the Windows app's: an album in the library has arrived, whatever
+    // Lidarr still lists of it, and is not a row. The rows are the history's, newest first, with
+    // Lidarr's words where it has the album, then what Lidarr is getting that was not asked for.
     let mut waiting = nexus_core::requests::Waiting::default();
-    for row in history.into_iter().filter(|row| !ids.contains(row.album.as_str())) {
-        if row.arrived != 0 {
-            let line = row.artist.clone();
-            waiting.arrived.push((row, line));
-        } else {
-            let line = format!("{} • Asked", row.artist);
-            waiting.pending.push((nexus_core::lidarr::Pending {
-                album: row.album, title: row.title, artist: row.artist, ..Default::default()
-            }, line));
+    waiting.arrived = nexus_core::requests::arrived(&history).map(|row| (row.clone(), row.artist.clone())).collect();
+    let rows = nexus_core::requests::asked_rows(&history, &pending);
+    let removable: Vec<_> = rows.iter().filter_map(|row| match row {
+        nexus_core::requests::AskedRow::Coming(row) if row.removable => Some(format!("{}/{}", row.id.get(), row.album.as_str())),
+        _ => None,
+    }).collect();
+    for row in rows {
+        match row {
+            nexus_core::requests::AskedRow::Asked(row) => {
+                let line = format!("{} • Asked", row.artist);
+                waiting.pending.push((nexus_core::lidarr::Pending {
+                    album: row.album, title: row.title, artist: row.artist, ..Default::default()
+                }, line));
+            }
+            nexus_core::requests::AskedRow::Coming(row) => {
+                let progress = row.progress.map_or_else(|| "Being looked for".to_string(), |percent| format!("Downloading, {percent}%"));
+                let line = format!("{} • {progress}", row.artist);
+                waiting.pending.push((row.into(), line));
+            }
         }
     }
-    let removable: Vec<_> = pending.iter().filter(|row| row.removable).map(|row| format!("{}/{}", row.id.get(), row.album.as_str())).collect();
-    for row in pending {
-        let progress = row.progress.map_or_else(|| "Being looked for".to_string(), |percent| format!("Downloading, {percent}%"));
-        let line = format!("{} • {progress}", row.artist);
-        waiting.pending.push((row.into(), line));
-    }
-    waiting.pending.sort_by_key(|(row, _)| order.get(&row.album).copied().unwrap_or(usize::MAX));
     if !waiting.pending.is_empty() {
         waiting.heading = "Asked for".into();
     }
