@@ -83,6 +83,24 @@ scripts/gate --wait <commit>                       # come back to a gate (after 
   (`NEXUS_GATE_MEMORY`). Tests that share a file, a port or a clock with another test class must
   not assume they run alone: each test class runs in one process, but four run at once.
 
+### Reading the gate's warnings
+
+The first line of the gate's output is still the verdict. Any `WARNING UNCAUGHT`
+lines that follow it flag exception headers for investigation. They do not change
+the verdict, exit status or release receipt. The run folder holds the warnings
+in `uncaught.txt` and their locations in `uncaught.tsv`. Use the step, class,
+stream and line number to find the original output in the log or packed XML.
+
+The file `<receipt>.uncaught` next to the receipt holds the counts. Use it only
+when `uncaught.receipt_sha256` equals the SHA-256 of the exact receipt bytes
+(`sha256sum < "$receipt"`). Another run of the same commit can replace the receipt.
+**Missing evidence means unknown, never clean.** The same goes for a stale digest.
+If `uncaught.incomplete` is present, any counts describe partial evidence. For
+example, a long line may have been skipped or interleaved headers may have
+mixed workers and exception types.
+If observation failed, `uncaught.observer_exit` gives the numeric status when
+available. Even a zero exit can accompany output rejected by the supervisor.
+
 ### Tests that wait on the clock
 
 - `LiveDriverSeriesTest` (the account's series and the line's back-off, which are core's own
