@@ -62,6 +62,9 @@ internal suspend fun followAlbum(job: Long, ready: suspend () -> Unit, after: su
 
 /** One set of offers per Nexus session. A row keeps its original endpoint identity so it
  * cannot submit a change after account or access changes. */
+/** How long, at most, the list of what was asked for waits for the phone's first library copy. */
+internal const val LIBRARY_HOLD_MILLIS = 20_000L
+
 class RequestsPages internal constructor(
     private val router: RequestsRouter,
     private val person: String,
@@ -97,6 +100,23 @@ class RequestsPages internal constructor(
     private var shownUnder = 0L
     private val shownPending = HashMap<Long, Pending>()
     @Volatile private var haveLibrary = false
+    private val placedNow = MutableStateFlow(0)
+
+    private var holdEnds = 0L
+
+    /** How many library copies have been given to core (0: none yet): an open Requests page
+     *  reads what was asked for again at each, so what has arrived moves to "Arrived" at once. */
+    val libraryPlaced: StateFlow<Int> = placedNow.asStateFlow()
+
+    /** Waits for the phone's first library copy (true once it is in), so an album that has
+     *  arrived isn't drawn as on its way first and then moved: for [hold] at most, counted
+     *  from the first wait, so a copy that can't be had (no music server) holds the list once. */
+    internal suspend fun libraryIn(hold: Long = LIBRARY_HOLD_MILLIS): Boolean {
+        if (placedNow.value > 0) return true
+        val now = System.nanoTime() / 1_000_000
+        val ends = synchronized(this) { holdEnds.takeIf { it != 0L } ?: (now + hold).also { holdEnds = it } }
+        return kotlinx.coroutines.withTimeoutOrNull((ends - now).coerceAtLeast(0)) { placedNow.first { it > 0 } } != null
+    }
 
     init {
         scope.launch(Dispatchers.IO) {
@@ -105,6 +125,7 @@ class RequestsPages internal constructor(
                 try {
                     Core.placeLibrary(handle, lists)
                     haveLibrary = lists.albums.isNotEmpty() || lists.songs.isNotEmpty()
+                    placedNow.value += 1
                 } catch (failure: org.medianexus.music.core.CoreException) {
                     if (synchronized(this@RequestsPages) { !closed }) throw failure
                 }
@@ -213,6 +234,7 @@ class RequestsPages internal constructor(
             }
         }) { at, place ->
             asked = at
+            libraryIn()
             Core.pageOnTheirWay(at, place) { if (current(at)) history(Found.Got(it, at.connection)) }
         }
     }

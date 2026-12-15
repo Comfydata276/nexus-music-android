@@ -160,6 +160,13 @@ fun RequestsPage() {
     LaunchedEffect(model, liveChanges) {
         if (liveChanges != initialChanges && here.connected) model.again()
     }
+    // A library copy came (the first after a sign-in, or a newer one): read again at once, so
+    // what has arrived moves to "Arrived" now, not at the next half minute (P107b).
+    val placed by pages.libraryPlaced.collectAsStateWithLifecycle()
+    val placedBefore = remember(model) { placed }
+    LaunchedEffect(model, placed) {
+        if (placed != placedBefore && here.connected) model.again()
+    }
     LaunchedEffect(model, here.connected, visible) {
         if (!here.connected || !visible) return@LaunchedEffect
         while (true) {
