@@ -155,8 +155,19 @@ internal class ServerBatch(
      *  late answer was slow, not away. A new visit starts over, and so does a break in the looks longer
      *  than core's; a line first seen already asked for counts as none: it reads "missed", as before. */
     private val unasked = HashMap<Pair<String, Int>, Long>(); private var lookedAt = 0L
-    /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100). */
+    /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100);
+     *  moved to each answer the server takes on the same list while the line is still within its wait
+     *  (P109a, [restartWaits]). */
     private val asked = HashMap<Pair<String, Int>, Long>()
+    /** P109a: a server with S19k restarts the wait of a list's lines still waiting for the app at each answer
+     *  it takes on that list, each line only while it is still within its own wait. This phone's count
+     *  follows, so a song whose look-up failed is tried for as long as the server would take its answer.
+     *  Against a server without that rule this count only ever ends later than the server's: an answer
+     *  after the server's wait is refused and reads as before. */
+    private fun restartWaits(job: String, answered: Int) {
+        val now = clock()
+        for (entry in asked.entries) if (entry.key.first == job && entry.key.second != answered && now > entry.value && now - entry.value < waitMs) entry.setValue(now)
+    }
     private val waitMs by lazy { RequestsWords["batch_wait"].toLong() * 1_000L }
     private val breakMs by lazy { RequestsWords["batch_watch_gap"].toLong() * 1_000L }
     private fun look(): Long = wall().also { if (it - lookedAt !in 0..breakMs) unasked.clear(); lookedAt = it }
@@ -524,6 +535,9 @@ internal class ServerBatch(
         }
         // Taken, or refused because the line had already closed: kept as core says (never sent again).
         retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
+        // Core keeps a refusal as Accepted with the note newly missed or late; anything else was taken (P109a).
+        fun flag(n: JsonElement?, k: String) = ((n as? JsonObject)?.get(k) as? JsonPrimitive)?.booleanOrNull == true
+        if (listOf("missed", "late").none { flag(sent["note"], it) && !flag(note, it) }) restartWaits(job.content, index)
         return down
     }
 
