@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -68,10 +69,11 @@ class ServerBatchTest {
     private fun tempDir(tag: String): File = Files.createTempDirectory("nexus-p96-$tag").toFile()
 
     private suspend fun waitUntil(timeoutMs: Long = 4_000L, msg: String, cond: () -> Boolean) {
-        withTimeout(timeoutMs) {
+        val met = withTimeoutOrNull(timeoutMs) {
             while (!cond()) delay(5)
+            true
         }
-        assertTrue(msg, cond())
+        assertTrue(if (met == null) "$msg (not within $timeoutMs ms)" else msg, met == true && cond())
     }
 
     private fun progressJson(
@@ -1526,6 +1528,76 @@ class ServerBatchTest {
             assertTrue("its note still says that it failed", "\"failed\":true" in p98Notes(dir).readText())
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    /** P109a: a server with S19k restarts the wait of a list's lines still waiting at each answer it takes on
+     *  that list. A song whose look-up keeps failing is then tried for as long as the server would take its
+     *  answer: five minutes after the last answer taken, not five minutes after the phone first saw it. And
+     *  no longer than that. (On 49da9c41 it was given up at 300 s, while the server still waited.) */
+    @Test
+    fun p109aASongThatKeepsFailingIsTriedAsLongAsTheServerWaits() = runBlocking {
+        val dir = tempDir("p109a-restart")
+        try {
+            val on = AtomicLong(); val found = AtomicBoolean()
+            val server = P98bServer(dir, 2, clock = { System.nanoTime() / 1_000_000L + on.get() },
+                lookup = { line, _ -> if (line == 1 && found.get()) released else failedLook(down = false) })
+            val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+            waitUntil(msg = "both tried") { server.looks(0) >= 2 && server.looks(1) >= 2 }
+            // The other song is found and taken at 200 s: the server's wait for this one starts again.
+            on.set(200_000L); found.set(true)
+            waitUntil(msg = "the other is sent") { "send 1" in server.seen }
+            // (Its answer dealt with, at 200 s: the next pass has begun.)
+            server.seen.indexOf("send 1").let { sent -> waitUntil(msg = "a pass after it") { "pass" in server.seen.drop(sent) } }
+            on.set(400_000L)
+            val at = server.looks(0)
+            waitUntil(msg = "still tried at 400 s, within five minutes of the last answer") { server.looks(0) >= at + 3 }
+            on.set(501_000L)
+            val passes = server.seen.count { it == "pass" }
+            waitUntil(msg = "a pass after the wait") { server.seen.count { it == "pass" } >= passes + 1 }
+            val last = server.looks(0)
+            waitUntil(msg = "the list is still read") { server.seen.count { it == "pass" } >= passes + 6 }
+            page.cancelAndJoin()
+            assertEquals("not tried past the server's wait: ${server.seen.takeLast(12)}", last, server.looks(0))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P109a: against a server without S19k, the first answer it refuses as late that this phone still had
+     *  in time puts the phone back on the first-sight count (P100), for every list: a song that keeps failing
+     *  is tried no more once five minutes have passed since the phone first saw it. Against a server with
+     *  S19k, the same answer is taken, and the other song is still tried. */
+    @Test
+    fun p109aAServerWithoutTheRestartPutsThePhoneBackOnItsFirstCount() = runBlocking {
+        for (restarts in listOf(false, true)) {
+            val dir = tempDir("p109a-old-$restarts")
+            try {
+                val on = AtomicLong(); val found1 = AtomicBoolean(); val found0 = AtomicBoolean()
+                val server = P98bServer(dir, 3, clock = { System.nanoTime() / 1_000_000L + on.get() },
+                    lookup = { line, _ -> if ((line == 1 && found1.get()) || (line == 0 && found0.get())) released else failedLook(down = false) },
+                    send = { line, _ -> buildJsonObject {
+                        put("kept", "Accepted")
+                        // Today's server: the answer for line 0 at 400 s is after its own wait.
+                        if (line == 0 && !restarts) put("note", buildJsonObject { put("cut_off", 0); put("missed", false); put("late", true) }) else put("note", JsonNull)
+                    } })
+                val page = launch(Dispatchers.IO) { server.batch.follow(FakeTarget(scope(session = 10))) }
+                waitUntil(msg = "all tried") { (0..2).all { server.looks(it) >= 2 } }
+                on.set(200_000L); found1.set(true)
+                waitUntil(msg = "line 1 sent") { "send 1" in server.seen }
+                server.seen.indexOf("send 1").let { sent -> waitUntil(msg = "a pass after it") { "pass" in server.seen.drop(sent) } }
+                on.set(400_000L); found0.set(true)
+                waitUntil(msg = "line 0 found at 400 s and sent") { "send 0" in server.seen }
+                val passes = server.seen.count { it == "pass" }
+                waitUntil(msg = "a pass after it") { server.seen.count { it == "pass" } >= passes + 1 }
+                val last = server.looks(2)
+                waitUntil(msg = "the list is still read") { server.seen.count { it == "pass" } >= passes + 6 }
+                page.cancelAndJoin()
+                if (restarts) assertTrue("with the restart, line 2 is still tried: ${server.seen.takeLast(12)}", server.looks(2) > last)
+                else assertEquals("without it, line 2 is tried no more: ${server.seen.takeLast(12)}", last, server.looks(2))
+            } finally {
+                dir.deleteRecursively()
+            }
         }
     }
 

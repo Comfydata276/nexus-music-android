@@ -155,18 +155,28 @@ internal class ServerBatch(
      *  late answer was slow, not away. A new visit starts over, and so does a break in the looks longer
      *  than core's; a line first seen already asked for counts as none: it reads "missed", as before. */
     private val unasked = HashMap<Pair<String, Int>, Long>(); private var lookedAt = 0L
-    /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100);
-     *  moved to each answer the server takes on the same list while the line is still within its wait
-     *  (P109a, [restartWaits]). */
+    /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100). */
+    private val firstAsked = HashMap<Pair<String, Int>, Long>()
+    /** Where this phone counts a line's wait from: [firstAsked], moved to each answer the server takes on the
+     *  same list while the line is still within its wait (P109a, [restartWaits]). */
     private val asked = HashMap<Pair<String, Int>, Long>()
+    /** P109a: whether the server restarts its waits ([restartWaits]): `null` not yet known, `true` once it
+     *  took an answer later than its wait without one, `false` once it refused one as late that this phone
+     *  counted as in time. Nothing on the wire says it; for this run of the app only. */
+    private var serverRestarts: Boolean? = null
     /** P109a: a server with S19k restarts the wait of a list's lines still waiting for the app at each answer
      *  it takes on that list, each line only while it is still within its own wait. This phone's count
      *  follows, so a song whose look-up failed is tried for as long as the server would take its answer.
-     *  Against a server without that rule this count only ever ends later than the server's: an answer
-     *  after the server's wait is refused and reads as before. */
+     *  A server without that rule refuses as late an answer this count still had in time: from then on the
+     *  count is from first sight again, as before (P100), for every list ([noRestarts]). */
     private fun restartWaits(job: String, answered: Int) {
+        if (serverRestarts == false) return
         val now = clock()
         for (entry in asked.entries) if (entry.key.first == job && entry.key.second != answered && now > entry.value && now - entry.value < waitMs) entry.setValue(now)
+    }
+    private fun noRestarts() {
+        serverRestarts = false
+        for (entry in asked.entries) firstAsked[entry.key]?.let { entry.setValue(it) }
     }
     private val waitMs by lazy { RequestsWords["batch_wait"].toLong() * 1_000L }
     private val breakMs by lazy { RequestsWords["batch_watch_gap"].toLong() * 1_000L }
@@ -351,7 +361,7 @@ internal class ServerBatch(
                 val entry = list[i]; val at = look()
                 try {
                     val job = ask(target, "batch_begin") { put("request", entry.request); put("singles", entry.singles); put("lines", Json.encodeToJsonElement(entry.lines)) }["job"] as? JsonPrimitive
-                    if (job == null) { beginUnreachable = true; i++ } else { madeProgress = true; entry.lines.indices.forEach { unasked[job.content to it] = at; asked -= job.content to it }; list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
+                    if (job == null) { beginUnreachable = true; i++ } else { madeProgress = true; entry.lines.indices.forEach { unasked[job.content to it] = at; asked -= job.content to it; firstAsked -= job.content to it }; list[i] = entry.copy(job = job, legacy = false); writeList(list); onQueueChanged(); i++ }
                 } catch (e: BatchFailure) {
                     if (e.stopped) { stopped = true; return }
                     else if (e.temporary || e.unconfirmed) { beginUnreachable = true; i++ }
@@ -391,7 +401,7 @@ internal class ServerBatch(
             // A queue read alone can repeat without getting anywhere. Once progress came
             // back, this pass may also have looked up and sent songs before the next refusal.
             madeProgress = true
-            for (row in snapshot.rows) if (row.needsResolution) asked.putIfAbsent(job.content to row.index, clock()) else unasked[job.content to row.index] = at
+            for (row in snapshot.rows) if (row.needsResolution) (job.content to row.index).let { line -> clock().let { now -> firstAsked.putIfAbsent(line, now); asked.putIfAbsent(line, now) } } else unasked[job.content to row.index] = at
             val idx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
             val rows = snapshot.rows.map { row -> Row((list[idx].lines.getOrNull(row.index) ?: throw BatchFailure("The Nexus server answered a different batch.")).song, "${list[idx].lines[row.index].artist} · ${row.detail}") }
             if (!snapshot.working) {
@@ -537,7 +547,15 @@ internal class ServerBatch(
         retaining(sent["kept"] ?: JsonPrimitive("Accepted"), sent["note"])
         // Core keeps a refusal as Accepted with the note newly missed or late; anything else was taken (P109a).
         fun flag(n: JsonElement?, k: String) = ((n as? JsonObject)?.get(k) as? JsonPrimitive)?.booleanOrNull == true
-        if (listOf("missed", "late").none { flag(sent["note"], it) && !flag(note, it) }) restartWaits(job.content, index)
+        val line = job.content to index
+        val sinceFirst = firstAsked[line]?.let { clock() - it }
+        when {
+            listOf("missed", "late").none { flag(sent["note"], it) && !flag(note, it) } -> {
+                if (sinceFirst != null && sinceFirst >= waitMs) serverRestarts = true
+                restartWaits(job.content, index)
+            }
+            flag(sent["note"], "late") && serverRestarts == null && asked[line]?.let { clock() - it < waitMs } == true && sinceFirst?.let { it >= waitMs } == true -> noRestarts()
+        }
         return down
     }
 
