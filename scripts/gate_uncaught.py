@@ -255,7 +255,7 @@ class Warnings:
         self.groups = Counter()
         self.count = self.probes = self.unverified = 0
         self.incomplete = None
-        self.interleaved = self.long_line = False
+        self.interleaved = self.long_line = self.bad_utf8 = False
         self.bytes_left = 128 << 20
         self.files_left = 4096
         locations.write("step\tclass\tsource\tstream\tline\ttype\tworker\n")
@@ -315,7 +315,11 @@ class Warnings:
             self.incomplete = "missing"
             return
         stream = Stream(self, step, "unattributed", step + ".log", "log", probes)
-        for chunk in codecs.iterdecode(self.chunks(log), "utf-8"):
+        for chunk in codecs.iterdecode(self.chunks(log), "utf-8", "surrogateescape"):
+            # Distinguish damaged bytes from a valid, literal U+FFFD in the log.
+            chunk, bad = re.subn(r"[\udc80-\udcff]", "\ufffd", chunk)
+            if bad:
+                self.bad_utf8 = True
             stream.feed(chunk)
         stream.finish()
         if completed:
@@ -339,7 +343,8 @@ class Warnings:
         if omitted > 0:
             out.append(f"  WARNING {omitted} more groups in uncaught.tsv")
             fields.append(f"uncaught.omitted={omitted}")
-        reason = "interleaved" if self.interleaved else "long line" if self.long_line else self.incomplete
+        reason = "utf8" if self.bad_utf8 else self.incomplete
+        reason = "interleaved" if self.interleaved else "long line" if self.long_line else reason
         if reason:
             out.append(f"  WARNING incomplete uncaught evidence  {reason}")
             fields.append(f"uncaught.incomplete={reason}")

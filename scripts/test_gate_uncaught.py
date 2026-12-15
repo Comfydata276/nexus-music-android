@@ -457,6 +457,16 @@ with (scratch / "ready").open("xb") as manifest:
         self.xml("jvm-on", err='Exception in thread "one"Exception in thread "two"')
         self.verdict(incomplete="interleaved")
 
+    def test_bad_utf8_preserves_both_sides_of_the_damage_and_other_steps(self):
+        self.xml("named-off", err=HEAP)
+        log = self.run_dir / "jvm-on.log"
+        log.write_bytes((HEADER + "\n").encode() + b"\xff\xfe\n" + HEADER.encode())
+        self.verdict(f"named-off {SUITE} {OOM} x1", f"jvm-on unattributed {INTERRUPT} x2", incomplete="utf8")
+        rows = [row.split("\t") for row in self.locations.splitlines()[1:]]
+        self.assertEqual([r[4] for r in rows if r[0] == "jvm-on"], ["1", "3"])
+        log.write_text("\ufffd\n" + HEADER)
+        self.verdict(f"named-off {SUITE} {OOM} x1", f"jvm-on unattributed {INTERRUPT} x1")
+
     def test_long_lines_skip_only_the_affected_line_and_keep_positions(self):
         large = "é" * 200000
         exact = HEADER.ljust(65536)
