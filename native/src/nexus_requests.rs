@@ -758,6 +758,29 @@ mod tests {
         assert_eq!(got["removable"], json!([]));
     }
 
+    /// P108 (core's stricter rule since S19j, as on Windows): asked for by "Amber", a
+    /// same-titled album by an artist whose name only holds hers ("Amber Lyre", as "Queen" and
+    /// "Queen Latifah") is not "Arrived"; one by her group ("Amber & The Kites") still is.
+    #[test]
+    fn p108_an_album_by_a_longer_name_is_not_arrived_and_a_groups_album_is() {
+        use nexus_core::requests::{LibraryAlbum, Snapshot};
+        let scope = album_history_and_pending();
+        let library = Snapshot {
+            albums: [("Album 3", "Amber Lyre"), ("Album 2", "Amber & The Kites")].iter()
+                .map(|(title, artist)| LibraryAlbum { id: format!("in-{title}"), title: (*title).into(), artist: (*artist).into(), cover: String::new() })
+                .collect(),
+            ..Snapshot::default()
+        };
+        let mut preview = Value::Null;
+        let got = waiting(&backend(&scope, 1), &library, |early| preview = early).unwrap();
+        TEST_POST.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(titles(&preview["arrived"]), ["Album 2"]);
+        assert_eq!(titles(&preview["pending"]), ["Album 3"]);
+        assert_eq!(titles(&got["arrived"]), ["Album 2"]);
+        assert_eq!(titles(&got["pending"])[0], "Album 3");
+        assert!(!titles(&got["pending"]).contains(&"Album 2".to_string()));
+    }
+
     #[test]
     fn p103_the_latest_request_keeps_its_place_when_download_details_arrive() {
         let scope = album_history_and_pending();
