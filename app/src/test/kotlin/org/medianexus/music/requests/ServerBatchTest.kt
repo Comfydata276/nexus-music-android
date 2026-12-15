@@ -1625,13 +1625,21 @@ class ServerBatchTest {
          *  begun before the clock moved can't find it at a time the phone had already judged.) */
         val finds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         @Volatile var replying: (k: Int, i: Int, again: Boolean) -> JsonObject? = { _, _, _ -> null }
+        /** Round 2: by line, how long after its list's begin a line first needs the phone (the server reaches lines one
+         *  by one): till then it is not listed, and its five minutes start then. Read at each begin. */
+        @Volatile var startsAfter: Map<Int, Long> = emptyMap()
+        /** Round 2: called as a progress read is answered, its rows already made (a read that reaches the phone late). */
+        @Volatile var reading: (k: Int) -> Unit = {}
+        /** Round 2: called as a look-up is answered (a slow look-up). */
+        @Volatile var looking: (k: Int, i: Int) -> Unit = { _, _ -> }
         /** Lines listed as asked for though taken (a progress read behind the server): "k.i". */
         val relisted: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         val seen = CopyOnWriteArrayList<String>()
         inner class Job(val songs: Int, start: Long) {
-            val until = LongArray(songs) { start + 300_000L }
+            val from = LongArray(songs) { start + (startsAfter[it] ?: 0L) }
+            val until = LongArray(songs) { from[it] + 300_000L }
             val taken = HashSet<Int>(); val refused = HashSet<Int>()
-            fun listed(k: Int, i: Int) = "$k.$i" in relisted || (i !in taken && i !in refused && now() < until[i] + staleMs)
+            fun listed(k: Int, i: Int) = "$k.$i" in relisted || (i !in taken && i !in refused && now() >= from[i] && now() < until[i] + staleMs)
         }
         val jobs = java.util.concurrent.ConcurrentHashMap<Int, Job>()
         val target = FakeTarget(scope(session = 10))
@@ -1645,16 +1653,20 @@ class ServerBatchTest {
             synchronized(this) {
                 when (step) {
                     "batch_begin" -> { val k = jobs.size + 1; jobs[k] = Job(arg.getValue("lines").let { (it as kotlinx.serialization.json.JsonArray).size }, now()); buildJsonObject { put("job", k) } }
-                    "batch_queue" -> queueJson(jobs.filter { (k, j) -> (0 until j.songs).any { j.listed(k, it) } }.keys.associate { it.toLong() to "parked" })
+                    "batch_queue" -> queueJson(jobs.filter { (k, j) -> (0 until j.songs).any { j.listed(k, it) || now() < j.from[it] } }.keys.associate { it.toLong() to "parked" })
                     "batch_progress" -> {
                         val k = arg.getValue("job").jsonPrimitive.int; val j = jobs.getValue(k); seen += "pass $k"
                         val rows = (0 until j.songs).map { Triple(it, if (it in j.taken) "On the list" else "Finding the song's release", j.listed(k, it)) }
-                        if (rows.none { it.third }) seen += "end $k"
-                        progressJson(rows.any { it.third }, rows = rows)
+                        // (Working while any line is listed or still to be reached.)
+                        val working = rows.any { it.third } || (0 until j.songs).any { now() < j.from[it] }
+                        if (!working) seen += "end $k"
+                        reading(k)
+                        progressJson(working, rows = rows)
                     }
                     "batch_lookup" -> {
                         val (k, i) = arg.getValue("line").jsonObject.getValue("song").jsonPrimitive.content.substringAfterLast(' ').split('.').map(String::toInt)
                         seen += "look $k.$i"
+                        looking(k, i)
                         if ("$k.$i" in finds) released else failedLook(down = false)
                     }
                     "batch_resolve" -> {
@@ -1806,6 +1818,43 @@ class ServerBatchTest {
             s.on.set(301_000L); s.passes(1, 1); s.finds += "1.0"
             waitUntil(msg = "line 0 found at 301 s, sent, refused") { "refused 1.0" in s.seen }
             waitUntil(msg = "kept as late") { runCatching { "\"late\":true" in p98Notes(dir).readText() }.getOrDefault(false) }
+            page.cancelAndJoin()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** P109a round 2, must-fix: the phone's extra try of a song past five minutes from first sight must not cost
+     *  another song on today's server. The reader's case: three songs; A waits from 0 s, B and C only from 12 s (the
+     *  server reached them later), so the server closes A at 300 s and B at 312 s. C is found and taken at 25 s,
+     *  which moves this phone's count for A and B to 25 s. A and B keep failing, A's failure first each pass. A
+     *  progress read made at 298 s reaches the phone at 304 s, listing both, and both look-ups now work: A's takes
+     *  12 s, B's 2 s. B must be taken before A is tried. (On 37479f41 A was tried first: refused at 316 s, which put
+     *  B back on its first count, and B was given up: the album lost. On 49da9c41 A was not tried: B taken at 306 s.) */
+    @Test
+    fun p109aRound2AnExtraTryNeverHoldsUpASongTriedAsBefore() = runBlocking {
+        val dir = tempDir("p109a-round2-order")
+        try {
+            val s = P109aServer(dir)
+            s.restarts = false
+            s.startsAfter = mapOf(1 to 12_000L, 2 to 12_000L)   // A = 0, B = 1, C = 2
+            s.ask(1, 3)
+            val page = launch(Dispatchers.IO) { s.batch.follow(s.target) }
+            waitUntil(msg = "A tried") { s.count("look 1.0") >= 2 }
+            s.on.set(12_000L)
+            waitUntil(msg = "B and C tried from 12 s") { s.count("look 1.1") >= 2 && s.count("look 1.2") >= 1 }
+            s.on.set(25_000L); s.finds += "1.2"
+            waitUntil(msg = "C taken at 25 s") { "taken 1.2" in s.seen }
+            s.passes(1, 2)   // (its reply dealt with; A and B failed again, A first)
+            // The read made at 298 s reaches the phone at 304 s; from then on both look-ups work, A's slowly.
+            val read = AtomicBoolean(); val mark = AtomicInteger()
+            s.looking = { _, i -> if ("1.$i" in s.finds) s.on.addAndGet(if (i == 0) 12_000L else 2_000L) }
+            s.reading = { _ -> if (s.on.get() >= 298_000L && read.compareAndSet(false, true)) { mark.set(s.seen.size); s.on.set(304_000L); s.finds += listOf("1.0", "1.1") } }
+            s.on.set(298_000L)
+            waitUntil(msg = "the late read") { read.get() }
+            waitUntil(msg = "B taken: ${s.seen.takeLast(12)}") { "taken 1.1" in s.seen }
+            val after = s.seen.drop(mark.get())   // (from that read on)
+            assertTrue("B taken before A is tried: $after", after.indexOf("taken 1.1") >= 0 && after.indexOf("taken 1.1") < after.indexOf("look 1.0").let { if (it < 0) Int.MAX_VALUE else it })
             page.cancelAndJoin()
         } finally {
             dir.deleteRecursively()

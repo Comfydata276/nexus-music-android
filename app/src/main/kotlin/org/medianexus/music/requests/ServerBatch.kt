@@ -432,14 +432,25 @@ internal class ServerBatch(
             // that failed goes behind the others, longest ago first, so one song MusicBrainz always fails on
             // can't hold up the rest.
             var down = false
-            for (row in snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 }) {
+            val rows = ArrayDeque(snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 })
+            val putOff = HashSet<Int>()
+            while (true) {
+                val row = rows.removeFirstOrNull() ?: break
                 if (!down) drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
-                // Failed, and its wait as this phone counts it is over ([asked]: from when the phone first saw it asked for,
-                // P100, moved by answers sent on the same list while it was still waiting, P109a): the server would take no
-                // answer, so it is not looked up again.
                 val line = job.content to row.index
-                if (line in failedAt && list[curIdx].resolutions[row.index] == null && asked[line]?.let { clock() - it >= waitMs } == true) continue
+                if (line in failedAt && list[curIdx].resolutions[row.index] == null) {
+                    val now = clock()
+                    // Failed, and its wait as this phone counts it is over ([asked]: from when the phone first saw it asked
+                    // for, P100, moved by answers sent on the same list while it was still waiting, P109a): this phone gives
+                    // it up and does not look it up again. (Only the phone's own count: the server may still take an answer.)
+                    if (asked[line]?.let { now - it >= waitMs } == true) continue
+                    // P109a round 2: past five minutes from first sight but within its moved count, a failed song's look-up
+                    // is one the phone made no more before P109a, and today's server may already have closed it. It goes to
+                    // the end of this pass, once, and is judged again there: so it never holds up a song tried as before,
+                    // whose own five minutes may be running out. (Decided here, at the row: a pass can cross that time.)
+                    if (firstAsked[line]?.let { now - it >= waitMs } == true && putOff.add(row.index)) { rows.addLast(row); continue }
+                }
                 try {
                     down = resolve(target, list[curIdx], job, row.index, down) { updated ->
                         list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { list[it] = updated; writeList(list, clears = row.index !in updated.resolutions) }
