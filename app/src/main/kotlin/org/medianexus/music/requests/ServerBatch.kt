@@ -160,9 +160,10 @@ internal class ServerBatch(
     /** Where this phone counts a line's wait from: [firstAsked], moved to each answer the server takes on the
      *  same list while the line is still within its wait (P109a, [restartWaits]). */
     private val asked = HashMap<Pair<String, Int>, Long>()
-    /** P109a: whether the server restarts its waits ([restartWaits]): `null` not yet known, `true` once it
-     *  took an answer later than its wait without one, `false` once it refused one as late that this phone
-     *  counted as in time. Nothing on the wire says it; for this run of the app only. */
+    /** P109a: whether the server restarts its waits ([restartWaits]): `null` not yet known, `true` since it
+     *  last took an answer later than its wait without one, `false` since it last refused one as late that
+     *  this phone counted as in time. The last of these goes, so a server updated or put back while the app
+     *  runs is followed either way. Nothing on the wire says it; for this run of the app only. */
     private var serverRestarts: Boolean? = null
     /** P109a: a server with S19k restarts the wait of a list's lines still waiting for the app at each answer
      *  it takes on that list, each line only while it is still within its own wait. This phone's count
@@ -554,7 +555,7 @@ internal class ServerBatch(
                 if (sinceFirst != null && sinceFirst >= waitMs) serverRestarts = true
                 restartWaits(job.content, index)
             }
-            flag(sent["note"], "late") && serverRestarts == null && asked[line]?.let { clock() - it < waitMs } == true && sinceFirst?.let { it >= waitMs } == true -> noRestarts()
+            flag(sent["note"], "late") && asked[line]?.let { clock() - it < waitMs } == true && sinceFirst?.let { it >= waitMs } == true -> noRestarts()
         }
         return down
     }
