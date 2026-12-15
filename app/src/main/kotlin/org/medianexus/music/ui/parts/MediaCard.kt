@@ -6,6 +6,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,6 +27,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.medianexus.music.R
@@ -41,6 +46,9 @@ data class CardData(
     val cover: String = "",
     /** `cover` is a web address, not the music server's (something not in the library). */
     val web: Boolean = false,
+    /** A word the line under the name ends with that is never the part cut ("Requested",
+     *  "Asking…"): `subtitle` gives way for it, or it takes a line of its own (see [CardLine]). */
+    val mark: String = "",
 )
 
 /** What a long press on a card opens (its menu: Play, Play next, Add to queue, …), given by the
@@ -132,8 +140,50 @@ fun MediaCard(
         }
         Spacer(Modifier.height(6.dp))
         BasicText(card.title, style = Theme.type.cardTitle.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (card.subtitle.isNotEmpty()) {
-            BasicText(card.subtitle, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        CardLine(card.subtitle, card.mark, Theme.type.rowDetail.copy(color = colors.muted))
+    }
+}
+
+/**
+ * The line under a card's name: [lead] (who it's by), cut with "…" if it must be, then [mark], a
+ * word that is never cut. The mark sits after the lead ("Ruby Vane • Requested") while there is
+ * room beside it for the first few letters of the lead; otherwise it goes on a line of its own
+ * under the lead. (So at a narrow tile or the largest type it is the name that gives way, and the
+ * word that says what is happening to the album is read whole.)
+ */
+@Composable
+fun CardLine(lead: String, mark: String, style: TextStyle, modifier: Modifier = Modifier) {
+    if (mark.isEmpty()) {
+        if (lead.isNotEmpty()) BasicText(lead, modifier, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        return
+    }
+    if (lead.isEmpty()) {
+        BasicText(mark, modifier, style = style)
+        return
+    }
+    val tail = " • $mark"
+    BoxWithConstraints(modifier) {
+        val measurer = rememberTextMeasurer()
+        val room = constraints.maxWidth
+        val beside = !constraints.hasBoundedWidth || remember(lead, tail, style, room, measurer) {
+            fun width(text: String) = measurer.measure(text, style, softWrap = false, maxLines = 1).size.width
+            // Room for the whole lead, or for its first few letters and "…".
+            val least = if (lead.length <= LEAST_LEAD) width(lead) else minOf(width(lead), width(lead.take(LEAST_LEAD) + "…"))
+            width(tail) + least <= room
+        }
+        if (beside) {
+            Row {
+                BasicText(lead, Modifier.weight(1f, fill = false), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                BasicText(tail, style = style, maxLines = 1, softWrap = false)
+            }
+        } else {
+            Column {
+                BasicText(lead, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                BasicText(mark, style = style)
+            }
         }
     }
 }
+
+/** How many letters of the name must show beside the mark before it goes on a line of its own. */
+private const val LEAST_LEAD = 4

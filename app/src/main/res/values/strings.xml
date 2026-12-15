@@ -796,7 +796,7 @@
     <string name="add_artist">Add artist</string>
     <string name="not_in_your_library">Not in your library</string>
     <!-- An album card beyond the library: its artist, then that it has been asked for. -->
-    <string name="by_requested">%1$s • Requested</string>
+    <string name="requested">Requested</string>
     <!-- What a song beyond the library is on: an EP, by its name. -->
     <string name="offer_on_ep">%1$s (EP)</string>
     <string name="request_named">Request “%1$s”</string>

@@ -50,6 +50,7 @@ import org.medianexus.music.core.Outside
 import org.medianexus.music.core.SongOffer
 import org.medianexus.music.ui.parts.CardData
 import org.medianexus.music.ui.parts.CardKind
+import org.medianexus.music.ui.parts.CardLine
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.IconButton
@@ -203,7 +204,7 @@ private fun OutsideShelf(
 ) {
     val colors = Theme.colors
     val large = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.3f
-    val height = if (large) 80.dp else 56.dp
+    val height = shelfHeight(large)
     Column {
         SectionTitle(stringResource(title))
         if (cards.isEmpty()) {
@@ -238,22 +239,43 @@ private fun OutsideShelf(
         LazyRow(state = state, userScrollEnabled = LocalContentInteractive.current.value,
             contentPadding = PaddingValues(horizontal = Theme.dimens.pagePad),
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(cards, key = { it.id }) { card ->
-                val artist = card.kind == CardKind.ARTIST
-                Row(Modifier.width(if (large) 272.dp else 202.dp).height(height)
-                    .whenContentInteractive { clickable { onOpen(card) } },
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Cover(if (pictures) card.cover else "", Modifier.size(44.dp), if (artist) CoverShape.ROUND else CoverShape.ROW,
-                        if (artist) R.drawable.ic_user_round else R.drawable.ic_disc_3, web = true)
-                    Column(Modifier.weight(1f)) {
-                        BasicText(card.title, style = Theme.type.cardTitle.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        BasicText(card.subtitle, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    if (!artist) Box(Modifier.size(48.dp)) { action(card) }
-                }
-            }
+            items(cards, key = { it.id }) { card -> OutsideShelfCard(card, large, pictures, onOpen, action) }
         }
     }
+}
+
+/** One card of a shelf beyond the library: a small cover, the name, the line under it, and for an
+ *  album the button that asks for it. */
+@Composable
+internal fun OutsideShelfCard(card: CardData, large: Boolean, pictures: Boolean, onOpen: (CardData) -> Unit, action: @Composable (CardData) -> Unit) {
+    val colors = Theme.colors
+    val artist = card.kind == CardKind.ARTIST
+    Row(Modifier.width(if (large) 272.dp else 202.dp).height(shelfHeight(large))
+        .whenContentInteractive { clickable { onOpen(card) } },
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Cover(if (pictures) card.cover else "", Modifier.size(44.dp), if (artist) CoverShape.ROUND else CoverShape.ROW,
+            if (artist) R.drawable.ic_user_round else R.drawable.ic_disc_3, web = true)
+        Column(Modifier.weight(1f)) {
+            BasicText(card.title, style = Theme.type.cardTitle.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            CardLine(card.subtitle, card.mark, Theme.type.rowDetail.copy(color = colors.muted))
+        }
+        if (!artist) Box(Modifier.size(48.dp)) { action(card) }
+    }
+}
+
+/** A shelf's height: room for a name and two lines under it (the second when a word that is never
+ *  cut, "Requested", takes a line of its own), and never less than it was. */
+@Composable
+private fun shelfHeight(large: Boolean): androidx.compose.ui.unit.Dp {
+    val type = Theme.type
+    // (Measured as the text is laid out, so the rounding of each line is counted.)
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val lines = remember(type, density, measurer) {
+        fun line(style: androidx.compose.ui.text.TextStyle) = measurer.measure("Ág", style, maxLines = 1).size.height
+        with(density) { (line(type.cardTitle) + 2 * line(type.rowDetail)).toDp() }
+    }
+    return maxOf(if (large) 80.dp else 56.dp, lines + 4.dp)
 }
 
 /** A kind in full under its chip: a few cards to a line, each line an item of its own. */
@@ -371,12 +393,18 @@ internal fun ArtistOffer.card(res: Resources) = CardData(CardKind.ARTIST, id, na
 internal fun Offer.card(res: Resources, sending: Boolean = false) = CardData(
     CardKind.ALBUM, album, title,
     when {
-        sending -> res.getString(R.string.requests_asking)
-        requested -> res.getString(R.string.by_requested, artist)
+        sending -> ""
+        requested -> artist
         year.isEmpty() -> artist
         else -> "$artist • $year"
     },
     cover, web = true,
+    // (Never the part cut: the artist gives way for it, or it takes a line of its own.)
+    mark = when {
+        sending -> res.getString(R.string.requests_asking)
+        requested -> res.getString(R.string.requested)
+        else -> ""
+    },
 )
 
 internal fun Ui.openOutsideArtist(card: CardData) = open(Route.OutsideArtist(card.id, card.title, card.cover))
