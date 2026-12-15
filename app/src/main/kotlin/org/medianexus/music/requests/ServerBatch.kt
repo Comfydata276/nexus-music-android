@@ -432,10 +432,10 @@ internal class ServerBatch(
             // that failed goes behind the others, longest ago first, so one song MusicBrainz always fails on
             // can't hold up the rest.
             var down = false
-            val rows = ArrayDeque(snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 })
+            val toDo = ArrayDeque(snapshot.rows.filter(Progress::needsResolution).sortedBy { failedAt[job.content to it.index] ?: 0 })
             val putOff = HashSet<Int>()
             while (true) {
-                val row = rows.removeFirstOrNull() ?: break
+                val row = toDo.removeFirstOrNull() ?: break
                 if (!down) drainInbox(list); if (stopped || !target.active()) { stopped = true; return }
                 val curIdx = list.indexOfFirst { it.job == job }.takeIf { it >= 0 } ?: return
                 val line = job.content to row.index
@@ -449,7 +449,7 @@ internal class ServerBatch(
                     // is one the phone made no more before P109a, and today's server may already have closed it. It goes to
                     // the end of this pass, once, and is judged again there: so it never holds up a song tried as before,
                     // whose own five minutes may be running out. (Decided here, at the row: a pass can cross that time.)
-                    if (firstAsked[line]?.let { now - it >= waitMs } == true && putOff.add(row.index)) { rows.addLast(row); continue }
+                    if (firstAsked[line]?.let { now - it >= waitMs } == true && putOff.add(row.index)) { toDo.addLast(row); continue }
                 }
                 try {
                     down = resolve(target, list[curIdx], job, row.index, down) { updated ->
