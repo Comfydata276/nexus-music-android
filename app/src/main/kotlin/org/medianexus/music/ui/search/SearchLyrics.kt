@@ -109,7 +109,8 @@ internal fun rememberLyricRows(
             box.text.toString().trim() == answer.query) hits = heard
     }
     val found = hits ?: return null
-    var rows by remember(found, ordinary) { mutableStateOf<LyricRows?>(null) }
+    // A like can reorder titles. Keep this answer drawn until its new order can replace it.
+    var rows by remember(found) { mutableStateOf<LyricRows?>(null) }
     LaunchedEffect(found, ordinary, gestures) {
         val merged = optional { found.rows(ordinary) } ?: return@LaunchedEffect
         fun idle() = gestures.idle() && ui.menu == null && ui.sheet == null

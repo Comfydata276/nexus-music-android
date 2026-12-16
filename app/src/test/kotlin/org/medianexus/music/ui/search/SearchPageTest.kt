@@ -949,6 +949,39 @@ class SearchPageTest {
         }
     }
 
+    @Test
+    fun aLikeThatChangesTitleOrderKeepsLyricsAndRowsUntilRelease() = withAccount { account ->
+        val first = Song(id = "one", title = "Saffron bells A")
+        val second = Song(id = "two", title = "Saffron bells B")
+        val match = Song(id = "chime", title = "West wind")
+        val songs = listOf(first, second, match)
+        val index = org.medianexus.music.library.ListIndex(songs, emptyList(), emptyList())
+        val search = Search { query, limits -> checkNotNull(index.find(query, limits, account.likes::isLiked)) }
+        val calls = CopyOnWriteArrayList<String>()
+        val source = LyricSearch(lyricCopy(songs), lyricScope, { true }, { 0L }) { request, _ ->
+            calls += request.path
+            org.medianexus.music.nexus.FeatureResult.Checked(200, """{"hits":[{"id":"one"},{"id":"chime"}]}""")
+        }
+        screen(networkSearch = search, account = account, withDownloadMarks = true, lyrics = source) { w ->
+            w.find(match.title)
+            val before = checkNotNull(w.model.state.value.results)
+            assertEquals(first.id, before.found.songs.first().id)
+            val row = w.node(second.title).boundsInRoot
+            val press = w.down(row.center)
+            account.likes.toggle(second)
+            w.awaitReplacement(before)
+            assertEquals(second.id, w.model.state.value.results?.found?.songs?.first()?.id)
+            assertTrue("the lyric-only song stays visible", w.visible(match.title))
+            assertTrue(w.visible("Lyrics match"))
+            assertEquals(row, w.node(second.title).boundsInRoot)
+            w.up(press, row.center)
+            w.until("the liked song moves up after release") { w.node(second.title).boundsInRoot.top < row.top }
+            assertTrue(w.visible(match.title))
+            assertTrue(w.visible("Lyrics match"))
+            assertEquals(1, calls.size)
+        }
+    }
+
     private fun screen(
         song: Song? = oldSong,
         outside: Boolean = false,
