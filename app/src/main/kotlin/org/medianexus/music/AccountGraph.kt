@@ -85,6 +85,8 @@ class AccountWiring(
     val onPlaylistSettled: (String?) -> Unit = {},
     /** P85: current playing playlist route key ("playlist:<id>"), if any. */
     val playingPlaylist: () -> String? = { null },
+    /** Passing toast for the signed-in account (thread-safe). */
+    val say: (String) -> Unit = {},
 ) {
     internal var sharing: SharingWiring? = null
 }
@@ -439,6 +441,8 @@ class AccountGraph(
 
     private val requestsPagesDelegate = lazy {
         val router = wiring?.requests ?: return@lazy null
+        val underWay = org.medianexus.music.ui.requests.UnderWay.of(this)
+        val changes = org.medianexus.music.ui.requests.AskedChanges.of(this)
         org.medianexus.music.requests.RequestsPages(
             router, account.nexusPerson, org.medianexus.music.core.CoreHttp.originOf(account.server), scope, account.dirs.data,
             library = copy.state.filterNotNull().filter { it.complete }.map { snapshot ->
@@ -456,7 +460,10 @@ class AccountGraph(
             },
             similar = api::similarOutside,
             note = wiring.note,
-            underWayGoing = org.medianexus.music.ui.requests.UnderWay.of(this).going,
+            underWayGoing = underWay.going,
+            ownAlbumsNow = { under -> underWay.sending.value.values.filter { it.connection == under }.mapTo(hashSetOf()) { it.album } },
+            onAlbumRequested = { album, under -> changes.requested(album, under) },
+            onAlbumSaid = wiring.say,
         )
     }
 

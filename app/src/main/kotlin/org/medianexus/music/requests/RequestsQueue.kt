@@ -15,6 +15,17 @@ internal const val QUEUE_ELSEWHERE_MILLIS = 10_000L
 
 internal data class QueueRow(val job: Long, val title: String, val detail: String)
 
+internal data class LiveAlbum(val job: Long, val release: String, val title: String, val artist: String)
+
+internal sealed interface FinishedAlbum {
+    val job: Long
+    val release: String
+    val title: String
+
+    data class Requested(override val job: Long, override val release: String, override val title: String) : FinishedAlbum
+    data class Failed(override val job: Long, override val release: String, override val title: String, val words: String) : FinishedAlbum
+}
+
 internal data class QueueView(
     val scope: AppScope? = null,
     val inProgress: List<QueueRow> = emptyList(),
@@ -24,15 +35,25 @@ internal data class QueueView(
     val items: JsonElement? = null,
     val connection: Long? = null,
 ) {
-    fun liveAlbums(under: Long): Set<String> {
-        if (connection != null && connection != under || inProgress.isEmpty()) return emptySet()
+    internal fun liveAlbumRows(under: Long? = null): List<LiveAlbum> {
+        if (under != null && connection != null && connection != under || inProgress.isEmpty()) return emptyList()
         val live = inProgress.mapTo(hashSetOf()) { it.job }
-        return (items as? JsonArray).orEmpty().mapNotNullTo(hashSetOf()) { item ->
-            val row = item as? JsonObject ?: return@mapNotNullTo null
-            if ((row["kind"] as? JsonPrimitive)?.content == "album" && (row["job"] as? JsonPrimitive)?.longOrNull in live)
-                (row["release"] as? JsonPrimitive)?.content else null
+        return (items as? JsonArray).orEmpty().mapNotNull { item ->
+            val row = item as? JsonObject ?: return@mapNotNull null
+            if ((row["kind"] as? JsonPrimitive)?.contentOrNull != "album") return@mapNotNull null
+            val job = (row["job"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
+            if (job !in live) return@mapNotNull null
+            val release = (row["release"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            LiveAlbum(
+                job = job,
+                release = release,
+                title = (row["title"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                artist = (row["artist"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+            )
         }
     }
+
+    fun liveAlbums(under: Long): Set<String> = liveAlbumRows(under).mapTo(hashSetOf()) { it.release }
 
     val hasLive: Boolean get() = inProgress.isNotEmpty()
     val hasError: Boolean get() = error != null
@@ -63,15 +84,22 @@ internal sealed interface QueueReply {
     data object Stopped : QueueReply
 }
 
-internal data class QueueApplied(val view: QueueView, val liveChanged: Boolean = false, val recovered: Boolean = false)
+internal data class QueueApplied(
+    val view: QueueView,
+    val liveChanged: Boolean = false,
+    val recovered: Boolean = false,
+    val finishedAlbums: List<FinishedAlbum> = emptyList(),
+)
 
 internal interface QueueTarget {
     val scope: AppScope
+    val connection: Long? get() = null
     fun active(): Boolean
 }
 
 internal class EndpointQueueTarget(val endpoint: FeatureEndpoint) : QueueTarget {
     override val scope: AppScope get() = endpoint.scope
+    override val connection: Long get() = endpoint.identity
     override fun active(): Boolean = endpoint.active()
 }
 
@@ -99,7 +127,20 @@ internal fun applyQueueReply(
         is QueueReply.Failed -> QueueApplied(base.copy(scope = desired, error = reply.words))
         is QueueReply.Got -> {
             val next = QueueView(desired, reply.inProgress, reply.failed, reply.sidebar, error = null, items = reply.items)
-            QueueApplied(next, liveChanged = base.inProgress != next.inProgress, recovered = base.error != null)
+            val stillLive = next.inProgress.mapTo(hashSetOf()) { it.job }
+            val failedByJob = next.failed.associateBy { it.job }
+            val finished = base.liveAlbumRows().mapNotNull { album ->
+                if (album.job in stillLive) return@mapNotNull null
+                val failed = failedByJob[album.job]
+                if (failed != null) {
+                    val prefix = "${album.artist} · "
+                    val why = if (album.artist.isNotEmpty() && failed.detail.startsWith(prefix)) failed.detail.removePrefix(prefix) else failed.detail
+                    FinishedAlbum.Failed(album.job, album.release, album.title, why)
+                } else {
+                    FinishedAlbum.Requested(album.job, album.release, album.title)
+                }
+            }
+            QueueApplied(next, liveChanged = base.inProgress != next.inProgress, recovered = base.error != null, finishedAlbums = finished)
         }
     }
 }
@@ -134,6 +175,8 @@ internal class RequestsQueue(
     private val ownWork: Flow<Boolean>,
     private val read: suspend (QueueTarget) -> QueueReply,
     private val onRecovered: () -> Unit = {},
+    private val ownAlbumsNow: (Long) -> Set<String> = { emptySet() },
+    private val onAlbumsFinished: (Long, List<FinishedAlbum>) -> Unit = { _, _ -> },
 ) {
     private val shown = MutableStateFlow(QueueView())
     val state: StateFlow<QueueView> = shown.asStateFlow()
@@ -175,6 +218,7 @@ internal class RequestsQueue(
                 var seenRefresh = manualRefresh.value
                 var refusedLocally = false
                 var readNow = true
+                val ownJobs = HashSet<Long>()
                 while (true) {
                     if (readNow) {
                         val target = liveTarget.value ?: return@collectLatest
@@ -182,15 +226,29 @@ internal class RequestsQueue(
                         seenRefresh = manualRefresh.value
                         onPage = requestsPage.value
                         refusedLocally = false
+                        val ownBefore = target.connection?.let(ownAlbumsNow).orEmpty()
                         val reply = try { read(target) }
                             catch (_: org.medianexus.music.core.CoreHttp.Busy) { refusedLocally = true; QueueReply.Stopped }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (_: Exception) { QueueReply.Failed(RequestsWords["unavailable"]) }
                         val desired = currentScope.value?.takeIf { it.person == person }
+                        val previousConnection = shown.value.connection
                         val applied = applyQueueReply(shown.value, person, desired, target.scope, reply)
-                        shown.value = if (reply is QueueReply.Got && target is EndpointQueueTarget && applied.view.scope != null)
-                            applied.view.copy(connection = target.endpoint.identity) else applied.view
+                        val nextConnection = if (reply is QueueReply.Got && applied.view.scope != null) target.connection else null
+                        shown.value = if (nextConnection != null) applied.view.copy(connection = nextConnection) else applied.view
                         if (applied.liveChanged) changes.update { it + 1 }
+                        if (reply is QueueReply.Got && nextConnection != null) {
+                            val own = ownBefore + ownAlbumsNow(nextConnection)
+                            val stillLive = applied.view.inProgress.mapTo(hashSetOf()) { it.job }
+                            for (album in applied.view.liveAlbumRows(nextConnection)) {
+                                if (album.release in own) ownJobs += album.job
+                            }
+                            if (applied.finishedAlbums.isNotEmpty() && (previousConnection == null || previousConnection == nextConnection)) {
+                                val external = applied.finishedAlbums.filterNot { it.job in ownJobs || it.release in own }
+                                if (external.isNotEmpty()) onAlbumsFinished(nextConnection, external)
+                            }
+                            ownJobs.retainAll(stillLive)
+                        }
                         if (applied.recovered) onRecovered()
                         if (desired == null || !desired.sameSession(target.scope)) return@collectLatest
                     }

@@ -74,6 +74,7 @@ fun requestsKept(): Boolean {
  * screen is alive then (a recreated activity included).
  */
 class AskedChanges {
+    private val lock = Any()
     private val count = MutableStateFlow(0)
 
     /** How many times; what a page watches. */
@@ -82,21 +83,34 @@ class AskedChanges {
     /** The last look beyond the library under a search that finished, and the connection it
      *  was made under: shown again, not asked again, when the search comes back with the
      *  same words. In memory only. */
-    @Volatile var outsideKept: Pair<Any, OutsideSearch.State>? = null
+    private var kept: Pair<Any, OutsideSearch.State>? = null
+    var outsideKept: Pair<Any, OutsideSearch.State>?
+        get() = synchronized(lock) { kept }
+        set(value) { synchronized(lock) { kept = value } }
 
     // Bound only while the page is in composition. A confirmed album can
     // update its own marks without repeating the search.
-    internal val searches = mutableSetOf<OutsideSearch>()
+    private val searches = mutableSetOf<OutsideSearch>()
+
+    internal fun addSearch(search: OutsideSearch) = synchronized(lock) { searches.add(search) }
+
+    internal fun removeSearch(search: OutsideSearch) = synchronized(lock) { searches.remove(search) }
 
     internal fun requested(album: String, connection: Long) {
-        searches.forEach { it.requested(album, connection) }
-        outsideKept = outsideKept?.let { (key, state) -> key to state.requested(album, connection) }
+        val active = synchronized(lock) {
+            kept = kept?.let { (key, state) -> key to state.requested(album, connection) }
+            searches.toList()
+        }
+        active.forEach { it.requested(album, connection) }
         count.update { it + 1 }
     }
 
     fun changed() {
-        outsideKept = null
-        searches.forEach { it.again() }
+        val active = synchronized(lock) {
+            kept = null
+            searches.toList()
+        }
+        active.forEach { it.again() }
         count.update { it + 1 }
     }
 

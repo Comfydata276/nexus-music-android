@@ -599,6 +599,69 @@ class RequestsQueueTest {
     }
 
     @Test
+    fun finishedLiveAlbumsReportRequestedOrFailedAndSkipOwnInFlightJobs() = runTest {
+        val a = scope(1)
+        val conn = 42L
+        val target = object : QueueTarget {
+            override val scope: AppScope = a
+            override val connection: Long = conn
+            override fun active(): Boolean = true
+        }
+        val items = { body: String -> Json.parseToJsonElement(body) }
+        val liveOwn = items("""[{"job":1,"kind":"album","release":"rg-own","title":"Ruby Orchard","artist":"Ruby Vane","cover":"","state":{"state":"working"}}]""")
+        val liveOther = items("""[{"job":2,"kind":"album","release":"rg-other","title":"Amber Orchard","artist":"Amber Vane","cover":"","state":{"state":"working"}}]""")
+        val liveFail = items("""[{"job":3,"kind":"album","release":"rg-fail","title":"Indigo Orchard","artist":"Indigo Vane","cover":"","state":{"state":"working"}}]""")
+        val failedItem = items("""[{"job":3,"kind":"album","release":"rg-fail","title":"Indigo Orchard","artist":"Indigo Vane","cover":"","state":{"state":"failed","reason":"lidarr_refused"}}]""")
+
+        val replies = ArrayDeque<QueueReply>(listOf(
+            QueueReply.Got(listOf(row(1, "Ruby Orchard", "Ruby Vane · Adding now")), emptyList(), "Requests (1)", liveOwn),
+            QueueReply.Got(emptyList(), emptyList(), "Requests", items("[]")),
+            QueueReply.Got(listOf(row(2, "Amber Orchard", "Amber Vane · Adding now")), emptyList(), "Requests (1)", liveOther),
+            QueueReply.Got(emptyList(), emptyList(), "Requests", items("[]")),
+            QueueReply.Got(listOf(row(3, "Indigo Orchard", "Indigo Vane · Adding now")), emptyList(), "Requests (1)", liveFail),
+            QueueReply.Got(emptyList(), listOf(row(3, "Indigo Orchard", "Indigo Vane · The request could not be completed. Try again in a moment.")), "Requests", failedItem),
+        ))
+        var own = setOf("rg-own")
+        val finished = mutableListOf<Pair<Long, List<FinishedAlbum>>>()
+        val q = RequestsQueue(
+            person = checkNotNull(a.person),
+            scope = backgroundScope,
+            liveTarget = MutableStateFlow<QueueTarget?>(target),
+            currentScope = MutableStateFlow<AppScope?>(a),
+            front = MutableStateFlow(true),
+            interactive = { true },
+            requestsPage = MutableStateFlow(false),
+            ownWork = MutableStateFlow(false),
+            read = { replies.removeFirst() },
+            ownAlbumsNow = { under -> if (under == conn) own else emptySet() },
+            onAlbumsFinished = { under, list -> finished += under to list },
+        )
+        runCurrent()
+        // Own request ends before the queue's next read: must still be recognized as own and not emitted.
+        own = emptySet()
+        q.refresh()
+        runCurrent()
+        assertTrue("own album job must not emit external completion", finished.isEmpty())
+
+        // External (or post-restart) live album succeeds -> emits Requested.
+        q.refresh()
+        runCurrent()
+        q.refresh()
+        runCurrent()
+        assertEquals(listOf(conn to listOf(FinishedAlbum.Requested(2, "rg-other", "Amber Orchard"))), finished)
+
+        // External (or post-restart) live album fails -> emits Failed with core's sentence (artist prefix stripped).
+        q.refresh()
+        runCurrent()
+        q.refresh()
+        runCurrent()
+        assertEquals(
+            FinishedAlbum.Failed(3, "rg-fail", "Indigo Orchard", "The request could not be completed. Try again in a moment."),
+            finished.last().second.single(),
+        )
+    }
+
+    @Test
     fun playbackContainsZeroReferencesToRequests() {
         val playbackDir = File("src/main/kotlin/org/medianexus/music/playback")
         assertTrue(playbackDir.isDirectory)

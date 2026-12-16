@@ -77,6 +77,9 @@ class RequestsPages internal constructor(
     private val note: (String) -> Unit = {},
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
     underWayGoing: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
+    ownAlbumsNow: (Long) -> Set<String> = { emptySet() },
+    private val onAlbumRequested: (String, Long) -> Unit = { _, _ -> },
+    private val onAlbumSaid: (String) -> Unit = {},
 ) {
     internal val serverBatch = ServerBatch(dir)
     internal val queue = RequestsQueue(
@@ -87,6 +90,8 @@ class RequestsPages internal constructor(
         ownWork = combine(underWayGoing, serverBatch.state) { going, batch -> going.isNotEmpty() || batch.working || batch.pending },
         read = { target -> parseQueueReply(Core.nexusRequestsQueue((target as EndpointQueueTarget).endpoint)) },
         onRecovered = router::refresh,
+        ownAlbumsNow = ownAlbumsNow,
+        onAlbumsFinished = ::handleFinishedAlbums,
     )
     private val suggestionsFile = Kept(File(dir, "nexus-requests-suggestions.json"), KeptSuggestions.serializer(), KeptSuggestions(), note)
     private var suggested: KeptSuggestions? = null
@@ -145,6 +150,22 @@ class RequestsPages internal constructor(
 
     internal fun batchVisible(scope: AppScope?): Boolean =
         scope != null && router.access.value.scope == scope && scope.person == person
+
+    private fun handleFinishedAlbums(connection: Long, finished: List<FinishedAlbum>) {
+        for (album in finished) {
+            when (album) {
+                is FinishedAlbum.Requested -> {
+                    val handle = synchronized(this) { if (closed) null else place }
+                    if (handle != null) runCatching { Core.marked(handle, album.release, true, connection) }
+                    onAlbumRequested(album.release, connection)
+                    if (album.title.isNotEmpty()) onAlbumSaid(Words.askedFor(album.title))
+                }
+                is FinishedAlbum.Failed -> {
+                    if (album.words.isNotEmpty()) onAlbumSaid(album.words)
+                }
+            }
+        }
+    }
 
     internal fun close() {
         val handle = synchronized(this) {
@@ -266,7 +287,10 @@ class RequestsPages internal constructor(
         }
         try {
             val answer = begun.done.await()
-            if (answer is Outcome.Stopped) throw CancellationException("Requests stopped")
+            if (answer is Outcome.Stopped) {
+                ready()
+                return@withContext Said(false, RequestsWords["unavailable"])
+            }
             ready()
             val said = when (answer) {
                 is Outcome.Got -> answer.value.follow?.let { job ->
@@ -280,7 +304,7 @@ class RequestsPages internal constructor(
                             flag("requested") -> success
                             "failed" in reply -> Said(false, reply.getValue("failed").jsonPrimitive.content)
                             flag("working") || flag("temporary") || flag("busy") || flag("stopped") -> null
-                            else -> Said(false, reply["error"]?.jsonPrimitive?.contentOrNull ?: RequestsWords["unavailable"])
+                            else -> Said(false, reply["error"]?.jsonPrimitive?.contentOrNull ?: RequestsWords["unavailable"], stale = flag("missing"))
                         }
                     }
                 } ?: success

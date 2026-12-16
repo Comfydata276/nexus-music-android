@@ -99,8 +99,8 @@ fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSear
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
     DisposableEffect(model) {
-        changes.searches.add(model)
-        onDispose { changes.searches.remove(model) }
+        changes.addSearch(model)
+        onDispose { changes.removeSearch(model) }
     }
     LaunchedEffect(model, lifecycle) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {

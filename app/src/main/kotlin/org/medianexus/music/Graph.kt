@@ -341,6 +341,7 @@ class Graph(
                 onLikeSettled = { id -> if (!settings.value.offline) phoneLink?.likeSettled(id) },
                 onPlaylistSettled = { id -> if (!settings.value.offline) phoneLink?.playlistSettled(id) },
                 playingPlaylist = { player.from.value.source.takeIf { it.startsWith("playlist:") } },
+                say = { words -> if ((session.state.value as? SessionState.SignedIn)?.api === signedIn.api) toasts.show(words) },
             ).also { wiring ->
                 nexus?.let { driver ->
                     wiring.sharing = SharingWiring(driver, recording, queueSaver) {
