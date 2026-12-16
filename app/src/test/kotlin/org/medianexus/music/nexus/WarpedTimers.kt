@@ -4,11 +4,13 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import org.medianexus.music.fastTestClocks
 
 /** How many times faster than the wall [LiveDriverSeriesTest] runs the driver's clock and timers.
- *  Four keeps the series' tightest bound (a press asked within 3 s of the driver's clock) at 750 ms
- *  of the wall, far over the few milliseconds a hello takes to the stand-in. */
-const val WARP = 4L
+ *  Each pause and onTheWall interval divides exactly by eight. The 3 s press bound
+ *  is then 375 ms on the wall.
+ *  The real-time live driver and both socket oracles still use their plain executors. */
+val WARP = if (fastTestClocks) 8L else 4L
 
 /**
  * A timer thread whose delays are `warp` times shorter than asked (PL1): with a clock running

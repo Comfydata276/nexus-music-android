@@ -113,11 +113,11 @@ available. Even a zero exit can accompany output rejected by the supervisor.
   the server. The first request's timeout, browser callbacks and late replies stay on
   their usual clocks. `ServerWatchTest` also checks recovery with a real 100 ms timer.
 
-- `LiveDriverSeriesTest` (the account's series and the line's back-off, which are core's own
-  seconds and minutes) runs the driver's clock and its timers four times faster than the wall
-  (`WarpedTimers`, through `Nexus(timersForTests = ...)`, which is null in the app). A time such
-  a test states is on the driver's clock (`elapsed()`, `pause`, `onTheWall`); a limit that only
-  stops a hung test is on the wall.
+- `LiveDriverSeriesTest` runs the driver's elapsed clock and its timers at eight times
+  wall speed, or four with `original`. The driver still sees the full retry intervals
+  and quiet periods. The three-second press limit is 375 ms on the wall at eight times
+  speed. The one-second drain for real HTTP after sign-out and the hang guards stay on
+  the wall. `LiveDriverTest` and both socket oracles keep their real clocks and timers.
 - `NeverWaitsTest` times each step as the wall's time less what the main thread spent waiting
   for a processor (Linux's `/proc/thread-self/schedstat`, `Times.Stopwatch`) and less the test
   process's stops for the garbage collector (`Times.pausedMillis`, PL4): a busy machine is

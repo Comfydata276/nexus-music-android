@@ -119,6 +119,8 @@ class CarListStartTest {
         android.provider.Settings.Secure.putString(app.contentResolver, "enabled_notification_listeners", "")
         settle()
         server.stop()
+        // Report even a second loop that scheduled its wait after the last assertion.
+        assertFalse("two watch loops scheduled a poll at once", synchronized(waits) { duplicatePoll })
     }
 
     private fun settle() = shadowOf(Looper.getMainLooper()).idle()
@@ -568,12 +570,22 @@ class CarListStartTest {
     private class Wait(val at: Long, val millis: Long, val resume: CompletableDeferred<Unit>)
     private val polls = Job()
     private val waits = ArrayBlockingQueue<Wait>(1)
+    private var duplicatePoll = false
     private val timer = object : ServerWatch.PollTimer {
         @Volatile override var now = 0L
         override suspend fun waitFor(millis: Long) {
             val resume = CompletableDeferred<Unit>(polls)
-            waits.add(Wait(now + millis, millis, resume))
-            resume.await()
+            val turn = Wait(now + millis, millis, resume)
+            // A throw in the app scope would leave JUnit unaware. Keep the first wait,
+            // record a duplicate for the test thread and park both until resumed or stopped.
+            synchronized(waits) {
+                if (!waits.offer(turn)) duplicatePoll = true
+            }
+            try {
+                resume.await()
+            } finally {
+                waits.remove(turn)
+            }
         }
     }
 
