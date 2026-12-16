@@ -39,6 +39,17 @@ internal data class QueueView(
         }
     }
 
+    internal fun failedAlbumReleases(): Set<String> {
+        if (failed.isEmpty()) return emptySet()
+        val jobs = failed.mapTo(hashSetOf()) { it.job }
+        return (items as? JsonArray).orEmpty().mapNotNullTo(hashSetOf()) { item ->
+            val row = item as? JsonObject ?: return@mapNotNullTo null
+            if ((row["kind"] as? JsonPrimitive)?.contentOrNull != "album") return@mapNotNullTo null
+            if ((row["job"] as? JsonPrimitive)?.longOrNull !in jobs) return@mapNotNullTo null
+            (row["release"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+        }
+    }
+
     fun liveAlbums(under: Long): Set<String> = liveAlbumRows(under).mapTo(hashSetOf()) { it.release }
 
     val hasLive: Boolean get() = inProgress.isNotEmpty()
@@ -114,8 +125,15 @@ internal fun applyQueueReply(
         is QueueReply.Got -> {
             val next = QueueView(desired, reply.inProgress, reply.failed, reply.sidebar, error = null, items = reply.items)
             val stillLive = next.inProgress.mapTo(hashSetOf()) { it.job }
+            val stillLiveReleases = next.liveAlbumRows().mapTo(hashSetOf()) { it.release }
             val failedJobs = next.failed.mapTo(hashSetOf()) { it.job }
-            val requested = base.liveAlbumRows().filter { it.job !in stillLive && it.job !in failedJobs }
+            val failedReleases = next.failedAlbumReleases()
+            val requested = base.liveAlbumRows().filter {
+                it.job !in stillLive &&
+                    it.release !in stillLiveReleases &&
+                    it.job !in failedJobs &&
+                    it.release !in failedReleases
+            }
             QueueApplied(next, liveChanged = base.inProgress != next.inProgress, recovered = base.error != null, finishedRequested = requested)
         }
     }

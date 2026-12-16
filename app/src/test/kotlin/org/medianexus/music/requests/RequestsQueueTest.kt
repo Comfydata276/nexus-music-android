@@ -659,6 +659,65 @@ class RequestsQueueTest {
     }
 
     @Test
+    fun vanishedJobForSameReleaseWithNewerFailureOrRetryIsNotMarkedRequested() = runTest {
+        val a = scope(1)
+        val person = checkNotNull(a.person)
+        val conn = 42L
+        val items = { body: String -> Json.parseToJsonElement(body) }
+        val jobALive = items("""[{"job":10,"kind":"album","release":"rg-retry","title":"Hazel Orchard","artist":"Hazel Vane","cover":"","state":{"state":"working"}}]""")
+        val jobBFailed = items("""[{"job":11,"kind":"album","release":"rg-retry","title":"Hazel Orchard","artist":"Hazel Vane","cover":"","state":{"state":"failed","reason":"lidarr_refused"}}]""")
+        val jobBLive = items("""[{"job":11,"kind":"album","release":"rg-retry","title":"Hazel Orchard","artist":"Hazel Vane","cover":"","state":{"state":"working"}}]""")
+
+        // Pure applyQueueReply: job A live and seen -> A gone, only newer job B's failure for same release listed.
+        val first = applyQueueReply(
+            QueueView(), person, a, a,
+            QueueReply.Got(listOf(row(10, "Hazel Orchard", "Hazel Vane · Adding now")), emptyList(), "Requests (1)", jobALive),
+        )
+        val afterRetryFailed = applyQueueReply(
+            first.view, person, a, a,
+            QueueReply.Got(emptyList(), listOf(row(11, "Hazel Orchard", "Hazel Vane · The request could not be completed. Try again in a moment.")), "Requests", jobBFailed),
+        )
+        assertTrue("vanished A with B failed for same release must not mark Requested", afterRetryFailed.finishedRequested.isEmpty())
+
+        // Pure applyQueueReply: job A gone while retry job B for same release is still live -> not marked yet.
+        val afterRetryLive = applyQueueReply(
+            first.view, person, a, a,
+            QueueReply.Got(listOf(row(11, "Hazel Orchard", "Hazel Vane · Adding now")), emptyList(), "Requests (1)", jobBLive),
+        )
+        assertTrue("vanished A while retry B is still live must not mark Requested", afterRetryLive.finishedRequested.isEmpty())
+
+        // Through RequestsQueue: callback never fires when A vanishes and only B's failure for the same release is listed.
+        val target = object : QueueTarget {
+            override val scope: AppScope = a
+            override val connection: Long = conn
+            override fun active(): Boolean = true
+        }
+        val replies = ArrayDeque<QueueReply>(listOf(
+            QueueReply.Got(listOf(row(10, "Hazel Orchard", "Hazel Vane · Adding now")), emptyList(), "Requests (1)", jobALive),
+            QueueReply.Got(emptyList(), listOf(row(11, "Hazel Orchard", "Hazel Vane · The request could not be completed. Try again in a moment.")), "Requests", jobBFailed),
+        ))
+        val requested = mutableListOf<Pair<Long, List<String>>>()
+        val q = RequestsQueue(
+            person = person,
+            scope = backgroundScope,
+            liveTarget = MutableStateFlow<QueueTarget?>(target),
+            currentScope = MutableStateFlow<AppScope?>(a),
+            front = MutableStateFlow(true),
+            interactive = { true },
+            requestsPage = MutableStateFlow(false),
+            ownWork = MutableStateFlow(false),
+            read = { replies.removeFirst() },
+            onAlbumsRequested = { under, releases -> requested += under to releases },
+        )
+        runCurrent()
+        assertEquals(setOf("rg-retry"), q.state.value.liveAlbums(conn))
+        q.refresh()
+        runCurrent()
+        assertTrue(q.state.value.liveAlbums(conn).isEmpty())
+        assertTrue("must not mark Requested when newer failure exists for same release", requested.isEmpty())
+    }
+
+    @Test
     fun playbackContainsZeroReferencesToRequests() {
         val playbackDir = File("src/main/kotlin/org/medianexus/music/playback")
         assertTrue(playbackDir.isDirectory)

@@ -65,6 +65,9 @@ internal suspend fun followAlbum(job: Long, ready: suspend () -> Unit, after: su
 /** How long, at most, the list of what was asked for waits for the phone's first library copy. */
 internal const val LIBRARY_HOLD_MILLIS = 20_000L
 
+/** Phone-only wording for an album request interrupted before it left the phone. */
+internal const val REQUEST_INTERRUPTED = "That request was interrupted. Ask again."
+
 class RequestsPages internal constructor(
     private val router: RequestsRouter,
     private val person: String,
@@ -278,29 +281,30 @@ class RequestsPages internal constructor(
         }
         try {
             val answer = begun.done.await()
-            if (answer is Outcome.Stopped) {
+            val stoppedJob = if (answer is Outcome.Stopped) {
                 ready()
-                return@withContext Said(false, RequestsWords["unavailable"])
-            }
+                queue.state.value.liveAlbumRows(connection).firstOrNull { it.release == album }?.job
+                    ?: return@withContext Said(false, REQUEST_INTERRUPTED)
+            } else null
             ready()
-            val said = when (answer) {
-                is Outcome.Got -> answer.value.follow?.let { job ->
-                    followAlbum(job, ::ready) { number ->
-                        val endpoint = router.forPerson(person)?.takeIf { it.identity == connection } ?: return@followAlbum null
-                        val reply = try {
-                            Core.nexusRequest(endpoint, "album_progress") { put("job", number) }
-                        } catch (_: CoreHttp.Busy) { return@followAlbum null }
-                        fun flag(name: String) = reply[name]?.jsonPrimitive?.booleanOrNull == true
-                        when {
-                            flag("requested") -> success
-                            "failed" in reply -> Said(false, reply.getValue("failed").jsonPrimitive.content)
-                            flag("working") || flag("temporary") || flag("busy") || flag("stopped") -> null
-                            else -> Said(false, reply["error"]?.jsonPrimitive?.contentOrNull ?: RequestsWords["unavailable"], stale = flag("missing"))
-                        }
+            val follow = stoppedJob ?: (answer as? Outcome.Got)?.value?.follow
+            val said = when {
+                follow != null -> followAlbum(follow, ::ready) { number ->
+                    val endpoint = router.forPerson(person)?.takeIf { it.identity == connection } ?: return@followAlbum null
+                    val reply = try {
+                        Core.nexusRequest(endpoint, "album_progress") { put("job", number) }
+                    } catch (_: CoreHttp.Busy) { return@followAlbum null }
+                    fun flag(name: String) = reply[name]?.jsonPrimitive?.booleanOrNull == true
+                    when {
+                        flag("requested") -> success
+                        "failed" in reply -> Said(false, reply.getValue("failed").jsonPrimitive.content)
+                        flag("working") || flag("temporary") || flag("busy") || flag("stopped") -> null
+                        else -> Said(false, reply["error"]?.jsonPrimitive?.contentOrNull ?: RequestsWords["unavailable"], stale = flag("missing"))
                     }
-                } ?: success
-                is Outcome.Failed -> Said(false, answer.why)
-                Outcome.Stopped -> throw CancellationException("Requests stopped")
+                }
+                answer is Outcome.Got -> success
+                answer is Outcome.Failed -> Said(false, answer.why)
+                else -> throw CancellationException("Requests stopped")
             }
             ready()
             if (said.done) Core.marked(place, album, true, connection)

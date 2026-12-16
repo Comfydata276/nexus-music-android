@@ -8,7 +8,6 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -39,7 +38,6 @@ import org.medianexus.music.core.Outside
 import org.medianexus.music.core.Words
 import org.medianexus.music.graph
 import org.medianexus.music.requests.Found
-import org.medianexus.music.requests.RequestsWords
 import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.requests.AskedChanges
 import org.medianexus.music.ui.requests.OutsideSearch
@@ -541,12 +539,109 @@ class AlbumRequestAcrossLeaveTest {
             assertTrue(findEntered.await(15, TimeUnit.SECONDS))
             until { Unit.takeIf { graph.requestsRouter.liveEndpoint.value == null } }
             kotlinx.coroutines.delay(300)
+            assertTrue("request call must still be pending before unlock", call.isActive)
             assertEquals("Begin must not be sent while locked", 0, beginCount.get())
             graph.resumed.value = true
             withTimeout(30_000) { call.await() }
         }
         assertTrue("must wait for return and say how it went instead of silently cancelling", outcome != null)
         assertFalse(outcome!!.done)
-        assertEquals(RequestsWords["unavailable"], outcome.words)
+        assertEquals("That request was interrupted. Ask again.", outcome.words)
+    }
+
+    @Test
+    fun lockBeforeBeginLeavesFollowsExistingLiveQueueJobWithoutFalseInterruptedWords() {
+        val release = "5e1f0000-0000-4000-8000-000000000101"
+        val findEntered = CountDownLatch(1)
+        val queueBody = AtomicReference(queueReply(buildJsonArray { add(albumItem(19, release, "Orchard", "Finch", working())) }))
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "find_any" -> {
+                    graph.resumed.value = false
+                    findEntered.countDown()
+                    standIn.feature("album_offer")
+                }
+                "after" -> replyWith(buildJsonObject {
+                    put("answer", "done")
+                    put("result", buildJsonObject { put("done", "requested"); put("placed", true) })
+                })
+                "queue" -> queueBody.get()
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+
+        val outcome = runBlocking {
+            val call = async(Dispatchers.Default) { pages.request(release, "Orchard", endpoint.identity) }
+            assertTrue(findEntered.await(15, TimeUnit.SECONDS))
+            until { Unit.takeIf { graph.requestsRouter.liveEndpoint.value == null } }
+            kotlinx.coroutines.delay(250)
+            assertTrue("request call must stay pending before unlock", call.isActive)
+            graph.resumed.value = true
+            withTimeout(30_000) { call.await() }
+        }
+        assertTrue("must follow live queue job instead of saying interrupted: $outcome", outcome.done)
+        assertEquals(Words.askedFor("Orchard"), outcome.words)
+    }
+
+    @Test
+    fun vanishedJobReplacedByNewerFailureForSameReleaseKeepsPlusAndDoesNotMarkRequested() {
+        val release = "5e1f0000-0000-4000-8000-000000001701"
+        val queueBody = AtomicReference(queueReply(buildJsonArray {
+            add(albumItem(21, release, "Hazel Orchard", "Hazel Vane", working()))
+        }))
+        val toasts = CopyOnWriteArrayList<String>()
+        val graph = app.graph
+        val job = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+            graph.toasts.shown.collect { toasts += it }
+        }
+        try {
+            standIn.signIn(app)
+            standIn.answer = { request ->
+                if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+                else when (ask(request)) {
+                    "queue" -> queueBody.get()
+                    else -> standIn.feature("requests_ready")
+                }
+            }
+            graph.resumed.value = true
+            val account = until { graph.accounts.state.value }
+            val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+            val pages = checkNotNull(account.requestsPages)
+            val changes = AskedChanges.of(account)
+            val search = registerSearch(changes, endpoint.identity, release, "Hazel Orchard", "Hazel Vane")
+            val askedBefore = changes.asked.value
+
+            // Job A (21) is live and seen by the phone.
+            until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+
+            // Phone locks; A fails, PC retries as B (22) for the same release, and B also fails.
+            // Server lists only the newer failure B (22) and drops A (21).
+            graph.resumed.value = false
+            until { Unit.takeIf { graph.requestsRouter.liveEndpoint.value == null } }
+            runBlocking { kotlinx.coroutines.delay(50) }
+            queueBody.set(queueReply(buildJsonArray {
+                add(albumItem(22, release, "Hazel Orchard", "Hazel Vane", failed("lidarr_refused")))
+            }))
+            graph.resumed.value = true
+
+            until { Unit.takeIf { pages.queue.state.value.inProgress.isEmpty() && pages.queue.state.value.failed.any { it.job == 22L } } }
+            runBlocking { kotlinx.coroutines.delay(150) }
+            assertFalse("must not mark Requested when newer job B failed for same release", search.state.value.found!!.albums.single().requested)
+            assertFalse("kept search must keep plus", changes.outsideKept?.second?.found?.albums?.single()?.requested == true)
+            assertEquals("no external Requested refresh should fire", askedBefore, changes.asked.value)
+            assertFalse(release in pages.queue.state.value.liveAlbums(endpoint.identity))
+            assertTrue("no toast for non-own failure: $toasts", toasts.isEmpty())
+            assertEquals(null, graph.toasts.presentation.value)
+        } finally {
+            job.cancel()
+        }
     }
 }
