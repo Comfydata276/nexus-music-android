@@ -5,20 +5,19 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.unit.Velocity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -52,22 +51,22 @@ internal fun rememberLyricSearch(whole: LibrarySnapshot?): LyricSearch? {
 }
 
 /** Observe the entire results area without consuming input, including nested shelves. */
-internal class SearchGestures : NestedScrollConnection {
+internal class SearchGestures {
     var selection by mutableStateOf<Selection?>(null)
     private var pressed by mutableStateOf(false)
-    private var flinging by mutableStateOf(false)
+    private val scrolls = mutableStateListOf<LazyListState>()
 
-    override suspend fun onPreFling(available: Velocity): Velocity {
-        flinging = true
-        return Velocity.Zero
+    // An interrupted fling can lose its post-fling callback. Each list or shelf
+    // contributes its own live state only while it is part of this answer.
+    @Composable
+    fun track(state: LazyListState) {
+        DisposableEffect(this, state) {
+            scrolls.add(state)
+            onDispose { scrolls.remove(state) }
+        }
     }
 
-    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-        flinging = false
-        return Velocity.Zero
-    }
-
-    fun observe(modifier: Modifier) = modifier.nestedScroll(this).pointerInput(this) {
+    fun observe(modifier: Modifier) = modifier.pointerInput(this) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             pressed = true
@@ -81,7 +80,7 @@ internal class SearchGestures : NestedScrollConnection {
         }
     }
 
-    fun idle(list: LazyListState) = !pressed && !flinging && !list.isScrollInProgress && selection?.active != true
+    fun idle() = !pressed && selection?.active != true && scrolls.none { it.isScrollInProgress }
 }
 
 /** Changing chips or refreshing likes must never repeat the POST. A fresh snapshot,
@@ -113,7 +112,7 @@ internal fun rememberLyricRows(
     var rows by remember(found, ordinary) { mutableStateOf<LyricRows?>(null) }
     LaunchedEffect(found, ordinary, gestures) {
         val merged = optional { found.rows(ordinary) } ?: return@LaunchedEffect
-        snapshotFlow { gestures.idle(list) && ui.menu == null && ui.sheet == null }.first { it }
+        snapshotFlow { gestures.idle() && ui.menu == null && ui.sheet == null }.first { it }
         if (source.current() && model.submissionKey == submission &&
             model.state.value.resultsFor(box.text.toString())?.found?.songs == ordinary) {
             // At the very top an artist/album shelf that was first must let new songs

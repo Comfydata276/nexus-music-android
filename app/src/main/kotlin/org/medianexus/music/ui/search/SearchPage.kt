@@ -363,6 +363,7 @@ private fun SearchAnswer(
     // (for example a like) can keep those choices.
     val songIds = remember(view.songs) { view.songs.map { it.id } }
     val selection = remember(submissionKey, songIds) { Selection() }
+    gestures?.track(list)
     if (gestures != null) DisposableEffect(gestures, selection) {
         gestures.selection = selection
         onDispose { gestures.selection = null }
@@ -417,7 +418,7 @@ private fun SearchAnswer(
                             remember(artistsFound) { artistsFound.map { CardData(CardKind.ARTIST, it.id, it.name, albumCount(res, it.albumCount), it.coverArt) } },
                             onOpen = openCard,
                             cardWidth = 128.dp,
-                            state = rememberShelfScroll(shelfKey),
+                            state = rememberShelfScroll(shelfKey, gestures),
                         )
                     }
                 }
@@ -482,7 +483,7 @@ private fun SearchAnswer(
                                 stringResource(R.string.albums),
                                 remember(albums) { albums.map { it.card() } },
                                 onOpen = openCard,
-                                state = rememberShelfScroll(shelfKey),
+                                state = rememberShelfScroll(shelfKey, gestures),
                             )
                         }
                     }
@@ -493,7 +494,7 @@ private fun SearchAnswer(
                         gridLines("playlists", cards, columns, onOpen = openCard)
                     } else {
                         item(key = "playlists", contentType = "shelf") {
-                            Shelf(stringResource(R.string.playlists), cards, onOpen = openCard, state = rememberShelfScroll(shelfKey))
+                            Shelf(stringResource(R.string.playlists), cards, onOpen = openCard, state = rememberShelfScroll(shelfKey, gestures))
                         }
                     }
                 }
@@ -515,7 +516,7 @@ private fun SearchAnswer(
                         },
                         current = canChoose,
                         list = list,
-                        shelfState = { rememberShelfScroll(shelfKey) },
+                        shelfState = { rememberShelfScroll(shelfKey, gestures) },
                     )
                 }
             }
@@ -593,7 +594,11 @@ private fun Modifier.answerInput(interactive: Boolean): Modifier =
 
 /** A shelf can keep its composition across replies, with fresh scroll state for a new submission. */
 @Composable
-private fun rememberShelfScroll(submission: String): LazyListState = key(submission) { rememberLazyListState() }
+private fun rememberShelfScroll(submission: String, gestures: SearchGestures?): LazyListState = key(submission) {
+    val state = rememberLazyListState()
+    gestures?.track(state)
+    state
+}
 
 
 private fun SearchView.contains(card: CardData): Boolean = when (card.kind) {

@@ -920,6 +920,35 @@ class SearchPageTest {
         }
     }
 
+    @Test
+    fun removingACoastingShelfDoesNotBlockTheNextLyricAnswer() {
+        val first = Song(id = "title", title = "Saffron bells")
+        val match = Song(id = "chime", title = "West wind")
+        val reply = CompletableDeferred<org.medianexus.music.nexus.FeatureResult>()
+        val source = LyricSearch(lyricCopy(listOf(first, match)), lyricScope, { true }, { 0L }) { _, _ -> reply.await() }
+        val local = Found(songs = listOf(first), albums = (1..24).map { Album(id = "a$it", name = "Shelf $it") })
+        screen(firstAnswer = local, withDownloadMarks = true, lyrics = source) { w ->
+            w.find("Shelf 1")
+            val y = w.node("Shelf 1").boundsInRoot.center.y
+            val swipe = w.down(Offset(270f, y))
+            for (x in 230 downTo 30 step 40) w.move(swipe, Offset(x.toFloat(), y))
+            w.up(swipe, Offset(30f, y))
+            fun position() = w.nodes().firstNotNullOf {
+                it.config.getOrNull(SemanticsProperties.HorizontalScrollAxisRange)?.value?.invoke()?.takeIf { p -> p > 0f }
+            }
+            w.frame(16)
+            val atRelease = position()
+            w.frame(16)
+            assertTrue("the shelf is coasting", position() > atRelease)
+            w.edit("")
+            w.until("the results left for Genres") { !w.visible(first.title) }
+            w.edit("amber lanterns")
+            w.find(first.title)
+            reply.complete(org.medianexus.music.nexus.FeatureResult.Checked(200, """{"hits":[{"id":"chime"}]}"""))
+            w.find(match.title)
+        }
+    }
+
     private fun screen(
         song: Song? = oldSong,
         outside: Boolean = false,
