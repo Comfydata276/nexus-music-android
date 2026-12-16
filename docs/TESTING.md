@@ -118,6 +118,10 @@ available. Even a zero exit can accompany output rejected by the supervisor.
   and quiet periods. The three-second press limit is 375 ms on the wall at eight times
   speed. The one-second drain for real HTTP after sign-out and the hang guards stay on
   the wall. `LiveDriverTest` and both socket oracles keep their real clocks and timers.
+- Eight `RecordingTest` cases need the next pending count before they can inspect the
+  journal. They use 100 ms between changed counts, or the usual second with `original`.
+  The writer still publishes the count. Batching, retries and persistence checks keep
+  their own timings. The audio fault burst still waits for two reports at normal speed.
 - `NeverWaitsTest` times each step as the wall's time less what the main thread spent waiting
   for a processor (Linux's `/proc/thread-self/schedstat`, `Times.Stopwatch`) and less the test
   process's stops for the garbage collector (`Times.pausedMillis`, PL4): a busy machine is

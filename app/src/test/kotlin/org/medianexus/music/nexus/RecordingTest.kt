@@ -31,6 +31,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 import org.medianexus.music.core.Core
+import org.medianexus.music.fastTestClocks
 import org.medianexus.music.net.Song
 import org.medianexus.music.net.ItemGenre
 
@@ -43,8 +44,13 @@ class RecordingTest {
     private val now = AtomicLong(1_800_000_000_000L)
     private val events = LinkedBlockingQueue<JsonObject>()
 
-    private fun recording(port: (JsonObject) -> kotlinx.serialization.json.JsonElement = Core::nexusJournal) =
-        NexusRecording(folder.root, "0.6.3", now::get, port = port)
+    // Opt in only where the notification is a barrier before reading durable state.
+    // Keep the audio burst (two notifications), diagnostics and retry tests on real time.
+    private val reportSpeed = if (fastTestClocks) 10 else 1
+    private fun recording(
+        speed: Int = 1,
+        port: (JsonObject) -> kotlinx.serialization.json.JsonElement = Core::nexusJournal,
+    ) = NexusRecording(folder.root, "0.6.3", now::get, port = port, reportSpeedForTests = speed)
 
     private fun saved(account: Int, life: Int = 1, backendId: String = backend) = buildJsonObject {
         put("backend_id", backendId)
@@ -102,7 +108,7 @@ class RecordingTest {
     }
 
     @Test fun republishingTheSameLifeDoesNotRecoverAnOpenPlayOnTheWriter() = runBlocking {
-        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true)
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
         val scope = publish(recorder, 1)
         waitForPending(scope, 1)
         recorder.recapStatus(RecapStatus(scope, true, null, false, false), events::add)
@@ -129,7 +135,7 @@ class RecordingTest {
     }
 
     @Test fun recapChangesOnlyAfterConfirmationForThisLifeAndSurvivesAnOlderServer() = runBlocking {
-        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true)
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
         val scope = publish(recorder, 1)
         val old = Listening.Start(Song(id = "one", title = "First"), PlayOrigin.from(""),
             PlayBegan.HERE, PlaySound.STREAM, 0)
@@ -289,7 +295,7 @@ class RecordingTest {
     }
 
     @Test fun downloadedStartKeepsGenresOnlyAfterAcknowledgementAndResumeHasNone() {
-        val service = recording()
+        val service = recording(reportSpeed)
         val saved = saved(1)
         val scope = JournalScope.saved(saved)!!
         service.publish(saved, RecordingConsent.LISTENING, events::add)
@@ -312,7 +318,7 @@ class RecordingTest {
     }
 
     @Test fun unsignedAndOutstandingNoticeRecordNothing() {
-        val service = recording()
+        val service = recording(reportSpeed)
         service.publish(saved(1), RecordingConsent.NONE, events::add)
         assertNull(service.capture(Listening.Search("unsigned", 0, false)))
         assertFalse(File(folder.root, "nexus-listening").exists())
@@ -325,7 +331,7 @@ class RecordingTest {
         val hold = CountDownLatch(1)
         val entered = CountDownLatch(1)
         val durable = CountDownLatch(1)
-        val service = recording { request ->
+        val service = recording(reportSpeed) { request ->
             if ("activate" in request) {
                 entered.countDown()
                 check(hold.await(8, TimeUnit.SECONDS))
@@ -417,7 +423,7 @@ class RecordingTest {
     @Test fun mutationsAcknowledgeAfterPersistenceAndAccountsNeverCross() {
         val entered = CountDownLatch(1)
         val persist = CountDownLatch(1)
-        val service = recording { request ->
+        val service = recording(reportSpeed) { request ->
             val change = request["change"] as? JsonObject
             if (change?.get("effect")?.jsonObject?.get("taken") != null) {
                 entered.countDown()
@@ -456,7 +462,7 @@ class RecordingTest {
     }
 
     @Test fun refusalSurvivesReplayAndItsLossIsCountedExactlyOnce() {
-        val service = recording()
+        val service = recording(reportSpeed)
         val a = publish(service, 1)
         val refused = service.capture(Listening.Search("refused line", 0, false))!!
         val taken = service.capture(Listening.Search("taken line", 0, false))!!
@@ -476,7 +482,7 @@ class RecordingTest {
     }
 
     @Test fun tornTailAndOpenStartRecoverOnceAndLifeMoveRetiresWithoutLoss() {
-        val first = recording()
+        val first = recording(reportSpeed)
         val a = publish(first, 1)
         val start = first.capture(Listening.Start(Song(id = "audio", title = "first"), PlayOrigin.from("album:collection"),
             PlayBegan.HERE, PlaySound.DOWNLOAD, 0))!!
@@ -485,7 +491,7 @@ class RecordingTest {
         waitForPending(a, 2)
         val segment = File(folder.root, "nexus-listening/$backend/1/1").listFiles()!!.single { it.extension == "events" }
         segment.appendText("{\"torn\":")
-        val reopened = recording()
+        val reopened = recording(reportSpeed)
         publish(reopened, 1)
         waitForPending(a, 3)
         val batch = read(reopened, a).toString()

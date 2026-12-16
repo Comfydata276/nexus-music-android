@@ -34,8 +34,11 @@ internal class NexusRecording(
     private val wall: () -> Long = System::currentTimeMillis,
     port: (JsonObject) -> JsonElement = Core::nexusJournal,
     val recapEnabled: Boolean = false,
+    reportSpeedForTests: Int = 1,
 ) {
-    private val journal: ListeningJournal = ListeningJournal(File(root, "nexus-listening"), wall, port, ::journalLossChanged, recapEnabled)
+    private val journal: ListeningJournal = ListeningJournal(
+        File(root, "nexus-listening"), wall, port, ::journalLossChanged, recapEnabled, reportSpeedForTests,
+    )
     val diagnostics: CleanDiagnostics = CleanDiagnostics(File(root, "nexus-diagnostics"), version, wall, journal::losses, ::fault)
     private var opened = false
     @Volatile private var genreScope: JournalScope? = null
@@ -261,7 +264,14 @@ internal class ListeningJournal(
     private val port: (JsonObject) -> JsonElement,
     private val lossChanged: () -> Unit,
     private val recapEnabled: Boolean = false,
+    reportSpeedForTests: Int = 1,
 ) {
+    init { require(reportSpeedForTests > 0) }
+
+    /** Only the interval between changed pending counts. The throttle and the writer's
+     *  wake use the same conversion to wall time. Batching and retries have their own clocks. */
+    private val reportNanos = REPORT_NANOS / reportSpeedForTests
+
     internal sealed interface Job {
         data class Event(val captured: Captured) : Job {
             override fun toString() = captured.toString()
@@ -654,7 +664,7 @@ internal class ListeningJournal(
             publishRecapWaiting()
             if (job == null && jobs.isEmpty()) {
                 val hasWaiting = waiting != null && waiting != lastSent && active == current
-                val notifyIn = if (hasWaiting) (REPORT_NANOS - (System.nanoTime() - lastSentAt)).coerceAtLeast(1) else Long.MAX_VALUE
+                val notifyIn = if (hasWaiting) (reportNanos - (System.nanoTime() - lastSentAt)).coerceAtLeast(1) else Long.MAX_VALUE
                 val retryIn = if (retryWrites || retryActivation || actionRetries.isNotEmpty() || lost.get() != durableOffers) (retryAt - retryClock()).coerceAtLeast(1) else Long.MAX_VALUE
                 val wait = minOf(notifyIn, retryIn)
                 if (wait == Long.MAX_VALUE) LockSupport.park() else LockSupport.parkNanos(wait)
@@ -796,7 +806,7 @@ internal class ListeningJournal(
         val summary = waiting ?: return
         if (active != current || summary == lastSent) return
         val now = System.nanoTime()
-        if (lastSentAt != 0L && now - lastSentAt < REPORT_NANOS) return
+        if (lastSentAt != 0L && now - lastSentAt < reportNanos) return
         lastSentAt = now
         lastSent = summary
         emit?.invoke(recordingEvent("events_waiting", summary))
