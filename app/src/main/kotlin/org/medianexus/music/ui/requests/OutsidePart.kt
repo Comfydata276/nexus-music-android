@@ -78,7 +78,8 @@ fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSear
     val pages = here.pages
     val recording = LocalUi.current.graph.recording
     val changes = AskedChanges.of(here.account)
-    val model = remember(changes, key) {
+    val (model, baselineRevision) = remember(changes, key) {
+        val snapshot = changes.snapshotKept(key)
         OutsideSearch({ query, soFar ->
             val search = recording.search(query, here.account.account.nexusPerson, requests = true)
             var count = 0
@@ -92,21 +93,21 @@ fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSear
             } finally {
                 recording.found(search, count)
             }
-        }, elapsed = android.os.SystemClock::elapsedRealtime, kept = changes.outsideKept?.takeIf { it.first == key }?.second,
-            couldNotLook = org.medianexus.music.core.Core.say("requests.could_not_look"))
+        }, elapsed = android.os.SystemClock::elapsedRealtime, kept = snapshot.state,
+            couldNotLook = org.medianexus.music.core.Core.say("requests.could_not_look")) to snapshot.revision
     }
     LaunchedEffect(model, box) { snapshotFlow { box.text.toString() }.collect(model::type) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { model.run() } }
-    DisposableEffect(model) {
-        changes.addSearch(model)
+    DisposableEffect(model, key, baselineRevision) {
+        changes.addSearch(model, key, baselineRevision)
         onDispose { changes.removeSearch(model) }
     }
     LaunchedEffect(model, lifecycle) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
             model.state.collectLatest { state ->
                 // Keep a complete look for the same words. Recheck Requests if it was switched off.
-                changes.outsideKept = if (state.whole) key to state else null
+                changes.keepOutside(key, if (state.whole) state else null, baselineRevision)
                 if (state.done && state.found?.off == true) pages.recheck()
             }
         }
@@ -188,7 +189,7 @@ fun LazyListScope.notInYourLibrary(
             OfferRow(song, requested, coverOf(song, found), canAsk = actions != null,
                 sending = song.album in actions?.sending(look.connection).orEmpty(),
                 onOpen = { if (current()) ui.openAlbumOf(song, coverOf(song, found)) },
-                onAsk = { if (current()) actions?.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = look.connection) })
+                onAsk = { if (current()) actions?.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = look.connection, already = requested) })
         }
     }
 }

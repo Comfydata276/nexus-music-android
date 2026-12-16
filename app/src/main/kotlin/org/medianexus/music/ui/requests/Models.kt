@@ -47,20 +47,55 @@ class OutsideSearch(
         val connection: Long = 0, private val confirmed: Set<String> = emptySet(),
     ) {
         val canAsk: Boolean get() = why == null && found?.marksReady == true && !found.off
+        internal val confirmedCount: Int get() = confirmed.size
 
         // A one-time history reply can predate the press. Match the release even if
-        // only a song from it has appeared, or a later card is still to arrive.
-        internal fun requested(album: String, under: Long): State =
-            if (under != connection || found == null) this
-            else copy(confirmed = confirmed + album).show(found, under)
+        // only a song from it has appeared, or before the first result has arrived.
+        internal fun requested(album: String, under: Long): State {
+            if (album.isEmpty()) return this
+            if (found == null) {
+                if (done || query.isEmpty()) return this
+                if (connection != 0L && under != connection) return this
+                return copy(connection = under, confirmed = boundedAdd(album))
+            }
+            if (under != connection) return this
+            if (done) {
+                if (!found.containsRelease(album)) return this
+                val applied = show(found, under, extra = setOf(album))
+                return if (found.marksReady) applied.copy(confirmed = emptySet()) else applied.copy(confirmed = boundedAdd(album))
+            }
+            return copy(confirmed = boundedAdd(album)).show(found, under)
+        }
 
-        internal fun show(answer: Outside, under: Long): State {
-            val keep = if (connection == under) confirmed else emptySet()
-            val shown = if (keep.isEmpty() || !answer.marksReady) answer else answer.copy(
-                albums = answer.albums.map { if (it.album in keep) it.copy(requested = true) else it },
-                songs = answer.songs.map { (song, marked) -> song to (marked || song.album in keep) },
+        internal fun show(answer: Outside, under: Long, extra: Set<String> = emptySet()): State {
+            val keep = if (connection == 0L || connection == under) confirmed else emptySet()
+            val apply = if (extra.isEmpty()) keep else keep + extra
+            val shown = if (apply.isEmpty() || !answer.marksReady) answer else answer.copy(
+                albums = answer.albums.map { if (it.album in apply) it.copy(requested = true) else it },
+                songs = answer.songs.map { (song, marked) -> song to (marked || song.album in apply) },
             )
             return copy(found = shown, connection = under, confirmed = keep)
+        }
+
+        internal fun finished(answer: Outside, under: Long): State {
+            val shown = show(answer, under)
+            val trimmed = if (answer.marksReady) emptySet() else shown.confirmed.filterTo(LinkedHashSet()) { answer.containsRelease(it) }
+            return shown.copy(done = true, why = null, confirmed = trimmed)
+        }
+
+        private fun Outside.containsRelease(album: String): Boolean =
+            albums.any { it.album == album } || songs.any { it.first.album == album }
+
+        private fun boundedAdd(album: String): Set<String> {
+            if (album in confirmed) return confirmed
+            val next = LinkedHashSet<String>(minOf(confirmed.size + 1, MAX_CONFIRMED))
+            val skip = (confirmed.size + 1 - MAX_CONFIRMED).coerceAtLeast(0)
+            var index = 0
+            for (item in confirmed) {
+                if (index++ >= skip) next += item
+            }
+            next += album
+            return next
         }
 
         val looking: Boolean get() = query.isNotEmpty() && !done
@@ -156,7 +191,7 @@ class OutsideSearch(
             when {
                 typed.value !== ask || it.query != ask.query -> it
                 result == null || remaining() <= 0 -> it.copy(done = true, why = couldNotLook)
-                result is Found.Got -> it.show(result.value, result.connection).copy(done = true, why = null)
+                result is Found.Got -> it.finished(result.value, result.connection)
                 else -> it.copy(done = true, why = (result as Found.Not).why)
             }
         }
@@ -166,6 +201,7 @@ class OutsideSearch(
         /** How long the typing must pause before a look begins. */
         const val WAIT_MILLIS = 450L
         private const val PAGE_MILLIS = 90_000L
+        internal const val MAX_CONFIRMED = 128
     }
 }
 

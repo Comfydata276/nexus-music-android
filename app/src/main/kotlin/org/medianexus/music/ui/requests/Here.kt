@@ -84,25 +84,77 @@ class AskedChanges {
      *  was made under: shown again, not asked again, when the search comes back with the
      *  same words. In memory only. */
     private var kept: Pair<Any, OutsideSearch.State>? = null
+    private var revision = 0L
+    private var acceptedConnection = 0L
+    private val accepted = ArrayDeque<Pair<Long, String>>()
+
+    internal data class KeptSnapshot(val state: OutsideSearch.State?, val revision: Long)
+
     var outsideKept: Pair<Any, OutsideSearch.State>?
         get() = synchronized(lock) { kept }
-        set(value) { synchronized(lock) { kept = value } }
+        set(value) {
+            synchronized(lock) {
+                kept = value?.let { (key, state) -> key to applyAcceptedSinceLocked(state, sinceRevision = 0L) }
+            }
+        }
+
+    internal fun snapshotKept(key: Any): KeptSnapshot = synchronized(lock) {
+        KeptSnapshot(kept?.takeIf { it.first == key }?.second, revision)
+    }
+
+    internal fun keepOutside(key: Any, state: OutsideSearch.State?, baselineRevision: Long) = synchronized(lock) {
+        kept = state?.let { key to applyAcceptedSinceLocked(it, baselineRevision) }
+    }
+
+    private fun applyAcceptedSinceLocked(state: OutsideSearch.State, sinceRevision: Long): OutsideSearch.State {
+        if (accepted.isEmpty() || state.connection != acceptedConnection) return state
+        var next = state
+        for ((rev, album) in accepted) {
+            if (rev > sinceRevision) next = next.requested(album, acceptedConnection)
+        }
+        return next
+    }
 
     // Bound only while the page is in composition. A confirmed album can
     // update its own marks without repeating the search.
     private val searches = mutableSetOf<OutsideSearch>()
 
-    internal fun addSearch(search: OutsideSearch) = synchronized(lock) { searches.add(search) }
+    internal fun addSearch(search: OutsideSearch, connection: Long = 0L, sinceRevision: Long = 0L) {
+        val replay = synchronized(lock) {
+            searches.add(search)
+            if (accepted.isNotEmpty() && (connection == 0L || connection == acceptedConnection)) {
+                acceptedConnection to accepted.filter { it.first > sinceRevision }.map { it.second }
+            } else null
+        }
+        if (replay != null) {
+            val (under, albums) = replay
+            for (album in albums) search.requested(album, under)
+        }
+    }
 
     internal fun removeSearch(search: OutsideSearch) = synchronized(lock) { searches.remove(search) }
 
     internal fun requested(album: String, connection: Long) {
         val active = synchronized(lock) {
+            if (album.isNotEmpty() && connection != 0L) {
+                if (acceptedConnection != connection) {
+                    acceptedConnection = connection
+                    accepted.clear()
+                }
+                revision++
+                accepted.removeAll { it.second == album }
+                accepted.addLast(revision to album)
+                while (accepted.size > MAX_ACCEPTED) accepted.removeFirst()
+            }
             kept = kept?.let { (key, state) -> key to state.requested(album, connection) }
             searches.toList()
         }
         active.forEach { it.requested(album, connection) }
         count.update { it + 1 }
+    }
+
+    internal fun unrequested(album: String, connection: Long) = synchronized(lock) {
+        if (acceptedConnection == connection) accepted.removeAll { it.second == album }
     }
 
     fun changed() {
@@ -115,6 +167,7 @@ class AskedChanges {
     }
 
     companion object {
+        private const val MAX_ACCEPTED = 256
         private val all = java.util.WeakHashMap<Any, AskedChanges>()
 
         /** The account's own (`account`: its graph). */
@@ -141,6 +194,7 @@ interface AskOps {
     suspend fun addArtist(id: String, name: String, connection: Long): Said
     /** `entry`: the row as it was shown, with `connection` the one its list was found under then. */
     suspend fun cancel(entry: org.medianexus.music.core.Pending, connection: Long): Said
+    fun alreadyRequested(album: String, connection: Long): String? = null
 }
 
 /** [AskOps] as the app has them: each is the account's `RequestsPages`' own call. */
@@ -152,6 +206,7 @@ fun askOps(pages: RequestsPages): AskOps = object : AskOps {
     override fun addingNow(name: String) = pages.addingNow(name)
     override suspend fun addArtist(id: String, name: String, connection: Long) = pages.addArtist(id, name, connection)
     override suspend fun cancel(entry: org.medianexus.music.core.Pending, connection: Long) = pages.cancel(entry, connection)
+    override fun alreadyRequested(album: String, connection: Long) = pages.alreadyRequested(album, connection)
 }
 
 /** What asking shows (in the app, the shell's sheet and passing notes). */
@@ -168,6 +223,7 @@ interface AskShow {
     /** Something was asked of Lidarr: pages that show music beyond the library ask again. */
     fun changed()
     fun requested(album: String, connection: Long) = changed()
+    fun unrequested(album: String, connection: Long) {}
 
     enum class Button { REQUEST, ADD_ARTIST }
 }
@@ -277,10 +333,13 @@ class Asker internal constructor(
      * was found under: if that has changed by the time it is asked, it is refused, said,
      * and the pages ask again.
      */
-    fun album(album: String, title: String, by: String, song: String = "", kind: String = "", under: Long) {
+    fun album(album: String, title: String, by: String, song: String = "", kind: String = "", under: Long, already: Boolean = false) {
         if (album.isEmpty() || UnderWay.album(album, under) in underWay.going.value || album in queue.value.liveAlbums(under)) return
         page.launch {
-            when (val asking = ops.asking(album, title, by, song, kind, under)) {
+            val asking = ops.asking(album, title, by, song, kind, under).let {
+                if (already && it is Asking.Ask) Asking.Already(org.medianexus.music.requests.ALREADY_ASKED) else it
+            }
+            when (asking) {
                 // (Not from this page any more: said, and if the page is stale, asked again.)
                 is Asking.Refused -> {
                     show.say(asking.said)
@@ -289,6 +348,10 @@ class Asker internal constructor(
                 is Asking.Already -> show.say(asking.said, wayIn = true)
                 is Asking.Ask -> show.confirm(asking.heading, asking.text, AskShow.Button.REQUEST) {
                     if (album in queue.value.liveAlbums(under)) return@confirm
+                    ops.alreadyRequested(album, under)?.let { words ->
+                        show.say(words, wayIn = true)
+                        return@confirm
+                    }
                     confirmed(UnderWay.album(album, under), SendingAlbum(album, title, by, under)) {
                         val dismiss = show.asking(ops.askingFor(title))
                         val said = try {
@@ -331,7 +394,10 @@ class Asker internal constructor(
         val removal = UnderWay.offList(entry, under)
         confirmed(removal) {
             val said = ops.cancel(entry, under)
-            if (said.done) underWay.removed(removal)
+            if (said.done) {
+                underWay.removed(removal)
+                if (entry.album.isNotEmpty()) show.unrequested(entry.album, under)
+            }
             show.say(said.words)
             done(said.done)
             if (said.done || said.stale) show.changed()
@@ -372,6 +438,7 @@ fun rememberAsker(here: RequestsHere): Asker {
 
                 override fun changed() = AskedChanges.of(here.account).changed()
                 override fun requested(album: String, connection: Long) = AskedChanges.of(here.account).requested(album, connection)
+                override fun unrequested(album: String, connection: Long) = AskedChanges.of(here.account).unrequested(album, connection)
             },
             UnderWay.of(here.account), pages.queue.state,
         )

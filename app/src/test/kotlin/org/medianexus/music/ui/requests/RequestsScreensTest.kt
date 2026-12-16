@@ -701,4 +701,149 @@ class RequestsScreensTest {
         assertNull(AskedChanges.of(account).outsideKept)
         assertEquals(0, AskedChanges.of(other).asked.value)
     }
+
+    @Test
+    fun completionBetweenKeptReadAndAddSearchNeverRevertsPlus() {
+        val release = "rg-return-race"
+        val key = 7L
+        val changes = AskedChanges()
+        val initialFound = Outside(
+            albums = listOf(org.medianexus.music.core.Offer(album = release, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = false)),
+            marksReady = true,
+        )
+        val initialKept = OutsideSearch.State(query = "orchard", found = initialFound, done = true, connection = key)
+        changes.outsideKept = key to initialKept
+
+        // Returning Search reads the old kept state before DisposableEffect calls addSearch.
+        val readBeforeAdd = changes.outsideKept?.takeIf { it.first == key }?.second
+        val returningModel = OutsideSearch({ _, _ -> Found.Got(initialFound, key) }, kept = readBeforeAdd)
+
+        // Completion lands in the window before addSearch.
+        changes.requested(release, key)
+
+        // Now composition attaches the model and its collector writes back what it first read.
+        changes.addSearch(returningModel)
+        changes.outsideKept = key to readBeforeAdd!!
+
+        assertTrue("returning model must pick up the completion that landed before addSearch",
+            returningModel.state.value.found!!.albums.single().requested)
+        assertTrue("kept cache must never revert to the old plus",
+            changes.outsideKept!!.second.found!!.albums.single().requested)
+    }
+
+    @Test
+    fun completionBeforeFirstSearchResultSurvivesEarlierHistoryReply() = runTest {
+        val release = "rg-early-done"
+        val key = 9L
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val staleAnswer = Outside(
+            albums = listOf(org.medianexus.music.core.Offer(album = release, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = false)),
+            songs = listOf(
+                org.medianexus.music.core.SongOffer(
+                    title = "Orchard Song", artist = "Finch", album = release, albumTitle = "Orchard", year = "2024",
+                ) to false,
+            ),
+            marksReady = true,
+        )
+        val model = OutsideSearch({ _, soFar ->
+            entered.complete(Unit)
+            gate.await()
+            soFar(Found.Got(staleAnswer, key))
+            Found.Got(staleAnswer, key)
+        }, elapsed = { testScheduler.currentTime })
+        backgroundScope.launch { model.run() }
+        model.type("orchard")
+        advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
+        runCurrent()
+        assertTrue("search must have started before external completion arrives", entered.isCompleted)
+        assertNull("search must not have delivered a first result yet", model.state.value.found)
+
+        // External completion arrives before the first partial/final result.
+        model.requested(release, key)
+        gate.complete(Unit)
+        runCurrent()
+
+        val found = checkNotNull(model.state.value.found)
+        assertTrue("album card must keep mark from pre-first-result completion", found.albums.single().requested)
+        assertTrue("song row must keep mark from pre-first-result completion", found.songs.single().second)
+    }
+
+    @Test
+    fun unrelatedExternalCompletionsDoNotAccumulateInFinishedSearchConfirmed() {
+        val shownRelease = "rg-shown"
+        val conn = 11L
+        val found = Outside(
+            albums = listOf(org.medianexus.music.core.Offer(album = shownRelease, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = false)),
+            marksReady = true,
+        )
+        val finished = OutsideSearch.State(query = "orchard", found = found, done = true, connection = conn)
+
+        var state = finished
+        repeat(500) { i ->
+            state = state.requested("rg-unrelated-$i", conn)
+        }
+        // Data class equality includes private `confirmed`: unrelated releases must not accumulate.
+        assertEquals("unrelated external completions must not accumulate in finished search state", finished, state)
+
+        val marked = state.requested(shownRelease, conn)
+        assertTrue(marked.found!!.albums.single().requested)
+        // Marking the shown release again after unrelated completions must leave confirmed clean.
+        assertEquals(marked, marked.requested("rg-unrelated-after", conn))
+    }
+
+    @Test
+    fun pendingConfirmedWhileSearchingIsBoundedAndTrimmedOnDone() = runTest {
+        val key = 12L
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val lastRelease = "rg-pending-299"
+        val answer = Outside(
+            albums = listOf(org.medianexus.music.core.Offer(album = lastRelease, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = false)),
+            marksReady = true,
+        )
+        val model = OutsideSearch({ _, _ ->
+            entered.complete(Unit)
+            gate.await()
+            Found.Got(answer, key)
+        }, elapsed = { testScheduler.currentTime })
+        backgroundScope.launch { model.run() }
+        model.type("orchard")
+        advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
+        runCurrent()
+        assertTrue(entered.isCompleted)
+
+        repeat(300) { i -> model.requested("rg-pending-$i", key) }
+        assertEquals("pending confirmed must be capped while searching", OutsideSearch.MAX_CONFIRMED, model.state.value.confirmedCount)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(model.state.value.done)
+        assertTrue("recent pre-result completion must still be applied", model.state.value.found!!.albums.single().requested)
+        assertEquals("confirmed must be trimmed once search finishes with marksReady", 0, model.state.value.confirmedCount)
+    }
+
+    @Test
+    fun snapshotKeptAndKeepOutsideDoNotReplayOlderCompletionOntoFreshSearch() {
+        val release = "rg-reasked"
+        val key = 13L
+        val changes = AskedChanges()
+        changes.requested(release, key)
+
+        // A brand-new Search opens after the earlier completion (so its baselineRevision is current).
+        val snap = changes.snapshotKept(key)
+        val freshFound = Outside(
+            albums = listOf(org.medianexus.music.core.Offer(album = release, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = false)),
+            marksReady = true,
+        )
+        val freshState = OutsideSearch.State(query = "orchard", found = freshFound, done = true, connection = key)
+        val model = OutsideSearch({ _, _ -> Found.Got(freshFound, key) }, kept = freshState)
+        changes.addSearch(model, key, snap.revision)
+        changes.keepOutside(key, freshState, snap.revision)
+
+        assertFalse("fresh search started after earlier completion must not have older acceptance replayed onto it",
+            model.state.value.found!!.albums.single().requested)
+        assertFalse("kept cache for fresh search must keep server truth",
+            changes.outsideKept!!.second.found!!.albums.single().requested)
+    }
 }

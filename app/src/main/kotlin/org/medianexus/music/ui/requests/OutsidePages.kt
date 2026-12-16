@@ -147,7 +147,7 @@ private fun LazyListScope.popular(popular: org.medianexus.music.core.Popular?, c
     itemsIndexed(popular.songs, key = { index, (song, _) -> "popular/$index/${song.album}/${song.title}" }, contentType = { _, _ -> "offer" }) { _, (song, requested) ->
         val ui = LocalUi.current
         val cover = covers[song.album].orEmpty()
-        OfferRow(song, requested, cover, sending = song.album in asker.sending(under), onOpen = { ui.openAlbumOf(song, cover) }, onAsk = { asker.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = under) })
+        OfferRow(song, requested, cover, sending = song.album in asker.sending(under), onOpen = { ui.openAlbumOf(song, cover) }, onAsk = { asker.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = under, already = requested) })
     }
 }
 

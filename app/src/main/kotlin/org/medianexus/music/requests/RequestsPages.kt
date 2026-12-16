@@ -68,6 +68,11 @@ internal const val LIBRARY_HOLD_MILLIS = 20_000L
 /** Phone-only wording for an album request interrupted before it left the phone. */
 internal const val REQUEST_INTERRUPTED = "That request was interrupted. Ask again."
 
+/** Matches core's `Asking::Already` sentence (`core/src/requests.rs`) when no album offer is cached. */
+internal const val ALREADY_ASKED = "That one has already been asked for."
+
+private const val MAX_ACCEPTED_ALBUMS = 256
+
 class RequestsPages internal constructor(
     private val router: RequestsRouter,
     private val person: String,
@@ -110,6 +115,31 @@ class RequestsPages internal constructor(
     private val placedNow = MutableStateFlow(0)
 
     private var holdEnds = 0L
+    private var acceptedUnder = 0L
+    private val acceptedAlbums = LinkedHashSet<String>()
+
+    private fun recordAcceptedLocked(album: String, connection: Long) {
+        if (album.isEmpty() || connection == 0L) return
+        if (acceptedUnder != connection) {
+            acceptedUnder = connection
+            acceptedAlbums.clear()
+        }
+        acceptedAlbums.remove(album)
+        acceptedAlbums.add(album)
+        while (acceptedAlbums.size > MAX_ACCEPTED_ALBUMS) {
+            val it = acceptedAlbums.iterator()
+            it.next()
+            it.remove()
+        }
+    }
+
+    private fun forgetAcceptedLocked(album: String, connection: Long) {
+        if (acceptedUnder == connection) acceptedAlbums.remove(album)
+    }
+
+    internal fun alreadyRequested(album: String, connection: Long): String? = synchronized(this) {
+        if (!closed && connection != 0L && acceptedUnder == connection && album in acceptedAlbums) ALREADY_ASKED else null
+    }
 
     /** How many library copies have been given to core (0: none yet): an open Requests page
      *  reads what was asked for again at each, so what has arrived moves to "Arrived" at once. */
@@ -154,7 +184,11 @@ class RequestsPages internal constructor(
         scope != null && router.access.value.scope == scope && scope.person == person
 
     private fun handleRequestedAlbums(connection: Long, releases: List<String>) {
-        val handle = synchronized(this) { if (closed) null else place }
+        val handle = synchronized(this) {
+            if (closed) return
+            for (release in releases) recordAcceptedLocked(release, connection)
+            place
+        }
         for (release in releases) {
             if (handle != null) runCatching { Core.marked(handle, release, true, connection) }
             onAlbumRequested(release, connection)
@@ -164,6 +198,8 @@ class RequestsPages internal constructor(
     internal fun close() {
         val handle = synchronized(this) {
             closed = true
+            acceptedAlbums.clear()
+            acceptedUnder = 0L
             place.also { place = null }
         }
         if (handle != null) Core.placeClose(handle)
@@ -261,6 +297,7 @@ class RequestsPages internal constructor(
         when {
             at == null -> Asking.Refused(why, stale = false)
             connection != at.connection -> Asking.Refused(RequestsWords["changed"], stale = true)
+            alreadyRequested(album, connection) != null -> Asking.Already(ALREADY_ASKED)
             else -> Core.asking(place, album, title, by, song, kind, connection)
         }
     }
@@ -307,7 +344,10 @@ class RequestsPages internal constructor(
                 else -> throw CancellationException("Requests stopped")
             }
             ready()
-            if (said.done) Core.marked(place, album, true, connection)
+            if (said.done) {
+                synchronized(this@RequestsPages) { recordAcceptedLocked(album, connection) }
+                Core.marked(place, album, true, connection)
+            }
             said
         } catch (e: CancellationException) {
             begun.stop()
@@ -367,6 +407,7 @@ class RequestsPages internal constructor(
         if (!same || connection != at.connection) return@withContext changed
         val begun = Core.cancelling(at, id, entry.album)
         serverChange(begun, at, Words.offTheList(title)) {
+            synchronized(this@RequestsPages) { forgetAcceptedLocked(entry.album, at.connection) }
             Core.marked(place, entry.album, false, at.connection)
         }
     }

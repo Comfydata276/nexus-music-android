@@ -847,4 +847,303 @@ class AlbumRequestAcrossLeaveTest {
             assertEquals("Couldn't reach the Nexus server.", outcome.words)
         }
     }
+
+    @Test
+    fun songRowTickWithNoCachedAlbumOfferSaysAlreadyAndNeverSendsSecondBegin() {
+        val release = "5e1f0000-0000-4000-8000-000000002101"
+        val beginCount = AtomicInteger(0)
+        val queueBody = AtomicReference(queueReply(buildJsonArray {
+            add(albumItem(41, release, "Briar Orchard", "Briar Vane", working()))
+        }))
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "begin" -> {
+                    beginCount.incrementAndGet()
+                    replyWith(buildJsonObject { put("answer", "begun"); put("job", 42) })
+                }
+                "queue" -> queueBody.get()
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        val changes = AskedChanges.of(account)
+
+        // Search returns ONLY a song offer (no cached album offer in core's place).
+        val song = org.medianexus.music.core.SongOffer(
+            title = "Briar Song", artist = "Briar Vane", album = release, albumTitle = "Briar Orchard", year = "2024",
+        )
+        val songOnlyOutside = Outside(songs = listOf(song to false), marksReady = true)
+        val search = OutsideSearch(find = { _, _ -> Found.Got(songOnlyOutside, endpoint.identity) })
+        val searchScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val said = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val confirmOpened = AtomicInteger(0)
+        try {
+            changes.addSearch(search)
+            searchScope.launch { search.run() }
+            search.type("briar song")
+            until { Unit.takeIf { search.state.value.whole } }
+
+            // Wait for other device's job 41 to be seen live, then finish accepted.
+            until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+            queueBody.set(standIn.feature("requests_queue_empty"))
+            pages.queue.refresh()
+            until { Unit.takeIf { search.state.value.found?.songs?.single()?.second == true } }
+
+            // Press the tick through Asker (the exact path OfferRow.onAsk uses).
+            val asker = org.medianexus.music.ui.requests.Asker(
+                page = searchScope,
+                account = searchScope,
+                ops = org.medianexus.music.ui.requests.askOps(pages),
+                show = object : org.medianexus.music.ui.requests.AskShow {
+                    override fun asking(words: String) = ({})
+                    override fun say(words: String, wayIn: Boolean) { said += words to wayIn }
+                    override fun confirm(heading: String, text: String, button: org.medianexus.music.ui.requests.AskShow.Button, onYes: () -> Unit) {
+                        confirmOpened.incrementAndGet()
+                        onYes()
+                    }
+                    override fun changed() = changes.changed()
+                    override fun requested(album: String, connection: Long) = changes.requested(album, connection)
+                },
+                underWay = UnderWay.of(account),
+                queue = pages.queue.state,
+            )
+            asker.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = endpoint.identity)
+            until { said.firstOrNull() ?: Unit.takeIf { confirmOpened.get() > 0 } }
+            assertEquals("tick on song with no cached album offer must not open a confirmation", 0, confirmOpened.get())
+            assertEquals("must not send a second Begin", 0, beginCount.get())
+            assertEquals(listOf("That one has already been asked for." to true), said.toList())
+        } finally {
+            changes.removeSearch(search)
+            searchScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun openConfirmationWhenOtherDeviceFinishesSaysAlreadyAndSendsNoSecondBegin() {
+        val release = "5e1f0000-0000-4000-8000-000000002201"
+        val beginCount = AtomicInteger(0)
+        val queueBody = AtomicReference(standIn.feature("requests_queue_empty"))
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "begin" -> {
+                    beginCount.incrementAndGet()
+                    replyWith(buildJsonObject { put("answer", "begun"); put("job", 52) })
+                }
+                "queue" -> queueBody.get()
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        val changes = AskedChanges.of(account)
+        val searchScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val said = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val openConfirm = AtomicReference<(() -> Unit)?>(null)
+        try {
+            val asker = org.medianexus.music.ui.requests.Asker(
+                page = searchScope,
+                account = searchScope,
+                ops = org.medianexus.music.ui.requests.askOps(pages),
+                show = object : org.medianexus.music.ui.requests.AskShow {
+                    override fun asking(words: String) = ({})
+                    override fun say(words: String, wayIn: Boolean) { said += words to wayIn }
+                    override fun confirm(heading: String, text: String, button: org.medianexus.music.ui.requests.AskShow.Button, onYes: () -> Unit) {
+                        openConfirm.set(onYes)
+                    }
+                    override fun changed() = changes.changed()
+                    override fun requested(album: String, connection: Long) = changes.requested(album, connection)
+                },
+                underWay = UnderWay.of(account),
+                queue = pages.queue.state,
+            )
+            // Person taps + and leaves the confirmation sheet open.
+            asker.album(release, "Clover Orchard", "Clover Vane", under = endpoint.identity)
+            val confirm = until { openConfirm.get() }
+
+            // Meanwhile another device requests the album and its job finishes accepted.
+            queueBody.set(queueReply(buildJsonArray {
+                add(albumItem(51, release, "Clover Orchard", "Clover Vane", working()))
+            }))
+            pages.queue.refresh()
+            until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+            queueBody.set(standIn.feature("requests_queue_empty"))
+            pages.queue.refresh()
+            until { Unit.takeIf { release !in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+
+            // Person taps Request on the still-open confirmation sheet.
+            confirm()
+            until { said.firstOrNull() ?: Unit.takeIf { beginCount.get() > 0 } }
+            assertEquals("open confirmation after other device acceptance must not send Begin", 0, beginCount.get())
+            assertEquals(listOf("That one has already been asked for." to true), said.toList())
+        } finally {
+            searchScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun pressPathThroughAskerAndRealSearchSpeaksOnceOnOwnRequestAndStaysSilentOnOtherDevice() {
+        val ownRelease = "5e1f0000-0000-4000-8000-000000000101"
+        val pcRelease = "5e1f0000-0000-4000-8000-000000002301"
+        val afterCalls = AtomicInteger(0)
+        val ownDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val queueBody = AtomicReference(standIn.feature("requests_queue_empty"))
+        val toasts = CopyOnWriteArrayList<String>()
+        val graph = app.graph
+        val toastJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+            graph.toasts.shown.collect { toasts += it }
+        }
+        val searchScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        try {
+            standIn.signIn(app)
+            standIn.answer = { request ->
+                if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+                else when (ask(request)) {
+                    "find_any" -> standIn.feature("album_offer")
+                    "begin" -> {
+                        queueBody.set(queueReply(buildJsonArray {
+                            add(albumItem(61, ownRelease, "Orchard", "Finch", working()))
+                        }))
+                        replyWith(buildJsonObject { put("answer", "begun"); put("job", 61) })
+                    }
+                    "after" -> {
+                        afterCalls.incrementAndGet()
+                        if (!ownDone.get()) replyWith(buildJsonObject { put("answer", "working") })
+                        else replyWith(buildJsonObject {
+                            put("answer", "done")
+                            put("result", buildJsonObject { put("done", "requested"); put("placed", true) })
+                        })
+                    }
+                    "queue" -> queueBody.get()
+                    else -> standIn.feature("requests_ready")
+                }
+            }
+            graph.resumed.value = true
+            val account = until { graph.accounts.state.value }
+            val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+            val pages = checkNotNull(account.requestsPages)
+            val changes = AskedChanges.of(account)
+
+            // Real OutsideSearch.run() (not a pre-seeded finished state).
+            val searchOutside = Outside(
+                albums = listOf(
+                    Offer(album = ownRelease, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = false),
+                    Offer(album = pcRelease, artistId = "ar-2", title = "Linden Orchard", artist = "Linden Vane", year = "2024", requested = false),
+                ),
+                marksReady = true,
+            )
+            val snap = changes.snapshotKept(endpoint.identity)
+            val search = OutsideSearch(find = { _, _ -> Found.Got(searchOutside, endpoint.identity) }, kept = snap.state)
+            changes.addSearch(search, endpoint.identity, snap.revision)
+            searchScope.launch { search.run() }
+            search.type("orchard")
+            until { Unit.takeIf { search.state.value.whole } }
+
+            // 1. PC requests pcRelease while Search is open -> marked silently, zero toasts.
+            queueBody.set(queueReply(buildJsonArray {
+                add(albumItem(60, pcRelease, "Linden Orchard", "Linden Vane", working()))
+            }))
+            pages.queue.refresh()
+            until { pcRelease.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+            queueBody.set(standIn.feature("requests_queue_empty"))
+            pages.queue.refresh()
+            until { Unit.takeIf { search.state.value.found?.albums?.first { it.album == pcRelease }?.requested == true } }
+            assertTrue("other-device acceptance must emit zero toasts: $toasts", toasts.isEmpty())
+
+            // 2. Person presses + on ownRelease through Asker -> confirms -> locks while job 61 is live -> unlocks -> finishes.
+            val asker = org.medianexus.music.ui.requests.Asker(
+                page = searchScope,
+                account = searchScope,
+                ops = org.medianexus.music.ui.requests.askOps(pages),
+                show = object : org.medianexus.music.ui.requests.AskShow {
+                    override fun asking(words: String) = graph.toasts.whileAsking(words)
+                    override fun say(words: String, wayIn: Boolean) { graph.toasts.show(words) }
+                    override fun confirm(heading: String, text: String, button: org.medianexus.music.ui.requests.AskShow.Button, onYes: () -> Unit) {
+                        onYes()
+                    }
+                    override fun changed() = changes.changed()
+                    override fun requested(album: String, connection: Long) = changes.requested(album, connection)
+                },
+                underWay = UnderWay.of(account),
+                queue = pages.queue.state,
+            )
+            asker.album(ownRelease, "Orchard", "Finch", under = endpoint.identity)
+            // Verify the queue actually saw job 61 live before locking.
+            pages.queue.refresh()
+            until { ownRelease.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+
+            graph.resumed.value = false
+            until { Unit.takeIf { graph.requestsRouter.liveEndpoint.value == null } }
+            ownDone.set(true)
+            queueBody.set(standIn.feature("requests_queue_empty"))
+            graph.resumed.value = true
+
+            val expectedToast = Words.askedFor("Orchard")
+            until { Unit.takeIf { search.state.value.found?.albums?.first { it.album == ownRelease }?.requested == true && expectedToast in toasts } }
+            runBlocking { kotlinx.coroutines.delay(200) }
+            assertEquals("Asker must speak the own-request success toast exactly once: $toasts", 1, toasts.count { it == expectedToast })
+        } finally {
+            toastJob.cancel()
+            searchScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun closedRequestsPagesSuppressesCallbacksAndNonAlbumJobsNeverMarkAlbums() {
+        val release = "5e1f0000-0000-4000-8000-000000002401"
+        val queueBody = AtomicReference(queueReply(buildJsonArray {
+            add(buildJsonObject {
+                put("job", 70)
+                put("kind", "batch")
+                put("release", JsonNull)
+                put("artist_id", JsonNull)
+                put("title", "Batch of 2")
+                put("artist", "")
+                put("cover", "")
+                put("state", buildJsonObject {
+                    put("state", "batch_working")
+                    put("added", 0)
+                    put("total", 2)
+                })
+            })
+        }))
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "queue" -> queueBody.get()
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        val changes = AskedChanges.of(account)
+        val askedBefore = changes.asked.value
+
+        // Batch job 70 appears live, then vanishes: must never mark album offers or bump asked.
+        until { Unit.takeIf { pages.queue.state.value.inProgress.any { it.job == 70L } } }
+        queueBody.set(standIn.feature("requests_queue_empty"))
+        pages.queue.refresh()
+        until { Unit.takeIf { pages.queue.state.value.inProgress.isEmpty() } }
+        runBlocking { kotlinx.coroutines.delay(150) }
+        assertEquals("non-album batch completion must not fire album-requested callback", askedBefore, changes.asked.value)
+        assertEquals(null, pages.alreadyRequested(release, endpoint.identity))
+
+        // Close pages (as during sign-out) and ensure alreadyRequested clears and late queue completion is ignored.
+        pages.close()
+        assertEquals(null, pages.alreadyRequested(release, endpoint.identity))
+    }
 }
