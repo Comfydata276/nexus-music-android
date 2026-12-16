@@ -3,6 +3,7 @@ package org.medianexus.music.ui.requests
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -284,14 +285,16 @@ class SearchFailedTest {
      */
     @Test
     fun fourQuickSearchesDoNotPileUpAndNothingWaitsWithTheAppInTheBack() = runBlocking {
+        val started = Channel<String>(Channel.UNLIMITED)
         val waiting = AtomicInteger()
         val most = AtomicInteger()
         val asks = AtomicInteger()
         val stopped = AtomicInteger()
         // (Core's read refused busy: asks, pauses a second, asks again, up to 90 times.)
-        fun busyRead(operation: Long): Found<Outside> {
+        fun busyRead(operation: Long, words: String): Found<Outside> {
             most.accumulateAndGet(waiting.incrementAndGet(), ::maxOf)
             try {
+                started.trySend(words)
                 repeat(90) {
                     asks.incrementAndGet()
                     if (!CoreHttp.pause(operation, 1_000)) {
@@ -304,11 +307,13 @@ class SearchFailedTest {
                 waiting.decrementAndGet()
             }
         }
-        val model = OutsideSearch({ _, _ -> CoreHttp.looking { operation -> busyRead(operation) } }, waitMillis = 50)
+        val model = OutsideSearch({ words, _ -> CoreHttp.looking { operation -> busyRead(operation, words) } }, waitMillis = 50)
         val front = launch(Dispatchers.Default) { model.run() }
         for (words in listOf("ember coast", "tin lantern", "marrow lake", "paper tides")) {
             model.type(words)
-            delay(400)
+            // A count of one alone could still be the previous read. Wait for this worker
+            // to enter the count, even when the look pool takes a while to start it.
+            assertEquals(words, withTimeout(2_000) { started.receive() })
             assertEquals("only the newest words wait for their turn ($words)", 1, waiting.get())
         }
         assertEquals(1, most.get())
