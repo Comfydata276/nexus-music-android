@@ -30,6 +30,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,6 +46,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
 
 /**
@@ -76,13 +78,35 @@ class HeldHistoryQuestionTest {
     private fun held(ask: Boolean = true, working: Boolean = false, words: String? = null, account: String = "7") =
         HeldStatus("b0", account, ask, working, words)
 
-    @After
-    fun end() {
-        for (controller in made) runCatching { if (!controller.get().isDestroyed) controller.pause().stop().destroy() }
-        frames()
+    @Before
+    fun pauseChoreographer() {
+        // Without pausing Choreographer, an endless animation (TextButton's working spinner) makes
+        // scheduleVsync() advance SystemClock and post the next frame immediately inside idle(), so
+        // idleFor() loops forever until Robolectric's ShadowTrace fills the heap and kills Compose.
+        ShadowChoreographer.setPaused(true)
     }
 
-    private fun frames(millis: Long = 200) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+    @After
+    fun end() {
+        try {
+            for (controller in made) runCatching { if (!controller.get().isDestroyed) controller.pause().stop().destroy() }
+            frames()
+        } finally {
+            ShadowChoreographer.setPaused(false)
+        }
+    }
+
+    private fun frames(millis: Long = 200) {
+        val looper = shadowOf(Looper.getMainLooper())
+        val end = SystemClock.uptimeMillis() + millis
+        val step = ((ShadowChoreographer.getFrameDelay().toNanos() + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+        looper.idle()
+        while (true) {
+            val now = SystemClock.uptimeMillis()
+            if (now >= end) break
+            looper.idleFor(minOf(step, end - now), TimeUnit.MILLISECONDS)
+        }
+    }
 
     private fun composeRoots(view: View): List<ViewRootForTest> = when (view) {
         is ViewRootForTest -> listOf(view)
@@ -354,6 +378,10 @@ class HeldHistoryQuestionTest {
         back()
         assertTrue("still at the password", HeldWords.password in texts())
         assertEquals(emptyList<String>(), told.said)
+        status.value = held()
+        frames()
+        assertTrue("recomposition stays alive after the working spinner", enabled("Back"))
+        assertFalse(HeldWords.working in texts())
     }
 
     /** A rotation makes the screen anew: the question is there again at once, where it was, with
