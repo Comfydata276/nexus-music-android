@@ -8,17 +8,44 @@ import re
 import stat
 import sys
 
-# The JNI panic hook runs *before* catch_unwind. Account for one exact probe site
-# only with its passing test in the same attempt. Includes the two older positions
-# of stopForTheTest in retained runs. A moved site or an extra panic stays visible.
+# JNI deliberately prints only the location, never the panic payload. Resolve
+# that location against the gated source and require a passing XML witness in
+# the same attempt. Never excuse a whole file or even a second identical hook.
 PROBES = {
     ("org.medianexus.music.core.CoreTest",
      "a panic in the library is an exception here without the panic's own words, and the next call works"):
-        {"src/lib.rs:943:62", "src/lib.rs:944:62", "src/lib.rs:951:62"},
+        ("lib.rs", "stop", 'call(env, input, |given: String| -> Result<(), String> { panic!("{given}") })'),
     ("org.medianexus.music.core.CoreHttpTest",
      "a panic in the library while it holds an answer is the one exception, and the answer is let go"):
-        {"src/requests.rs:257:24"},
+        ("requests.rs", "wireProbe", '"panic" => panic!("the probe was asked to, holding an answer"),'),
 }
+
+
+def probe_sites(run, report):
+    """Match a unique statement inside the named JNI function. Drift fails visibly."""
+    sites = {}
+    folder = os.path.join(run, "bin")
+    if not os.path.lexists(folder) or not stat.S_ISDIR(os.lstat(folder).st_mode):
+        return sites
+    for case, (filename, function, statement) in PROBES.items():
+        path = os.path.join(folder, filename)
+        if not os.path.lexists(path):
+            continue
+        source = b"".join(report.chunks(path, 256 << 10)).decode()
+        signature = f'pub extern "system" fn Java_org_medianexus_music_core_Core_{function}<'
+        inside = False
+        matches = []
+        for number, line in enumerate(source.split("\n"), 1):
+            if line.startswith(signature):
+                inside = True
+            elif line.startswith("}"):
+                inside = False
+            elif inside and line.strip() == statement:
+                matches.append(f"src/{filename}:{number}:{line.index('panic!') + 1}")
+        if len(matches) == 1:
+            sites[case] = matches[0]
+    return sites
+
 
 THREAD = re.compile(r'Exception in thread "(.*?)"\s+([\w.$]+)(?=:|\s|$)')
 VM_ERROR = re.compile(r"(?:java\.lang\.)?(OutOfMemoryError|StackOverflowError)(?=:|$)")
@@ -192,7 +219,7 @@ class Stream:
                 self.emit("java.lang." + termination[1])
         elif PANIC.match(line):
             site = line.removeprefix("nexus-core: panicked at ")
-            probe = next((p for p in self.probes if site in PROBES[p]), None)
+            probe = next((p for p in self.probes if site == self.report.sites.get(p)), None)
             if probe:
                 self.probes.remove(probe)
                 return
@@ -352,6 +379,7 @@ class Warnings:
 
 
 def collect(run, report):
+    report.sites = probe_sites(run, report)
     recorded = set()
     # Bound the small step manifest independently of the logs.
     steps = b"".join(report.chunks(os.path.join(run, "steps.tsv"), 65536)).decode()

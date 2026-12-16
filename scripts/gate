@@ -324,6 +324,11 @@ date +%s > "$run/asked"
 : > "$run/lock"
 mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$here/gate.time-budget" "$run/bin/"
 cp -p "$here/gate-observe" "$here/gate_uncaught.py" "$run/bin/"
+# Pin the two JNI probe sources with the observer, even if HEAD later moves.
+# Missing evidence leaves the corresponding panic visible.
+for source in lib.rs requests.rs; do
+  git cat-file blob "$commit:native/src/$source" > "$run/bin/$source" || rm -f -- "$run/bin/$source"
+done
 wrapped=0
 if caller_holds_one_gate; then
   wrapped=1
