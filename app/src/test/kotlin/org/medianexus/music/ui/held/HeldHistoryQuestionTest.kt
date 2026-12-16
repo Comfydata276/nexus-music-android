@@ -490,4 +490,68 @@ class HeldHistoryQuestionTest {
     @Test
     @Config(qualifiers = "w411dp-h640dp-mdpi")
     fun everyButtonCanBeReachedAt640dpHighAndTwiceTheType() = everyButtonCanBeReached(keys = 330)
+
+    /** The longest unconfirmed sentence is laid out whole without clipping at 320 dp x 2.0, and
+     *  every action button stays reachable whole. */
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun longUnconfirmedSentenceAndAllButtonsFitAt320dpTwiceTheType() {
+        val longWords = "Your Nexus server didn't answer in time, so your choice may or may not have gone through. Try again in a moment."
+        RuntimeEnvironmentFont.twice()
+        asked(held(words = longWords))
+        assertTrue("long sentence present: ${texts()}", longWords in texts())
+        val statusLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        nodes(up()).first { longWords in words(it) && it.config.getOrNull(SemanticsActions.GetTextLayoutResult) != null }
+            .config[SemanticsActions.GetTextLayoutResult].action!!.invoke(statusLayouts)
+        val statusLayout = statusLayouts.single()
+        assertFalse("long sentence is not cut off",
+            statusLayout.didOverflowHeight || (0 until statusLayout.lineCount).any(statusLayout::isLineEllipsized))
+        for (name in listOf(HeldWords.later, HeldWords.delete, HeldWords.keep)) {
+            val scroll = nodes(up()).firstOrNull { it.config.getOrNull(SemanticsActions.ScrollBy) != null }
+            scroll?.config?.get(SemanticsActions.ScrollBy)?.action?.invoke(0f, -10_000f)
+            frames(1_000)
+            var tries = 0
+            fun whole(): Boolean {
+                composeRoots(up()).forEach { it.measureAndLayoutForTest() }
+                val node = button(name)
+                val seen = node.boundsInRoot
+                return seen.height >= node.size.height - 1 && seen.width >= node.size.width - 1 && seen.height >= 48 &&
+                    node.boundsInWindow.bottom <= up().height
+            }
+            while (!whole() && tries++ < 40) {
+                scroll!!.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 60f)
+                frames(500)
+            }
+            assertTrue("$name reachable whole at 320dp x 2.0", whole())
+        }
+    }
+
+    /** Leaving the app or recreating the activity while working keeps the box working (Back still
+     *  ignored, nothing lost); if core settles while away, returning sees no dialog. */
+    @Test
+    fun leavingAndReturningWhileWorkingKeepsTheBoxWorkingAndNeverDropsTheAnswer() {
+        val controller = asked(held(working = true))
+        assertTrue(HeldWords.working in texts())
+        back()
+        assertNotNull("Back ignored while working", dialog())
+        assertEquals(emptyList<String>(), told.said)
+        val kept = android.os.Bundle()
+        controller.saveInstanceState(kept).pause().stop().destroy()
+        val again = Robolectric.buildActivity(ComponentActivity::class.java).setup(kept)
+        made += again
+        show(again)
+        frames()
+        assertNotNull("still up and working on return", dialog())
+        assertTrue(HeldWords.working in texts())
+        for (name in listOf(HeldWords.later, HeldWords.delete, HeldWords.keep)) assertFalse(name, enabled(name))
+        back()
+        assertEquals(emptyList<String>(), told.said)
+        // If core settles while the activity is stopped, returning sees the dialog gone.
+        again.pause().stop()
+        frames()
+        status.value = null
+        again.start().resume()
+        frames()
+        assertNull("settled while away", dialog())
+    }
 }

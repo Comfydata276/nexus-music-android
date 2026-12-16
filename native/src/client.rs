@@ -608,8 +608,8 @@ mod connect_tests {
     #[test]
     fn a_server_offers_jams_by_cores_word() {
         let given = |words: &str| match serde_json::from_str(words) { Ok(FormIn::Offers { has }) => offers(&has), _ => panic!() };
-        assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams2"]}"#)["jams"], true);
-        assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams","live_1"]}"#)["jams"], false);
+        assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams3"]}"#)["jams"], true);
+        assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams2","jams","live_1"]}"#)["jams"], false);
         assert_eq!(given(r#"{"kind":"offers","has":[]}"#)["jams"], false);
     }
 }

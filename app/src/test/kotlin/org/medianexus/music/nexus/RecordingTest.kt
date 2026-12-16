@@ -605,9 +605,10 @@ class RecordingTest {
         val plain = phoneHello()
         assertEquals(plain, phoneHello("lyrics_search"))
         assertEquals(plain, phoneHello("jams"))
-        // (Core's word for them since the pin of H1p.)
+        // (Core's word for them since the pin of N1-held / J6, and the ones before it.)
         assertEquals(plain, phoneHello("jams2"))
-        assertEquals(plain, phoneHello("lyrics_search", "jams", "jams2"))
+        assertEquals(plain, phoneHello("jams3"))
+        assertEquals(plain, phoneHello("lyrics_search", "jams", "jams2", "jams3"))
     }
 
     @Test fun checkedHelloDistinguishesOmittedOffAndUnreadableDefaults() {

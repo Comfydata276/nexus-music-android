@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -94,8 +95,8 @@ class HeldHistoryTest {
         @JvmStatic @AfterClass fun untrust() = BackendStandIn.untrust()
 
         /** What a server of the line says it can do (Jams in the word of today's core, and in the
-         *  one before it). The phone makes use of the first alone. */
-        private val NEW = listOf("held_history_1", "jams2", "jams", "lyrics_search")
+         *  ones before it). The phone makes use of the first alone. */
+        private val NEW = listOf("held_history_1", "jams3", "jams2", "jams", "lyrics_search")
         private const val HELD = "/nexus/api/events/held"
         private const val SEND = "/nexus/api/events/send"
         private const val PASSWORD = "a made up password"
@@ -141,6 +142,27 @@ class HeldHistoryTest {
             override fun seal(plain: ByteArray) = plain
             override fun open(sealed: ByteArray): ByteArray? = sealed
         }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
+    }
+
+    /** Looks until it is so, advancing the fake clock 1:1 with real wall time so core's
+     *  `elapsedRealtime()` stays in lockstep with `WakeTimer`'s real `ScheduledExecutorService`
+     *  (the 5x warp in [found] jumps 10 fake seconds during a single 2 s real timer wait). */
+    private fun <T : Any> foundAtRealPace(what: String, seconds: Long = 20, look: () -> T?): T = runBlocking {
+        withTimeoutOrNull(seconds * 1_000) {
+            var last = System.nanoTime()
+            var found = look()
+            while (found == null) {
+                delay(40)
+                val now = System.nanoTime()
+                val dt = (now - last) / 1_000_000L
+                if (dt > 0) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(dt))
+                    last += dt * 1_000_000L
+                }
+                found = look()
+            }
+            found
+        } ?: throw AssertionError("not found: $what; asked ${standIn.asked.toList()}")
     }
 
     /** Looks until it is so, the app's clock going on meanwhile. */
@@ -283,7 +305,7 @@ class HeldHistoryTest {
     /** A server from before this is asked nothing about it. */
     @Test
     fun h1pAServerThatDoesNotOfferItIsNeverAsked() {
-        heldServer(has = listOf("jams2", "lyrics_search"))
+        heldServer(has = listOf("jams3", "jams2", "lyrics_search"))
         val nexus = signedIn()
         song(1)
         found("the plays tried") { askedOf(Regex("events/send")).firstOrNull() }
@@ -483,18 +505,270 @@ class HeldHistoryTest {
         found("nothing held with nobody signed in") { Unit.takeIf { nexus.held.value == null && nexus.shown.value?.screen == "sign_in" } }
     }
 
-    /** An answer that gets no answer says so, and can be given again. */
+    /** A written answer whose reply is lost (unstamped 502) stays working while core checks the
+     *  server up to the reconciliation limit; when trusted looks still report Held it says
+     *  "That didn't go through. Try again." (never "Couldn't reach") and can be given again. */
     @Test
     fun h1pAnAnswerThatDoesNotArriveCanBeGivenAgain() {
-        heldServer()
+        val lookTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        answers(NEW) { request ->
+            when (request.url.encodedPath) {
+                HELD -> {
+                    val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                    said += body
+                    if (answersOf(body) == null) {
+                        lookTimes += android.os.SystemClock.elapsedRealtime()
+                        standIn.feature(history)
+                    } else {
+                        refusals.poll()?.invoke() ?: run { history = "history_open"; standIn.feature(history) }
+                    }
+                }
+                else -> null
+            }
+        }
         refusals += { MockResponse.Builder().code(502).build() }
         val nexus = signedIn()
         held(nexus)
+        lookTimes.clear()
         nexus.heldKeep()
-        val status = found("not reached") { nexus.held.value?.takeIf { it.words != null && !it.working } }
-        assertEquals("Couldn't reach your Nexus server. Try again.", status.words)
+        foundAtRealPace("reconciles via looks after lost reply") { Unit.takeIf { lookTimes.isNotEmpty() } }
+        assertTrue("stays working while reconciling", nexus.held.value?.working == true)
+        val status = foundAtRealPace("reconciliation ends still held", seconds = 20) {
+            nexus.held.value?.takeIf { it.words != null && !it.working }
+        }
+        assertTrue("expected multiple spaced looks during 10 s reconciliation, got ${lookTimes.size}: $lookTimes",
+            lookTimes.size >= 4)
+        assertEquals("That didn't go through. Try again.", status.words)
+        assertTrue(status.ask)
         nexus.heldKeep()
         found("kept") { Unit.takeIf { nexus.held.value == null } }
+    }
+
+    /** A written "Keep it" that commits on the server and then times out stays working, reconciles
+     *  via a fresh look, settles with core's words (never "Couldn't reach"), and releases plays
+     *  made while the question was up. */
+    @Test
+    fun h1pWrittenKeepWithLostReplyReconcilesAndReleasesWaitingPlays() {
+        takes = true
+        val toasts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val statuses = java.util.concurrent.CopyOnWriteArrayList<HeldStatus?>()
+        heldServer()
+        val nexus = signedIn()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val collecting = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            app.graph.toasts.shown.collect { toasts += it }
+        }
+        val watching = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            nexus.held.collect { statuses += it }
+        }
+        try {
+            held(nexus)
+            statuses.clear()
+            song(1)
+            song(2)
+            pass(5)
+            assertEquals("nothing sent while held", emptyList<Any>(), taken.toList())
+            val looksBefore = looks()
+            Nexus.withinForTests = 400L
+            refusals += {
+                history = "history_open"
+                MockResponse.Builder()
+                    .headersDelay(2_000, TimeUnit.MILLISECONDS)
+                    .code(200)
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"done":{"result":{"history":"open"}}}""")
+                    .build()
+            }
+            nexus.heldKeep()
+            found("settled via reconciliation look", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
+            found("settled toast delivered", seconds = 5) {
+                toasts.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
+            }
+            assertTrue("asked the server again to reconcile", looks() > looksBefore)
+            assertFalse("never showed Couldn't reach in held status: $statuses",
+                statuses.any { it?.words?.contains("Couldn't reach") == true })
+            assertFalse("never dropped working before settling: $statuses",
+                statuses.dropWhile { it?.working != true }.any { it != null && !it.working })
+            assertFalse("never claimed unreached in toasts: $toasts", toasts.any { "Couldn't reach" in it })
+            found("waiting plays released", seconds = 15) { Unit.takeIf { taken.size >= 2 } }
+            assertEquals(listOf("Song 1 (pressed_here)", "Song 2 (pressed_here)"), taken.map { it.second })
+        } finally {
+            Nexus.withinForTests = null
+            collecting.cancel()
+            watching.cancel()
+        }
+    }
+
+    /** A written answer whose reply is lost and whose reconciliation looks all fail ends with
+     *  core's long unconfirmed sentence (never "Couldn't reach"); a later press checks first and
+     *  settles without sending a second answer once the server reports Open. */
+    @Test
+    fun h1pWrittenAnswerWithFailingLooksEndsUnconfirmedAndSettlesOnLaterLook() {
+        var failLooks = false
+        answers(NEW) { request ->
+            when (request.url.encodedPath) {
+                HELD -> {
+                    val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+                    said += body
+                    if (answersOf(body) == null) {
+                        if (failLooks) MockResponse.Builder().code(502).build() else standIn.feature(history)
+                    } else {
+                        refusals.poll()?.invoke() ?: run { history = "history_open"; standIn.feature(history) }
+                    }
+                }
+                else -> null
+            }
+        }
+        val nexus = signedIn()
+        held(nexus)
+        val toasts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val collecting = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+            .launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                app.graph.toasts.shown.collect { toasts += it }
+            }
+        try {
+            refusals += {
+                failLooks = true
+                MockResponse.Builder().code(502).build()
+            }
+            val answersBefore = answered().size
+            nexus.heldKeep()
+            val status = foundAtRealPace("unconfirmed after reconciliation bound", seconds = 25) {
+                nexus.held.value?.takeIf { it.words != null && !it.working }
+            }
+            assertEquals(
+                "Your Nexus server didn't answer in time, so your choice may or may not have gone through. Try again in a moment.",
+                status.words,
+            )
+            assertTrue(status.ask)
+            assertEquals("only the first answer was sent", answersBefore + 1, answered().size)
+
+            // Server now answers Open to the outstanding look; pressing Keep it again checks first
+            // and settles without sending a second answer.
+            failLooks = false
+            history = "history_open"
+            nexus.heldKeep()
+            found("settled on look before retry", seconds = 15) { Unit.takeIf { nexus.held.value == null } }
+            found("settled toast delivered", seconds = 5) {
+                toasts.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
+            }
+            assertEquals("no second answer sent", answersBefore + 1, answered().size)
+        } finally {
+            collecting.cancel()
+        }
+    }
+
+    /** The password branch keeps its own refusal words and reconciles a committed timeout cleanly. */
+    @Test
+    fun h1pPasswordBranchKeepsItsOwnWordsAndReconcilesLostReply() {
+        heldServer()
+        val nexus = signedIn()
+        val toasts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val statuses = java.util.concurrent.CopyOnWriteArrayList<HeldStatus?>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val collecting = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            app.graph.toasts.shown.collect { toasts += it }
+        }
+        val watching = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            nexus.held.collect { statuses += it }
+        }
+        try {
+            held(nexus)
+            refusals += { standIn.feature("wrong_login") }
+            nexus.heldDeleteAgain("not it")
+            val wrong = found("wrong password words") { nexus.held.value?.takeIf { it.words != null && !it.working } }
+            assertEquals("That password didn't match. Try again.", wrong.words)
+
+            statuses.clear()
+            val looksBefore = looks()
+            Nexus.withinForTests = 400L
+            refusals += {
+                history = "history_open"
+                MockResponse.Builder()
+                    .headersDelay(2_000, TimeUnit.MILLISECONDS)
+                    .code(200)
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"done":{"result":{"history":"open"}}}""")
+                    .build()
+            }
+            nexus.heldDeleteAgain(PASSWORD)
+            found("password branch settled via look", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
+            found("settled toast delivered", seconds = 5) {
+                toasts.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
+            }
+            assertTrue("reconciled via look", looks() > looksBefore)
+            assertFalse("never showed Couldn't reach in held status: $statuses",
+                statuses.any { it?.words?.contains("Couldn't reach") == true })
+            assertFalse("never dropped working before settling: $statuses",
+                statuses.dropWhile { it?.working != true }.any { it != null && !it.working })
+            assertFalse("never claimed unreached in toasts: $toasts", toasts.any { "Couldn't reach" in it })
+        } finally {
+            Nexus.withinForTests = null
+            collecting.cancel()
+            watching.cancel()
+        }
+    }
+
+    /** Leaving the app (activity paused/stopped) while an answer is working does not lose the
+     *  answer: reconciliation finishes in the background, waiting plays go, and returning sees the
+     *  question gone with the settled toast queued for display. */
+    @Test
+    fun h1pLeavingAppWhileWorkingDoesNotLoseTheAnswer() {
+        takes = true
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        val statuses = java.util.concurrent.CopyOnWriteArrayList<HeldStatus?>()
+        val watching = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+            .launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                nexus.held.collect { statuses += it }
+            }
+        song(1)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                org.medianexus.music.ui.parts.ToastHost(app.graph.toasts)
+            }
+        }
+        frames()
+        val holdReply = java.util.concurrent.CountDownLatch(1)
+        val received = java.util.concurrent.CountDownLatch(1)
+        try {
+            statuses.clear()
+            refusals += {
+                history = "history_open"
+                received.countDown()
+                holdReply.await(15, TimeUnit.SECONDS)
+                MockResponse.Builder().code(502).build()
+            }
+            nexus.heldKeep()
+            assertTrue("server received Keep", received.await(10, TimeUnit.SECONDS))
+            assertTrue("working while reply held", nexus.held.value?.working == true)
+            // Leave the app / lock screen while working.
+            app.graph.resumed.value = false
+            controller.pause().stop()
+            frames()
+            holdReply.countDown()
+            found("settled while stopped", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
+            found("play released while stopped", seconds = 15) { Unit.takeIf { taken.isNotEmpty() } }
+            assertFalse("never showed Couldn't reach while stopped: $statuses",
+                statuses.any { it?.words?.contains("Couldn't reach") == true })
+            assertFalse("never dropped working before settling while stopped: $statuses",
+                statuses.dropWhile { it?.working != true }.any { it != null && !it.working })
+            // Return to the app: toast was kept while stopped and now presents to the user.
+            controller.start().resume()
+            app.graph.resumed.value = true
+            frames()
+            assertNull("question is gone on return", nexus.held.value)
+            assertEquals(
+                "That has been answered. Your listening is being added to your history again.",
+                app.graph.toasts.presentation.value?.toast?.text,
+            )
+        } finally {
+            holdReply.countDown()
+            watching.cancel()
+        }
     }
 
     /** Whether the server offers Jams is known for what a deletion takes with it, by core's word
@@ -502,7 +776,7 @@ class HeldHistoryTest {
     @Test
     fun h1pWhetherTheServerOffersJamsIsKnown() {
         history = "history_open"
-        heldServer(has = listOf("jams2"))
+        heldServer(has = listOf("jams3"))
         val nexus = signedIn()
         found("offered") { Unit.takeIf { nexus.offersJams.value } }
         nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
@@ -512,7 +786,7 @@ class HeldHistoryTest {
     @Test
     fun h1pAServerWithoutJamsOffersNone() {
         history = "history_open"
-        heldServer(has = listOf("jams", "held_history_1"))
+        heldServer(has = listOf("jams2", "jams", "held_history_1"))
         val nexus = signedIn()
         found("asked what the history is") { Unit.takeIf { looks() > 0 } }
         assertFalse(nexus.offersJams.value)
