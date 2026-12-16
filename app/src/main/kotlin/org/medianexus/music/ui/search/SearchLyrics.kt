@@ -99,7 +99,7 @@ internal fun rememberLyricRows(
     val ordinary = answer.found.songs
     var hits by remember(source, submission) { mutableStateOf<LyricHits?>(null) }
     LaunchedEffect(source, submission) {
-        val quiet = (SearchModel.WAIT_MILLIS - (System.nanoTime() - model.typedAt) / 1_000_000L).coerceAtLeast(0)
+        val quiet = (SearchModel.WAIT_MILLIS - (System.nanoTime() - model.typedAt) / 1_000_000L).coerceIn(0, SearchModel.WAIT_MILLIS)
         val heard = optional {
             source.lookup(answer.query, quiet) { model.submissionKey == submission }
         } ?: return@LaunchedEffect
