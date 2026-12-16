@@ -161,7 +161,7 @@ class AlbumRequestAcrossLeaveTest {
     }
 
     @Test
-    fun processKilledWhileLiveFinishesRequestedUpdatesSearchAndSaysAsked() {
+    fun processKilledWhileLiveFinishesRequestedMarksSearchSilently() {
         val release = "5e1f0000-0000-4000-8000-000000001301"
         val queueBody = AtomicReference(queueReply(buildJsonArray { add(albumItem(3, release, "Silver Orchard", "Silver Vane", working())) }))
         val toasts = CopyOnWriteArrayList<String>()
@@ -190,7 +190,7 @@ class AlbumRequestAcrossLeaveTest {
             until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
             assertFalse(search.state.value.found!!.albums.single().requested)
 
-            // Server finishes job 3 (accepted) -> next queue read drops it from inProgress.
+            // Server finishes job 3 (accepted) -> next queue read marks Requested silently (no toast).
             queueBody.set(queueReply(buildJsonArray {}))
             pages.queue.refresh()
 
@@ -198,14 +198,16 @@ class AlbumRequestAcrossLeaveTest {
             until { Unit.takeIf { search.state.value.found!!.albums.single().requested } }
             assertTrue("kept search also updated to Requested", changes.outsideKept?.second?.found?.albums?.single()?.requested == true)
             assertTrue("other outside pages notified to refresh", changes.asked.value > askedBefore)
-            until { Unit.takeIf { Words.askedFor("Silver Orchard") in toasts } }
+            runBlocking { kotlinx.coroutines.delay(150) }
+            assertTrue("non-own finished album must not show a toast: $toasts", toasts.isEmpty())
+            assertEquals(null, graph.toasts.presentation.value)
         } finally {
             job.cancel()
         }
     }
 
     @Test
-    fun processKilledWhileLiveFinishesFailedRestoresPlusAndSaysReason() {
+    fun processKilledWhileLiveFinishesFailedRestoresPlusSilently() {
         val release = "5e1f0000-0000-4000-8000-000000001201"
         val queueBody = AtomicReference(queueReply(buildJsonArray { add(albumItem(6, release, "Indigo Orchard", "Indigo Vane", working())) }))
         val toasts = CopyOnWriteArrayList<String>()
@@ -231,21 +233,23 @@ class AlbumRequestAcrossLeaveTest {
 
             until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
 
-            // Server moves job 6 to failed -> "+" truthfully returns and the usual failure sentence is said.
+            // Server moves job 6 to failed -> "+" returns truthfully, Requests shows the failure, no phone toast.
             queueBody.set(queueReply(buildJsonArray { add(albumItem(6, release, "Indigo Orchard", "Indigo Vane", failed("lidarr_refused"))) }))
             pages.queue.refresh()
 
             until { Unit.takeIf { pages.queue.state.value.inProgress.isEmpty() && pages.queue.state.value.failed.any { it.job == 6L } } }
-            until { Unit.takeIf { "The request could not be completed. Try again in a moment." in toasts } }
+            runBlocking { kotlinx.coroutines.delay(150) }
             assertFalse("failed album must not be marked Requested", search.state.value.found!!.albums.single().requested)
             assertFalse(release in pages.queue.state.value.liveAlbums(endpoint.identity))
+            assertTrue("non-own failed album must not show a toast: $toasts", toasts.isEmpty())
+            assertEquals(null, graph.toasts.presentation.value)
         } finally {
             job.cancel()
         }
     }
 
     @Test
-    fun otherDeviceRequestsSameAlbumWhileSearchOpenUpdatesToRequested() {
+    fun otherDeviceRequestsSameAlbumWhileSearchOpenMarksRequestedSilently() {
         val release = "5e1f0000-0000-4000-8000-000000001001"
         val queueBody = AtomicReference(queueReply(buildJsonArray {}))
         val toasts = CopyOnWriteArrayList<String>()
@@ -279,20 +283,71 @@ class AlbumRequestAcrossLeaveTest {
 
             until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
 
-            // Other device's job finishes on the server -> Search switches from "Asking…" straight to "Requested".
+            // Other device's job finishes on the server -> Search switches from "Asking…" to "Requested" with no toast.
             queueBody.set(queueReply(buildJsonArray {}))
             pages.queue.refresh()
 
             until { Unit.takeIf { search.state.value.found!!.albums.single().requested } }
             assertTrue(changes.outsideKept?.second?.found?.albums?.single()?.requested == true)
-            until { Unit.takeIf { Words.askedFor("Amber Orchard") in toasts } }
+            runBlocking { kotlinx.coroutines.delay(150) }
+            assertTrue("other device request must not toast on phone: $toasts", toasts.isEmpty())
+            assertEquals(null, graph.toasts.presentation.value)
         } finally {
             job.cancel()
         }
     }
 
     @Test
-    fun liveAlbumSurvivesServerOutageThenFinishesOnRecovery() {
+    fun otherDeviceRequestsAlbumWithSearchClosedSaysNothingAnywhere() {
+        val releaseOk = "5e1f0000-0000-4000-8000-000000001501"
+        val releaseFail = "5e1f0000-0000-4000-8000-000000001601"
+        val queueBody = AtomicReference(queueReply(buildJsonArray {
+            add(albumItem(14, releaseOk, "Bronze Orchard", "Bronze Vane", working()))
+            add(albumItem(15, releaseFail, "Cedar Orchard", "Cedar Vane", working()))
+        }))
+        val toasts = CopyOnWriteArrayList<String>()
+        val graph = app.graph
+        val job = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+            graph.toasts.shown.collect { toasts += it }
+        }
+        try {
+            standIn.signIn(app)
+            standIn.answer = { request ->
+                if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+                else when (ask(request)) {
+                    "queue" -> queueBody.get()
+                    else -> standIn.feature("requests_ready")
+                }
+            }
+            graph.resumed.value = true
+            val account = until { graph.accounts.state.value }
+            val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+            val pages = checkNotNull(account.requestsPages)
+            val changes = AskedChanges.of(account)
+            val askedBefore = changes.asked.value
+
+            // Search is closed (no active OutsideSearch and no outsideKept).
+            assertEquals(null, changes.outsideKept)
+            until { Unit.takeIf { releaseOk in pages.queue.state.value.liveAlbums(endpoint.identity) && releaseFail in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+
+            // One finishes accepted, one finishes failed on the PC -> nothing said anywhere on the phone.
+            queueBody.set(queueReply(buildJsonArray {
+                add(albumItem(15, releaseFail, "Cedar Orchard", "Cedar Vane", failed("lidarr_refused")))
+            }))
+            pages.queue.refresh()
+
+            until { Unit.takeIf { pages.queue.state.value.inProgress.isEmpty() && pages.queue.state.value.failed.any { it.job == 15L } } }
+            until { Unit.takeIf { changes.asked.value > askedBefore } }
+            runBlocking { kotlinx.coroutines.delay(150) }
+            assertTrue("nothing must be said on the phone for another device's requests: $toasts", toasts.isEmpty())
+            assertEquals(null, graph.toasts.presentation.value)
+        } finally {
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun liveAlbumSurvivesServerOutageThenFinishesOnRecoverySilently() {
         val release = "5e1f0000-0000-4000-8000-000000001401"
         val queueResponse = AtomicReference<MockResponse>(
             queueReply(buildJsonArray { add(albumItem(5, release, "Olive Orchard", "Olive Vane", working())) }),
@@ -326,12 +381,14 @@ class AlbumRequestAcrossLeaveTest {
             until { Unit.takeIf { pages.queue.state.value.error != null } }
             assertTrue("live row kept across transient outage", release in pages.queue.state.value.liveAlbums(endpoint.identity))
 
-            // Server recovers after the album finished.
+            // Server recovers after the album finished -> marked Requested silently.
             queueResponse.set(queueReply(buildJsonArray {}))
             pages.queue.refresh()
 
             until { Unit.takeIf { search.state.value.found!!.albums.single().requested } }
-            until { Unit.takeIf { Words.askedFor("Olive Orchard") in toasts } }
+            runBlocking { kotlinx.coroutines.delay(150) }
+            assertTrue("no toast for non-own album finishing across outage: $toasts", toasts.isEmpty())
+            assertEquals(null, graph.toasts.presentation.value)
         } finally {
             job.cancel()
         }

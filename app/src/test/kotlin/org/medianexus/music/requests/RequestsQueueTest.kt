@@ -599,7 +599,7 @@ class RequestsQueueTest {
     }
 
     @Test
-    fun finishedLiveAlbumsReportRequestedOrFailedAndSkipOwnInFlightJobs() = runTest {
+    fun finishedLiveAlbumsMarkOnlyExternalRequestedJobsAndSkipFailedOrOwn() = runTest {
         val a = scope(1)
         val conn = 42L
         val target = object : QueueTarget {
@@ -622,7 +622,7 @@ class RequestsQueueTest {
             QueueReply.Got(emptyList(), listOf(row(3, "Indigo Orchard", "Indigo Vane · The request could not be completed. Try again in a moment.")), "Requests", failedItem),
         ))
         var own = setOf("rg-own")
-        val finished = mutableListOf<Pair<Long, List<FinishedAlbum>>>()
+        val requested = mutableListOf<Pair<Long, List<String>>>()
         val q = RequestsQueue(
             person = checkNotNull(a.person),
             scope = backgroundScope,
@@ -634,31 +634,28 @@ class RequestsQueueTest {
             ownWork = MutableStateFlow(false),
             read = { replies.removeFirst() },
             ownAlbumsNow = { under -> if (under == conn) own else emptySet() },
-            onAlbumsFinished = { under, list -> finished += under to list },
+            onAlbumsRequested = { under, releases -> requested += under to releases },
         )
         runCurrent()
-        // Own request ends before the queue's next read: must still be recognized as own and not emitted.
+        // Own request ends before the queue's next read: must still be recognized as own and skipped.
         own = emptySet()
         q.refresh()
         runCurrent()
-        assertTrue("own album job must not emit external completion", finished.isEmpty())
+        assertTrue("own album job must not emit external mark", requested.isEmpty())
 
-        // External (or post-restart) live album succeeds -> emits Requested.
+        // External (or post-restart) live album succeeds -> emits release to mark silently.
         q.refresh()
         runCurrent()
         q.refresh()
         runCurrent()
-        assertEquals(listOf(conn to listOf(FinishedAlbum.Requested(2, "rg-other", "Amber Orchard"))), finished)
+        assertEquals(listOf(conn to listOf("rg-other")), requested)
 
-        // External (or post-restart) live album fails -> emits Failed with core's sentence (artist prefix stripped).
+        // External (or post-restart) live album fails -> must not be marked requested.
         q.refresh()
         runCurrent()
         q.refresh()
         runCurrent()
-        assertEquals(
-            FinishedAlbum.Failed(3, "rg-fail", "Indigo Orchard", "The request could not be completed. Try again in a moment."),
-            finished.last().second.single(),
-        )
+        assertEquals(listOf(conn to listOf("rg-other")), requested)
     }
 
     @Test

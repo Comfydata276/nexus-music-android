@@ -79,7 +79,6 @@ class RequestsPages internal constructor(
     underWayGoing: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
     ownAlbumsNow: (Long) -> Set<String> = { emptySet() },
     private val onAlbumRequested: (String, Long) -> Unit = { _, _ -> },
-    private val onAlbumSaid: (String) -> Unit = {},
 ) {
     internal val serverBatch = ServerBatch(dir)
     internal val queue = RequestsQueue(
@@ -91,7 +90,7 @@ class RequestsPages internal constructor(
         read = { target -> parseQueueReply(Core.nexusRequestsQueue((target as EndpointQueueTarget).endpoint)) },
         onRecovered = router::refresh,
         ownAlbumsNow = ownAlbumsNow,
-        onAlbumsFinished = ::handleFinishedAlbums,
+        onAlbumsRequested = ::handleRequestedAlbums,
     )
     private val suggestionsFile = Kept(File(dir, "nexus-requests-suggestions.json"), KeptSuggestions.serializer(), KeptSuggestions(), note)
     private var suggested: KeptSuggestions? = null
@@ -151,19 +150,11 @@ class RequestsPages internal constructor(
     internal fun batchVisible(scope: AppScope?): Boolean =
         scope != null && router.access.value.scope == scope && scope.person == person
 
-    private fun handleFinishedAlbums(connection: Long, finished: List<FinishedAlbum>) {
-        for (album in finished) {
-            when (album) {
-                is FinishedAlbum.Requested -> {
-                    val handle = synchronized(this) { if (closed) null else place }
-                    if (handle != null) runCatching { Core.marked(handle, album.release, true, connection) }
-                    onAlbumRequested(album.release, connection)
-                    if (album.title.isNotEmpty()) onAlbumSaid(Words.askedFor(album.title))
-                }
-                is FinishedAlbum.Failed -> {
-                    if (album.words.isNotEmpty()) onAlbumSaid(album.words)
-                }
-            }
+    private fun handleRequestedAlbums(connection: Long, releases: List<String>) {
+        val handle = synchronized(this) { if (closed) null else place }
+        for (release in releases) {
+            if (handle != null) runCatching { Core.marked(handle, release, true, connection) }
+            onAlbumRequested(release, connection)
         }
     }
 

@@ -15,16 +15,7 @@ internal const val QUEUE_ELSEWHERE_MILLIS = 10_000L
 
 internal data class QueueRow(val job: Long, val title: String, val detail: String)
 
-internal data class LiveAlbum(val job: Long, val release: String, val title: String, val artist: String)
-
-internal sealed interface FinishedAlbum {
-    val job: Long
-    val release: String
-    val title: String
-
-    data class Requested(override val job: Long, override val release: String, override val title: String) : FinishedAlbum
-    data class Failed(override val job: Long, override val release: String, override val title: String, val words: String) : FinishedAlbum
-}
+internal data class LiveAlbum(val job: Long, val release: String)
 
 internal data class QueueView(
     val scope: AppScope? = null,
@@ -44,12 +35,7 @@ internal data class QueueView(
             val job = (row["job"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
             if (job !in live) return@mapNotNull null
             val release = (row["release"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            LiveAlbum(
-                job = job,
-                release = release,
-                title = (row["title"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                artist = (row["artist"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-            )
+            LiveAlbum(job = job, release = release)
         }
     }
 
@@ -88,7 +74,7 @@ internal data class QueueApplied(
     val view: QueueView,
     val liveChanged: Boolean = false,
     val recovered: Boolean = false,
-    val finishedAlbums: List<FinishedAlbum> = emptyList(),
+    val finishedRequested: List<LiveAlbum> = emptyList(),
 )
 
 internal interface QueueTarget {
@@ -128,19 +114,9 @@ internal fun applyQueueReply(
         is QueueReply.Got -> {
             val next = QueueView(desired, reply.inProgress, reply.failed, reply.sidebar, error = null, items = reply.items)
             val stillLive = next.inProgress.mapTo(hashSetOf()) { it.job }
-            val failedByJob = next.failed.associateBy { it.job }
-            val finished = base.liveAlbumRows().mapNotNull { album ->
-                if (album.job in stillLive) return@mapNotNull null
-                val failed = failedByJob[album.job]
-                if (failed != null) {
-                    val prefix = "${album.artist} · "
-                    val why = if (album.artist.isNotEmpty() && failed.detail.startsWith(prefix)) failed.detail.removePrefix(prefix) else failed.detail
-                    FinishedAlbum.Failed(album.job, album.release, album.title, why)
-                } else {
-                    FinishedAlbum.Requested(album.job, album.release, album.title)
-                }
-            }
-            QueueApplied(next, liveChanged = base.inProgress != next.inProgress, recovered = base.error != null, finishedAlbums = finished)
+            val failedJobs = next.failed.mapTo(hashSetOf()) { it.job }
+            val requested = base.liveAlbumRows().filter { it.job !in stillLive && it.job !in failedJobs }
+            QueueApplied(next, liveChanged = base.inProgress != next.inProgress, recovered = base.error != null, finishedRequested = requested)
         }
     }
 }
@@ -176,7 +152,7 @@ internal class RequestsQueue(
     private val read: suspend (QueueTarget) -> QueueReply,
     private val onRecovered: () -> Unit = {},
     private val ownAlbumsNow: (Long) -> Set<String> = { emptySet() },
-    private val onAlbumsFinished: (Long, List<FinishedAlbum>) -> Unit = { _, _ -> },
+    private val onAlbumsRequested: (Long, List<String>) -> Unit = { _, _ -> },
 ) {
     private val shown = MutableStateFlow(QueueView())
     val state: StateFlow<QueueView> = shown.asStateFlow()
@@ -243,9 +219,11 @@ internal class RequestsQueue(
                             for (album in applied.view.liveAlbumRows(nextConnection)) {
                                 if (album.release in own) ownJobs += album.job
                             }
-                            if (applied.finishedAlbums.isNotEmpty() && (previousConnection == null || previousConnection == nextConnection)) {
-                                val external = applied.finishedAlbums.filterNot { it.job in ownJobs || it.release in own }
-                                if (external.isNotEmpty()) onAlbumsFinished(nextConnection, external)
+                            if (applied.finishedRequested.isNotEmpty() && (previousConnection == null || previousConnection == nextConnection)) {
+                                val external = applied.finishedRequested
+                                    .filterNot { it.job in ownJobs || it.release in own }
+                                    .map { it.release }
+                                if (external.isNotEmpty()) onAlbumsRequested(nextConnection, external)
                             }
                             ownJobs.retainAll(stillLive)
                         }
