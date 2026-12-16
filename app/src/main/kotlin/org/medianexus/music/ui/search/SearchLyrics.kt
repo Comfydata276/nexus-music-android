@@ -112,14 +112,17 @@ internal fun rememberLyricRows(
     var rows by remember(found, ordinary) { mutableStateOf<LyricRows?>(null) }
     LaunchedEffect(found, ordinary, gestures) {
         val merged = optional { found.rows(ordinary) } ?: return@LaunchedEffect
-        snapshotFlow { gestures.idle() && ui.menu == null && ui.sheet == null }.first { it }
-        if (source.current() && model.submissionKey == submission &&
-            model.state.value.resultsFor(box.text.toString())?.found?.songs == ordinary) {
-            // At the very top an artist/album shelf that was first must let new songs
-            // appear above it. Elsewhere the existing LazyColumn keys anchor the scroll.
-            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.requestScrollToItem(0)
-            rows = merged
-        }
+        fun idle() = gestures.idle() && ui.menu == null && ui.sheet == null
+        do {
+            snapshotFlow { idle() }.first { it }
+            if (!source.current() || model.submissionKey != submission ||
+                model.state.value.resultsFor(box.text.toString())?.found?.songs != ordinary) return@LaunchedEffect
+            // A press may have begun between the idle emission and resuming on Main.
+        } while (!idle())
+        // At the very top an artist/album shelf that was first must let new songs
+        // appear above it. Elsewhere the existing LazyColumn keys anchor the scroll.
+        if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.requestScrollToItem(0)
+        rows = merged
     }
     return rows
 }
