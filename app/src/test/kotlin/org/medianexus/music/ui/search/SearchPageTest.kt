@@ -1017,6 +1017,41 @@ class SearchPageTest {
         }
     }
 
+    @Test
+    fun aLateHelloCannotMoveResultsUnderAnExistingPress() {
+        val first = Song(id = "title", title = "Saffron bells")
+        val match = Song(id = "chime", title = "West wind")
+        val checkedOnMain = CompletableDeferred<Unit>()
+        val source = LyricSearch(lyricCopy(listOf(first, match)), lyricScope, { true }, clock = {
+            if (Looper.myLooper() == Looper.getMainLooper()) checkedOnMain.complete(Unit)
+            0L
+        }) { _, _ ->
+            org.medianexus.music.nexus.FeatureResult.Checked(200,
+                """{"hits":[{"id":"chime","line":"Saffron bells drift west"},{"id":"title"}]}""")
+        }
+        screen(firstAnswer = Found(songs = listOf(first)), keepFirstWaiting = true,
+            withDownloadMarks = true, lyrics = source) { w ->
+            // A saved library is ready before hello grants the page a lyric source.
+            w.availableLyrics.value = null
+            w.firstMayAnswer.complete(Unit)
+            w.find(first.title)
+            val heading = w.nodes().first {
+                it.has(app.getString(R.string.songs)) && !it.config.contains(SemanticsProperties.Selected)
+            }.boundsInRoot.center
+            val before = w.node(first.title).boundsInRoot
+            val press = w.down(heading)
+            w.availableLyrics.value = source
+            w.until("the late hello allowed the reply through") { checkedOnMain.isCompleted }
+            repeat(8) { w.frame(16) }
+            assertFalse(w.visible("Lyrics match"))
+            assertFalse(w.visible(match.title))
+            assertEquals(before, w.node(first.title).boundsInRoot)
+            w.up(press, heading)
+            w.find("Lyrics match")
+            w.find(match.title)
+        }
+    }
+
     private fun screen(
         song: Song? = oldSong,
         outside: Boolean = false,
@@ -1057,6 +1092,7 @@ class SearchPageTest {
         val haptics = arrayListOf<HapticFeedbackType>()
         val covers = CopyOnWriteArrayList<String>()
         val cancelledCovers = CopyOnWriteArrayList<String>()
+        val availableLyrics = mutableStateOf(lyrics)
         val firstMayAnswer = CompletableDeferred<Unit>().apply { if (!keepFirstWaiting) complete(Unit) }
         val waitingForB = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Found>()
@@ -1155,7 +1191,7 @@ class SearchPageTest {
                             if (searchOpen.value) entries.SaveableStateProvider("search") {
                                 val entryModel = remember { newModel() }
                                 SideEffect { model = entryModel }
-                                SearchPage(entryModel, field, outside.takeIf { hasOutside }, downloadMarks, onResultsComposed, lyrics) { _, picked -> played += picked.id }
+                                SearchPage(entryModel, field, outside.takeIf { hasOutside }, downloadMarks, onResultsComposed, availableLyrics.value) { _, picked -> played += picked.id }
                             }
                         }
                     }

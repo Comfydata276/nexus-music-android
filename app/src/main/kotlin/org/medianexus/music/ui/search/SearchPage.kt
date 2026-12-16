@@ -207,7 +207,8 @@ internal fun SearchPage(
     val look = key(stream) { stream.collectAsStateWithLifecycle() }
     val asker = here?.let { org.medianexus.music.ui.requests.rememberAsker(it) }
     val source = if (offline) null else lyrics ?: rememberLyricSearch(whole)
-    val gestures = if (source == null) null else remember(source) { SearchGestures() }
+    // A press on local results can start before hello supplies a lyric source.
+    val gestures = remember(model) { SearchGestures() }
     var retained by remember(model, stream) { mutableStateOf<SearchProjection?>(null) }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = 8.dp, bottom = 4.dp)) {
@@ -263,7 +264,7 @@ internal fun SearchPage(
                 remember(playlists, kept) { playlists.filter { "playlist:${it.id}" in kept } }
             } else playlists
             val pinned = settings.value.pinnedPlaylists
-            val extra = if (source != null && gestures != null && source.snapshot === answer.snapshot) {
+            val extra = if (source != null && source.snapshot === answer.snapshot) {
                 rememberLyricRows(source, answer, model, box, list, gestures)
             } else null
             val view = remember(answer, shownPlaylists, chip, pinned, extra) {
@@ -327,7 +328,7 @@ internal fun SearchPage(
             val tryOutsideAgain: () -> Unit = remember(outside) {
                 { outside?.again(tryAgain = true) }
             }
-            Box(gestures?.observe(Modifier.fillMaxSize()) ?: Modifier.fillMaxSize()) {
+            Box(gestures.observe(Modifier.fillMaxSize())) {
                 SearchAnswer(
                     display, list, maxWidthOfPage, liked, marks, canChoose, showAllSongs,
                     tryAgain, tryOutsideAgain, playSong, onResultsComposed, gestures,
@@ -351,7 +352,7 @@ private fun SearchAnswer(
     tryOutsideAgain: () -> Unit,
     playSong: (Ui, Song) -> Unit,
     onResultsComposed: (() -> Unit)?,
-    gestures: SearchGestures?,
+    gestures: SearchGestures,
 ) {
     if (onResultsComposed != null) SideEffect(onResultsComposed)
     val ui = LocalUi.current
@@ -363,8 +364,8 @@ private fun SearchAnswer(
     // (for example a like) can keep those choices.
     val songIds = remember(view.songs) { view.songs.map { it.id } }
     val selection = remember(submissionKey, songIds) { Selection() }
-    gestures?.track(list)
-    if (gestures != null) DisposableEffect(gestures, selection) {
+    gestures.track(list)
+    DisposableEffect(gestures, selection) {
         gestures.selection = selection
         onDispose { gestures.selection = null }
     }
@@ -594,9 +595,9 @@ private fun Modifier.answerInput(interactive: Boolean): Modifier =
 
 /** A shelf can keep its composition across replies, with fresh scroll state for a new submission. */
 @Composable
-private fun rememberShelfScroll(submission: String, gestures: SearchGestures?): LazyListState = key(submission) {
+private fun rememberShelfScroll(submission: String, gestures: SearchGestures): LazyListState = key(submission) {
     val state = rememberLazyListState()
-    gestures?.track(state)
+    gestures.track(state)
     state
 }
 
