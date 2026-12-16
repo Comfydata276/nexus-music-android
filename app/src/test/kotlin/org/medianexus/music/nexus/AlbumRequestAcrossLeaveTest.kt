@@ -644,4 +644,207 @@ class AlbumRequestAcrossLeaveTest {
             job.cancel()
         }
     }
+
+    /** Standalone real Nexus + RequestsRouter + RequestsPages harness exposing `afterHttpPreparedForTests` and `offlineNow`. */
+    private fun withPreHeaderHarness(
+        onPrepared: (String) -> Unit = {},
+        block: (
+            nexus: Nexus,
+            front: kotlinx.coroutines.flow.MutableStateFlow<Boolean>,
+            offline: java.util.concurrent.atomic.AtomicBoolean,
+            router: org.medianexus.music.requests.RequestsRouter,
+            pages: org.medianexus.music.requests.RequestsPages,
+            endpoint: FeatureEndpoint,
+            scope: AppScope,
+        ) -> Unit,
+    ) {
+        val dir = java.nio.file.Files.createTempDirectory("n2-preheader").toFile()
+        val offline = java.util.concurrent.atomic.AtomicBoolean(false)
+        val front = kotlinx.coroutines.flow.MutableStateFlow(true)
+        val box = object : org.medianexus.music.store.SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray) = sealed
+        }
+        val nexus = Nexus(
+            kept = NexusKept(java.io.File(dir, "signin"), java.io.File(dir, "device"), box),
+            side = object : Nexus.Side {
+                override fun handLogin(music: KeptMusic, account: KeptAccount?, generation: String) {}
+                override fun notKept() {}
+                override fun refused(count: String, generation: String) {}
+                override fun musicForgotten(account: KeptAccount?, leaveOffline: Boolean) {}
+                override fun inside(host: String): Boolean? = null
+                override val permission: Boolean? = null
+            },
+            userAgent = "nexus-test",
+            appVersion = "0.9.0",
+            deviceName = "Test phone",
+            offlineNow = { offline.get() },
+            afterHttpPreparedForTests = onPrepared,
+        )
+        val testScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val router = org.medianexus.music.requests.RequestsRouter(front, interactive = { true })
+        var pages: org.medianexus.music.requests.RequestsPages? = null
+        try {
+            standIn.backendThere = true
+            nexus.start()
+            nexus.press(buildJsonObject {
+                put("sign_in", buildJsonObject {
+                    put("address", standIn.address)
+                    put("email", "tester@example.org")
+                    put("password", "a password long enough")
+                })
+            })
+            val session = until { nexus.appSession.value?.takeIf { it.verified } }
+            testScope.launch { router.follow(nexus) }
+            val endpoint = until { router.liveEndpoint.value }
+            pages = org.medianexus.music.requests.RequestsPages(
+                router = router,
+                person = checkNotNull(session.scope.person),
+                home = null,
+                scope = testScope,
+                dir = java.io.File(dir, "requests").apply { mkdirs() },
+                library = kotlinx.coroutines.flow.MutableStateFlow(org.medianexus.music.core.LibraryLists(emptyList(), emptyList(), emptyList())),
+                played = { emptyList() },
+                similar = { emptyList() },
+            )
+            block(nexus, front, offline, router, pages, endpoint, session.scope)
+        } finally {
+            pages?.close()
+            testScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            nexus.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun beginDroppedBeforeHeadersOnLockSaysInterruptedAndPlusWorks() {
+        val release = "5e1f0000-0000-4000-8000-000000000101"
+        val armPark = java.util.concurrent.atomic.AtomicBoolean(false)
+        val beginParked = CountDownLatch(1)
+        val releaseBegin = CountDownLatch(1)
+        val beginCount = AtomicInteger(0)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "find_any" -> {
+                    armPark.set(true)
+                    standIn.feature("album_offer")
+                }
+                "begin" -> {
+                    beginCount.incrementAndGet()
+                    replyWith(buildJsonObject { put("answer", "begun"); put("job", 31) })
+                }
+                "after" -> replyWith(buildJsonObject {
+                    put("answer", "done")
+                    put("result", buildJsonObject { put("done", "requested"); put("placed", true) })
+                })
+                "queue" -> standIn.feature("requests_queue_empty")
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        withPreHeaderHarness(
+            onPrepared = { path ->
+                if (path == "/nexus/api/requests" && armPark.compareAndSet(true, false)) {
+                    beginParked.countDown()
+                    check(releaseBegin.await(15, TimeUnit.SECONDS)) { "test did not release Begin" }
+                }
+            },
+        ) { nexus, front, _, router, pages, endpoint, scope ->
+            val outcome = runBlocking {
+                val call = async(Dispatchers.Default) { pages.request(release, "Orchard", endpoint.identity) }
+                assertTrue("Begin did not park before headers", beginParked.await(15, TimeUnit.SECONDS))
+                front.value = false
+                until { Unit.takeIf { router.liveEndpoint.value == null } }
+                assertTrue("server line must still be online on plain lock", nexus.featureOnline(scope))
+                assertFalse("endpoint must be inactive while locked", endpoint.active())
+                releaseBegin.countDown()
+                kotlinx.coroutines.delay(250)
+                assertTrue("request call must wait for unlock instead of finishing while locked", call.isActive)
+                assertEquals("zero Begin bytes must reach server", 0, beginCount.get())
+                front.value = true
+                withTimeout(30_000) { call.await() }
+            }
+            assertFalse(outcome.done)
+            assertEquals("That request was interrupted. Ask again.", outcome.words)
+            assertEquals("still zero Begin calls before retry", 0, beginCount.get())
+
+            // Pressing the plus again while unlocked must succeed.
+            val retry = runBlocking { withTimeout(30_000) { pages.request(release, "Orchard", endpoint.identity) } }
+            assertTrue("retrying the plus after interrupted must succeed: $retry", retry.done)
+            assertEquals(Words.askedFor("Orchard"), retry.words)
+            assertEquals(1, beginCount.get())
+        }
+    }
+
+    @Test
+    fun trueUnreachableInFrontSaysCouldNotReachNexusServer() {
+        val release = "5e1f0000-0000-4000-8000-000000000101"
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "find_any" -> standIn.feature("album_offer")
+                "begin" -> MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseSocket()).build()
+                "queue" -> standIn.feature("requests_queue_empty")
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        withPreHeaderHarness { nexus, _, _, _, pages, endpoint, scope ->
+            assertTrue(nexus.featureOnline(scope))
+            assertTrue(endpoint.active())
+            val outcome = runBlocking { withTimeout(30_000) { pages.request(release, "Orchard", endpoint.identity) } }
+            assertFalse(outcome.done)
+            assertEquals("Couldn't reach the Nexus server.", outcome.words)
+        }
+    }
+
+    @Test
+    fun serverLineGoneAndAppNotInFrontSaysCouldNotReachNotInterrupted() {
+        val release = "5e1f0000-0000-4000-8000-000000000101"
+        val armPark = java.util.concurrent.atomic.AtomicBoolean(false)
+        val beginParked = CountDownLatch(1)
+        val releaseBegin = CountDownLatch(1)
+        val beginCount = AtomicInteger(0)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "find_any" -> {
+                    armPark.set(true)
+                    standIn.feature("album_offer")
+                }
+                "begin" -> {
+                    beginCount.incrementAndGet()
+                    standIn.feature("batch_begun")
+                }
+                "queue" -> standIn.feature("requests_queue_empty")
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        withPreHeaderHarness(
+            onPrepared = { path ->
+                if (path == "/nexus/api/requests" && armPark.compareAndSet(true, false)) {
+                    beginParked.countDown()
+                    check(releaseBegin.await(15, TimeUnit.SECONDS)) { "test did not release Begin" }
+                }
+            },
+        ) { nexus, front, offline, router, pages, endpoint, scope ->
+            val outcome = runBlocking {
+                val call = async(Dispatchers.Default) { pages.request(release, "Orchard", endpoint.identity) }
+                assertTrue("Begin did not park before headers", beginParked.await(15, TimeUnit.SECONDS))
+                offline.set(true)
+                front.value = false
+                until { Unit.takeIf { router.liveEndpoint.value == null } }
+                assertFalse("server line must be offline", nexus.featureOnline(scope))
+                assertFalse("endpoint must be inactive", endpoint.active())
+                releaseBegin.countDown()
+                kotlinx.coroutines.delay(250)
+                assertTrue("request call must stay pending until return", call.isActive)
+                assertEquals("zero Begin bytes must reach server", 0, beginCount.get())
+                offline.set(false)
+                front.value = true
+                withTimeout(30_000) { call.await() }
+            }
+            assertFalse(outcome.done)
+            assertEquals("Couldn't reach the Nexus server.", outcome.words)
+        }
+    }
 }

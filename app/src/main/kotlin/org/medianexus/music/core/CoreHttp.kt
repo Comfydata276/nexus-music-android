@@ -868,7 +868,8 @@ internal object CoreHttp {
                 }
                 FeatureResult.Stopped, FeatureResult.HelloPending -> stopped
                 FeatureResult.NoRoom -> { doing.noRoom = true; failed(NOT_MADE) }
-                FeatureResult.Invalid, FeatureResult.Unreachable, FeatureResult.NotAvailable,
+                FeatureResult.Unreachable -> if (doing.isStopped || (endpoint.nexus.featureOnline(endpoint.scope) && !endpoint.active())) stopped else failed(NOT_MADE)
+                FeatureResult.Invalid, FeatureResult.NotAvailable,
                 FeatureResult.Unsure, FeatureResult.NotYet, is FeatureResult.Done -> failed(NOT_MADE)
             }
         } catch (_: CancellationException) {
