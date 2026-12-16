@@ -1052,6 +1052,99 @@ class SearchPageTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w320dp-h680dp-mdpi")
+    fun unmarkedSongRowsBesideLyricsDoNotClipAt320dpAndTwiceTheType() {
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            val unmarkedOne = Song(id = "one", title = "Hour One", artist = "Slow Signal", album = "Long Hours")
+            val marked = Song(id = "two", title = "Hour Two", artist = "Slow Signal", album = "Long Hours")
+            val unmarkedTwo = Song(id = "three", title = "Hour Three", artist = "Slow Signal", album = "Long Hours")
+            val longArtist = Song(id = "four", title = "Copper One", artist = "Marrow Lane Ensemble", album = "Copper Rooms")
+            val songs = listOf(unmarkedOne, marked, unmarkedTwo, longArtist)
+            val source = LyricSearch(lyricCopy(songs), lyricScope, { true }, { 0L }) { _, _ ->
+                org.medianexus.music.nexus.FeatureResult.Checked(200,
+                    """{"hits":[{"id":"two","line":"Slow signal from our cabin"}]}""")
+            }
+            screen(firstAnswer = Found(songs = songs), withDownloadMarks = true, lyrics = source) { w ->
+                w.find("Lyrics match")
+                w.chooseChip(app.getString(R.string.songs))
+                w.find(unmarkedOne.title)
+                w.find("Lyrics match")
+                val rowBounds = listOf(unmarkedOne, marked, unmarkedTwo).map { song ->
+                    val row = w.node(song.title)
+                    val artistText = "${song.artist} • ${song.album}"
+                    val unmerged = w.unmergedNodes().filter {
+                        it.boundsInRoot.top >= row.boundsInRoot.top - 1f &&
+                            it.boundsInRoot.bottom <= row.boundsInRoot.bottom + 1f
+                    }
+                    val titleNode = unmerged.first { it.has(song.title) && it.config.contains(SemanticsActions.GetTextLayoutResult) }
+                    val artistNode = unmerged.first { it.has(artistText) && it.config.contains(SemanticsActions.GetTextLayoutResult) }
+                    fun layoutOf(node: SemanticsNode): androidx.compose.ui.text.TextLayoutResult {
+                        val out = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                        node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(out)
+                        return out.single()
+                    }
+                    val titleLayout = layoutOf(titleNode)
+                    val artistLayout = layoutOf(artistNode)
+                    val titleNeeded = titleLayout.getLineBottom(titleLayout.lineCount - 1)
+                    val artistNeeded = artistLayout.getLineBottom(artistLayout.lineCount - 1)
+                    assertTrue(
+                        "${song.title} title clipped vertically (box=${titleNode.boundsInRoot.height}, layout=${titleLayout.size.height}, needed=$titleNeeded)",
+                        titleNode.boundsInRoot.height + 1f >= titleNeeded && titleLayout.size.height + 1f >= titleNeeded,
+                    )
+                    assertTrue(
+                        "${song.title} artist clipped vertically (box=${artistNode.boundsInRoot.height}, layout=${artistLayout.size.height}, needed=$artistNeeded)",
+                        artistNode.boundsInRoot.height + 1f >= artistNeeded && artistLayout.size.height + 1f >= artistNeeded,
+                    )
+                    assertTrue(
+                        "${song.title} title extends outside row (${titleNode.boundsInRoot} vs ${row.boundsInRoot})",
+                        titleNode.boundsInRoot.top >= row.boundsInRoot.top - 1f && titleNode.boundsInRoot.bottom <= row.boundsInRoot.bottom + 1f,
+                    )
+                    assertTrue(
+                        "${song.title} artist extends outside row (${artistNode.boundsInRoot} vs ${row.boundsInRoot})",
+                        artistNode.boundsInRoot.top >= row.boundsInRoot.top - 1f && artistNode.boundsInRoot.bottom <= row.boundsInRoot.bottom + 1f,
+                    )
+                    assertTrue(
+                        "${song.title} title and artist overlap (titleBottom=${titleNode.boundsInRoot.bottom}, artistTop=${artistNode.boundsInRoot.top})",
+                        artistNode.boundsInRoot.top >= titleNode.boundsInRoot.bottom - 1f,
+                    )
+                    row.boundsInRoot
+                }
+                for (i in 0 until rowBounds.lastIndex) {
+                    assertTrue(
+                        "adjacent rows overlap (${rowBounds[i]} vs ${rowBounds[i + 1]})",
+                        rowBounds[i].bottom <= rowBounds[i + 1].top + 1f,
+                    )
+                }
+            }
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w384dp-h680dp-mdpi")
+    fun ordinarySongRowsKeepTheirUsualHeightAtNormalSize() {
+        RuntimeEnvironment.setFontScale(1f)
+        val unmarked = Song(id = "one", title = "Hour One", artist = "Slow Signal", album = "Long Hours")
+        val marked = Song(id = "two", title = "Hour Two", artist = "Slow Signal", album = "Long Hours")
+        val songs = listOf(unmarked, marked)
+        val source = LyricSearch(lyricCopy(songs), lyricScope, { true }, { 0L }) { _, _ ->
+            org.medianexus.music.nexus.FeatureResult.Checked(200,
+                """{"hits":[{"id":"two","line":"Slow signal from our cabin"}]}""")
+        }
+        screen(firstAnswer = Found(songs = songs), withDownloadMarks = true, lyrics = source) { w ->
+            w.find("Lyrics match")
+            w.find("Slow signal from our cabin")
+            val unmarkedRow = w.node(unmarked.title)
+            val markedRow = w.node(marked.title)
+            assertEquals("ordinary row keeps its 56dp height at normal size", 56f, unmarkedRow.boundsInRoot.height, 1f)
+            assertTrue("marked row grows for its lyric line", markedRow.boundsInRoot.height > unmarkedRow.boundsInRoot.height)
+            assertTrue("rows do not overlap", unmarkedRow.boundsInRoot.bottom <= markedRow.boundsInRoot.top + 1f)
+        }
+    }
+
     private fun screen(
         song: Song? = oldSong,
         outside: Boolean = false,
@@ -1236,6 +1329,11 @@ class SearchPageTest {
         fun nodes(): List<SemanticsNode> {
             fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
             return owner(root)?.semanticsOwner?.rootSemanticsNode?.let(::descendants).orEmpty()
+        }
+
+        fun unmergedNodes(): List<SemanticsNode> {
+            fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+            return owner(root)?.semanticsOwner?.unmergedRootSemanticsNode?.let(::descendants).orEmpty()
         }
 
         fun description(text: String): SemanticsNode? =

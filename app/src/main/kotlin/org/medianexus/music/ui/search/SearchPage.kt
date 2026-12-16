@@ -441,9 +441,9 @@ private fun SearchAnswer(
                             current
                         } else last.value
                         val stillCurrent = remember(index, song, canChooseSong) { { canChooseSong(index, song) } }
+                        val large = androidx.compose.ui.platform.LocalDensity.current.fontScale >= org.medianexus.music.ui.lists.LARGE_TYPE
                         val lines = drawn.extra?.lines
                         val lyric = if (lines != null && song.id in lines) {
-                            val large = androidx.compose.ui.platform.LocalDensity.current.fontScale >= org.medianexus.music.ui.lists.LARGE_TYPE
                             if (large || width <= 320.dp) "" else lines[song.id].orEmpty()
                         } else null
                         TrackRow(
@@ -463,7 +463,7 @@ private fun SearchAnswer(
                             onMore = { if (stillCurrent()) ui.menu = SongMenu(song) },
                             canQueue = { stillCurrent() && !selection.active },
                             mark = appearance.mark,
-                            titleLines = if (lyric == "") 2 else 1,
+                            titleLines = if (large || lyric == "") 2 else 1,
                             lyricLine = lyric,
                         )
                     }
