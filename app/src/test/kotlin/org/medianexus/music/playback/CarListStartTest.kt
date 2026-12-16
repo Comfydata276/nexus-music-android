@@ -262,7 +262,11 @@ class CarListStartTest {
         until("the server's Liked songs") {
             kotlinx.coroutines.runBlocking { account.likes.refresh(); account.pages.kept(account.library.liked())?.songs?.size == 3 }
         }
-        online("online, and the downloads") { downloads.shown.value.downloaded.size == 2 }
+        online("online, and the downloads") { downloads.state.value.downloaded.size == 2 }
+        // Once both entries are live, advance the paused looper through the display window.
+        // Sleeping in until() cannot deliver a delayed update to shown.
+        shadowOf(Looper.getMainLooper()).idleFor(Downloads.SHOWN_EVERY_MILLIS, TimeUnit.MILLISECONDS)
+        assertEquals(2, downloads.shown.value.downloaded.size)
         val changes = mutableSetOf<String>()
         val browser = browser(changes)
         answer(browser.subscribe("home", null))
