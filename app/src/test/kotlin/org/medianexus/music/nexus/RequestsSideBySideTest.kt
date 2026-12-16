@@ -44,6 +44,7 @@ import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
@@ -143,6 +144,51 @@ class RequestsSideBySideTest {
         val hits = runBlocking(Dispatchers.Default) { source.lookup("saffron bells") }
         assertEquals(listOf(song.id), checkNotNull(hits).rows(emptyList()).all.map { it.id })
         assertEquals(listOf("/nexus/api/lyrics-search"), calls.toList())
+    }
+
+    @Test
+    fun typingBeforeLyricHeadersKeepsTheServerConnectedAndTheNextReadFree() {
+        val sent = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            when (val path = request.url.encodedPath) {
+                "/nexus/api/hello" -> lyricHello(request)
+                "/nexus/api/lyrics-search" -> {
+                    sent += path
+                    MockResponse.Builder().setHeader("Content-Type", "application/json")
+                        .body("""{"hits":[{"id":"chime"}]}""").build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+        standIn.signIn(app)
+        val nexus = checkNotNull(app.graph.nexus)
+        val session = until { nexus.appSession.value?.takeIf { it.verified && it.lyricsSearch } }
+        val connected = "Nexus server: connected"
+        until { nexus.shown.value?.takeIf { it.row == connected } }
+        val hellos = standIn.backendAnswered.count { it == "/nexus/api/hello" }
+        val model = org.medianexus.music.ui.search.SearchModel(null, search = { org.medianexus.music.net.Found() })
+        model.type("silver rain")
+        val original = model.submissionKey
+        val song = org.medianexus.music.net.Song(id = "chime", title = "West wind")
+        val admitted = AtomicBoolean()
+        val source = LyricSearch(lyricCopy(listOf(song)), session.scope, { nexus.featureOnline(session.scope) }) { post, allowed ->
+            nexus.postFeature(session.scope, post, allowed = {
+                // Admit the first call. Change the words on the transport's next check,
+                // before Compose cancels the effect. AskCancelled reaches core first.
+                if (admitted.getAndSet(true) && model.submissionKey == original) model.type("saffron bells")
+                allowed()
+            })
+        }
+        val old = runBlocking(Dispatchers.Default) { source.lookup("silver rain", 0) { model.submissionKey == original } }
+        assertNull(old)
+        assertEquals("saffron bells", model.state.value.query)
+        assertTrue(sent.isEmpty())
+        assertEquals(connected, nexus.shown.value?.row)
+        assertTrue(nexus.featureOnline(session.scope))
+        val next = runBlocking(Dispatchers.Default) { source.lookup("saffron bells", 0) }
+        assertEquals(listOf(song.id), checkNotNull(next).rows(emptyList()).all.map { it.id })
+        assertEquals(listOf("/nexus/api/lyrics-search"), sent.toList())
+        assertEquals(hellos, standIn.backendAnswered.count { it == "/nexus/api/hello" })
     }
 
     private fun lyricHello(request: RecordedRequest): MockResponse {
