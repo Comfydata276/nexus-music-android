@@ -83,11 +83,20 @@ struct TestRoot(std::path::PathBuf);
 
 #[cfg(test)]
 impl TestRoot {
-    fn new() -> Self {
+    fn new() -> Self { Self::under(std::env::temp_dir()) }
+
+    // Opt in only for size and retention checks. Reopen, torn writes and
+    // process death still exercise the container's normal filesystem.
+    fn scratch() -> Self {
+        let parent = std::env::var_os("NEXUS_TEST_TMP").map(Into::into).unwrap_or_else(std::env::temp_dir);
+        Self::under(parent)
+    }
+
+    fn under(parent: std::path::PathBuf) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let name = format!("Nexus-recording-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed));
-        let path = std::env::temp_dir().join(name);
+        let path = parent.join(name);
         fs::create_dir(&path).unwrap();
         Self(path)
     }

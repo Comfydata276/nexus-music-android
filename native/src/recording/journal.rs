@@ -1136,7 +1136,7 @@ mod tests {
     #[test]
     fn periodic_position_write_budget() {
         use std::os::unix::fs::MetadataExt;
-        let root = TestRoot::new();
+        let root = TestRoot::scratch();
         let scope = scope();
         let mut writer = Writer::open(root.0.clone()).unwrap();
         writer.activate(&scope, NOW).unwrap();

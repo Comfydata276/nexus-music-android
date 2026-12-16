@@ -39,6 +39,8 @@
 # full run is run once more by itself, in the same position, before it is called a failure; the
 # verdict says so ("passed alone after failing in the full run"), and the receipt too.
 #
+# NEXUS_GATE_NATIVE_BASELINE=1 restores disk scratch files and the old dev profile
+# for the Rust test step only. Both modes run the same tests.
 # Exit status: 0 passed; 1 failed; 2 refused (usage, a dirty tree, short of disk); 3 the gate
 # ended without a verdict (see its gate.log); 75 the build turn was not had in 40 minutes.
 #
@@ -160,6 +162,11 @@ if [ -n "$wait" ]; then
   attach "$run"; exit $?
 fi
 
+case "${NEXUS_GATE_NATIVE_BASELINE-0}" in
+  0|1) ;;
+  *) refuse "NEXUS_GATE_NATIVE_BASELINE must be 0 or 1" ;;
+esac
+
 # --- the run itself, inside the build turn ----------------------------------------------
 if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   run="$NEXUS_GATE_RUN"
@@ -171,8 +178,8 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   # The suite runs in parallel test processes (app/build.gradle.kts, nexusTestForks): the
   # container is sized for them (PL1's measurements, docs/TESTING.md "The gate").
   export NEXUS_MEMORY="${NEXUS_GATE_MEMORY:-8g}"
-  # The JVM tests' own files on a RAM disk (scripts/dx): a step that syncs a file no longer waits
-  # for the rest of the machine's writing (PL4).
+  # JVM tests and selected native tests use a RAM disk (scripts/dx) so a file sync
+  # need not wait for the rest of the machine's writing (PL4).
   export NEXUS_TEST_TMP_SIZE="${NEXUS_GATE_TEST_TMP:-2g}"
   steps="$run/steps.tsv"; : > "$steps"
   tree_as_asked() { [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(git status --porcelain)" ]; }
@@ -199,6 +206,17 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     rm -f "build/gate-$peak.peak"
     mkdir -p build
     scripts/dx bash -c '"$@"; rc=$?; cat /sys/fs/cgroup/memory.peak > "build/gate-$0.peak" 2>/dev/null; exit $rc' "$peak" "$@"
+  }
+  native_tests() {
+    local settings=(--jobs 4)
+    if [ "${NEXUS_GATE_NATIVE_BASELINE-0}" = 1 ]; then
+      local NEXUS_TEST_TMP_SIZE=""
+      settings=(--config 'profile.dev.debug=2' --config 'profile.dev.package."*".opt-level=0')
+      echo "native tests: original dev profile and disk"
+    else
+      echo "native tests: line tables, optimised dependencies and scratch space on tmpfs"
+    fi
+    in_dx native cargo test --manifest-path native/Cargo.toml --offline --locked --lib "${settings[@]}"
   }
   # (scripts/dx takes the Gradle lock itself only for a bare ./gradlew: taken here instead.)
   gradle() { flock "$cache/gradle.lock" scripts/dx bash -c '"$@"; rc=$?; cat /sys/fs/cgroup/memory.peak > "build/gate-$0.peak" 2>/dev/null; exit $rc' "$1" ./gradlew --no-daemon --offline "${@:2}"; }
@@ -233,7 +251,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   step pin-check native/pin-check native || true
   if [ "$(tail -1 "$steps" | cut -f2)" = 0 ]; then
     if [ "$mode" = full ]; then
-      step native in_dx native cargo test --manifest-path native/Cargo.toml --offline --locked --lib || true
+      step native native_tests || true
       [ -f build/gate-native.peak ] && cp build/gate-native.peak "$run/native.peak"
       for pos in ${positions/+/ }; do jvm "jvm-$pos" "$pos" || true; done
       for pos in ${positions/+/ }; do
@@ -341,7 +359,7 @@ elif { [ -e "$one_gate" ] && ! flock -n "$one_gate" true 2>/dev/null; } || { [ -
 fi
 env_for=(NEXUS_GATE_STAGE=detached "NEXUS_GATE_RUN=$run" "NEXUS_GATE_ROOT=$root" "NEXUS_SLICE=$NEXUS_SLICE" "PATH=$PATH" "HOME=$HOME"
   "GATE_MODE=$mode" "GATE_POSITIONS=$positions" "GATE_CLASSES=$classes" "GATE_CALLER_WRAPPED=$wrapped")
-for v in NEXUS_GATE_MEMORY DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
+for v in NEXUS_GATE_MEMORY NEXUS_GATE_NATIVE_BASELINE DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
   [ -n "${!v:-}" ] && env_for+=("$v=${!v}")
 done
 unit="nexus-gate-$NEXUS_SLICE-${commit:0:8}-$(date +%H%M%S)-$$"

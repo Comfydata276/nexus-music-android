@@ -27,6 +27,14 @@ jni = { version = "0.21", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 
+# As on Windows, keep line numbers and optimise dependencies (including the
+# shared core) for local builds and tests. Test assertions stay enabled.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
 # Built for size (Android keeps a native library uncompressed in the APK, so its size is
 # what the APK gains), and able to catch a panic: one is thrown to Kotlin as an exception
 # with the library's own words, and the app carries on.

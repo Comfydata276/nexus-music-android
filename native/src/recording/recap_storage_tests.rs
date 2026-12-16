@@ -140,7 +140,7 @@ fn offline(root: &TestRoot, account: u64, life: u64, press: u64, on: bool) {
 
 #[test]
 fn both_journals_share_one_waiting_cap_and_the_oldest_files_go_first() {
-    let root = TestRoot::new();
+    let root = TestRoot::scratch();
     // 40 older shipped files and 30 newer recap files, all unsent: over 64 MiB together,
     // under it apart.
     let mut next = 1_000;
@@ -164,7 +164,7 @@ fn both_journals_share_one_waiting_cap_and_the_oldest_files_go_first() {
 
 #[test]
 fn uploaded_rows_never_make_an_unsent_play_go() {
-    let root = TestRoot::new();
+    let root = TestRoot::scratch();
     // 30 shipped files already uploaded, and 60 recap files unsent: under the waiting cap.
     let mut next = 1_000;
     let mut uploaded = Vec::new();

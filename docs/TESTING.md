@@ -124,6 +124,17 @@ available. Even a zero exit can accompany output rejected by the supervisor.
   `scripts/dx` run to have the same; without it the tests write to the container's disk as
   before. A test must not lean on a disk being slow: two did (file ages within one tick of the
   file clock; a count taken after a look may already have read), both fixed.
+- **Native Rust tests** use the same RAM disk for the 360-checkpoint write budget and the
+  two large file-retention checks. They still write, sync, replace and read the files. The
+  other tests, including both process-kill recovery cases, use the ordinary disk. Only the
+  three named checks opt in through `TestRoot::scratch`. Outside the gate they use disk too
+  unless `scripts/dx` is given `NEXUS_TEST_TMP_SIZE`.
+- Cargo keeps line numbers in the dev profile and optimises dependencies, including the
+  shared core, at level 2. The gate limits this compilation to four Cargo jobs. Debug
+  assertions and overflow checks stay enabled. The app and the JVM tests load libraries
+  built with the unchanged release profile. Use
+  `NEXUS_GATE_NATIVE_BASELINE=1` with `scripts/gate` for the original native test profile
+  and disk storage. The JVM and lint steps are unchanged.
 
 ### The shared compile cache
 
