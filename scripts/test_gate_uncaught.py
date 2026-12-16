@@ -21,6 +21,15 @@ CASE = "org.medianexus.music.nexus.NeverWaitsTest"
 INTERRUPT = "java.lang.InterruptedException GatedServer"
 OOM = "java.lang.OutOfMemoryError MainThread@coroutine"
 HOOKS = "nexus-core: panicked at src/lib.rs:951:62\nnexus-core: panicked at src/requests.rs:257:24\n"
+# Independent, trimmed source fixtures at the original hook positions.
+SOURCES = {
+    "lib.rs": "\n" * 949 + (
+        'pub extern "system" fn Java_org_medianexus_music_core_Core_stop<\'l>() {\n'
+        '    call(env, input, |given: String| -> Result<(), String> { panic!("{given}") })\n}\n'),
+    "requests.rs": "\n" * 255 + (
+        'pub extern "system" fn Java_org_medianexus_music_core_Core_wireProbe<\'l>() {\n'
+        '            "panic" => panic!("the probe was asked to, holding an answer"),\n}\n'),
+}
 WITNESSES = [
     ("org.medianexus.music.core.CoreTest",
      "a panic in the library is an exception here without the panic's own words, and the next call works"),
@@ -40,6 +49,10 @@ class GateWarnings(unittest.TestCase):
         self.home = Path(temp.name)
         self.run_dir = self.home / "aaaaaaaaaaaa.round.on.20261216T000000"
         self.run_dir.mkdir()
+        self.bin = self.run_dir / "bin"
+        self.bin.mkdir()
+        for name, source in SOURCES.items():
+            (self.bin / name).write_text(source)
         self.supervisor = self.home / "gate-observe"
         self.observer = self.home / "gate_uncaught.py"
         shutil.copyfile(SUPERVISOR, self.supervisor)
@@ -297,14 +310,44 @@ with (scratch / "ready").open("xb") as manifest:
         self.verdict(f"jvm-on.alone.NeverWaitsTest unattributed {OOM} x1", incomplete="unfinished")
         self.assertEqual(self.fields["uncaught.unverified_probes"], "1")
 
+    def witnesses(self, name="named-off", skipped=False):
+        suite = ET.Element("testsuite")
+        for cls, method in WITNESSES:
+            case = ET.SubElement(suite, "testcase", name=method, classname=cls)
+            if skipped:
+                ET.SubElement(case, "skipped")
+        ET.ElementTree(suite).write(self.run_dir / name / "TEST-probes.xml")
+
+    def test_blank_line_above_each_probe_keeps_both_recognised(self):
+        self.witnesses()
+        for name, source in SOURCES.items():
+            (self.bin / name).write_text("\n" + source)
+        (self.run_dir / "named-off.log").write_text(
+            "nexus-core: panicked at src/lib.rs:952:62\nnexus-core: panicked at src/requests.rs:258:24\n")
+        self.verdict(probes=2)
+
+    def test_real_panics_at_both_former_positions_survive_before_the_probes(self):
+        self.witnesses()
+        for name, source in SOURCES.items():
+            lines = source.splitlines(keepends=True)
+            column = lines[-2].index("panic!")
+            lines.insert(-2, " " * column + 'panic!("unexpected");\n')
+            (self.bin / name).write_text("".join(lines))
+        (self.run_dir / "named-off.log").write_text(HOOKS +
+            "nexus-core: panicked at src/lib.rs:952:62\nnexus-core: panicked at src/requests.rs:258:24\n")
+        self.verdict("named-off unattributed RustPanic - x2", probes=2)
+        self.assertEqual([row.split("\t")[4] for row in self.locations.splitlines()[1:]], ["1", "2"])
+
+    def test_missing_source_and_lookalike_in_another_function_cannot_hide_a_panic(self):
+        self.witnesses()
+        (self.bin / "lib.rs").unlink()
+        (self.bin / "requests.rs").write_text(SOURCES["requests.rs"].replace("wireProbe", "other"))
+        (self.run_dir / "named-off.log").write_text(HOOKS)
+        self.verdict("named-off unattributed RustPanic - x2", probes=0, incomplete="probe")
+
     def test_only_one_exact_hook_per_passing_probe_in_its_own_attempt(self):
-        for name in ("named-off", "jvm-on"):
-            suite = ET.Element("testsuite")
-            for cls, method in WITNESSES:
-                case = ET.SubElement(suite, "testcase", name=method, classname=cls)
-                if name == "jvm-on":
-                    ET.SubElement(case, "skipped")
-            ET.ElementTree(suite).write(self.run_dir / name / "TEST-probes.xml")
+        self.witnesses()
+        self.witnesses("jvm-on", skipped=True)
         (self.run_dir / "named-off.log").write_text(HOOKS + HOOKS + "nexus-core: panicked at src/lib.rs:952:62\n")
         (self.run_dir / "jvm-on.log").write_text(HOOKS)
         self.verdict("named-off unattributed RustPanic - x3", "jvm-on unattributed RustPanic - x2", probes=2)
