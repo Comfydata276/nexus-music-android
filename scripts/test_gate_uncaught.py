@@ -289,6 +289,32 @@ with (scratch / "ready").open("xb") as manifest:
         ]))
         self.verdict(f"named-off {SUITE} RuntimeFatal - x3", f"named-off {SUITE} ANR - x1")
 
+    def test_round_records_clocks_but_did_not_run_native(self):
+        (self.run_dir / "meta").write_text("mode=round\npositions=on\ntest_clocks=original\nnative_baseline=not-run\n")
+        self.verdict()
+        self.assertEqual(self.fields["test_clocks"], "original")
+        self.assertEqual(self.fields["native_baseline"], "not-run")
+
+    def test_full_receipt_settings_are_descriptive_and_covered_by_the_digest(self):
+        self.step("native", log="test result: ok. 1 passed; 0 failed; 0 ignored\n")
+        self.step("lint-debug-on")
+        self.receipt = self.receipts / ("a" * 40 + ".on.full")
+        for clocks, baseline in [("fast", "0"), ("fast", "1"), ("original", "0"), ("original", "1"),
+                                 (None, None), ("unexpected", "not-run")]:
+            with self.subTest(clocks=clocks, baseline=baseline):
+                meta = "mode=full\npositions=on\n"
+                if clocks is not None:
+                    meta += f"test_clocks={clocks}\nnative_baseline={baseline}\n"
+                (self.run_dir / "meta").write_text(meta)
+                self.verdict()
+                self.assertEqual(self.fields["position.on"], "PASS")
+                if clocks in (None, "unexpected"):
+                    self.assertEqual(self.fields["test_clocks"], "unknown")
+                    self.assertEqual(self.fields["native_baseline"], "unknown")
+                else:
+                    self.assertEqual(self.fields["test_clocks"], clocks)
+                    self.assertEqual(self.fields["native_baseline"], baseline)
+
     def test_native_raw_panic_does_not_change_a_single_position_receipt(self):
         (self.run_dir / "meta").write_text("mode=full\npositions=on\n")
         (self.run_dir / "steps.tsv").write_text("pin-check\t0\t1\n")

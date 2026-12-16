@@ -228,6 +228,14 @@ def verdict(run, turn_rc, seconds, receipts):
     # position.<off|on>=PASS only when that position's suite passed AND the gate as a whole was
     # valid (a tree changed during the run voids every word in it).
     body += [f"position.{p}={'FAIL' if changed else w}" for p, w in positions_seen.items()]
+    # Descriptive only. Older runs did not pin either setting in meta.
+    clocks = meta.get("test_clocks")
+    baseline = meta.get("native_baseline")
+    body.append("test_clocks=" + (clocks if clocks in ("fast", "original") else "unknown"))
+    if mode == "round":
+        body.append("native_baseline=not-run")
+    else:
+        body.append("native_baseline=" + (baseline if baseline in ("0", "1") else "unknown"))
     with open(path + ".new", "w", encoding="utf-8") as f:
         f.write("\n".join(body) + "\n")
     os.replace(path + ".new", path)

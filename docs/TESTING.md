@@ -76,6 +76,10 @@ scripts/gate --wait <commit>                       # come back to a gate (after 
   A full gate's (`<commit>.off+on.full`) is what `scripts/release-beta` reads to skip the debug
   suite; it also has a `position.off=` and `position.on=` line each. A `--switch on` gate's
   receipt is `<commit>.on.full` and stands for nothing more.
+  The run's `meta` and receipt record `test_clocks=fast` or `original` and
+  `native_baseline=0` (default), `1` (original native profile and disk) or `not-run`
+  (round gate). Treat settings absent from old receipts as unknown. Neither field
+  affects the verdict, merge or release decision.
 - **Time-budget classes** (`scripts/gate.time-budget`, today `NeverWaitsTest`): one that fails in
   a full run is run once more by itself before it counts as failed, and the verdict says so.
 - **Test processes:** the suite runs in 4 processes side by side (`maxParallelForks`,
