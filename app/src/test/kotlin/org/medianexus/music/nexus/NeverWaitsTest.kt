@@ -114,7 +114,7 @@ class NeverWaitsTest(private val broken: Broken) {
 
     private val app = RuntimeEnvironment.getApplication()
     private val standIn = BackendStandIn(broken)
-    private val graphs = LinkedHashMap<Graph, MutableSet<Job>>()
+    private val graphs = LinkedHashMap<Graph, MutableSet<org.medianexus.music.AccountGraph>>()
     private val services = ArrayList<android.app.Service>()
     private val holds = ComponentHolds(broken, standIn, app.filesDir) { what, done -> until(what, done) }
 
@@ -306,27 +306,32 @@ class NeverWaitsTest(private val broken: Broken) {
     }
 
     private fun watchAccounts(graph: Graph) {
-        val accountJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
-        graphs[graph] = accountJobs
+        val accounts = java.util.concurrent.ConcurrentHashMap.newKeySet<org.medianexus.music.AccountGraph>()
+        graphs[graph] = accounts
         graph.scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             graph.accounts.state.collect { account ->
-                if (account != null) accountJobs += account.scope.coroutineContext.job
+                if (account != null) accounts += account
             }
         }
     }
 
     private fun stopGraphWork(ending: Collection<Graph>, before: String) {
+        ending.forEach { runCatching { it.http.dispatcher.cancelAll() } }
         ending.forEach { it.scope.cancel() }
         until("the fixture graphs stopped before $before") { ending.all { it.scope.coroutineContext.job.isCompleted } }
-        val jobs = ending.flatMap { graph ->
-            val accounts = graphs.getValue(graph)
-            graph.accounts.state.value?.let { accounts += it.scope.coroutineContext.job }
-            accounts
+        val accounts = ending.flatMap { graph ->
+            val seen = graphs.getValue(graph)
+            graph.accounts.state.value?.let { seen += it }
+            seen
+        }.distinct()
+        // Close each account graph (releasing DownloadManager and KeptSongs) before a simulated
+        // restart or DatabasesClosed closes the shared SQLite database under them.
+        val closing = accounts.map { it.close() }
+        settle()
+        until("the account work finished before $before") {
+            closing.all { it.isCompleted } && accounts.all { it.scope.coroutineContext.job.isCompleted }
         }
-        // The account's library worker can still be using the shared cache after the
-        // graph's job has ended. A new process in this fixture uses the same files.
-        jobs.forEach { it.cancel() }
-        until("the account work finished before $before") { jobs.all { it.isCompleted } }
+        org.medianexus.music.DatabasesClosed.awaitMediaWorkers()
     }
 
     private fun becomeTheApp(graph: Graph) {
