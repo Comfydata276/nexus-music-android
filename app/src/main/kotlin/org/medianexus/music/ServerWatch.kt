@@ -116,6 +116,18 @@ class ServerWatch(
     private var loop: Job? = null
     private val lock = Any()
 
+    /** Step the periodic delay and the age used for its backoff together. First-ask
+     *  timeouts, stale requests and the work itself keep their own clocks and threads. */
+    internal interface PollTimer {
+        val now: Long
+        suspend fun waitFor(millis: Long)
+    }
+    @Volatile internal var pollTimerForTests: PollTimer? = null
+    private fun pollNow() = pollTimerForTests?.now ?: clock()
+
+    /** A test can let an ask finish before advancing to the next turn. */
+    internal fun lastAskForTests(): Job? = synchronized(lock) { asking }
+
     /**
      * **One ask at a time, and the newest answer wins.** Each ask takes the next number as it
      * begins; an answer is acted on only if no ask begun after it has already been. The
@@ -155,7 +167,7 @@ class ServerWatch(
     /** Moves on whenever the account does: a check made for an earlier one changes nothing. */
     private val generation = java.util.concurrent.atomic.AtomicLong()
 
-    /** When the server was found out of reach (by [clock]). */
+    /** When the server was found out of reach (by [pollNow]). */
     @Volatile private var goneAt = 0L
 
     /** Offline mode has just been switched off, and the server not yet heard from. */
@@ -213,7 +225,7 @@ class ServerWatch(
             }
             // (Its first answer after this is no return worth announcing: see [answered].)
             switchedOff = true
-            goneAt = clock()
+            goneAt = pollNow()
             now.value = was.copy(manual = false, unreachable = true, sure = false)
         }
         ask(first = true, afresh = true)
@@ -355,13 +367,14 @@ class ServerWatch(
     /** Under [lock]. */
     private fun gone() {
         if (now.value.manual) return
-        if (!now.value.unreachable) goneAt = clock()
+        if (!now.value.unreachable) goneAt = pollNow()
         now.value = now.value.copy(unreachable = true, sure = true)
         if (loop?.isActive == true) return
         loop = scope.launch {
             while (true) {
                 // Less often the longer it has been gone.
-                delay(againAfter(clock() - goneAt, againMillis))
+                val wait = againAfter(pollNow() - goneAt, againMillis)
+                pollTimerForTests?.waitFor(wait) ?: delay(wait)
                 if (!now.value.unreachable) break
                 // And only while something wants to know: with the app out of sight, nothing
                 // playing and nothing waiting, the server is left alone (and asked at once

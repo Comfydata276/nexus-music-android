@@ -15,8 +15,8 @@ import org.medianexus.music.net.ApiError
 
 /**
  * Noticing that the server has gone and that it is back (Windows' `set_unreachable`,
- * `check_connection`, `check_server`). The clock is the test's own: nothing waits in real
- * time, and every ping answers as the test has set it to.
+ * `check_connection`, `check_server`). Most tests use a virtual clock. One short recovery
+ * also runs the periodic delay on the real dispatcher.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ServerWatchTest {
@@ -72,6 +72,28 @@ class ServerWatchTest {
         val after = pings
         advanceTimeBy(ServerWatch.AGAIN_MILLIS * 4)
         assertEquals(after, pings)
+
+        // Also exercise the real delay and dispatcher. No nudge or second check from
+        // the test: only the watch's timer can bring this server back.
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            kotlinx.coroutines.withTimeout(5_000) {
+                val back = kotlinx.coroutines.CompletableDeferred<Unit>()
+                var asks = 0
+                val real = ServerWatch(
+                    this,
+                    ping = { if (++asks == 1) throw ApiError.Network("gone") },
+                    cameOnline = { back.complete(Unit) },
+                    signInGone = {},
+                    againMillis = 100,
+                )
+                val started = System.nanoTime()
+                real.check()
+                back.await()
+                assertTrue("the timer waited a full turn", System.nanoTime() - started >= 100_000_000L)
+                assertEquals(2, asks)
+                assertFalse(real.offline)
+            }
+        }
     }
 
     // ---- Knowing the server is back (offline review 8) ----------------------------------------

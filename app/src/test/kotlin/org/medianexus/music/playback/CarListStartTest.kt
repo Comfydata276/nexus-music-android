@@ -11,10 +11,13 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.MediaLibraryService.LibraryParams
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.builtins.ListSerializer
@@ -27,15 +30,16 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import org.medianexus.music.ServerWatch
 import org.junit.runner.RunWith
 import org.medianexus.music.App
+import org.medianexus.music.ServerWatch
 import org.medianexus.music.core.Note
 import org.medianexus.music.downloads.Asked
 import org.medianexus.music.downloads.Downloaded
 import org.medianexus.music.downloads.DownloadedList
 import org.medianexus.music.downloads.Downloads
 import org.medianexus.music.downloads.InFlight
+import org.medianexus.music.fastTestClocks
 import org.medianexus.music.graph
 import org.medianexus.music.library.ListView
 import org.medianexus.music.net.Found
@@ -83,6 +87,7 @@ class CarListStartTest {
         if (name.methodName in FIRST_ASK_ANSWERED_LATE) server.secondPingAfterMillis = 6_000
         // (R16(b): the same first ask slow, but answered inside its four seconds.)
         if (name.methodName in FIRST_ASK_IN_TIME) server.secondPingAfterMillis = 2_000
+        if (fastTestClocks && name.methodName in POLLING) app.graph.watch.pollTimerForTests = timer
         server.signIn(app)
         // A car: another app, trusted by Android as Android Auto is (it may read notifications).
         shadowOf(app.packageManager).installPackage(PackageInfo().apply {
@@ -105,6 +110,8 @@ class CarListStartTest {
 
     @After
     fun stop() {
+        app.graph.watch.pollTimerForTests = null
+        polls.cancel()
         browsers.forEach(MediaBrowser::release)
         settle()
         service.onDestroy()
@@ -558,9 +565,55 @@ class CarListStartTest {
 
     private fun givenUp() = until("the first ask given up") { app.graph.watch.state.value.let { it.sure && it.unreachable && !it.manual } }
 
+    private class Wait(val at: Long, val millis: Long, val resume: CompletableDeferred<Unit>)
+    private val polls = Job()
+    private val waits = ArrayBlockingQueue<Wait>(1)
+    private val timer = object : ServerWatch.PollTimer {
+        @Volatile override var now = 0L
+        override suspend fun waitFor(millis: Long) {
+            val resume = CompletableDeferred<Unit>(polls)
+            waits.add(Wait(now + millis, millis, resume))
+            resume.await()
+        }
+    }
+
+    private fun waiting(): Wait {
+        until("the watch did not schedule its next turn") { waits.isNotEmpty() }
+        return waits.element().also { assertEquals("initial polling interval", 15_000L, it.millis) }
+    }
+
+    /** Each 17 s window spans one 15 s turn. Carry the remainder to the next window.
+     *  The next wait acknowledges the decision, even when it was to send nothing. An
+     *  ask launched on that turn must also finish before we count at the server. */
+    private fun advancePolls(millis: Long) {
+        val watch = app.graph.watch
+        waiting()
+        // The first ask (or the browser's immediate nudge) must not mask a periodic ask.
+        until("the preceding ping did not finish") { watch.lastAskForTests()?.isCompleted == true }
+        val previous = watch.lastAskForTests()
+        val atTurn = pings()
+        val end = timer.now + millis
+        val turn = waits.remove()
+        assertTrue("the poll must fall within this window", turn.at in (timer.now + 1)..end)
+        timer.now = turn.at
+        assertTrue("the poll must still be pending", turn.resume.complete(Unit))
+        assertTrue("the next poll must fall outside this window", end < waiting().at)
+        until("the periodic ping did not finish") { watch.lastAskForTests()?.isCompleted == true }
+        timer.now = end
+        val asked = previous !== watch.lastAskForTests()
+        assertEquals("the watch started a fresh ask exactly when wanted", app.graph.browsing.now(), asked)
+        if (asked) {
+            assertTrue("the periodic ping itself reached the server", pings() > atTurn)
+        }
+    }
+
     /** Pings asked of the server over `millis` (the watch's own turn is fifteen seconds). */
     private fun pingsOver(millis: Long): Int {
         val before = pings()
+        if (fastTestClocks) {
+            advancePolls(millis)
+            return pings() - before
+        }
         val end = System.nanoTime() + millis * 1_000_000
         while (System.nanoTime() < end) {
             settle()
@@ -607,6 +660,7 @@ class CarListStartTest {
         val car = browser()
         answer(car.subscribe("home", null))
         children(car, "home")
+        assertTrue("the browser is registered", app.graph.browsing.now())
         assertTrue("while the car browses, the watch's turn asks", pingsOver(17_000) >= 1)
         car.release()
         browsers.remove(car)
@@ -708,11 +762,11 @@ class CarListStartTest {
 
     private companion object {
         val FIRST_ASK_ANSWERED_LATE = setOf("theCarsFirstRequestWhileTheFirstAskIsOutAndGivenUpGetsTheServersListsWhenItsLateAnswerComes")
-        val FIRST_ASK_GIVEN_UP = setOf(
-            "theFirstAskGivenUpWithOnlyTheCarBrowsingIsAskedAgainAndTheCarGetsTheServersLists",
+        val POLLING = setOf(
             "aCarThatHasGoneStopsTheAsking",
             "nothingIsAskedWhenNothingWantsToKnow",
         )
+        val FIRST_ASK_GIVEN_UP = POLLING + "theFirstAskGivenUpWithOnlyTheCarBrowsingIsAskedAgainAndTheCarGetsTheServersLists"
         val FIRST_ASK_IN_TIME = setOf("theCarsFirstRequestWhileTheFirstAskIsOutAndAnsweredInTimeGetsTheServersListsWithNoWait")
     }
 }

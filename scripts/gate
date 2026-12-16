@@ -12,6 +12,7 @@
 # the one-host switch off (the default build: no -PnexusOneHost at all) and then on; lint and
 # the debug build, off and then on. --switch off or --switch on runs the JVM suite and lint in
 # that one position only (the receipt says which).
+# NEXUS_TEST_CLOCKS=original restores the pre-I2 JVM clocks in every position.
 #
 # Options, before anything else:
 #   --round A,B,...   round gate (classes by simple name, e.g. NeverWaitsTest, or full name)
@@ -126,6 +127,8 @@ if [ -n "${sw:-}" ]; then
 fi
 # The detached gate and its turn get what was asked from the environment.
 if [ -n "${NEXUS_GATE_STAGE:-}" ]; then mode="$GATE_MODE" positions="$GATE_POSITIONS" classes="$GATE_CLASSES"; fi
+# I2 changes test clocks only. The original clocks run the same classes and assertions.
+case "${NEXUS_TEST_CLOCKS-fast}" in fast|original) ;; *) refuse "NEXUS_TEST_CLOCKS must be fast or original" ;; esac
 if [ "$mode" = round ]; then
   [[ "$classes" =~ ^[A-Za-z0-9_.]+(,[A-Za-z0-9_.]+)*$ ]] || refuse "--round takes class names separated by commas, no spaces: '$classes'"
 fi
@@ -235,6 +238,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     local rc=0
     rm -rf "$results"; mkdir -p build; rm -f "build/gate-$name.peak"
     switch "$pos"
+    sw+=("-PnexusTestClocks=${NEXUS_TEST_CLOCKS-fast}")
     step "$name" gradle "$name" "${sw[@]}" :app:testDebugUnitTest --rerun "$@" || rc=$?
     keep_results "$name"
     [ "$rc" -eq 0 ] && return 0
@@ -358,6 +362,7 @@ elif { [ -e "$one_gate" ] && ! flock -n "$one_gate" true 2>/dev/null; } || { [ -
   echo "$me: waiting for the one-gate lock (held by $(holder_desc))" >&2
 fi
 env_for=(NEXUS_GATE_STAGE=detached "NEXUS_GATE_RUN=$run" "NEXUS_GATE_ROOT=$root" "NEXUS_SLICE=$NEXUS_SLICE" "PATH=$PATH" "HOME=$HOME"
+  "NEXUS_TEST_CLOCKS=${NEXUS_TEST_CLOCKS-fast}"
   "GATE_MODE=$mode" "GATE_POSITIONS=$positions" "GATE_CLASSES=$classes" "GATE_CALLER_WRAPPED=$wrapped")
 for v in NEXUS_GATE_MEMORY NEXUS_GATE_NATIVE_BASELINE DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
   [ -n "${!v:-}" ] && env_for+=("$v=${!v}")

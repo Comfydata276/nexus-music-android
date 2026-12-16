@@ -234,6 +234,10 @@ tasks.withType<Test>().configureEach {
     // with the switch on: 1 process 13 to 15 min, 2 8m35s, 3 9m46s, 4 7m24s, all 2,230 tests
     // passed, the container's peak 4.4 GiB at most. -PnexusTestForks=1 runs them one after another.
     maxParallelForks = providers.gradleProperty("nexusTestForks").map { it.toInt() }.orElse(4).get()
+    val clocks = providers.gradleProperty("nexusTestClocks").orElse("fast").get()
+    require(clocks == "fast" || clocks == "original") { "-PnexusTestClocks must be fast or original" }
+    systemProperty("nexus.test.clocks", clocks)
+    doFirst { logger.lifecycle("Nexus test clocks = $clocks") }
     // The tests' own files on a RAM disk, where the container has one (scripts/dx makes it when
     // NEXUS_TEST_TMP_SIZE is set; the gate sets it): everything Robolectric and TemporaryFolder
     // write goes under java.io.tmpdir. On the machine's shared disk every file the app syncs

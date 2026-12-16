@@ -103,6 +103,16 @@ available. Even a zero exit can accompany output rejected by the supervisor.
 
 ### Tests that wait on the clock
 
+- For the original wall-clock windows, set `NEXUS_TEST_CLOCKS=original` with `scripts/gate`
+  or pass `-PnexusTestClocks=original` to Gradle. The default is `fast`. Both run the same
+  tests with the same requests and assertions.
+- In `CarListStartTest`, the disconnected-car and idle checks step the watch's periodic
+  delay and the age used for backoff together. Each 17-second window includes exactly one
+  15-second turn. The next scheduled turn confirms the decision ran, even when there was
+  no reason to ask. The test waits for real requests to finish before counting pings at
+  the server. The first request's timeout, browser callbacks and late replies stay on
+  their usual clocks. `ServerWatchTest` also checks recovery with a real 100 ms timer.
+
 - `LiveDriverSeriesTest` (the account's series and the line's back-off, which are core's own
   seconds and minutes) runs the driver's clock and its timers four times faster than the wall
   (`WarpedTimers`, through `Nexus(timersForTests = ...)`, which is null in the app). A time such
