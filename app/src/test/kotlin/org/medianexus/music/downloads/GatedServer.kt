@@ -71,8 +71,10 @@ class GatedServer : Closeable {
 
     private val socket = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
     private val workers = Executors.newCachedThreadPool { Thread(it, "GatedServer").apply { isDaemon = true } }
+    private val lifecycle = Any()
     @Volatile private var closed = false
-    private val open = Collections.synchronizedSet(HashSet<Socket>())
+    private val open = HashSet<Socket>()
+    private val activeGates = HashSet<Gate>()
 
     val port: Int get() = socket.localPort
     fun url(path: String): String = "http://127.0.0.1:$port$path"
@@ -85,8 +87,17 @@ class GatedServer : Closeable {
                 } catch (_: IOException) {
                     break
                 }
-                open += client
-                workers.execute { serve(client) }
+                val accepted = synchronized(lifecycle) {
+                    if (closed) false else {
+                        open += client
+                        workers.execute { serve(client) }
+                        true
+                    }
+                }
+                if (!accepted) {
+                    runCatching { client.close() }
+                    break
+                }
             }
         }
     }
@@ -130,7 +141,18 @@ class GatedServer : Closeable {
                     send(0, sent)
                     out.flush()
                     answer.gate.reached()
-                    if (!answer.gate.pass()) {
+                    val entered = synchronized(lifecycle) {
+                        if (closed) false else {
+                            activeGates += answer.gate
+                            true
+                        }
+                    }
+                    val carryOn = if (!entered) false else try {
+                        answer.gate.pass()
+                    } finally {
+                        synchronized(lifecycle) { activeGates -= answer.gate }
+                    }
+                    if (!carryOn) {
                         // The connection goes, mid-answer.
                         client.setSoLinger(true, 0)
                         return
@@ -143,16 +165,27 @@ class GatedServer : Closeable {
         } catch (_: IOException) {
             // The client went away: its business.
         } finally {
-            open -= client
+            synchronized(lifecycle) { open -= client }
         }
     }
 
     /** The network is cut: nothing answers, and what was open is dropped. */
     override fun close() {
-        closed = true
+        val gatesToDrop: List<Gate>
+        val socketsToClose: List<Socket>
+        synchronized(lifecycle) {
+            closed = true
+            gatesToDrop = activeGates.toList()
+            socketsToClose = open.toList()
+            workers.shutdown()
+        }
         runCatching { socket.close() }
-        synchronized(open) { open.toList() }.forEach { runCatching { it.close() } }
-        workers.shutdownNow()
+        gatesToDrop.forEach { it.dropHere() }
+        socketsToClose.forEach { runCatching { it.close() } }
+        if (!workers.awaitTermination(5, TimeUnit.SECONDS)) {
+            workers.shutdownNow()
+            workers.awaitTermination(5, TimeUnit.SECONDS)
+        }
     }
 
     companion object {
