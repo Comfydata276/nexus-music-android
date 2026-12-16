@@ -982,6 +982,41 @@ class SearchPageTest {
         }
     }
 
+    @Test
+    fun aLyricAnswerDeliveredAfterEditingCannotEnterTheNewResults() {
+        val old = Song(id = "old", title = "West wind")
+        val fresh = Song(id = "new", title = "River bank")
+        val asked = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val returned = CompletableDeferred<Unit>()
+        val source = LyricSearch(lyricCopy(listOf(old, fresh)), lyricScope, { true }, { 0L }) { _, _ ->
+            if (asked.complete(Unit)) {
+                // Simulate a reply already on its way when cancellation reaches the transport.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    release.await()
+                    returned.complete(Unit)
+                    org.medianexus.music.nexus.FeatureResult.Checked(200, """{"hits":[{"id":"old"}]}""")
+                }
+            } else org.medianexus.music.nexus.FeatureResult.Checked(200, """{"hits":[{"id":"new"}]}""")
+        }
+        screen(firstAnswer = Found(songs = listOf(oldSong)), withDownloadMarks = true, lyrics = source) { w ->
+            try {
+                w.until("first lyric request started") { asked.isCompleted }
+                w.edit("blue water")
+                w.find(fresh.title)
+                release.complete(Unit)
+                w.until("the earlier answer returned") { returned.isCompleted }
+                repeat(4) {
+                    w.frame(16)
+                    assertFalse(w.visible(old.title))
+                    assertTrue(w.visible(fresh.title))
+                }
+            } finally {
+                release.complete(Unit)
+            }
+        }
+    }
+
     private fun screen(
         song: Song? = oldSong,
         outside: Boolean = false,

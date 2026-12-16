@@ -123,13 +123,7 @@ class RequestsSideBySideTest {
         val calls = CopyOnWriteArrayList<String>()
         standIn.answer = { request ->
             when (val path = request.url.encodedPath) {
-                "/nexus/api/hello" -> {
-                    val plain = standIn.there(request)
-                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
-                    val has = body.getValue("has").jsonArray + JsonPrimitive("lyrics_search")
-                    MockResponse.Builder().setHeader("Content-Type", "application/json")
-                        .body(JsonObject(body + ("has" to JsonArray(has))).toString()).build()
-                }
+                "/nexus/api/hello" -> lyricHello(request)
                 "/nexus/api/lyrics-search" -> {
                     calls += path
                     MockResponse.Builder().setHeader("Content-Type", "application/json")
@@ -151,11 +145,84 @@ class RequestsSideBySideTest {
         assertEquals(listOf("/nexus/api/lyrics-search"), calls.toList())
     }
 
+    private fun lyricHello(request: RecordedRequest): MockResponse {
+        val plain = standIn.there(request)
+        val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+        val has = body.getValue("has").jsonArray + JsonPrimitive("lyrics_search")
+        return MockResponse.Builder().setHeader("Content-Type", "application/json")
+            .body(JsonObject(body + ("has" to JsonArray(has))).toString()).build()
+    }
+
     @Test
-    fun lyricsStayOffWhenTheVerifiedHelloDoesNotOfferThem() {
+    fun lyricsStayOffWhenTheVerifiedHelloDoesNotOfferThem() = checkLyricPage(capable = false)
+
+    @Test
+    fun offlineSearchMakesNoLyricCallEvenOnACapableServer() = checkLyricPage(capable = true)
+
+    private fun checkLyricPage(capable: Boolean) {
+        val calls = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            when (val path = request.url.encodedPath) {
+                "/nexus/api/hello" -> if (capable) lyricHello(request) else standIn.there(request)
+                "/nexus/api/lyrics-search" -> {
+                    calls += path
+                    MockResponse.Builder().setHeader("Content-Type", "application/json")
+                        .body("""{"hits":[{"id":"s3"}]}""").build()
+                }
+                else -> standIn.there(request)
+            }
+        }
         standIn.signIn(app)
-        val nexus = checkNotNull(app.graph.nexus)
-        assertFalse(until { nexus.appSession.value?.takeIf { it.verified } }.lyricsSearch)
+        val graph = app.graph
+        val nexus = checkNotNull(graph.nexus)
+        until { nexus.appSession.value?.takeIf { it.verified && it.lyricsSearch == capable } }
+        val account = until { graph.accounts.state.value }
+        runBlocking { account.copy.check() }
+        val whole = checkNotNull(account.copy.ready)
+        graph.resumed.value = true
+        val ui = Ui(graph, Navigator.fresh()).also {
+            it.account = account
+            it.navigator.select(org.medianexus.music.ui.shell.Tab.SEARCH)
+        }
+        val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val field = androidx.compose.foundation.text.input.TextFieldState("paper lanterns")
+        val main = shadowOf(Looper.getMainLooper())
+        var available: Boolean? = null
+        fun shows(node: SemanticsNode, text: String): Boolean =
+            node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text } ||
+                node.children.any { shows(it, text) }
+        try {
+            screen.get().setContent {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    NexusTheme(THEMES[0]) {
+                        // Check the source gate too. The transport also refuses an unsupported call.
+                        available = org.medianexus.music.ui.search.rememberLyricSearch(whole) != null
+                        org.medianexus.music.ui.search.SearchPage(null, field, null) { _, _ -> }
+                    }
+                }
+            }
+            screen.get().awaitFrame { shows(screen.get().layoutRequests().semanticsOwner.rootSemanticsNode, "Song 1") }
+            if (capable) screen.get().awaitFrame { available == true }
+            assertEquals(capable, available)
+            if (capable) {
+                // Positive control with this very page and account before turning Offline on.
+                screen.get().awaitFrame { calls.isNotEmpty() }
+                assertEquals(listOf("/nexus/api/lyrics-search"), calls.toList())
+                graph.switchOffline(true)
+                screen.get().awaitFrame { graph.watch.offline && available == false }
+                calls.clear()
+                field.edit { replace(0, length, "saffron bells") }
+                screen.get().awaitFrame { shows(screen.get().layoutRequests().semanticsOwner.rootSemanticsNode,
+                    app.getString(org.medianexus.music.R.string.search_nothing_phone, "saffron bells")) }
+            }
+            // The quiet wait runs on Dispatchers.Default, outside the paused main clock.
+            runBlocking { kotlinx.coroutines.delay(org.medianexus.music.ui.search.SearchModel.WAIT_MILLIS * 2) }
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+            assertTrue(calls.isEmpty())
+        } finally {
+            screen.pause().stop().destroy()
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+        }
     }
 
     @Test
