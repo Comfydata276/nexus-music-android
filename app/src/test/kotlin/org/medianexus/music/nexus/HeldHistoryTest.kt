@@ -23,6 +23,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.session.MediaSession
 import java.io.File
 import java.time.Duration
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -161,7 +163,7 @@ class HeldHistoryTest {
 
     /** Drains [nexus]'s HTTP executor and single-threaded worker so every in-flight reply (and its
      *  [WakeTimer] replacement) has finished running on core before the test advances the clock. */
-    private fun settleNexusWorker(nexus: Nexus) {
+    private fun settleNexusWorker(nexus: Nexus, heldCalls: Int = 0) {
         val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
             .get(nexus) as java.util.concurrent.ThreadPoolExecutor
         val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
@@ -169,9 +171,9 @@ class HeldHistoryTest {
         runBlocking {
             withTimeout(15_000) {
                 while (true) {
-                    while (calls.activeCount > 0 || calls.queue.isNotEmpty()) delay(10)
+                    while (calls.activeCount > heldCalls || calls.queue.isNotEmpty()) delay(10)
                     worker.submit {}.get(10, TimeUnit.SECONDS)
-                    if (calls.activeCount == 0 && calls.queue.isEmpty()) break
+                    if (calls.activeCount <= heldCalls && calls.queue.isEmpty()) break
                 }
             }
         }
@@ -353,6 +355,206 @@ class HeldHistoryTest {
         pass(90)
         assertEquals(0, said.size)
         assertNull(nexus.held.value)
+    }
+
+    /** Record the account timer's deadline on the frozen clock. getDelay()
+     * on its future uses real time. Forward every schedule unchanged. */
+    private class AccountWake(private val worker: ScheduledExecutorService) : ScheduledExecutorService by worker {
+        private var scheduled: ScheduledFuture<*>? = null
+        private var due = 0L
+
+        override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
+            due = android.os.SystemClock.elapsedRealtime() + unit.toMillis(delay)
+            return worker.schedule(command, delay, unit).also { scheduled = it }
+        }
+
+        fun deadline(): Long? = due.takeIf { scheduled?.isCancelled == false }
+    }
+
+    private fun observeWake(nexus: Nexus): AccountWake {
+        val worker = ReflectionHelpers.getField<ScheduledExecutorService>(nexus, "worker")
+        val observer = AccountWake(worker)
+        worker.submit {
+            val live = ReflectionHelpers.getField<LiveDriver?>(nexus, "live")
+            val timer = if (live == null) ReflectionHelpers.getField<WakeTimer>(nexus, "unlinkedWake")
+                else ReflectionHelpers.getField<WakeTimer>(live, "wakeTimer")
+            ReflectionHelpers.setField(timer, "worker", observer)
+        }.get(10, TimeUnit.SECONDS)
+        return observer
+    }
+
+    /** Start again with two committed plays. Hold each unstamped look until all the other
+     * calls, including any upload and its 503, have reached the real account worker. */
+    private fun interruptedLook(freshHistory: String): Nexus {
+        heldServer()
+        held(signedIn())
+        assertNotNull(song(1))
+        val last = checkNotNull(song(2))
+        val recording = app.graph.recording
+        val scope = checkNotNull(recording.scope())
+        assertEquals(last, runBlocking { withTimeout(10_000) { recording.continuation(scope, "s2") } })
+
+        val graph = plainGraph()
+        val release = List(2) { java.util.concurrent.CountDownLatch(1) }
+        val looks = java.util.concurrent.atomic.AtomicInteger()
+        val busy = java.util.concurrent.atomic.AtomicInteger()
+        val expired = java.util.concurrent.atomic.AtomicBoolean()
+        val wake = java.util.concurrent.atomic.AtomicReference<AccountWake>()
+        answers(NEW) { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    if (wake.get() == null) wake.set(observeWake(checkNotNull(graph.nexus)))
+                    null // Let the stand-in answer as usual.
+                }
+                HELD -> {
+                    val i = looks.getAndIncrement()
+                    if (i < release.size && !release[i].await(15, TimeUnit.SECONDS)) expired.set(true)
+                    if (i > 0) history = freshHistory
+                    standIn.feature(history)
+                }
+                SEND -> if (history == "history_open") taking(request) else {
+                    busy.incrementAndGet()
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> null
+            }
+        }
+        try {
+            graph.resumed.value = true
+            graph.started()
+            val nexus = waitUntil("cold start") { graph.nexus }
+            // The requests call can lose confirmation just before the upload's
+            // grant. Deliver the paced recheck while keeping the first look out.
+            val worker = ReflectionHelpers.getField<ScheduledExecutorService>(nexus, "worker")
+            val journal = graph.recording
+            waitUntil("first look") { Unit.takeIf { looks.get() == 1 } }
+            val limit = android.os.SystemClock.elapsedRealtime() + 60_000
+            val trace = mutableListOf<String>()
+            while (busy.get() == 0) {
+                settleNexusWorker(nexus, heldCalls = 1)
+                runBlocking { withTimeout(10_000) { journal.recent(checkNotNull(journal.scope())) } }
+                settleNexusWorker(nexus, heldCalls = 1)
+                if (busy.get() > 0) break
+                worker.submit {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val next = wake.get().deadline()
+                    trace += "$now -> $next"
+                    check(next != null && next > now && next <= limit) {
+                        "no upload within 60 s of scheduled wakes: $trace, asked ${standIn.asked.toList()}"
+                    }
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(next - now))
+                    ReflectionHelpers.callInstanceMethod<Void>(nexus, "wakeAccount")
+                }.get(10, TimeUnit.SECONDS)
+            }
+            assertEquals("first look still out after $trace", 1, looks.get())
+            assertTrue("first upload refused after $trace", busy.get() > 0)
+            settleNexusWorker(nexus, heldCalls = 1)
+            release[0].countDown()
+            settleNexusWorker(nexus)
+            assertNull("the unstamped first answer is stale", nexus.held.value)
+
+            // Step past the paced server check. The second look must get its own turn.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+            // Deliver the timer's wake on its worker, without a press or another play.
+            worker.submit { ReflectionHelpers.callInstanceMethod<Void>(nexus, "wakeAccount") }.get(10, TimeUnit.SECONDS)
+            waitUntil("replacement look") { Unit.takeIf { looks.get() == 2 } }
+            // A read issued alongside the look runs on the same serial reader as recent().
+            runBlocking { withTimeout(10_000) { journal.recent(checkNotNull(journal.scope())) } }
+            settleNexusWorker(nexus, heldCalls = 1)
+            assertEquals("no second 503 ahead of the replacement look", 1, busy.get())
+            release[1].countDown()
+            settleNexusWorker(nexus)
+            assertFalse("both replies were released by the test", expired.get())
+            return nexus
+        } finally {
+            release.forEach { it.countDown() }
+        }
+    }
+
+    @Test
+    fun busyUploadCannotStarveTheHeldQuestion() {
+        val nexus = interruptedLook("history_held")
+        val question = waitUntil("the held question despite every upload returning 503") {
+            nexus.held.value?.takeIf { it.ask }
+        }
+        assertFalse(question.working)
+        assertTrue(taken.isEmpty())
+    }
+
+    @Test
+    fun busyUploadReleasesBothWaitingPlaysWhenTheFreshLookSaysOpen() {
+        val nexus = interruptedLook("history_open")
+        waitUntil("both waiting plays sent") { Unit.takeIf { taken.size >= 2 } }
+        settleNexusWorker(nexus)
+        assertNull(nexus.held.value)
+        assertEquals(listOf("Song 1 (pressed_here)", "Song 2 (pressed_here)"), taken.map { it.second })
+    }
+
+    /** The proxy loses the devices page as an upload connects. A new hello must
+     * release the unwritten play without another song, press or restart. */
+    @Test
+    fun aGatewayErrorBeforeTheUploadGrantDoesNotStrandThePlay() {
+        history = "history_open"
+        takes = true
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val writes = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val failDevices = java.util.concurrent.atomic.AtomicBoolean(false)
+        val replied = java.util.concurrent.CountDownLatch(1)
+        answers(NEW) { request ->
+            when (request.url.encodedPath) {
+                SEND -> {
+                    writes += attempts.get()
+                    taking(request)
+                }
+                HELD -> standIn.feature(history)
+                "/nexus/api/requests" -> standIn.feature("requests_ready")
+                "/nexus/api/devices" -> if (failDevices.getAndSet(false)) {
+                    replied.countDown()
+                    MockResponse.Builder().code(502).build()
+                } else null
+                else -> null
+            }
+        }
+        val nexus = signedIn()
+        settleNexusWorker(nexus)
+        val hellos = askedOf(Regex("/hello")).size
+        val prepared = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val expired = java.util.concurrent.atomic.AtomicBoolean(false)
+        val beforeWrite: (String) -> Unit = { path ->
+            if (path == SEND) {
+                attempts.incrementAndGet()
+                prepared.countDown()
+                if (!release.await(10, TimeUnit.SECONDS)) expired.set(true)
+            }
+        }
+        ReflectionHelpers.setField(nexus, "afterHttpPreparedForTests", beforeWrite)
+        try {
+            assertNotNull(song(1))
+            assertTrue("upload connected", prepared.await(10, TimeUnit.SECONDS))
+            assertTrue(nexus.appSession.value?.verified == true)
+            failDevices.set(true)
+            nexus.press(buildJsonObject { put("open_devices", buildJsonObject {}) })
+            assertTrue("the devices call got the gateway error", replied.await(10, TimeUnit.SECONDS))
+            // Only the prepared upload is still out after the worker has seen the 502.
+            settleNexusWorker(nexus, heldCalls = 1)
+            release.countDown()
+            settleNexusWorker(nexus)
+            assertFalse("the test released the upload", expired.get())
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+            val worker = ReflectionHelpers.getField<ScheduledExecutorService>(nexus, "worker")
+            worker.submit { ReflectionHelpers.callInstanceMethod<Void>(nexus, "wakeAccount") }.get(10, TimeUnit.SECONDS)
+            settleNexusWorker(nexus)
+            val journal = app.graph.recording
+            runBlocking { withTimeout(10_000) { journal.recent(checkNotNull(journal.scope())) } }
+            settleNexusWorker(nexus)
+            assertTrue(askedOf(Regex("/hello")).size > hellos)
+            assertEquals(listOf("Song 1 (pressed_here)"), taken.map { it.second })
+            assertEquals("only the second preparation reached the server", listOf(2), writes)
+        } finally {
+            release.countDown()
+            ReflectionHelpers.setField(nexus, "afterHttpPreparedForTests", null)
+        }
     }
 
     /** While it is held the plays stay on the phone; "Keep it" answers at once, and they go. */
