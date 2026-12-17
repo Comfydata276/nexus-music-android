@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -76,12 +77,12 @@ internal fun hasSavedBatch(dir: File, scope: AppScope): Boolean {
 
 // Off the page, leave jobs in the server's hands until the existing queue
 // reader sees a request for our help or a result to put away.
-internal fun QueueView.serverWorkingOn(job: JsonPrimitive): Boolean =
-    (items as? JsonArray).orEmpty().any { item ->
-        val row = item as? JsonObject ?: return@any false
-        if (row["job"] != job) return@any false
-        val state = (row["state"] as? JsonObject)?.get("state") as? JsonPrimitive
-        state?.content == "batch_working" || state?.content == "batch_queued"
+private val serverStates = setOf("batch_working", "batch_queued")
+private fun QueueView.batchState(job: JsonPrimitive): String? =
+    (items as? JsonArray).orEmpty().firstNotNullOfOrNull { item ->
+        val row = item as? JsonObject ?: return@firstNotNullOfOrNull null
+        if (row["job"] != job) return@firstNotNullOfOrNull null
+        ((row["state"] as? JsonObject)?.get("state") as? JsonPrimitive)?.content
     }
 
 /** The phone keeps the original lines and job number. The server owns progress and changes. */
@@ -289,8 +290,15 @@ internal class ServerBatch(
                         // A missing job may have finished. Let the usual pass collect its result.
                         // With nothing local, wait for a submit, a page visit or a queue change.
                         if (queue != null && synchronized(inbox) { inbox.isEmpty() } && list.none { entry ->
-                                entry.session == session && (entry.job == null || queue.scope != scope || !queue.serverWorkingOn(entry.job))
-                            }) break
+                                entry.session == session && (entry.job == null || queue.scope != scope || queue.batchState(entry.job) !in serverStates)
+                            }) {
+                            val view = shown.value
+                            if (queue.scope == scope && view.scope == scope && view.working && view.job != null &&
+                                queue.batchState(view.job) == "batch_queued") {
+                                put(View(scope, pending = true)) // Show the ordinary queue row instead.
+                            }
+                            break
+                        }
                         listHasItems = pass.run(list)
                     }
                     catch (e: CancellationException) { throw e }
@@ -332,7 +340,13 @@ internal class ServerBatch(
                         }
                     }
                 }
-            } finally { if (shown.value.scope?.sameSession(scope) == true) shown.value = shown.value.copy(working = false) }
+            } finally {
+                // An idle pass is not a pause. The server can still be adding the songs
+                // the page must remember as open before the next answer finishes the list.
+                if ((!isActive || !target.active()) && shown.value.scope?.sameSession(scope) == true) {
+                    shown.value = shown.value.copy(working = false)
+                }
+            }
         }
     }
 

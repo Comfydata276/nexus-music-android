@@ -958,6 +958,68 @@ class ServerBatchTest {
     }
 
     @Test
+    fun returningWhileTheServerAddsSongsKeepsTheLiveRowsWorkingUntilTheResult() = runBlocking {
+        val dir = tempDir("working-return")
+        val target = FakeTarget(scope())
+        val page = MutableStateFlow(true)
+        val queue = MutableStateFlow(QueueView(scope = target.scope))
+        val lookup = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val sent = AtomicBoolean()
+        val adding = CompletableDeferred<Unit>()
+        val leave = CompletableDeferred<Unit>()
+        val returning = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val batch = ServerBatch(dir, activeWaitMs = 10, call = { _, step, _ ->
+            when (step) {
+                "batch_begin" -> buildJsonObject { put("job", 1) }
+                "batch_queue" -> queueJson(when {
+                    !sent.get() -> emptyMap()
+                    !adding.isCompleted -> mapOf(1L to "working")
+                    else -> { returning.complete(Unit); finish.await(); emptyMap() }
+                })
+                "batch_progress" -> {
+                    val live = !sent.get()
+                    if (!live && !adding.isCompleted) { adding.complete(Unit); leave.await() }
+                    progressJson(!finish.isCompleted, rows = (0..30).map { Triple(it, "Waiting", live && it == 0) })
+                }
+                "batch_lookup" -> { lookup.complete(Unit); release.await(); released }
+                "batch_resolve" -> { check(sent.compareAndSet(false, true)); buildJsonObject { put("kept", "Accepted") } }
+                else -> error(step)
+            }
+        })
+        val worker = launch {
+            batch.followInFront(checkNotNull(target.scope.person), MutableStateFlow(target), MutableStateFlow(true), page, queue)
+        }
+        try {
+            val songs = (1..31).joinToString("\n") { "Wren Hollow | | Field Song $it" }
+            assertNull(batch.submit(target, songs, false))
+            withTimeout(10_000) {
+                lookup.await()
+                assertTrue(batch.state.value.working)
+                release.complete(Unit)
+                adding.await()
+                page.value = false
+                queue.value = QueueView(scope = target.scope,
+                    items = Json.parseToJsonElement("""[{"job":1,"state":{"state":"batch_working","total":31,"added":0}}]"""))
+                leave.complete(Unit)
+                // Wait behind the running pass on its mutex, with the same off-page queue.
+                batch.followUntilIdle(target, { queue.value })
+                page.value = true
+                returning.await()
+                val before = batch.state.value
+                assertEquals(31, before.rows.size)
+                assertTrue(before.pending && !before.finished)
+                assertTrue("returning to the working songs before the result arrives", before.working)
+                finish.complete(Unit)
+                val result = batch.state.first { it.finished }
+                assertFalse(result.working)
+                assertEquals(before.job, result.job)
+            }
+        } finally { worker.cancelAndJoin(); dir.deleteRecursively() }
+    }
+
+    @Test
     fun returningToAQueuedListLeavesItsRowToTheQueueInsteadOfShowingThePreviousLookup() = runBlocking {
         val dir = tempDir("queued-return")
         val target = FakeTarget(scope())
