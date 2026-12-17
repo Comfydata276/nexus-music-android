@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -161,6 +162,7 @@ fun Shell(graph: Graph) {
             // On its side, a cut-out or the navigation bar can be at either edge: nothing is
             // drawn under them. (The page still reaches the screen's top and foot.)
             val edges = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.navigationBars).only(WindowInsetsSides.Horizontal))
+            val pages = remember { movableContentOf { g: Graph, n: Navigator -> Pages(g, n) } }
             if (sideways) {
                 // A phone on its side has little height to spare: the three places go in a
                 // rail down the leading edge, and the mini player sits along the foot of the
@@ -169,7 +171,7 @@ fun Shell(graph: Graph) {
                     SideRail(navigator.tab, navigator::select)
                     Column(Modifier.weight(1f).fillMaxHeight()) {
                         Box(Modifier.weight(1f).fillMaxWidth().then(if (keyboard) Modifier.imePadding() else Modifier)) {
-                            Pages(graph, navigator)
+                            pages(graph, navigator)
                         }
                         LocalNetworkBar(graph)
                         NoticeList(graph)
@@ -180,7 +182,7 @@ fun Shell(graph: Graph) {
             } else {
                 Column(edges) {
                     Box(Modifier.weight(1f).fillMaxWidth().then(if (keyboard) Modifier.imePadding() else Modifier)) {
-                        Pages(graph, navigator)
+                        pages(graph, navigator)
                     }
                     LocalNetworkBar(graph)
                     NoticeList(graph)

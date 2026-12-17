@@ -8,9 +8,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
@@ -33,7 +32,7 @@ internal fun BatchEntry(
     close: () -> Unit,
     submit: (String) -> Unit,
 ) {
-    val state = remember { TextFieldState() }
+    val state = rememberTextFieldState()
     val title = stringResource(R.string.nexus_batch_request)
     val labels = stringResource(R.string.nexus_batch_lines)
     ListeningDialogFrame(title, close, scrollAll = true, aboveKeyboard = true, actions = {

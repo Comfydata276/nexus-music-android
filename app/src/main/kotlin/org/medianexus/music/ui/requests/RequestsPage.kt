@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
@@ -117,7 +118,7 @@ fun RequestsPage() {
     val includeSingles = preferences?.get(owner) ?: true
     val work = rememberCoroutineScope()
     var savingPreference by remember(owner) { mutableStateOf(false) }
-    var batchEntry by remember(here.key) { mutableStateOf(false) }
+    var batchEntry by rememberSaveable(here.key) { mutableStateOf(false) }
     var batchWords by rememberBatchWords(here.key, ownBatch)
     LaunchedEffect(here.key, here.connected, visible) {
         if (visible && here.connected) pages.followBatches { words ->
