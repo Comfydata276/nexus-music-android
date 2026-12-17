@@ -1020,6 +1020,75 @@ class ServerBatchTest {
     }
 
     @Test
+    fun missingJobAtResolutionEndsTheLookupAndLeavesNoWorkToPoll() = runBlocking {
+        val dir = tempDir("missing-at-resolution")
+        val target = FakeTarget(scope())
+        val saved = p98File(dir)
+        val lookup = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val sent = CopyOnWriteArrayList<JsonObject>()
+        val missing = "The Nexus server no longer has that request."
+        val batch = p98Batch(dir, AtomicInteger(), sent,
+            lookup = { lookup.complete(Unit); release.await(); released },
+            resolved = { errJson(missing, missing = true) })
+        val worker = launch {
+            batch.followInFront(checkNotNull(target.scope.person), MutableStateFlow(target), MutableStateFlow(true),
+                MutableStateFlow(true), MutableStateFlow(QueueView()))
+        }
+        try {
+            withTimeout(10_000) { lookup.await() }
+            val live = batch.state.value
+            assertTrue(live.working && live.pending)
+            release.complete(Unit)
+            val result = withTimeout(10_000) { batch.state.first { !it.pending } }
+            assertEquals(1, sent.size)
+            assertFalse(saved.exists())
+            assertEquals(live.job, result.job)
+            assertEquals(missing, result.notice)
+            assertTrue(result.finished)
+            assertFalse(result.working || result.pending)
+        } finally { worker.cancelAndJoin(); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun stayingOnRequestsHandsTheRowsBackWhenTheListBecomesQueued() = runBlocking {
+        val dir = tempDir("queued-on-page")
+        val target = FakeTarget(scope())
+        p98File(dir)
+        val queued = AtomicBoolean()
+        val reads = AtomicInteger()
+        val progress = AtomicInteger()
+        val batch = ServerBatch(dir, activeWaitMs = 10, call = { _, step, _ ->
+            when (step) {
+                "batch_queue" -> queueJson(mapOf(1L to if (queued.get()) {
+                    reads.incrementAndGet()
+                    "queued"
+                } else "parked"))
+                "batch_progress" -> {
+                    progress.incrementAndGet()
+                    progressJson(true, "Looking up releases · 1 left", listOf(Triple(0, "Waiting", true)))
+                }
+                "batch_lookup" -> released
+                "batch_resolve" -> { queued.set(true); buildJsonObject { put("kept", "Accepted") } }
+                else -> error(step)
+            }
+        })
+        val worker = launch {
+            batch.followInFront(checkNotNull(target.scope.person), MutableStateFlow(target), MutableStateFlow(true),
+                MutableStateFlow(true), MutableStateFlow(QueueView()))
+        }
+        try {
+            // The second queued read proves the previous pass has published its view.
+            waitUntil(msg = "two queue reads after resolving") { reads.get() >= 2 }
+            val view = batch.state.value
+            assertTrue(view.pending && !view.working && !view.finished)
+            assertNull(view.job)
+            assertTrue(view.notice.isEmpty() && view.rows.isEmpty())
+            assertEquals(1, progress.get())
+        } finally { worker.cancelAndJoin(); dir.deleteRecursively() }
+    }
+
+    @Test
     fun returningToAQueuedListLeavesItsRowToTheQueueInsteadOfShowingThePreviousLookup() = runBlocking {
         val dir = tempDir("queued-return")
         val target = FakeTarget(scope())

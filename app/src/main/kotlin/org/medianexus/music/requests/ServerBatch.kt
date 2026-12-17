@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -255,11 +254,17 @@ internal class ServerBatch(
             target?.takeIf { visible && it.scope.person == person }
         }.distinctUntilChanged().collectLatest { target ->
             if (target == null) return@collectLatest
-            combine(page, queue, inboxSeq) { _, _, _ -> Unit }.collect {
-                followUntilIdle(target, { if (page.value) null else queue.value }, onQueueChanged,
-                    { if (target.active()) onError(target.scope, it) }, onSwitchedOff)
-            }
+            try {
+                combine(page, queue, inboxSeq) { _, _, _ -> Unit }.collect {
+                    followUntilIdle(target, { if (page.value) null else queue.value }, onQueueChanged,
+                        { if (target.active()) onError(target.scope, it) }, onSwitchedOff)
+                }
+            } finally { pause(target.scope) } // The connection can end after the loop has yielded.
         }
+    }
+
+    private fun pause(scope: AppScope) {
+        if (shown.value.scope?.sameSession(scope) == true) shown.value = shown.value.copy(working = false)
     }
 
     suspend fun followUntilIdle(
@@ -278,6 +283,7 @@ internal class ServerBatch(
         turn.withLock {
             var backoff = errorWaitMs; var inErr = false; var holdFinishedUntil = 0L
             var waitingForRoom = false
+            var yielded = false
             unasked.clear()
             try {
                 while (target.active()) {
@@ -297,6 +303,8 @@ internal class ServerBatch(
                                 queue.batchState(view.job) == "batch_queued") {
                                 put(View(scope, pending = true)) // Show the ordinary queue row instead.
                             }
+                            // Keep live songs open only across this handoff to the queue reader.
+                            yielded = true
                             break
                         }
                         listHasItems = pass.run(list)
@@ -341,11 +349,7 @@ internal class ServerBatch(
                     }
                 }
             } finally {
-                // An idle pass is not a pause. The server can still be adding the songs
-                // the page must remember as open before the next answer finishes the list.
-                if ((!isActive || !target.active()) && shown.value.scope?.sameSession(scope) == true) {
-                    shown.value = shown.value.copy(working = false)
-                }
+                if (!yielded) pause(scope)
             }
         }
     }
@@ -476,6 +480,8 @@ internal class ServerBatch(
             synchronized(fileLock) { writeAtomically(result.file(), Json.encodeToString(Stored.serializer(), saved).encodeToByteArray(), durable = true) }
             list.removeAt(idx); writeList(list, clears = true)
             synchronized(inbox) { results = listOf(result) + results }
+            // A lookup can lose its job after we proposed progress for it in this pass.
+            if (bestView?.job == result.job) viewRank = 0
             propose(1, result); showedTerminal = true
         }
 

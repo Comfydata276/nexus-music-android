@@ -92,8 +92,7 @@ class RequestsPages internal constructor(
 ) {
     internal val serverBatch = ServerBatch(dir)
     private val targets = router.liveEndpoint.map { it?.let(::EndpointQueueTarget) }
-    // The page has one error slot. A delayed refusal belongs only to the
-    // session and notice it came with, never to a later list.
+    // The page keeps the latest refusal for the exact scope that received it.
     // A refused submission has no job. The progress on screen may belong to another list.
     private data class BatchError(val owner: AppScope, val words: String)
     private val batchErrors = Channel<BatchError>(Channel.CONFLATED)
