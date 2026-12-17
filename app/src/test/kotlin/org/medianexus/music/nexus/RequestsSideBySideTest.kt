@@ -33,6 +33,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -606,7 +608,8 @@ class RequestsSideBySideTest {
         () -> List<String>, (String) -> Unit, (String) -> Unit,
     ) -> Unit) {
         val (ui, _, _) = savedResults(1, 31)
-        val flow = ui.account!!.requestsPages!!.serverBatch.state as MutableStateFlow
+        val batch = ui.account!!.requestsPages!!.serverBatch
+        val flow = batch.state as MutableStateFlow
         val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val main = shadowOf(Looper.getMainLooper())
         fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
@@ -625,7 +628,10 @@ class RequestsSideBySideTest {
             main.idleFor(80, TimeUnit.MILLISECONDS)
             screen.windowFocusChanged(true)
             await("Show 31 songs")
-            check(flow, ::shown, ::await, ::press)
+            // The saved results have no live job. Take the follower's turn before
+            // driving the view so an empty pass cannot pause it between frames.
+            val turn = ServerBatch::class.java.getDeclaredField("turn").apply { isAccessible = true }.get(batch) as Mutex
+            runBlocking { turn.withLock { check(flow, ::shown, ::await, ::press) } }
         } finally {
             screen.pause().stop().destroy()
             main.idleFor(100, TimeUnit.MILLISECONDS)
