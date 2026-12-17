@@ -96,7 +96,7 @@ class RequestsQueueUiTest {
                 QueueRow(1, "List of albums", "3 of 20 added"),
                 QueueRow(2, "Glass Orchard", "Quillon Vane · Adding now"),
                 QueueRow(3, "Paper Tides", "Quillon Vane · Queued"),
-                QueueRow(4, "List of albums", "Waiting for the device that started it. Open Nexus Music there to carry on."),
+                QueueRow(4, "List of albums", "The device that sent this list looks up albums. Keep Requests open there."),
             ),
             failed = listOf(
                 QueueRow(5, "Iron Kite", "Alder Shore · Requests couldn't be reached in time. Request it again."),
@@ -109,7 +109,7 @@ class RequestsQueueUiTest {
         assertTrue("Batch row: $texts", "List of albums" in texts && "3 of 20 added" in texts)
         assertTrue("Adding now row: $texts", "Glass Orchard" in texts && "Quillon Vane · Adding now" in texts)
         assertTrue("Queued row: $texts", "Paper Tides" in texts && "Quillon Vane · Queued" in texts)
-        assertTrue("Waiting row: $texts", "Waiting for the device that started it. Open Nexus Music there to carry on." in texts)
+        assertTrue("Waiting row: $texts", "The device that sent this list looks up albums. Keep Requests open there." in texts)
         assertTrue("Failed row: $texts", "Iron Kite" in texts && "Alder Shore · Requests couldn't be reached in time. Request it again." in texts)
         assertFalse("Read-only: no Take off the list on queue rows: $texts", texts.any { it.contains("Take off") })
     }
@@ -145,7 +145,7 @@ class RequestsQueueUiTest {
             inProgress = listOf(
                 QueueRow(1, "List of albums", "Queued · 3 to add"),
                 QueueRow(2, "List of albums", "Queued · 2 to add"),
-                QueueRow(3, "List of albums", "Waiting for the device that started it. Open Nexus Music there to carry on."),
+                QueueRow(3, "List of albums", "The device that sent this list looks up albums. Keep Requests open there."),
             ),
             failed = listOf(
                 QueueRow(4, "Iron Kite", "Alder Shore · Requests couldn't be reached in time. Request it again."),
