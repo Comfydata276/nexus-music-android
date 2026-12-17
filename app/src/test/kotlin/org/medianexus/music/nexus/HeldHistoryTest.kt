@@ -144,25 +144,48 @@ class HeldHistoryTest {
         }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
     }
 
-    /** Looks until it is so, advancing the fake clock 1:1 with real wall time so core's
-     *  `elapsedRealtime()` stays in lockstep with `WakeTimer`'s real `ScheduledExecutorService`
-     *  (the 5x warp in [found] jumps 10 fake seconds during a single 2 s real timer wait). */
-    private fun <T : Any> foundAtRealPace(what: String, seconds: Long = 20, look: () -> T?): T = runBlocking {
+    /** Waits until [look] returns a value without advancing Robolectric's fake clock, so tests that
+     *  control [ShadowSystemClock] explicitly (or wait on a real OkHttp timeout) cannot drift. */
+    private fun <T : Any> waitUntil(what: String, seconds: Long = 20, look: () -> T?): T = runBlocking {
         withTimeoutOrNull(seconds * 1_000) {
-            var last = System.nanoTime()
             var found = look()
             while (found == null) {
-                delay(40)
-                val now = System.nanoTime()
-                val dt = (now - last) / 1_000_000L
-                if (dt > 0) {
-                    ShadowSystemClock.advanceBy(Duration.ofMillis(dt))
-                    last += dt * 1_000_000L
-                }
+                delay(20)
                 found = look()
             }
             found
         } ?: throw AssertionError("not found: $what; asked ${standIn.asked.toList()}")
+    }
+
+    /** Drains [nexus]'s HTTP executor and single-threaded worker so every in-flight reply (and its
+     *  [WakeTimer] replacement) has finished running on core before the test advances the clock. */
+    private fun settleNexusWorker(nexus: Nexus) {
+        val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ThreadPoolExecutor
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        runBlocking {
+            withTimeout(15_000) {
+                while (true) {
+                    while (calls.activeCount > 0 || calls.queue.isNotEmpty()) delay(10)
+                    worker.submit {}.get(10, TimeUnit.SECONDS)
+                    if (calls.activeCount == 0 && calls.queue.isEmpty()) break
+                }
+            }
+        }
+    }
+
+    /** Builds a genuine core-signed [BackendStandIn.feature] response whose headers are delayed
+     *  past the answer call limit, so reading it would NOT enter reconciliation without a timeout. */
+    private fun delayedFeature(kind: String, delayMs: Long): MockResponse {
+        val base = standIn.feature(kind)
+        val bytes = okio.Buffer().also { base.body!!.writeTo(it) }.readByteArray()
+        return MockResponse.Builder().apply {
+            code(base.code)
+            for (i in 0 until base.headers.size) setHeader(base.headers.name(i), base.headers.value(i))
+            headersDelay(delayMs, TimeUnit.MILLISECONDS)
+            body(okio.Buffer().write(bytes))
+        }.build()
     }
 
     /** Looks until it is so, the app's clock going on meanwhile. */
@@ -506,8 +529,9 @@ class HeldHistoryTest {
     }
 
     /** A written answer whose reply is lost (unstamped 502) stays working while core checks the
-     *  server up to the reconciliation limit; when trusted looks still report Held it says
-     *  "That didn't go through. Try again." (never "Couldn't reach") and can be given again. */
+     *  server up to the reconciliation limit; stepping the clock explicitly after each settled look
+     *  prevents load-induced drift past core's 2 s freshness window, checks exact 2 s spacing, and
+     *  confirms "That didn't go through. Try again." (never "Couldn't reach") before retry. */
     @Test
     fun h1pAnAnswerThatDoesNotArriveCanBeGivenAgain() {
         val lookTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
@@ -528,25 +552,50 @@ class HeldHistoryTest {
         }
         refusals += { MockResponse.Builder().code(502).build() }
         val nexus = signedIn()
-        held(nexus)
-        lookTimes.clear()
-        nexus.heldKeep()
-        foundAtRealPace("reconciles via looks after lost reply") { Unit.takeIf { lookTimes.isNotEmpty() } }
-        assertTrue("stays working while reconciling", nexus.held.value?.working == true)
-        val status = foundAtRealPace("reconciliation ends still held", seconds = 20) {
-            nexus.held.value?.takeIf { it.words != null && !it.working }
+        val statuses = java.util.concurrent.CopyOnWriteArrayList<HeldStatus?>()
+        val watching = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+            .launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                nexus.held.collect { statuses += it }
+            }
+        try {
+            held(nexus)
+            // Clear core's 1 s HELLO_FLOOR_MS from sign-in so invalidation on 502 re-checks at once.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            statuses.clear()
+            lookTimes.clear()
+            nexus.heldKeep()
+            waitUntil("first reconciliation look arrives") { Unit.takeIf { lookTimes.size >= 1 } }
+            settleNexusWorker(nexus)
+            assertTrue("stays working while reconciling", nexus.held.value?.working == true)
+            for (step in 2..5) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(2_000))
+                waitUntil("reconciliation look #$step arrives") { Unit.takeIf { lookTimes.size >= step } }
+                settleNexusWorker(nexus)
+                assertTrue("stays working after look #$step", nexus.held.value?.working == true)
+            }
+            ShadowSystemClock.advanceBy(Duration.ofMillis(2_000))
+            val status = waitUntil("reconciliation ends still held") {
+                nexus.held.value?.takeIf { it.words != null && !it.working }
+            }
+            assertEquals("five looks across 10 s reconciliation: $lookTimes", 5, lookTimes.size)
+            assertEquals("looks spaced by core's 2 s gap", listOf(2_000L, 2_000L, 2_000L, 2_000L),
+                lookTimes.zipWithNext { a, b -> b - a })
+            assertTrue("entered working during reconciliation: $statuses", statuses.any { it?.working == true })
+            assertFalse("never showed Couldn't reach: $statuses",
+                statuses.any { it?.words?.contains("Couldn't reach") == true })
+            assertEquals("That didn't go through. Try again.", status.words)
+            assertTrue(status.ask)
+            nexus.heldKeep()
+            found("kept") { Unit.takeIf { nexus.held.value == null } }
+        } finally {
+            watching.cancel()
         }
-        assertTrue("expected multiple spaced looks during 10 s reconciliation, got ${lookTimes.size}: $lookTimes",
-            lookTimes.size >= 4)
-        assertEquals("That didn't go through. Try again.", status.words)
-        assertTrue(status.ask)
-        nexus.heldKeep()
-        found("kept") { Unit.takeIf { nexus.held.value == null } }
     }
 
     /** A written "Keep it" that commits on the server and then times out stays working, reconciles
      *  via a fresh look, settles with core's words (never "Couldn't reach"), and releases plays
-     *  made while the question was up. */
+     *  made while the question was up. Only the answer call is given a short timeout, and its
+     *  delayed reply carries a genuine server receipt so reading it would not trigger reconciliation. */
     @Test
     fun h1pWrittenKeepWithLostReplyReconcilesAndReleasesWaitingPlays() {
         takes = true
@@ -569,21 +618,19 @@ class HeldHistoryTest {
             pass(5)
             assertEquals("nothing sent while held", emptyList<Any>(), taken.toList())
             val looksBefore = looks()
-            Nexus.withinForTests = 400L
+            Nexus.withinForTests = 1_500L
             refusals += {
+                // Restore core's full 15 s limit for the follow-up hello, look, and play flush.
+                Nexus.withinForTests = null
                 history = "history_open"
-                MockResponse.Builder()
-                    .headersDelay(2_000, TimeUnit.MILLISECONDS)
-                    .code(200)
-                    .setHeader("Content-Type", "application/json")
-                    .body("""{"done":{"result":{"history":"open"}}}""")
-                    .build()
+                delayedFeature("history_open", 4_000L)
             }
             nexus.heldKeep()
-            found("settled via reconciliation look", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
-            found("settled toast delivered", seconds = 5) {
+            waitUntil("settled via reconciliation look", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
+            waitUntil("settled toast delivered", seconds = 5) {
                 toasts.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
             }
+            assertTrue("entered working before settling: $statuses", statuses.any { it?.working == true })
             assertTrue("asked the server again to reconcile", looks() > looksBefore)
             assertFalse("never showed Couldn't reach in held status: $statuses",
                 statuses.any { it?.words?.contains("Couldn't reach") == true })
@@ -600,18 +647,32 @@ class HeldHistoryTest {
     }
 
     /** A written answer whose reply is lost and whose reconciliation looks all fail ends with
-     *  core's long unconfirmed sentence (never "Couldn't reach"); a later press checks first and
-     *  settles without sending a second answer once the server reports Open. */
+     *  core's long unconfirmed sentence (never "Couldn't reach"); a later press enters working and
+     *  waits for a trusted look (held until the retry is processed) before settling without sending
+     *  a second answer once the server reports Open. */
     @Test
     fun h1pWrittenAnswerWithFailingLooksEndsUnconfirmedAndSettlesOnLaterLook() {
-        var failLooks = false
+        val failLooks = java.util.concurrent.atomic.AtomicBoolean(false)
+        val holdFollowUp = java.util.concurrent.CountDownLatch(1)
+        val followUpArrived = java.util.concurrent.CountDownLatch(1)
+        val gateFollowUp = java.util.concurrent.atomic.AtomicBoolean(false)
+        val lookTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
         answers(NEW) { request ->
             when (request.url.encodedPath) {
                 HELD -> {
                     val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
                     said += body
                     if (answersOf(body) == null) {
-                        if (failLooks) MockResponse.Builder().code(502).build() else standIn.feature(history)
+                        lookTimes += android.os.SystemClock.elapsedRealtime()
+                        when {
+                            failLooks.get() -> MockResponse.Builder().code(502).build()
+                            gateFollowUp.get() -> {
+                                followUpArrived.countDown()
+                                holdFollowUp.await(15, TimeUnit.SECONDS)
+                                standIn.feature(history)
+                            }
+                            else -> standIn.feature(history)
+                        }
                     } else {
                         refusals.poll()?.invoke() ?: run { history = "history_open"; standIn.feature(history) }
                     }
@@ -620,22 +681,57 @@ class HeldHistoryTest {
             }
         }
         val nexus = signedIn()
-        held(nexus)
         val toasts = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val collecting = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
-            .launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                app.graph.toasts.shown.collect { toasts += it }
-            }
+        val statuses = java.util.concurrent.CopyOnWriteArrayList<HeldStatus?>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val collecting = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            app.graph.toasts.shown.collect { toasts += it }
+        }
+        val watching = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            nexus.held.collect { statuses += it }
+        }
         try {
+            held(nexus)
+            // Clear core's 1 s HELLO_FLOOR_MS from sign-in so invalidation on 502 re-checks at once.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            val reconcileStart = android.os.SystemClock.elapsedRealtime()
+            statuses.clear()
+            lookTimes.clear()
             refusals += {
-                failLooks = true
+                failLooks.set(true)
                 MockResponse.Builder().code(502).build()
             }
             val answersBefore = answered().size
             nexus.heldKeep()
-            val status = foundAtRealPace("unconfirmed after reconciliation bound", seconds = 25) {
+            waitUntil("first failing reconciliation look") { Unit.takeIf { lookTimes.size >= 1 } }
+            settleNexusWorker(nexus)
+            assertTrue("working after failing look #1", nexus.held.value?.working == true)
+            for (step in 2..5) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(2_000))
+                waitUntil("failing reconciliation look #$step") { Unit.takeIf { lookTimes.size >= step } }
+                settleNexusWorker(nexus)
+                assertTrue("working after failing look #$step", nexus.held.value?.working == true)
+            }
+            ShadowSystemClock.advanceBy(Duration.ofMillis(2_000))
+            val status = waitUntil("unconfirmed after reconciliation bound") {
                 nexus.held.value?.takeIf { it.words != null && !it.working }
             }
+            settleNexusWorker(nexus)
+            // Core's failing-look rule (core/src/nexus/client/held_history.rs:292,369,383,402,433,471,490):
+            // during reconciliation [started, started + RECONCILE_MS (10 s)), each failed look sets
+            // next_ms = now + RECONCILE_GAP_MS (2 s), so at least 1 and at most 5 looks leave inside
+            // the 10 s window and no two looks are closer than 2 s. Once end_held_reconcile clears
+            // checked = None at deadline (line 402), held_look_due (line 471) may also fire a
+            // post-deadline background look at t >= deadline, so total failed looks are not fixed at 5.
+            val failedLooks = lookTimes.toList()
+            val inWindow = failedLooks.filter { it < reconcileStart + 10_000L }
+            assertTrue("every failing look occurred at or after reconciliation start: $failedLooks",
+                failedLooks.all { it >= reconcileStart })
+            assertTrue("at least 1 and at most 5 failing looks inside the 10 s limit: $inWindow (all=$failedLooks)",
+                inWindow.isNotEmpty() && inWindow.size <= 5)
+            assertTrue("no two failing looks closer than core's 2 s gap: $failedLooks",
+                failedLooks.zipWithNext { a, b -> b - a }.all { it >= 2_000L })
+            assertTrue("entered working before unconfirmed: $statuses", statuses.any { it?.working == true })
             assertEquals(
                 "Your Nexus server didn't answer in time, so your choice may or may not have gone through. Try again in a moment.",
                 status.words,
@@ -643,18 +739,30 @@ class HeldHistoryTest {
             assertTrue(status.ask)
             assertEquals("only the first answer was sent", answersBefore + 1, answered().size)
 
-            // Server now answers Open to the outstanding look; pressing Keep it again checks first
-            // and settles without sending a second answer.
-            failLooks = false
+            // Hold the Open follow-up look until the retry press has been processed and entered
+            // working, proving the press itself waited for a trusted look instead of sending again.
+            // Clear any 1 s HELLO_FLOOR_MS left by a post-deadline failing background look.
             history = "history_open"
+            gateFollowUp.set(true)
+            failLooks.set(false)
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
             nexus.heldKeep()
-            found("settled on look before retry", seconds = 15) { Unit.takeIf { nexus.held.value == null } }
-            found("settled toast delivered", seconds = 5) {
+            waitUntil("retry press entered working while follow-up look is held") {
+                nexus.held.value?.takeIf { it.working }
+            }
+            assertTrue("follow-up look reached server", followUpArrived.await(10, TimeUnit.SECONDS))
+            assertEquals("retry waited for the look rather than sending a second answer", answersBefore + 1, answered().size)
+            assertTrue("still working while follow-up look is held", nexus.held.value?.working == true)
+            holdFollowUp.countDown()
+            waitUntil("settled on held look before retry", seconds = 15) { Unit.takeIf { nexus.held.value == null } }
+            waitUntil("settled toast delivered", seconds = 5) {
                 toasts.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
             }
             assertEquals("no second answer sent", answersBefore + 1, answered().size)
         } finally {
+            holdFollowUp.countDown()
             collecting.cancel()
+            watching.cancel()
         }
     }
 
@@ -679,23 +787,23 @@ class HeldHistoryTest {
             val wrong = found("wrong password words") { nexus.held.value?.takeIf { it.words != null && !it.working } }
             assertEquals("That password didn't match. Try again.", wrong.words)
 
+            // Clear core's 1 s HELLO_FLOOR_MS from sign-in so timeout invalidation re-checks at once.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
             statuses.clear()
             val looksBefore = looks()
-            Nexus.withinForTests = 400L
+            Nexus.withinForTests = 1_500L
             refusals += {
+                // Restore core's full 15 s limit for follow-up hello and reconciliation look.
+                Nexus.withinForTests = null
                 history = "history_open"
-                MockResponse.Builder()
-                    .headersDelay(2_000, TimeUnit.MILLISECONDS)
-                    .code(200)
-                    .setHeader("Content-Type", "application/json")
-                    .body("""{"done":{"result":{"history":"open"}}}""")
-                    .build()
+                delayedFeature("history_open", 4_000L)
             }
             nexus.heldDeleteAgain(PASSWORD)
-            found("password branch settled via look", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
-            found("settled toast delivered", seconds = 5) {
+            waitUntil("password branch settled via look", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
+            waitUntil("settled toast delivered", seconds = 5) {
                 toasts.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
             }
+            assertTrue("entered working before settling: $statuses", statuses.any { it?.working == true })
             assertTrue("reconciled via look", looks() > looksBefore)
             assertFalse("never showed Couldn't reach in held status: $statuses",
                 statuses.any { it?.words?.contains("Couldn't reach") == true })
@@ -735,6 +843,8 @@ class HeldHistoryTest {
         val holdReply = java.util.concurrent.CountDownLatch(1)
         val received = java.util.concurrent.CountDownLatch(1)
         try {
+            // Clear core's 1 s HELLO_FLOOR_MS from sign-in so invalidation on 502 re-checks at once.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
             statuses.clear()
             refusals += {
                 history = "history_open"
@@ -750,8 +860,9 @@ class HeldHistoryTest {
             controller.pause().stop()
             frames()
             holdReply.countDown()
-            found("settled while stopped", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
+            waitUntil("settled while stopped", seconds = 20) { Unit.takeIf { nexus.held.value == null } }
             found("play released while stopped", seconds = 15) { Unit.takeIf { taken.isNotEmpty() } }
+            assertTrue("entered working before settling while stopped: $statuses", statuses.any { it?.working == true })
             assertFalse("never showed Couldn't reach while stopped: $statuses",
                 statuses.any { it?.words?.contains("Couldn't reach") == true })
             assertFalse("never dropped working before settling while stopped: $statuses",
