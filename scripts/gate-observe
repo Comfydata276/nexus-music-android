@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# After publication only. No decision is made here. The caller keeps the reader's status.
-# gate-observe RUN RECEIPT
+# gate-observe RUN RECEIPT. Record observations against a private reader result.
+# gate_finalize.py applies the pinned policy before publishing either file.
 set -Cuo pipefail
 umask 077
 here="$(cd "$(dirname "$0")" && pwd)" || exit 1

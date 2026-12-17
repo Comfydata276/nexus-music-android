@@ -32,8 +32,10 @@
 #   receipts/<full commit>.<positions>.<mode>     key=value lines: the verdict, each step, the
 #                                    test counts. scripts/release-beta reads
 #                                    <commit>.off+on.full. Written only for a run that finished.
-#   Advisory output only: uncaught.txt and uncaught.tsv in the run, and a sibling
-#   <receipt>.uncaught bound to the receipt's SHA-256. Neither changes the verdict.
+#   Every uncaught event fails the gate. See uncaught.txt and uncaught.tsv in the run.
+#   Emergency switch: commit warn_uncaught=1 in scripts/gate to warn instead (default 0).
+#   The pinned choice is in <receipt>.uncaught as uncaught.policy=warn or fail.
+#   Incomplete evidence always blocks a pass.
 # Run folders older than 7 days are removed by the next gate (only the gate's own folders).
 #
 # A test class that measures time against a budget (listed in scripts/gate.time-budget) and fails in a
@@ -48,6 +50,7 @@
 # Compatibility: `scripts/gate <listen port> <server port>` (two numbers) is the rig's proxy that
 # holds requests, now scripts/hold-gate.
 set -uo pipefail
+warn_uncaught=0
 if [ $# -eq 2 ] && [[ "$1" =~ ^[0-9]+$ ]] && [[ "$2" =~ ^[0-9]+$ ]]; then
   exec "$(dirname "$0")/hold-gate" "$@"
 fi
@@ -197,6 +200,11 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     echo "refused	$(( free / 1000000000 )) GB free on /, under the 20 GB floor" > "$run/refused"
     exit 2
   fi
+  # Once admitted, retire a previous PASS before any step can fail or be stopped.
+  receipt="$gates/receipts/$commit.$positions.$mode"
+  if [[ -f "$receipt" ]] && grep -qx 'verdict=PASS' "$receipt"; then
+    mv -T -- "$receipt" "$run/previous.receipt" || exit 1
+  fi
   # step <name> <command...>: its whole output to <name>.log; one line in steps.tsv.
   step() {
     local name="$1"; shift
@@ -308,12 +316,16 @@ if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
   # (What was asked travels in the environment, GATE_MODE and the rest. The locks are not handed
   # down: they are held by this shell alone, so they are free the moment the gate is over.)
   NEXUS_GATE_STAGE=turn "$turn" bash "$here/gate" 6>&- 7>&- 8>&- || rc=$?
-  python3 -I "$here/gate_results.py" verdict "$run" "$rc" "$(( $(date +%s) - started ))" "$gates/receipts" > "$run/verdict.txt.new"
+  python3 -I "$here/gate_finalize.py" "$run" "$rc" "$(( $(date +%s) - started ))" \
+    "$gates/receipts/$commit.$positions.$mode" "$warn_uncaught" 6>&- 7>&- 8>&- > "$run/verdict.txt.new"
   status=$?
+  if ! grep -q '^GATE ' "$run/verdict.txt.new"; then
+    echo "GATE NO VERDICT  publication failed, see $run/gate.log" > "$run/verdict.txt.new"
+    status=3
+  fi
   mv "$run/verdict.txt.new" "$run/verdict.txt"
   echo "$status" > "$run/exit"
   board_line "$(head -1 "$run/verdict.txt")"
-  timeout -k 5 90 bash "$here/gate-observe" "$run" "$gates/receipts/$commit.$positions.$mode" 6>&- 7>&- 8>&- || true
   # The JVM results are kept packed: a run's XML is tens of megabytes.
   for d in "$run"/jvm-* "$run"/named-*; do
     [ -d "$d" ] || continue
@@ -349,7 +361,7 @@ date +%s > "$run/asked"
 } > "$run/meta"
 : > "$run/lock"
 mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$here/gate.time-budget" "$run/bin/"
-cp -p "$here/gate-observe" "$here/gate_uncaught.py" "$run/bin/"
+cp -p "$here/gate_finalize.py" "$here/gate-observe" "$here/gate_uncaught.py" "$run/bin/"
 # Pin the two JNI probe sources with the observer, even if HEAD later moves.
 # Missing evidence leaves the corresponding panic visible.
 for source in lib.rs requests.rs; do

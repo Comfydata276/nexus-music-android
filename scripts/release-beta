@@ -24,9 +24,9 @@
 #
 # The debug unit tests are not run again when scripts/gate's full gate passed on exactly this
 # commit, both switch positions: its receipt, ~/.cache/nexus-music-android/gates/receipts/
-# <full commit>.off+on.full, says so (commit, mode=full, positions=off+on, verdict=PASS). Any
-# other receipt, or none, and the suite runs as before. The release build's own tests, lint and
-# every check on what is built are run either way.
+# <full commit>.off+on.full, says so (commit, mode=full, positions=off+on, verdict=PASS).
+# FAIL blocks release. Otherwise, without a match the suite runs as before. The release build's
+# own tests, lint and every check on what is built are run either way.
 #
 # For testing this script without GitHub (the rig's stand-in, P41): RELEASE_STAND_IN=<the
 # stand-in's admin address> and RELEASE_REMOTE=<a local git remote>. The releases are then
@@ -99,6 +99,21 @@ fi
 [ -z "$(git status --porcelain)" ] || fail "There are uncommitted changes. Commit them before releasing."
 branch="$(git symbolic-ref --quiet --short HEAD)" || fail "This checkout isn't on a branch. Check out the branch the beta is built from."
 commit="$(git rev-parse HEAD)"
+receipt="$HOME/.cache/nexus-music-android/gates/receipts/$commit.off+on.full"
+# The full gate's receipt for exactly this commit (scripts/gate): the debug suite has passed in
+# both switch positions on these very files, and is not run again.
+suite_passed=""
+if [ ! -f "$receipt" ]; then
+  suite_said="No receipt of a full gate on $commit ($receipt): the debug suite runs."
+elif grep -qx 'verdict=FAIL' "$receipt"; then
+  fail "The full gate on $commit says FAIL ($receipt). Nothing was built or published."
+elif grep -qx "commit=$commit" "$receipt" && grep -qx "mode=full" "$receipt" \
+    && grep -qx "positions=off+on" "$receipt" && grep -qx "verdict=PASS" "$receipt"; then
+  suite_passed=1
+  suite_said="The full gate passed on exactly $commit, switch off and on ($receipt): the debug suite is not run again."
+else
+  suite_said="The receipt $receipt does not show a passed full gate on exactly $commit: the debug suite runs."
+fi
 
 # The command chooses the one-host setting and the updater stays on. Refuse property overrides.
 for property in nexusOneHost nexusUpdater nexusChannel nexusMinifiedDebug versionName versionCode; do
@@ -156,19 +171,6 @@ title="Nexus Music $version (beta)"
 turn="$HOME/.cache/nexus-music-android/bin/build-turn"
 gradle=(scripts/dx ./gradlew --no-daemon)
 beta=("-PversionName=$version" -PnexusChannel=beta)
-# The full gate's receipt for exactly this commit (scripts/gate): the debug suite has passed in
-# both switch positions on these very files, and is not run again.
-receipt="$HOME/.cache/nexus-music-android/gates/receipts/$commit.off+on.full"
-suite_passed=""
-if [ ! -f "$receipt" ]; then
-  suite_said="No receipt of a full gate on $commit ($receipt): the debug suite runs."
-elif grep -qx "commit=$commit" "$receipt" && grep -qx "mode=full" "$receipt" \
-    && grep -qx "positions=off+on" "$receipt" && grep -qx "verdict=PASS" "$receipt"; then
-  suite_passed=1
-  suite_said="The full gate passed on exactly $commit, switch off and on ($receipt): the debug suite is not run again."
-else
-  suite_said="The receipt $receipt does not show a passed full gate on exactly $commit: the debug suite runs."
-fi
 cache_said="The release build does not use the shared compile cache (NEXUS_SCCACHE=0)."
 debug_tests=(:app:testDebugUnitTest)
 [ -z "$suite_passed" ] || debug_tests=()

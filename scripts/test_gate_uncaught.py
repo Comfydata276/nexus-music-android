@@ -141,6 +141,96 @@ class GateWarnings(unittest.TestCase):
         self.locations = (self.run_dir / "uncaught.tsv").read_text()
         self.assertEqual(int(self.fields["uncaught.count"]), len(self.locations.splitlines()) - 1)
 
+    def final(self, warn="0", status=1, script=None):
+        self.receipts.mkdir(exist_ok=True)
+        result = subprocess.run([sys.executable, "-IB", script or SCRIPT.with_name("gate_finalize.py"),
+                                 self.run_dir, "0", "3", self.receipt, warn],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.split()[1], "FAILED" if status else "PASSED")
+        self.assertIn(f"  receipt {self.receipt}\n", result.stdout)
+        self.assertIn("verdict=" + ("FAIL" if status else "PASS"), self.receipt.read_text().splitlines())
+        sibling = Path(str(self.receipt) + ".uncaught").read_text().splitlines()
+        self.assertIn("uncaught.receipt_sha256=" + hashlib.sha256(self.receipt.read_bytes()).hexdigest(), sibling)
+        self.assertIn("uncaught.policy=" + ("fail" if warn == "0" else "warn"), sibling)
+        return sibling
+
+    def test_policy_decides_every_event_and_binds_the_final_bytes(self):
+        self.assertIn("uncaught.count=0", self.final(status=0))
+        self.xml("jvm-on", err=HEADER)
+        self.assertIn("uncaught.count=1", self.final())
+        self.assertIn("FAILED UNCAUGHT", (self.run_dir / "uncaught.txt").read_text())
+        self.assertIn("jvm-on", (self.run_dir / "failed.txt").read_text())
+        self.assertIn("uncaught.count=1", self.final(warn="1", status=0))
+        self.assertIn("WARNING UNCAUGHT", (self.run_dir / "uncaught.txt").read_text())
+        self.assertIn("uncaught.count=1", self.final())
+        self.assertEqual(len(list(self.receipts.iterdir())), 2)
+
+    def test_incomplete_cannot_pass_under_either_policy(self):
+        (self.run_dir / "jvm-on.log").unlink()
+        for warn in ("0", "1"):
+            self.assertIn("uncaught.incomplete=missing", self.final(warn))
+
+    def test_broken_observer_or_wrong_evidence_cannot_reuse_a_pass(self):
+        self.final(status=0)
+        for name in ("gate_finalize.py", "gate_results.py"):
+            shutil.copyfile(SCRIPT.with_name(name), self.home / name)
+        for code in ("exit 91", "exit 0", 'echo uncaught.count=0 > "$2.uncaught"'):
+            self.supervisor.write_text(code + "\n")
+            notes = self.final(script=self.home / "gate_finalize.py")
+            self.assertIn("uncaught.incomplete=observation", notes)
+
+
+    def test_a_failed_receipt_stops_the_beta_before_any_remote_call(self):
+        tree = self.home / "tree"
+        (tree / "scripts").mkdir(parents=True)
+        release = tree / "scripts/release-beta"
+        shutil.copy2(SCRIPT.with_name("release-beta"), release)
+        notes = tree / "notes"
+        notes.write_text("Test only")
+        home = self.home / "fake-home"
+        folder = home / ".cache/nexus-music-android/gates/receipts"
+        folder.mkdir(parents=True)
+        commit = "a" * 40
+        (folder / (commit + ".off+on.full")).write_text(
+            f"commit={commit}\nmode=full\npositions=off+on\nverdict=FAIL\n")
+        git = self.home / "git"
+        git.write_text("""#!/bin/sh
+case "$1" in
+  remote) echo /local ;;
+  status) ;;
+  symbolic-ref) echo work ;;
+  rev-parse) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
+  *) exit 99 ;;
+esac
+""")
+        git.chmod(0o755)
+        env = dict(HOME=str(home), PATH=f"{self.home}:/usr/bin:/bin",
+                   RELEASE_REMOTE="/local", RELEASE_STAND_IN="http://127.0.0.1:1")
+        result = subprocess.run([release, "--dry-run", "1.2.3", notes],
+                                capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("says FAIL", result.stderr)
+
+    def test_every_group_counts_even_beyond_the_display_limit(self):
+        self.xml("jvm-on", err="".join(f'Exception in thread "other{i}" java.lang.Error: failed\n'
+                                        for i in range(70)))
+        notes = self.final()
+        self.assertIn("uncaught.omitted=6", notes)
+        self.assertIn("uncaught.count=70", notes)
+        self.assertEqual(70, (self.run_dir / "failed.txt").read_text().count("jvm-on\t"))
+
+    def test_successful_budget_rerun_cannot_hide_the_first_attempt(self):
+        steps = self.run_dir / "steps.tsv"
+        steps.write_text(steps.read_text().replace("jvm-on\t0", "jvm-on\t1"))
+        self.xml("jvm-on", err=HEADER, failure=True)
+        (self.run_dir / "jvm-on.log").write_text("There were failing tests")
+        self.step("jvm-on.alone.NeverWaitsTest")
+        self.xml("jvm-on.alone.NeverWaitsTest")
+        self.assertIn("uncaught.count=1", self.final())
+        self.assertIn("passed alone", self.receipt.read_text())
+        self.assertIn("ordinary failure", (self.run_dir / "failed.txt").read_text())
+
     def test_supervisor_term_publishes_both_notes_and_reaps_the_observer(self):
         self.verdict()
         for path in (self.sibling, self.run_dir / "uncaught.txt", self.run_dir / "uncaught.tsv"):

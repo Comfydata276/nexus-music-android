@@ -87,12 +87,23 @@ scripts/gate --wait <commit>                       # come back to a gate (after 
   (`NEXUS_GATE_MEMORY`). Tests that share a file, a port or a clock with another test class must
   not assume they run alone: each test class runs in one process, but four run at once.
 
-### Reading the gate's warnings
+### Reading the gate verdict
 
-The first line of the gate's output is still the verdict. Any `WARNING UNCAUGHT`
-lines that follow it flag exception headers for investigation. They do not change
-the verdict, exit status or release receipt. The run folder holds the warnings
-in `uncaught.txt` and their locations in `uncaught.tsv`. Use the step, class,
+The first line of `scripts/gate` or `scripts/gate --wait` is the final verdict.
+A positive `uncaught.count` fails the gate even if the test runner reports success.
+Missing or incomplete observations also block a pass. The ordinary result stays
+private until the supervisor has checked the evidence. A full receipt with
+`verdict=FAIL` blocks release, including paths that otherwise run their own checks.
+
+For emergency warning-only operation, commit `warn_uncaught=1` in `scripts/gate`
+and gate that commit. Restore `0` and gate again to resume enforcement. A queued
+gate retains the script copied at request time. With a matching digest, a PASS
+with a positive count and `uncaught.policy=warn` identifies the exception on
+these gates. Older advisory gates also recorded `warn`. Check the receipt's
+`gate` script hash for provenance. The normal policy is `fail`.
+
+See `uncaught.txt` for the first 64 groups and `uncaught.tsv` for every event.
+Use the step, class,
 stream and line number to find the original output in the log or packed XML.
 
 The file `<receipt>.uncaught` next to the receipt holds the counts. Use it only
