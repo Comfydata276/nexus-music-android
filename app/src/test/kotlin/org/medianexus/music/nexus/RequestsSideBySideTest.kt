@@ -26,7 +26,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -269,6 +272,76 @@ class RequestsSideBySideTest {
         } finally {
             screen.pause().stop().destroy()
             main.idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    fun returningToRequestsShowsTheSecondListsRefusalOnceEvenAfterTheFirstFinishes() {
+        val graph = app.graph
+        standIn.signIn(app)
+        val account = until { graph.accounts.state.value }
+        val scope = until { graph.nexus!!.appSession.value?.takeIf { it.verified }?.scope }
+        val restore = scope.wire.getValue("restore").jsonPrimitive.content
+        val file = account.account.dirs.data.resolve("nexus-requests-batches-$restore.json")
+        val songs = (0..3).joinToString(",") { """{"artist":"Wren Hollow","album":"","song":"S$it"}""" }
+        // The first list has a lookup ready to send. Hold its lines until a second list is submitted.
+        file.writeText("""[{"request":4242,"session":${scope.wire.getValue("session")},"singles":false,"lines":[$songs],"job":9,"resolutions":{"0":{"Ready":{"release":null,"sends":0}}}}]""")
+        val reading = CountDownLatch(1)
+        val submitted = CountDownLatch(1)
+        val beginning = CountDownLatch(1)
+        val away = CountDownLatch(1)
+        val answered = AtomicBoolean()
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (val call = ask(request)) {
+                "status" -> standIn.feature("requests_ready")
+                "queue" -> standIn.feature("requests_queue_empty")
+                "after" -> standIn.feature(if (answered.get()) "batch_done" else "batch_working")
+                "batch_lines" -> if (answered.get()) standIn.feature("batch_lines_ended") else {
+                    reading.countDown()
+                    check(submitted.await(20, TimeUnit.SECONDS))
+                    standIn.feature("batch_lines_open")
+                }
+                "begin" -> {
+                    beginning.countDown()
+                    check(away.await(20, TimeUnit.SECONDS))
+                    standIn.feature("requests_denied")
+                }
+                "resolve_batch_line" -> {
+                    check(answered.compareAndSet(false, true))
+                    standIn.feature("batch_late")
+                }
+                else -> error("unexpected requests call $call")
+            }
+        }
+        val page = graph.requestsRouter.requestsPage
+        page.value = true
+        graph.resumed.value = true
+        graph.requestsRouter.refresh()
+        val pages = checkNotNull(account.requestsPages)
+        try {
+            assertTrue(reading.await(20, TimeUnit.SECONDS))
+            assertNull(pages.submitBatch("Other Artist | Other Album | Other Song", false))
+            submitted.countDown()
+            assertTrue(beginning.await(20, TimeUnit.SECONDS))
+            assertTrue(pages.serverBatch.state.value.working)
+            page.value = false
+            away.countDown()
+            until { pages.serverBatch.state.value.takeIf { it.finished } }
+            assertTrue(answered.get())
+            val errors = mutableListOf<String>()
+            repeat(2) {
+                page.value = true
+                runBlocking {
+                    // Drain already buffered errors up to the first suspension, just as the page opens.
+                    launch(start = CoroutineStart.UNDISPATCHED) { pages.followBatches { errors += it } }.cancelAndJoin()
+                }
+                assertEquals(listOf("You can't make that request."), errors)
+                page.value = false
+            }
+        } finally {
+            submitted.countDown()
+            away.countDown()
         }
     }
 

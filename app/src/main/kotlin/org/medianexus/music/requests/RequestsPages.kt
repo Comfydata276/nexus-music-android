@@ -17,7 +17,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -95,7 +94,8 @@ class RequestsPages internal constructor(
     private val targets = router.liveEndpoint.map { it?.let(::EndpointQueueTarget) }
     // The page has one error slot. A delayed refusal belongs only to the
     // session and notice it came with, never to a later list.
-    private data class BatchError(val owner: AppScope, val words: String, val job: JsonPrimitive?, val notice: String)
+    // A refused submission has no job. The progress on screen may belong to another list.
+    private data class BatchError(val owner: AppScope, val words: String)
     private val batchErrors = Channel<BatchError>(Channel.CONFLATED)
     internal val queue = RequestsQueue(
         person, scope,
@@ -213,8 +213,7 @@ class RequestsPages internal constructor(
                 onQueueChanged = queue::refresh,
                 onError = { owner, words ->
                     note(words)
-                    val view = serverBatch.state.value
-                    batchErrors.trySend(BatchError(owner, words, view.job, view.notice))
+                    batchErrors.trySend(BatchError(owner, words))
                 },
                 onSwitchedOff = router::refresh,
             )
@@ -236,9 +235,8 @@ class RequestsPages internal constructor(
     internal suspend fun followBatches(onError: (String) -> Unit = {}) {
         val endpoint = router.forPerson(person) ?: return
         // Only the error display belongs to the page. Leaving it must not cancel a send.
-        for ((owner, words, job, notice) in batchErrors) {
-            val now = serverBatch.state.value
-            if (endpoint.scope == owner && endpoint.active() && job == now.job && notice == now.notice) onError(words)
+        for ((owner, words) in batchErrors) {
+            if (endpoint.scope == owner && endpoint.active()) onError(words)
         }
     }
 
