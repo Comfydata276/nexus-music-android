@@ -99,6 +99,7 @@ class RequestsPages internal constructor(
         read = { target -> parseQueueReply(Core.nexusRequestsQueue((target as EndpointQueueTarget).endpoint)) },
         onRecovered = router::refresh,
         ownAlbumsNow = ownAlbumsNow,
+        readToken = ::currentAcceptanceEpoch,
         onAlbumsRequested = ::handleRequestedAlbums,
         onAlbumsFailed = ::handleFailedAlbums,
     )
@@ -149,30 +150,23 @@ class RequestsPages internal constructor(
 
     private fun forgetUnrequested(connection: Long, releases: Collection<String>, startedAt: Long) {
         if (releases.isEmpty() || connection == 0L) return
-        val (handle, toUnmark, forgotten) = synchronized(this) {
+        val (handle, toUnmark) = synchronized(this) {
             if (closed) return
             val unmark = releases.filter { release ->
                 release.isNotEmpty() && !(acceptedUnder == connection && (acceptedAlbums[release] ?: 0L) > startedAt)
             }
-            val removed = unmark.filter { forgetAcceptedLocked(it, connection, startedAt) }
-            Triple(place, unmark, removed)
+            for (release in unmark) forgetAcceptedLocked(release, connection, startedAt)
+            place to unmark
         }
         if (handle != null) {
             for (release in toUnmark) runCatching { Core.marked(handle, release, false, connection) }
         }
-        for (release in forgotten) onAlbumUnrequested(release, connection)
+        for (release in toUnmark) onAlbumUnrequested(release, connection)
     }
 
-    private fun handleFailedAlbums(connection: Long, releases: List<String>) {
-        // A visible failure for a release on this connection supersedes any older cached acceptance.
-        val (handle, forgotten) = synchronized(this) {
-            if (closed) return
-            place to releases.filter { forgetAcceptedLocked(it, connection) }
-        }
-        if (handle != null) {
-            for (release in releases) runCatching { Core.marked(handle, release, false, connection) }
-        }
-        for (release in forgotten) onAlbumUnrequested(release, connection)
+    private fun handleFailedAlbums(connection: Long, releases: List<String>, startedAt: Long) {
+        // A visible failure supersedes an older cached acceptance only when the queue read started after it.
+        forgetUnrequested(connection, releases, startedAt)
     }
 
     private fun isAccepted(album: String, connection: Long): Boolean = synchronized(this) {
@@ -316,9 +310,10 @@ class RequestsPages internal constructor(
         val startedAt = currentAcceptanceEpoch()
         fun reconcile(outside: Outside, connection: Long) {
             if (!outside.marksReady) return
-            val open = buildList {
-                for (offer in outside.albums) if (!offer.requested && offer.album.isNotEmpty()) add(offer.album)
-                for ((song, marked) in outside.songs) if (!marked && song.album.isNotEmpty()) add(song.album)
+            // Only album rows whose asked-history succeeded forget; song rows do not exclude
+            // songs on arrived albums and cannot distinguish arrived from unrequested.
+            val open = outside.albums.mapNotNull { offer ->
+                offer.album.takeIf { !offer.requested && it.isNotEmpty() }
             }
             forgetUnrequested(connection, open, startedAt)
         }
@@ -336,39 +331,14 @@ class RequestsPages internal constructor(
 
     // (These pages don't ask again by themselves, so a failure says "couldn't look", with
     // Try again, never "…will retry". The list of what's on its way does: every 30 s.)
-    suspend fun artist(id: String): Found<OutsideArtist> {
-        val startedAt = currentAcceptanceEpoch()
-        return page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtist(at, place, id) }.also { result ->
-            if (result is Found.Got && !result.value.failed) {
-                val open = (result.value.albums + result.value.smaller)
-                    .filter { !it.offer.requested && !it.arrived && it.library == null && it.offer.album.isNotEmpty() }
-                    .map { it.offer.album }
-                forgetUnrequested(result.connection, open, startedAt)
-            }
-        }
-    }
+    suspend fun artist(id: String): Found<OutsideArtist> =
+        page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtist(at, place, id) }
 
-    suspend fun popular(id: String, name: String): Found<Popular> {
-        val startedAt = currentAcceptanceEpoch()
-        return page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtistPopular(at, place, id, name) }.also { result ->
-            if (result is Found.Got) {
-                val open = result.value.songs.filter { (song, requested) -> !requested && song.album.isNotEmpty() }.map { it.first.album }
-                forgetUnrequested(result.connection, open, startedAt)
-            }
-        }
-    }
+    suspend fun popular(id: String, name: String): Found<Popular> =
+        page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageArtistPopular(at, place, id, name) }
 
-    suspend fun album(id: String): Found<AlbumPage> {
-        val startedAt = currentAcceptanceEpoch()
-        return page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageAlbum(at, place, id) }.also { result ->
-            if (result is Found.Got) {
-                val found = result.value as? AlbumPage.Found
-                if (found != null && !found.album.offer.requested && found.album.offer.album.isNotEmpty()) {
-                    forgetUnrequested(result.connection, listOf(found.album.offer.album), startedAt)
-                }
-            }
-        }
-    }
+    suspend fun album(id: String): Found<AlbumPage> =
+        page(failed = Core.say("requests.could_not_look")) { at, place -> Core.pageAlbum(at, place, id) }
 
     suspend fun onTheirWay(history: (Found.Got<Waiting>) -> Unit = {}): Found<Waiting> {
         var asked: LidarrAt? = null

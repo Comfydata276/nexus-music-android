@@ -157,8 +157,13 @@ class AskedChanges {
         count.update { it + 1 }
     }
 
-    internal fun unrequested(album: String, connection: Long) = synchronized(lock) {
-        if (acceptedConnection == connection) accepted.removeAll { it.second == album }
+    internal fun unrequested(album: String, connection: Long) {
+        val active = synchronized(lock) {
+            if (acceptedConnection == connection) accepted.removeAll { it.second == album }
+            kept = kept?.let { (key, state) -> key to state.unrequested(album, connection) }
+            searches.toList()
+        }
+        active.forEach { it.unrequested(album, connection) }
     }
 
     fun changed() {

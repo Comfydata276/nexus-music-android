@@ -70,6 +70,18 @@ class OutsideSearch(
             return copy(confirmed = boundedAdd(album), revision = nextRev).show(found, under)
         }
 
+        internal fun unrequested(album: String, under: Long): State {
+            if (album.isEmpty() || under != connection) return this
+            val trimmed = confirmed - album
+            val current = found ?: return if (trimmed.size == confirmed.size) this else copy(confirmed = trimmed)
+            if (!current.containsRelease(album)) return if (trimmed.size == confirmed.size) this else copy(confirmed = trimmed)
+            val updated = current.copy(
+                albums = current.albums.map { if (it.album == album) it.copy(requested = false) else it },
+                songs = current.songs.map { (song, marked) -> if (song.album == album) song to false else song to marked },
+            )
+            return copy(found = updated, confirmed = trimmed)
+        }
+
         internal fun show(answer: Outside, under: Long, extra: Set<String> = emptySet(), atRevision: Long = 0L): State {
             val keep = if (connection == 0L || connection == under) confirmed else emptySet()
             val apply = if (extra.isEmpty()) keep else keep + extra
@@ -146,6 +158,8 @@ class OutsideSearch(
     }
 
     fun requested(album: String, under: Long, rev: Long = 0L) = now.update { it.requested(album, under, rev) }
+
+    fun unrequested(album: String, under: Long) = now.update { it.unrequested(album, under) }
 
     fun again(tryAgain: Boolean = false) {
         val ask = typed.value

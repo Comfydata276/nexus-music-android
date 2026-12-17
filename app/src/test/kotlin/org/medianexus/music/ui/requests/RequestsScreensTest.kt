@@ -897,4 +897,39 @@ class RequestsScreensTest {
         assertFalse("returning to Search must NOT replay the older acceptance over the newer query's +",
             model2.state.value.found!!.albums.single().requested)
     }
+
+    @Test
+    fun unrequestedClearsKeptAndActiveSearchRows() = runTest {
+        val release = "rg-unrequest-clears"
+        val other = "rg-stays-requested"
+        val key = 15L
+        val changes = AskedChanges()
+        val found = Outside(
+            albums = listOf(
+                org.medianexus.music.core.Offer(album = release, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = true),
+                org.medianexus.music.core.Offer(album = other, artistId = "ar-1", title = "Tides", artist = "Finch", year = "2023", requested = true),
+            ),
+            songs = listOf(
+                org.medianexus.music.core.SongOffer(title = "Finch Song", artist = "Finch", album = release, albumTitle = "Orchard") to true,
+            ),
+            marksReady = true,
+        )
+        val keptState = OutsideSearch.State(query = "orchard", found = found, done = true, connection = key)
+        changes.keepOutside(key, keptState)
+        val active = OutsideSearch(find = { _, _ -> Found.Got(found, key) }, kept = keptState, elapsed = { testScheduler.currentTime })
+        changes.addSearch(active, key)
+
+        changes.unrequested(release, key)
+
+        val keptAfter = changes.outsideKept!!.second.found!!
+        assertFalse("kept album row must return to +", keptAfter.albums.first { it.album == release }.requested)
+        assertTrue("unrelated kept album row must stay Requested", keptAfter.albums.first { it.album == other }.requested)
+        assertFalse("kept song row must clear tick", keptAfter.songs.single().second)
+
+        val activeAfter = active.state.value.found!!
+        assertFalse("active album row must return to +", activeAfter.albums.first { it.album == release }.requested)
+        assertTrue("unrelated active album row must stay Requested", activeAfter.albums.first { it.album == other }.requested)
+        assertFalse("active song row must clear tick", activeAfter.songs.single().second)
+        changes.removeSearch(active)
+    }
 }

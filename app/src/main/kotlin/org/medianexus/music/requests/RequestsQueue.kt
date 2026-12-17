@@ -170,8 +170,9 @@ internal class RequestsQueue(
     private val read: suspend (QueueTarget) -> QueueReply,
     private val onRecovered: () -> Unit = {},
     private val ownAlbumsNow: (Long) -> Set<String> = { emptySet() },
+    private val readToken: () -> Long = { 0L },
     private val onAlbumsRequested: (Long, List<String>) -> Unit = { _, _ -> },
-    private val onAlbumsFailed: (Long, List<String>) -> Unit = { _, _ -> },
+    private val onAlbumsFailed: (Long, List<String>, Long) -> Unit = { _, _, _ -> },
 ) {
     private val shown = MutableStateFlow(QueueView())
     val state: StateFlow<QueueView> = shown.asStateFlow()
@@ -222,6 +223,7 @@ internal class RequestsQueue(
                         onPage = requestsPage.value
                         refusedLocally = false
                         val ownBefore = target.connection?.let(ownAlbumsNow).orEmpty()
+                        val startedAt = readToken()
                         val reply = try { read(target) }
                             catch (_: org.medianexus.music.core.CoreHttp.Busy) { refusedLocally = true; QueueReply.Stopped }
                             catch (cancelled: CancellationException) { throw cancelled }
@@ -243,7 +245,7 @@ internal class RequestsQueue(
                                 if (external.isNotEmpty()) onAlbumsRequested(nextConnection, external)
                             }
                             val failedReleases = applied.view.failedAlbumReleases().toList()
-                            if (failedReleases.isNotEmpty()) onAlbumsFailed(nextConnection, failedReleases)
+                            if (failedReleases.isNotEmpty()) onAlbumsFailed(nextConnection, failedReleases, startedAt)
                             ownJobs.retainAll(stillLive)
                         }
                         shown.value = if (nextConnection != null) applied.view.copy(connection = nextConnection) else applied.view
