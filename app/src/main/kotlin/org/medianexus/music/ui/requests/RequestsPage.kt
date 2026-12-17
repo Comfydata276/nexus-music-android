@@ -417,11 +417,11 @@ internal fun PendingRow(album: Pending, line: String, onMenu: (() -> Unit)? = nu
             .semantics(mergeDescendants = true) {
                 if (onTakeOff != null) customActions = listOf(CustomAccessibilityAction(takeOff) { onTakeOff(); true })
             }
-            .padding(start = Theme.dimens.pagePad, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = Theme.dimens.pagePad, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             BasicText(album.title, style = Theme.type.rowTitle.copy(color = colors.text))
             if (line.isNotEmpty()) BasicText(line, style = Theme.type.rowDetail.copy(color = colors.muted))
         }

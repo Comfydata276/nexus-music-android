@@ -74,23 +74,24 @@ internal fun BatchEntry(
         }
     }
     if (sideways) {
-        // On a phone on its side with the keyboard up, vertical space is ~108 dp: keep the buttons
-        // pinned beside the scrolling field so Cancel and Request stay in view without closing it.
+        // On a phone on its side with the keyboard up, safe height can be as little as 66 dp: keep
+        // outer/inner vertical padding minimal and allow the button row to scroll if text scales
+        // past the viewport so Cancel and Request stay whole and tappable without closing the IME.
         ToastDialog(
             onDismissRequest = close,
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-            modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(8.dp),
+            modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 8.dp),
         ) {
             Row(
-                Modifier.widthIn(max = 680.dp).fillMaxWidth().background(Theme.colors.raised, RoundedCornerShape(12.dp)).padding(12.dp),
+                Modifier.widthIn(max = 680.dp).fillMaxWidth().background(Theme.colors.raised, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     BasicText(title, Modifier.semantics { heading() }, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
                     body()
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
+                Row(Modifier.verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
             }
         }
         return
