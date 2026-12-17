@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
@@ -42,7 +41,6 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -386,7 +384,7 @@ private const val REFRESH_MILLIS = 30_000L
  * Opens the library's own album.
  */
 @Composable
-private fun ArrivedRow(asked: org.medianexus.music.core.Asked, line: String, onOpen: () -> Unit) {
+internal fun ArrivedRow(asked: org.medianexus.music.core.Asked, line: String, onOpen: () -> Unit) {
     val colors = Theme.colors
     Row(
         Modifier
@@ -400,32 +398,32 @@ private fun ArrivedRow(asked: org.medianexus.music.core.Asked, line: String, onO
     ) {
         org.medianexus.music.ui.parts.Cover(asked.cover, Modifier.size(Theme.dimens.rowCover), org.medianexus.music.ui.parts.CoverShape.ROW, R.drawable.ic_disc_3)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            BasicText(asked.title, style = Theme.type.rowTitle.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (line.isNotEmpty()) BasicText(line, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            BasicText(asked.title, style = Theme.type.rowTitle.copy(color = colors.text))
+            if (line.isNotEmpty()) BasicText(line, style = Theme.type.rowDetail.copy(color = colors.muted))
         }
     }
 }
 
 /** An album on its way: its title, the library's line under it, and its "…". */
 @Composable
-private fun PendingRow(album: Pending, line: String, onMenu: (() -> Unit)? = null, onTakeOff: (() -> Unit)? = null) {
+internal fun PendingRow(album: Pending, line: String, onMenu: (() -> Unit)? = null, onTakeOff: (() -> Unit)? = null) {
     val colors = Theme.colors
     val takeOff = stringResource(R.string.take_off_the_list)
     Row(
         Modifier
             .fillMaxWidth()
-            .height(Theme.dimens.rowHeight)
+            .heightIn(min = Theme.dimens.rowHeight)
             .background(colors.base)
             .semantics(mergeDescendants = true) {
                 if (onTakeOff != null) customActions = listOf(CustomAccessibilityAction(takeOff) { onTakeOff(); true })
             }
-            .padding(start = Theme.dimens.pagePad, end = 4.dp),
+            .padding(start = Theme.dimens.pagePad, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            BasicText(album.title, style = Theme.type.rowTitle.copy(color = colors.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (line.isNotEmpty()) BasicText(line, style = Theme.type.rowDetail.copy(color = colors.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BasicText(album.title, style = Theme.type.rowTitle.copy(color = colors.text))
+            if (line.isNotEmpty()) BasicText(line, style = Theme.type.rowDetail.copy(color = colors.muted))
         }
         if (onMenu != null) IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more_options_for, album.title), onMenu, iconSize = 20.dp)
     }
@@ -433,13 +431,13 @@ private fun PendingRow(album: Pending, line: String, onMenu: (() -> Unit)? = nul
 
 /** One entry of a sheet drawn here: an icon and its words, as the menus' entries are. */
 @Composable
-private fun MenuEntry(text: String, onClick: () -> Unit) {
+internal fun MenuEntry(text: String, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .heightIn(min = 52.dp)
             .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
-            .padding(horizontal = Theme.dimens.pagePad),
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -564,7 +562,7 @@ private fun LazyListScope.batchSongs(batch: ServerBatch.View, expanded: MutableM
 
 /** One song of a batch asked for here, with how it stands. */
 @Composable
-private fun BatchLine(line: org.medianexus.music.requests.ServerBatch.Row) {
+internal fun BatchLine(line: org.medianexus.music.requests.ServerBatch.Row) {
     Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp)) {
         BasicText(line.title, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
         BasicText(line.detail, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
