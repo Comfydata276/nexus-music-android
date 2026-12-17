@@ -10,8 +10,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -23,6 +27,7 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -63,6 +68,21 @@ internal fun signedOutNotice(oldJobs: Int, oldUnsent: Int): String? = listOfNotN
     "You signed out during some batches. The server carries on adding the albums it found, but this phone can no longer look up the others. Request those batches again to finish them.".takeIf { oldJobs > 1 },
     "The previous sign-in ended before this phone could confirm the batch number.".takeIf { oldUnsent > 0 },
 ).joinToString(" ").ifEmpty { null }
+
+internal fun hasSavedBatch(dir: File, scope: AppScope): Boolean {
+    val restore = (scope.wire["restore"] as? JsonPrimitive)?.content ?: return false
+    return File(dir, "nexus-requests-batches-$restore.json").exists() || File(dir, "nexus-requests-batch-$restore.json").exists()
+}
+
+// Off the page, leave jobs in the server's hands until the existing queue
+// reader sees a request for our help or a result to put away.
+internal fun QueueView.serverWorkingOn(job: JsonPrimitive): Boolean =
+    (items as? JsonArray).orEmpty().any { item ->
+        val row = item as? JsonObject ?: return@any false
+        if (row["job"] != job) return@any false
+        val state = (row["state"] as? JsonObject)?.get("state") as? JsonPrimitive
+        state?.content == "batch_working" || state?.content == "batch_queued"
+    }
 
 /** The phone keeps the original lines and job number. The server owns progress and changes. */
 internal class ServerBatch(
@@ -146,13 +166,16 @@ internal class ServerBatch(
             }
         }
     }
-    private val turn = Mutex(); private val inbox = ArrayDeque<QueuedSubmit>(); private var inboxSeq = 0L; private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val turn = Mutex()
+    private val inbox = ArrayDeque<QueuedSubmit>()
+    private val inboxSeq = MutableStateFlow(0L)
+    private val wake = Channel<Unit>(Channel.CONFLATED)
     private val fileLock = Any()
     /** The order this run's look-ups failed in, by list and line (see [Pass.attend]). */
     private val failedAt = HashMap<Pair<String, Int>, Int>(); private var failures = 0
-    /** C83b: when this visit of the page last knew a line not yet asked for (its batch begun, or it read
+    /** C83b: when this foreground watch last knew a line not yet asked for (its batch begun, or it read
      *  as waiting), by list and line. From then on the phone was here for the server's whole wait, so a
-     *  late answer was slow, not away. A new visit starts over, and so does a break in the looks longer
+     *  late answer was slow, not away. A new watch starts over, and so does a break in the looks longer
      *  than core's; a line first seen already asked for counts as none: it reads "missed", as before. */
     private val unasked = HashMap<Pair<String, Int>, Long>(); private var lookedAt = 0L
     /** When this run of the app first saw a line asked for, by [clock], the page open since or not (P100). */
@@ -203,7 +226,12 @@ internal class ServerBatch(
         val lines = try { readLines(songs) } catch (e: BatchFailure) { return e.words }
         synchronized(inbox) { results = results.filterNot { it.file() in read }; read.clear() }
         val saved = saveSubmitted(target.scope, singles, lines)
-        synchronized(inbox) { if (!saved) inbox.addLast(QueuedSubmit(target.scope, singles, lines)); inboxSeq++ }; wake.trySend(Unit); return null
+        synchronized(inbox) {
+            if (!saved) inbox.addLast(QueuedSubmit(target.scope, singles, lines))
+            inboxSeq.value++
+        }
+        wake.trySend(Unit)
+        return null
     }
 
     suspend fun follow(target: QueueTarget, onQueueChanged: () -> Unit = {}, onError: (String) -> Unit = {}, onSwitchedOff: () -> Unit = {}) =
@@ -214,7 +242,34 @@ internal class ServerBatch(
         var err: String? = null; loop(target, true, {}, { if (err == null) err = it }, {}); return err
     }
 
-    private suspend fun loop(target: QueueTarget, stopWhenIdle: Boolean, onQueueChanged: () -> Unit, onError: (String) -> Unit, onSwitchedOff: () -> Unit) = withContext(Dispatchers.IO) {
+    /** One worker per foreground connection. Page, queue and submission changes
+     *  wake an idle worker but must never cancel a lookup or a send in progress. */
+    suspend fun followInFront(
+        person: String, targets: Flow<QueueTarget?>, front: StateFlow<Boolean>,
+        page: StateFlow<Boolean>, queue: StateFlow<QueueView>,
+        onQueueChanged: () -> Unit = {}, onError: (AppScope, String) -> Unit = { _, _ -> },
+        onSwitchedOff: () -> Unit = {},
+    ) {
+        combine(targets, front) { target, visible ->
+            target?.takeIf { visible && it.scope.person == person }
+        }.distinctUntilChanged().collectLatest { target ->
+            if (target == null) return@collectLatest
+            combine(page, queue, inboxSeq) { _, _, _ -> Unit }.collect {
+                followUntilIdle(target, { if (page.value) null else queue.value }, onQueueChanged,
+                    { if (target.active()) onError(target.scope, it) }, onSwitchedOff)
+            }
+        }
+    }
+
+    suspend fun followUntilIdle(
+        target: QueueTarget, offPageQueue: () -> QueueView?, onQueueChanged: () -> Unit = {},
+        onError: (String) -> Unit = {}, onSwitchedOff: () -> Unit = {},
+    ) = loop(target, true, onQueueChanged, onError, onSwitchedOff, offPageQueue)
+
+    private suspend fun loop(
+        target: QueueTarget, stopWhenIdle: Boolean, onQueueChanged: () -> Unit, onError: (String) -> Unit,
+        onSwitchedOff: () -> Unit, offPageQueue: () -> QueueView? = { null },
+    ) = withContext(Dispatchers.IO) {
         val scope = target.scope
         val restore = (scope.wire["restore"] as? JsonPrimitive)?.content ?: return@withContext
         val session = scope.wire["session"] as? JsonPrimitive ?: return@withContext
@@ -228,7 +283,16 @@ internal class ServerBatch(
                     val pass = Pass(target, scope, session, batchesFile, legacyFile, onQueueChanged, onError, onSwitchedOff, holdFinishedUntil)
                     var readFailed = false; var hardError: String? = null; var listHasItems = false
                     var refusedLocally = false
-                    try { listHasItems = pass.run() }
+                    try {
+                        val list = readList(batchesFile, legacyFile)
+                        val queue = offPageQueue()
+                        // A missing job may have finished. Let the usual pass collect its result.
+                        // With nothing local, wait for a submit, a page visit or a queue change.
+                        if (queue != null && synchronized(inbox) { inbox.isEmpty() } && list.none { entry ->
+                                entry.session == session && (entry.job == null || queue.scope != scope || !queue.serverWorkingOn(entry.job))
+                            }) break
+                        listHasItems = pass.run(list)
+                    }
                     catch (e: CancellationException) { throw e }
                     catch (_: CoreHttp.Busy) { refusedLocally = !pass.madeProgress; listHasItems = true }
                     catch (e: ReadFailure) { readFailed = true; hardError = e.words }
@@ -260,11 +324,11 @@ internal class ServerBatch(
                     } else {
                         val waitMs = if (slowRetry) { inErr = isErr; backoff.also { backoff = (backoff * 2).coerceAtMost(maxErrorWaitMs) } }
                         else { backoff = errorWaitMs; inErr = false; (holdFinishedUntil - clock()).takeIf { it > 0 } ?: activeWaitMs }
-                        val deadline = clock() + waitMs; val seqBefore = synchronized(inbox) { inboxSeq }
+                        val deadline = clock() + waitMs; val seqBefore = inboxSeq.value
                         while (target.active()) {
                             val rem = deadline - clock(); if (rem <= 0L) break
                             if (readFailed) { delay(rem); break }
-                            if (withTimeoutOrNull(rem) { wake.receive() } != null && synchronized(inbox) { inboxSeq != seqBefore }) break
+                            if (withTimeoutOrNull(rem) { wake.receive() } != null && inboxSeq.value != seqBefore) break
                         }
                     }
                 }
@@ -300,8 +364,7 @@ internal class ServerBatch(
             runCatching { writeAtomically(legacyFile, Json.encodeToString(Saved.serializer(), primary.copy(legacy = false)).encodeToByteArray(), durable = false) }
         }
 
-        suspend fun run(): Boolean {
-            val list = readList(batchesFile, legacyFile)
+        suspend fun run(list: MutableList<Saved>): Boolean {
             seen += list.map(Saved::request)
             if (loaded != scope) {
                 val current = folder(scope)
@@ -531,9 +594,9 @@ internal class ServerBatch(
                         put("note", note ?: JsonNull)
                     }
                 } catch (e: Exception) {
-                    // Stopped by leaving the page, Now Playing over it, Home or the screen locking (or
+                    // Stopped by leaving the app, losing the connection or locking the screen (or
                     // not begun): nothing was sent, so the line goes back exactly as it was, and the next
-                    // visit starts it afresh without spending the one retry. Only the app ending leaves
+                    // watch starts it afresh without spending the one retry. Only the app ending leaves
                     // it Started: that is a cut-off.
                     if (e is CancellationException || e is BatchFailure || e is CoreHttp.Busy) retaining(original, originalNote)
                     throw e

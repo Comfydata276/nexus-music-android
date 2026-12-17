@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import java.io.File
+import kotlinx.serialization.json.jsonPrimitive
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -269,6 +270,43 @@ class RequestsSideBySideTest {
             screen.pause().stop().destroy()
             main.idleFor(100, TimeUnit.MILLISECONDS)
         }
+    }
+
+    @Test
+    fun reopeningOnHomeFinishesAnAnswerKeptBeforeProcessDeathWithoutOpeningRequests() {
+        // Home is in front. No RequestsPage, no call of followBatches and no new submit.
+        val graph = app.graph
+        standIn.signIn(app)
+        val account = until { graph.accounts.state.value }
+        val scope = until { graph.nexus!!.appSession.value?.takeIf { it.verified }?.scope }
+        val restore = scope.wire.getValue("restore").jsonPrimitive.content
+        val file = account.account.dirs.data.resolve("nexus-requests-batches-$restore.json")
+        val songs = (0..3).joinToString(",") { """{"artist":"Wren Hollow","album":"","song":"S$it"}""" }
+        file.writeText("""[{"request":4242,"session":${scope.wire.getValue("session")},"singles":false,"lines":[$songs],"job":9,"resolutions":{"0":{"Ready":{"release":null,"sends":0}}}}]""")
+        val sent = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (val call = ask(request)) {
+                "status" -> standIn.feature("requests_ready")
+                "queue" -> standIn.feature("requests_queue_empty")
+                "after" -> standIn.feature(if (sent.isEmpty()) "batch_working" else "batch_done")
+                "batch_lines" -> standIn.feature(if (sent.isEmpty()) "batch_lines_open" else "batch_lines_ended")
+                "resolve_batch_line" -> {
+                    sent += call
+                    // The server has just closed the line. Never send the answer again.
+                    standIn.feature("batch_late")
+                }
+                else -> error("unexpected requests call $call")
+            }
+        }
+        assertFalse(graph.requestsRouter.requestsPage.value)
+        graph.resumed.value = true
+        graph.requestsRouter.refresh()
+        until { graph.requestsRouter.liveEndpoint.value }
+        until { Unit.takeIf { !file.exists() } }
+        assertEquals(listOf("resolve_batch_line"), sent.toList())
+        assertFalse(graph.requestsRouter.requestsPage.value)
+        assertEquals(9L, until { account.requestsPages!!.serverBatch.state.value.takeIf { it.finished } }.job!!.content.toLong())
     }
 
     @Test

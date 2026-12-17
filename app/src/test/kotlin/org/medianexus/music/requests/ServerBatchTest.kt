@@ -6,6 +6,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -913,6 +917,118 @@ class ServerBatchTest {
      * P98: a server that wants line 0 of list 1 looked up. [lookup] answers each look-up (n from 1);
      * every `batch_resolve` is kept in [sent] (release, note as sent), answered [resolved].
      */
+    @Test
+    fun leavingRequestsDuringLookupDoesNotCancelOrRepeatItAndOnlyOurOwnListWakesUs() = runBlocking {
+        val dir = tempDir("foreground")
+        val target = FakeTarget(scope())
+        val targets = MutableStateFlow<QueueTarget?>(target)
+        val page = MutableStateFlow(true)
+        val front = MutableStateFlow(true)
+        val queue = MutableStateFlow(QueueView())
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val steps = CopyOnWriteArrayList<String>()
+        val batch = ServerBatch(dir, activeWaitMs = 10, call = { _, step, _ ->
+            steps += step
+            when (step) {
+                "batch_begin" -> buildJsonObject { put("job", 1) }
+                "batch_queue" -> queueJson(if ("batch_resolve" !in steps) mapOf(1L to "parked") else emptyMap())
+                "batch_progress" -> if ("batch_resolve" in steps) progressJson(false)
+                    else progressJson(true, rows = listOf(Triple(0, "Waiting", true)))
+                "batch_lookup" -> { started.complete(Unit); release.await(); released }
+                "batch_resolve" -> buildJsonObject { put("kept", "Accepted") }
+                else -> error(step)
+            }
+        })
+        val worker = launch { batch.followInFront(checkNotNull(target.scope.person), targets, front, page, queue) }
+        try {
+            assertNull(batch.submit(target, "Wren Hollow | | Field Song", false))
+            withTimeout(10_000) { started.await() }
+            page.value = false // Home or Now Playing. Neither ends this connection.
+            queue.value = QueueView(scope = target.scope, sidebar = "Requests (1)")
+            release.complete(Unit)
+            withTimeout(10_000) { batch.state.first { it.finished } }
+            worker.cancelAndJoin()
+            assertEquals(1, steps.count { it == "batch_begin" })
+            assertEquals(1, steps.count { it == "batch_lookup" })
+            assertEquals(1, steps.count { it == "batch_resolve" })
+            assertFalse(hasSavedBatch(dir, target.scope))
+            assertTrue(batch.state.value.finished)
+        } finally { worker.cancelAndJoin(); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun backgroundOrLostConnectionStopsTheLookupAndOnlyTheSameSessionResumesIt() = runBlocking {
+        for (leaveApp in listOf(true, false)) {
+            val dir = tempDir("interrupt")
+            val target = FakeTarget(scope())
+            val targets = MutableStateFlow<QueueTarget?>(target)
+            val front = MutableStateFlow(true)
+            val page = MutableStateFlow(false)
+            val queue = MutableStateFlow(QueueView())
+            val started = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            val lookups = AtomicInteger()
+            val sent = CopyOnWriteArrayList<JsonObject>()
+            val batch = p98Batch(dir, lookups, sent, lookup = { n ->
+                if (n == 1) {
+                    started.complete(Unit)
+                    try { kotlinx.coroutines.awaitCancellation() } finally { cancelled.complete(Unit) }
+                }
+                released
+            })
+            val saved = p98File(dir)
+            val worker = launch { batch.followInFront(checkNotNull(target.scope.person), targets, front, page, queue) }
+            try {
+                withTimeout(10_000) { started.await() }
+                if (leaveApp) front.value = false else targets.value = null
+                withTimeout(10_000) { cancelled.await() }
+                waitUntil(msg = "cancelled lookup restored") { !saved.readText().contains("Started") }
+                assertTrue(sent.isEmpty())
+                targets.value = FakeTarget(scope(session = 11))
+                front.value = true
+                // A new sign-in cannot inherit the former session's line on Home.
+                batch.followUntilIdle(FakeTarget(scope(session = 11)), { QueueView() })
+                assertTrue(sent.isEmpty())
+                assertTrue(saved.exists())
+                targets.value = FakeTarget(scope(life = 2))
+                withTimeout(10_000) { batch.state.first { it.finished } }
+                assertEquals(2, lookups.get())
+                assertEquals(1, sent.size)
+                assertFalse(saved.exists())
+            } finally { worker.cancelAndJoin(); dir.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun homeLeavesIdleAndServerOwnedListsToTheExistingQueueReader() = runBlocking {
+        val dir = tempDir("idle")
+        val target = FakeTarget(scope())
+        val calls = CopyOnWriteArrayList<String>()
+        val batch = ServerBatch(dir, call = { _, step, _ ->
+            calls += step
+            when (step) {
+                "batch_queue" -> queueJson(emptyMap())
+                "batch_progress" -> progressJson(false)
+                else -> error(step)
+            }
+        })
+        fun row(state: String) = QueueView(scope = target.scope,
+            items = Json.parseToJsonElement("""[{"job":1,"state":{"state":"$state"}}]"""))
+        try {
+            batch.followUntilIdle(target, { QueueView() })
+            val saved = p98File(dir)
+            batch.followUntilIdle(target, { row("batch_queued") })
+            batch.followUntilIdle(target, { row("batch_working") })
+            assertTrue(calls.isEmpty())
+            assertTrue(saved.exists())
+            batch.followUntilIdle(target, { QueueView(scope = target.scope) })
+            assertEquals(listOf("batch_queue", "batch_progress"), calls.toList())
+            assertTrue(batch.state.value.finished)
+            assertFalse(saved.exists())
+        } finally { dir.deleteRecursively() }
+    }
+
     private fun p98Batch(
         dir: File, lookups: AtomicInteger, sent: CopyOnWriteArrayList<JsonObject>,
         lookup: suspend (Int) -> JsonObject, resolved: (JsonObject) -> JsonObject = { buildJsonObject { put("kept", "Accepted"); put("note", JsonNull) } },
@@ -936,6 +1052,39 @@ class ServerBatchTest {
         it.writeText("""[{"request":1,"session":10,"singles":false,"lines":[{"artist":"Wren Hollow","album":"","song":"Field Song"}],"job":1,"resolutions":$resolutions}]""")
     }
     private fun p98Notes(dir: File) = File(dir, "nexus-requests-batch-notes-1.json")
+    @Test
+    fun aTemporaryOutageAfterAnAnswerDoesNotRepeatTheLookupOrTheSendFromHome() = runBlocking {
+        val dir = tempDir("restart")
+        val sent = AtomicInteger()
+        val looked = AtomicInteger()
+        val reads = AtomicInteger()
+        val batch = ServerBatch(dir, activeWaitMs = 10, errorWaitMs = 10, call = { _, step, _ ->
+            when (step) {
+                "batch_queue" -> when (reads.incrementAndGet()) {
+                    1 -> queueJson(mapOf(1L to "parked"))
+                    2 -> errJson("Unavailable", temporary = true)
+                    3 -> queueJson(mapOf(1L to "parked"))
+                    else -> queueJson(emptyMap())
+                }
+                // Even a stale read asking for the same line after reconnecting is safe.
+                "batch_progress" -> if (reads.get() < 4) progressJson(true, rows = listOf(Triple(0, "Waiting", true)))
+                    else progressJson(false)
+                "batch_lookup" -> { looked.incrementAndGet(); released }
+                "batch_resolve" -> { sent.incrementAndGet(); buildJsonObject { put("kept", "Accepted") } }
+                else -> error(step)
+            }
+        })
+        try {
+            val saved = p98File(dir)
+            withTimeout(10_000) { batch.followUntilIdle(FakeTarget(scope()), { QueueView() }) }
+            assertEquals(4, reads.get())
+            assertEquals(1, looked.get())
+            assertEquals(1, sent.get())
+            assertTrue(batch.state.value.finished)
+            assertFalse(saved.exists())
+        } finally { dir.deleteRecursively() }
+    }
+
     private val released = buildJsonObject { put("release", "5e1f0000-0000-4000-8000-000000000101") }
 
     /** P98 (review 11 Dec, item 1): leaving the page (or Now Playing over it) cancels the page's

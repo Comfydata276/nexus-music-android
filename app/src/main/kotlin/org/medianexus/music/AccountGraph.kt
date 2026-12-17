@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -721,6 +722,17 @@ class AccountGraph(
         library.playlistShown = playlists::fetched
         likes.load()
         keepingUp.start()
+        // Cold start may restore a screen that never asks for RequestsPages. Only
+        // wake that lazy owner for this account's saved work, never just to poll.
+        wiring?.requests?.let { router ->
+            scope.launch(Dispatchers.IO) {
+                router.liveEndpoint.filterNotNull().first { endpoint ->
+                    endpoint.scope.person == account.nexusPerson &&
+                        org.medianexus.music.requests.hasSavedBatch(account.dirs.data, endpoint.scope)
+                }
+                if (isActive) requestsPages
+            }
+        }
         watchRecent()
         watchSharing()
         scope.launch {
