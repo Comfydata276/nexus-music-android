@@ -68,7 +68,7 @@ class ContinueHereTest {
         inside = service.inside()
         server.start()
         server.signIn(app)
-        settle()
+        turnUntil("the service has attached its player") { app.graph.accounts.state.value?.queueStep?.here != null }
     }
 
     @After
@@ -174,7 +174,7 @@ class ContinueHereTest {
         service.holdingRestore = held
         server.answers["getPlayQueue"] = savedElsewhere()
         server.signIn(app, "second")
-        settle()
+        turnUntil("the second account has a player") { app.graph.accounts.state.value?.queueStep?.here != null }
         return app.graph.accounts.state.value!!.queueStep!!
     }
 
