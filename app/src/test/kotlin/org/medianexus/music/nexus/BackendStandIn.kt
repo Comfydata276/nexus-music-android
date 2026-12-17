@@ -22,6 +22,7 @@ import mockwebserver3.RecordedRequest
 import mockwebserver3.SocketEffect
 import okhttp3.internal.platform.Platform
 import okio.Buffer
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -280,6 +281,7 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
             path == "/nexus/api/signin" && refuseSignIn -> "wrong_login"
             path == "/nexus/api/signin" -> "signed_in"
             sessionEnded -> "session_ended"
+            path == "/nexus/api/requests" && request.method == "POST" && requestsStatus(request) -> "requests_ready"
             path == "/nexus/api/devices" -> "devices"
             path == "/nexus/api/music-login" -> "music_login"
             path == "/nexus/api/signout" -> "signed_out"
@@ -289,6 +291,18 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
         }
         val asked = JsonObject(base + ("kind" to JsonPrimitive(kind)) + ("session" to JsonPrimitive(session)) + ("music" to music))
         return answered(org.medianexus.music.core.Core.nexusStandIn(asked))
+    }
+
+    // The phone checks availability after sign-in. Other requests still need their own fixture.
+    private fun requestsStatus(request: RecordedRequest): Boolean {
+        val body = request.body?.utf8() ?: return false
+        val message = try {
+            Json.parseToJsonElement(body) as? JsonObject
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        val call = message?.get("call") as? JsonObject
+        return call?.get("ask") == JsonPrimitive("status")
     }
 
     internal fun feature(kind: String, life: Long = 1, ids: List<String> = emptyList()): MockResponse =

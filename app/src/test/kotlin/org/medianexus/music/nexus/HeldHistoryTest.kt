@@ -507,7 +507,6 @@ class HeldHistoryTest {
                     taking(request)
                 }
                 HELD -> standIn.feature(history)
-                "/nexus/api/requests" -> standIn.feature("requests_ready")
                 "/nexus/api/devices" -> if (failDevices.getAndSet(false)) {
                     replied.countDown()
                     MockResponse.Builder().code(502).build()
