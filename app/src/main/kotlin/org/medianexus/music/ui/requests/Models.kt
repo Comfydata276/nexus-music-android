@@ -45,40 +45,43 @@ class OutsideSearch(
     data class State(
         val query: String = "", val found: Outside? = null, val done: Boolean = false, val why: String? = null,
         val connection: Long = 0, private val confirmed: Set<String> = emptySet(),
+        internal val revision: Long = 0L,
     ) {
         val canAsk: Boolean get() = why == null && found?.marksReady == true && !found.off
         internal val confirmedCount: Int get() = confirmed.size
 
         // A one-time history reply can predate the press. Match the release even if
         // only a song from it has appeared, or before the first result has arrived.
-        internal fun requested(album: String, under: Long): State {
+        internal fun requested(album: String, under: Long, rev: Long = 0L): State {
             if (album.isEmpty()) return this
+            val nextRev = if (rev > revision) rev else revision
             if (found == null) {
                 if (done || query.isEmpty()) return this
                 if (connection != 0L && under != connection) return this
-                return copy(connection = under, confirmed = boundedAdd(album))
+                return copy(connection = under, confirmed = boundedAdd(album), revision = nextRev)
             }
             if (under != connection) return this
             if (done) {
                 if (!found.containsRelease(album)) return this
                 val applied = show(found, under, extra = setOf(album))
-                return if (found.marksReady) applied.copy(confirmed = emptySet()) else applied.copy(confirmed = boundedAdd(album))
+                return if (found.marksReady) applied.copy(confirmed = emptySet(), revision = nextRev)
+                else applied.copy(confirmed = boundedAdd(album), revision = nextRev)
             }
-            return copy(confirmed = boundedAdd(album)).show(found, under)
+            return copy(confirmed = boundedAdd(album), revision = nextRev).show(found, under)
         }
 
-        internal fun show(answer: Outside, under: Long, extra: Set<String> = emptySet()): State {
+        internal fun show(answer: Outside, under: Long, extra: Set<String> = emptySet(), atRevision: Long = 0L): State {
             val keep = if (connection == 0L || connection == under) confirmed else emptySet()
             val apply = if (extra.isEmpty()) keep else keep + extra
             val shown = if (apply.isEmpty() || !answer.marksReady) answer else answer.copy(
                 albums = answer.albums.map { if (it.album in apply) it.copy(requested = true) else it },
                 songs = answer.songs.map { (song, marked) -> song to (marked || song.album in apply) },
             )
-            return copy(found = shown, connection = under, confirmed = keep)
+            return copy(found = shown, connection = under, confirmed = keep, revision = maxOf(revision, atRevision))
         }
 
-        internal fun finished(answer: Outside, under: Long): State {
-            val shown = show(answer, under)
+        internal fun finished(answer: Outside, under: Long, atRevision: Long = 0L): State {
+            val shown = show(answer, under, atRevision = atRevision)
             val trimmed = if (answer.marksReady) emptySet() else shown.confirmed.filterTo(LinkedHashSet()) { answer.containsRelease(it) }
             return shown.copy(done = true, why = null, confirmed = trimmed)
         }
@@ -128,16 +131,21 @@ class OutsideSearch(
 
     private val now = MutableStateFlow(kept?.takeIf { it.whole } ?: State())
     private val typed = MutableStateFlow(Ask(now.value.query, null, 0))
+    @Volatile private var revisionReader: () -> Long = { 0L }
     val state: StateFlow<State> = now.asStateFlow()
+
+    internal fun bindRevision(reader: () -> Long) {
+        revisionReader = reader
+    }
 
     fun type(text: String) {
         val query = text.trim()
         if (query == typed.value.query) return
-        now.value = State(query)
+        now.value = State(query, revision = revisionReader())
         typed.value = Ask(query, elapsed(), typed.value.serial + 1)
     }
 
-    fun requested(album: String, under: Long) = now.update { it.requested(album, under) }
+    fun requested(album: String, under: Long, rev: Long = 0L) = now.update { it.requested(album, under, rev) }
 
     fun again(tryAgain: Boolean = false) {
         val ask = typed.value
@@ -168,6 +176,7 @@ class OutsideSearch(
 
     private suspend fun look(ask: Ask) {
         val start = ask.at ?: elapsed()
+        val startedRevision = revisionReader()
         fun remaining() = PAGE_MILLIS - (elapsed() - start)
         val result = try {
             // CoreHttp.looking releases its caller on cancellation even when a
@@ -177,7 +186,7 @@ class OutsideSearch(
                 find(ask.query) { part ->
                     now.update {
                         if (worker.isActive && typed.value === ask && it.query == ask.query && !it.done && remaining() > 0)
-                            it.show(part.value, part.connection) else it
+                            it.show(part.value, part.connection, atRevision = startedRevision) else it
                     }
                 }
             }
@@ -191,7 +200,7 @@ class OutsideSearch(
             when {
                 typed.value !== ask || it.query != ask.query -> it
                 result == null || remaining() <= 0 -> it.copy(done = true, why = couldNotLook)
-                result is Found.Got -> it.finished(result.value, result.connection)
+                result is Found.Got -> it.finished(result.value, result.connection, atRevision = startedRevision)
                 else -> it.copy(done = true, why = (result as Found.Not).why)
             }
         }

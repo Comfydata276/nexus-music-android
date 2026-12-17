@@ -846,4 +846,55 @@ class RequestsScreensTest {
         assertFalse("kept cache for fresh search must keep server truth",
             changes.outsideKept!!.second.found!!.albums.single().requested)
     }
+
+    @Test
+    fun stayInSearchCompletionRemovedOnPcNewWordsLeaveAndReturnKeepsPlus() = runTest {
+        val release = "rg-in-place-words"
+        val key = 14L
+        val changes = AskedChanges()
+        val offerUnrequested = org.medianexus.music.core.Offer(
+            album = release, artistId = "ar-1", title = "Orchard", artist = "Finch", year = "2024", requested = false,
+        )
+        val initialFound = Outside(albums = listOf(offerUnrequested), marksReady = true)
+
+        // Mount Search once (capturing mount-time snapshot like rememberOutsideSearch).
+        val snap1 = changes.snapshotKept(key)
+        val model1 = OutsideSearch(
+            find = { _, _ -> Found.Got(initialFound, key) },
+            kept = snap1.state,
+            elapsed = { testScheduler.currentTime },
+        )
+        changes.addSearch(model1, key, snap1.revision)
+        val job1 = backgroundScope.launch { model1.run() }
+        model1.type("orchard")
+        advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
+        runCurrent()
+        assertTrue(model1.state.value.whole)
+
+        // Request completes while Search stays mounted.
+        changes.requested(release, key)
+        assertTrue(model1.state.value.found!!.albums.single().requested)
+
+        // Album is removed on PC; person stays in Search and types different words that find the same release as +.
+        model1.type("finch orchard")
+        advanceTimeBy(OutsideSearch.WAIT_MILLIS + 1)
+        runCurrent()
+        assertTrue(model1.state.value.whole)
+        assertFalse("fresh search for new words shows +", model1.state.value.found!!.albums.single().requested)
+
+        // Save kept state (as rememberOutsideSearch's collector does), leave Search, and come back.
+        changes.keepOutside(key, model1.state.value, snap1.revision)
+        changes.removeSearch(model1)
+        job1.cancel()
+
+        val snap2 = changes.snapshotKept(key)
+        val model2 = OutsideSearch(
+            find = { _, _ -> Found.Got(initialFound, key) },
+            kept = snap2.state,
+            elapsed = { testScheduler.currentTime },
+        )
+        changes.addSearch(model2, key, snap2.revision)
+        assertFalse("returning to Search must NOT replay the older acceptance over the newer query's +",
+            model2.state.value.found!!.albums.single().requested)
+    }
 }

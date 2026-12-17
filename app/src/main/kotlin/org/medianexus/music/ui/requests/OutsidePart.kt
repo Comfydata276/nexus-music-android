@@ -107,7 +107,7 @@ fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSear
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
             model.state.collectLatest { state ->
                 // Keep a complete look for the same words. Recheck Requests if it was switched off.
-                changes.keepOutside(key, if (state.whole) state else null, baselineRevision)
+                changes.keepOutside(key, if (state.whole) state else null)
                 if (state.done && state.found?.off == true) pages.recheck()
             }
         }

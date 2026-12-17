@@ -850,16 +850,26 @@ class AlbumRequestAcrossLeaveTest {
 
     @Test
     fun songRowTickWithNoCachedAlbumOfferSaysAlreadyAndNeverSendsSecondBegin() {
-        val release = "5e1f0000-0000-4000-8000-000000002101"
+        val externalRelease = "5e1f0000-0000-4000-8000-000000002101"
+        val historyOnlyRelease = "5e1f0000-0000-4000-8000-000000002102"
+        val artistId = "5e1f0000-0000-4000-8000-000000000021"
         val beginCount = AtomicInteger(0)
         val queueBody = AtomicReference(queueReply(buildJsonArray {
-            add(albumItem(41, release, "Briar Orchard", "Briar Vane", working()))
+            add(albumItem(41, externalRelease, "Briar Orchard", "Briar Vane", working()))
         }))
         val graph = app.graph
         standIn.signIn(app)
         standIn.answer = { request ->
             if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
             else when (ask(request)) {
+                "find_any" -> replyWith(buildJsonObject {
+                    put("answer", "found_any")
+                    put("albums", buildJsonArray {
+                        add(albumViewJson(externalRelease, artistId, "Briar Orchard", "Briar Vane", requested = false))
+                        add(albumViewJson(historyOnlyRelease, artistId, "Thorn Orchard", "Briar Vane", requested = false))
+                    })
+                    put("next", JsonNull)
+                })
                 "begin" -> {
                     beginCount.incrementAndGet()
                     replyWith(buildJsonObject { put("answer", "begun"); put("job", 42) })
@@ -874,28 +884,24 @@ class AlbumRequestAcrossLeaveTest {
         val pages = checkNotNull(account.requestsPages)
         val changes = AskedChanges.of(account)
 
-        // Search returns ONLY a song offer (no cached album offer in core's place).
-        val song = org.medianexus.music.core.SongOffer(
-            title = "Briar Song", artist = "Briar Vane", album = release, albumTitle = "Briar Orchard", year = "2024",
+        // Search returns ONLY song offers (no cached album offers in core's place).
+        val externalSong = org.medianexus.music.core.SongOffer(
+            title = "Briar Song", artist = "Briar Vane", album = externalRelease, albumTitle = "Briar Orchard", year = "2024",
         )
-        val songOnlyOutside = Outside(songs = listOf(song to false), marksReady = true)
+        val historySong = org.medianexus.music.core.SongOffer(
+            title = "Thorn Song", artist = "Briar Vane", album = historyOnlyRelease, albumTitle = "Thorn Orchard", year = "2024",
+        )
+        val songOnlyOutside = Outside(songs = listOf(externalSong to false, historySong to true), marksReady = true)
         val search = OutsideSearch(find = { _, _ -> Found.Got(songOnlyOutside, endpoint.identity) })
         val searchScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
         val said = CopyOnWriteArrayList<Pair<String, Boolean>>()
         val confirmOpened = AtomicInteger(0)
         try {
-            changes.addSearch(search)
+            changes.addSearch(search, endpoint.identity)
             searchScope.launch { search.run() }
             search.type("briar song")
             until { Unit.takeIf { search.state.value.whole } }
 
-            // Wait for other device's job 41 to be seen live, then finish accepted.
-            until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
-            queueBody.set(standIn.feature("requests_queue_empty"))
-            pages.queue.refresh()
-            until { Unit.takeIf { search.state.value.found?.songs?.single()?.second == true } }
-
-            // Press the tick through Asker (the exact path OfferRow.onAsk uses).
             val asker = org.medianexus.music.ui.requests.Asker(
                 page = searchScope,
                 account = searchScope,
@@ -913,9 +919,26 @@ class AlbumRequestAcrossLeaveTest {
                 underWay = UnderWay.of(account),
                 queue = pages.queue.state,
             )
-            asker.album(song.album, song.albumTitle, song.artist, song.title, song.kind, under = endpoint.identity)
+
+            // Part A: historySong has requested = true from initial search with NO cached album offer AND NOT in acceptedAlbums.
+            // Without passing already = true from OfferRow, acceptedAlbums alone cannot guard this press.
+            assertEquals(null, pages.alreadyRequested(historyOnlyRelease, endpoint.identity))
+            asker.album(historySong.album, historySong.albumTitle, historySong.artist, historySong.title, historySong.kind, under = endpoint.identity, already = true)
             until { said.firstOrNull() ?: Unit.takeIf { confirmOpened.get() > 0 } }
-            assertEquals("tick on song with no cached album offer must not open a confirmation", 0, confirmOpened.get())
+            assertEquals("tick on history-marked song with no cached album offer must not open confirm", 0, confirmOpened.get())
+            assertEquals("must not send Begin", 0, beginCount.get())
+            assertEquals(listOf("That one has already been asked for." to true), said.toList())
+            said.clear()
+
+            // Part B: externalSong gets its tick when another device's job 41 finishes accepted.
+            until { externalRelease.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+            queueBody.set(standIn.feature("requests_queue_empty"))
+            pages.queue.refresh()
+            until { Unit.takeIf { search.state.value.found?.songs?.first { it.first.album == externalRelease }?.second == true } }
+
+            asker.album(externalSong.album, externalSong.albumTitle, externalSong.artist, externalSong.title, externalSong.kind, under = endpoint.identity, already = false)
+            until { said.firstOrNull() ?: Unit.takeIf { confirmOpened.get() > 0 } }
+            assertEquals("tick after external completion with no cached album offer must not open confirm", 0, confirmOpened.get())
             assertEquals("must not send a second Begin", 0, beginCount.get())
             assertEquals(listOf("That one has already been asked for." to true), said.toList())
         } finally {
@@ -927,6 +950,7 @@ class AlbumRequestAcrossLeaveTest {
     @Test
     fun openConfirmationWhenOtherDeviceFinishesSaysAlreadyAndSendsNoSecondBegin() {
         val release = "5e1f0000-0000-4000-8000-000000002201"
+        val artistId = "5e1f0000-0000-4000-8000-000000000022"
         val beginCount = AtomicInteger(0)
         val queueBody = AtomicReference(standIn.feature("requests_queue_empty"))
         val graph = app.graph
@@ -934,6 +958,11 @@ class AlbumRequestAcrossLeaveTest {
         standIn.answer = { request ->
             if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
             else when (ask(request)) {
+                "find_any" -> replyWith(buildJsonObject {
+                    put("answer", "found_any")
+                    put("albums", buildJsonArray { add(albumViewJson(release, artistId, "Clover Orchard", "Clover Vane", requested = false)) })
+                    put("next", JsonNull)
+                })
                 "begin" -> {
                     beginCount.incrementAndGet()
                     replyWith(buildJsonObject { put("answer", "begun"); put("job", 52) })
@@ -977,9 +1006,11 @@ class AlbumRequestAcrossLeaveTest {
             }))
             pages.queue.refresh()
             until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+            val askedBefore = changes.asked.value
             queueBody.set(standIn.feature("requests_queue_empty"))
             pages.queue.refresh()
-            until { Unit.takeIf { release !in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+            // Wait on the acceptance signal itself (not just disappearance).
+            until { Unit.takeIf { changes.asked.value > askedBefore && pages.alreadyRequested(release, endpoint.identity) != null } }
 
             // Person taps Request on the still-open confirmation sheet.
             confirm()
@@ -1089,8 +1120,15 @@ class AlbumRequestAcrossLeaveTest {
             graph.resumed.value = true
 
             val expectedToast = Words.askedFor("Orchard")
-            until { Unit.takeIf { search.state.value.found?.albums?.first { it.album == ownRelease }?.requested == true && expectedToast in toasts } }
-            runBlocking { kotlinx.coroutines.delay(200) }
+            until { Unit.takeIf { search.state.value.found?.albums?.first { it.album == ownRelease }?.requested == true && expectedToast in toasts && UnderWay.of(account).going.value.isEmpty() } }
+            val extraRead = CountDownLatch(1)
+            val prevAnswer = requireNotNull(standIn.answer)
+            standIn.answer = { request ->
+                if (request.url.encodedPath == "/nexus/api/requests" && ask(request) == "queue") extraRead.countDown()
+                prevAnswer(request)
+            }
+            pages.queue.refresh()
+            assertTrue("follow-up queue read must complete", extraRead.await(15, TimeUnit.SECONDS))
             assertEquals("Asker must speak the own-request success toast exactly once: $toasts", 1, toasts.count { it == expectedToast })
         } finally {
             toastJob.cancel()
@@ -1101,6 +1139,7 @@ class AlbumRequestAcrossLeaveTest {
     @Test
     fun closedRequestsPagesSuppressesCallbacksAndNonAlbumJobsNeverMarkAlbums() {
         val release = "5e1f0000-0000-4000-8000-000000002401"
+        val queueReads = AtomicInteger(0)
         val queueBody = AtomicReference(queueReply(buildJsonArray {
             add(buildJsonObject {
                 put("job", 70)
@@ -1122,7 +1161,10 @@ class AlbumRequestAcrossLeaveTest {
         standIn.answer = { request ->
             if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
             else when (ask(request)) {
-                "queue" -> queueBody.get()
+                "queue" -> {
+                    queueReads.incrementAndGet()
+                    queueBody.get()
+                }
                 else -> standIn.feature("requests_ready")
             }
         }
@@ -1135,15 +1177,385 @@ class AlbumRequestAcrossLeaveTest {
 
         // Batch job 70 appears live, then vanishes: must never mark album offers or bump asked.
         until { Unit.takeIf { pages.queue.state.value.inProgress.any { it.job == 70L } } }
+        val readsBeforeClear = queueReads.get()
         queueBody.set(standIn.feature("requests_queue_empty"))
         pages.queue.refresh()
-        until { Unit.takeIf { pages.queue.state.value.inProgress.isEmpty() } }
-        runBlocking { kotlinx.coroutines.delay(150) }
+        until { Unit.takeIf { queueReads.get() > readsBeforeClear && pages.queue.state.value.inProgress.isEmpty() } }
         assertEquals("non-album batch completion must not fire album-requested callback", askedBefore, changes.asked.value)
         assertEquals(null, pages.alreadyRequested(release, endpoint.identity))
 
-        // Close pages (as during sign-out) and ensure alreadyRequested clears and late queue completion is ignored.
+        // Seed a live album job, close pages (as during sign-out), then let the queue reply finish:
+        // the closed pages must ignore the late completion and never invoke onAlbumRequested.
+        queueBody.set(queueReply(buildJsonArray { add(albumItem(71, release, "Pine Orchard", "Pine Vane", working())) }))
+        pages.queue.refresh()
+        until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint.identity) } }
         pages.close()
+        val readsAfterClose = queueReads.get()
+        queueBody.set(standIn.feature("requests_queue_empty"))
+        pages.queue.refresh()
+        until { Unit.takeIf { queueReads.get() > readsAfterClose && pages.queue.state.value.inProgress.isEmpty() } }
+        assertEquals("closed pages must suppress late album-requested callback", askedBefore, changes.asked.value)
         assertEquals(null, pages.alreadyRequested(release, endpoint.identity))
+    }
+
+    private fun albumViewJson(release: String, artistId: String, title: String, artist: String, requested: Boolean): JsonObject =
+        buildJsonObject {
+            put("album", release)
+            put("title", title)
+            put("artist_id", artistId)
+            put("artist", artist)
+            put("year", "2024")
+            put("cover", "")
+            put("requested", requested)
+            put("kind", "album")
+            put("soundtrack", false)
+        }
+
+    @Test
+    fun askOnPhoneThenRemoveOnOtherDeviceAndSearchAgainAllowsReAsk() {
+        val release = "5e1f0000-0000-4000-8000-000000000101"
+        val artistId = "5e1f0000-0000-4000-8000-000000000001"
+        val requestedOnServer = java.util.concurrent.atomic.AtomicBoolean(false)
+        val beginCount = AtomicInteger(0)
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "find_releases" -> replyWith(buildJsonObject {
+                    put("answer", "found_releases")
+                    put("albums", buildJsonArray { add(albumViewJson(release, artistId, "Orchard", "Finch", requestedOnServer.get())) })
+                    put("singles", buildJsonArray {})
+                    put("next", JsonNull)
+                })
+                "find_artists" -> replyWith(buildJsonObject {
+                    put("answer", "found_artists")
+                    put("artists", buildJsonArray {})
+                    put("next", JsonNull)
+                })
+                "find_any" -> replyWith(buildJsonObject {
+                    put("answer", "found_any")
+                    put("albums", buildJsonArray { add(albumViewJson(release, artistId, "Orchard", "Finch", requestedOnServer.get())) })
+                    put("next", JsonNull)
+                })
+                "asked_history" -> replyWith(buildJsonObject {
+                    put("answer", "asked_history")
+                    put("rows", if (requestedOnServer.get()) buildJsonArray {
+                        add(buildJsonObject {
+                            put("release", release)
+                            put("artist_id", artistId)
+                            put("title", "Orchard")
+                            put("artist", "Finch")
+                            put("cover", "")
+                            put("asked_ms", 1_700_000_000_001L)
+                        })
+                    } else buildJsonArray {})
+                    put("next", JsonNull)
+                })
+                "begin" -> {
+                    val n = beginCount.incrementAndGet()
+                    requestedOnServer.set(true)
+                    replyWith(buildJsonObject { put("answer", "begun"); put("job", 80L + n) })
+                }
+                "after" -> replyWith(buildJsonObject {
+                    put("answer", "done")
+                    put("result", buildJsonObject { put("done", "requested"); put("placed", true) })
+                })
+                "queue" -> standIn.feature("requests_queue_empty")
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        val changes = AskedChanges.of(account)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val said = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val asker = org.medianexus.music.ui.requests.Asker(
+            page = scope,
+            account = scope,
+            ops = org.medianexus.music.ui.requests.askOps(pages),
+            show = object : org.medianexus.music.ui.requests.AskShow {
+                override fun asking(words: String) = ({})
+                override fun say(words: String, wayIn: Boolean) { said += words to wayIn }
+                override fun confirm(heading: String, text: String, button: org.medianexus.music.ui.requests.AskShow.Button, onYes: () -> Unit) { onYes() }
+                override fun changed() = changes.changed()
+                override fun requested(album: String, connection: Long) = changes.requested(album, connection)
+            },
+            underWay = UnderWay.of(account),
+            queue = pages.queue.state,
+        )
+        try {
+            // 1. Ask on the phone -> accepted and recorded in acceptedAlbums.
+            asker.album(release, "Orchard", "Finch", under = endpoint.identity)
+            until { Unit.takeIf { beginCount.get() == 1 && said.any { it.first == Words.askedFor("Orchard") } } }
+
+            // 2. Removed on the PC (or by admin) -> server now reports requested = false.
+            requestedOnServer.set(false)
+            said.clear()
+
+            // 3. Fresh search on the phone sees + (requested = false).
+            val fresh = runBlocking { withTimeout(30_000) { pages.search("orchard") } } as Found.Got
+            assertFalse("fresh search must show +", fresh.value.albums.single().requested)
+
+            // 4. Pressing + must ask again and succeed (NOT refuse with "already been asked for").
+            asker.album(release, "Orchard", "Finch", under = endpoint.identity)
+            until { said.firstOrNull() }
+            assertEquals("fresh unrequested search must allow a second Begin", 2, beginCount.get())
+            assertEquals(Words.askedFor("Orchard"), said.single().first)
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun artistPageOpenConfirmationWhenOtherDeviceFinishesWhileAwaySaysAlreadyAndSendsNoBegin() {
+        val release = "5e1f0000-0000-4000-8000-000000000101"
+        val artistId = "5e1f0000-0000-4000-8000-000000000001"
+        val requestedOnServer = java.util.concurrent.atomic.AtomicBoolean(false)
+        val beginCount = AtomicInteger(0)
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "known_artist" -> replyWith(buildJsonObject {
+                    put("answer", "known_artist")
+                    put("artist", buildJsonArray { add(JsonPrimitive(7)); add(JsonPrimitive("Finch")) })
+                })
+                "albums_of" -> replyWith(buildJsonObject {
+                    put("answer", "albums_of")
+                    put("albums", buildJsonArray {
+                        add(buildJsonObject {
+                            put("album", albumViewJson(release, artistId, "Orchard", "Finch", requestedOnServer.get()))
+                            put("have", false)
+                        })
+                    })
+                    put("next", JsonNull)
+                })
+                "releases_of" -> replyWith(buildJsonObject {
+                    put("answer", "releases_of")
+                    put("releases", buildJsonArray {
+                        add(buildJsonObject {
+                            put("album", albumViewJson(release, artistId, "Orchard", "Finch", requestedOnServer.get()))
+                            put("have", false)
+                        })
+                    })
+                    put("next", JsonNull)
+                })
+                "find_any" -> replyWith(buildJsonObject {
+                    put("answer", "found_any")
+                    put("albums", buildJsonArray { add(albumViewJson(release, artistId, "Orchard", "Finch", requestedOnServer.get())) })
+                    put("next", JsonNull)
+                })
+                "begin" -> {
+                    beginCount.incrementAndGet()
+                    replyWith(buildJsonObject { put("answer", "begun"); put("job", 91L) })
+                }
+                "after" -> replyWith(buildJsonObject {
+                    put("answer", "done")
+                    put("result", buildJsonObject { put("done", "requested"); put("placed", true) })
+                })
+                "queue" -> standIn.feature("requests_queue_empty")
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        val changes = AskedChanges.of(account)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val said = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val openConfirm = AtomicReference<(() -> Unit)?>(null)
+        val asker = org.medianexus.music.ui.requests.Asker(
+            page = scope,
+            account = scope,
+            ops = org.medianexus.music.ui.requests.askOps(pages),
+            show = object : org.medianexus.music.ui.requests.AskShow {
+                override fun asking(words: String) = ({})
+                override fun say(words: String, wayIn: Boolean) { said += words to wayIn }
+                override fun confirm(heading: String, text: String, button: org.medianexus.music.ui.requests.AskShow.Button, onYes: () -> Unit) { openConfirm.set(onYes) }
+                override fun changed() = changes.changed()
+                override fun requested(album: String, connection: Long) = changes.requested(album, connection)
+            },
+            underWay = UnderWay.of(account),
+            queue = pages.queue.state,
+        )
+        try {
+            // 1. Open artist page: release is unrequested (+).
+            val before = runBlocking { withTimeout(30_000) { pages.artist(artistId) } } as Found.Got
+            assertFalse(before.value.albums.single().offer.requested)
+
+            // 2. Tap + on artist page and leave confirmation sheet open.
+            asker.album(release, "Orchard", "Finch", under = endpoint.identity)
+            val confirm = until { openConfirm.get() }
+
+            // 3. Switch away; PC starts AND finishes the request while away (both queue reads empty).
+            graph.resumed.value = false
+            until { Unit.takeIf { graph.requestsRouter.liveEndpoint.value == null } }
+            requestedOnServer.set(true)
+            graph.resumed.value = true
+            until { graph.requestsRouter.liveEndpoint.value }
+
+            // 4. Artist page behind sheet refreshes and updates core's offer to requested = true.
+            val refreshed = runBlocking { withTimeout(30_000) { pages.artist(artistId) } } as Found.Got
+            assertTrue("refreshed artist page must show Requested", refreshed.value.albums.single().offer.requested)
+
+            // 5. Confirm on the still-open sheet: must ask core afresh, say Already, and send ZERO Begin.
+            confirm()
+            until { said.firstOrNull() ?: Unit.takeIf { beginCount.get() > 0 } }
+            assertEquals("open artist-page confirmation after refresh must not send Begin", 0, beginCount.get())
+            assertEquals(listOf("That one has already been asked for." to true), said.toList())
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun evictionOfAcceptedReleaseStillGuardsSongTickAndCachedCoreOffer() {
+        val targetRelease = "5e1f0000-0000-4000-8000-000000000101"
+        val artistId = "5e1f0000-0000-4000-8000-000000000001"
+        val uncachedRelease = "5e1f0000-0000-4000-8000-000000002501"
+        val beginCount = AtomicInteger(0)
+        val queueBody = AtomicReference(standIn.feature("requests_queue_empty"))
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "find_releases" -> replyWith(buildJsonObject {
+                    put("answer", "found_releases")
+                    put("albums", buildJsonArray { add(albumViewJson(targetRelease, artistId, "Orchard", "Finch", requested = false)) })
+                    put("singles", buildJsonArray {})
+                    put("next", JsonNull)
+                })
+                "find_artists" -> replyWith(buildJsonObject {
+                    put("answer", "found_artists")
+                    put("artists", buildJsonArray {})
+                    put("next", JsonNull)
+                })
+                "asked_history" -> replyWith(buildJsonObject {
+                    put("answer", "asked_history")
+                    put("rows", buildJsonArray {})
+                    put("next", JsonNull)
+                })
+                "find_any" -> replyWith(buildJsonObject {
+                    put("answer", "found_any")
+                    put("albums", buildJsonArray { add(albumViewJson(targetRelease, artistId, "Orchard", "Finch", requested = false)) })
+                    put("next", JsonNull)
+                })
+                "begin" -> {
+                    beginCount.incrementAndGet()
+                    replyWith(buildJsonObject { put("answer", "begun"); put("job", 99L) })
+                }
+                "queue" -> queueBody.get()
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        val changes = AskedChanges.of(account)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val said = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val asker = org.medianexus.music.ui.requests.Asker(
+            page = scope,
+            account = scope,
+            ops = org.medianexus.music.ui.requests.askOps(pages),
+            show = object : org.medianexus.music.ui.requests.AskShow {
+                override fun asking(words: String) = ({})
+                override fun say(words: String, wayIn: Boolean) { said += words to wayIn }
+                override fun confirm(heading: String, text: String, button: org.medianexus.music.ui.requests.AskShow.Button, onYes: () -> Unit) { onYes() }
+                override fun changed() = changes.changed()
+                override fun requested(album: String, connection: Long) = changes.requested(album, connection)
+            },
+            underWay = UnderWay.of(account),
+            queue = pages.queue.state,
+        )
+        try {
+            // Load targetRelease into core's place, then complete both targetRelease and uncachedRelease externally.
+            runBlocking { withTimeout(30_000) { pages.search("orchard") } }
+            queueBody.set(queueReply(buildJsonArray {
+                add(albumItem(100, targetRelease, "Orchard", "Finch", working()))
+                add(albumItem(101, uncachedRelease, "Maple Orchard", "Maple Vane", working()))
+            }))
+            pages.queue.refresh()
+            until { Unit.takeIf { targetRelease in pages.queue.state.value.liveAlbums(endpoint.identity) } }
+            queueBody.set(standIn.feature("requests_queue_empty"))
+            pages.queue.refresh()
+            until { Unit.takeIf { pages.alreadyRequested(uncachedRelease, endpoint.identity) != null } }
+
+            // Push 260 distinct acceptances through the queue to evict both targetRelease and uncachedRelease from acceptedAlbums.
+            val batchItems = buildJsonArray {
+                for (i in 1..260) {
+                    val id = "5e1f0000-0000-4000-8000-%012d".format(3000 + i)
+                    add(albumItem(200L + i, id, "Extra $i", "Artist $i", working()))
+                }
+            }
+            queueBody.set(queueReply(batchItems))
+            pages.queue.refresh()
+            until { Unit.takeIf { pages.queue.state.value.inProgress.size == 260 } }
+            queueBody.set(standIn.feature("requests_queue_empty"))
+            pages.queue.refresh()
+            until { Unit.takeIf { pages.queue.state.value.inProgress.isEmpty() && pages.alreadyRequested("5e1f0000-0000-4000-8000-000000003260", endpoint.identity) != null } }
+
+            // Evicted uncached release is gone from acceptedAlbums, but a drawn song tick (already = true) still guards it.
+            assertEquals(null, pages.alreadyRequested(uncachedRelease, endpoint.identity))
+            asker.album(uncachedRelease, "Maple Orchard", "Maple Vane", song = "Maple Song", under = endpoint.identity, already = true)
+            until { said.firstOrNull() }
+            assertEquals(0, beginCount.get())
+            assertEquals(listOf("That one has already been asked for." to true), said.toList())
+            said.clear()
+
+            // Evicted cached release is still marked in core's place, so alreadyRequested still reports Already.
+            assertEquals("That one has already been asked for.", pages.alreadyRequested(targetRelease, endpoint.identity))
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun acceptanceAcrossEndpointReplacementIsIsolated() {
+        val release = "5e1f0000-0000-4000-8000-000000002601"
+        val queueBody = AtomicReference(queueReply(buildJsonArray {
+            add(albumItem(120, release, "Willow Orchard", "Willow Vane", working()))
+        }))
+        val graph = app.graph
+        standIn.signIn(app)
+        standIn.answer = { request ->
+            if (request.url.encodedPath != "/nexus/api/requests") standIn.there(request)
+            else when (ask(request)) {
+                "queue" -> queueBody.get()
+                else -> standIn.feature("requests_ready")
+            }
+        }
+        graph.resumed.value = true
+        val account = until { graph.accounts.state.value }
+        val endpoint1 = until { graph.requestsRouter.liveEndpoint.value }
+        val pages = checkNotNull(account.requestsPages)
+        val changes = AskedChanges.of(account)
+
+        // Complete release under endpoint1.
+        until { release.takeIf { it in pages.queue.state.value.liveAlbums(endpoint1.identity) } }
+        queueBody.set(standIn.feature("requests_queue_empty"))
+        pages.queue.refresh()
+        until { Unit.takeIf { pages.alreadyRequested(release, endpoint1.identity) != null } }
+
+        // A different endpoint identity (e.g., after endpoint replacement) must NOT inherit endpoint1's acceptance.
+        val otherConnection = endpoint1.identity + 1L
+        assertEquals(null, pages.alreadyRequested(release, otherConnection))
+
+        val offer = Offer(album = release, artistId = "ar-1", title = "Willow Orchard", artist = "Willow Vane", year = "2024", requested = false)
+        val otherSearch = OutsideSearch(
+            find = { _, _ -> Found.Got(Outside(albums = listOf(offer), marksReady = true), otherConnection) },
+            kept = OutsideSearch.State(query = "willow", found = Outside(albums = listOf(offer), marksReady = true), done = true, connection = otherConnection),
+        )
+        changes.addSearch(otherSearch, otherConnection)
+        assertFalse("endpoint1 acceptance must not leak onto a replacement connection",
+            otherSearch.state.value.found!!.albums.single().requested)
+        changes.removeSearch(otherSearch)
     }
 }

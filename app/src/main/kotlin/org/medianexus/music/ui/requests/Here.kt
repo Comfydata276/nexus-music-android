@@ -94,23 +94,25 @@ class AskedChanges {
         get() = synchronized(lock) { kept }
         set(value) {
             synchronized(lock) {
-                kept = value?.let { (key, state) -> key to applyAcceptedSinceLocked(state, sinceRevision = 0L) }
+                kept = value?.let { (key, state) -> key to applyAcceptedSinceLocked(state, sinceRevision = state.revision) }
             }
         }
 
+    internal fun currentRevision(): Long = synchronized(lock) { revision }
+
     internal fun snapshotKept(key: Any): KeptSnapshot = synchronized(lock) {
-        KeptSnapshot(kept?.takeIf { it.first == key }?.second, revision)
+        KeptSnapshot(kept?.takeIf { it.first == key }?.second?.copy(revision = revision), revision)
     }
 
-    internal fun keepOutside(key: Any, state: OutsideSearch.State?, baselineRevision: Long) = synchronized(lock) {
-        kept = state?.let { key to applyAcceptedSinceLocked(it, baselineRevision) }
+    internal fun keepOutside(key: Any, state: OutsideSearch.State?, baselineRevision: Long = 0L) = synchronized(lock) {
+        kept = state?.let { key to applyAcceptedSinceLocked(it, maxOf(baselineRevision, it.revision)) }
     }
 
     private fun applyAcceptedSinceLocked(state: OutsideSearch.State, sinceRevision: Long): OutsideSearch.State {
         if (accepted.isEmpty() || state.connection != acceptedConnection) return state
         var next = state
         for ((rev, album) in accepted) {
-            if (rev > sinceRevision) next = next.requested(album, acceptedConnection)
+            if (rev > sinceRevision) next = next.requested(album, acceptedConnection, rev)
         }
         return next
     }
@@ -120,22 +122,24 @@ class AskedChanges {
     private val searches = mutableSetOf<OutsideSearch>()
 
     internal fun addSearch(search: OutsideSearch, connection: Long = 0L, sinceRevision: Long = 0L) {
+        search.bindRevision(::currentRevision)
         val replay = synchronized(lock) {
             searches.add(search)
+            val floor = maxOf(sinceRevision, search.state.value.revision)
             if (accepted.isNotEmpty() && (connection == 0L || connection == acceptedConnection)) {
-                acceptedConnection to accepted.filter { it.first > sinceRevision }.map { it.second }
+                acceptedConnection to accepted.filter { it.first > floor }
             } else null
         }
         if (replay != null) {
-            val (under, albums) = replay
-            for (album in albums) search.requested(album, under)
+            val (under, entries) = replay
+            for ((rev, album) in entries) search.requested(album, under, rev)
         }
     }
 
     internal fun removeSearch(search: OutsideSearch) = synchronized(lock) { searches.remove(search) }
 
     internal fun requested(album: String, connection: Long) {
-        val active = synchronized(lock) {
+        val (rev, active) = synchronized(lock) {
             if (album.isNotEmpty() && connection != 0L) {
                 if (acceptedConnection != connection) {
                     acceptedConnection = connection
@@ -146,10 +150,10 @@ class AskedChanges {
                 accepted.addLast(revision to album)
                 while (accepted.size > MAX_ACCEPTED) accepted.removeFirst()
             }
-            kept = kept?.let { (key, state) -> key to state.requested(album, connection) }
-            searches.toList()
+            kept = kept?.let { (key, state) -> key to state.requested(album, connection, revision) }
+            revision to searches.toList()
         }
-        active.forEach { it.requested(album, connection) }
+        active.forEach { it.requested(album, connection, rev) }
         count.update { it + 1 }
     }
 

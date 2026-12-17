@@ -6,6 +6,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -715,6 +716,62 @@ class RequestsQueueTest {
         runCurrent()
         assertTrue(q.state.value.liveAlbums(conn).isEmpty())
         assertTrue("must not mark Requested when newer failure exists for same release", requested.isEmpty())
+    }
+
+    @Test
+    fun onAlbumsRequestedRunsBeforeQueuePublishesUnlockedRow() = runTest {
+        val a = scope(1)
+        val person = checkNotNull(a.person)
+        val conn = 79L
+        val release = "5e1f0000-0000-4000-8000-000000001901"
+        val liveItem = buildJsonArray {
+            add(buildJsonObject {
+                put("job", 15)
+                put("kind", "album")
+                put("release", release)
+                put("artist_id", "5e1f0000-0000-4000-8000-000000000019")
+                put("title", "Birch Orchard")
+                put("artist", "Birch Vane")
+                put("cover", "")
+                put("state", buildJsonObject { put("state", "working") })
+            })
+        }
+        val target = object : QueueTarget {
+            override val scope: AppScope = a
+            override val connection: Long = conn
+            override fun active(): Boolean = true
+        }
+        val replies = ArrayDeque<QueueReply>(listOf(
+            QueueReply.Got(listOf(row(15, "Birch Orchard", "Birch Vane · Adding now")), emptyList(), "Requests (1)", liveItem),
+            QueueReply.Got(emptyList(), emptyList(), "Requests", buildJsonArray {}),
+        ))
+        val acceptedRecorded = java.util.concurrent.atomic.AtomicBoolean(false)
+        val liveStillPresentDuringCallback = java.util.concurrent.atomic.AtomicBoolean(false)
+        lateinit var q: RequestsQueue
+        q = RequestsQueue(
+            person = person,
+            scope = backgroundScope,
+            liveTarget = MutableStateFlow<QueueTarget?>(target),
+            currentScope = MutableStateFlow<AppScope?>(a),
+            front = MutableStateFlow(true),
+            interactive = { true },
+            requestsPage = MutableStateFlow(false),
+            ownWork = MutableStateFlow(false),
+            read = { replies.removeFirst() },
+            onAlbumsRequested = { _, releases ->
+                if (release in releases) {
+                    liveStillPresentDuringCallback.set(release in q.state.value.liveAlbums(conn))
+                    acceptedRecorded.set(true)
+                }
+            },
+        )
+        runCurrent()
+        assertEquals(setOf(release), q.state.value.liveAlbums(conn))
+        q.refresh()
+        runCurrent()
+        assertTrue("acceptance callback must have run", acceptedRecorded.get())
+        assertTrue("queue must record acceptance BEFORE publishing the unlocked row", liveStillPresentDuringCallback.get())
+        assertTrue(q.state.value.liveAlbums(conn).isEmpty())
     }
 
     @Test

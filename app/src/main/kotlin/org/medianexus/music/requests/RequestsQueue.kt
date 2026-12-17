@@ -171,6 +171,7 @@ internal class RequestsQueue(
     private val onRecovered: () -> Unit = {},
     private val ownAlbumsNow: (Long) -> Set<String> = { emptySet() },
     private val onAlbumsRequested: (Long, List<String>) -> Unit = { _, _ -> },
+    private val onAlbumsFailed: (Long, List<String>) -> Unit = { _, _ -> },
 ) {
     private val shown = MutableStateFlow(QueueView())
     val state: StateFlow<QueueView> = shown.asStateFlow()
@@ -229,8 +230,6 @@ internal class RequestsQueue(
                         val previousConnection = shown.value.connection
                         val applied = applyQueueReply(shown.value, person, desired, target.scope, reply)
                         val nextConnection = if (reply is QueueReply.Got && applied.view.scope != null) target.connection else null
-                        shown.value = if (nextConnection != null) applied.view.copy(connection = nextConnection) else applied.view
-                        if (applied.liveChanged) changes.update { it + 1 }
                         if (reply is QueueReply.Got && nextConnection != null) {
                             val own = ownBefore + ownAlbumsNow(nextConnection)
                             val stillLive = applied.view.inProgress.mapTo(hashSetOf()) { it.job }
@@ -243,8 +242,12 @@ internal class RequestsQueue(
                                     .map { it.release }
                                 if (external.isNotEmpty()) onAlbumsRequested(nextConnection, external)
                             }
+                            val failedReleases = applied.view.failedAlbumReleases().toList()
+                            if (failedReleases.isNotEmpty()) onAlbumsFailed(nextConnection, failedReleases)
                             ownJobs.retainAll(stillLive)
                         }
+                        shown.value = if (nextConnection != null) applied.view.copy(connection = nextConnection) else applied.view
+                        if (applied.liveChanged) changes.update { it + 1 }
                         if (applied.recovered) onRecovered()
                         if (desired == null || !desired.sameSession(target.scope)) return@collectLatest
                     }

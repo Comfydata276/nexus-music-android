@@ -461,6 +461,7 @@ class AccountGraph(
             underWayGoing = underWay.going,
             ownAlbumsNow = { under -> underWay.sending.value.values.filter { it.connection == under }.mapTo(hashSetOf()) { it.album } },
             onAlbumRequested = { album, under -> changes.requested(album, under) },
+            onAlbumUnrequested = { album, under -> changes.unrequested(album, under) },
         )
     }
 
