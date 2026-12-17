@@ -958,6 +958,51 @@ class ServerBatchTest {
     }
 
     @Test
+    fun returningToAQueuedListLeavesItsRowToTheQueueInsteadOfShowingThePreviousLookup() = runBlocking {
+        val dir = tempDir("queued-return")
+        val target = FakeTarget(scope())
+        val page = MutableStateFlow(true)
+        val queue = MutableStateFlow(QueueView(scope = target.scope))
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val queued = AtomicBoolean()
+        val progress = AtomicInteger()
+        val batch = ServerBatch(dir, activeWaitMs = 10, call = { _, step, _ ->
+            when (step) {
+                "batch_begin" -> buildJsonObject { put("job", 1) }
+                "batch_queue" -> queueJson(if (queued.get()) mapOf(1L to "queued") else emptyMap())
+                "batch_progress" -> {
+                    progress.incrementAndGet()
+                    progressJson(true, "Looking up releases · 1 left", listOf(Triple(0, "Waiting", true)))
+                }
+                "batch_lookup" -> { started.complete(Unit); release.await(); released }
+                "batch_resolve" -> { queued.set(true); buildJsonObject { put("kept", "Accepted") } }
+                else -> error(step)
+            }
+        })
+        val worker = launch {
+            batch.followInFront(checkNotNull(target.scope.person), MutableStateFlow(target), MutableStateFlow(true), page, queue)
+        }
+        try {
+            assertNull(batch.submit(target, "Wren Hollow | | Field Song", false))
+            withTimeout(10_000) { started.await() }
+            assertEquals("Looking up releases · 1 left", batch.state.value.notice)
+            page.value = false
+            queue.value = QueueView(scope = target.scope,
+                items = Json.parseToJsonElement("""[{"job":1,"state":{"state":"batch_queued","total":1}}]"""))
+            release.complete(Unit)
+            withTimeout(10_000) { batch.state.first { !it.working && it.pending } }
+            assertTrue(queued.get())
+            page.value = true
+            // A job named by the batch block is omitted from core's queue projection.
+            waitUntil(msg = "queued row no longer hidden by stale progress") {
+                batch.state.value.let { it.job == null && it.notice.isEmpty() && it.pending }
+            }
+            assertEquals(1, progress.get())
+        } finally { worker.cancelAndJoin(); dir.deleteRecursively() }
+    }
+
+    @Test
     fun backgroundOrLostConnectionStopsTheLookupAndOnlyTheSameSessionResumesIt() = runBlocking {
         for (leaveApp in listOf(true, false)) {
             val dir = tempDir("interrupt")

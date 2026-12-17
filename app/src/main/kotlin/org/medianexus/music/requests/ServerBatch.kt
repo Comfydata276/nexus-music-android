@@ -402,6 +402,12 @@ internal class ServerBatch(
             val jobs = list.filter { it.session == session }.mapNotNull { it.job }
             if (jobs.isNotEmpty() && !unreachable) (queueStates ?: fetchQueue())?.let { states ->
                 val plan = planBatchPass(jobs, states)
+                // The queue omits the job shown in this block. When that job goes
+                // back to queued, let its ordinary queue row replace stale lookup progress.
+                val previous = shown.value
+                if (bestView == null && previous.scope == scope && !previous.finished && previous.job in plan.queued) {
+                    bestView = View(scope)
+                }
                 for (job in plan.queued) list.indexOfFirst { it.job == job }.takeIf { it >= 0 }?.let { at ->
                     // (Come back to while still queued: here from now on, before the server asks. Not a line it had
                     // asked for before the list went back in the queue, as it does when Lidarr is away: P100.)
