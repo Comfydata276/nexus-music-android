@@ -43,6 +43,7 @@ class Notices {
  */
 class Toasts(
     private val account: () -> String? = { null },
+    private val person: () -> String? = { null },
     private val onNotice: () -> Unit = {},
 ) {
     /** `shown` runs once when the words reach the screen, even if the window changes later. */
@@ -53,6 +54,10 @@ class Toasts(
         /** P80 closing round (C3): kept when the account changes (a delete's end said for the
          *  account just signed out of names that account itself). */
         val acrossAccounts: Boolean = false,
+        /** Scoped to this Nexus person rather than the music account: survives the music login
+         *  arriving, failing or being retried for the same person, and drops as soon as the
+         *  signed-in Nexus person is no longer this person. */
+        val ownerPerson: String? = null,
     )
 
     internal class Presentation(val window: Any, val toast: Toast, val actionTaken: Boolean)
@@ -73,13 +78,13 @@ class Toasts(
 
     fun show(text: String, acrossAccounts: Boolean = false) = offer(Toast(text, acrossAccounts = acrossAccounts))
 
-    /** Shown only while [expectedAccount] is the account signed in; dropped if signed out or
-     *  another account is signed in, and retired on sign-out or account change. */
-    fun showForAccount(text: String, expectedAccount: String?) = synchronized(lock) {
+    /** Shown only while [expectedPerson] is the Nexus person signed in; survives music-login
+     *  changes for that same person, and drops immediately on sign-out or person switch. */
+    fun showForPerson(text: String, expectedPerson: String?) = synchronized(lock) {
         clearFormerAccount()
-        val now = account()
-        if (now == null || expectedAccount == null || now != expectedAccount) return
-        pending.addLast(Pending(Toast(text, acrossAccounts = false)))
+        val now = person()
+        if (now == null || expectedPerson == null || now != expectedPerson) return
+        pending.addLast(Pending(Toast(text, ownerPerson = expectedPerson)))
         onNotice()
         arrivals.tryEmit(text)
         present()
@@ -149,8 +154,10 @@ class Toasts(
         val now = account()
         if (now != owner) {
             owner = now
-            pending.removeAll { !it.toast.acrossAccounts }
+            pending.removeAll { !it.toast.acrossAccounts && it.toast.ownerPerson == null }
         }
+        val currentPerson = person()
+        pending.removeAll { it.toast.ownerPerson != null && it.toast.ownerPerson != currentPerson }
     }
 
     private fun present() {

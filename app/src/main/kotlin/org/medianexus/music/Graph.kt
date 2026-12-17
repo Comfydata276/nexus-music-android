@@ -446,14 +446,10 @@ class Graph(
             // P80 closing round (C3): a delete's end is said to that person even if the account
             // changes (signed out) before it is painted.
             sayListening = { words -> toasts.show(words, acrossAccounts = true) },
-            // Held-history results belong only to the account that answered: never shown on the
-            // sign-in screen or another account, and dropped immediately on sign-out or switch.
-            sayHeld = { words, person ->
-                val key = (session.state.value as? SessionState.SignedIn)
-                    ?.takeIf { person != null && it.person == person && !signingOut() }
-                    ?.account?.key
-                if (key != null) toasts.showForAccount(words, key)
-            },
+            // Held-history results belong to the Nexus person who answered: shown even when the
+            // music login is absent or still checking, survive the music login arriving for that
+            // same person, and drop immediately on sign-out or person switch.
+            sayHeld = { words, person -> toasts.showForPerson(words, person) },
             noteLocal = { line -> diagnostics.note(line) },
             peerPauseChanged = { updates?.peerPauseChanged() },
             awake = android.os.SystemClock::uptimeMillis,
@@ -476,6 +472,9 @@ class Graph(
         nexus = made
         network.watchDefaultRoute(scope, made::liveRouteChanged)
         made.start()
+        scope.launch {
+            made.requestsScope.map { it?.person }.distinctUntilChanged().collect { toasts.accountChanged() }
+        }
         if (liveUseState != null) {
             scope.launch {
                 val link = if (BuildConfig.NEXUS_ONE_HOST) kotlinx.coroutines.flow.flowOf(true)
@@ -536,6 +535,7 @@ class Graph(
 
     val toasts = Toasts(
         account = { (session.state.value as? SessionState.SignedIn)?.account?.key },
+        person = ::currentNexusPerson,
         onNotice = { recording.diagnostics.note(org.medianexus.music.nexus.DiagnosticNote.APP_MESSAGE) },
     )
 
@@ -558,6 +558,14 @@ class Graph(
     /** When Sign out was tapped, and who was signed in then (review of P34, 7): read by the
      *  player's service whether or not it was running at the tap. */
     @Volatile private var signOutTapped: Pair<Long, SessionState>? = null
+    @Volatile private var signOutNexus: Pair<Long, org.medianexus.music.nexus.AppScope>? = null
+
+    private fun currentNexusPerson(): String? {
+        val scope = nexus?.requestsScope?.value ?: return null
+        val (at, who) = signOutNexus ?: return scope.person
+        if (scope.sameSession(who) && android.os.SystemClock.elapsedRealtime() - at < SIGN_OUT_HOLDS_MS) return null
+        return scope.person
+    }
 
     /** Sign out was tapped and has not finished: nothing may start. It lifts when who is signed
      *  in changes, and in any case after [SIGN_OUT_HOLDS_MS], so a sign-out that never
@@ -567,9 +575,12 @@ class Graph(
     fun signOutPressed() {
         // Signing out is a choice about where sound should be: nowhere (rule D).
         org.medianexus.music.playback.Choices.chooseWhere()
-        signOutTapped = android.os.SystemClock.elapsedRealtime() to session.state.value
+        val now = android.os.SystemClock.elapsedRealtime()
+        signOutTapped = now to session.state.value
+        signOutNexus = nexus?.requestsScope?.value?.let { now to it }
         session.fenceMusicForSignOut()
         stopForSignOut?.invoke()
+        toasts.accountChanged()
     }
 
     fun signingOut(): Boolean {

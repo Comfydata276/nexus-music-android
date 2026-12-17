@@ -75,37 +75,60 @@ class ToastsTest {
     }
 
     @Test
-    fun accountScopedToastShowsOnlyForItsOwnerAndDropsAtSignOutOrSwitch() {
-        var account: String? = "wren"
-        val toasts = Toasts(account = { account })
+    fun personScopedToastSurvivesMusicAccountChangesAndDropsAtSignOutOrPersonSwitch() {
+        var account: String? = null
+        var person: String? = "person-wren"
+        val toasts = Toasts(account = { account }, person = { person })
         val activity = Any()
         toasts.open(activity, modal = false)
 
-        // Dropped when signed out or targeting another account.
-        toasts.showForAccount("Wrong owner", "other")
+        // Dropped when targeting another person.
+        toasts.showForPerson("Wrong owner", "person-other")
         assertNull(toasts.presentation.value)
 
-        // Shown for its own account, and retired immediately on sign-out.
-        toasts.showForAccount("Your listening history was deleted again.", "wren")
-        assertEquals("Your listening history was deleted again.", toasts.presentation.value?.toast?.text)
+        // Shown while music account is null (absent or checking), and survives music account
+        // arriving, failing, or being retried for the same person (shown once).
+        toasts.showForPerson("Your listening history was kept.", "person-wren")
+        val beforeMusic = checkNotNull(toasts.presentation.value)
+        assertEquals("Your listening history was kept.", beforeMusic.toast.text)
+
+        account = "music-wren"
+        toasts.accountChanged()
+        assertEquals(beforeMusic.toast, toasts.presentation.value?.toast)
+
         account = null
         toasts.accountChanged()
+        assertEquals(beforeMusic.toast, toasts.presentation.value?.toast)
+
+        account = "music-wren"
+        toasts.accountChanged()
+        assertEquals(beforeMusic.toast, toasts.presentation.value?.toast)
+
+        // Retired immediately on Nexus sign-out (even if music account stays non-null).
+        person = null
+        toasts.accountChanged()
         assertNull(toasts.presentation.value)
 
-        // Dropped if offered while signed out.
-        toasts.showForAccount("Your listening history was kept.", "wren")
+        // Dropped if offered while signed out of Nexus.
+        toasts.showForPerson("Your listening history was deleted again.", "person-wren")
         assertNull(toasts.presentation.value)
 
-        // Queued behind an across-accounts message: dropped on account switch while the first stays.
-        account = "wren"
+        // Queued behind an across-accounts message: dropped on person switch while the first stays;
+        // ordinary account toast still drops on music account change.
+        person = "person-wren"
+        account = "music-wren"
         toasts.accountChanged()
         toasts.show("The listening history of the account you signed out of was deleted.", acrossAccounts = true)
-        toasts.showForAccount("That has been answered. Your listening is being added to your history again.", "wren")
-        account = "other"
+        toasts.show("Ordinary music toast")
+        toasts.showForPerson("That has been answered. Your listening is being added to your history again.", "person-wren")
+        account = null
         toasts.accountChanged()
-        val head = checkNotNull(toasts.presentation.value)
-        assertEquals("The listening history of the account you signed out of was deleted.", head.toast.text)
-        assertTrue(toasts.finish(head))
+        // Ordinary music toast dropped when music account changed; person-scoped and cross-account stay.
+        val first = checkNotNull(toasts.presentation.value)
+        assertEquals("The listening history of the account you signed out of was deleted.", first.toast.text)
+        person = "person-other"
+        toasts.accountChanged()
+        assertTrue(toasts.finish(first))
         assertNull(toasts.presentation.value)
     }
 }
