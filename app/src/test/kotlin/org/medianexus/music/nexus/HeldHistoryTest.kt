@@ -12,6 +12,7 @@ import androidx.activity.ComponentDialog
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -44,6 +45,7 @@ import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -982,5 +984,420 @@ class HeldHistoryTest {
         frames()
         val asked = texts(dialog()!!)
         assertTrue("$asked", ConfirmWords.history(jams = true).detail in asked)
+    }
+
+    // ---- result-sentence scoping and real-outstanding-answer lifecycle (N1-held2) ---------------
+
+    private fun mountToastHost(): ActivityController<ComponentActivity> {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                org.medianexus.music.ui.parts.ToastHost(app.graph.toasts)
+            }
+        }
+        frames()
+        return controller
+    }
+
+    private fun mountHeldAndToast(bundle: Bundle? = null): ActivityController<ComponentActivity> {
+        val controller = if (bundle == null) Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        else Robolectric.buildActivity(ComponentActivity::class.java).setup(bundle)
+        made += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                val shown = app.graph.nexus?.shown?.collectAsState()?.value
+                org.medianexus.music.ui.held.HeldHistoryQuestion(app.graph, shown, formUp = false)
+                org.medianexus.music.ui.parts.ToastHost(app.graph.toasts)
+            }
+        }
+        frames()
+        return controller
+    }
+
+    private fun signOutNow(nexus: Nexus) {
+        app.graph.signOutPressed()
+        nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        found("signed out") { Unit.takeIf { app.graph.session.state.value is org.medianexus.music.SessionState.SignedOut } }
+        frames()
+    }
+
+    private fun dataPutBackResponse(): MockResponse {
+        val base = standIn.feature("session_ended")
+        val body = okio.Buffer().also { base.body!!.writeTo(it) }.readUtf8().replace("session_ended", "data_put_back")
+        return MockResponse.Builder().code(401).setHeader("Content-Type", "application/json").body(body).build()
+    }
+
+    /** A held-history result sentence currently showing at sign-out comes down immediately and does
+     *  not appear on the sign-in screen or after signing in as another account. */
+    @Test
+    fun h1pResultShowingAtSignOutComesDownAndDoesNotAppearOnNextAccount() {
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        mountToastHost()
+        nexus.heldDeleteAgain(PASSWORD)
+        val showing = waitUntil("deleted-again toast showing") {
+            app.graph.toasts.presentation.value?.takeIf { it.toast.text == "Your listening history was deleted again." }
+        }
+        assertTrue(app.graph.toasts.painted(showing))
+        signOutNow(nexus)
+        assertNull("held result must come down at sign-out", app.graph.toasts.presentation.value)
+
+        history = "history_open"
+        signsIn("other", 8)
+        frames()
+        assertNull("old account's held result must not appear after next account signs in", app.graph.toasts.presentation.value)
+    }
+
+    /** A held-history result sentence queued behind another message (even one that crosses sign-out)
+     *  is dropped at sign-out and never appears on the sign-in screen or on the next account. */
+    @Test
+    fun h1pResultQueuedBehindAnotherMessageIsDroppedAtSignOutAndNotShownToNextAccount() {
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        mountToastHost()
+        val arrived = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val collecting = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+            .launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                app.graph.toasts.shown.collect { arrived += it }
+            }
+        try {
+            // Put an across-accounts message ahead so the held result sits queued behind it.
+            app.graph.toasts.show(StatsWords.PHONE_NOT_CLEARED, acrossAccounts = true)
+            assertEquals(StatsWords.PHONE_NOT_CLEARED, app.graph.toasts.presentation.value?.toast?.text)
+
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            refusals += {
+                history = "history_open"
+                MockResponse.Builder().code(502).build()
+            }
+            nexus.heldKeep()
+            waitUntil("settled while queued behind first message") { Unit.takeIf { nexus.held.value == null } }
+            waitUntil("settled sentence queued") {
+                arrived.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
+            }
+            assertEquals(StatsWords.PHONE_NOT_CLEARED, app.graph.toasts.presentation.value?.toast?.text)
+
+            signOutNow(nexus)
+            // The across-accounts message ahead still survives sign-out; finishing it reveals
+            // nothing behind it because the queued held result was dropped at sign-out.
+            val head = checkNotNull(app.graph.toasts.presentation.value)
+            assertEquals(StatsWords.PHONE_NOT_CLEARED, head.toast.text)
+            assertTrue(app.graph.toasts.finish(head))
+            assertNull("queued held result must be dropped at sign-out", app.graph.toasts.presentation.value)
+
+            history = "history_open"
+            signsIn("other", 8)
+            frames()
+            assertNull("dropped held result must not reappear for another account", app.graph.toasts.presentation.value)
+        } finally {
+            collecting.cancel()
+        }
+    }
+
+    /** A put-back sign-out still explains itself on the sign-in screen (it travels through
+     *  Nexus.shown.signIn as StartAgain, keeping the music login playing while prompting Nexus
+     *  sign-in — not the account-scoped held-result toast path). */
+    @Test
+    fun h1pPutBackSignOutMessageStillAppearsOnSignInScreen() {
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        refusals += { dataPutBackResponse() }
+        nexus.heldKeep()
+        found("signed out of Nexus on data put back") {
+            Unit.takeIf {
+                nexus.shown.value?.screen == "sign_in" &&
+                    nexus.shown.value?.signIn?.state == "start_again"
+            }
+        }
+        val signInView = draw { org.medianexus.music.ui.signin.SignInScreen(app.graph) }
+        val shownTexts = texts(signInView)
+        assertTrue("put-back sign-out sentence missing from sign-in screen: $shownTexts",
+            shownTexts.any { "Your Nexus server needs you to sign in again." in it })
+        assertNull("no held toast on put-back sign-out", app.graph.toasts.presentation.value)
+    }
+
+    /** Should-know 4 (screen recreation): a real outstanding answer keeps working across activity
+     *  recreation without resending, and settles cleanly on the recreated activity. */
+    @Test
+    fun h1pScreenRecreationWhileAnswerIsInFlightKeepsWorkingAndSettlesOnNewActivity() {
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        openHeld(app.graph)
+        val first = mountHeldAndToast()
+        val received = java.util.concurrent.CountDownLatch(1)
+        val holdReply = java.util.concurrent.CountDownLatch(1)
+        try {
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            val answersBefore = answered().size
+            refusals += {
+                history = "history_open"
+                received.countDown()
+                holdReply.await(15, TimeUnit.SECONDS)
+                MockResponse.Builder().code(502).build()
+            }
+            nexus.heldKeep()
+            assertTrue("server received Keep", received.await(10, TimeUnit.SECONDS))
+            frames()
+            assertTrue("working on first activity", HeldWords.working in texts(dialog()!!))
+
+            val saved = Bundle()
+            first.saveInstanceState(saved).pause().stop().destroy()
+            mountHeldAndToast(saved)
+            assertNotNull("held dialog stays up on recreated activity", dialog())
+            assertTrue("still working on recreated activity", HeldWords.working in texts(dialog()!!))
+            assertEquals("no duplicate answer on recreation", answersBefore + 1, answered().size)
+
+            holdReply.countDown()
+            waitUntil("settled on recreated activity") { Unit.takeIf { nexus.held.value == null } }
+            frames()
+            assertNull("dialog closed on recreated activity", dialog())
+            assertEquals(
+                "That has been answered. Your listening is being added to your history again.",
+                app.graph.toasts.presentation.value?.toast?.text,
+            )
+            assertEquals("still only one answer sent", answersBefore + 1, answered().size)
+        } finally {
+            holdReply.countDown()
+        }
+    }
+
+    /** Should-know 4 (process death, server committed): dying mid-answer never replays the choice;
+     *  on return, a fresh look sees Open, does not re-open the dialog, and releases waiting plays. */
+    @Test
+    fun h1pProcessDeathMidAnswerCommittedDoesNotReplayAndReleasesPlays() {
+        takes = true
+        heldServer()
+        val nexus1 = signedIn()
+        held(nexus1)
+        song(1)
+        val received1 = java.util.concurrent.CountDownLatch(1)
+        val hold1 = java.util.concurrent.CountDownLatch(1)
+        try {
+            val answersBefore1 = answered().size
+            refusals += {
+                history = "history_open"
+                received1.countDown()
+                hold1.await(15, TimeUnit.SECONDS)
+                MockResponse.Builder().code(502).build()
+            }
+            nexus1.heldKeep()
+            assertTrue("server received Keep before death #1", received1.await(10, TimeUnit.SECONDS))
+            val looksBeforeRestart1 = looks()
+            // Simulate process death and cold launch from sealed sign-in.
+            val fresh1 = plainGraph()
+            hold1.countDown()
+            fresh1.resumed.value = true
+            fresh1.started()
+            val reborn1 = found("reborn nexus #1") { fresh1.nexus }
+            found("fresh look after process death #1") { Unit.takeIf { looks() > looksBeforeRestart1 } }
+            settleNexusWorker(reborn1)
+            assertNull("committed history does not re-open dialog", reborn1.held.value)
+            assertEquals("never replayed Keep on restart #1", answersBefore1 + 1, answered().size)
+            found("waiting play released after restart #1") { Unit.takeIf { taken.isNotEmpty() } }
+        } finally {
+            hold1.countDown()
+        }
+    }
+
+    /** Should-know 4 (process death, server uncommitted): dying mid-answer never replays the choice;
+     *  on return, a fresh look sees Held and presents a fresh non-working question. */
+    @Test
+    fun h1pProcessDeathMidAnswerUncommittedDoesNotReplayAndShowsFreshQuestion() {
+        takes = true
+        heldServer()
+        val nexus2 = signedIn()
+        held(nexus2)
+        val received2 = java.util.concurrent.CountDownLatch(1)
+        val hold2 = java.util.concurrent.CountDownLatch(1)
+        try {
+            val answersBefore2 = answered().size
+            refusals += {
+                received2.countDown()
+                hold2.await(15, TimeUnit.SECONDS)
+                MockResponse.Builder().code(502).build()
+            }
+            nexus2.heldKeep()
+            assertTrue("server received Keep before death #2", received2.await(10, TimeUnit.SECONDS))
+            val looksBeforeRestart2 = looks()
+            val fresh2 = plainGraph()
+            hold2.countDown()
+            fresh2.resumed.value = true
+            fresh2.started()
+            val reborn2 = found("reborn nexus #2") { fresh2.nexus }
+            found("fresh look after process death #2") { Unit.takeIf { looks() > looksBeforeRestart2 } }
+            val shown = found("uncommitted history returns fresh question") { reborn2.held.value?.takeIf { it.ask } }
+            assertFalse("fresh question is not stuck working", shown.working)
+            assertNull("fresh question has no stale error words", shown.words)
+            assertEquals("never replayed Keep on restart #2", answersBefore2 + 1, answered().size)
+        } finally {
+            hold2.countDown()
+        }
+    }
+
+    /** Should-know 4 (swipe-away): destroying the activity without saved state while an answer is
+     *  in flight lets reconciliation finish in the background and presents the result toast on a
+     *  fresh launch for the same signed-in account. */
+    @Test
+    fun h1pSwipeAwayMidAnswerSettlesInBackgroundAndPresentsToastOnFreshLaunch() {
+        takes = true
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        song(1)
+        openHeld(app.graph)
+        val first = mountHeldAndToast()
+        val received = java.util.concurrent.CountDownLatch(1)
+        val holdReply = java.util.concurrent.CountDownLatch(1)
+        try {
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            val answersBefore = answered().size
+            refusals += {
+                history = "history_open"
+                received.countDown()
+                holdReply.await(15, TimeUnit.SECONDS)
+                MockResponse.Builder().code(502).build()
+            }
+            nexus.heldKeep()
+            assertTrue("server received Keep", received.await(10, TimeUnit.SECONDS))
+            assertTrue("working before swipe-away", nexus.held.value?.working == true)
+
+            // Swipe away: activity destroyed, no saved state, app stays alive in background.
+            app.graph.resumed.value = false
+            first.pause().stop().destroy()
+            frames()
+
+            holdReply.countDown()
+            waitUntil("settled in background after swipe-away") { Unit.takeIf { nexus.held.value == null } }
+            found("waiting play sent in background") { Unit.takeIf { taken.isNotEmpty() } }
+
+            // Fresh launch (no savedInstanceState): dialog gone, settled toast presents.
+            app.graph.resumed.value = true
+            mountHeldAndToast()
+            assertNull("dialog is gone on fresh launch", dialog())
+            assertEquals(
+                "That has been answered. Your listening is being added to your history again.",
+                app.graph.toasts.presentation.value?.toast?.text,
+            )
+            assertEquals("only one answer sent", answersBefore + 1, answered().size)
+        } finally {
+            holdReply.countDown()
+        }
+    }
+
+    /** Should-know 4 (Offline mid-answer): switching Offline on while a written answer is in flight
+     *  hides the dialog (`ask == false`); if its reply is lost while Offline, core immediately ends
+     *  unconfirmed without polling (`HELD_UNCONFIRMED`, never "Couldn't reach"), and returning
+     *  online settles via a fresh look without sending a second answer. */
+    @Test
+    fun h1pOfflineMidAnswerHidesDialogEndsUnconfirmedAndSettlesWhenBackOnline() {
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        val toasts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val collecting = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+            .launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                app.graph.toasts.shown.collect { toasts += it }
+            }
+        val received = java.util.concurrent.CountDownLatch(1)
+        val holdReply = java.util.concurrent.CountDownLatch(1)
+        try {
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            val answersBefore = answered().size
+            refusals += {
+                history = "history_open"
+                received.countDown()
+                holdReply.await(15, TimeUnit.SECONDS)
+                MockResponse.Builder().code(502).build()
+            }
+            nexus.heldKeep()
+            assertTrue("server received Keep before Offline", received.await(10, TimeUnit.SECONDS))
+            assertTrue("working before Offline", nexus.held.value?.working == true)
+
+            app.graph.settings.update { it.copy(offline = true) }
+            waitUntil("dialog hidden when Offline switched on") { nexus.held.value?.takeIf { !it.ask } }
+            val looksWhileOffline = looks()
+
+            holdReply.countDown()
+            val unconfirmed = waitUntil("reconciliation ends unconfirmed while Offline") {
+                nexus.held.value?.takeIf { !it.working && it.words != null }
+            }
+            settleNexusWorker(nexus)
+            assertFalse("still hidden while Offline", unconfirmed.ask)
+            assertEquals(
+                "Your Nexus server didn't answer in time, so your choice may or may not have gone through. Try again in a moment.",
+                unconfirmed.words,
+            )
+            assertEquals("no reconciliation look sent while Offline", looksWhileOffline, looks())
+
+            // Back online: fresh look settles with HELD_SETTLED and never sends a second answer.
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            app.graph.settings.update { it.copy(offline = false) }
+            waitUntil("settled via fresh look once back online") { Unit.takeIf { nexus.held.value == null } }
+            waitUntil("settled toast delivered once back online", seconds = 5) {
+                toasts.firstOrNull { it == "That has been answered. Your listening is being added to your history again." }
+            }
+            assertTrue("checked server once back online", looks() > looksWhileOffline)
+            assertEquals("no second answer sent", answersBefore + 1, answered().size)
+        } finally {
+            holdReply.countDown()
+            app.graph.settings.update { it.copy(offline = false) }
+            collecting.cancel()
+        }
+    }
+
+    /** Should-know 4 (account change mid-answer): signing out and signing in as another account
+     *  while Account A's answer is in flight drops Account A's late reply and never leaks its
+     *  result sentence onto the sign-in screen or Account B. */
+    @Test
+    fun h1pAccountChangeMidAnswerDropsOldResultAndNeverLeaksToSecondAccount() {
+        heldServer()
+        val nexus = signedIn()
+        held(nexus)
+        mountToastHost()
+        val toastsAfterSignOut = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val signedOutFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val collecting = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+            .launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                app.graph.toasts.shown.collect { if (signedOutFlag.get()) toastsAfterSignOut += it }
+            }
+        val received = java.util.concurrent.CountDownLatch(1)
+        val holdReply = java.util.concurrent.CountDownLatch(1)
+        val acct7Reply = standIn.feature("history_open")
+        try {
+            refusals += {
+                received.countDown()
+                holdReply.await(15, TimeUnit.SECONDS)
+                acct7Reply
+            }
+            nexus.heldKeep()
+            assertTrue("server received Account A's Keep", received.await(10, TimeUnit.SECONDS))
+            assertTrue("Account A working mid-answer", nexus.held.value?.working == true)
+
+            signedOutFlag.set(true)
+            signOutNow(nexus)
+            assertNull("held status cleared on sign-out", nexus.held.value)
+            assertNull("no held toast on sign-in screen", app.graph.toasts.presentation.value)
+
+            history = "history_open"
+            signsIn("other", 8)
+            holdReply.countDown()
+            settleNexusWorker(nexus)
+            frames()
+
+            assertNull("Account B sees no leaked held status", nexus.held.value)
+            assertNull("Account B sees no leaked held toast", app.graph.toasts.presentation.value)
+            assertTrue(
+                "Account A's result never leaked after sign-out: $toastsAfterSignOut",
+                toastsAfterSignOut.none { "listening history" in it || "That has been answered" in it },
+            )
+        } finally {
+            holdReply.countDown()
+            collecting.cancel()
+        }
     }
 }

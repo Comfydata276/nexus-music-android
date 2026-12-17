@@ -446,6 +446,14 @@ class Graph(
             // P80 closing round (C3): a delete's end is said to that person even if the account
             // changes (signed out) before it is painted.
             sayListening = { words -> toasts.show(words, acrossAccounts = true) },
+            // Held-history results belong only to the account that answered: never shown on the
+            // sign-in screen or another account, and dropped immediately on sign-out or switch.
+            sayHeld = { words, person ->
+                val key = (session.state.value as? SessionState.SignedIn)
+                    ?.takeIf { person != null && it.person == person && !signingOut() }
+                    ?.account?.key
+                if (key != null) toasts.showForAccount(words, key)
+            },
             noteLocal = { line -> diagnostics.note(line) },
             peerPauseChanged = { updates?.peerPauseChanged() },
             awake = android.os.SystemClock::uptimeMillis,

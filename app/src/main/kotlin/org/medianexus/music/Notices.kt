@@ -73,6 +73,18 @@ class Toasts(
 
     fun show(text: String, acrossAccounts: Boolean = false) = offer(Toast(text, acrossAccounts = acrossAccounts))
 
+    /** Shown only while [expectedAccount] is the account signed in; dropped if signed out or
+     *  another account is signed in, and retired on sign-out or account change. */
+    fun showForAccount(text: String, expectedAccount: String?) = synchronized(lock) {
+        clearFormerAccount()
+        val now = account()
+        if (now == null || expectedAccount == null || now != expectedAccount) return
+        pending.addLast(Pending(Toast(text, acrossAccounts = false)))
+        onNotice()
+        arrivals.tryEmit(text)
+        present()
+    }
+
     /** Retire just this request's progress, even if the phone was locked before it was shown. */
     internal fun whileAsking(text: String): () -> Unit {
         val toast = Toast(text)

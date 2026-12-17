@@ -73,4 +73,39 @@ class ToastsTest {
         assertEquals(1, seen)
         assertEquals(1, actions)
     }
+
+    @Test
+    fun accountScopedToastShowsOnlyForItsOwnerAndDropsAtSignOutOrSwitch() {
+        var account: String? = "wren"
+        val toasts = Toasts(account = { account })
+        val activity = Any()
+        toasts.open(activity, modal = false)
+
+        // Dropped when signed out or targeting another account.
+        toasts.showForAccount("Wrong owner", "other")
+        assertNull(toasts.presentation.value)
+
+        // Shown for its own account, and retired immediately on sign-out.
+        toasts.showForAccount("Your listening history was deleted again.", "wren")
+        assertEquals("Your listening history was deleted again.", toasts.presentation.value?.toast?.text)
+        account = null
+        toasts.accountChanged()
+        assertNull(toasts.presentation.value)
+
+        // Dropped if offered while signed out.
+        toasts.showForAccount("Your listening history was kept.", "wren")
+        assertNull(toasts.presentation.value)
+
+        // Queued behind an across-accounts message: dropped on account switch while the first stays.
+        account = "wren"
+        toasts.accountChanged()
+        toasts.show("The listening history of the account you signed out of was deleted.", acrossAccounts = true)
+        toasts.showForAccount("That has been answered. Your listening is being added to your history again.", "wren")
+        account = "other"
+        toasts.accountChanged()
+        val head = checkNotNull(toasts.presentation.value)
+        assertEquals("The listening history of the account you signed out of was deleted.", head.toast.text)
+        assertTrue(toasts.finish(head))
+        assertNull(toasts.presentation.value)
+    }
 }

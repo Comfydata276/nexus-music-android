@@ -85,6 +85,8 @@ class Nexus internal constructor(
     clearRecentlyPlayed: suspend (AppScope) -> Unit = {},
     /** Words of a delete's end with no sheet there to show them (a toast). */
     private val sayListening: (String) -> Unit = {},
+    /** Words of a held-history question's end, scoped to the originating Nexus person. */
+    private val sayHeld: (String, String?) -> Unit = { _, _ -> },
     private val statsSignedIn: (AppScope) -> Unit = {},
     /** One-host mode's line (design D2 5.6): the app's switch, as the link carries it. */
     private val oneHostLine: Boolean = phoneLink?.oneHost == true,
@@ -1330,8 +1332,10 @@ class Nexus internal constructor(
                 "hand" -> (value as? JsonObject)?.let { hand(it, batch.atStart) }
                 "recap_status" -> showRecapStatus(value as? JsonObject)
                 "held_status" -> showHeld(value as? JsonObject)
-                // (How the question ended, core's words: said once, as a passing message.)
-                "held_said" -> (value as? JsonPrimitive)?.contentOrNull?.let(sayListening)
+                // (How the question ended, core's words: said once, as a passing message for this person.)
+                "held_said" -> (value as? JsonPrimitive)?.contentOrNull?.let { words ->
+                    sayHeld(words, liveApp?.scope?.person ?: featureSession.value?.scope?.person)
+                }
                 "recap_journal" -> (value as? JsonObject)?.let { change ->
                     if ("taken" in change) listening.eventsSent()
                     val waited = Awaiting(batch.copy(items = does.subList(index + 1, does.size)), thing)
