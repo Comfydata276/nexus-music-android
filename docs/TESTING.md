@@ -89,6 +89,11 @@ scripts/gate --wait <commit>                       # come back to a gate (after 
 
 ### Reading the gate verdict
 
+Only `verdict=` decides the gate, and `step.*` describes the ordinary tests alone.
+Admission retires the earlier PASS for that commit, mode and switch selection, so avoid starting another gate on the release tip just before `release-beta`.
+A blocking JVM event fails its switch position, including on a run of a class alone.
+Incomplete evidence fails every recorded position.
+
 The first line of `scripts/gate` or `scripts/gate --wait` is the final verdict.
 A positive `uncaught.count` fails the gate even if the test runner reports success.
 Missing or incomplete observations also block a pass. The ordinary result stays

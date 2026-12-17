@@ -155,6 +155,112 @@ class GateWarnings(unittest.TestCase):
         self.assertIn("uncaught.policy=" + ("fail" if warn == "0" else "warn"), sibling)
         return sibling
 
+    def full(self, positions="off+on"):
+        self.run_dir = self.home / "full"
+        self.run_dir.mkdir()
+        (self.run_dir / "commit").write_text("a" * 40)
+        (self.run_dir / "meta").write_text(f"mode=full\npositions={positions}\n")
+        self.receipt = self.receipts / ("a" * 40 + f".{positions}.full")
+        self.step("pin-check")
+        self.step("native", log="test result: ok. 1 passed; 0 failed; 0 ignored\n")
+        for pos in positions.split("+"):
+            self.step(f"jvm-{pos}")
+            self.xml(f"jvm-{pos}")
+            self.step(f"lint-debug-{pos}")
+        if "off" in positions:
+            (self.run_dir / "jvm-off/TEST-host.xml").write_text(
+                '<testsuite><testcase classname="HostScreensTest" name="theSwitchIsOffByDefault"/></testsuite>')
+
+    def positions(self):
+        return [line for line in self.receipt.read_text().splitlines() if line.startswith("position.")]
+
+    def test_only_positions_with_blocking_events_fail_and_steps_stay_ordinary(self):
+        self.full()
+        self.final(status=0)
+        clean = self.receipt.read_text().splitlines()
+        self.xml("jvm-on", err=HEADER)
+        self.final()
+        lines = self.receipt.read_text().splitlines()
+        self.assertEqual(self.positions(), ["position.off=PASS", "position.on=FAIL"])
+        self.assertEqual([s for s in clean if s.startswith("step.")], [s for s in lines if s.startswith("step.")])
+        self.xml("jvm-off", err=HEAP)
+        self.final()
+        self.assertEqual(self.positions(), ["position.off=FAIL", "position.on=FAIL"])
+        self.final(warn="1", status=0)
+        self.assertEqual(self.positions(), ["position.off=PASS", "position.on=PASS"])
+
+    def test_position_includes_an_event_in_an_alone_attempt_beyond_the_group_cap(self):
+        self.full()
+        self.xml("jvm-off", err="".join(f'Exception in thread "w{i}" java.lang.Error: failed\n'
+                                       for i in range(65)))
+        attempt = "jvm-on.alone.NeverWaitsTest"
+        self.step(attempt)
+        self.xml(attempt, err=HEADER)
+        self.assertIn("uncaught.omitted=2", self.final())
+        self.assertEqual(self.positions(), ["position.off=FAIL", "position.on=FAIL"])
+
+    def test_an_ordinary_failure_in_the_other_position_is_preserved(self):
+        self.full()
+        steps = self.run_dir / "steps.tsv"
+        steps.write_text(steps.read_text().replace("jvm-off\t0", "jvm-off\t1"))
+        self.xml("jvm-off", failure=True)
+        self.xml("jvm-on", err=HEADER)
+        self.final()
+        self.assertEqual(self.positions(), ["position.off=FAIL", "position.on=FAIL"])
+        self.final(warn="1")
+        self.assertEqual(self.positions(), ["position.off=FAIL", "position.on=PASS"])
+
+    def test_incomplete_evidence_fails_every_position_even_with_override(self):
+        self.full()
+        (self.run_dir / "jvm-on.log").unlink()
+        for warn in ("0", "1"):
+            self.assertIn("uncaught.incomplete=missing", self.final(warn))
+            self.assertEqual(self.positions(), ["position.off=FAIL", "position.on=FAIL"])
+
+    def test_a_single_switch_and_a_round_gain_no_position_keys(self):
+        self.xml("jvm-on", err=HEADER)
+        self.final()
+        self.assertEqual(self.positions(), [])
+        self.full("off")
+        self.xml("jvm-off", err=HEADER)
+        self.final()
+        self.assertEqual(self.positions(), ["position.off=FAIL"])
+
+    def test_no_verdict_after_admission_does_not_restore_a_previous_pass(self):
+        self.full()
+        self.final(status=0)
+        prior = self.receipt.read_bytes()
+        # Run the shell's two inner stages offline. The first step records
+        # retirement and stops before any native or Gradle command can run.
+        run = self.home / "second"
+        run.mkdir()
+        (run / "commit").write_text("a" * 40)
+        (run / "asked").write_text(str(int(time.time())))
+        tree = self.home / "fixture"
+        (tree / "native").mkdir(parents=True)
+        shutil.copy2(SCRIPT.with_name("gate"), self.bin / "gate")
+        (self.bin / "gate_finalize.py").write_text("raise SystemExit(3)\n")
+        scripts = {
+            self.bin / "turn": 'exec "$@"',
+            self.bin / "git": 'case "$1" in rev-parse) cat "$NEXUS_GATE_RUN/commit";; status) :;; *) exit 1;; esac',
+            tree / "native/pin-check": '''if [ ! -e "$PRIOR" ]; then
+    cp "$NEXUS_GATE_RUN/previous.receipt" "$HOME/retired"
+fi
+exit 1''',
+        }
+        for path, body in scripts.items():
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+        env = dict(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin", PRIOR=str(self.receipt),
+                   NEXUS_GATE_DIR=str(self.home), NEXUS_GATE_ROOT=str(tree), NEXUS_GATE_RUN=str(run),
+                   NEXUS_BUILD_TURN=str(self.bin / "turn"), NEXUS_GATE_STAGE="detached",
+                   NEXUS_SLICE="fixture", GATE_MODE="full", GATE_POSITIONS="off+on", GATE_CLASSES="")
+        result = subprocess.run(["bash", self.bin / "gate"], env=env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertTrue((run / "verdict.txt").read_text().startswith("GATE NO VERDICT"))
+        self.assertEqual((self.home / "retired").read_bytes(), prior)
+        self.assertFalse(self.receipt.exists())
+
     def test_policy_decides_every_event_and_binds_the_final_bytes(self):
         self.assertIn("uncaught.count=0", self.final(status=0))
         self.xml("jvm-on", err=HEADER)

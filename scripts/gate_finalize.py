@@ -82,6 +82,12 @@ def finalize(run, receipt, stage, policy, code, output):
         block = events is None or policy == "fail"
         output += ("  FAILED  " if block else "  WARNING (override)  ") + reason + "\n"
         if block:
+            # Each position describes its JVM suite, including .alone attempts.
+            # Use the full index. Incomplete evidence clears every existing PASS.
+            steps = {row.partition("\t")[0].partition(".")[0] for row in events or ()}
+            for pos in ("off", "on"):
+                if events is None or f"jvm-{pos}" in steps:
+                    body = body.replace(f"\nposition.{pos}=PASS\n", f"\nposition.{pos}=FAIL\n")
             with (run / "failed.txt").open("a") as failed:
                 print(reason, file=failed)
                 for event in events or ():
