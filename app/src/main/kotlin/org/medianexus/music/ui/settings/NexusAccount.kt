@@ -115,14 +115,6 @@ internal fun NexusAccount(graph: Graph) {
         val line = org.medianexus.music.ui.link.LocalHostLink.current?.settingsLine?.collectAsStateWithLifecycle()?.value
         org.medianexus.music.ui.link.HostSettingsLine(line.orEmpty())
     }
-    if (graph.phoneLink != null && liveSupported) {
-        val volume = stringResource(R.string.link_volume_permission)
-        SettingRow(volume, stringResource(R.string.link_volume_permission_detail)) {
-            Toggle(settings.linkVolume, { on -> graph.settings.update { it.copy(linkVolume = on) } }, volume)
-        }
-    }
-
-    HistorySetting(graph)
     DeviceNameSetting(graph, shown.devices.rows.firstOrNull { it.thisOne }?.name)
 
     // ---- Your devices -------------------------------------------------------------------
@@ -164,6 +156,14 @@ internal fun NexusAccount(graph: Graph) {
     // ---- Change password ----------------------------------------------------------------
     SettingHeading(stringResource(R.string.change_password))
     ChangePassword(graph, shown.password)
+
+    HistorySetting(graph)
+    if (graph.phoneLink != null && liveSupported) {
+        val volume = stringResource(R.string.link_volume_permission)
+        SettingRow(volume, stringResource(R.string.link_volume_permission_detail)) {
+            Toggle(settings.linkVolume, { on -> graph.settings.update { it.copy(linkVolume = on) } }, volume)
+        }
+    }
     confirmation.Host()
 }
 

@@ -165,6 +165,9 @@ private fun Sound(graph: Graph) {
     MobileDataQualityRow(settings.mobileBitrate) { bitrate ->
         graph.settings.update { it.copy(mobileBitrate = bitrate) }
     }
+    DownloadQualityRow(settings.downloadQuality) { quality ->
+        graph.settings.update { it.copy(downloadQuality = quality) }
+    }
     VolumeAndTone(graph)
 }
 
@@ -260,9 +263,6 @@ private fun Storage(graph: Graph) {
     }
 
     SettingHeading(stringResource(R.string.downloads))
-    DownloadQualityRow(settings.downloadQuality) { quality ->
-        graph.settings.update { it.copy(downloadQuality = quality) }
-    }
     val wifiTitle = stringResource(R.string.wifi_only)
     SettingRow(wifiTitle, stringResource(R.string.wifi_only_detail)) {
         Toggle(settings.downloadWifiOnly, { on -> graph.settings.update { it.copy(downloadWifiOnly = on) } }, wifiTitle)
@@ -358,13 +358,13 @@ private fun About(graph: Graph, onDiagnostics: () -> Unit, onLicences: () -> Uni
     val title = stringResource(R.string.diagnostics_send)
     val what = stringResource(R.string.diagnostics_send_detail)
     val detail = listOfNotNull(what, state.status).joinToString("\n")
+    RecordingSetting(graph)
     SettingRow(title, detail) {
         Toggle(state.switchedOn, diagnostics::choose, title)
     }
     SettingRow(stringResource(R.string.diagnostics), "", stacked = true) {
         TextButton(stringResource(R.string.diagnostics_what_sent), onClick = onDiagnostics)
     }
-    RecordingSetting(graph)
     SettingRow(stringResource(R.string.licences), stringResource(R.string.licences_detail), stacked = true) {
         TextButton(stringResource(R.string.show_licences), onClick = onLicences)
     }
