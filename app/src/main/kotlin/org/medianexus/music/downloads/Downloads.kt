@@ -978,8 +978,11 @@ class Downloads(
         if (!closing) cancel(captured ?: pendingIds(), told)
     }
 
-    /** A tap carries the failures seen when asked. Reconnect rechecks for work in its turn. */
-    suspend fun retryFailed(onlyNetwork: Boolean = false, quietly: Boolean = false): Asked? {
+    /** A tap carries the failures seen when asked. Reconnect rechecks for work in its turn.
+     *  `onlyNetwork` is the app trying again by itself (the start, the server back, the sign-in
+     *  renewed): quietly, a song already listed as failed that fails again keeps its row, its
+     *  words and Retry, and is not said again (whichever of those comes first at a cold start). */
+    suspend fun retryFailed(onlyNetwork: Boolean = false): Asked? {
         requireOpen()
         if (!onlyNetwork) {
             val snapshot = catalogue.state.value
@@ -995,7 +998,7 @@ class Downloads(
             // Reconnect retries only the failures that survived the removal.
             onDisk {}
             val songs = catalogue.state.value.failed.values.filter { it.network }.map { it.song }
-            if (songs.isEmpty()) null else ask(songs, null, own = false, quietly = quietly)
+            if (songs.isEmpty()) null else ask(songs, null, own = false, quietly = true)
         }
     }
 
@@ -1843,7 +1846,7 @@ class Downloads(
                     reach.first { !it.offline }
                     // (Quietly: a song still broken at the server fails again with its row,
                     // its words and Retry, and no toast at every start.)
-                    if (!closing) retryFailed(onlyNetwork = true, quietly = true)
+                    if (!closing) retryFailed(onlyNetwork = true)
                 }
             }
         }

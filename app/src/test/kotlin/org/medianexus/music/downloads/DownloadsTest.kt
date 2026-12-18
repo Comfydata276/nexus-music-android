@@ -3873,6 +3873,24 @@ class DownloadsTest {
     }
 
     @Test
+    fun aSongTheAppTriesAgainByItselfAndThatFailsAgainIsNotToldAgain() {
+        // Asked for, failed six times while the server answered, and said (the person's batch).
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") busy() else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("failed") { triesAt("s1").size == 6 && engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertEquals(1, engine.state.value.batchFailed)
+        // Tried again by the app itself, as when the server comes back or the music sign-in is
+        // renewed (at a cold start, either may come before the start-up's own retry), and still
+        // broken: listed again with its words and Retry, and nothing new for the toast to say.
+        run { engine.retryFailed(onlyNetwork = true) }
+        until("failed again") { triesAt("s1").size == 12 && engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertEquals("The server couldn't send it (HTTP 503).", engine.state.value.failed.single().reason)
+        assertEquals(0, engine.state.value.batchFailed)
+        assertEquals(0, engine.state.value.batchDone)
+    }
+
+    @Test
     fun aCutOffFileIsNeverListedAndIsCarriedOnFromOnceTheSongComes() {
         val engine = pacedEngine()
         answerFor = { id, from -> if (id == "s1") cutAt("s1", from, 50_000) else null }
