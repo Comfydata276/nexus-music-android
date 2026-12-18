@@ -176,6 +176,31 @@ class DownloadsTest {
     }
 
     @Volatile private var twoGates: TwoGates? = null
+
+    /** PD-P2: how the server answers a request for a song's bytes, if not as usual (null: as
+     *  usual), given the song and the byte it is asked from. */
+    @Volatile private var answerFor: ((String, Int) -> MockResponse?)? = null
+
+    /** PD-P2: the server (or the way to it) answers no "are you there?". */
+    @Volatile private var pingsUnanswered = false
+
+    /** PD-P2: the stand-in clock a song's tries are paced by: a wait is never slept through,
+     *  the clock is moved on by it. */
+    private class StandInPacing : Downloads.Pacing {
+        @Volatile var clock = 0L
+        val waits: MutableList<Long> = Collections.synchronizedList(mutableListOf())
+        override fun now(): Long = clock
+        @Synchronized override fun wait(millis: Long, called: CountDownLatch): Boolean {
+            waits += millis
+            clock += millis
+            return called.count == 0L
+        }
+    }
+
+    private val paced = StandInPacing()
+
+    /** PD-P2: each request for a song's bytes, and when by the stand-in clock. */
+    private val streamed: MutableList<Pair<String, Long>> = Collections.synchronizedList(mutableListOf())
     @Volatile private var missing = setOf<String>()
     @Volatile private var heldCover: Gate? = null
     @Volatile private var heldPing: Gate? = null
@@ -194,6 +219,7 @@ class DownloadsTest {
                 // "Are you there?", asked by whichever way the downloads will go out.
                 if (request.url.encodedPath.endsWith("/ping") || request.url.encodedPath.endsWith("/ping.view")) {
                     pings += request.headers["X-Via"]
+                    if (pingsUnanswered) return MockResponse.Builder().code(502).setHeader("Content-Type", "text/html").body("<html>502 Bad Gateway</html>").build()
                     val bytes = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.58.0"}}""".encodeToByteArray()
                     val answer = MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
                     return (heldPing?.let { answer.body(it.body(bytes)) } ?: answer.body(Buffer().write(bytes))).build()
@@ -214,6 +240,8 @@ class DownloadsTest {
                 val bytes = files[id]
                 if (bytes == null || id in missing) return MockResponse.Builder().code(404).setHeader("Content-Type", "application/json").body("{}").build()
                 val from = request.headers["Range"]?.removePrefix("bytes=")?.substringBefore('-')?.toIntOrNull() ?: 0
+                if (request.url.encodedPath.contains("stream")) streamed += id to paced.clock
+                answerFor?.invoke(id, from)?.let { return it }
                 val builder = MockResponse.Builder().setHeader("Content-Type", "audio/flac").setHeader("Accept-Ranges", "bytes").setHeader("Last-Modified", "Mon, 23 Nov 2026 07:57:08 GMT").setHeader("Date", GatedServer.now())
                 val gate = if (from == 0) ahead.remove(id) else null
                 if (gate != null) return builder.code(200).body(gate.body(bytes)).build()
@@ -332,10 +360,11 @@ class DownloadsTest {
         removeSelectedLyrics: (Set<String>) -> Boolean = { true },
         storageIo: CoroutineDispatcher = Dispatchers.IO,
         provider: DatabaseProvider = database,
+        http: OkHttpClient = OkHttpClient(),
     ): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
         val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") }, pinned = pinned)
-        return Downloads(context, catalogue, api, OkHttpClient(), provider, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
+        return Downloads(context, catalogue, api, http, provider, "acct", settings, reach, covers, { busy, wifi -> kept += busy to wifi }, scope, spare = { spare },
             // The songs here are not audio (what is and isn't a song is WholeDownloadTest's).
             check = check, disk = disk, network = network, note = { engineNotes += it }, unmeteredRoutes = routes,
             removeLyricsExcept = removeLyricsExcept, removeSelectedLyrics = removeSelectedLyrics, storageIo = storageIo)
@@ -3615,6 +3644,221 @@ class DownloadsTest {
         org.junit.Assert.assertSame(first.collections, later.collections)
         hold.openSecond.countDown()
         engine.cancelAll()
+    }
+
+    // ---- PD-P2: a song that keeps failing is tried at a pace, and has an end; the server
+    // ---- out of reach ends nothing. (Waits are on the stand-in clock: none is slept through.)
+
+    private fun pacedEngine(): Downloads = downloads().also { engine ->
+        engine.pacingForTests = paced
+        until("ready") { engine.state.value.settled }
+    }
+
+    /** Every "Why isn't it moving?" the engine has shown, as it changes. */
+    private fun heldSeen(engine: Downloads): List<Held> {
+        val seen = Collections.synchronizedList(mutableListOf<Held>())
+        scope.launch { engine.state.collect { seen += it.held } }
+        return seen
+    }
+
+    /** The connection dropped before anything of the answer is sent. */
+    private fun droppedAtOnce(): MockResponse = MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseSocket()).build()
+
+    /** The server answers with an error page of its own. */
+    private fun busy(): MockResponse = MockResponse.Builder().code(503).setHeader("Content-Type", "text/html").body("<html>busy</html>").build()
+
+    /** The song's answer, from `from`, with its connection dropped once `at` bytes of the
+     *  song are on their way (nothing more, if it is asked from there or beyond). */
+    private fun cutAt(id: String, from: Int, at: Int): MockResponse {
+        val bytes = files.getValue(id)
+        val builder = MockResponse.Builder().setHeader("Content-Type", "audio/flac").setHeader("Accept-Ranges", "bytes")
+            .setHeader("Last-Modified", "Mon, 23 Nov 2026 07:57:08 GMT").setHeader("Date", GatedServer.now())
+        if (from > 0) builder.code(206).setHeader("Content-Range", "bytes $from-${bytes.size - 1}/${bytes.size}") else builder.code(200)
+        // What is sent is cut short of the length the answer states, and the connection is
+        // shut once it has gone.
+        return builder.body(Buffer().write(bytes, from, maxOf(0, at - from)))
+            .setHeader("Content-Length", (bytes.size - from).toString())
+            .onResponseEnd(mockwebserver3.SocketEffect.ShutdownConnection)
+            .build()
+    }
+
+    /** When each request for `id`'s bytes came, by the stand-in clock. */
+    private fun triesAt(id: String): List<Long> = synchronized(streamed) { streamed.filter { it.first == id }.map { it.second } }
+
+    /** s1 answered by `answer` every time, s2 as usual: s1 is tried six times, paced, and
+     *  listed as failed with Retry; s2 comes; nothing was held for the server. */
+    private fun endsAfterSixPaced(requests: IntRange = 6..6, answer: (Int) -> MockResponse): Failed {
+        val engine = pacedEngine()
+        val held = heldSeen(engine)
+        answerFor = { id, from -> if (id == "s1") answer(from) else null }
+        run { engine.download(listOf(song("s1"), song("s2"))) }
+        until("s1 listed as failed") { engine.state.value.failed.any { it.song.id == "s1" } && !engine.state.value.busy }
+        assertTrue("the other song carries on", catalogue.has("s2"))
+        // The pace table: six tries; the second at once, then waits of 2, 6, 20 and 40 s.
+        assertTrue("${triesAt("s1").size} requests", triesAt("s1").size in requests)
+        assertEquals(listOf(2_000L, 6_000L, 20_000L, 40_000L), paced.waits.toList())
+        val at = triesAt("s1")
+        // (Where OkHttp asks again by itself, a try can be two requests.)
+        if (requests.first == requests.last) for (t in at) assertTrue("at most five tries in a minute: $at", at.count { it >= t && it < t + 60_000 } <= 5)
+        // The server was asked after each failure, and answered each time.
+        assertEquals(6, pings.size)
+        // Never "Can't reach server": the server answered throughout.
+        assertFalse("held for the server: $held", Held.SERVER in held)
+        val failed = engine.state.value.failed.single()
+        assertEquals("s1", failed.song.id)
+        assertEquals(SongState.Failed(failed.reason), engine.state.value.stateOf("s1"))
+        assertFalse("Can't reach the server.", failed.reason == SongFetch.CANT_REACH)
+        assertTrue("a failure on the network, tried again when the server comes back and at the next start", catalogue.state.value.failed.getValue("s1").network)
+        assertFalse(catalogue.has("s1"))
+        assertTrue(engineNotes.any { "failed 6 times in a row while the server answered" in it })
+        return failed
+    }
+
+    @Test
+    fun aSongWhoseConnectionIsDroppedAtOnceIsPacedAndEndsAfterSixWhileTheServerAnswers() {
+        // (OkHttp asks once more by itself when a connection is shut before any answer.)
+        val failed = endsAfterSixPaced(6..12) { droppedAtOnce() }
+        assertTrue(failed.reason, failed.reason != SongFetch.CANT_REACH && "reach" !in failed.reason)
+    }
+
+    @Test
+    fun aSongWhoseConnectionIsDroppedPartWayIsPacedAndEndsAfterSixWhileTheServerAnswers() {
+        val failed = endsAfterSixPaced { from -> cutAt("s1", from, 50_000) }
+        assertTrue(failed.reason, failed.reason != SongFetch.CANT_REACH && "reach" !in failed.reason)
+        // What had arrived was carried on from, every time after the first.
+        assertEquals(listOf<Int?>(null, 50_000, 50_000, 50_000, 50_000, 50_000), synchronized(asked) { asked.filter { it.url.encodedPath.contains("stream") && it.url.queryParameter("id") == "s1" }.map { it.headers["Range"]?.removePrefix("bytes=")?.substringBefore('-')?.toInt() } })
+    }
+
+    @Test
+    fun aSongTheServerAnswersWithAnErrorIsPacedAndEndsAfterSix() {
+        val failed = endsAfterSixPaced { busy() }
+        assertEquals("The server couldn't send it (HTTP 503).", failed.reason)
+    }
+
+    @Test
+    fun aSilentConnectionIsPacedAndEndsAfterSixWhileTheServerAnswers() {
+        // The read limit is the app's own (30 s); a short one here, as the stand-in clock
+        // can't shorten a socket's.
+        val engine = downloads(http = OkHttpClient.Builder().readTimeout(200, TimeUnit.MILLISECONDS).build())
+        engine.pacingForTests = paced
+        until("ready") { engine.state.value.settled }
+        answerFor = { id, _ -> if (id == "s1") MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.Stall).build() else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("s1 listed as failed") { engine.state.value.failed.any { it.song.id == "s1" } && !engine.state.value.busy }
+        assertEquals(6, triesAt("s1").size)
+        assertEquals(listOf(2_000L, 6_000L, 20_000L, 40_000L), paced.waits.toList())
+        assertEquals("The server took too long to answer.", engine.state.value.failed.single().reason)
+    }
+
+    @Test
+    fun failuresWhileTheServerDoesNotAnswerNeverEndIt() {
+        val engine = pacedEngine()
+        // The server is down: its proxy answers everything with an error page.
+        pingsUnanswered = true
+        answerFor = { id, _ -> if (id == "s1") MockResponse.Builder().code(502).setHeader("Content-Type", "text/html").body("<html>502</html>").build() else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("ten tries") { triesAt("s1").size >= 10 }
+        // Not failed: it waits for the server, paced (never quicker than a minute apart, now).
+        assertTrue(engine.state.value.failed.isEmpty())
+        assertTrue(engine.state.value.busy)
+        val waits = paced.waits.toList()
+        assertEquals(listOf(2_000L, 6_000L, 20_000L, 40_000L, 60_000L, 60_000L, 60_000L, 60_000L), waits.take(9))
+        // The server is back: the song comes by itself.
+        pingsUnanswered = false
+        answerFor = null
+        until("downloaded") { catalogue.has("s1") && !engine.state.value.busy }
+        assertArrayEquals(files["s1"], catalogue.fileOf("s1")!!.readBytes())
+        assertTrue(engine.state.value.failed.isEmpty())
+    }
+
+    @Test
+    fun anOutageInTheMiddleCountsForNothing() {
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") busy() else null }
+        run { engine.download(listOf(song("s1"))) }
+        // Three failures while the server answers...
+        until("three tries") { triesAt("s1").size >= 3 }
+        // ...then it is down for a while (any number of failures: none counts)...
+        pingsUnanswered = true
+        val before = triesAt("s1").size
+        until("eight more") { triesAt("s1").size >= before + 8 }
+        assertTrue(engine.state.value.failed.isEmpty())
+        // ...then back, and still failing the song: it ends after six in a row that the
+        // server answered, not before.
+        pingsUnanswered = false
+        until("failed") { engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertTrue("${triesAt("s1").size} tries", triesAt("s1").size >= before + 8 + 3)
+    }
+
+    @Test
+    fun aBlipMendsOnTheFirstSpacedTry() {
+        // (In the released app's time: NeverWaitsTest holds that, on the real clock.)
+        val engine = pacedEngine()
+        val once = java.util.concurrent.atomic.AtomicBoolean(true)
+        answerFor = { id, from -> if (id == "s1" && once.getAndSet(false)) cutAt("s1", from, 50_000) else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("downloaded") { catalogue.has("s1") && !engine.state.value.busy }
+        assertEquals(2, triesAt("s1").size)
+        assertEquals("the next try goes at once", emptyList<Long>(), paced.waits.toList())
+        assertArrayEquals(files["s1"], catalogue.fileOf("s1")!!.readBytes())
+        assertTrue(engine.state.value.failed.isEmpty())
+    }
+
+    @Test
+    fun retryAfterTheEndFetchesItAtOnce() {
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") busy() else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("failed") { engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        val waited = paced.waits.size
+        // The song is made good at the server, and Retry pressed: it comes, at once.
+        answerFor = null
+        run { engine.retryFailed() }
+        until("downloaded") { catalogue.has("s1") && !engine.state.value.busy }
+        assertEquals(7, triesAt("s1").size)
+        assertEquals("no wait before the retried try", waited, paced.waits.size)
+        assertTrue(engine.state.value.failed.isEmpty())
+        assertArrayEquals(files["s1"], catalogue.fileOf("s1")!!.readBytes())
+    }
+
+    @Test
+    fun aSongThatEndedIsTriedAgainAtTheNextStart() {
+        val first = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") busy() else null }
+        run { first.download(listOf(song("s1"))) }
+        until("failed") { first.state.value.failed.isNotEmpty() && !first.state.value.busy }
+        first.release()
+        made.remove(first)
+        idle()
+        // The app starts again, the song now good at the server: it comes by itself.
+        answerFor = null
+        val again = pacedEngine()
+        until("downloaded") { catalogue.has("s1") && !again.state.value.busy }
+        assertTrue(again.state.value.failed.isEmpty())
+        assertEquals(7, triesAt("s1").size)
+    }
+
+    @Test
+    fun aCutOffFileIsNeverListedAndIsCarriedOnFromOnceTheSongComes() {
+        val engine = pacedEngine()
+        answerFor = { id, from -> if (id == "s1") cutAt("s1", from, 50_000) else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("a part on the disk") { triesAt("s1").size >= 2 }
+        // Part-way, failing, and at its end: never listed, never offered to play.
+        assertFalse(catalogue.has("s1"))
+        assertFalse("s1" in engine.state.value.downloaded)
+        until("failed") { engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertFalse(catalogue.has("s1"))
+        assertFalse("s1" in engine.state.value.downloaded)
+        assertNull(catalogue.fileOf("s1"))
+        val part = catalogue.dir.listFiles()!!.single { it.name.endsWith(".part") }
+        assertEquals(50_000L, part.length())
+        // Made good, and Retry: carried on from the part, and whole.
+        answerFor = null
+        run { engine.retryFailed() }
+        until("downloaded") { catalogue.has("s1") && !engine.state.value.busy }
+        assertArrayEquals(files["s1"], catalogue.fileOf("s1")!!.readBytes())
+        assertEquals(50_000, synchronized(asked) { asked.last { it.url.encodedPath.contains("stream") && it.url.queryParameter("id") == "s1" } }.headers["Range"]?.removePrefix("bytes=")?.substringBefore('-')?.toInt())
     }
 
     private companion object {

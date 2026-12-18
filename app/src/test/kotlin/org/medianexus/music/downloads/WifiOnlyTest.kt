@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import okhttp3.Call
 import okhttp3.EventListener
@@ -88,6 +89,9 @@ class WifiOnlyTest {
     /** The library's word on the song (`getSong`) is held before anything of it is sent. */
     private val songWordHeld = CountDownLatch(1)
 
+    /** PD-P2: how the server answers a request for the song's bytes, if not as usual. */
+    @Volatile private var streamAnswer: ((GatedServer.Asked) -> GatedServer.Answer)? = null
+
     /** Requests the engine cancelled, by the path they were for, and on which thread. */
     private val cancelled: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val cancelledOn: MutableList<Pair<String, Thread>> = Collections.synchronizedList(mutableListOf())
@@ -140,6 +144,7 @@ class WifiOnlyTest {
                     GatedServer.song("s1", "flac", bytes.size.toLong(), 10)
                 }
                 // The first request for the song is held with 200 KB sent; later ones are not.
+                "stream" in request.path && streamAnswer != null -> streamAnswer!!(request)
                 "stream" in request.path -> synchronized(this) { songAsked++ }.let { GatedServer.file(request, bytes, MONDAY, hold = if (songAsked == 1) 200_000 to songGate else null) }
                 "getCoverArt" in request.path -> GatedServer.Answer(200, mapOf("Content-Type" to "image/jpeg"), picture, holdAfter = 1_000, gate = coverGate)
                 else -> GatedServer.Answer(404, mapOf("Content-Type" to "application/json"), "{}".toByteArray())
@@ -402,6 +407,41 @@ class WifiOnlyTest {
         coverGate.letThrough()
         until("the cover kept") { File(catalogue.dir, "covers").walkTopDown().any { it.isFile && it.length() > 0 } }
         until("let go") { routes.wanted.last() == false }
+    }
+
+    /**
+     * PD-P2. With Wi-Fi only on, a song whose connection is dropped every time, while the
+     * server answers on the Wi-Fi: it used to hold every download, ask the server there again,
+     * show "Can't reach server", and start the song afresh when the answer came, about 20 times
+     * a second for ever (PD-P1). Now it is paced, never held for, and listed as failed after six.
+     */
+    @Test
+    fun aSongThatKeepsFailingOnTheWifiWhileTheServerAnswersThereEndsAndNothingSaysCantReachServer() {
+        routes.now.value = routes.route("wifi")
+        val engine = engine()
+        val waits = Collections.synchronizedList(mutableListOf<Long>())
+        engine.pacingForTests = object : Downloads.Pacing {
+            @Volatile var clock = 0L
+            override fun now(): Long = clock
+            override fun wait(millis: Long, called: CountDownLatch): Boolean {
+                waits += millis
+                clock += millis
+                return called.count == 0L
+            }
+        }
+        val held = Collections.synchronizedList(mutableListOf<Held>())
+        scope.launch { engine.state.collect { held += it.held } }
+        streamAnswer = { GatedServer.Answer(200, mapOf("Content-Type" to "audio/flac", "Last-Modified" to MONDAY, "Accept-Ranges" to "bytes"), ByteArray(0), saysLength = bytes.size.toLong()) }
+        run { engine.download(listOf(song())) }
+        until("listed as failed") { engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertEquals(List(6) { "wifi" }, via())
+        assertEquals(listOf(2_000L, 6_000L, 20_000L, 40_000L), waits.toList())
+        assertFalse("held for the server: $held", Held.SERVER in held)
+        // Asked whether it is there: once as the Wi-Fi came, and once after each failure, there.
+        val pings = synchronized(server.asked) { server.asked.filter { "ping" in it.path }.map { it.headers["x-via"] } }
+        assertEquals(List(7) { "wifi" }, pings)
+        assertFalse(catalogue.has("s1"))
+        assertEquals(SongFetch.CANT_REACH != engine.state.value.failed.single().reason, true)
     }
 
     private companion object {

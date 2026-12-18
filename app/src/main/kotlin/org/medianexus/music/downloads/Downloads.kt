@@ -1829,6 +1829,19 @@ class Downloads(
                     }
                 }
             }
+            // Songs listed as failed on the network (the server out of reach, or one that
+            // kept failing while it answered: PD-P2) are tried again once at each start, once
+            // the server may be asked (not offline, by hand or for want of it), as when it
+            // comes back. (Those that failed for any other reason wait for Retry.) Nothing new
+            // is kept for it: the list of failures was already there.
+            if (snapshot.failed.values.any { it.network }) {
+                scope.launch(Dispatchers.Main.immediate) {
+                    awaitReady()
+                    startupCleanup?.join()
+                    reach.first { !it.offline }
+                    if (!closing) retryFailed(onlyNetwork = true)
+                }
+            }
         }
 
         override fun onDownloadChanged(downloadManager: DownloadManager, download: Download, finalException: Exception?) {
@@ -2137,6 +2150,10 @@ class Downloads(
     private inner class SongDownloader(private val id: String, private val ask: Ask?) : Downloader {
         /** The attempt under way, and whether Media3 has called this download off. */
         @Volatile private var fetch: SongFetch? = null
+
+        /** The client the last attempt went out on (the server is asked by the same, see
+         *  [answersBy]). */
+        @Volatile private var lastClient: OkHttpClient = http
         private val called = java.util.concurrent.CountDownLatch(1)
         private val cancelled get() = called.count == 0L
 
@@ -2172,6 +2189,7 @@ class Downloads(
             if (bound != null && !answersOn(bound)) throw NotAnswered()
             if (bound != null) noteIfTheJobIsElsewhere(bound)
             val client = bound?.client ?: route
+            lastClient = client
             return SongFetch(
                 client, catalogue, check,
                 // (The one other thing a download may ask of the server, by the same way, and
@@ -2194,16 +2212,25 @@ class Downloads(
             var before: Flawed? = null
             while (true) {
                 var now: SongFetch? = null
+                /** The most of the song this try has had. */
+                var reached = 0L
                 try {
+                    if (cancelled) throw Cancelled()
+                    // Paced (PD-P2): a song whose last try failed waits its turn, here as in a
+                    // task Media3 has started again since. Called off meanwhile: stopped.
+                    val wait = songTries.waitFor(id)
+                    if (wait > 0 && pacing.wait(wait, called)) throw Cancelled()
                     if (cancelled) throw Cancelled()
                     now = attempt()
                     fetch = now
                     if (cancelled) throw Cancelled()
                     val entry = going(now.bound as? org.medianexus.music.net.BoundRoute, now::routeGone) {
                         now.fetch(ask.song, form, api.streamUrl(ask.song.id, form.bitrate), before) { got, total ->
+                            if (got > reached) reached = got
                             progressListener?.onProgress(total, got, if (total > 0) 100f * got / total else C.PERCENTAGE_UNSET.toFloat())
                         }
                     }
+                    songTries.forget(id)
                     // Kept knowing something is wrong with it: the same bytes came twice.
                     if (entry.flaw.isNotEmpty() && before != null) {
                         note("downloads: one came twice the same, with the same flaw (${wordsFor(before.fault)}): the server's own copy has it. It is kept as it is, and marked downloaded")
@@ -2232,26 +2259,45 @@ class Downloads(
                     if (called.await(STOP_WAIT_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS)) throw InterruptedException("Stopped")
                     throw DownloadFailure("Waiting for Wi-Fi.", network = true)
                 } catch (e: DownloadFailure) {
-                    // The server can't be reached: Media3 tries again a few times, and meanwhile
-                    // the server is asked whether it is there at all (which pauses everything if
-                    // it isn't).
+                    // **The try didn't get the song by the network** (dropped, silent, an error
+                    // answer, no way through). Is it the server, or this song? The server is
+                    // asked, by the same way, at once (PD-P2):
+                    // - It answers: it is this song that isn't coming. Nothing is held, and
+                    //   the try counts towards its end ([SongTries]: listed as failed after
+                    //   [ENOUGH_FAILURES] in a row). (It used to hold every download and ask
+                    //   again: "Can't reach server" for a server that was there, and the song
+                    //   started afresh by Media3, its count back at nought, for ever.)
+                    // - It doesn't (or the music sign-in is being renewed): the server or the
+                    //   network has gone. Everything waits for it, as before, and nothing
+                    //   counts.
+                    // Either way the next try is paced, here, by the downloader itself.
                     if (e.network) {
                         val bound = now?.bound as? org.medianexus.music.net.BoundRoute
-                        if (bound != null) {
-                            // Bound to the unmetered network, and it didn't get there. Wi-Fi
-                            // only: no other network is tried. The server is asked again on
-                            // that one before anything more is sent by it (see [lostOn]).
-                            lostOn(bound)
-                        } else if (route !== http) {
-                            // On the network the job was given, and it didn't get there: the
-                            // next try goes by the phone's own route instead (each attempt
-                            // takes the route as it then is).
-                            route = http
-                            note("downloads: the network Android gave the job didn't reach the server; the phone's own route is used")
+                        val answered = e.reason != SongFetch.SIGN_IN_RENEWING && answersBy(lastClient, bound)
+                        if (!answered) {
+                            if (bound != null) {
+                                // Bound to the unmetered network, and it didn't get there. Wi-Fi
+                                // only: no other network is tried. The server is asked again on
+                                // that one before anything more is sent by it (see [lostOn]).
+                                lostOn(bound)
+                            } else if (route !== http) {
+                                // On the network the job was given, and it didn't get there: the
+                                // next try goes by the phone's own route instead (each attempt
+                                // takes the route as it then is).
+                                route = http
+                                note("downloads: the network Android gave the job didn't reach the server; the phone's own route is used")
+                            }
+                            // (The app's own watch on the server is told only of its own route.)
+                            if (bound == null) reachedFailed()
                         }
-                        // (The app's own watch on the server is told only of its own route.)
-                        if (bound == null) reachedFailed()
-                        throw e
+                        if (songTries.failed(id, answered, reached)) {
+                            note("downloads: one failed $ENOUGH_FAILURES times in a row while the server answered; listed as failed")
+                            // In the words of what went wrong; "Can't reach the server" is not
+                            // what happened: the server answered.
+                            val words = if (e.reason == SongFetch.CANT_REACH) (if (reached > 0 || partOf(id)) NOT_SENT_WHOLE else NOT_SENT) else e.reason
+                            throw Final(DownloadFailure(words, network = true))
+                        }
+                        continue
                     }
                     // The file as it is arrived whole, and nothing on this phone decodes
                     // what is in it (an ALAC in an .m4a, say): never marked as a download.
@@ -2273,6 +2319,7 @@ class Downloads(
                         continue
                     }
                     if (e.reason == SongFetch.NO_ROOM) note("downloads: one was stopped: the phone is nearly out of space")
+                    songTries.forget(id)
                     throw Final(e)
                 } catch (e: InterruptedException) {
                     throw e
@@ -2281,6 +2328,7 @@ class Downloads(
                     // Media3 writes a download's final failure to the system log with its
                     // message and causes, and an exception from the network's own code can
                     // name the server.
+                    songTries.forget(id)
                     throw Final(DownloadFailure("It couldn't be downloaded (${e.javaClass.simpleName})."))
                 }
             }
@@ -2294,7 +2342,9 @@ class Downloads(
         override fun remove() {
             // Removed or cancelled: whatever had arrived of it goes. (Not a copy already
             // downloaded: a download is unmarked and deleted only by [drop], which is not
-            // what cancelling the fetch of a fresh copy of one asks for.)
+            // what cancelling the fetch of a fresh copy of one asks for.) Asked for again,
+            // it is tried at once.
+            songTries.forget(id)
             if (id in selectedParts) return // The selected batch scans the folder once.
             val stem = SongFetch.stem(id)
             catalogue.dir.listFiles()?.forEach { if (SongFetch.stemOfPart(it.name) == stem) it.delete() }
@@ -2402,8 +2452,61 @@ class Downloads(
         if (e is org.medianexus.music.net.ApiError.Server && !e.signInRefused) null else throw IOException("The server couldn't be asked", java.net.ConnectException())
     }
 
+    /**
+     * Whether the server answers now, asked (a ping) by the way a try just failed on: `by`,
+     * bound to `bound` if that is set (PD-P2). A sign-in it won't take is still the server
+     * answering, as for [askOn]. Cancelled, as the transfer is, if that way may no longer be
+     * used (no answer, then); called off by Media3, the thread's interruption ends it.
+     */
+    private fun answersBy(by: OkHttpClient, bound: org.medianexus.music.net.BoundRoute?): Boolean = try {
+        kotlinx.coroutines.runBlocking {
+            val asking = coroutineContext[Job]!!
+            going(bound, { asking.cancel() }) { (if (by === http) api else api.over(by)).ping(quiet = true) }
+        }
+        true
+    } catch (e: InterruptedException) {
+        throw e
+    } catch (_: kotlinx.coroutines.CancellationException) {
+        false
+    } catch (e: org.medianexus.music.net.ApiError) {
+        e.signInRefused
+    } catch (_: Exception) {
+        // (Anything else is no answer: nothing counts, and nothing is made final by it.)
+        false
+    }
+
+    /** Whether some of the song is in the folder, waiting to be carried on from. */
+    private fun partOf(id: String): Boolean {
+        val stem = SongFetch.stem(id)
+        return catalogue.dir.listFiles()?.any { it.name.endsWith(".part") && SongFetch.stemOfPart(it.name) == stem && it.length() > 0 } == true
+    }
+
     /** The server hasn't yet answered on the network an attempt would go by. */
     private class NotAnswered : IOException()
+
+    /** The clock a song's tries are paced by, and the wait between them: the real ones, or a
+     *  test's stand-in (see [pacingForTests]). */
+    internal interface Pacing {
+        /** Now, in milliseconds (only differences count). */
+        fun now(): Long
+
+        /** Waits `millis`, or until `called` is let go (Media3 has called the download off):
+         *  true if it was. */
+        fun wait(millis: Long, called: java.util.concurrent.CountDownLatch): Boolean
+    }
+
+    private object RealPacing : Pacing {
+        override fun now(): Long = System.nanoTime() / 1_000_000
+        override fun wait(millis: Long, called: java.util.concurrent.CountDownLatch): Boolean =
+            called.await(millis, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
+    /** A test's own clock for the pace of tries (set before anything is asked for). */
+    @Volatile internal var pacingForTests: Pacing? = null
+    private val pacing: Pacing get() = pacingForTests ?: RealPacing
+
+    /** The tries at each song in this run of the app (PD-P2). */
+    private val songTries = SongTries { pacing.now() }
 
     /** A failure that trying again won't help: passed to Media3 as final. */
     private class Final(cause: DownloadFailure) : RuntimeException(cause.reason, cause)
@@ -2439,7 +2542,9 @@ class Downloads(
         /** Songs fetched at a time. */
         const val AT_ONCE = 2
 
-        /** Tries at a download that keeps failing to reach the server, after the first. Media3
+        /** Media3's own tries, after the first, at what is still passed to it to try again
+         *  (a try whose Wi-Fi went: "Waiting for Wi-Fi."). A song that fails on the network is
+         *  tried again by the downloader itself, paced ([PACE_MILLIS]), not by Media3. Media3
          *  counts afresh whenever more of it has arrived. */
         const val RETRIES = 5
 
@@ -2482,6 +2587,24 @@ class Downloads(
         /** How many times a download that fails its checks is fetched, in all, before it is
          *  listed as failed. */
         const val VERIFY_TRIES = 3
+
+        /** PD-P2: the wait before a song's next try after its 1st, 2nd, ... failure on the
+         *  network in a row (the last, for every one after). The first try again goes at
+         *  once, as the released app's did (Media3's own first retry), so a blip mends at once
+         *  (`NeverWaitsTest` holds a cut-off download to resuming in the released app's time);
+         *  then longer each time. At most five tries at one song in any minute; one a minute
+         *  after the first few. */
+        val PACE_MILLIS = longArrayOf(0L, 2_000L, 6_000L, 20_000L, 40_000L, 60_000L)
+
+        /** PD-P2: a song that has failed this many times in a row **while the server
+         *  answered** is listed as failed, with Retry (see [SongTries]). */
+        const val ENOUGH_FAILURES = 6
+
+        /** The words a song that failed while the server answered is listed with, when the
+         *  failure's own were the server out of reach (which it wasn't): the phone's own,
+         *  as a song whose transfer stops is told (see [SongFetch]). */
+        const val NOT_SENT = "The server didn't send the song."
+        const val NOT_SENT_WHOLE = "The server didn't send the whole song."
 
         /** "340 MB", "12.4 GB" (Windows' `size_label`). */
         fun sizeLabel(bytes: Long): String {
@@ -2547,4 +2670,66 @@ internal object InFlight {
     }
 
     private const val MOST_MILLIS = 30_000L
+}
+
+/**
+ * **The tries at each song that failed on the network, in this run of the app** (PD-P2). Kept
+ * here, in memory, and nowhere else: a song whose task Media3 starts again (the downloads held
+ * and let go, the network changed) is still paced and still counted; at the next start of
+ * the app every song is tried afresh.
+ *
+ * - **Paced**: after each failure the next try waits [Downloads.PACE_MILLIS] (the first goes
+ *   at once, then 2 s, longer each time, up to a minute), whatever the failure was (dropped,
+ *   silent, an error answer).
+ *   Before this, a song whose connection was dropped was asked for about 20 times a second,
+ *   without end (PD-P1).
+ * - **An end**: a song that has failed [Downloads.ENOUGH_FAILURES] times in a row **while the
+ *   server answered** is done with ([failed] says so), and is listed as failed, with Retry.
+ *   A failure while the server didn't answer counts for nothing towards that: the app waits
+ *   for the server, as it always has. (Still paced.)
+ * - **Bytes arriving** begin it all again: a try that brought more of the song than any before
+ *   it was getting somewhere, as Media3's own count has it.
+ */
+internal class SongTries(private val clock: () -> Long) {
+    private class Run(var inARow: Int = 0, var all: Int = 0, var nextAt: Long = 0, var most: Long = 0)
+
+    private val runs = HashMap<String, Run>()
+
+    /** How long the song's next try is to wait from now (0: it may go now). */
+    @Synchronized
+    fun waitFor(id: String): Long = runs[id]?.let { maxOf(0L, it.nextAt - clock()) } ?: 0L
+
+    /**
+     * A try at `id` failed on the network. `answered`: the server answered when asked straight
+     * after; `reached`: the most of the song that try had (bytes). Returns true if that is the
+     * end of it: [Downloads.ENOUGH_FAILURES] in a row while the server answered. (Then the song
+     * is forgotten here, as it is listed as failed, and Retry begins afresh.)
+     */
+    @Synchronized
+    fun failed(id: String, answered: Boolean, reached: Long): Boolean {
+        val run = runs.getOrPut(id) { Run() }
+        if (reached > run.most) {
+            run.most = reached
+            run.inARow = 0
+            run.all = 0
+        }
+        run.all++
+        if (answered) run.inARow++
+        if (run.inARow >= Downloads.ENOUGH_FAILURES) {
+            runs.remove(id)
+            return true
+        }
+        run.nextAt = clock() + Downloads.PACE_MILLIS[minOf(run.all, Downloads.PACE_MILLIS.size) - 1]
+        return false
+    }
+
+    /** The song came, was listed as failed, or is no longer asked for: nothing more to pace. */
+    @Synchronized
+    fun forget(id: String) {
+        runs.remove(id)
+    }
+
+    /** How many tries in a row have failed while the server answered (for tests). */
+    @Synchronized
+    fun inARow(id: String): Int = runs[id]?.inARow ?: 0
 }
