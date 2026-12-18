@@ -7,11 +7,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -89,7 +96,12 @@ internal fun BatchEntry(
         modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 8.dp),
     ) {
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            val sideways = useSidewaysBatchLayout(maxWidth, maxHeight)
+            val density = LocalDensity.current
+            val barsAndCutout = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+            val imeExtraHeight = with(density) {
+                WindowInsets.ime.exclude(barsAndCutout).let { it.getTop(density) + it.getBottom(density) }.toDp()
+            }
+            val sideways = useSidewaysBatchLayout(maxWidth, maxHeight + imeExtraHeight)
             val cardModifier = if (sideways) {
                 // On a wide, short window (e.g. a phone on its side with the keyboard up, where
                 // safe height can be as little as 66 dp): keep outer/inner vertical padding minimal

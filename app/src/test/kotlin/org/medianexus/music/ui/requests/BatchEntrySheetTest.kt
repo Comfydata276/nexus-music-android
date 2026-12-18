@@ -210,10 +210,18 @@ class BatchEntrySheetTest {
         assertEquals(true, box().config.getOrNull(SemanticsProperties.Focused))
         assertEquals("Alpha Beta", typed())
         assertEquals(TextRange(6), box().config.getOrNull(SemanticsProperties.TextSelectionRange))
+        assertTrue(
+            "starts upright (Cancel below field)",
+            button("Cancel").boundsInWindow.top >= box().boundsInWindow.bottom - 1f,
+        )
 
         // Portrait -> landscape (switches upright -> sideways)
         resizeAndTurn(controller, 640, 360)
         assertSame("same dialog window must stay open across turn", dialogBefore, dialog())
+        assertTrue(
+            "turned to sideways layout (Cancel beside field)",
+            button("Cancel").boundsInWindow.left >= box().boundsInWindow.right - 1f,
+        )
         assertEquals("typed text survives turn", "Alpha Beta", typed())
         assertEquals("cursor survives turn", TextRange(6), box().config.getOrNull(SemanticsProperties.TextSelectionRange))
         assertEquals("focus survives portrait -> landscape turn", true, box().config.getOrNull(SemanticsProperties.Focused))
@@ -221,6 +229,10 @@ class BatchEntrySheetTest {
         // Landscape -> portrait (switches sideways -> upright)
         resizeAndTurn(controller, 360, 640)
         assertSame("same dialog window must stay open on return turn", dialogBefore, dialog())
+        assertTrue(
+            "returned to upright layout (Cancel below field)",
+            button("Cancel").boundsInWindow.top >= box().boundsInWindow.bottom - 1f,
+        )
         assertEquals("typed text survives return turn", "Alpha Beta", typed())
         assertEquals("cursor survives return turn", TextRange(6), box().config.getOrNull(SemanticsProperties.TextSelectionRange))
         assertEquals("focus survives landscape -> portrait turn", true, box().config.getOrNull(SemanticsProperties.Focused))
@@ -232,8 +244,16 @@ class BatchEntrySheetTest {
         val controller2 = made.last()
         val dialog2 = dialog()!!
         assertFalse("initially unfocused", box().config.getOrNull(SemanticsProperties.Focused) == true)
+        assertTrue(
+            "unfocused dialog starts upright (Cancel below field)",
+            button("Cancel").boundsInWindow.top >= box().boundsInWindow.bottom - 1f,
+        )
         resizeAndTurn(controller2, 640, 360)
         assertSame(dialog2, dialog())
+        assertTrue(
+            "unfocused dialog turned to sideways (Cancel beside field)",
+            button("Cancel").boundsInWindow.left >= box().boundsInWindow.right - 1f,
+        )
         assertFalse("stays unfocused after turn", box().config.getOrNull(SemanticsProperties.Focused) == true)
     }
 
@@ -265,6 +285,43 @@ class BatchEntrySheetTest {
             made.last().pause().stop().destroy()
             frames()
         }
+    }
+
+    /** Tablet on its side (wide and tall) stays upright when the keyboard brings safe height under 480 dp. */
+    @Test
+    @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
+    fun tabletOnItsSideStaysUprightWhenKeyboardOpens() {
+        RuntimeEnvironment.setFontScale(1.0f)
+        open()
+        val fieldBefore = box().boundsInWindow
+        val cancelBefore = button("Cancel").boundsInWindow
+        assertTrue(
+            "tablet with keyboard down starts upright (Cancel below field: cancel=$cancelBefore, field=$fieldBefore)",
+            cancelBefore.top >= fieldBefore.bottom - 1f,
+        )
+
+        // Keyboard (360 dp) + system bars (24 dp top, 24 dp bottom) push safeDrawing height to 416 dp (< 480 dp),
+        // while height without the keyboard stays 752 dp (>= 480 dp): box must stay upright.
+        keyboard = 360
+        val ime = androidx.core.view.WindowInsetsCompat.Type.ime()
+        val bars = androidx.core.view.WindowInsetsCompat.Type.systemBars()
+        androidx.core.view.ViewCompat.dispatchApplyWindowInsets(
+            up(),
+            androidx.core.view.WindowInsetsCompat.Builder()
+                .setInsets(bars, androidx.core.graphics.Insets.of(0, 24, 0, 24)).setVisible(bars, true)
+                .setInsets(ime, androidx.core.graphics.Insets.of(0, 0, 0, 360)).setVisible(ime, true)
+                .build(),
+        )
+        frames(1_000)
+        composeRoots(up()).forEach { it.measureAndLayoutForTest() }
+
+        val fieldAfter = box().boundsInWindow
+        val cancelAfter = button("Cancel").boundsInWindow
+        assertTrue(
+            "tablet with keyboard up must stay upright (Cancel below field: cancel=$cancelAfter, field=$fieldAfter)",
+            cancelAfter.top >= fieldAfter.bottom - 1f && cancelAfter.left < fieldAfter.right - 1f,
+        )
+        assertTrue("upright card width stays steady (before=${fieldBefore.width}, after=${fieldAfter.width})", kotlin.math.abs(fieldAfter.width - fieldBefore.width) <= 2f)
     }
 
     /** Wide short window (width >= 560 dp, height < 480 dp) uses sideways layout with room for field. */
