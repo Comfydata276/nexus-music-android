@@ -55,10 +55,10 @@ import org.robolectric.annotation.Config
  *
  * Sound: Streaming quality; On mobile data; Download quality; then "Volume and tone".
  * Storage: Offline mode; "Downloads": Download on Wi-Fi only; Downloaded songs; "Kept songs";
- * "Cache". Account: Signed in as (Sign out); Device name; "Your devices"; "Change password";
- * Listening history; (Let other devices change volume). About: the version; Updates; Update
- * channel; (What this server records); Send diagnostics to your Nexus server; Diagnostics;
- * Licences.
+ * "Cache". Account (the lead's ruling of 18 Dec, 23:53: only Device name moves until the owner
+ * answers): Signed in as (Sign out); Device name; (Let other devices change volume); Listening
+ * history; "Your devices"; "Change password". About: the version; Updates; Update channel; (What
+ * this server records); Send diagnostics to your Nexus server; Diagnostics; Licences.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class, qualifiers = "w360dp-h640dp-mdpi")
@@ -212,7 +212,7 @@ class SettingsOrderTest {
     }
 
     @Test
-    fun accountHasDeviceNameUnderWhoIsSignedInAndTheListeningRowsLast() {
+    fun accountHasDeviceNameUnderWhoIsSignedIn() {
         val graph = app.graph
         val nexus = graph.nexus!!
         val who = checkNotNull(nexus.shown.value?.who) { "who is signed in" }
@@ -221,14 +221,16 @@ class SettingsOrderTest {
         val page = settings()
         // "Your devices" is the heading and, before they are asked for, the row that shows them;
         // "Change password" the heading and the row that opens it.
-        val without = listOf(who) + listOf(R.string.device_name, R.string.your_devices, R.string.your_devices,
-            R.string.change_password, R.string.change_password, R.string.nexus_history_title).map(::s)
+        fun order(volume: Boolean) = listOf(who, s(R.string.device_name)) +
+            (if (volume) listOf(s(R.string.link_volume_permission)) else emptyList()) +
+            listOf(R.string.nexus_history_title, R.string.your_devices, R.string.your_devices,
+                R.string.change_password, R.string.change_password).map(::s)
         liveSupported(nexus, false)
-        assertEquals(without, section(page, R.string.account, known))
+        assertEquals(order(volume = false), section(page, R.string.account, known))
         if (graph.phoneLink != null) {
             liveSupported(nexus, true)
             frames()
-            assertEquals(without + s(R.string.link_volume_permission), section(page, R.string.account, known))
+            assertEquals(order(volume = true), section(page, R.string.account, known))
         } else {
             // (A build without the live line never shows it: nothing more to read.)
             assertEquals(false, BuildConfig.NEXUS_LIVE)
