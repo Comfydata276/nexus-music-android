@@ -29,7 +29,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.medianexus.music.Graph
 import org.medianexus.music.R
 import org.medianexus.music.store.PlaybackApp
-import org.medianexus.music.ui.parts.LinkText
+import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.parts.Toggle
 import org.medianexus.music.ui.theme.Theme
@@ -74,7 +74,7 @@ fun ControlAppsPage(graph: Graph, onBack: () -> Unit) {
 }
 
 @Composable
-private fun ControlApp(app: PlaybackApp, onAllow: (Boolean) -> Unit, onForget: () -> Unit) {
+internal fun ControlApp(app: PlaybackApp, onAllow: (Boolean) -> Unit, onForget: () -> Unit) {
     val colors = Theme.colors
     val name = app.label.ifEmpty { app.packageName }
     Column(
@@ -98,8 +98,8 @@ private fun ControlApp(app: PlaybackApp, onAllow: (Boolean) -> Unit, onForget: (
         for (digest in app.certificate.split('+')) {
             BasicText(digest.chunked(2).joinToString(":"), style = Theme.type.caption.copy(color = colors.text, fontFamily = FontFamily.Monospace))
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            LinkText(stringResource(R.string.control_app_forget), onForget)
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp), horizontalArrangement = Arrangement.End) {
+            TextButton(stringResource(R.string.control_app_forget), onClick = onForget, danger = true)
         }
     }
 }
