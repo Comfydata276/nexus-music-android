@@ -289,12 +289,13 @@ fun HostDevicesPane(link: HostLink, signedInAs: String = "", onClose: () -> Unit
         if (host == null) onClose()
         else if (chosen?.let { host.hasMusic(it) } == true) onClose()
     }
-    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row, host.transportDevice) }, signedInAs = signedInAs)
+    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row, host.takeAim) }, signedInAs = signedInAs)
 }
 
-/** The row has the music and nothing is moving: a choice of it is done. */
+/** The row has the music and nothing is moving: a choice of it is done. (The music left here
+ *  with nobody the host is not yet a device's music: PH1.) */
 internal fun HostUi.hasMusic(row: Long): Boolean =
-    moving == null && if (row == HostUi.HERE) shown == HostUi.Shown.HERE else playingOn?.key == row
+    moving == null && if (row == HostUi.HERE) shown == HostUi.Shown.HERE else playingOn?.key == row && shown != HostUi.Shown.NOBODY
 
 /** The list's content: "Playing on", "Play on" and "Not here just now" (design D2 3.1). */
 @Composable
@@ -307,6 +308,10 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
     ) {
         if (signedInAs.isNotEmpty()) item(key = "account") { SignedInAs(signedInAs) }
         val top = host.playingOn ?: thisPhone.takeIf { host.shown == HostUi.Shown.HERE }
+        // PH1: with nobody the host, the row core gives at the top is the music a restarted host
+        // left here. It is not a host: no "Playing on", no tick or accent; a tap starts it there,
+        // as its row under "Play on" did (Windows' Connect the same).
+        val left = host.playingOn?.takeIf { host.shown == HostUi.Shown.NOBODY }
         if (host.reconnecting && top == null) {
             item(key = "held") {
                 BasicText(
@@ -317,6 +322,10 @@ fun HostDevicesList(host: HostUi, onChoose: (Long) -> Unit, modifier: Modifier =
                     },
                     style = Theme.type.heading.copy(color = colors.muted),
                 )
+            }
+        } else if (left != null) {
+            item(key = "left") {
+                HostDeviceRow(left, current = false, moving = host.moving == left.key, dim = false, onChoose = { onChoose(left.key) })
             }
         } else if (top != null) {
             item(key = "h-playing") { GroupHeading(stringResource(R.string.host_playing_on)) }

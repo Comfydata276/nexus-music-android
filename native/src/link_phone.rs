@@ -2502,6 +2502,11 @@ impl Phone {
         waiting: PressWaiting) -> Value {
         let Some(view) = self.device.host_view(now_ms, authorized) else { return Value::Null };
         let mut wire = serde_json::to_value(&view).unwrap_or(Value::Null);
+        // PH1: core's left music is drawn below as "playing_on" and "take_from"; its own key is
+        // not sent, so the view is as it was for everything else.
+        if let Some(fields) = wire.as_object_mut() {
+            fields.remove("left");
+        }
         let rows = std::iter::once(&view.playing_on).flatten().chain(&view.play_on).chain(&view.not_here);
         let handles: Vec<_> = rows.map(|row| {
             let kind = self.place_kinds.as_ref().and_then(|(_, kinds)| kinds.get(&row.peer.device)).copied();
@@ -2522,7 +2527,10 @@ impl Phone {
             .or_else(|| view.host_player.as_ref().filter(|full| !full.stale).map(|full| (
                 full.confirmed_playing,
                 full.player.full.now.as_ref().map_or(("", ""), |song| (song.title.as_str(), song.artist.as_str())),
-            )));
+            )))
+            // PH1: the music a restarted host left here (nobody the host) shows its paused song
+            // as a host's does (Windows' `show_host`).
+            .or_else(|| view.left.as_ref().map(|left| (false, (left.title.as_str(), left.artist.as_str()))));
         let (playing, song) = reported.map_or((false, None), |(playing, song)| (waiting.playing.unwrap_or(playing), Some(song)));
         let press_waiting = view.press_waiting.show_words || waiting.show_words;
         if let Some(row) = wire.get_mut("playing_on").filter(|row| row.is_object()) {
@@ -2561,7 +2569,14 @@ impl Phone {
         }
         // This phone's own row in "Play on": a take is possible from the host shown.
         wire["this_name"] = Here::Phone.this().into();
-        wire["may_take"] = rule.and_then(|rule| rule.may_take_from()).is_some().into();
+        // PH1: from the host shown, or with nobody the host from the device whose music was left
+        // here (core's `may_take_here`, as Windows' "This computer"). Only that left device is
+        // named, as "take_from", for "This phone" to aim at: a host's view is as it was.
+        let take_from = self.device.may_take_here(now_ms, authorized);
+        wire["may_take"] = take_from.is_some().into();
+        if let Some(left) = take_from.filter(|_| rule.and_then(|rule| rule.may_take_from()).is_none()) {
+            wire["take_from"] = left.get().into();
+        }
         let here = matches!(view.shown, nexus_core::link::host::Shown::Here);
         wire["this_about"] = host_row_about(here, view.dim, false, brief.playing, Some((&brief.title, &brief.artist))).into();
         let shown_host = match rule.map(|rule| rule.shown()) {
@@ -2757,6 +2772,21 @@ impl Phone {
             return match self.device.add(songs, *next, nonce, turn) {
                 Some(effects) => effects,
                 None => self.refuse_here(words::NOT_HERE),
+            };
+        }
+        // PH1: with nobody the host, "This phone" takes the music a restarted host left here,
+        // aimed at that device as the sheet showed it (Windows' "This computer"): core's take.
+        if matches!(action, ScreenAction::TakeHere) && matches!(current, Some(Shown::Nobody)) {
+            // A second tap while that take runs does nothing (no host is selected, so the
+            // pending check in take_selection cannot see it).
+            if self.device.take_under_way() {
+                return Vec::new();
+            }
+            let left = self.device.may_take_here(turn.now_ms, turn.authorized);
+            return if aimed_at.is_some() && aimed_at == left {
+                self.take_selection(nonce, turn)
+            } else {
+                self.refuse_here(words::STEERING_VIEW_CHANGED)
             };
         }
         let Some(Shown::There { device, .. }) = current.filter(|_| aimed_at.is_some()) else {

@@ -1,5 +1,6 @@
 package org.medianexus.music.ui.link
 
+import kotlinx.serialization.json.JsonPrimitive
 import org.medianexus.music.ui.link.HostUi.Row
 import org.medianexus.music.ui.link.HostUi.Shown
 import org.medianexus.music.ui.link.HostUi.Trouble
@@ -26,6 +27,11 @@ internal object HostFixtures {
         Shown.NOBODY, nothingPlaying = "Nothing is playing", playsHere = "Music you start plays on this phone.",
         thisPhone = Row(HostUi.HERE, ""), playOn = listOf(laptop.copy(about = "Paused on What Lovers Do", tappable = true), pc.copy(tappable = true)),
         notHere = listOf(tablet),
+    )
+    /** PH1: nobody the host, and the music a restarted host (STUDY-LAPTOP, device 2) left here. */
+    val left = HostUi(
+        Shown.NOBODY, playingOn = laptop.copy(about = "Paused \u00b7 What Lovers Do \u2014 Fable", tappable = true),
+        thisPhone = Row(HostUi.HERE, "", tappable = true), playOn = listOf(pc.copy(tappable = true)), takeFrom = JsonPrimitive(2),
     )
     val alone = HostUi(Shown.NOBODY, nothingPlaying = "Nothing is playing", playsHere = "Music you start plays on this phone.")
     val moving = here.copy(moving = 12)

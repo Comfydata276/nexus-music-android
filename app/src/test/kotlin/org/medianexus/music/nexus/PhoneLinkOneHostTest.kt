@@ -103,6 +103,35 @@ class PhoneLinkOneHostTest {
         assertEquals(PhoneLink.effect("take_offer") { put("press", offer) }, events.last())
     }
 
+    /** PH1: with nobody the host, "This phone" is aimed at the device whose music was left here
+     *  (core's `take_from`), so the take reaches core aimed as a take from a host is. */
+    @Test
+    fun thisPhoneIsAimedAtTheMusicLeftHere() = runTest {
+        val events = mutableListOf<JsonElement?>()
+        val left = Json.parseToJsonElement("""{"judging":"yes","shown":"nobody","line":"","dim":false,
+            "playing_on":{"peer":{},"name":"Den","about":"Paused \u00b7 North Arcade \u2014 Fable","tappable":true,"update":"","handle":4,"kind":"pc"},
+            "nothing_playing":"","plays_here":"","play_on":[],"not_here":[],"trouble":"","offer":"","settings":"",
+            "act":null,"this_name":"This phone","may_take":true,"take_from":2,"this_about":"","host_kind":null}""")
+        val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+            clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+            nativeTurn = { input, _ ->
+                events += input["event"]
+                buildJsonObject { put("snapshot", buildJsonObject { put("host", left) }) }
+            },
+            oneHost = true)
+        link.open(1, {}, {}, report = {})
+        link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+        runCurrent()
+        val ui = link.host.value!!
+        assertEquals(HostUi.Shown.NOBODY, ui.shown)
+        assertNull("nobody is the host", ui.transportDevice)
+        assertEquals(HostUi.Row(4, "Den", about = "Paused \u00b7 North Arcade \u2014 Fable", tappable = true), ui.playingOn)
+        assertTrue(ui.thisPhone.tappable)
+        link.choose(HostUi.HERE, ui.takeAim)
+        runCurrent()
+        assertEquals(Json.parseToJsonElement("""{"host_control":{"device":2,"action":"take_here"}}"""), events.last())
+    }
+
     @Test
     fun settingsLineComesFromCoreEvenWithNoLine() = runTest {
         // X6 fault 6: linking switched off at the server, so no line ever opens; the status the

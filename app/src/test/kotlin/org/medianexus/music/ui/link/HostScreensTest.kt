@@ -352,6 +352,29 @@ class HostScreensTest {
         assertFalse("with nobody the host, this phone has nothing to take", all.starting("This phone")!!.clickable)
     }
 
+    /** PH1: with nobody the host, the music a restarted host left here is a row at the top with its
+     *  paused song. It is not a host: no "Playing on" heading, no "playing now", no tick or accent.
+     *  A tap on it starts it there, as its row under "Play on" did; "This phone" takes it, aimed at
+     *  that device; and choosing the row is not yet having its music (the sheet stays open). */
+    @Test
+    fun musicLeftHereIsARowThatStartsThereAndThisPhoneTakesIt() {
+        val chosen = mutableListOf<Long>()
+        val activity = show { HostDevicesList(F.left, onChoose = { chosen += it }) }
+        val all = nodes(activity.window.decorView)
+        assertNull("nobody is the host", all.saying("Playing on"))
+        assertNull(all.saying("Nothing is playing"))
+        val laptop = all.starting("STUDY-LAPTOP")!!
+        assertEquals("STUDY-LAPTOP. Paused \u00b7 What Lovers Do \u2014 Fable", laptop.said.first())
+        assertTrue("Play on", all.saying("Play on")!!.config.contains(SemanticsProperties.Heading))
+        laptop.click()
+        all.starting("This phone")!!.click()
+        assertEquals(listOf(11L, HostUi.HERE), chosen)
+        assertFalse("choosing the left row is not yet having its music", F.left.hasMusic(11))
+        assertEquals("This phone's take is aimed at the device whose music it is", JsonPrimitive(2), F.left.takeAim)
+        assertEquals("with a host, at the host it shows", JsonPrimitive(3),
+            F.there.copy(transportDevice = JsonPrimitive(3), takeFrom = JsonPrimitive(3)).takeAim)
+    }
+
     @Test
     fun anOpenDevicesListNamesTheHeldHostEvenWithoutItsLiveRow() {
         val host = mutableStateOf(F.there)

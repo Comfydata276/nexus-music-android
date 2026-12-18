@@ -4431,3 +4431,97 @@ fn a_press_with_nothing_painting_waits_for_a_full_read_after_it() {
     let sent = rig.turn(20_100, Event::Ingress, stopped(), &no_command, &|| None);
     assert_eq!(nexts([&sent]), 1, "{:?}", sent.effects);
 }
+
+// ---- PH1: the music a restarted host left here (core e41e9a7a; Windows' "This computer") -----
+
+/// Den was the host and its app was started again: its queue is restored, paused, and the server
+/// names nobody. Den's state, heard just now, is paused with a song.
+fn den_left(rig: &mut Rig) -> Output {
+    use nexus_core::link::host::Heard;
+
+    let opened = den_hosts(rig, 200);
+    let full = sends(&opened).find(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Full), _)))).unwrap();
+    let den = live_state! {
+        speaks: rig.phone.device.speaks_now(), against: Against { at: At { generation: 1, minute: 1 }, queue_number: 9 },
+        busy: false, playing: false, title: "North Arcade".into(), artist: "Fable".into(),
+        steering: String::new(), can_set_volume: true, full: Some(state(9, 61.0, false, false, false).full),
+        queue: None, can_start: Some(true), intends: Some(false), applied: None,
+    };
+    rig.dispatch(PeerKind::Answer, full.nonce, full.number, den.payload().unwrap());
+    rig.turn(225, Event::Ingress, stopped(), &no_command, &|| None);
+    test_push_ingress(rig.machine, Ingress::Host(Heard::Word {
+        line: LINE,
+        word: line::Word { n: 2, device: None, act: None, away: false, car: false, seen: 0 },
+    }));
+    rig.turn(250, Event::Ingress, stopped(), &no_command, &|| None)
+}
+
+/// PH1 case (c): with nobody the host, the sheet offers Den's paused music at the top (Den's row,
+/// its paused song; no host named, no "Nothing is playing"), "This phone" may take it, aimed at
+/// Den, and the take goes as a take from a host does (core's bounded take).
+#[test]
+fn ph1_this_phone_takes_the_music_a_restarted_host_left() {
+    let mut rig = Rig::new(Some(7));
+    let left = den_left(&mut rig);
+    let host = &left.snapshot["host"];
+    assert_eq!(host["shown"], "nobody", "{host}");
+    assert!(host["host_name"].is_null() && host["line"] == "", "nobody is the host: {host}");
+    assert_eq!(host["playing_on"]["name"], "Den", "{host}");
+    assert_eq!(host["playing_on"]["about"], "Paused \u{b7} North Arcade \u{2014} Fable", "{host}");
+    assert_eq!(host["playing_on"]["tappable"], true, "Den can still be started there: {host}");
+    assert_eq!(host["nothing_playing"], "", "{host}");
+    assert_eq!(host["may_take"], true, "{host}");
+    assert_eq!(host["take_from"], rig.den.device.get(), "{host}");
+
+    let taken = rig.turn(275, Event::HostControl { list: None, summary: None,
+        device: Some(rig.den.device.get()), view: None, action: ScreenAction::TakeHere,
+    }, stopped(), &no_command, &|| None);
+    // As a take from a host: Den is asked for its queue, and the move is said as Windows says it.
+    assert!(sends(&taken).any(|f| matches!(LiveAsk::read(&f.payload), Some((LiveAsk::Look(Want::Queue), _)))), "{:?}", taken.effects);
+    assert!(taken.effects.iter().filter_map(|effect| effect["say"].as_str()).all(|said| said == words::moving(Here::Phone.this_lower())),
+        "{:?}", taken.effects);
+    assert!(rig.phone.device.take_under_way(), "the take waits for Den's music");
+    assert_eq!(taken.snapshot["host"]["take_under_way"], true);
+    // A second tap before the sheet has drawn the take: nothing more.
+    let again = rig.turn(280, Event::HostControl { list: None, summary: None,
+        device: Some(rig.den.device.get()), view: None, action: ScreenAction::TakeHere,
+    }, stopped(), &no_command, &|| None);
+    assert!(again.effects.iter().all(|effect| effect.get("say").is_none() && effect.get("send").is_none()), "{:?}", again.effects);
+}
+
+/// PH1: a take of left music goes only where the sheet aimed it: with no aim, or aimed at another
+/// device, it is refused in today's words and nothing is asked of Den.
+#[test]
+fn ph1_a_take_of_left_music_goes_only_where_it_was_aimed() {
+    let mut rig = Rig::new(Some(7));
+    den_left(&mut rig);
+    let annex = annex_joins(&rig);
+    for aim in [None, Some(annex.get())] {
+        let out = rig.turn(275, Event::HostControl { list: None, summary: None, device: aim, view: None, action: ScreenAction::TakeHere },
+            stopped(), &no_command, &|| None);
+        assert!(out.effects.iter().any(|effect| effect["say"] == words::STEERING_VIEW_CHANGED), "{aim:?}: {:?}", out.effects);
+        assert!(!rig.phone.device.play_here_pending(), "{aim:?}: no take");
+    }
+}
+
+/// PH1: Den's row at the top can still be tapped, and starts Den there (Play to a paused device),
+/// as its row under "Play on" did before.
+#[test]
+fn ph1_the_left_device_can_still_be_started_from_the_sheet() {
+    let mut rig = Rig::new(Some(7));
+    let left = den_left(&mut rig);
+    let row = left.snapshot["host"]["playing_on"]["handle"].as_u64().expect("Den's row has a handle");
+    let chosen = rig.turn(275, Event::Choose { row }, stopped(), &no_command, &|| None);
+    assert!(sends(&chosen).any(|f| matches!(LiveAsk::read(&f.payload),
+        Some((LiveAsk::Do { command: Command::Play | Command::Start, .. }, _)))), "{:?}", chosen.effects);
+}
+
+/// PH1: Den really plays (named the host): no left music, the take aims at the host as today.
+#[test]
+fn ph1_a_host_named_again_is_taken_from_as_today() {
+    let mut rig = Rig::new(Some(7));
+    let opened = den_hosts(&mut rig, 200);
+    // The view is as it was: no "take_from" (the phone aims at the host shown, as today).
+    assert!(opened.snapshot["host"].get("take_from").is_none(), "{}", opened.snapshot["host"]);
+    assert_eq!(opened.snapshot["host"]["may_take"], true);
+}

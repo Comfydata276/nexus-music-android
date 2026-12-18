@@ -944,6 +944,7 @@ internal class PhoneLink(
                 (shown.obj("there") ?: shown.obj("held"))?.get("device") as? JsonPrimitive
             },
             transportView = transportView,
+            takeFrom = (view["take_from"] as? JsonPrimitive)?.takeUnless { it is JsonNull },
             heldUntilMs = view.text("held_until_ms")?.toLongOrNull(),
         )
         // Debug builds say what the screens are given, for the walks (no names or songs).

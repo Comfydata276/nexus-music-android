@@ -51,10 +51,16 @@ data class HostUi(
     /** The muted Settings line when the server has linking off or cannot judge; else empty. */
     val settings: String = "",
     val transportDevice: JsonPrimitive? = null,
+    /** PH1: with nobody the host, the device whose music was left here, which "This phone"
+     *  takes from (core's `take_from`; not sent while a host is shown). */
+    val takeFrom: JsonPrimitive? = null,
     val transportView: Long? = null,
     val heldUntilMs: Long? = null,
 ) {
     val reconnecting: Boolean get() = shown == Shown.HELD
+
+    /** What "This phone" is aimed at. */
+    val takeAim: JsonPrimitive? get() = transportDevice ?: takeFrom
 
     enum class Shown { NOBODY, HERE, THERE, HELD }
 
