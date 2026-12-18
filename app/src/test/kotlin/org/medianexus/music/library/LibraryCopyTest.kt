@@ -1,6 +1,8 @@
 package org.medianexus.music.library
 
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -41,18 +43,23 @@ class LibraryCopyTest {
     /** A server with `songs` songs (and an album and an artist for every ten), listing them
      *  a page at a time as Navidrome does to an empty search. `gate`, if set, holds the
      *  answer for that page until it is let go. */
-    private class Server(var songs: Int, var scan: ScanStatus = ScanStatus(count = songs.toLong(), lastScan = "2026-11-24T10:00:00Z")) : LibraryServer {
-        val pagesAsked = mutableListOf<Int>()
-        val gates = HashMap<Int, CompletableDeferred<Unit>>()
-        val reached = HashMap<Int, CompletableDeferred<Unit>>()
-        var refuse: ApiError? = null
+    private class Server(
+        @Volatile var songs: Int,
+        @Volatile var scan: ScanStatus = ScanStatus(count = songs.toLong(), lastScan = "2026-11-24T10:00:00Z"),
+    ) : LibraryServer {
+        val pagesAsked = CopyOnWriteArrayList<Int>()
+        val gates = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
+        val reached = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
+        @Volatile var refuse: ApiError? = null
+
+        fun reachedPage(page: Int): CompletableDeferred<Unit> = reached.computeIfAbsent(page) { CompletableDeferred() }
 
         override suspend fun scanStatus(): ScanStatus = refuse?.let { throw it } ?: scan
 
         override suspend fun page(artists: Int, albums: Int, songs: Int, offset: Int): Found {
             val page = offset / maxOf(artists, albums, songs, 1)
             pagesAsked += page
-            reached.getOrPut(page) { CompletableDeferred() }.complete(Unit)
+            reachedPage(page).complete(Unit)
             gates[page]?.await()
             refuse?.let { throw it }
             fun range(n: Int, total: Int) = (offset until minOf(offset + n, total))
@@ -119,7 +126,7 @@ class LibraryCopyTest {
         server.gates[3] = held
         val first = copy(server)
         val fetch = scope.async { first.check() }
-        withTimeout(10_000) { server.reached.getOrPut(3) { CompletableDeferred() }.await() }
+        withTimeout(10_000) { server.reachedPage(3).await() }
         // The app is killed: the fetch stops where it is.
         fetch.cancelAndJoin()
         // Started again, with the server's library as it was.
@@ -144,7 +151,7 @@ class LibraryCopyTest {
         val server = Server(55)
         server.gates[3] = CompletableDeferred()
         val fetch = scope.async { copy(server).check() }
-        withTimeout(10_000) { server.reached.getOrPut(3) { CompletableDeferred() }.await() }
+        withTimeout(10_000) { server.reachedPage(3).await() }
         fetch.cancelAndJoin()
         // Meanwhile the server found five more songs.
         server.songs = 60
@@ -164,7 +171,7 @@ class LibraryCopyTest {
         server.gates[5] = held
         val copy = LibraryCopy(folder.root, server, Dispatchers.IO, pageSize = 10)
         val fetch = scope.async { copy.check() }
-        withTimeout(10_000) { server.reached.getOrPut(5) { CompletableDeferred() }.await() }
+        withTimeout(10_000) { server.reachedPage(5).await() }
         // (Shown at most once a second: the fetch reached page five well within one, so what
         // is shown is whatever the first page that came after a second brought, or nothing.)
         assertEquals(50, copy.fetching.value?.songs)
@@ -190,7 +197,7 @@ class LibraryCopyTest {
         // (The first fetch reached its third page too.)
         server.reached.clear()
         val fetch = scope.async { copy.check() }
-        withTimeout(10_000) { server.reached.getOrPut(2) { CompletableDeferred() }.await() }
+        withTimeout(10_000) { server.reachedPage(2).await() }
         assertTrue(copy.state.value === before)
         assertTrue(copy.ready === before)
         assertFalse(copy.fetching.value!!.first)
@@ -239,7 +246,7 @@ class LibraryCopyTest {
         val server = Server(55)
         server.gates[4] = CompletableDeferred()
         val fetch = scope.async { copy(server).check() }
-        withTimeout(10_000) { server.reached.getOrPut(4) { CompletableDeferred() }.await() }
+        withTimeout(10_000) { server.reachedPage(4).await() }
         fetch.cancelAndJoin()
         // The second page's file is damaged; the third and fourth are whole.
         val second = File(folder.root, "fetching/page-00001.bin")
