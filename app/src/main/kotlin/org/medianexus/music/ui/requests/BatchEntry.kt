@@ -58,6 +58,39 @@ internal val BATCH_SIDEWAYS_MAX_HEIGHT = 480.dp
 internal fun useSidewaysBatchLayout(availableWidth: Dp, availableHeight: Dp): Boolean =
     availableWidth >= BATCH_SIDEWAYS_MIN_WIDTH && availableHeight < BATCH_SIDEWAYS_MAX_HEIGHT
 
+/** The narrowest phone on its side, once the bars, a cutout and the margins are off: a 16:9 phone
+ *  at the Largest display size (492x277 dp) is 396 dp. Under 360 the buttons would crowd the field. */
+internal val BATCH_SIDEWAYS_PHONE_MIN_WIDTH = 360.dp
+
+/** How much wider than tall the box is on a phone on its side: 1.57 at the least (a 16:9 phone
+ *  with its bar and a cutout at the side, 460x289 dp at Large), 1.6 to 2.0 otherwise. A box closer
+ *  to square (411x365, 444x380) is a split screen or a window, never a phone on its side. */
+internal const val BATCH_SIDEWAYS_PHONE_SHAPE = 1.4f
+
+/**
+ * B2: the rule with the window's place. Split screen, picture-in-picture and free windows keep the
+ * 560 dp line exactly ([useSidewaysBatchLayout] above): a third of an upright phone in split screen
+ * can be as wide and short as a small phone on its side, and is upright as before. With the whole
+ * screen, a box under 480 dp tall (the keyboard added back) and at least 1.4 times as wide as it
+ * is tall can only be a phone on its side: sideways from 360 dp, so a small 16:9 phone at a large
+ * display size, under 560 dp once its navigation bar's side inset is off, gets its field and
+ * buttons side by side (the upright card left it a sliver with the keyboard up). Upright phones
+ * are taller than wide; tablets and open foldables are 480 dp tall or more: neither changes.
+ */
+internal fun useSidewaysBatchLayout(availableWidth: Dp, availableHeight: Dp, wholeScreen: Boolean): Boolean =
+    useSidewaysBatchLayout(availableWidth, availableHeight) ||
+        (wholeScreen && availableHeight < BATCH_SIDEWAYS_MAX_HEIGHT &&
+            availableWidth >= availableHeight * BATCH_SIDEWAYS_PHONE_SHAPE && availableWidth >= BATCH_SIDEWAYS_PHONE_MIN_WIDTH)
+
+/** Whether the app has the whole screen (not split screen, picture-in-picture or a free window). */
+@Composable
+private fun wholeScreen(): Boolean {
+    androidx.compose.ui.platform.LocalConfiguration.current // read again on every configuration change
+    var context = androidx.compose.ui.platform.LocalContext.current
+    while (context !is android.app.Activity && context is android.content.ContextWrapper) context = context.baseContext
+    return (context as? android.app.Activity)?.isInMultiWindowMode != true
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BatchEntry(
@@ -75,6 +108,7 @@ internal fun BatchEntry(
     val uprightScroll = rememberScrollState()
     val bodyScroll = rememberScrollState()
     val actionsScroll = rememberScrollState()
+    val whole = wholeScreen()
 
     val actions: @Composable () -> Unit = {
         TextButton(stringResource(R.string.cancel), onClick = close, maxLines = Int.MAX_VALUE)
@@ -101,7 +135,7 @@ internal fun BatchEntry(
             val imeExtraHeight = with(density) {
                 WindowInsets.ime.exclude(barsAndCutout).let { it.getTop(density) + it.getBottom(density) }.toDp()
             }
-            val sideways = useSidewaysBatchLayout(maxWidth, maxHeight + imeExtraHeight)
+            val sideways = useSidewaysBatchLayout(maxWidth, maxHeight + imeExtraHeight, whole)
             val cardModifier = if (sideways) {
                 // On a wide, short window (e.g. a phone on its side with the keyboard up, where
                 // safe height can be as little as 66 dp): keep outer/inner vertical padding minimal
