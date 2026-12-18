@@ -369,6 +369,8 @@
     <string name="back_online">Back online</string>
     <string name="download_quality">Download quality</string>
     <string name="download_quality_detail">What new downloads are saved as. Lossless keeps each file exactly as it is on your server; the others save smaller MP3 copies.</string>
+    <string name="download_quality_bitrate_estimate">%1$d kbps · about %2$d songs per GB</string>
+    <string name="download_quality_lossless_estimate">Lossless · about %1$d songs per GB</string>
     <string name="wifi_only">Download on Wi-Fi only</string>
     <string name="wifi_only_detail">Downloads wait for Wi-Fi rather than use mobile data.</string>
     <string name="kept_songs">Kept songs</string>

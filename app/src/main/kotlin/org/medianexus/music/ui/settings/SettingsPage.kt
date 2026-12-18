@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,7 @@ import org.medianexus.music.store.CACHE_AHEAD
 import org.medianexus.music.store.CACHE_LIMITS
 import org.medianexus.music.store.QUALITIES
 import org.medianexus.music.ui.parts.ChipRow
+import org.medianexus.music.ui.parts.Icon
 import org.medianexus.music.ui.parts.Segmented
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.TitleBar
@@ -181,6 +183,70 @@ internal fun MobileDataQualityRow(mobileBitrate: Int, onChoose: (Int) -> Unit) {
 }
 
 @Composable
+internal fun DownloadQualityRow(downloadQuality: Int, onChoose: (Int) -> Unit) {
+    val qualityTitle = stringResource(R.string.download_quality)
+    SettingRow(qualityTitle, stringResource(R.string.download_quality_detail), stacked = true) {
+        val at = QUALITIES.indexOf(downloadQuality).takeIf { it >= 0 } ?: QUALITIES.lastIndex
+        DownloadQualityChoices(selected = at) { chosen -> onChoose(QUALITIES[chosen]) }
+    }
+}
+
+@Composable
+private fun DownloadQualityChoices(selected: Int, onChoose: (Int) -> Unit) {
+    val colors = Theme.colors
+    val shape = RoundedCornerShape(Theme.dimens.radius)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.raised)
+            .border(1.dp, colors.line, shape)
+            .selectableGroup(),
+    ) {
+        QUALITIES.forEachIndexed { index, bitrate ->
+            val on = index == selected
+            val name = stringResource(QUALITY_NAMES[index])
+            val estimate = if (bitrate == 0) {
+                stringResource(R.string.download_quality_lossless_estimate, songsPerGb(0))
+            } else {
+                stringResource(R.string.download_quality_bitrate_estimate, bitrate, songsPerGb(bitrate))
+            }
+            if (index > 0) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(colors.line))
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = Theme.dimens.touch)
+                    .background(if (on) colors.hover else Color.Transparent)
+                    .selectable(selected = on, role = Role.RadioButton) { onChoose(index) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                    if (on) Icon(R.drawable.ic_check, size = 20.dp, tint = colors.accentBright)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    BasicText(
+                        name,
+                        style = Theme.type.body.copy(
+                            color = if (on) colors.text else colors.muted,
+                            fontSize = Theme.type.rowTitle.fontSize,
+                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                    )
+                    BasicText(
+                        estimate,
+                        style = Theme.type.rowDetail.copy(color = if (on) colors.text else colors.muted),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun Storage(graph: Graph) {
     val ui = LocalUi.current
     val res = LocalResources.current
@@ -194,10 +260,8 @@ private fun Storage(graph: Graph) {
     }
 
     SettingHeading(stringResource(R.string.downloads))
-    val qualityTitle = stringResource(R.string.download_quality)
-    SettingRow(qualityTitle, stringResource(R.string.download_quality_detail), stacked = true) {
-        val at = QUALITIES.indexOf(settings.downloadQuality).takeIf { it >= 0 } ?: QUALITIES.lastIndex
-        Choices(QUALITY_NAMES.map { stringResource(it) }, at, qualityTitle) { chosen -> graph.settings.update { it.copy(downloadQuality = QUALITIES[chosen]) } }
+    DownloadQualityRow(settings.downloadQuality) { quality ->
+        graph.settings.update { it.copy(downloadQuality = quality) }
     }
     val wifiTitle = stringResource(R.string.wifi_only)
     SettingRow(wifiTitle, stringResource(R.string.wifi_only_detail)) {
