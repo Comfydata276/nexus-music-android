@@ -1355,6 +1355,10 @@ class HeldHistoryTest {
         val received = java.util.concurrent.CountDownLatch(1)
         val holdReply = java.util.concurrent.CountDownLatch(1)
         val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Counted down on the stand-in's own thread once it has let the held reply go: the
+        // flag above is read only after it (read straight after the release, it raced that thread:
+        // a gate failed at 2.4 s with 15 to spare).
+        val letGo = java.util.concurrent.CountDownLatch(1)
         try {
             ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
             val answersBefore = answered().size
@@ -1362,6 +1366,7 @@ class HeldHistoryTest {
                 history = "history_open"
                 received.countDown()
                 released.set(holdReply.await(15, TimeUnit.SECONDS))
+                letGo.countDown()
                 MockResponse.Builder().code(502).build()
             }
             nexus.heldKeep()
@@ -1379,7 +1384,7 @@ class HeldHistoryTest {
             holdReply.countDown()
             waitUntil("settled on recreated activity") { Unit.takeIf { nexus.held.value == null } }
             settleNexusWorker(nexus)
-            assertTrue("test released held reply before timeout", released.get())
+            assertTrue("test released held reply before timeout", letGo.await(10, TimeUnit.SECONDS) && released.get())
             waitUntil("settled toast presented on recreated activity") {
                 app.graph.toasts.presentation.value?.takeIf {
                     it.toast.text == "That has been answered. Your listening is being added to your history again."
@@ -1405,12 +1410,17 @@ class HeldHistoryTest {
         val received1 = java.util.concurrent.CountDownLatch(1)
         val hold1 = java.util.concurrent.CountDownLatch(1)
         val released1 = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Counted down on the stand-in's own thread once it has let the held reply go: the
+        // flag above is read only after it (read straight after the release, it raced that thread:
+        // a gate failed at 2.4 s with 15 to spare).
+        val letGo1 = java.util.concurrent.CountDownLatch(1)
         try {
             val answersBefore1 = answered().size
             refusals += {
                 history = "history_open"
                 received1.countDown()
                 released1.set(hold1.await(15, TimeUnit.SECONDS))
+                letGo1.countDown()
                 MockResponse.Builder().code(502).build()
             }
             nexus1.heldKeep()
@@ -1428,7 +1438,7 @@ class HeldHistoryTest {
             val reborn1 = found("reborn nexus #1") { fresh1.nexus }
             found("fresh look after process death #1") { Unit.takeIf { looks() > looksBeforeRestart1 } }
             settleNexusWorker(reborn1)
-            assertTrue("test released held reply #1 before timeout", released1.get())
+            assertTrue("test released held reply #1 before timeout", letGo1.await(10, TimeUnit.SECONDS) && released1.get())
             assertNull("committed history does not re-open dialog", reborn1.held.value)
             assertEquals("never replayed Keep on restart #1", answersBefore1 + 1, answered().size)
             found("waiting play released after restart #1") { Unit.takeIf { taken.isNotEmpty() } }
@@ -1448,11 +1458,16 @@ class HeldHistoryTest {
         val received2 = java.util.concurrent.CountDownLatch(1)
         val hold2 = java.util.concurrent.CountDownLatch(1)
         val released2 = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Counted down on the stand-in's own thread once it has let the held reply go: the
+        // flag above is read only after it (read straight after the release, it raced that thread:
+        // a gate failed at 2.4 s with 15 to spare).
+        val letGo2 = java.util.concurrent.CountDownLatch(1)
         try {
             val answersBefore2 = answered().size
             refusals += {
                 received2.countDown()
                 released2.set(hold2.await(15, TimeUnit.SECONDS))
+                letGo2.countDown()
                 MockResponse.Builder().code(502).build()
             }
             nexus2.heldKeep()
@@ -1465,7 +1480,7 @@ class HeldHistoryTest {
             val reborn2 = found("reborn nexus #2") { fresh2.nexus }
             found("fresh look after process death #2") { Unit.takeIf { looks() > looksBeforeRestart2 } }
             val shown = found("uncommitted history returns fresh question") { reborn2.held.value?.takeIf { it.ask } }
-            assertTrue("test released held reply #2 before timeout", released2.get())
+            assertTrue("test released held reply #2 before timeout", letGo2.await(10, TimeUnit.SECONDS) && released2.get())
             assertFalse("fresh question is not stuck working", shown.working)
             assertNull("fresh question has no stale error words", shown.words)
             assertEquals("never replayed Keep on restart #2", answersBefore2 + 1, answered().size)
@@ -1489,6 +1504,10 @@ class HeldHistoryTest {
         val received = java.util.concurrent.CountDownLatch(1)
         val holdReply = java.util.concurrent.CountDownLatch(1)
         val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Counted down on the stand-in's own thread once it has let the held reply go: the
+        // flag above is read only after it (read straight after the release, it raced that thread:
+        // a gate failed at 2.4 s with 15 to spare).
+        val letGo = java.util.concurrent.CountDownLatch(1)
         val service = Robolectric.buildService(PlaybackService::class.java).create().get()
         try {
             ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
@@ -1497,6 +1516,7 @@ class HeldHistoryTest {
                 history = "history_open"
                 received.countDown()
                 released.set(holdReply.await(15, TimeUnit.SECONDS))
+                letGo.countDown()
                 MockResponse.Builder().code(502).build()
             }
             nexus.heldKeep()
@@ -1512,7 +1532,7 @@ class HeldHistoryTest {
             holdReply.countDown()
             waitUntil("settled in background after swipe-away") { Unit.takeIf { nexus.held.value == null } }
             settleNexusWorker(nexus)
-            assertTrue("test released held reply before timeout", released.get())
+            assertTrue("test released held reply before timeout", letGo.await(10, TimeUnit.SECONDS) && released.get())
             found("waiting play sent in background") { Unit.takeIf { taken.isNotEmpty() } }
 
             // Fresh launch (no savedInstanceState): dialog gone, settled toast presents.
@@ -1548,6 +1568,10 @@ class HeldHistoryTest {
         val received = java.util.concurrent.CountDownLatch(1)
         val holdReply = java.util.concurrent.CountDownLatch(1)
         val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Counted down on the stand-in's own thread once it has let the held reply go: the
+        // flag above is read only after it (read straight after the release, it raced that thread:
+        // a gate failed at 2.4 s with 15 to spare).
+        val letGo = java.util.concurrent.CountDownLatch(1)
         try {
             ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
             val answersBefore = answered().size
@@ -1555,6 +1579,7 @@ class HeldHistoryTest {
                 history = "history_open"
                 received.countDown()
                 released.set(holdReply.await(15, TimeUnit.SECONDS))
+                letGo.countDown()
                 MockResponse.Builder().code(502).build()
             }
             nexus.heldKeep()
@@ -1570,7 +1595,7 @@ class HeldHistoryTest {
                 nexus.held.value?.takeIf { !it.working && it.words != null }
             }
             settleNexusWorker(nexus)
-            assertTrue("test released held reply before timeout", released.get())
+            assertTrue("test released held reply before timeout", letGo.await(10, TimeUnit.SECONDS) && released.get())
             assertFalse("still hidden while Offline", unconfirmed.ask)
             assertEquals(
                 "Your Nexus server didn't answer in time, so your choice may or may not have gone through. Try again in a moment.",
@@ -1612,11 +1637,16 @@ class HeldHistoryTest {
         val received = java.util.concurrent.CountDownLatch(1)
         val holdReply = java.util.concurrent.CountDownLatch(1)
         val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Counted down on the stand-in's own thread once it has let the held reply go: the
+        // flag above is read only after it (read straight after the release, it raced that thread:
+        // a gate failed at 2.4 s with 15 to spare).
+        val letGo = java.util.concurrent.CountDownLatch(1)
         val acct7Reply = standIn.feature("history_open")
         try {
             refusals += {
                 received.countDown()
                 released.set(holdReply.await(15, TimeUnit.SECONDS))
+                letGo.countDown()
                 acct7Reply
             }
             nexus.heldKeep()
@@ -1632,7 +1662,7 @@ class HeldHistoryTest {
             signsIn("other", 8)
             holdReply.countDown()
             settleNexusWorker(nexus)
-            assertTrue("test released held reply before timeout", released.get())
+            assertTrue("test released held reply before timeout", letGo.await(10, TimeUnit.SECONDS) && released.get())
             frames()
 
             assertNull("Account B sees no leaked held status", nexus.held.value)
