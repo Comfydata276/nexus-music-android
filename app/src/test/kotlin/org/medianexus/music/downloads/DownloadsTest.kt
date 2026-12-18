@@ -3891,6 +3891,27 @@ class DownloadsTest {
     }
 
     @Test
+    fun aFailedSongOfAListOpenedAgainIsTriedQuietlyAndASongItGainedIsSaid() {
+        // An album downloaded whole, one of its songs broken at the server: it fails six times
+        // while the server answers, and is said (the person's own batch).
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s2" || id == "s3") busy() else null }
+        val page = listOf(song("s1"), song("s2"))
+        run { engine.toggle(list("album:al-1", page), page, Downloads.ListIntent.DOWNLOAD) }
+        until("one came, one failed") { catalogue.has("s1") && triesAt("s2").size == 6 && engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertEquals(1, engine.state.value.batchFailed)
+        // Its page opened again, and found to have gained a song (broken too): the failed song
+        // is tried again by itself (six paced tries) and fails again, listed with its words and
+        // Retry and not said again; the gained song, new to the person, is said as before.
+        val gained = page + song("s3")
+        run { engine.follow(list("album:al-1", gained), gained) }
+        until("both failed") { triesAt("s2").size == 12 && triesAt("s3").size == 6 && engine.state.value.failed.size == 2 && !engine.state.value.busy }
+        assertEquals(setOf("The server couldn't send it (HTTP 503)."), engine.state.value.failed.map { it.reason }.toSet())
+        assertEquals(1, engine.state.value.batchFailed)
+        assertEquals(0, engine.state.value.batchDone)
+    }
+
+    @Test
     fun aCutOffFileIsNeverListedAndIsCarriedOnFromOnceTheSongComes() {
         val engine = pacedEngine()
         answerFor = { id, from -> if (id == "s1") cutAt("s1", from, 50_000) else null }

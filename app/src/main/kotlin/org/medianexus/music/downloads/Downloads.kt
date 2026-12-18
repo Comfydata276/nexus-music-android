@@ -624,8 +624,10 @@ class Downloads(
         own: Boolean,
         byHand: Boolean = false,
         stillCurrent: () -> Boolean = { true },
-        /** Not counted among the batch's failures if it fails (the start-up retry). */
+        /** Not counted among the batch's failures if it fails (the app's own retries). */
         quietly: Boolean = false,
+        /** These alone, so (songs already listed as failed, met again in a list followed). */
+        quietIds: Set<String> = emptySet(),
     ): Asked {
         if (!stillCurrent()) return Asked.ListNotSaved
         if (!readyToChange { wanted.mapTo(HashSet()) { it.id }.apply { addAll(list?.songs.orEmpty()) } }) {
@@ -674,7 +676,9 @@ class Downloads(
             return Asked.AlreadyDownloaded
         }
         if (asks.isEmpty()) batch.clear()
-        batch.addAll(fresh.map { it.id }, quietly)
+        val (quiet, said) = fresh.map { it.id }.partition { quietly || it in quietIds }
+        batch.addAll(said)
+        batch.addAll(quiet, quietly = true)
         calledOff.removeAll(fresh.map { it.id }.toSet())
         for (song in fresh) {
             // (As the server converts it, if this phone is known not to play the file itself.)
@@ -1613,7 +1617,12 @@ class Downloads(
             }
             if (kept && !reach.value.offline) {
                 val missing = songs.filter { !catalogue.has(it.id) }
-                if (missing.isNotEmpty()) ask(missing, null, own = false, stillCurrent = stillCurrent)
+                // A song of it already listed as failed is tried again quietly: failing again,
+                // it keeps its row, its words and Retry, and is not said again at every look at
+                // the list. A song the list has gained is said, as any the person asked for.
+                val failed = catalogue.state.value.failed.keys
+                if (missing.isNotEmpty()) ask(missing, null, own = false, stillCurrent = stillCurrent,
+                    quietIds = missing.mapNotNullTo(HashSet()) { it.id.takeIf(failed::contains) })
             }
         }
     }
