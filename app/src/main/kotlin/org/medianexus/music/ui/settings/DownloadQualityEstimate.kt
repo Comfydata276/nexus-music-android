@@ -28,7 +28,7 @@ internal fun songsPerGb(bitrateKbps: Int): Int {
 internal fun downloadQualityEstimate(bitrateKbps: Int): String {
     val songs = songsPerGb(bitrateKbps)
     return if (bitrateKbps == 0) {
-        "Lossless · about $songs songs per GB"
+        "Original files · about $songs songs per GB"
     } else {
         "$bitrateKbps kbps · about $songs songs per GB"
     }

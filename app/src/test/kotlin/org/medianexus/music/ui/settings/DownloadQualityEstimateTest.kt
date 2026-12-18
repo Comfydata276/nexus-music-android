@@ -44,7 +44,7 @@ import org.robolectric.annotation.GraphicsMode
 
 /**
  * Pure estimate formula + table test and Compose layout test for Change 5: each download quality
- * option shows `<bitrate> kbps · about <N> songs per GB` (or `Lossless · about <N> songs per GB`),
+ * option shows `<bitrate> kbps · about <N> songs per GB` (or `Original files · about <N> songs per GB`),
  * fits cleanly without clipping or ellipsis at ordinary size and at 320 dp x 2.0 font scale, and
  * keeps the exact same underlying bitrate values (`QUALITIES`).
  */
@@ -119,7 +119,7 @@ class DownloadQualityEstimateTest {
             160 to (240 to "160 kbps · about 240 songs per GB"),
             192 to (200 to "192 kbps · about 200 songs per GB"),
             320 to (120 to "320 kbps · about 120 songs per GB"),
-            0 to (40 to "Lossless · about 40 songs per GB"),
+            0 to (40 to "Original files · about 40 songs per GB"),
         )
         for ((kbps, expected) in table) {
             val (songs, label) = expected
@@ -134,7 +134,7 @@ class DownloadQualityEstimateTest {
                 "96 kbps · about 400 songs per GB",
                 "160 kbps · about 240 songs per GB",
                 "320 kbps · about 120 songs per GB",
-                "Lossless · about 40 songs per GB",
+                "Original files · about 40 songs per GB",
             ),
             QUALITIES.map(::downloadQualityEstimate),
         )
